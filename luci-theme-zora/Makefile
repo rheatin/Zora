@@ -15,7 +15,7 @@ define Package/luci-theme-zora
   CATEGORY:=LuCI
   SUBMENU:=4. Themes
   TITLE:=Zora LuCI theme and telemetry console
-  DEPENDS:=+zora-core +luci-base
+  DEPENDS:=+luci-base
   PKGARCH:=all
 endef
 
