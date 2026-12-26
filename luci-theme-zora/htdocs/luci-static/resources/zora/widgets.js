@@ -329,30 +329,32 @@ return baseclass.extend({
 			'<span class="zora-wp-site-ms mono tabular ' + cls + '"><span class="zora-wp-site-dot" aria-hidden="true"></span><span>' + esc(valTxt) + '</span></span>';
 	},
 
-	siteTileTitle: function(site, en) {
+	siteTileTip: function(site, en) {
 		var st = (this._wpSites && this._wpSites[site.id]) || { state: 'idle' };
 		var grp = site.group === 'cn' ? (en ? 'Domestic Direct' : '国内直连') : (en ? 'Global / Proxy' : '海外节点');
-		var val = st.state === 'ok'
-			? ((en ? 'Warm RTT ' : '热连接 RTT ') + Math.round(st.ms) + ' ms' + (st.coldMs ? (en ? (' (Cold ' + Math.round(st.coldMs) + ' ms)') : ('（首次建连 ' + Math.round(st.coldMs) + ' ms）')) : ''))
-			: (st.state === 'err' ? (en ? 'Timeout / Unreachable' : '超时或不可达') : (en ? 'Probing...' : '探测中...'));
-		var at = st.at ? (' · ' + fmtClockShort(Math.floor(st.at / 1000))) : '';
-		return (en ? site.en : site.zh) + ' (' + grp + ') · ' + val + at + '\n' + site.url + '\n' + (en ? 'Click to re-probe' : '点击单独重测');
+		var host = String(site.url || '').replace(/^https?:\/\//, '').split('/')[0];
+		var main = (en ? site.en : site.zh) + ' · ' + grp + ' · ' + (st.state === 'ok'
+			? ((en ? 'RTT ' : '热连接 ') + Math.round(st.ms) + 'ms' + (st.coldMs ? (en ? (' (Cold ' + Math.round(st.coldMs) + 'ms)') : (' (冷 ' + Math.round(st.coldMs) + 'ms)')) : ''))
+			: (st.state === 'err' ? (en ? 'Timeout' : '超时或不可达') : (en ? 'Probing...' : '探测中...')));
+		var at = st.at ? (fmtClockShort(Math.floor(st.at / 1000)) + ' · ') : '';
+		return { main: main, sub: (host ? (host + ' · ') : '') + at + (en ? 'Click to re-probe' : '点击单独重测') };
 	},
 
 	buildSitesGridHtml: function(en) {
 		var self = this;
 		return '<div class="zora-wp-sites" id="zora-wp-sites">' + WP_SITES.map(function(s) {
-			return '<button type="button" class="zora-wp-site" id="zora-wp-site-' + s.id + '" data-wp-site="' + s.id + '" title="' + esc(self.siteTileTitle(s, en)) + '">' + self.buildSiteTileInner(s, en) + '</button>';
+			var tip = self.siteTileTip(s, en);
+			return '<button type="button" class="zora-wp-site" id="zora-wp-site-' + s.id + '" data-wp-site="' + s.id + '" data-tip="' + esc(tip.main) + '" data-tip-sub="' + esc(tip.sub) + '" aria-label="' + esc(tip.main + ' · ' + tip.sub) + '">' + self.buildSiteTileInner(s, en) + '</button>';
 		}).join('') + '</div>';
 	},
 
 	patchSiteTileDom: function(siteId) {
 		var s = WP_SITE_MAP[siteId]; if (!s) return;
-		var en = zi18n.isEn();
+		var en = zi18n.isEn(), tip = this.siteTileTip(s, en), aria = tip.main + ' · ' + tip.sub;
 		var el = document.getElementById('zora-wp-site-' + siteId);
-		if (el) { el.innerHTML = this.buildSiteTileInner(s, en); el.title = this.siteTileTitle(s, en); }
+		if (el) { el.innerHTML = this.buildSiteTileInner(s, en); el.setAttribute('data-tip', tip.main); el.setAttribute('data-tip-sub', tip.sub); el.setAttribute('aria-label', aria); }
 		var drawerEl = document.getElementById('zora-sp-site-' + siteId);
-		if (drawerEl) { drawerEl.innerHTML = this.buildSiteTileInner(s, en); drawerEl.title = this.siteTileTitle(s, en); }
+		if (drawerEl) { drawerEl.innerHTML = this.buildSiteTileInner(s, en); drawerEl.setAttribute('data-tip', tip.main); drawerEl.setAttribute('data-tip-sub', tip.sub); drawerEl.setAttribute('aria-label', aria); }
 	},
 
 	probeSingleSite: function(siteId) {
@@ -806,17 +808,45 @@ return baseclass.extend({
 		box.querySelectorAll('[data-lf-blockdom]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
 				var f = flows[Number(btn.getAttribute('data-lf-blockdom'))]; if (!f || !f.domain) return;
+				var domName = f.domain;
 				btn.disabled = true;
-				zrpc.callDomainAdd(f.domain).then(function() { toast(en ? ('Blocked domain ' + f.domain + ' (undo in Settings → Guard)') : ('已屏蔽域名 ' + f.domain + '（可在 设置 → 防护 → 域名拦截 取消）'), 'ok'); })
-					.catch(function(err) { btn.disabled = false; toast((en ? 'Block domain failed: ' : '屏蔽域名失败: ') + (err.message || ''), 'danger'); });
+				zrpc.callDomainAdd(domName).then(function() {
+					toast(en ? ('Blocked domain ' + domName) : ('已屏蔽域名 ' + domName), 'ok', {
+						actionLabel: en ? 'Undo' : '撤销',
+						onAction: function() {
+							return zrpc.callDomainDel(domName).then(function() {
+								btn.disabled = false;
+								toast(en ? ('Unblocked ' + domName) : ('已撤销屏蔽 ' + domName), 'ok');
+								self.refreshDnsRadar(true);
+							}).catch(function(err) {
+								btn.disabled = false;
+								toast((en ? 'Undo unblock failed: ' : '撤销屏蔽失败: ') + ((err && err.message) || ''), 'danger');
+							});
+						}
+					});
+					self.refreshDnsRadar(true);
+				}).catch(function(err) { btn.disabled = false; toast((en ? 'Block domain failed: ' : '屏蔽域名失败: ') + (err.message || ''), 'danger'); });
 			});
 		});
 		box.querySelectorAll('[data-lf-blockip]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
 				var f = flows[Number(btn.getAttribute('data-lf-blockip'))]; if (!f || !f.dst_ip) return;
+				var dstIp = f.dst_ip;
 				btn.disabled = true;
-				zrpc.callIpAdd(f.dst_ip, 'liveflow:' + (f.domain || f.dst_ip), 'manual', '1', '').then(function() { toast(en ? ('Blocked IP ' + f.dst_ip + ' (undo in Settings → Guard)') : ('已封禁 IP ' + f.dst_ip + '（可在 设置 → 防护 中解封）'), 'ok'); })
-					.catch(function(err) { btn.disabled = false; toast((en ? 'Block IP failed: ' : '封禁 IP 失败: ') + (err.message || ''), 'danger'); });
+				zrpc.callIpAdd(dstIp, 'liveflow:' + (f.domain || dstIp), 'manual', '1', '').then(function() {
+					toast(en ? ('Blocked IP ' + dstIp) : ('已封禁 IP ' + dstIp), 'ok', {
+						actionLabel: en ? 'Undo' : '撤销',
+						onAction: function() {
+							return zrpc.callIpDel(dstIp).then(function() {
+								btn.disabled = false;
+								toast(en ? ('Unblocked IP ' + dstIp) : ('已撤销封禁 ' + dstIp), 'ok');
+							}).catch(function(err) {
+								btn.disabled = false;
+								toast((en ? 'Undo unblock IP failed: ' : '撤销封禁失败: ') + ((err && err.message) || ''), 'danger');
+							});
+						}
+					});
+				}).catch(function(err) { btn.disabled = false; toast((en ? 'Block IP failed: ' : '封禁 IP 失败: ') + (err.message || ''), 'danger'); });
 			});
 		});
 	},
@@ -1382,8 +1412,12 @@ return baseclass.extend({
 
 	closeGroupSchedMenu: function() {
 		if (this._schedMenuCleanup) { this._schedMenuCleanup(); this._schedMenuCleanup = null; }
-		if (this._schedMenuEl && this._schedMenuEl.parentNode) this._schedMenuEl.parentNode.removeChild(this._schedMenuEl);
+		var m = this._schedMenuEl;
 		this._schedMenuEl = null; this._schedMenuGid = null;
+		if (m && m.parentNode) {
+			m.classList.remove('is-open');
+			setTimeout(function() { if (m.parentNode) m.parentNode.removeChild(m); }, 160);
+		}
 	},
 
 	openGroupSchedMenu: function(btn, groupObj) {
@@ -1408,10 +1442,11 @@ return baseclass.extend({
 		var positionMenu = function() {
 			var anchor = findTriggerBtn(); if (!anchor || !menu.isConnected) return;
 			var rect = anchor.getBoundingClientRect(), pad = 8, gap = 6, vw = window.innerWidth || document.documentElement.clientWidth || 1024, vh = window.innerHeight || document.documentElement.clientHeight || 768;
-			var mw = menu.offsetWidth || 240, mh = menu.offsetHeight || 160, top = rect.bottom + gap;
-			if (top + mh > vh - pad && rect.top - mh - gap >= pad) top = rect.top - mh - gap;
+			var mw = menu.offsetWidth || 240, mh = menu.offsetHeight || 160, top = rect.bottom + gap, flipped = false;
+			if (top + mh > vh - pad && rect.top - mh - gap >= pad) { top = rect.top - mh - gap; flipped = true; }
 			menu.style.left = Math.round(Math.max(pad, Math.min(vw - mw - pad, rect.left))) + 'px';
 			menu.style.top = Math.round(Math.max(pad, Math.min(vh - mh - pad, top))) + 'px';
+			menu.style.setProperty('--zora-pop-origin', (flipped ? 'bottom' : 'top') + ' left');
 		};
 		var renderMenu = function(isLoading) {
 			var savedScroll = menu.scrollTop || 0, profiles = Array.isArray(self._schedProfiles) ? self._schedProfiles : [];
@@ -1462,6 +1497,7 @@ return baseclass.extend({
 				var liveBtn = findTriggerBtn(); if (liveBtn) liveBtn.setAttribute('aria-expanded', 'true');
 			});
 		} else { renderMenu(false); positionMenu(); }
+		void menu.offsetWidth; menu.classList.add('is-open');
 
 		var onDocClick = function(ev) {
 			if (!menu.isConnected || menu.contains(ev.target)) return;
@@ -1980,7 +2016,8 @@ return baseclass.extend({
 		var sitesSection = '<div class="zora-sp-sites-sec">' +
 			'<div class="zora-sp-sec-head"><span>' + esc(en ? '8-Site Connectivity (Click tile to re-probe)' : '8 站点实时连通性（点击单格重测）') + '</span><button type="button" class="micro-pill" data-sp-reprobe-sites="1">' + esc(en ? 'Probe All' : '全部重测') + '</button></div>' +
 			'<div class="zora-wp-sites is-drawer">' + WP_SITES.map(function(s) {
-				return '<button type="button" class="zora-wp-site" id="zora-sp-site-' + s.id + '" data-wp-site="' + s.id + '" title="' + esc(self.siteTileTitle(s, en)) + '">' + self.buildSiteTileInner(s, en) + '</button>';
+				var tip = self.siteTileTip(s, en);
+				return '<button type="button" class="zora-wp-site" id="zora-sp-site-' + s.id + '" data-wp-site="' + s.id + '" data-tip="' + esc(tip.main) + '" data-tip-sub="' + esc(tip.sub) + '" aria-label="' + esc(tip.main + ' · ' + tip.sub) + '">' + self.buildSiteTileInner(s, en) + '</button>';
 			}).join('') + '</div></div>';
 
 		body.innerHTML =
