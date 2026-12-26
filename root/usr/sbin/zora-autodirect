@@ -21,7 +21,9 @@ FINAL_SEEN=/etc/zora/final_seen.json
 SECRET_FILE=/etc/zora/honk_secret.txt
 PRI_FILE=/etc/zora/autodirect-priority.txt
 API=http://127.0.0.1:9527
-GROUP=AutoDirect
+SOURCE_GROUP=Final
+TARGET_GROUP=AutoDirect
+GROUP=$TARGET_GROUP
 LOCK=/var/run/zora-autodirect.lock
 
 # defaults (overridable from $CFG)
@@ -86,7 +88,7 @@ load_cfg() {
 	[ -f "$CFG" ] || {
 		mkdir -p /etc/zora
 		cat > "$CFG" <<'EOF'
-{"enabled":true,"max_new":40,"retest_max":10,"retry_days":7,"tls_max":5,"probe_timeout":12,"exclude":["sffyn.com"]}
+{"enabled":true,"source_group":"Final","target_group":"AutoDirect","max_new":40,"retest_max":10,"retry_days":7,"tls_max":5,"probe_timeout":12,"exclude":["sffyn.com"]}
 EOF
 	}
 	MAX_NEW=$(cfg_get max_new "$MAX_NEW")
@@ -95,6 +97,9 @@ EOF
 	TLS_MAX=$(cfg_get tls_max "$TLS_MAX")
 	PROBE_TIMEOUT=$(cfg_get probe_timeout "$PROBE_TIMEOUT")
 	SRC_ID=$(cfg_get source_id "$SRC_ID")
+	SOURCE_GROUP=$(cfg_get source_group "$SOURCE_GROUP")
+	TARGET_GROUP=$(cfg_get target_group "$TARGET_GROUP")
+	GROUP=$TARGET_GROUP
 }
 
 enabled() {
@@ -117,7 +122,7 @@ api() { curl -s --max-time 20 -H "Authorization: Bearer $SECRET" "$@"; }
 
 discover_source_id() {
 	local id
-	id=$(api "$API/api/v1/config" | jq -r '.sources[0].id // empty' 2>/dev/null)
+	id=$(api "$API/api/v1/config" | jq -r '([.sources[] | select(.kind=="main")][0] // .sources[0]).id // empty' 2>/dev/null)
 	[ -n "$id" ] || return 1
 	SRC_ID=$id
 }
@@ -153,7 +158,13 @@ put_source() { # $1=text file with the new full source. Validates first using re
 	out=$(api -D "$WORK/put_h.txt" -X PUT -H 'Content-Type: application/json' -H "If-Match: $ETAG" \
 		--data @"$WORK/body.json" "$API/api/v1/config/sources/$SRC_ID")
 	op=$(echo "$out" | jq -r '.operation_id // empty' 2>/dev/null)
-	[ -n "$op" ] || { log "ERROR PUT rejected (etag=$ETAG): $(echo "$out" | head -c 200)"; return 1; }
+	if [ -z "$op" ]; then
+		case "$out" in
+			*listener_secret_source*) log "ERROR PUT rejected: honk 主配置包含 listener secret,API 拒绝整源写入。请把 secret 拆到 include 文件(如 inc/auth.dae)后重试" ;;
+			*) log "ERROR PUT rejected (etag=$ETAG): $(echo "$out" | head -c 200)" ;;
+		esac
+		return 1
+	fi
 	local new_etag
 	new_etag=$(sed -n 's/^[Ee]tag:[[:space:]]*//p' "$WORK/put_h.txt" | tr -d '\r' | head -1)
 	local i=0
@@ -189,31 +200,30 @@ restore_source() {
 
 refresh_groups() { api "$API/api/v1/groups" > "$WORK/groups.json"; }
 
-sel_name() {
-	local gid sel
-	gid=$(jq -r --arg n "$1" '.[] | select(.name==$n) | .id' "$WORK/groups.json" 2>/dev/null | head -1)
-	[ -n "$gid" ] || { echo ""; return; }
-	sel=$(jq -r --arg n "$1" '.[] | select(.name==$n) | .selection.tcp_member_id // empty' "$WORK/groups.json" 2>/dev/null | head -1)
-	[ -n "$sel" ] || { echo ""; return; }
-	api "$API/api/v1/groups/$gid" | jq -r --arg s "$sel" \
-		'.members[] | select(.id==$s) | .name' 2>/dev/null | head -1
+# Snapshot every group's selection (name + tcp/udp member id). The patrol
+# never names groups it does not own: whatever was selected before a write
+# must still be selected after the reload, or we roll back.
+snapshot_selections() { # $1=output file
+	refresh_groups || return 1
+	jq -r 'sort_by(.name)[] | "\(.name)\t\(.selection.tcp_member_id // "-")\t\(.selection.udp_member_id // "-")"' \
+		"$WORK/groups.json" > "$1" 2>/dev/null && [ -s "$1" ]
 }
 
-guard_ok() {
+group_exists() {
 	refresh_groups || return 1
-	[ "$(sel_name fixed)" = "acck_tyo" ] || return 1
-	[ "$(sel_name AI)" = "fixed" ] || return 1
-	[ "$(sel_name Google)" = "fixed" ] || return 1
-	[ "$(sel_name Final)" = "auto" ] || return 1
-	[ "$(sel_name "$GROUP")" = "direct" ] || return 1
-	return 0
+	jq -e --arg n "$1" 'any(.[]; .name==$n)' "$WORK/groups.json" >/dev/null 2>&1
 }
 
 guard_or_abort() {
-	if ! guard_ok; then
-		log "ERROR selection guard failed at $1: fixed=$(sel_name fixed) AI=$(sel_name AI) Google=$(sel_name Google) Final=$(sel_name Final) $GROUP=$(sel_name "$GROUP")"
-		restore_source
-		exit 4
+	local now="$WORK/sel-now.txt"
+	if ! snapshot_selections "$now"; then
+		log "ERROR cannot snapshot group selections at $1"
+		restore_source; exit 4
+	fi
+	if ! cmp -s "$WORK/sel-before.txt" "$now"; then
+		log "ERROR group selections drifted at $1 — rolling back:"
+		diff "$WORK/sel-before.txt" "$now" 2>/dev/null | head -20 | while IFS= read -r l; do log "  drift: $l"; done
+		restore_source; exit 4
 	fi
 }
 
@@ -358,10 +368,7 @@ excluded() {
 }
 
 build_exclusions() {
-	EXCL_SUFFIXES="ofchar.online lan local home.arpa hcaptcha.com awswaf.com
-gateway996.com venice.ai kilo.ai idsequoia.ai panxo.ai panxo-sys.com
-panxostack.com qoder.sh zenmux.ai 209422.xyz shayuapi.com lziapi.com
-zuidapic.com lbapiby.com"
+	EXCL_SUFFIXES="lan local home.arpa"
 	local x
 	for x in $(jq -r '(.exclude // [])[]' "$CFG" 2>/dev/null); do
 		EXCL_SUFFIXES="$EXCL_SUFFIXES $x"
@@ -428,7 +435,7 @@ collect_candidates() {
 	local outcfg=$WORK/candidates-config.tsv outfl=$WORK/candidates-flows.tsv
 	: > "$outcfg"; : > "$outfl"
 	local out=$outcfg
-	grep -- '-> Final' "$WORK/src-cur.txt" | while IFS= read -r line; do
+	grep -- "-> $SOURCE_GROUP" "$WORK/src-cur.txt" | while IFS= read -r line; do
 		case "$line" in *geosite*|*dport*) continue ;; esac
 		for v in $(echo "$line" | grep -o 'suffix: [^,)]*' | sed 's/suffix: //'); do
 			valid_domain "$v" && ! is_ps_domain "$v" && echo "suffix	$v	domain(suffix: $v)	config"
@@ -473,6 +480,35 @@ collect_candidates() {
 	else
 		cat "$outcfg" "$outfl" > "$WORK/candidates.tsv"
 	fi
+}
+
+# ---- run result / failure visibility ---------------------------------------
+# last_run in the state file drives the UI red dot and summary; consecutive
+# failures (>=2) also fire the existing notify channels via zora.core.
+record_result() { # $1=status ok|no_candidates|failed  $2=error  $3=added $4=dropped $5=tested
+	local st=$1 err=$2
+	[ -f "$STATE" ] || echo '{"members":{},"rejected":{}}' > "$STATE"
+	jq -e . "$STATE" >/dev/null 2>&1 || echo '{"members":{},"rejected":{}}' > "$STATE"
+	local prev
+	prev=$(jq -r '.last_run.consecutive_failures // 0' "$STATE" 2>/dev/null || echo 0)
+	local consec=0
+	[ "$st" = "failed" ] && consec=$((prev + 1))
+	jq --arg st "$st" --arg err "$err" --argjson t "$(now_epoch)" \
+	   --argjson added "${3:-0}" --argjson dropped "${4:-0}" --argjson tested "${5:-0}" \
+	   --argjson consec "$consec" \
+	   '.last_run = {ts:$t, status:$st, error:$err, added:$added, dropped:$dropped,
+	                 tested:$tested, consecutive_failures:$consec}' \
+	   "$STATE" > "$WORK/state-result.json" 2>/dev/null \
+		&& mv "$WORK/state-result.json" "$STATE"
+	if [ "$consec" -ge 2 ]; then
+		ubus call zora.core autodirectfail "{\"failures\":\"$consec\",\"error\":$(printf '%s' "$err" | jq -Rs .)}" >/dev/null 2>&1 || true
+	fi
+}
+
+fail_run() { # $1=error $2=exit code
+	log "ERROR $1"
+	record_result failed "$1" 0 0 0
+	return "${2:-1}"
 }
 
 # ---- main run ----------------------------------------------------------------
@@ -550,13 +586,15 @@ run_batch() {
 	state_init
 	log "INFO run start (max_new=$MAX_NEW retry_days=$RETRY_DAYS tls_max=${TLS_MAX}s)"
 
-	refresh_groups || { log "ERROR honk API unreachable"; return 1; }
-	guard_ok || { log "ERROR selections already abnormal before run — not touching anything"; return 3; }
+	refresh_groups || { fail_run "honk API unreachable"; return 1; }
+	group_exists "$SOURCE_GROUP" || { fail_run "source group '$SOURCE_GROUP' not found in honk"; return 3; }
+	group_exists "$TARGET_GROUP" || { fail_run "target group '$TARGET_GROUP' not found in honk"; return 3; }
+	snapshot_selections "$WORK/sel-before.txt" || { fail_run "cannot snapshot group selections"; return 1; }
 
-	get_source "$WORK/src-cur.txt" || { log "ERROR cannot read honk source"; return 1; }
+	get_source "$WORK/src-cur.txt" || { fail_run "cannot read honk source (main source auto-discovery failed)"; return 1; }
 	cp "$WORK/src-cur.txt" "$WORK/src-orig.txt"
 
-	require_group || return 1
+	require_group || { fail_run "$TARGET_GROUP group or [autodirect] markers missing in honk source"; return 1; }
 	block_members "$WORK/src-cur.txt" "$WORK/block.txt"
 	log "INFO current members: $(grep -c . "$WORK/block.txt" 2>/dev/null || echo 0)"
 
@@ -698,6 +736,11 @@ run_batch() {
 	state_set --argjson t "$(now_epoch)" '.updated = $t'
 	state_commit
 	log "INFO run done: members kept=$kept dropped=$removed; candidates new=$tested suspects=$suspects added=$added failed=$failed convicted=$convicted deferred=$deferred"
+	if [ "$batchn" -eq 0 ] && [ "$removed" -eq 0 ]; then
+		record_result no_candidates "" 0 0 0
+	else
+		record_result ok "" "$added" "$removed" "$batchn"
+	fi
 	return 0
 }
 
@@ -708,7 +751,7 @@ do_migrate() {
 
 	state_init
 	refresh_groups || { log "ERROR honk API unreachable"; return 1; }
-	guard_ok || { log "ERROR selections already abnormal — not touching anything"; return 3; }
+	snapshot_selections "$WORK/sel-before.txt" || { log "ERROR cannot snapshot group selections"; return 1; }
 	get_source "$WORK/src-cur.txt" || { log "ERROR cannot read honk source"; return 1; }
 	cp "$WORK/src-cur.txt" "$WORK/src-orig.txt"
 	require_group || return 1

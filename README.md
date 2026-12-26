@@ -421,6 +421,9 @@ flowchart TB
   - `/usr/sbin/zora-watch`（`/etc/init.d/zora-watch` 托管）：`logread -f` 登录防爆破、1.00s 漂移补偿 `honkpoll`、10s `qosrefresh`、15s `wanpulsesample` & `presence`、55s `tick` 及 `zora-dnslearn` 看护。
   - `/usr/sbin/zora-dnslearn`：被动 DNS 解析守护进程（支持 24h 持久化与零高频闪存写入）。
   - `/usr/sbin/zora-autodirect`：夜间 Honk Final 兜底直连巡检脚本。
+    - 数据源组 / 目标组 / 排除名单 / 每晚最多新增 / 探测超时均在 Zora 设置页「AutoDirect 巡逻」卡片配置（组列表从 Honk API 动态拉取），脚本不写死任何组名；写入前快照全部组选择，reload 后漂移自动回滚。
+    - **前置条件**：巡逻通过 Honk API 整源写入规则，要求 Honk 主配置**不含 listener secret**——请把 `secret:` 拆到单独的 include 文件（如 `inc/auth.dae`，主配置末尾 `include 'inc/auth.dae'`），否则 API 返回 `listener_secret_source` 拒绝写入，巡逻会在界面红点与通知中报错。
+    - 连续失败 ≥2 晚走设置页已配置的通知渠道（`autodirect_fail` 事件，可在通知设置中开关），界面卡片同时红点 + 置顶汇总。
   - `/usr/sbin/zora-update`：脱离会话的 SHA-256 校验原子热更新器。
   - `/usr/libexec/zora-realip`：反代场景下 LuCI 真实客户端 IP 日志透传补丁。
   - `/www/cgi-bin/zora-upload`：需 LuCI 根会话令牌鉴权的规则/备份上传 CGI。

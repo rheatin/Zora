@@ -14975,3 +14975,10 @@ html[data-darkmode="true"] {
 		font-size: 16px;
 	}
 }
+
+/* AutoDirect patrol failure visibility */
+.zora-ad-fail-dot { display:inline-block; width:9px; height:9px; border-radius:50%; background:#e5484d; box-shadow:0 0 0 3px rgba(229,72,77,.18); flex-shrink:0; }
+.zora-ad-fail-dot[hidden] { display:none; }
+.zora-ad-fail-banner { display:flex; flex-direction:column; gap:2px; padding:10px 12px; margin-bottom:10px; border-radius:10px; background:rgba(229,72,77,.10); border:1px solid rgba(229,72,77,.35); color:var(--zora-text, inherit); font-size:13px; }
+.zora-ad-fail-banner .mono { font-size:12px; opacity:.85; word-break:break-all; }
+.zora-ad-ok-note { padding:8px 12px; margin-bottom:10px; border-radius:10px; background:rgba(48,164,108,.10); border:1px solid rgba(48,164,108,.30); font-size:13px; }

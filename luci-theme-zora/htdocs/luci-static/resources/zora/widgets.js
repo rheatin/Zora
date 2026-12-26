@@ -176,7 +176,8 @@ return baseclass.extend({
 				E('div', { 'class': 'card-head' }, [
 					E('div', { 'class': 'card-head-left' }, [
 						E('h2', { 'class': 'card-title' }, meta.title || zi18n.t('card.autodirect.title')),
-						E('span', { 'class': 'badge-pill', 'id': 'zora-ad-mode' }, zi18n.t('common.probing'))
+						E('span', { 'class': 'badge-pill', 'id': 'zora-ad-mode' }, zi18n.t('common.probing')),
+						E('span', { 'class': 'zora-ad-fail-dot', 'id': 'zora-ad-fail-dot', 'hidden': true, 'title': '' })
 					]),
 					E('div', { 'class': 'card-head-right' }, [
 						E('button', {
@@ -923,6 +924,16 @@ return baseclass.extend({
 			return;
 		}
 
+		var failDot = ov.byId('zora-ad-fail-dot');
+		if (failDot) {
+			var lr0 = d.last_run || {};
+			var failing = lr0.status === 'failed';
+			failDot.hidden = !failing;
+			failDot.title = failing
+				? ((en ? 'Patrol failed' : '巡逻没跑成') + (Number(lr0.consecutive_failures || 0) > 1 ? (' ×' + lr0.consecutive_failures) : '') + (lr0.error ? (': ' + lr0.error) : ''))
+				: '';
+		}
+
 		var candidates = Array.isArray(d.candidates) ? d.candidates : [];
 		var priorities = Array.isArray(d.priorities) ? d.priorities : [];
 		var lastRun = d.last_run || {};
@@ -945,6 +956,9 @@ return baseclass.extend({
 			d.run_hour != null ? d.run_hour : '',
 			writable ? 1 : 0,
 			lastRun.updated || 0,
+			lastRun.status || '',
+			lastRun.consecutive_failures || 0,
+			lastRun.error || '',
 			Number(lastRun.members_count || 0),
 			dryRunning ? 1 : 0,
 			dryTs,
@@ -963,6 +977,14 @@ return baseclass.extend({
 				: '';
 
 			var lastRunStr = lastRun.updated ? fmtTime(lastRun.updated) : (en ? 'Never' : '未运行');
+			var failN = Number(lastRun.consecutive_failures || 0);
+			var failBanner = (lastRun.status === 'failed')
+				? '<div class="zora-ad-fail-banner" role="alert"><strong>' +
+					esc(en ? ('Patrol failed' + (failN > 1 ? (' ' + failN + ' nights in a row') : '')) : ('巡逻没跑成' + (failN > 1 ? ('，已连续失败 ' + failN + ' 晚') : ''))) +
+					'</strong>' + (lastRun.error ? ('<span class="mono">' + esc(lastRun.error) + '</span>') : '') + '</div>'
+				: (lastRun.status === 'no_candidates'
+					? '<div class="zora-ad-ok-note">' + esc(en ? 'Last patrol ran fine — no new candidates.' : '上次巡逻正常跑完，本轮无新候选。') + '</div>'
+					: '');
 			var summaryHtml =
 				'<div class="zora-ad-summary tabular">' +
 					'<div class="zora-ad-stat"><span class="zora-kpi-lbl">' + (en ? 'Pending' : '待审兜底') + '</span><strong style="white-space:nowrap;">' + candidates.length + '</strong></div>' +
@@ -1034,7 +1056,7 @@ return baseclass.extend({
 				'</div>'
 				: '';
 
-			return roBanner + summaryHtml + dryHtml + candHtml + priHtml;
+			return failBanner + roBanner + summaryHtml + dryHtml + candHtml + priHtml;
 		}, ['.zora-ad-dry-pre', '.zora-ad-pri-wrap']);
 
 		if (!patched) return;

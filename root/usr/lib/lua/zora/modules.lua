@@ -854,6 +854,53 @@ local function read_autodirect_cfg(sd)
 	return cfg, (cfg.enabled == true), hr
 end
 
+-- Full patrol config with defaults for fields older configs lack.
+local function autodirect_cfg_full(sd)
+	local cfg = read_autodirect_cfg(sd)
+	local function num(k, d, lo, hi)
+		local v = tonumber(cfg[k])
+		if not v then return d end
+		return math.max(lo, math.min(hi, math.floor(v)))
+	end
+	local exclude = {}
+	if type(cfg.exclude) == "table" then
+		for _, v in ipairs(cfg.exclude) do
+			if type(v) == "string" and v ~= "" then exclude[#exclude + 1] = v end
+		end
+	end
+	return {
+		enabled = cfg.enabled == true,
+		source_group = (type(cfg.source_group) == "string" and cfg.source_group ~= "") and cfg.source_group or "Final",
+		target_group = (type(cfg.target_group) == "string" and cfg.target_group ~= "") and cfg.target_group or "AutoDirect",
+		max_new = num("max_new", 40, 0, 500),
+		retest_max = num("retest_max", 10, 0, 200),
+		retry_days = num("retry_days", 7, 1, 90),
+		tls_max = num("tls_max", 5, 1, 60),
+		probe_timeout = num("probe_timeout", 12, 2, 120),
+		run_hour = num("run_hour", 2, 0, 23),
+		exclude = exclude,
+	}
+end
+
+-- Group names from the honk API for the settings dropdowns. Empty when
+-- honk is unreachable; the UI then falls back to free text.
+local function honk_group_names()
+	local secret = trim(read_all("/etc/zora/honk_secret.txt") or "")
+	if secret == "" then return {} end
+	local out = sys.exec("curl -s --max-time 3 -H " .. shq("Authorization: Bearer " .. secret)
+		.. " http://127.0.0.1:9527/api/v1/groups 2>/dev/null") or ""
+	local okd, groups = pcall(jsonc.parse, out)
+	if not okd or type(groups) ~= "table" then return {} end
+	local names = {}
+	for _, g in ipairs(groups) do
+		if type(g) == "table" and type(g.name) == "string" and g.name ~= "" then
+			names[#names + 1] = g.name
+		end
+	end
+	table.sort(names)
+	return names
+end
+
 local function read_autodirect_dry()
 	local dry_path = autodir_dry_path()
 	local st = fs.stat(dry_path)
@@ -946,6 +993,7 @@ local function build_autodirectview(caps)
 	local candidates = {}
 	for i = 1, math.min(40, #cand_arr) do candidates[i] = cand_arr[i] end
 
+	local last_run = type(ad_st.last_run) == "table" and ad_st.last_run or {}
 	local m_cnt, r_cnt = 0, 0
 	for _ in pairs(ad_st.members or {}) do m_cnt = m_cnt + 1 end
 	for _ in pairs(ad_st.rejected or {}) do r_cnt = r_cnt + 1 end
@@ -961,11 +1009,20 @@ local function build_autodirectview(caps)
 		dry_run = dry_info,
 		candidates = candidates,
 		priorities = pri_list,
+		config = autodirect_cfg_full(sd),
+		groups = honk_group_names(),
 		last_run = {
 			updated = tonumber(ad_st.updated) or 0,
 			members_count = m_cnt,
 			rejected_count = r_cnt,
 			log = log_tail,
+			ts = tonumber(last_run.ts) or 0,
+			status = tostring(last_run.status or ""),
+			error = tostring(last_run.error or ""),
+			added = tonumber(last_run.added) or 0,
+			dropped = tonumber(last_run.dropped) or 0,
+			tested = tonumber(last_run.tested) or 0,
+			consecutive_failures = tonumber(last_run.consecutive_failures) or 0,
 		},
 	})
 end
@@ -978,7 +1035,8 @@ function M.autodirectact(action, target)
 	action = tostring(action or "")
 	if action ~= "prioritize" and action ~= "unprioritize"
 		and action ~= "ignore" and action ~= "dry_run"
-		and action ~= "set_enabled" and action ~= "set_hour" then
+		and action ~= "set_enabled" and action ~= "set_hour"
+		and action ~= "set_config" then
 		return err("invalid action")
 	end
 
@@ -1029,6 +1087,57 @@ function M.autodirectact(action, target)
 		jsonm.unlock(lk)
 		if not saved then return err("cannot save autodirect config") end
 		return ok({ ok = true, action = "set_hour", run_hour = hr })
+	end
+
+	if action == "set_config" then
+		local okd, inc = pcall(jsonc.parse, tostring(target or ""))
+		if not okd or type(inc) ~= "table" then return err("invalid config json") end
+		local cpath = sd .. "/autodirect.json"
+		local lk = jsonm.lock(cpath, 5)
+		if not lk then return err("busy") end
+		local cfg = load_json_map(cpath, function() return {} end)
+		if type(cfg) ~= "table" then cfg = {} end
+		local function set_group(k)
+			local v = inc[k]
+			if v == nil then return true end
+			if type(v) ~= "string" or v == "" or #v > 64 or v:find("[%s%c]") then return false end
+			cfg[k] = v
+			return true
+		end
+		local function set_num(k, lo, hi)
+			local v = tonumber(inc[k])
+			if inc[k] == nil then return true end
+			if not v or v < lo or v > hi then return false end
+			cfg[k] = math.floor(v)
+			return true
+		end
+		local valid = set_group("source_group") and set_group("target_group")
+			and set_num("max_new", 0, 500) and set_num("retest_max", 0, 200)
+			and set_num("retry_days", 1, 90) and set_num("tls_max", 1, 60)
+			and set_num("probe_timeout", 2, 120) and set_num("run_hour", 0, 23)
+		if valid and inc.exclude ~= nil then
+			if type(inc.exclude) ~= "table" then
+				valid = false
+			else
+				local ex = {}
+				for _, v in ipairs(inc.exclude) do
+					if type(v) ~= "string" or not v:match("^[A-Za-z0-9][A-Za-z0-9.-]*$") then
+						valid = false
+						break
+					end
+					ex[#ex + 1] = v:lower()
+				end
+				if valid then cfg.exclude = ex end
+			end
+		end
+		if not valid then
+			jsonm.unlock(lk)
+			return err("invalid autodirect config value")
+		end
+		local saved = save_json_map(cpath, cfg)
+		jsonm.unlock(lk)
+		if not saved then return err("cannot save autodirect config") end
+		return ok({ action = "set_config", config = autodirect_cfg_full(sd) })
 	end
 
 	local caps = M.capabilities(false)

@@ -150,6 +150,7 @@ if arg[1] == "list" then
 		storagepolicyset = { payload = "" },
 		autodirectview   = {},
 		autodirectact    = { action = "", target = "" },
+		autodirectfail   = { failures = "", error = "" },
 		liveflows        = { limit = "", mode = "", ip = "" },
 		wanpulse         = {},
 		wanpulsesample   = {},
@@ -3458,7 +3459,7 @@ methods.wallpaperupload = sysm.wallpaper_upload
 ntfm = require "zora.notify"
 ntfm.setup({
 	notify_file = NOTIFY_FILE, notify_tmp = NOTIFY_TMP, state_dir = STATE_DIR,
-	events = { "auto_block", "new_device", "expire", "final_fallback", "dep_down", "dep_up", "daily_report", "sys_alert", "qos_alert" },
+	events = { "auto_block", "new_device", "expire", "final_fallback", "dep_down", "dep_up", "daily_report", "sys_alert", "qos_alert", "autodirect_fail" },
 	shq = function(v) return shq(v) end,
 })
 notify_event = function(e, t, b)
@@ -6437,8 +6438,14 @@ local HANDLERS = {
 	storagestatus      = { f = function() return IDX.modules.storagestatus() end, arrays = { "items", "files" } },
 	storageclean       = { f = function() return IDX.modules.storageclean(req.target, req.confirm) end, audit = "action" },
 	storagepolicyset   = { f = function() return IDX.modules.storagepolicyset(req.payload) end, audit = "action", redact = { payload = true } },
-	autodirectview     = { f = function() return IDX.modules.autodirectview() end, arrays = { "candidates", "priorities", "log" } },
+	autodirectview     = { f = function() return IDX.modules.autodirectview() end, arrays = { "candidates", "priorities", "log", "groups", "exclude" } },
 	autodirectact      = { f = function() return IDX.modules.autodirectact(req.action, req.target) end, audit = "action" },
+	autodirectfail     = { f = function()
+		local n = tonumber(req.failures) or 0
+		notify_event("autodirect_fail", "AutoDirect 巡逻连续失败 " .. n .. " 晚",
+			tostring(req.error or "") .. "（详见 AutoDirect 卡片与 /etc/zora/autodirect.log）")
+		return { success = true }
+	end },
 	liveflows          = { f = function() return IDX.modules.liveflows(req.limit, req.mode, req.ip) end, arrays = { "flows" } },
 	wanpulse           = { f = function() return IDX.modules.wanpulse() end, arrays = { "samples", "ip_changes" } },
 	wanpulsesample     = { f = function() return methods.wanpulsesample() end, audit = "daemon" },

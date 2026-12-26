@@ -148,7 +148,8 @@ function getNotifyEventLabels() {
 		dep_up:         L('依赖服务恢复', 'Service Recovered'),
 		daily_report:   L('每日流量日报', 'Daily Traffic Report'),
 		sys_alert:      L('内存 / OOM / CT 告警', 'Memory / OOM / CT Alert'),
-		qos_alert:      L('QoSmate 丢包异常', 'QoSmate Drop Alert')
+		qos_alert:      L('QoSmate 丢包异常', 'QoSmate Drop Alert'),
+		autodirect_fail: L('AutoDirect 巡逻连续失败', 'AutoDirect Patrol Failure')
 	};
 }
 
@@ -593,6 +594,43 @@ return baseclass.extend({
 			? zrpc.getWallpaperMode()
 			: (document.documentElement.getAttribute('data-zora-wallpaper') || 'solid');
 		var wpCaption = this.formatWallpaperMeta(this.wallpaperMeta);
+
+		var ad = q.autodirect || {};
+		var adCfg = ad.config || {};
+		var adGroups = Array.isArray(ad.groups) ? ad.groups : [];
+		var adGroupOpts = function(cur) {
+			var names = adGroups.slice();
+			if (cur && names.indexOf(cur) < 0) names.unshift(cur);
+			if (!names.length) return '<option value="' + esc(cur || '') + '">' + esc(cur || '') + '</option>';
+			return names.map(function(n) {
+				return '<option value="' + esc(n) + '"' + (n === cur ? ' selected' : '') + '>' + esc(n) + '</option>';
+			}).join('');
+		};
+		var adFail = (ad.last_run && ad.last_run.status === 'failed')
+			? '<div class="zora-ad-fail-banner" role="alert"><strong>' + esc(L('巡逻没跑成', 'Patrol failed')) +
+				(Number(ad.last_run.consecutive_failures || 0) > 1 ? esc(L('，已连续失败 ' + ad.last_run.consecutive_failures + ' 晚', ' ' + ad.last_run.consecutive_failures + ' nights in a row')) : '') +
+				'</strong>' + (ad.last_run.error ? '<span class="mono">' + esc(ad.last_run.error) + '</span>' : '') + '</div>'
+			: '';
+		var adCardHtml =
+			'<article class="bento-card zora-set-card">' +
+				'<div class="card-head"><div style="min-width:0;flex:1;">' +
+					'<h2 class="card-title">' + esc(L('AutoDirect 巡逻', 'AutoDirect Patrol')) + '</h2>' +
+					'<p class="zora-card-desc">' + esc(L('每晚实测兜底组域名能否直连，通过的晋升到目标组。组名从 Honk 动态读取，改名不用改代码。', 'Nightly direct-reachability patrol: domains from the source group that pass are promoted to the target group. Group names come from Honk.')) + '</p>' +
+				'</div></div>' +
+				'<div class="zora-set-stack">' + adFail +
+					'<div class="zora-form-grid-2">' +
+						'<label class="zora-field"><span>' + esc(L('数据源组（候选来源）', 'Source Group')) + '</span><select class="zora-select" id="zora-ad-src">' + adGroupOpts(adCfg.source_group || 'Final') + '</select></label>' +
+						'<label class="zora-field"><span>' + esc(L('目标组（晋升去向）', 'Target Group')) + '</span><select class="zora-select" id="zora-ad-tgt">' + adGroupOpts(adCfg.target_group || 'AutoDirect') + '</select></label>' +
+					'</div>' +
+					'<div class="zora-form-grid-3">' +
+						'<label class="zora-field"><span>' + esc(L('每晚最多新增', 'Max New / Night')) + '</span><input type="number" class="zora-input" id="zora-ad-maxnew" min="0" max="500" value="' + esc(adCfg.max_new != null ? adCfg.max_new : 40) + '"></label>' +
+						'<label class="zora-field"><span>' + esc(L('探测超时（秒）', 'Probe Timeout (s)')) + '</span><input type="number" class="zora-input" id="zora-ad-timeout" min="2" max="120" value="' + esc(adCfg.probe_timeout != null ? adCfg.probe_timeout : 12) + '"></label>' +
+						'<label class="zora-field"><span>' + esc(L('运行时刻（时）', 'Run Hour')) + '</span><input type="number" class="zora-input" id="zora-ad-hour" min="0" max="23" value="' + esc(adCfg.run_hour != null ? adCfg.run_hour : 2) + '"></label>' +
+					'</div>' +
+					'<label class="zora-field"><span>' + esc(L('排除名单（逗号分隔，永不晋升）', 'Exclude List (comma-separated)')) + '</span><input type="text" class="zora-input mono" id="zora-ad-exclude" value="' + esc((adCfg.exclude || []).join(', ')) + '" placeholder="example.com, foo.bar"></label>' +
+					'<div class="zora-btn-row"><button type="button" class="btn-tactile is-primary" id="zora-ad-save">' + esc(L('保存巡逻设置', 'Save Patrol Settings')) + '</button></div>' +
+				'</div>' +
+			'</article>';
 
 		this.bodyEl.innerHTML =
 			'<div class="zora-settings-grid">' +
@@ -2037,14 +2075,16 @@ return baseclass.extend({
 			safeCall(zrpc.callGameQosGet()),
 			safeCall(zrpc.callQosList()),
 			safeCall(zrpc.callAppList()),
-			safeCall(zrpc.callList('0'))
+			safeCall(zrpc.callList('0')),
+			safeCall(zrpc.callAutoDirectView())
 		]).then(function(res) {
 			if (self.section !== 'qos') return;
 			self.qosData = {
 				game: res[0] || {},
 				rules: (res[1] && res[1].rules) || [],
 				apps: (res[2] && res[2].apps) || [],
-				devices: (res[3] && res[3].devices) || []
+				devices: (res[3] && res[3].devices) || [],
+				autodirect: res[4] || {}
 			};
 			self.paintQos();
 		});
@@ -2147,6 +2187,7 @@ return baseclass.extend({
 					'</div>' +
 				'</article>' +
 
+				adCardHtml +
 				'<article class="bento-card zora-set-card">' +
 					'<div class="card-head"><div><h2 class="card-title">' + esc(L('DSCP 规则', 'DSCP Rules')) + '</h2><p class="zora-card-desc">' + esc(L('DSCP 仅对直连流量有效；Honk TPROXY 代理流量会以新 skb 重建', 'DSCP applies to direct traffic only; Honk TPROXY opens a fresh outbound skb')) + '</p></div></div>' +
 					'<div class="zora-set-stack">' +
@@ -2577,6 +2618,29 @@ return baseclass.extend({
 					self.renderQos();
 				}).catch(function(e) {
 					gSave.disabled = false;
+					toast(e.message || L('保存失败', 'Save failed'), 'danger');
+				});
+			});
+		}
+
+		var adSave = document.getElementById('zora-ad-save');
+		if (adSave) {
+			adSave.addEventListener('click', function() {
+				var cfg = {
+					source_group: document.getElementById('zora-ad-src').value,
+					target_group: document.getElementById('zora-ad-tgt').value,
+					max_new: Number(document.getElementById('zora-ad-maxnew').value),
+					probe_timeout: Number(document.getElementById('zora-ad-timeout').value),
+					run_hour: Number(document.getElementById('zora-ad-hour').value),
+					exclude: document.getElementById('zora-ad-exclude').value.split(/[\s,]+/).filter(Boolean)
+				};
+				adSave.disabled = true;
+				zrpc.callAutoDirectAct('set_config', JSON.stringify(cfg)).then(function(res) {
+					if (res && res.success === false) throw new Error(res.error || L('保存失败', 'Save failed'));
+					toast(L('已保存巡逻设置', 'Patrol settings saved'), 'ok');
+					self.renderQos();
+				}).catch(function(e) {
+					adSave.disabled = false;
 					toast(e.message || L('保存失败', 'Save failed'), 'danger');
 				});
 			});
