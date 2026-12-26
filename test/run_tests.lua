@@ -3034,6 +3034,92 @@ with_tmpdir(function(dir)
 		and #epn.endpoints == 1 and epn.endpoints[1].key == "foo.example.com" and epn.total_bytes == 12000
 		and #epo.endpoints == 1 and epo.endpoints[1].key == "keep.other.net" and epo.total_bytes == 4000
 		and vba.MyApp.bytes == 12000 and vba["未识别"].bytes == 4000)
+
+	-- 25.6 Daily Traffic Report name resolution, dailyreporttest fallback & alertcfgget last_report_day
+	local drd = dir .. "/daily_report"; os.execute("mkdir -p " .. drd .. " 2>/dev/null")
+	local t_dr = mk_ts(2026, 7, 10, 9, 0, 0)
+	local dr_yday, dr_today = os.date("%Y-%m-%d", t_dr - 86400), os.date("%Y-%m-%d", t_dr)
+	jsonm.save(drd .. "/names.json", {
+		["aa:bb:cc:dd:ee:01"] = "LivingRoom-NAS",
+		["aa:bb:cc:dd:ee:02"] = "Offline-MacBook",
+	})
+	jsonm.save(drd .. "/known_devices.json", {
+		["aa:bb:cc:dd:ee:02"] = { ip = "192.168.1.22", host = "macbook-known" },
+		["aa:bb:cc:dd:ee:03"] = { last_ip = "192.168.1.23", host = "printer-known" },
+	})
+	jsonm.save(drd .. "/alert_cfg.json", { report_hour = 8, report_top = 5 })
+	jsonm.save(drd .. "/alert_state.json", { last_report_day = dr_yday })
+	jsonm.save(drd .. "/traffic_history.json", {
+		days = {
+			[dr_yday] = {
+				du = 1000, dd = 3000, pu = 2000, pd = 4000, wrx = 7000, wtx = 3000,
+				dev = {
+					["192.168.1.21"] = { 500, 1500, 1000, 2000 }, -- 5000: online, empty host "", custom name wins
+					["192.168.1.22"] = { 200, 800, 500, 1000 },  -- 2500: offline, in known + names -> custom name wins
+					["192.168.1.23"] = { 100, 400, 300, 500 },   -- 1300: offline, in known only -> known.host wins
+					["192.168.1.24"] = { 100, 200, 100, 300 },   -- 700: online, host="" & name="" -> vendor wins
+					["192.168.1.25"] = { 100, 100, 100, 200 },   -- 500: unknown -> ip fallback
+				},
+			},
+		},
+		hours = {},
+	})
+	local sent_log = {}
+	trm.setup(make_mock_deps(drd, {
+		HIST_TMP = drd .. "/hist_tmp_absent.json",
+		ALERT_CFG = drd .. "/alert_cfg.json",
+		ALERT_STATE = drd .. "/alert_state.json",
+		now_fn = function() return t_dr end,
+		collect_devices_lite = function()
+			return {
+				{ ip = "192.168.1.21", mac = "aa:bb:cc:dd:ee:01", name = "IgnoredName", host = "", vendor = "Synology" },
+				{ ip = "192.168.1.24", mac = "aa:bb:cc:dd:ee:04", name = "", host = "", vendor = "Apple Inc." },
+			}
+		end,
+		notify_event = function(ev, title, body)
+			sent_log[#sent_log + 1] = { ev = ev, title = title, body = body }
+			return 2
+		end,
+	}))
+	local ac_res = trm.alertcfgget()
+	check("traffic.alertcfgget returns last_report_day alongside config",
+		ac_res and ac_res.success and ac_res.last_report_day == dr_yday and ac_res.config and ac_res.config.report_top == 5)
+	local dr_title, dr_body, dr_meta = trm.build_daily_report(dr_yday, 5)
+	check("traffic.build_daily_report resolves names.json > dv.name > dv.host > known.host > vendor > ip without empty-string bug",
+		dr_title == ("每日流量日报 (" .. dr_yday .. ")")
+		and dr_meta and #dr_meta.top == 5
+		and dr_meta.top[1].name == "LivingRoom-NAS"
+		and dr_meta.top[2].name == "Offline-MacBook"
+		and dr_meta.top[3].name == "printer-known"
+		and dr_meta.top[4].name == "Apple Inc."
+		and dr_meta.top[5].name == "192.168.1.25"
+		and dr_body:find("#1 LivingRoom-NAS (192.168.1.21):", 1, true) ~= nil
+		and dr_body:find("#4 Apple Inc. (192.168.1.24):", 1, true) ~= nil)
+	local dr_test = trm.dailyreporttest()
+	check("traffic.dailyreporttest sends yesterday report and returns sent count, title, body, day",
+		dr_test and dr_test.success and dr_test.sent == 2 and dr_test.day == dr_yday and dr_test.preview == false
+		and #sent_log == 1 and sent_log[1].ev == "daily_report" and sent_log[1].title == dr_title)
+	-- Fallback to today preview when yesterday has no traffic
+	jsonm.save(drd .. "/traffic_history.json", {
+		days = {
+			[dr_today] = { du = 500, dd = 1500, pu = 0, pd = 0, wrx = 1500, wtx = 500, dev = { ["192.168.1.21"] = { 500, 1500, 0, 0 } } },
+		},
+		hours = {},
+	})
+	trm.setup(make_mock_deps(drd, {
+		HIST_TMP = drd .. "/hist_tmp_absent.json",
+		ALERT_CFG = drd .. "/alert_cfg.json",
+		ALERT_STATE = drd .. "/alert_state.json",
+		now_fn = function() return t_dr end,
+		collect_devices_lite = function() return { { ip = "192.168.1.21", mac = "aa:bb:cc:dd:ee:01", host = "" } } end,
+		notify_event = function() return 0 end,
+	}))
+	local dr_fb = trm.dailyreporttest()
+	check("traffic.dailyreporttest falls back to today preview when yesterday is empty and succeeds even if sent=0",
+		dr_fb and dr_fb.success and dr_fb.sent == 0 and dr_fb.day == dr_today and dr_fb.preview == true
+		and dr_fb.title:find("今日实时预览", 1, true) ~= nil
+		and dr_fb.body:find("LivingRoom-NAS", 1, true) ~= nil
+		and acl_has("write", "dailyreporttest"))
 end)
 
 print(string.format("\n%d passed, %d failed", pass, fail))
