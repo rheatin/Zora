@@ -2276,6 +2276,7 @@ return baseclass.extend({
 				update: (self.sysData && self.sysData.update) || { current: self.currentVersion || '3.8.1' },
 				notify: res[0] || {},
 				alertCfg: (res[1] && res[1].config) || {},
+				lastReportDay: (res[1] && res[1].last_report_day) || '',
 				selfcheck: res[2] || {},
 				storage: res[3] || null,
 				autodirect: res[4] || null,
@@ -2486,6 +2487,7 @@ return baseclass.extend({
 		var evNames = n.event_names || [];
 		var evMap = n.events || {};
 		var ac = s.alertCfg || {};
+		var lastReportDay = s.lastReportDay || '';
 		var sc = s.selfcheck || {};
 		var checks = sc.checks || [];
 		var checkNames = getCheckNames();
@@ -2664,8 +2666,12 @@ return baseclass.extend({
 							'<div class="zora-divider"></div>' +
 							'<div>' +
 								'<div class="zora-field-label">' + esc(L('日报与告警阈值', 'Report & Alert Thresholds')) + '</div>' +
+								'<p class="zora-muted-note" style="margin:2px 0 8px;">' +
+									esc(L('每天在设定整点推送「昨日完整 24 小时」流量汇总 · 上次已发: ', 'Sends yesterday\u2019s full 24h traffic digest at the configured hour · Last sent: ')) +
+									'<span class="mono">' + esc(lastReportDay || L('暂无', 'None')) + '</span>' +
+								'</p>' +
 								'<div class="zora-form-grid-3">' +
-									'<label class="zora-field"><span>' + esc(L('日报小时 (0-23)', 'Report Hour (0-23)')) + '</span><input type="number" class="zora-input" id="zora-ac-hour" min="0" max="23" value="' + esc(ac.report_hour !== undefined ? ac.report_hour : 8) + '"></label>' +
+									'<label class="zora-field"><span>' + esc(L('日报整点 (次日 0-23 时)', 'Daily Digest Hour (Next Day 0-23)')) + '</span><input type="number" class="zora-input" id="zora-ac-hour" min="0" max="23" value="' + esc(ac.report_hour !== undefined ? ac.report_hour : 8) + '"></label>' +
 									'<label class="zora-field"><span>' + esc(L('日报 Top 终端', 'Top Clients')) + '</span><input type="number" class="zora-input" id="zora-ac-top" min="1" max="10" value="' + esc(ac.report_top !== undefined ? ac.report_top : 3) + '"></label>' +
 									'<label class="zora-field"><span>' + esc(L('CT 阈值 (%)', 'Conntrack (%)')) + '</span><input type="number" class="zora-input" id="zora-ac-ct" min="20" max="99" value="' + esc(ac.ct_pct !== undefined ? ac.ct_pct : 80) + '"></label>' +
 									'<label class="zora-field"><span>' + esc(L('可用内存 (MB)', 'Min Free Mem (MB)')) + '</span><input type="number" class="zora-input" id="zora-ac-mem" min="32" max="1500" value="' + esc(ac.mem_avail_mb !== undefined ? ac.mem_avail_mb : 200) + '"></label>' +
@@ -2674,6 +2680,7 @@ return baseclass.extend({
 								'</div>' +
 								'<div class="zora-btn-row" style="margin-top:12px;">' +
 									'<button type="button" class="btn-tactile is-primary" id="zora-ac-save">' + esc(L('保存告警配置', 'Save Alerts & Thresholds')) + '</button>' +
+									'<button type="button" class="btn-tactile" id="zora-ac-test-report">' + esc(L('立即试发昨日日报', 'Send Test Digest')) + '</button>' +
 								'</div>' +
 							'</div>' +
 						'</div>' +
@@ -3143,6 +3150,26 @@ return baseclass.extend({
 				}).catch(function(e) {
 					acSave.disabled = false;
 					toast(e.message || L('保存失败', 'Save failed'), 'danger');
+				});
+			});
+		}
+
+		var acTestReport = document.getElementById('zora-ac-test-report');
+		if (acTestReport) {
+			acTestReport.addEventListener('click', function() {
+				acTestReport.disabled = true;
+				zrpc.callDailyReportTest().then(function(res) {
+					var sent = Number(res && res.sent) || 0;
+					var label = (res && (res.title || res.day)) || '';
+					if (sent > 0) {
+						toast(L('已推送 ', 'Sent ') + label + L('（' + sent + ' 个渠道）', ' (' + sent + ' channel' + (sent === 1 ? '' : 's') + ')'), 'ok');
+					} else {
+						toast(L('已生成 ', 'Generated ') + label + L('，但未推送到任何渠道（请检查通知渠道或「每日流量日报」事件开关）', ', but 0 channels delivered (check enabled channels or Daily Report event toggle)'), 'warn');
+					}
+				}).catch(function(e) {
+					toast((e && e.message) || L('试发日报失败', 'Test digest failed'), 'danger');
+				}).then(function() {
+					acTestReport.disabled = false;
 				});
 			});
 		}
