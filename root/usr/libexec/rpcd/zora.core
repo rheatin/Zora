@@ -3746,6 +3746,7 @@ function methods.tick(now)
 	if IDX.traffic then pcall(IDX.traffic.flush, now) end
 	if IDX.presence and (not feat_t or feat_t.presence ~= false) then pcall(IDX.presence.sample, now) end
 	if domm.flush_hits then pcall(domm.flush_hits, now, false) end
+	if IDX.modules and IDX.modules.wanpulse_flush then pcall(IDX.modules.wanpulse_flush, now, false) end
 	if not feat_t or feat_t.game_qos ~= false or feat_t.appid ~= false then apply_bypass(now) end
 	return { success = true, running = true, expired = e.expired, schedule_changed = sc.changed, active = sc.active,
 		new_devices = nd, oui_lookups = oui, feed = ff, arp_events = arp, app_stats = apps, fingerprint = fp }
@@ -4301,7 +4302,7 @@ local HANDLERS = {
 	wgpeerips          = { f = function() return methods.wgpeerips(req.pubkey, req.allowed_ips) end, arrays = { "allowed_ips" }, audit = "action" },
 	wgrename           = { f = function() return methods.wgrename(req.pubkey, req.name) end, audit = "action" },
 	capabilities       = { f = function() return IDX.modules.capabilities(false) end },
-	modules_snapshot   = { f = function() return IDX.modules.modules_snapshot(req.wants) end, arrays = { "devices", "slots", "events", "addresses", "peers", "allowed_ips", "candidates", "priorities", "log", "schedules", "exclude", "egress_nodes", "egress_regions", "trusted_proxies", "attack_countries", "regions", "groups", "top_hosts", "nodes", "sample_hosts", "live_ring", "series", "daily", "samples", "ip_changes", "countries", "recent_blocks", "pending", "hits", "top_clients", "top_domains", "flows", "rules", "days", "bound_groups" } },
+	modules_snapshot   = { f = function() return IDX.modules.modules_snapshot(req.wants) end, arrays = { "devices", "slots", "events", "addresses", "peers", "allowed_ips", "candidates", "priorities", "log", "schedules", "exclude", "egress_nodes", "egress_regions", "trusted_proxies", "attack_countries", "regions", "groups", "top_hosts", "nodes", "sample_hosts", "live_ring", "series", "daily", "samples", "hourly", "ip_changes", "countries", "recent_blocks", "pending", "hits", "top_clients", "top_domains", "flows", "rules", "days", "bound_groups" } },
 	proxyledger        = { f = function() return IDX.modules.proxyledger(req.range, req.show_stale) end, arrays = { "groups", "nodes", "hosts", "top_hosts", "sample_hosts" } },
 	proxyledgerprune   = { f = function() return IDX.modules.proxyledgerprune(req.mode) end, audit = "action" },
 	proxybudgetset     = { f = function() return IDX.modules.proxybudgetset(req.payload) end, audit = "action", redact = { payload = true } },
@@ -4311,7 +4312,7 @@ local HANDLERS = {
 	autodirectview     = { f = function() return IDX.modules.autodirectview() end, arrays = { "candidates", "priorities", "log", "exclude" } },
 	autodirectact      = { f = function() return IDX.modules.autodirectact(req.action, req.target) end, arrays = { "exclude" }, audit = "action" },
 	liveflows          = { f = function() return IDX.modules.liveflows(req.limit, req.mode, req.ip) end, arrays = { "flows" } },
-	wanpulse           = { f = function() return IDX.modules.wanpulse() end, arrays = { "samples", "ip_changes" } },
+	wanpulse           = { f = function() return IDX.modules.wanpulse() end, arrays = { "samples", "hourly", "ip_changes" } },
 	wanpulsesample     = { f = function() return methods.wanpulsesample() end, audit = "daemon" },
 	ingressradar       = { f = function() return IDX.modules.ingressradar() end, arrays = { "countries", "recent_blocks", "pending" } },
 	dnsradar           = { f = function() return IDX.modules.dnsradar(req.range) end, arrays = { "hits", "top_clients", "top_domains", "series", "samples" } },

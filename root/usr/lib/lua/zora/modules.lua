@@ -13,9 +13,11 @@ local M, D = {}, {}
 local PATHS = {
 	CAPS_CACHE = "/tmp/zora-caps-cache.json", DNS_IPS = "/tmp/zora-dns-ips.json",
 	DNS_CLS_CACHE = "/tmp/zora-dns-cls-cache.json", WAN_PULSE = "/tmp/zora-wan-pulse.json",
+	WAN_PULSE_PERSIST = "/etc/zora/wan_pulse.json",
 	WAN_TARGET = "/tmp/zora-wan-target.json", LAN_CACHE = "/tmp/zora-lan.json",
 	AUTODIR_DRY = "/tmp/zora-autodirect-dry.log",
 }
+local WAN_PULSE_FLUSH_SEC, WAN_PULSE_MAX_SAMPLES = 900, 60
 
 -- Holds optional zora.util handle, internal helpers & per-request snapshot cache
 -- (keeps top-level locals well below Lua 5.1's 200-local limit).
@@ -948,7 +950,7 @@ function M.liveflows(limit, filter_mode, filter_ip) return build_liveflows(M.cap
 -- ---------- 5. Module #4: WAN Pulse & QoS Telemetry ----------
 
 function H.ubus_iface_status(name)
-	local raw = sys.exec("ubus call " .. shq("network.interface." .. name) .. " status 2>/dev/null") or ""
+	local raw = H.exec("ubus call " .. shq("network.interface." .. name) .. " status 2>/dev/null") or ""
 	if raw == "" then return nil end
 	local ok_, doc = pcall(jsonc.parse, raw)
 	return (ok_ and type(doc) == "table") and doc or nil
@@ -1012,12 +1014,12 @@ function H.discover_wan_gateway(wan_st)
 				and H.is_valid_nonloopback_ipv4(tostring(rt.nexthop or "")) then return tostring(rt.nexthop) end
 		end
 	end
-	local gw = (sys.exec("ip -4 route show default 2>/dev/null") or ""):match("default%s+via%s+(%d+%.%d+%.%d+%.%d+)")
+	local gw = (H.exec("ip -4 route show default 2>/dev/null") or ""):match("default%s+via%s+(%d+%.%d+%.%d+%.%d+)")
 	return (gw and H.is_valid_nonloopback_ipv4(gw)) and gw or nil
 end
 function H.ping_responds(ip)
 	return H.is_valid_nonloopback_ipv4(ip)
-		and (sys.exec("ping -c 1 -W 1 " .. shq(ip) .. " 2>/dev/null") or ""):match("time=([%d%.]+)") ~= nil
+		and (H.exec("ping -c 1 -W 1 " .. shq(ip) .. " 2>/dev/null") or ""):match("time=([%d%.]+)") ~= nil
 end
 function H.discover_wan_target(isp_dns, wan_st, now)
 	now = tonumber(now) or os.time()
@@ -1064,7 +1066,7 @@ function H.probe_local_dns_ms(seed, target_ip)
 end
 function H.read_q11_drops(wan_dev)
 	local in_11 = false
-	for line in (sys.exec("tc -s class show dev " .. shq(wan_dev) .. " 2>/dev/null") or ""):gmatch("[^\n]+") do
+	for line in (H.exec("tc -s class show dev " .. shq(wan_dev) .. " 2>/dev/null") or ""):gmatch("[^\n]+") do
 		if line:match("^class%s+hfsc%s+1:11%s+") then in_11 = true
 		elseif line:match("^class%s+") then in_11 = false
 		elseif in_11 then local dr = line:match("dropped%s+(%d+)"); if dr then return tonumber(dr) or 0 end end
@@ -1084,9 +1086,97 @@ function H.compute_pulse_stats(samples)
 	return (dcnt > 0 and (math.floor((dsum * 10 / dcnt) + 0.5) / 10) or 0), math.floor((losses * 1000 / #samples) + 0.5) / 10
 end
 function H.first_addr(list) return (type(list) == "table" and type(list[1]) == "table" and list[1].address) or "" end
+function H.round1(x) return math.floor((tonumber(x) or 0) * 10 + 0.5) / 10 end
+function H.wanpulse_tmp_path()
+	if type(D.WAN_PULSE_FILE) == "string" and D.WAN_PULSE_FILE ~= "" then return D.WAN_PULSE_FILE end
+	if type(D.TMP_DIR) == "string" and D.TMP_DIR ~= "" then return D.TMP_DIR .. "/zora-wan-pulse.json" end
+	return PATHS.WAN_PULSE
+end
+function H.wanpulse_persist_path()
+	if type(D.WAN_PULSE_PERSIST) == "string" and D.WAN_PULSE_PERSIST ~= "" then return D.WAN_PULSE_PERSIST end
+	if type(D.STATE_DIR) == "string" and D.STATE_DIR ~= "" then return D.STATE_DIR .. "/wan_pulse.json" end
+	return PATHS.WAN_PULSE_PERSIST
+end
+function H.wanpulse_keep_days(keep_days)
+	local d = tonumber(keep_days)
+	if not d then
+		local pol = jsonm.load_storage_policy(D.STATE_DIR)
+		d = tonumber(pol and pol.wan_pulse_days) or 7
+	end
+	d = math.floor(d + 0.5)
+	if d < 1 then d = 1 elseif d > 90 then d = 90 end
+	return d
+end
+local function is_nonempty_wanpulse(doc)
+	if type(doc) ~= "table" then return false end
+	if type(doc.samples) == "table" and #doc.samples > 0 then return true end
+	if type(doc.hourly) == "table" and #doc.hourly > 0 then return true end
+	if type(doc.ip_changes) == "table" and #doc.ip_changes > 0 then return true end
+	return tonumber(doc.ts) ~= nil
+end
+local function load_wanpulse_doc()
+	local doc = load_json_map(H.wanpulse_tmp_path(), nil_fn)
+	local empty = false
+	if not is_nonempty_wanpulse(doc) then
+		doc = load_json_map(H.wanpulse_persist_path(), nil_fn)
+		if not is_nonempty_wanpulse(doc) then
+			doc = { samples = {}, hourly = {}, ip_changes = {}, wan_ip = "", wan_ip6 = "", last_flush = 0, dirty = false }
+			empty = true
+		end
+	end
+	if type(doc.samples) ~= "table" then doc.samples = {} end
+	if type(doc.hourly) ~= "table" then doc.hourly = {} end
+	if type(doc.ip_changes) ~= "table" then doc.ip_changes = {} end
+	if doc.wan_ip == nil then doc.wan_ip = "" end
+	if doc.wan_ip6 == nil then doc.wan_ip6 = "" end
+	return doc, empty
+end
+local function prune_wanpulse_doc(doc, now, keep_days)
+	if type(doc) ~= "table" then return false end
+	now = tonumber(now) or (D.now_fn and D.now_fn()) or os.time()
+	local days = H.wanpulse_keep_days(keep_days)
+	local cutoff = now - days * 86400
+	local changed = false
+	if type(doc.hourly) ~= "table" then
+		doc.hourly = {}
+	else
+		local kept = {}
+		for _, b in ipairs(doc.hourly) do
+			local bts = type(b) == "table" and tonumber(b.ts) or nil
+			if bts and bts >= cutoff then kept[#kept + 1] = b else changed = true end
+		end
+		table.sort(kept, function(a, b) return (tonumber(a.ts) or 0) < (tonumber(b.ts) or 0) end)
+		local max_h = days * 24 + 2
+		if #kept > max_h then
+			changed = true
+			local trimmed = {}
+			for i = #kept - max_h + 1, #kept do trimmed[#trimmed + 1] = kept[i] end
+			kept = trimmed
+		end
+		doc.hourly = kept
+	end
+	if type(doc.ip_changes) ~= "table" then
+		doc.ip_changes = {}
+	else
+		local kept_ip = {}
+		for _, c in ipairs(doc.ip_changes) do
+			local cts = type(c) == "table" and tonumber(c.ts) or nil
+			if cts and cts >= cutoff then kept_ip[#kept_ip + 1] = c else changed = true end
+		end
+		if #kept_ip > 50 then
+			changed = true
+			local trimmed = {}
+			for i = #kept_ip - 50 + 1, #kept_ip do trimmed[#trimmed + 1] = kept_ip[i] end
+			kept_ip = trimmed
+		end
+		doc.ip_changes = kept_ip
+	end
+	return changed
+end
 
-function M.wanpulse_sample()
-	local now, caps = os.time(), M.capabilities(false)
+function M.wanpulse_sample(now)
+	now = tonumber(now) or (D.now_fn and D.now_fn()) or os.time()
+	local caps = M.capabilities(false)
 	local wan_st, wan6_st = H.ubus_iface_status("wan") or {}, H.ubus_iface_status("wan6")
 	local wan_dev = H.clean_dev(wan_st.l3_device) or H.clean_dev(wan_st.device) or H.detect_wan_dev()
 
@@ -1103,7 +1193,7 @@ function M.wanpulse_sample()
 
 	local isp_dns = M.discover_upstream_dns()
 	local wan_target, wan_target_label = H.discover_wan_target(isp_dns, wan_st, now)
-	local ping_ms = (sys.exec("ping -c 1 -W 2 " .. shq(wan_target) .. " 2>/dev/null") or ""):match("time=([%d%.]+)")
+	local ping_ms = (H.exec("ping -c 1 -W 2 " .. shq(wan_target) .. " 2>/dev/null") or ""):match("time=([%d%.]+)")
 	local cn_ms = ping_ms and (math.floor((tonumber(ping_ms) or 0) * 10 + 0.5) / 10) or nil
 	local proxy_ms, proxy_target = nil, ""
 	if caps.proxy_active then
@@ -1114,43 +1204,149 @@ function M.wanpulse_sample()
 		elseif type(psrc) == "table" and type(psrc.node) == "string" and psrc.node ~= "" then proxy_target = psrc.node end
 	end
 
-	local doc = load_json_map(PATHS.WAN_PULSE, function() return { samples = {}, ip_changes = {}, wan_ip = "", wan_ip6 = "" } end)
-	if type(doc.samples) ~= "table" then doc.samples = {} end
-	if type(doc.ip_changes) ~= "table" then doc.ip_changes = {} end
+	local doc = load_wanpulse_doc()
 	local function rec_ip(kind, old_ip, new_ip)
 		if new_ip == "" or new_ip == old_ip then return end
 		if old_ip ~= "" or #doc.ip_changes == 0 then
 			doc.ip_changes[#doc.ip_changes + 1] = { ts = now, kind = kind, old_ip = old_ip, new_ip = new_ip }
-			while #doc.ip_changes > 10 do table.remove(doc.ip_changes, 1) end
+			while #doc.ip_changes > 50 do table.remove(doc.ip_changes, 1) end
 		end
 	end
 	rec_ip("ipv4", tostring(doc.wan_ip or ""), wan_ip)
 	rec_ip("ipv6", tostring(doc.wan_ip6 or ""), wan_ip6)
 
+	local prev_q11 = (#doc.samples > 0 and tonumber(doc.samples[#doc.samples].q11_drops)) or tonumber(doc.last_q11_drops)
+	local dns_ms
+	if D.probe_dns_ms then dns_ms = D.probe_dns_ms(now, isp_dns)
+	else dns_ms = H.probe_local_dns_ms(now, isp_dns) end
 	local sample = {
-		ts = now, cn_ms = cn_ms, cn_loss = cn_ms and 0 or 1, dns_ms = H.probe_local_dns_ms(now, isp_dns),
+		ts = now, cn_ms = cn_ms, cn_loss = cn_ms and 0 or 1, dns_ms = dns_ms,
 		proxy_ms = proxy_ms, q11_drops = caps.qosmate and H.read_q11_drops(wan_dev) or nil,
 	}
 	doc.samples[#doc.samples + 1] = sample
-	while #doc.samples > 48 do table.remove(doc.samples, 1) end
+	while #doc.samples > WAN_PULSE_MAX_SAMPLES do table.remove(doc.samples, 1) end
 
+	-- Update compact hourly rollup bucket
+	local hkey, hts = os.date("%Y-%m-%d %H", now), math.floor(now / 3600) * 3600
+	local b = doc.hourly[#doc.hourly]
+	if not (type(b) == "table" and b.h == hkey) then
+		b = nil
+		for i = #doc.hourly, 1, -1 do
+			if type(doc.hourly[i]) == "table" and doc.hourly[i].h == hkey then b = doc.hourly[i]; break end
+		end
+		if not b then
+			b = { h = hkey, ts = hts, n = 0, cn_sum = 0, cn_n = 0, dns_sum = 0, dns_n = 0, proxy_sum = 0, proxy_n = 0, loss = 0, drops = 0 }
+			doc.hourly[#doc.hourly + 1] = b
+		end
+	end
+	b.n = (tonumber(b.n) or 0) + 1
+	local v_cn = tonumber(sample.cn_ms)
+	if v_cn and v_cn >= 0 then
+		b.cn_sum = math.floor(((tonumber(b.cn_sum) or 0) + v_cn) * 100 + 0.5) / 100
+		b.cn_n = (tonumber(b.cn_n) or 0) + 1
+		local prev_max = tonumber(b.cn_max)
+		if not prev_max or v_cn > prev_max then b.cn_max = H.round1(v_cn) end
+	end
+	local v_dns = tonumber(sample.dns_ms)
+	if v_dns and v_dns >= 0 then
+		b.dns_sum = math.floor(((tonumber(b.dns_sum) or 0) + v_dns) * 100 + 0.5) / 100
+		b.dns_n = (tonumber(b.dns_n) or 0) + 1
+	end
+	local v_prx = tonumber(sample.proxy_ms)
+	if v_prx and v_prx >= 0 then
+		b.proxy_sum = math.floor(((tonumber(b.proxy_sum) or 0) + v_prx) * 100 + 0.5) / 100
+		b.proxy_n = (tonumber(b.proxy_n) or 0) + 1
+	end
+	if (tonumber(sample.cn_loss) or 0) > 0 then
+		b.loss = (tonumber(b.loss) or 0) + (tonumber(sample.cn_loss) or 1)
+	end
+	local v_q11 = tonumber(sample.q11_drops)
+	if v_q11 and v_q11 >= 0 then
+		if prev_q11 ~= nil then
+			local dq = (v_q11 >= prev_q11) and (v_q11 - prev_q11) or v_q11
+			if dq > 0 then b.drops = (tonumber(b.drops) or 0) + dq end
+		end
+		doc.last_q11_drops = v_q11
+	end
+
+	prune_wanpulse_doc(doc, now)
+
+	-- Clone latest so luci.jsonc.stringify does not treat the shared reference with doc.samples[#] as a cycle (emitting null)
+	local latest = {}
+	for k, v in pairs(sample) do latest[k] = v end
 	local jitter_ms, loss_pct = H.compute_pulse_stats(doc.samples)
 	doc.ts, doc.wan_dev, doc.wan_up, doc.wan_uptime = now, wan_dev, (wan_st.up == true), tonumber(wan_st.uptime) or 0
 	doc.wan_ip, doc.wan_ip6, doc.wan_target, doc.wan_target_label = wan_ip, wan_ip6, wan_target, wan_target_label
-	doc.dns_target, doc.proxy_target, doc.jitter_ms, doc.loss_pct, doc.latest = isp_dns .. ":53", proxy_target, jitter_ms, loss_pct, sample
-	save_json_map(PATHS.WAN_PULSE, doc)
+	doc.dns_target, doc.proxy_target, doc.jitter_ms, doc.loss_pct, doc.latest = isp_dns .. ":53", proxy_target, jitter_ms, loss_pct, latest
+	doc.dirty = true
+	-- 900s dirty-gated flash checkpoint to avoid flash wear
+	if doc.dirty == true and (now - (tonumber(doc.last_flush) or 0)) >= WAN_PULSE_FLUSH_SEC then
+		local prev_flush = tonumber(doc.last_flush) or 0
+		doc.last_flush = now; doc.dirty = false
+		if save_json_map(H.wanpulse_persist_path(), doc) == false then
+			doc.dirty = true; doc.last_flush = prev_flush
+		end
+	end
+	save_json_map(H.wanpulse_tmp_path(), doc)
 	return doc
+end
+
+function M.wanpulse_flush(now, force)
+	now = tonumber(now) or (D.now_fn and D.now_fn()) or os.time()
+	local doc, is_empty = load_wanpulse_doc()
+	if is_empty then return { ok = true, flushed = false } end
+	if doc.dirty == true and (force == true or (now - (tonumber(doc.last_flush) or 0)) >= WAN_PULSE_FLUSH_SEC) then
+		local prev_flush = tonumber(doc.last_flush) or 0
+		doc.last_flush = now; doc.dirty = false
+		if save_json_map(H.wanpulse_persist_path(), doc) == false then
+			doc.dirty = true; doc.last_flush = prev_flush
+			return { ok = false, flushed = false }
+		end
+		save_json_map(H.wanpulse_tmp_path(), doc)
+		return { ok = true, flushed = true, last_flush = now }
+	end
+	return { ok = true, flushed = false }
 end
 
 local function build_wanpulse(caps)
 	if H.snap and H.snap.wan_pulse then return H.snap.wan_pulse end
-	local doc = H.cached_json(PATHS.WAN_PULSE, nil_fn)
-	if not doc or type(doc.samples) ~= "table" or #doc.samples == 0 then doc = M.wanpulse_sample() end
-	if not doc.wan_target or doc.wan_target == "" then doc.wan_target, doc.wan_target_label = "223.5.5.5", doc.wan_target_label or "Public" end
-	if not doc.dns_target or doc.dns_target == "" then doc.dns_target = M.discover_upstream_dns() .. ":53" end
-	if doc.proxy_target == nil then doc.proxy_target = "" end
-	doc.proxy_active, doc.proxy_label, doc.qosmate = caps.proxy_active and true or false, caps.proxy_label, caps.qosmate and true or false
-	local res = ok(doc)
+	local doc, is_empty = load_wanpulse_doc()
+	if is_empty then doc = M.wanpulse_sample() end
+	local pol = jsonm.load_storage_policy(D.STATE_DIR)
+	local hourly_out = {}
+	for _, b in ipairs(type(doc.hourly) == "table" and doc.hourly or {}) do
+		if type(b) == "table" then
+			local n = tonumber(b.n) or 0
+			local cn_n = tonumber(b.cn_n) or 0
+			local dns_n = tonumber(b.dns_n) or 0
+			local prx_n = tonumber(b.proxy_n) or 0
+			local loss = tonumber(b.loss) or 0
+			hourly_out[#hourly_out + 1] = {
+				ts = tonumber(b.ts) or 0,
+				h = tostring(b.h or ""),
+				n = n,
+				cn_ms = (cn_n > 0) and H.round1((tonumber(b.cn_sum) or 0) / cn_n) or nil,
+				cn_max = (cn_n > 0 and tonumber(b.cn_max)) and H.round1(tonumber(b.cn_max)) or nil,
+				dns_ms = (dns_n > 0) and H.round1((tonumber(b.dns_sum) or 0) / dns_n) or nil,
+				proxy_ms = (prx_n > 0) and H.round1((tonumber(b.proxy_sum) or 0) / prx_n) or nil,
+				loss = loss,
+				loss_pct = (n > 0) and H.round1(loss * 100 / n) or 0,
+				drops = tonumber(b.drops) or 0,
+			}
+		end
+	end
+	local out = {}
+	for k, v in pairs(doc) do
+		if k ~= "dirty" and k ~= "last_flush" and k ~= "last_q11_drops" then out[k] = v end
+	end
+	out.hourly = hourly_out
+	out.retention_days = tonumber(pol and pol.wan_pulse_days) or 7
+	out.persisted_hours = #hourly_out
+	if not out.wan_target or out.wan_target == "" then out.wan_target, out.wan_target_label = "223.5.5.5", out.wan_target_label or "Public" end
+	if not out.dns_target or out.dns_target == "" then out.dns_target = M.discover_upstream_dns() .. ":53" end
+	if out.proxy_target == nil then out.proxy_target = "" end
+	out.proxy_active, out.proxy_label, out.qosmate = caps.proxy_active and true or false, caps.proxy_label, caps.qosmate and true or false
+	local res = ok(out)
 	if H.snap then H.snap.wan_pulse = res end
 	return res
 end
@@ -1685,6 +1881,7 @@ function H.storage_paths()
 		loginlog_flash = { D.LOGIN_LOG or (sd .. "/login.log"), sd .. "/block-audit.log" },
 		evlog_tmpfs = { D.EVLOG_FILE or (td .. "/zora-events.log") },
 		dnshits_flash = { D.DNSHITS_FILE or (sd .. "/dnshits.json") }, dnshits_tmpfs = { td .. "/zora-dnshits-cursor.json", td .. "/zora-dnshits-cache.json" },
+		wan_pulse_flash = { H.wanpulse_persist_path() }, wan_pulse_tmpfs = { H.wanpulse_tmp_path() },
 		legacy_flash = { sd .. "/fakeip.json", sd .. "/ct_seen.json", sd .. "/honk_pending.json", sd .. "/honk_seen.json" },
 	}
 end
@@ -1745,6 +1942,7 @@ function M.storagestatus()
 		{ id = "loginlog", loc = "flash", f = sp.loginlog_flash, ret = string.format("rolling ≤%dKB", pol.log_max_kb) },
 		{ id = "evlog", loc = "tmpfs", t = sp.evlog_tmpfs, ret = string.format("%d–%d lines / %dKB", pol.evlog_max_lines, pol.evlog_max_lines + 200, pol.log_max_kb) },
 		{ id = "dnshits", loc = "flash+tmpfs", f = sp.dnshits_flash, t = sp.dnshits_tmpfs, ret = string.format("%dd hourly + 300 recent", pol.dnshits_days or 30) },
+		{ id = "wan_pulse", loc = "flash+tmpfs", f = sp.wan_pulse_flash, t = sp.wan_pulse_tmpfs, ret = string.format("15m(15s) · %dd(1h)", pol.wan_pulse_days or 7), retention_days = pol.wan_pulse_days or 7 },
 		{ id = "legacy", loc = "flash", f = sp.legacy_flash, ret = "obsolete", nonzero = true },
 	}
 	for _, spec in ipairs(specs) do
@@ -1757,7 +1955,7 @@ function M.storagestatus()
 			if not spec.nonzero or tot > 0 then
 				items[#items + 1] = {
 					id = spec.id, location = spec.loc, flash_bytes = fb, tmpfs_bytes = tb, bytes = tot,
-					retention = spec.ret, cleanable = true, files = (spec.f and spec.t) and H.merge_lists(ff, tf) or (spec.f and ff or tf),
+					retention = spec.ret, retention_days = spec.retention_days, cleanable = true, files = (spec.f and spec.t) and H.merge_lists(ff, tf) or (spec.f and ff or tf),
 				}
 			end
 		end
@@ -1819,6 +2017,20 @@ function M.storagepolicyset(payload)
 	for _, h in ipairs({ { "devapps", D.devapps_apply_policy }, { "presence", D.presence_apply_policy }, { "evlog", D.evlog_apply_policy }, { "dnshits", D.dnshits_apply_policy } }) do
 		run_hook(h[1], h[2])
 	end
+	local wp_doc, wp_empty = load_wanpulse_doc()
+	if not wp_empty then
+		local wp_now = (D.now_fn and D.now_fn()) or os.time()
+		local wp_changed = prune_wanpulse_doc(wp_doc, wp_now, pol.wan_pulse_days)
+		if wp_changed or wp_doc.dirty == true then
+			local prev_flush = tonumber(wp_doc.last_flush) or 0
+			wp_doc.last_flush = wp_now; wp_doc.dirty = false
+			if save_json_map(H.wanpulse_persist_path(), wp_doc) == false then
+				wp_doc.dirty = true; wp_doc.last_flush = prev_flush
+				warnings[#warnings + 1] = "wan_pulse"
+			end
+			save_json_map(H.wanpulse_tmp_path(), wp_doc)
+		end
+	end
 	local cap_b = pol.log_max_kb * 1024
 	if not H.trim_text_log_cap(sp.loginlog_flash[1], 5000, cap_b) then warnings[#warnings + 1] = "login_log" end
 	if not H.trim_text_log_cap(sp.loginlog_flash[2], 1000, cap_b) then warnings[#warnings + 1] = "audit_log" end
@@ -1853,6 +2065,7 @@ function M.storageclean(target, confirm)
 		loginlog = { lists = { sp.loginlog_flash }, trunc = true },
 		evlog = { lists = { sp.evlog_tmpfs }, hook = D.evlog_clear, trunc = true },
 		dnshits = { lists = { sp.dnshits_flash, sp.dnshits_tmpfs }, hook = D.dnshits_clear, pcall_hook = true },
+		wan_pulse = { lists = { sp.wan_pulse_tmpfs, sp.wan_pulse_flash } },
 		legacy = { lists = { sp.legacy_flash } },
 	}
 	local spec = specs[target]

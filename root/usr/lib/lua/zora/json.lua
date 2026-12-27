@@ -208,6 +208,7 @@ M.STORAGE_POLICY_DEFAULTS = {
 	app_days        = 7,
 	presence_days   = 7,
 	dnshits_days    = 30,
+	wan_pulse_days  = 7,
 	log_max_kb      = 256,
 	evlog_max_lines = 800,
 }
@@ -220,6 +221,7 @@ local POLICY_BOUNDS = {
 	app_days        = { 3, 365 },
 	presence_days   = { 1, 365 },
 	dnshits_days    = { 1, 365 },
+	wan_pulse_days  = { 1, 90 },
 	log_max_kb      = { 64, 16384 },
 	evlog_max_lines = { 200, 20000 },
 }
