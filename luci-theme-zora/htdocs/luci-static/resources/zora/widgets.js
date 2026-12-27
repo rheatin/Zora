@@ -5,6 +5,7 @@
 'require zora.i18n as zi18n';
 'require zora.icons as zicons';
 'require zora.live_chart as zlc';
+'require zora.ui_controls as zui';
 
 var esc = zrpc.esc, safeCall = zrpc.safeCall, fmtBytes = zrpc.fmtBytes, fmtUptime = zrpc.fmtUptime, fmtTime = zrpc.fmtTime, stripEmoji = zrpc.stripEmoji, toast = zrpc.toast;
 
@@ -83,6 +84,20 @@ var SVG_INACTIVE = mkSvg(26, 'fill="none" stroke="currentColor" stroke-width="1.
 var SVG_PLUS = mkSvg(12, 'fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"', '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>');
 var SVG_SEARCH = mkSvg(13, 'fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"', '<circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/>');
 var SVG_CLEAR = mkSvg(11, 'fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"', '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>');
+var WP_ZB_ATTRS = 'fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"';
+var SVG_WP_LEFT = mkSvg(11, WP_ZB_ATTRS, '<polyline points="15 18 9 12 15 6"/>');
+var SVG_WP_RIGHT = mkSvg(11, WP_ZB_ATTRS, '<polyline points="9 18 15 12 9 6"/>');
+var SVG_WP_MINUS = mkSvg(11, WP_ZB_ATTRS, '<line x1="5" y1="12" x2="19" y2="12"/>');
+var SVG_WP_PLUS = mkSvg(11, WP_ZB_ATTRS, '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>');
+var SVG_WP_CAL = mkSvg(12, 'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"', '<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>');
+
+var WP_MIN_ZOOM_SEC = 120;
+var WP_MAX_ZOOM_SEC = 365 * 86400;
+var WP_SCRUB_TTL_MS = 5 * 60 * 1000;
+var WP_SCRUB_FAIL_MS = 30000;
+var WP_SVG_W = 540, WP_SVG_H = 120, WP_PLOT_W = 530, WP_SCRUB_W = 540, WP_SCRUB_H = 24;
+var WP_SPAN_SEC = { '15m': 900, '1h': 3600, '6h': 21600, '24h': 86400, '7d': 7 * 86400, 'custom': 86400 };
+var WP_SPANS = ['15m', '1h', '6h', '24h', '7d'];
 
 function fmtClockShort(ts) {
 	var n = Number(ts) || 0; if (!n) return '--:--';
@@ -95,6 +110,71 @@ function fmtClockHMS(ts) {
 function fmtMonthDayHour(ts) {
 	var n = Number(ts) || 0; if (!n) return '--';
 	var d = new Date(n * 1000); return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':00';
+}
+function fmtDateOnly(ts) {
+	var n = Number(ts) || 0; if (!n) return '--';
+	var d = new Date(n * 1000); return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+function fmtDateFull(ts) {
+	var n = Number(ts) || 0; if (!n) return '--';
+	var d = new Date(n * 1000); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+function fmtDateHM(ts) {
+	var n = Number(ts) || 0; if (!n) return '--';
+	var d = new Date(n * 1000); return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+function fmtDateHMS(ts) {
+	var n = Number(ts) || 0; if (!n) return '--';
+	var d = new Date(n * 1000); return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+}
+function wpSameLocalDay(tsA, tsB) {
+	if (!tsA || !tsB) return false;
+	var a = new Date(tsA * 1000), b = new Date(tsB * 1000);
+	return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+function fmtWpWindowRange(startTs, endTs, resolution) {
+	if (!startTs || !endTs) return '--';
+	var nowSec = Math.floor(Date.now() / 1000);
+	if (wpSameLocalDay(startTs, endTs)) {
+		if (resolution === '15s' || (endTs - startTs) <= 1800) {
+			return wpSameLocalDay(startTs, nowSec)
+				? (fmtClockHMS(startTs) + ' — ' + fmtClockHMS(endTs))
+				: (fmtDateHMS(startTs) + ' — ' + fmtClockHMS(endTs));
+		}
+		return fmtDateHM(startTs) + ' — ' + fmtClockShort(endTs);
+	}
+	if ((endTs - startTs) <= 14 * 86400) return fmtDateHM(startTs) + ' — ' + fmtDateHM(endTs);
+	return ((new Date(startTs * 1000)).getFullYear() !== (new Date(endTs * 1000)).getFullYear())
+		? (fmtDateFull(startTs) + ' — ' + fmtDateFull(endTs))
+		: (fmtDateOnly(startTs) + ' — ' + fmtDateOnly(endTs));
+}
+function fmtWpAxisX(ts, windowSec, resolution) {
+	if (!ts) return '--';
+	if (resolution === '15s' && windowSec <= 1800) return fmtClockHMS(ts);
+	if (windowSec <= 86400) return fmtClockShort(ts);
+	if (windowSec <= 14 * 86400) return fmtMonthDayHour(ts);
+	return fmtDateOnly(ts);
+}
+function fmtWpHoverTime(ts, resolution, isLive) {
+	if (!ts) return '--';
+	if (resolution === '1h') return fmtMonthDayHour(ts);
+	if (resolution === '1d') return fmtDateOnly(ts);
+	if (resolution === '1m') return wpSameLocalDay(ts, Math.floor(Date.now() / 1000)) ? fmtClockShort(ts) : fmtDateHM(ts);
+	if (isLive) return fmtClockHMS(ts);
+	return wpSameLocalDay(ts, Math.floor(Date.now() / 1000)) ? fmtClockHMS(ts) : fmtDateHMS(ts);
+}
+function fmtWpScrubTick(ts, domainSec) {
+	if (!ts) return '--';
+	if (domainSec <= 3600) return fmtClockShort(ts);
+	if (domainSec <= 2 * 86400) return fmtDateHM(ts);
+	return fmtDateOnly(ts);
+}
+function parseWpLocalDateHour(ymd, hour, isEnd) {
+	var m = String(ymd || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+	if (!m) return 0;
+	var hr = Math.max(0, Math.min(23, Number(hour) || 0));
+	var ts = Math.floor(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), hr, isEnd ? 59 : 0, isEnd ? 59 : 0, 0).getTime() / 1000);
+	return (isFinite(ts) && ts > 0) ? ts : 0;
 }
 function fmtMsNum(v) { var n = Number(v); return isFinite(n) ? (Math.round(n * 10) / 10).toFixed(1).replace(/\.0$/, '') : '--'; }
 function wpNumOrNull(v) {
@@ -224,7 +304,12 @@ return baseclass.extend({
 			_adDryOpen: false, _adDryPending: false, _adDryDismissed: false, _adDryTimers: [],
 			groupDrawerEl: null, classifyModalEl: null, splitDrawerEl: null, _classifyKeepInspector: false,
 			_wpSites: {}, _wpProbeInFlight: false, _wpProbeAutoDone: false, _wpSplitState: null, _wpSplitSeq: 0, _wpAsnCache: {},
-			_wpRange: '15m', _wpChartPts: null, _wpHoverIdx: -1, _wpLastDoc: null, _wpLegendHtml: '', _wpProxyActive: false,
+			_wpSpan: '15m', _wpZoom: null, _wpSeries: null, _wpSeriesLoading: false, _wpSeriesError: '',
+			_wpScrubSeries: null, _wpScrubTs: 0, _wpScrubLoading: false, _wpScrubFailTs: 0,
+			_wpBrushing: false, _wpBrushCleanup: null, _wpScrubCleanup: null, _wpWheelTimer: null,
+			_wpReqSeq: 0, _wpCalCleanup: null, _wpLiveDirty: false,
+			_wpChartPts: null, _wpHoverIdx: -1, _wpLastDoc: null, _wpLegendHtml: '', _wpProxyActive: false,
+			_wpViewStart: 0, _wpViewEnd: 0, _wpResolution: '15s',
 			_schedProfiles: null, _schedFetching: false, _schedMenuEl: null, _schedMenuGid: null, _schedMenuCleanup: null
 		});
 		return inst;
@@ -242,6 +327,7 @@ return baseclass.extend({
 	closeAllOverlays: function(alsoScrim) {
 		this._classifyKeepInspector = false;
 		this.closeGroupSchedMenu();
+		this._closeWpCalPop();
 		if (this.groupDrawerEl) this.groupDrawerEl.classList.remove('is-open');
 		if (this.classifyModalEl) this.classifyModalEl.classList.remove('is-open');
 		if (this.splitDrawerEl) this.splitDrawerEl.classList.remove('is-open');
@@ -250,6 +336,17 @@ return baseclass.extend({
 			if (scrim) scrim.classList.remove('is-open');
 			document.body.classList.remove('zora-overlay-lock');
 		}
+	},
+
+	destroy: function() {
+		this._closeWpCalPop();
+		if (this._wpBrushCleanup) { this._wpBrushCleanup(); this._wpBrushCleanup = null; }
+		if (this._wpScrubCleanup) { this._wpScrubCleanup(); this._wpScrubCleanup = null; }
+		if (this._wpWheelTimer) { clearTimeout(this._wpWheelTimer); this._wpWheelTimer = null; }
+		this._wpBrushing = false;
+		this.closeGroupSchedMenu();
+		if (this._dnsLiveTimer) { clearInterval(this._dnsLiveTimer); this._dnsLiveTimer = null; this._dnsLiveIntervalMs = 0; }
+		if (Array.isArray(this._adDryTimers)) { this._adDryTimers.forEach(clearTimeout); this._adDryTimers = []; }
 	},
 
 	ingestSnapshot: function(snap) {
@@ -290,18 +387,37 @@ return baseclass.extend({
 			var wpBody = wpShell.querySelector('#zora-wp-body');
 			if (wpBody) {
 				var clearWpHover = function() {
-					if (self._wpHoverIdx >= 0) { self._wpHoverIdx = -1; self._applyWpHover(-1); }
+					var hadHover = self._wpHoverIdx >= 0;
+					if (hadHover) { self._wpHoverIdx = -1; self._applyWpHover(-1); }
+					if (hadHover && self._wpLiveDirty && !self._wpBrushing) {
+						self._wpLiveDirty = false;
+						self.updateWanPulse();
+					}
+				};
+				var clearWpScrubHover = function() {
+					if (self._wpBrushing) return;
+					self._hideWpScrubPreview();
 				};
 				wpBody.addEventListener('click', function(ev) {
 					var rangeBtn = ev.target && ev.target.closest ? ev.target.closest('[data-wp-range]') : null;
 					if (rangeBtn) {
-						var nextR = rangeBtn.getAttribute('data-wp-range');
-						if ((nextR === '15m' || nextR === '24h' || nextR === '7d') && self._wpRange !== nextR) {
-							self._wpRange = nextR;
-							self._wpHoverIdx = -1;
-							if (self._wpLastDoc) self.data.wan_pulse = self._wpLastDoc;
-							self.updateWanPulse();
-						}
+						self._setWpSpan(rangeBtn.getAttribute('data-wp-range'));
+						return;
+					}
+					var calBtn = ev.target && ev.target.closest ? ev.target.closest('[data-wp-cal]') : null;
+					if (calBtn) {
+						self._openWpCalPopover(calBtn);
+						return;
+					}
+					var zbBtn = ev.target && ev.target.closest ? ev.target.closest('[data-wp-zb]') : null;
+					if (zbBtn && !zbBtn.disabled) {
+						var act = zbBtn.getAttribute('data-wp-zb');
+						if (act === 'pan-left') self._panWpByFraction(-0.5);
+						else if (act === 'pan-right') self._panWpByFraction(0.5);
+						else if (act === 'zoom-out' || act === 'zoom-in') {
+							var b = self._getWpViewBounds();
+							self._zoomWpAround((b.start + b.end) * 0.5, act === 'zoom-out' ? 2.0 : 0.5, 0.5);
+						} else if (act === 'live') self._resetWpToLive();
 						return;
 					}
 					var siteBtn = ev.target && ev.target.closest ? ev.target.closest('[data-wp-site]') : null;
@@ -309,23 +425,57 @@ return baseclass.extend({
 					var copyEl = ev.target && ev.target.closest ? ev.target.closest('[data-copy-ip]') : null;
 					if (copyEl) wpCopy(copyEl.getAttribute('data-copy-ip'), copyEl.getAttribute('data-copy-lbl') || 'WAN IP');
 				});
-				wpBody.addEventListener('pointermove', function(ev) {
+				wpBody.addEventListener('dblclick', function(ev) {
 					var stage = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-stage') : null;
-					if (!stage) { clearWpHover(); return; }
-					self._handleWpPointer(stage, ev);
+					if (stage && !self._isWpLive()) self._resetWpToLive();
+				});
+				wpBody.addEventListener('wheel', function(ev) {
+					if (!ev.ctrlKey && !ev.metaKey) return;
+					var stage = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-stage') : null;
+					if (!stage) return;
+					ev.preventDefault();
+					var rect = stage.getBoundingClientRect();
+					if (!rect || rect.width <= 0) return;
+					var plotPx = Math.max(1, rect.width * (WP_PLOT_W / WP_SVG_W));
+					var ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / plotPx));
+					var bounds = self._getWpViewBounds();
+					var anchorTs = bounds.start + ratio * Math.max(1, bounds.end - bounds.start);
+					self._zoomWpAround(anchorTs, ev.deltaY < 0 ? 0.5 : 2.0, ratio, { debounceMs: 140 });
+				}, { passive: false });
+				wpBody.addEventListener('pointermove', function(ev) {
+					if (self._wpBrushing) return;
+					var stage = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-stage') : null;
+					if (stage) {
+						clearWpScrubHover();
+						self._handleWpPointer(stage, ev);
+						return;
+					}
+					clearWpHover();
+					var scrub = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-scrubber') : null;
+					if (scrub) self._handleWpScrubHover(scrub, ev);
+					else clearWpScrubHover();
 				});
 				wpBody.addEventListener('pointerdown', function(ev) {
+					if (ev.pointerType === 'mouse' && ev.button !== 0) return;
 					var stage = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-stage') : null;
-					if (stage) self._handleWpPointer(stage, ev);
+					if (stage) { self._startWpStageBrush(stage, ev); return; }
+					var scrub = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-scrubber') : null;
+					if (scrub) { self._startWpScrubDrag(scrub, ev); }
 				});
 				wpBody.addEventListener('pointerout', function(ev) {
 					var fromStage = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-stage') : null;
-					if (!fromStage) return;
-					var toStage = ev.relatedTarget && ev.relatedTarget.closest ? ev.relatedTarget.closest('.zora-wp-stage') : null;
-					if (!toStage) clearWpHover();
+					if (fromStage) {
+						var toStage = ev.relatedTarget && ev.relatedTarget.closest ? ev.relatedTarget.closest('.zora-wp-stage') : null;
+						if (!toStage && !self._wpBrushing) clearWpHover();
+					}
+					var fromScrub = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-scrubber') : null;
+					if (fromScrub) {
+						var toScrub = ev.relatedTarget && ev.relatedTarget.closest ? ev.relatedTarget.closest('.zora-wp-scrubber') : null;
+						if (!toScrub && !self._wpBrushing) clearWpScrubHover();
+					}
 				});
-				wpBody.addEventListener('pointerleave', clearWpHover);
-				wpBody.addEventListener('pointercancel', clearWpHover);
+				wpBody.addEventListener('pointerleave', function() { if (!self._wpBrushing) { clearWpHover(); clearWpScrubHover(); } });
+				wpBody.addEventListener('pointercancel', function() { clearWpHover(); clearWpScrubHover(); });
 			}
 			return wpShell;
 		}
@@ -493,8 +643,492 @@ return baseclass.extend({
 		});
 	},
 
-	updateWanPulse: function() {
+	_isWpLive: function() {
+		return this._wpSpan === '15m' && !this._wpZoom;
+	},
+
+	_getWpViewBounds: function() {
+		var now = Math.floor(Date.now() / 1000), sd = this._wpSeries, sc = this._wpScrubSeries;
+		var start = 0, end = 0;
+		if (this._wpZoom && this._wpZoom.end > this._wpZoom.start) {
+			start = Math.floor(this._wpZoom.start); end = Math.ceil(this._wpZoom.end);
+		} else if (!this._isWpLive() && sd && Number(sd.end_ts) > Number(sd.start_ts)) {
+			start = Math.floor(Number(sd.start_ts)); end = Math.ceil(Number(sd.end_ts));
+		} else if (this._wpViewEnd > this._wpViewStart) {
+			start = Math.floor(this._wpViewStart); end = Math.ceil(this._wpViewEnd);
+		} else if (this._isWpLive() && this._wpLastDoc && Array.isArray(this._wpLastDoc.samples) && this._wpLastDoc.samples.length >= 2) {
+			var sm = this._wpLastDoc.samples;
+			start = Math.floor(Number(sm[0].ts) || 0);
+			end = Math.ceil(Number(sm[sm.length - 1].ts) || now);
+			if (end - start < WP_MIN_ZOOM_SEC) start = end - WP_MIN_ZOOM_SEC;
+		} else {
+			end = now;
+			start = now - (WP_SPAN_SEC[this._wpSpan] || 900);
+		}
+		var knownMin = 0;
+		if (sc && Number(sc.min_ts) > 0) knownMin = Math.floor(Number(sc.min_ts));
+		if (sd && Number(sd.min_ts) > 0 && (!knownMin || Number(sd.min_ts) < knownMin)) knownMin = Math.floor(Number(sd.min_ts));
+		var minAllowed = knownMin > 0 ? Math.min(knownMin, start) : (now - WP_MAX_ZOOM_SEC);
+		var maxAllowed = now;
+		if (sd && Number(sd.max_ts) > maxAllowed) maxAllowed = Math.ceil(Number(sd.max_ts));
+		if (sc && Number(sc.max_ts) > maxAllowed) maxAllowed = Math.ceil(Number(sc.max_ts));
+		return { start: start, end: end, now: now, minAllowed: minAllowed, maxAllowed: maxAllowed };
+	},
+
+	_resetWpToLive: function() {
+		if (this._wpWheelTimer) { clearTimeout(this._wpWheelTimer); this._wpWheelTimer = null; }
+		this._wpReqSeq++;
+		this._wpSpan = '15m';
+		this._wpZoom = null;
+		this._wpSeries = null;
+		this._wpSeriesLoading = false;
+		this._wpSeriesError = '';
+		this._wpHoverIdx = -1;
+		this._wpLiveDirty = false;
+		this._closeWpCalPop();
+		if (this._wpLastDoc) this.data.wan_pulse = this._wpLastDoc;
+		this.updateWanPulse();
+	},
+
+	_setWpSpan: function(nextSpan) {
+		if (nextSpan === '15m') { this._resetWpToLive(); return; }
+		if (WP_SPANS.indexOf(nextSpan) < 0) return;
+		this._closeWpCalPop();
+		this._wpSpan = nextSpan;
+		this._wpZoom = null;
+		this._wpHoverIdx = -1;
+		this._wpSeriesError = '';
+		this._fetchWpSeries(nextSpan, 0, 0);
+	},
+
+	_applyWpZoomWindow: function(startTs, endTs, opts) {
+		var b = this._getWpViewBounds(), maxAllowed = b.maxAllowed, minAllowed = b.minAllowed;
+		var maxDur = Math.max(WP_MAX_ZOOM_SEC, maxAllowed - minAllowed);
+		var s = Number(startTs) || 0, e = Number(endTs) || 0;
+		if (e < s) { var tmp = s; s = e; e = tmp; }
+		var dur = e - s, mid = (s + e) * 0.5;
+		if (dur < WP_MIN_ZOOM_SEC) { dur = WP_MIN_ZOOM_SEC; s = mid - dur * 0.5; e = mid + dur * 0.5; }
+		else if (dur > maxDur) { dur = maxDur; s = mid - dur * 0.5; e = mid + dur * 0.5; }
+		if (e > maxAllowed) { e = maxAllowed; s = Math.max(minAllowed, e - dur); }
+		if (s < minAllowed) { s = minAllowed; e = Math.min(maxAllowed, s + dur); }
+		s = Math.floor(s); e = Math.ceil(e);
+		if (e - s < WP_MIN_ZOOM_SEC) s = Math.max(minAllowed, e - WP_MIN_ZOOM_SEC);
+
+		this._wpSpan = 'custom';
+		this._wpZoom = { start: s, end: e };
+		this._wpHoverIdx = -1;
+		this._wpSeriesError = '';
+		this._fetchWpSeries('custom', s, e, opts);
+	},
+
+	_zoomWpAround: function(anchorTs, factor, anchorRatio, opts) {
+		var b = this._getWpViewBounds(), maxDur = Math.max(WP_MAX_ZOOM_SEC, b.maxAllowed - b.minAllowed);
+		var curDur = Math.max(WP_MIN_ZOOM_SEC, b.end - b.start);
+		var nextDur = Math.max(WP_MIN_ZOOM_SEC, Math.min(maxDur, Math.round(curDur * factor)));
+		var ratio = (typeof anchorRatio === 'number' && isFinite(anchorRatio)) ? Math.max(0, Math.min(1, anchorRatio)) : 0.5;
+		var nextStart = anchorTs - ratio * nextDur;
+		this._applyWpZoomWindow(nextStart, nextStart + nextDur, opts);
+	},
+
+	_panWpByFraction: function(frac) {
+		var b = this._getWpViewBounds(), curDur = Math.max(WP_MIN_ZOOM_SEC, b.end - b.start);
+		var delta = Math.round(curDur * frac);
+		if (!delta) return;
+		var nextStart = b.start + delta, nextEnd = b.end + delta;
+		if (nextEnd > b.maxAllowed) { nextEnd = b.maxAllowed; nextStart = nextEnd - curDur; }
+		if (nextStart < b.minAllowed) { nextStart = b.minAllowed; nextEnd = Math.min(b.maxAllowed, nextStart + curDur); }
+		this._applyWpZoomWindow(nextStart, nextEnd);
+	},
+
+	_fetchWpSeries: function(span, startTs, endTs, opts) {
+		var self = this; opts = opts || {};
+		if (this._wpWheelTimer) { clearTimeout(this._wpWheelTimer); this._wpWheelTimer = null; }
+		var debounceMs = Number(opts.debounceMs) || 0;
+		var runFetch = function() {
+			if (self._isWpLive()) return;
+			var seq = ++self._wpReqSeq;
+			self._wpSeriesLoading = true;
+			self._wpSeriesError = '';
+			self.updateWanPulse();
+			if (!zrpc || typeof zrpc.callWanPulseSeries !== 'function') {
+				self._wpSeriesLoading = false;
+				self._wpSeriesError = 'unavailable';
+				self.updateWanPulse();
+				return;
+			}
+			var sStr = startTs ? String(Math.floor(startTs)) : '';
+			var eStr = endTs ? String(Math.floor(endTs)) : '';
+			zrpc.callWanPulseSeries(span, sStr, eStr, '160').then(function(res) {
+				if (seq !== self._wpReqSeq || self._isWpLive()) return;
+				self._wpSeriesLoading = false;
+				if (!res || res.ok === false || res.success === false) {
+					self._wpSeriesError = (res && res.error) || 'unavailable';
+					self.updateWanPulse();
+					return;
+				}
+				self._wpSeries = res;
+				self._wpSeriesError = '';
+				self.updateWanPulse();
+			}).catch(function(err) {
+				if (seq !== self._wpReqSeq || self._isWpLive()) return;
+				self._wpSeriesLoading = false;
+				self._wpSeriesError = (err && err.message) ? err.message : 'fetch_failed';
+				self.updateWanPulse();
+			});
+		};
+		if (debounceMs > 0) {
+			this._wpSeriesLoading = true;
+			this.updateWanPulse();
+			this._wpWheelTimer = setTimeout(function() { self._wpWheelTimer = null; runFetch(); }, debounceMs);
+		} else {
+			runFetch();
+		}
+	},
+
+	_ensureWpScrubData: function() {
+		var self = this, nowMs = Date.now();
+		if (this._wpScrubLoading) return;
+		if (this._wpScrubSeries && (nowMs - this._wpScrubTs) < WP_SCRUB_TTL_MS) return;
+		if (this._wpScrubFailTs && (nowMs - this._wpScrubFailTs) < WP_SCRUB_FAIL_MS) return;
+		if (!zrpc || typeof zrpc.callWanPulseSeries !== 'function') return;
+		this._wpScrubLoading = true;
+		zrpc.callWanPulseSeries('all', '', '', '160').then(function(res) {
+			self._wpScrubLoading = false;
+			if (!res || res.ok === false || res.success === false) { self._wpScrubFailTs = Date.now(); return; }
+			self._wpScrubSeries = res;
+			self._wpScrubTs = Date.now();
+			self._wpScrubFailTs = 0;
+			if (self._wpBrushing || self._wpHoverIdx >= 0) self._wpLiveDirty = true;
+			else self.updateWanPulse();
+		}).catch(function() {
+			self._wpScrubLoading = false;
+			self._wpScrubFailTs = Date.now();
+		});
+	},
+
+	_getWpScrubModel: function() {
+		var src = this._wpScrubSeries;
+		if (!src || !(Number(src.max_ts) - Number(src.min_ts) > 900)) {
+			var sd = this._wpSeries;
+			if (sd && (Number(sd.max_ts) - Number(sd.min_ts) > 900)) src = sd;
+			else return null;
+		}
+		var now = Math.floor(Date.now() / 1000);
+		var minTs = Math.floor(Number(src.min_ts) || Number(src.start_ts) || 0);
+		var maxTs = Math.max(now, Math.ceil(Number(src.max_ts) || Number(src.end_ts) || now));
+		if (minTs <= 0 || (maxTs - minTs) <= 900) return null;
+		var rawPts = Array.isArray(src.points) ? src.points : [], pts = [], maxCn = 20;
+		for (var i = 0; i < rawPts.length; i++) {
+			var p = rawPts[i]; if (!p || typeof p !== 'object') continue;
+			var ts = Math.floor(Number(p.ts != null ? p.ts : p.t) || 0);
+			if (ts <= 0) continue;
+			var cn = wpNumOrNull(p.cn_ms != null ? p.cn_ms : p.cn_avg);
+			var loss = wpNumOrNull(p.loss) || 0;
+			if (cn != null && cn > maxCn) maxCn = cn;
+			pts.push({ ts: ts, cn_ms: cn, loss: loss });
+		}
+		pts.sort(function(a, b) { return a.ts - b.ts; });
+		return {
+			minTs: minTs, maxTs: maxTs, domainSec: Math.max(WP_MIN_ZOOM_SEC, maxTs - minTs),
+			resolution: String(src.resolution || '1h'), points: pts, maxCn: maxCn
+		};
+	},
+
+	_getWpActiveDays: function() {
+		var days = {};
+		var ingest = function(src) {
+			if (!src) return;
+			var ad = src.available_days;
+			if (Array.isArray(ad)) {
+				for (var i = 0; i < ad.length; i++) { var k = String(ad[i] || '').slice(0, 10); if (k.length === 10) days[k] = true; }
+			} else if (ad && typeof ad === 'object') {
+				Object.keys(ad).forEach(function(k) { if (ad[k]) days[String(k).slice(0, 10)] = true; });
+			}
+		};
+		ingest(this._wpScrubSeries);
+		ingest(this._wpSeries);
+		if (this._wpLastDoc) {
+			if (Array.isArray(this._wpLastDoc.samples) && this._wpLastDoc.samples.length) days[fmtDateFull(Math.floor(Date.now() / 1000))] = true;
+			if (Array.isArray(this._wpLastDoc.hourly)) {
+				this._wpLastDoc.hourly.forEach(function(h) { var t = Number(h && (h.ts || h.t)) || 0; if (t > 0) days[fmtDateFull(t)] = true; });
+			}
+		}
+		return days;
+	},
+
+	_closeWpCalPop: function() {
+		if (typeof this._wpCalCleanup === 'function') {
+			var fn = this._wpCalCleanup;
+			this._wpCalCleanup = null;
+			fn();
+		}
+		var pop = document.getElementById('zora-wp-cal-pop');
+		if (pop && pop.parentNode) pop.parentNode.removeChild(pop);
+	},
+
+	_openWpCalPopover: function(anchor) {
+		var self = this, en = zi18n.isEn();
+		var old = document.getElementById('zora-wp-cal-pop');
+		if (old) { this._closeWpCalPop(); return; }
+		if (!zui || typeof zui.mountRangeCalendar !== 'function') return;
+
+		var overlays = document.getElementById('zora-overlays-root') || document.body;
+		var pop = E('div', { id: 'zora-wp-cal-pop', 'class': 'glass-popover zora-range-popover glass-overlay-panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': en ? 'Custom latency time range' : '自定义延迟查询区间' });
+		var host = E('div', {});
+		pop.appendChild(host);
+
+		var closed = false;
+		var closePop = function() {
+			if (closed) return;
+			closed = true;
+			self._wpCalCleanup = null;
+			pop.removeAttribute('id');
+			document.removeEventListener('click', onOut, true);
+			document.removeEventListener('keydown', onEsc, true);
+			window.removeEventListener('zora:overlays-close', closePop);
+			pop.classList.remove('is-open');
+			setTimeout(function() { if (pop.parentNode) pop.parentNode.removeChild(pop); }, 180);
+		};
+		this._wpCalCleanup = closePop;
+		var onOut = function(ev) { if (!pop.contains(ev.target) && (!anchor || !anchor.contains(ev.target))) closePop(); };
+		var onEsc = function(ev) { if (ev.key === 'Escape') { ev.stopPropagation(); closePop(); } };
+		if (window.ZoraShell && typeof window.ZoraShell.closeOverlays === 'function') window.ZoraShell.closeOverlays();
+
+		var b = this._getWpViewBounds();
+		var initStart = (this._wpZoom && this._wpZoom.start) ? this._wpZoom.start : Math.max(b.minAllowed, b.now - 86400);
+		var initEnd = (this._wpZoom && this._wpZoom.end) ? this._wpZoom.end : b.now;
+		var dS = new Date(initStart * 1000), dE = new Date(initEnd * 1000);
+		overlays.appendChild(pop);
+		zui.mountRangeCalendar(host, {
+			presets: [],
+			startDate: fmtDateFull(initStart),
+			endDate: fmtDateFull(initEnd),
+			startHour: dS.getHours(),
+			endHour: dE.getHours(),
+			activeDays: this._getWpActiveDays(),
+			showHours: true,
+			applyLabel: en ? 'Apply' : '查看',
+			onCancel: closePop,
+			onApply: function(res) {
+				var sTs = parseWpLocalDateHour(res.startDate, res.startHour, false);
+				var eTs = parseWpLocalDateHour(res.endDate, res.endHour, true);
+				if (!sTs || !eTs) { toast(en ? 'Select valid date and hour range' : '请选择有效的日期与时段', 'warn'); return; }
+				if (eTs < sTs) { var x = sTs; sTs = eTs; eTs = x; }
+				var nowSec = Math.floor(Date.now() / 1000);
+				if (eTs > nowSec && nowSec > sTs + WP_MIN_ZOOM_SEC) eTs = nowSec;
+				closePop();
+				self._applyWpZoomWindow(sTs, eTs);
+			}
+		});
+		if (anchor && window.innerWidth > 760) {
+			var r = anchor.getBoundingClientRect(), pw = pop.offsetWidth || 340, ph = pop.offsetHeight || 340;
+			var left = Math.min(window.innerWidth - pw - 12, Math.max(12, r.right - pw));
+			var top = (r.bottom + ph + 12 <= window.innerHeight) ? (r.bottom + 8) : Math.max(12, r.top - ph - 8);
+			pop.style.left = Math.round(left) + 'px'; pop.style.top = Math.round(top) + 'px';
+			pop.style.setProperty('--zora-pop-origin', (top < r.top ? 'bottom' : 'top') + ' right');
+		}
+		void pop.offsetWidth; pop.classList.add('is-open');
+		document.addEventListener('click', onOut, true);
+		document.addEventListener('keydown', onEsc, true);
+		window.addEventListener('zora:overlays-close', closePop);
+	},
+
+	_startWpStageBrush: function(stage, ev) {
+		var self = this, rect = stage.getBoundingClientRect();
+		if (!rect || rect.width <= 0) return;
+		var plotPx = Math.max(1, rect.width * (WP_PLOT_W / WP_SVG_W));
+		var startX = Math.max(0, Math.min(plotPx, ev.clientX - rect.left)), curX = startX;
+		var bounds = this._getWpViewBounds(), winSec = Math.max(1, bounds.end - bounds.start);
+		if (this._wpBrushCleanup) { this._wpBrushCleanup(); this._wpBrushCleanup = null; }
+
+		var cleanup = function() {
+			self._wpBrushing = false;
+			var brushEl = self.ov.byId('zora-wp-brush');
+			if (brushEl) brushEl.hidden = true;
+			window.removeEventListener('pointermove', onMove);
+			window.removeEventListener('pointerup', onUp);
+			window.removeEventListener('pointercancel', onAbort);
+			window.removeEventListener('keydown', onKey);
+			self._wpBrushCleanup = null;
+		};
+		var onMove = function(e) {
+			curX = Math.max(0, Math.min(plotPx, e.clientX - rect.left));
+			if (Math.abs(curX - startX) < 6) return;
+			if (!self._wpBrushing) {
+				self._wpBrushing = true;
+				self._wpHoverIdx = -1;
+				self._applyWpHover(-1);
+			}
+			var x0 = Math.min(startX, curX), x1 = Math.max(startX, curX);
+			var brushEl = self.ov.byId('zora-wp-brush');
+			if (brushEl) {
+				brushEl.hidden = false;
+				brushEl.style.left = x0.toFixed(1) + 'px';
+				brushEl.style.width = Math.max(2, x1 - x0).toFixed(1) + 'px';
+			}
+			var t0 = Math.floor(bounds.start + (x0 / plotPx) * winSec);
+			var t1 = Math.ceil(bounds.start + (x1 / plotPx) * winSec);
+			var readoutEl = self.ov.byId('zora-wp-readout');
+			if (readoutEl) {
+				var en = zi18n.isEn();
+				var previewTxt = wpSameLocalDay(t0, t1) ? (fmtClockHMS(t0) + ' — ' + fmtClockHMS(t1)) : fmtWpWindowRange(t0, t1, self._wpResolution);
+				readoutEl.innerHTML = '<div class="zora-wp-legend"><span class="zlc-d-badge is-scrub mono tabular">' + esc(previewTxt) + '</span><span class="zora-muted-note">' + esc(en ? 'Release to zoom' : '松开缩放此区间') + '</span></div>';
+			}
+		};
+		var onUp = function(e) {
+			curX = Math.max(0, Math.min(plotPx, e.clientX - rect.left));
+			var wasBrushing = self._wpBrushing;
+			cleanup();
+			if (wasBrushing && Math.abs(curX - startX) >= 12) {
+				var t0 = bounds.start + (Math.min(startX, curX) / plotPx) * winSec;
+				var t1 = bounds.start + (Math.max(startX, curX) / plotPx) * winSec;
+				self._applyWpZoomWindow(t0, t1);
+			} else {
+				var readoutEl = self.ov.byId('zora-wp-readout');
+				if (readoutEl) readoutEl.innerHTML = self._wpLegendHtml || '';
+				self._handleWpPointer(stage, e);
+				if (self._wpLiveDirty && self._wpHoverIdx < 0) { self._wpLiveDirty = false; self.updateWanPulse(); }
+			}
+		};
+		var onAbort = function() {
+			cleanup();
+			var readoutEl = self.ov.byId('zora-wp-readout');
+			if (readoutEl) readoutEl.innerHTML = self._wpLegendHtml || '';
+			if (self._wpLiveDirty) { self._wpLiveDirty = false; self.updateWanPulse(); }
+		};
+		var onKey = function(e) { if (e.key === 'Escape') onAbort(); };
+		this._wpBrushCleanup = cleanup;
+		window.addEventListener('pointermove', onMove);
+		window.addEventListener('pointerup', onUp);
+		window.addEventListener('pointercancel', onAbort);
+		window.addEventListener('keydown', onKey);
+	},
+
+	_wpScrubStatsForRange: function(model, t0, t1) {
+		if (!model || !model.points || !model.points.length) return null;
+		var sum = 0, cnt = 0;
+		for (var i = 0; i < model.points.length; i++) {
+			var p = model.points[i];
+			if (p.ts >= t0 && p.ts <= t1 && p.cn_ms != null) { sum += p.cn_ms; cnt++; }
+		}
+		return cnt > 0 ? (sum / cnt) : null;
+	},
+
+	_wpScrubNearestPt: function(model, ts) {
+		if (!model || !model.points || !model.points.length) return null;
+		var best = null, bestD = Infinity;
+		for (var i = 0; i < model.points.length; i++) {
+			var d = Math.abs(model.points[i].ts - ts);
+			if (d < bestD) { bestD = d; best = model.points[i]; }
+		}
+		return best;
+	},
+
+	_showWpScrubPreview: function(model, leftPct, widthPct, text, brushing) {
+		var hoverEl = this.ov.byId('zora-wp-scrub-hover'), tipEl = this.ov.byId('zora-wp-scrub-tip');
+		if (hoverEl) {
+			hoverEl.style.left = leftPct.toFixed(2) + '%';
+			hoverEl.style.width = brushing ? (Math.max(1.2, widthPct).toFixed(2) + '%') : '';
+			hoverEl.classList.toggle('is-brushing', !!brushing);
+			hoverEl.classList.add('is-visible');
+		}
+		if (tipEl) {
+			tipEl.textContent = text;
+			tipEl.style.left = Math.max(14, Math.min(86, leftPct + (brushing ? (widthPct * 0.5) : 0))).toFixed(1) + '%';
+			tipEl.classList.add('is-visible');
+		}
+	},
+
+	_hideWpScrubPreview: function() {
+		var hoverEl = this.ov.byId('zora-wp-scrub-hover'), tipEl = this.ov.byId('zora-wp-scrub-tip');
+		if (hoverEl) { hoverEl.classList.remove('is-visible'); hoverEl.classList.remove('is-brushing'); hoverEl.style.width = ''; }
+		if (tipEl) tipEl.classList.remove('is-visible');
+	},
+
+	_handleWpScrubHover: function(scrubEl, ev) {
+		var model = this._getWpScrubModel(); if (!model) return;
+		var rect = scrubEl.getBoundingClientRect(); if (!rect || rect.width <= 0) return;
+		var ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+		var ts = Math.round(model.minTs + ratio * model.domainSec);
+		var near = this._wpScrubNearestPt(model, ts);
+		var lbl = fmtWpHoverTime(ts, model.resolution, false) + (near && near.cn_ms != null ? (' · ' + fmtMsNum(near.cn_ms) + 'ms') : '');
+		this._showWpScrubPreview(model, ratio * 100, 0, lbl, false);
+	},
+
+	_startWpScrubDrag: function(scrubEl, ev) {
+		var self = this, model = this._getWpScrubModel(); if (!model) return;
+		var rect = scrubEl.getBoundingClientRect(); if (!rect || rect.width <= 0) return;
+		ev.preventDefault();
+		var startX = Math.max(0, Math.min(rect.width, ev.clientX - rect.left)), curX = startX;
+		var isDrag = false;
+		if (this._wpScrubCleanup) { this._wpScrubCleanup(); this._wpScrubCleanup = null; }
+
+		var calcBrush = function(ax, bx) {
+			var t0 = Math.floor(model.minTs + (Math.min(ax, bx) / rect.width) * model.domainSec);
+			var t1 = Math.ceil(model.minTs + (Math.max(ax, bx) / rect.width) * model.domainSec);
+			if (t1 - t0 < WP_MIN_ZOOM_SEC) {
+				var mid = Math.round((t0 + t1) * 0.5);
+				t0 = Math.max(model.minTs, mid - Math.floor(WP_MIN_ZOOM_SEC * 0.5));
+				t1 = Math.min(model.maxTs, t0 + WP_MIN_ZOOM_SEC);
+				if (t1 - t0 < WP_MIN_ZOOM_SEC) t0 = Math.max(model.minTs, t1 - WP_MIN_ZOOM_SEC);
+			}
+			return { start: t0, end: t1 };
+		};
+		var calcClickSlice = function(ratio) {
+			var b = self._getWpViewBounds(), sliceDur;
+			if (!self._isWpLive()) {
+				var curDur = Math.max(WP_MIN_ZOOM_SEC, b.end - b.start);
+				sliceDur = (curDur >= model.domainSec * 0.92) ? Math.min(21600, Math.max(WP_MIN_ZOOM_SEC, Math.round(model.domainSec * 0.2))) : curDur;
+			} else {
+				sliceDur = (model.domainSec <= 86400) ? Math.max(WP_MIN_ZOOM_SEC, Math.min(3600, Math.round(model.domainSec * 0.25))) : Math.min(21600, Math.round(model.domainSec * 0.2));
+			}
+			sliceDur = Math.max(WP_MIN_ZOOM_SEC, Math.min(model.domainSec, sliceDur));
+			var s = Math.round(model.minTs + ratio * model.domainSec - sliceDur * 0.5), e = s + sliceDur;
+			if (s < model.minTs) { s = model.minTs; e = Math.min(model.maxTs, s + sliceDur); }
+			if (e > model.maxTs) { e = model.maxTs; s = Math.max(model.minTs, e - sliceDur); }
+			return { start: s, end: e };
+		};
+		var cleanup = function() {
+			self._wpBrushing = false;
+			window.removeEventListener('pointermove', onMove);
+			window.removeEventListener('pointerup', onUp);
+			window.removeEventListener('pointercancel', onAbort);
+			window.removeEventListener('keydown', onKey);
+			self._wpScrubCleanup = null;
+		};
+		var onMove = function(e) {
+			curX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+			if (Math.abs(curX - startX) < 6) return;
+			isDrag = true; self._wpBrushing = true;
+			var br = calcBrush(startX, curX);
+			var lPct = Math.max(0, Math.min(100, ((br.start - model.minTs) / model.domainSec) * 100));
+			var wPct = Math.max(1.2, Math.min(100 - lPct, ((br.end - br.start) / model.domainSec) * 100));
+			var avg = self._wpScrubStatsForRange(model, br.start, br.end);
+			var txt = fmtWpWindowRange(br.start, br.end, model.resolution) + (avg != null ? (' · ' + fmtMsNum(avg) + 'ms') : '');
+			self._showWpScrubPreview(model, lPct, wPct, txt, true);
+		};
+		var onUp = function(e) {
+			curX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+			var wasDrag = isDrag || (Math.abs(curX - startX) >= 6);
+			cleanup(); self._hideWpScrubPreview();
+			var target = wasDrag ? calcBrush(startX, curX) : calcClickSlice(Math.max(0, Math.min(1, curX / rect.width)));
+			self._applyWpZoomWindow(target.start, target.end);
+		};
+		var onAbort = function() {
+			cleanup(); self._hideWpScrubPreview();
+			if (self._wpLiveDirty) { self._wpLiveDirty = false; self.updateWanPulse(); }
+		};
+		var onKey = function(e) { if (e.key === 'Escape') onAbort(); };
+		this._wpScrubCleanup = cleanup;
+		window.addEventListener('pointermove', onMove);
+		window.addEventListener('pointerup', onUp);
+		window.addEventListener('pointercancel', onAbort);
+		window.addEventListener('keydown', onKey);
+	},
+
+	updateWanPulse: function(doc) {
 		var ov = this.ov, box = ov.byId('zora-wp-body'); if (!box) return;
+		if (doc && typeof doc === 'object') this.data.wan_pulse = doc;
 		var lang = zi18n.getLang(), en = (lang === 'en'), d = this.data.wan_pulse;
 		var splitBtn = ov.byId('zora-wp-split-btn'), probeBtn = ov.byId('zora-wp-probe-btn');
 		if (splitBtn && splitBtn._wpLang !== lang) { splitBtn._wpLang = lang; splitBtn.textContent = en ? 'Split IP' : '分流'; splitBtn.title = en ? 'Check domestic vs proxy exit IPs (on-demand)' : '手动检测国内直连与海外代理出口 IP'; }
@@ -502,9 +1136,7 @@ return baseclass.extend({
 		if (!d) { safeHtmlPatch(box, '_wpSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))); }); return; }
 
 		this._wpLastDoc = d;
-		this._wpRange = (this._wpRange === '24h' || this._wpRange === '7d') ? this._wpRange : '15m';
 		var statusEl = ov.byId('zora-wp-status'), gradeEl = ov.byId('zora-wp-grade'), latest = d.latest || {}, samples = Array.isArray(d.samples) ? d.samples : [];
-		var hourly = Array.isArray(d.hourly) ? d.hourly : [];
 		if (!latest.ts && samples.length) latest = samples[samples.length - 1] || {};
 		var ipChanges = Array.isArray(d.ip_changes) ? d.ip_changes : [], uptimeDisp = fmtUptime(d.wan_uptime || 0);
 
@@ -517,55 +1149,131 @@ return baseclass.extend({
 			}
 		}
 
-		var lastHr = hourly.length ? (hourly[hourly.length - 1] || {}) : null;
+		this._ensureWpScrubData();
+
+		// Never patch chart DOM mid-brush or active hover so pointer interaction stays rock-steady
+		if (this._wpBrushing || this._wpHoverIdx >= 0) {
+			this._wpLiveDirty = true;
+			return;
+		}
+		this._wpLiveDirty = false;
+
+		var isLive = this._isWpLive(), sd = isLive ? null : this._wpSeries, zw = this._wpZoom;
+		var scrubModel = this._getWpScrubModel();
+		var seriesSig = sd
+			? [(sd.resolution || ''), (sd.start_ts || 0), (sd.end_ts || 0), Array.isArray(sd.points) ? sd.points.length : 0, (sd.summary && sd.summary.count) || 0, (sd.summary && sd.summary.cn_avg != null) ? sd.summary.cn_avg : ''].join(':')
+			: '';
+		var scrubSig = scrubModel ? (scrubModel.minTs + ':' + scrubModel.maxTs + ':' + scrubModel.points.length) : '0';
 		var wanSig = [
-			lang, this._wpRange, d.wan_up ? 1 : 0, uptimeDisp, latest.ts || 0, latest.cn_ms != null ? latest.cn_ms : '', latest.cn_loss || 0,
-			latest.dns_ms != null ? latest.dns_ms : '', latest.proxy_ms != null ? latest.proxy_ms : '', latest.q11_drops || 0,
-			d.loss_pct != null ? d.loss_pct : '', d.jitter_ms != null ? d.jitter_ms : '', d.proxy_active ? 1 : 0, d.proxy_label || '', d.qosmate ? 1 : 0,
+			lang, this._wpSpan, zw ? (zw.start + '-' + zw.end) : '', this._wpSeriesLoading ? 1 : 0, this._wpSeriesError || '', seriesSig, scrubSig,
+			d.wan_up ? 1 : 0, uptimeDisp, d.proxy_active ? 1 : 0, d.proxy_label || '', d.qosmate ? 1 : 0,
 			d.wan_dev || '', d.wan_ip || '', d.wan_ip6 || '', d.wan_target || '', d.wan_target_label || '', d.dns_target || '', d.proxy_target || '',
-			samples.length, samples.length ? (samples[0].ts || 0) : 0, samples.length ? (samples[samples.length - 1].ts || 0) : 0,
-			hourly.length, hourly.length ? (hourly[0].ts || 0) : 0, lastHr ? (lastHr.ts || 0) : 0,
-			lastHr && lastHr.n != null ? lastHr.n : '', lastHr && lastHr.cn_ms != null ? lastHr.cn_ms : '', lastHr && lastHr.loss != null ? lastHr.loss : '',
-			ipChanges.length, ipChanges.length ? (ipChanges[ipChanges.length - 1].ts || 0) : 0
+			ipChanges.length, ipChanges.length ? (ipChanges[ipChanges.length - 1].ts || 0) : 0,
+			isLive ? [
+				latest.ts || 0, latest.cn_ms != null ? latest.cn_ms : '', latest.cn_loss || 0,
+				latest.dns_ms != null ? latest.dns_ms : '', latest.proxy_ms != null ? latest.proxy_ms : '', latest.q11_drops || 0,
+				d.loss_pct != null ? d.loss_pct : '', d.jitter_ms != null ? d.jitter_ms : '',
+				samples.length, samples.length ? (samples[0].ts || 0) : 0, samples.length ? (samples[samples.length - 1].ts || 0) : 0
+			].join(':') : 'hist'
 		].join('|');
 
 		var self = this;
-		var patched = safeHtmlPatch(box, '_wpSig', wanSig, function() {
+		safeHtmlPatch(box, '_wpSig', wanSig, function() {
 			var wanTarget = String(d.wan_target || '').trim() || '223.5.5.5', wanTargetLabel = String(d.wan_target_label || '').trim() || wanTarget;
 			var wanTargetFull = (wanTargetLabel !== wanTarget) ? (wanTargetLabel + ' (' + wanTarget + ')') : wanTarget;
 			var dnsTarget = String(d.dns_target || '').trim() || '127.0.0.1:53', proxyTarget = String(d.proxy_target || '').trim();
-			var cnVal = (latest.cn_ms != null) ? (fmtMsNum(latest.cn_ms) + ' ms') : (latest.cn_loss === 1 ? (en ? 'Timeout' : '超时') : '--');
-			var dnsVal = (latest.dns_ms != null) ? (fmtMsNum(latest.dns_ms) + ' ms') : '--';
-			var prxVal = d.proxy_active ? ((latest.proxy_ms != null) ? (fmtMsNum(latest.proxy_ms) + ' ms') : (en ? 'Pending' : '待采样')) : (en ? 'Disabled' : '未启用');
-			var lossNum = (d.loss_pct != null && isFinite(Number(d.loss_pct))) ? Number(d.loss_pct) : 0;
+			var proxyActive = (!isLive && sd && sd.proxy_active != null) ? !!sd.proxy_active : !!d.proxy_active;
 
-			var cnVals = [], dnsVals = [], proxyVals = [], peakJitter = null, prevCn = null, firstQ11 = null, lastQ11 = null;
-			samples.forEach(function(s) {
-				if (s.cn_loss !== 1 && s.cn_ms != null) {
-					var cur = Number(s.cn_ms);
-					if (isFinite(cur)) { cnVals.push(cur); if (prevCn != null) { var diff = Math.abs(cur - prevCn); if (peakJitter == null || diff > peakJitter) peakJitter = diff; } prevCn = cur; }
-				} else prevCn = null;
-				if (s.dns_ms != null && isFinite(Number(s.dns_ms))) dnsVals.push(Number(s.dns_ms));
-				if (d.proxy_active && s.proxy_ms != null && isFinite(Number(s.proxy_ms))) proxyVals.push(Number(s.proxy_ms));
-				if (s.q11_drops != null && isFinite(Number(s.q11_drops))) { if (firstQ11 == null) firstQ11 = Number(s.q11_drops); lastQ11 = Number(s.q11_drops); }
-			});
+			var cnLbl, cnVal, jitterSub, cnTitle;
+			var dnsLbl, dnsVal, dnsSub, dnsTitle;
+			var prxLbl, prxVal, prxSub, prxTitle;
+			var lossLbl, lossValStr, lossSub;
+			var liveCnAvg = null;
 
-			var cnStats = computeSeriesStats(cnVals), dnsStats = computeSeriesStats(dnsVals), proxyStats = d.proxy_active ? computeSeriesStats(proxyVals) : null;
-			var deltaDrops = (firstQ11 != null && lastQ11 != null) ? Math.max(0, lastQ11 - firstQ11) : 0;
-			var peakJitterStr = peakJitter != null ? (fmtMsNum(peakJitter) + 'ms') : '--';
-			var lossSub = d.qosmate ? (en ? (Number(latest.q11_drops || 0) + ' drops · Peak ' + peakJitterStr) : (Number(latest.q11_drops || 0) + ' 丢包 · 峰 ' + peakJitterStr)) : (en ? ('Peak ' + peakJitterStr) : ('峰抖 ' + peakJitterStr));
-			var jitterNum = (d.jitter_ms != null && isFinite(Number(d.jitter_ms))) ? Number(d.jitter_ms) : null;
-			var jitterSub = cnStats ? ((en ? 'Jit ' : '抖动 ') + (jitterNum != null ? (fmtMsNum(jitterNum) + 'ms') : '--') + ' · P95 ' + fmtMsNum(cnStats.p95)) : ((en ? 'Jitter ' : '抖动 ') + (jitterNum != null ? (fmtMsNum(jitterNum) + 'ms') : '--'));
-			var cnTitle = wanTargetFull + (cnStats ? (' · ' + zi18n.t('wp.dist_cn_stat') + ': ' + fmtMsNum(cnStats.min) + ' / ' + fmtMsNum(cnStats.avg) + ' / ' + fmtMsNum(cnStats.p95) + ' ms') : '');
-			var dnsSub = dnsStats ? ((en ? 'Avg ' : '均 ') + fmtMsNum(dnsStats.avg) + ' / ' + fmtMsNum(dnsStats.max) + 'ms') : dnsTarget;
-			var dnsTitle = dnsTarget + (dnsStats ? (' · ' + zi18n.t('wp.dist_dns') + ': ' + fmtMsNum(dnsStats.avg) + ' / ' + fmtMsNum(dnsStats.max) + ' ms') : '');
-			var prxSub = d.proxy_active ? (proxyStats ? ((en ? 'Avg ' : '均 ') + fmtMsNum(proxyStats.avg) + ' / ' + fmtMsNum(proxyStats.max) + 'ms') : (proxyTarget || d.proxy_label || (en ? 'Proxy Engine' : '代理引擎'))) : (en ? 'No proxy engine' : '未检测到代理');
-			var prxTitle = (proxyTarget || d.proxy_label || zi18n.t('wp.leg_proxy')) + (proxyStats ? (' · ' + fmtMsNum(proxyStats.avg) + ' / ' + fmtMsNum(proxyStats.max) + ' ms') : '');
+			if (isLive) {
+				cnLbl = en ? 'WAN Ping' : '宽带延迟';
+				dnsLbl = en ? 'DNS Latency' : 'DNS 耗时';
+				prxLbl = en ? 'Proxy Resolve' : '代理解析';
+				lossLbl = d.qosmate ? (en ? 'Loss & QoS 1:11' : '丢包与 QoS') : (en ? 'Loss & Jitter' : '丢包与峰抖');
+				cnVal = (latest.cn_ms != null) ? (fmtMsNum(latest.cn_ms) + ' ms') : (latest.cn_loss === 1 ? (en ? 'Timeout' : '超时') : '--');
+				dnsVal = (latest.dns_ms != null) ? (fmtMsNum(latest.dns_ms) + ' ms') : '--';
+				prxVal = proxyActive ? ((latest.proxy_ms != null) ? (fmtMsNum(latest.proxy_ms) + ' ms') : (en ? 'Pending' : '待采样')) : (en ? 'Disabled' : '未启用');
+				var lossNum = (d.loss_pct != null && isFinite(Number(d.loss_pct))) ? Number(d.loss_pct) : 0;
+				lossValStr = fmtMsNum(lossNum) + '%';
 
-			var gradeKey = 'wp.grade_stable', gradeCls = 'is-ok';
-			if (!d.wan_up || lossNum >= 5 || (cnStats && cnStats.p95 >= 180) || (jitterNum != null && jitterNum >= 25)) { gradeKey = 'wp.grade_degraded'; gradeCls = 'is-danger'; }
-			else if (lossNum > 0 || (jitterNum != null && jitterNum >= 8) || (peakJitter != null && peakJitter >= 20) || deltaDrops > 0) { gradeKey = 'wp.grade_jitter'; gradeCls = 'is-warn'; }
-			if (gradeEl) { gradeEl.hidden = false; gradeEl.className = 'zora-wp-grade ' + gradeCls; gradeEl.textContent = zi18n.t(gradeKey); }
+				var cnVals = [], dnsVals = [], proxyVals = [], peakJitter = null, prevCn = null, firstQ11 = null, lastQ11 = null;
+				samples.forEach(function(s) {
+					if (s.cn_loss !== 1 && s.cn_ms != null) {
+						var cur = Number(s.cn_ms);
+						if (isFinite(cur)) { cnVals.push(cur); if (prevCn != null) { var diff = Math.abs(cur - prevCn); if (peakJitter == null || diff > peakJitter) peakJitter = diff; } prevCn = cur; }
+					} else prevCn = null;
+					if (s.dns_ms != null && isFinite(Number(s.dns_ms))) dnsVals.push(Number(s.dns_ms));
+					if (proxyActive && s.proxy_ms != null && isFinite(Number(s.proxy_ms))) proxyVals.push(Number(s.proxy_ms));
+					if (s.q11_drops != null && isFinite(Number(s.q11_drops))) { if (firstQ11 == null) firstQ11 = Number(s.q11_drops); lastQ11 = Number(s.q11_drops); }
+				});
+
+				var cnStats = computeSeriesStats(cnVals), dnsStats = computeSeriesStats(dnsVals), proxyStats = proxyActive ? computeSeriesStats(proxyVals) : null;
+				if (cnStats) liveCnAvg = cnStats.avg;
+				var deltaDrops = (firstQ11 != null && lastQ11 != null) ? Math.max(0, lastQ11 - firstQ11) : 0;
+				var peakJitterStr = peakJitter != null ? (fmtMsNum(peakJitter) + 'ms') : '--';
+				lossSub = d.qosmate ? (en ? (Number(latest.q11_drops || 0) + ' drops · Peak ' + peakJitterStr) : (Number(latest.q11_drops || 0) + ' 丢包 · 峰 ' + peakJitterStr)) : (en ? ('Peak ' + peakJitterStr) : ('峰抖 ' + peakJitterStr));
+				var jitterNum = (d.jitter_ms != null && isFinite(Number(d.jitter_ms))) ? Number(d.jitter_ms) : null;
+				jitterSub = cnStats ? ((en ? 'Jit ' : '抖动 ') + (jitterNum != null ? (fmtMsNum(jitterNum) + 'ms') : '--') + ' · P95 ' + fmtMsNum(cnStats.p95)) : ((en ? 'Jitter ' : '抖动 ') + (jitterNum != null ? (fmtMsNum(jitterNum) + 'ms') : '--'));
+				cnTitle = wanTargetFull + (cnStats ? (' · ' + zi18n.t('wp.dist_cn_stat') + ': ' + fmtMsNum(cnStats.min) + ' / ' + fmtMsNum(cnStats.avg) + ' / ' + fmtMsNum(cnStats.p95) + ' ms') : '');
+				dnsSub = dnsStats ? ((en ? 'Avg ' : '均 ') + fmtMsNum(dnsStats.avg) + ' / ' + fmtMsNum(dnsStats.max) + 'ms') : dnsTarget;
+				dnsTitle = dnsTarget + (dnsStats ? (' · ' + zi18n.t('wp.dist_dns') + ': ' + fmtMsNum(dnsStats.avg) + ' / ' + fmtMsNum(dnsStats.max) + ' ms') : '');
+				prxSub = proxyActive ? (proxyStats ? ((en ? 'Avg ' : '均 ') + fmtMsNum(proxyStats.avg) + ' / ' + fmtMsNum(proxyStats.max) + 'ms') : (proxyTarget || d.proxy_label || (en ? 'Proxy Engine' : '代理引擎'))) : (en ? 'No proxy engine' : '未检测到代理');
+				prxTitle = (proxyTarget || d.proxy_label || zi18n.t('wp.leg_proxy')) + (proxyStats ? (' · ' + fmtMsNum(proxyStats.avg) + ' / ' + fmtMsNum(proxyStats.max) + ' ms') : '');
+
+				var gradeKey = 'wp.grade_stable', gradeCls = 'is-ok';
+				if (!d.wan_up || lossNum >= 5 || (cnStats && cnStats.p95 >= 180) || (jitterNum != null && jitterNum >= 25)) { gradeKey = 'wp.grade_degraded'; gradeCls = 'is-danger'; }
+				else if (lossNum > 0 || (jitterNum != null && jitterNum >= 8) || (peakJitter != null && peakJitter >= 20) || deltaDrops > 0) { gradeKey = 'wp.grade_jitter'; gradeCls = 'is-warn'; }
+				if (gradeEl) { gradeEl.hidden = false; gradeEl.className = 'zora-wp-grade ' + gradeCls; gradeEl.textContent = zi18n.t(gradeKey); }
+			} else {
+				var sum = (sd && sd.summary && typeof sd.summary === 'object') ? sd.summary : {};
+				var sPts = (sd && Array.isArray(sd.points)) ? sd.points : [];
+				var hCn = [], hDns = [], hPrx = [], hLoss = 0, hDrops = 0;
+				for (var hi = 0; hi < sPts.length; hi++) {
+					var hp = sPts[hi] || {};
+					var hc = wpNumOrNull(hp.cn_ms), hd = wpNumOrNull(hp.dns_ms), hx = wpNumOrNull(hp.proxy_ms);
+					if (hc != null) hCn.push(hc);
+					if (hd != null) hDns.push(hd);
+					if (proxyActive && hx != null) hPrx.push(hx);
+					hLoss += (wpNumOrNull(hp.loss) || 0);
+					hDrops += (wpNumOrNull(hp.drops) || 0);
+				}
+				var hCnSt = computeSeriesStats(hCn), hDnsSt = computeSeriesStats(hDns), hPrxSt = proxyActive ? computeSeriesStats(hPrx) : null;
+				var sCnAvg = wpNumOrNull(sum.cn_avg); if (sCnAvg == null && hCnSt) sCnAvg = hCnSt.avg;
+				var sCnP95 = wpNumOrNull(sum.cn_p95); if (sCnP95 == null && hCnSt) sCnP95 = hCnSt.p95;
+				var sCnMax = wpNumOrNull(sum.cn_max); if (sCnMax == null && hCnSt) sCnMax = hCnSt.max;
+				var sCnMin = wpNumOrNull(sum.cn_min); if (sCnMin == null && hCnSt) sCnMin = hCnSt.min;
+				var sDnsAvg = wpNumOrNull(sum.dns_avg); if (sDnsAvg == null && hDnsSt) sDnsAvg = hDnsSt.avg;
+				var sPrxAvg = wpNumOrNull(sum.proxy_avg); if (sPrxAvg == null && hPrxSt) sPrxAvg = hPrxSt.avg;
+				var sCount = Math.max(0, Number(sum.count != null ? sum.count : sPts.length) || 0);
+				var sLossCnt = Math.max(0, Number(sum.loss_cnt != null ? sum.loss_cnt : hLoss) || 0);
+				var sLossPct = wpNumOrNull(sum.loss_pct);
+				if (sLossPct == null) sLossPct = sCount > 0 ? Math.min(100, (sLossCnt / sCount) * 100) : 0;
+				var sDrops = Math.max(0, Number(sum.drops != null ? sum.drops : hDrops) || 0);
+				liveCnAvg = sCnAvg;
+
+				cnLbl = en ? 'WAN Avg' : '宽带均值';
+				dnsLbl = en ? 'DNS Avg' : 'DNS 均值';
+				prxLbl = en ? 'Proxy Avg' : '代理均值';
+				lossLbl = d.qosmate ? (en ? 'Loss & Drops' : '丢包与队列') : (en ? 'Window Loss' : '区间丢包');
+				cnVal = (sCnAvg != null) ? (fmtMsNum(sCnAvg) + ' ms') : '--';
+				jitterSub = 'P95 ' + (sCnP95 != null ? fmtMsNum(sCnP95) : '--') + ' · ' + (en ? 'Max ' : '峰 ') + (sCnMax != null ? (fmtMsNum(sCnMax) + 'ms') : '--');
+				cnTitle = wanTargetFull + (sCnAvg != null ? (' · Min/Avg/P95/Max: ' + fmtMsNum(sCnMin) + ' / ' + fmtMsNum(sCnAvg) + ' / ' + fmtMsNum(sCnP95) + ' / ' + fmtMsNum(sCnMax) + ' ms') : '');
+				dnsVal = (sDnsAvg != null) ? (fmtMsNum(sDnsAvg) + ' ms') : '--';
+				dnsSub = hDnsSt ? ((en ? 'Min ' : '低 ') + fmtMsNum(hDnsSt.min) + ' / ' + (en ? 'Max ' : '峰 ') + fmtMsNum(hDnsSt.max) + 'ms') : (en ? 'Window avg' : '区间均值');
+				dnsTitle = dnsTarget + (sDnsAvg != null ? (' · Avg ' + fmtMsNum(sDnsAvg) + ' ms') : '');
+				prxVal = proxyActive ? ((sPrxAvg != null) ? (fmtMsNum(sPrxAvg) + ' ms') : '--') : (en ? 'Disabled' : '未启用');
+				prxSub = proxyActive ? (hPrxSt ? ((en ? 'Min ' : '低 ') + fmtMsNum(hPrxSt.min) + ' / ' + (en ? 'Max ' : '峰 ') + fmtMsNum(hPrxSt.max) + 'ms') : (en ? 'Window avg' : '区间均值')) : (en ? 'No proxy engine' : '未检测到代理');
+				prxTitle = (proxyTarget || d.proxy_label || zi18n.t('wp.leg_proxy')) + (sPrxAvg != null ? (' · Avg ' + fmtMsNum(sPrxAvg) + ' ms') : '');
+				lossValStr = fmtMsNum(sLossPct) + '%';
+				lossSub = d.qosmate
+					? (en ? (sLossCnt + ' loss · ' + sDrops + ' drops') : (sLossCnt + ' 次丢包 · ' + sDrops + ' 队列丢'))
+					: (en ? (sLossCnt + ' loss · ' + sCount + ' pts') : (sLossCnt + ' 次丢包 · ' + sCount + ' 样本'));
+			}
 
 			var wanDev = String(d.wan_dev || '').trim() || 'wan', wanIp = String(d.wan_ip || '').trim(), wanIp6 = String(d.wan_ip6 || '').trim(), chgHtml;
 			if (ipChanges.length > 0) {
@@ -588,20 +1296,12 @@ return baseclass.extend({
 				return kv('zora-wp-kpi', lbl, '<span class="zora-kpi-val' + (vCls || '') + '">' + esc(val) + '</span>', '<span class="zora-kpi-sub' + (sCls || '') + '" title="' + esc(sTitle || sub) + '">' + esc(sub) + '</span>', boxTitle);
 			};
 			return '<div class="zora-wp-kpis tabular">' +
-				wpKpi(en ? 'WAN Ping' : '宽带延迟', cnVal, '', jitterSub, '', cnTitle, cnTitle) +
-				wpKpi(en ? 'DNS Latency' : 'DNS 耗时', dnsVal, '', dnsSub, '', dnsTitle, dnsTitle) +
-				wpKpi(en ? 'Proxy Resolve' : '代理解析', prxVal, d.proxy_active ? '' : ' is-muted', prxSub, '', prxTitle, prxTitle) +
-				wpKpi(d.qosmate ? (en ? 'Loss & QoS 1:11' : '丢包与 QoS') : (en ? 'Loss & Jitter' : '丢包与峰抖'), fmtMsNum(lossNum) + '%', '', lossSub, '', lossSub) +
-			'</div>' + self.buildWanSparklineHtml(samples, { proxyActive: !!d.proxy_active, cnAvg: cnStats ? cnStats.avg : null, hourly: hourly, range: self._wpRange }) + self.buildSitesGridHtml(en) + wanBarHtml;
+				wpKpi(cnLbl, cnVal, '', jitterSub, '', cnTitle, cnTitle) +
+				wpKpi(dnsLbl, dnsVal, '', dnsSub, '', dnsTitle, dnsTitle) +
+				wpKpi(prxLbl, prxVal, proxyActive ? '' : ' is-muted', prxSub, '', prxTitle, prxTitle) +
+				wpKpi(lossLbl, lossValStr, '', lossSub, '', lossSub) +
+			'</div>' + self.buildWanSparklineHtml(samples, { proxyActive: proxyActive, cnAvg: liveCnAvg, series: sd, scrubModel: scrubModel }) + self.buildSitesGridHtml(en) + wanBarHtml;
 		});
-		if (patched && this._wpHoverIdx >= 0) {
-			if (this._wpChartPts && this._wpChartPts.length) {
-				this._wpHoverIdx = Math.min(this._wpHoverIdx, this._wpChartPts.length - 1);
-				this._applyWpHover(this._wpHoverIdx);
-			} else {
-				this._wpHoverIdx = -1;
-			}
-		}
 		if (!this._wpProbeAutoDone && !this._wpProbeInFlight) this.probeAllSites(false);
 	},
 
@@ -610,8 +1310,8 @@ return baseclass.extend({
 		if (!pts || !pts.length) return;
 		var rect = stage.getBoundingClientRect();
 		if (!rect || rect.width <= 0) return;
-		var plotPx = Math.max(1, rect.width * (530 / 540));
-		var targetX = Math.max(0, Math.min(1, (ev.clientX - rect.left) / plotPx)) * 530;
+		var plotPx = Math.max(1, rect.width * (WP_PLOT_W / WP_SVG_W));
+		var targetX = Math.max(0, Math.min(1, (ev.clientX - rect.left) / plotPx)) * WP_PLOT_W;
 		var idx = 0, bestDist = Infinity;
 		for (var i = 0; i < pts.length; i++) {
 			var dist = Math.abs(pts[i].x - targetX);
@@ -625,10 +1325,11 @@ return baseclass.extend({
 
 	_renderWpHoverReadout: function(pt) {
 		var en = zi18n.isEn();
-		var tsStr = pt.isHourly ? fmtMonthDayHour(pt.ts) : fmtClockHMS(pt.ts);
+		var tsStr = fmtWpHoverTime(pt.ts, this._wpResolution, this._isWpLive());
 		var parts = ['<span class="zlc-d-badge is-scrub mono tabular">' + esc(tsStr) + '</span>'];
 		if (pt.cn_ms != null) {
-			var peakHtml = (pt.isHourly && pt.cn_max != null) ? (' <span class="zora-muted-note">(' + (en ? 'max ' : '峰 ') + fmtMsNum(pt.cn_max) + ')</span>') : '';
+			var showPeak = (!this._isWpLive() && pt.cn_max != null && pt.cn_max > pt.cn_ms + 0.5);
+			var peakHtml = showPeak ? (' <span class="zora-muted-note">(' + (en ? 'max ' : '峰 ') + fmtMsNum(pt.cn_max) + ')</span>') : '';
 			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--accent)"></span>' + esc(zi18n.t('wp.leg_cn')) + ' <strong>' + fmtMsNum(pt.cn_ms) + 'ms</strong>' + peakHtml + '</span>');
 		} else {
 			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--accent)"></span>' + esc(zi18n.t('wp.leg_cn')) + ' <strong>--</strong></span>');
@@ -640,9 +1341,9 @@ return baseclass.extend({
 			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--proxy-down)"></span>' + esc(zi18n.t('wp.leg_proxy')) + ' <strong>' + fmtMsNum(pt.proxy_ms) + 'ms</strong></span>');
 		}
 		if (pt.cn_loss === 1 || pt.loss > 0 || pt.loss_cnt > 0) {
-			var lossTxt = (!pt.isHourly && pt.cn_loss === 1)
+			var lossTxt = (this._isWpLive() && pt.cn_loss === 1)
 				? (en ? 'Loss' : '丢包')
-				: (pt.loss > 0 ? ((en ? 'Loss ' : '丢包 ') + fmtMsNum(pt.loss) + '%') : ((en ? 'Loss ×' : '丢包 ×') + pt.loss_cnt));
+				: (pt.loss_cnt > 0 ? ((en ? 'Loss ×' : '丢包 ×') + pt.loss_cnt) : ((en ? 'Loss ' : '丢包 ') + fmtMsNum(pt.loss) + '%'));
 			parts.push('<span class="badge-pill is-xs is-danger tabular">' + esc(lossTxt) + '</span>');
 		}
 		return '<div class="zora-wp-legend">' + parts.join('') + '</div>';
@@ -657,7 +1358,7 @@ return baseclass.extend({
 		var dotPrx = ov.byId('zora-wp-dot-prx');
 		var pt = (hoverIdx != null && hoverIdx >= 0 && pts && hoverIdx < pts.length) ? pts[hoverIdx] : null;
 		if (!pt) {
-			if (readoutEl) readoutEl.innerHTML = this._wpLegendHtml || '';
+			if (readoutEl && !this._wpBrushing) readoutEl.innerHTML = this._wpLegendHtml || '';
 			if (lineEl) lineEl.classList.remove('is-visible');
 			if (dotCn) dotCn.classList.remove('is-visible');
 			if (dotDns) dotDns.classList.remove('is-visible');
@@ -677,7 +1378,7 @@ return baseclass.extend({
 		var placeDot = function(dot, ySvg) {
 			if (!dot) return;
 			if (ySvg != null && isFinite(ySvg) && stageW > 0 && stageH > 0) {
-				dot.style.transform = 'translate3d(' + ((pt.x / 540) * stageW).toFixed(1) + 'px,' + ((ySvg / 120) * stageH).toFixed(1) + 'px,0) translate(-50%,-50%)';
+				dot.style.transform = 'translate3d(' + ((pt.x / WP_SVG_W) * stageW).toFixed(1) + 'px,' + ((ySvg / WP_SVG_H) * stageH).toFixed(1) + 'px,0) translate(-50%,-50%)';
 				dot.classList.add('is-visible');
 			} else {
 				dot.classList.remove('is-visible');
@@ -688,73 +1389,180 @@ return baseclass.extend({
 		placeDot(dotPrx, pt.yPrx);
 	},
 
+	_buildWpScrubberHtml: function(model, winStart, winEnd, isLive, en) {
+		if (!model) return '';
+		var pts = model.points, n = pts.length, domainSec = model.domainSec;
+		var baseY = WP_SCRUB_H - 2, plotH = Math.max(4, baseY - 3), peak = Math.max(20, model.maxCn || 20);
+		var lineSegs = [], areaParts = [], run = [], i;
+		var flushRun = function(r) {
+			if (!r.length) return;
+			if (r.length === 1) {
+				var px = r[0].x.toFixed(1), py = r[0].y.toFixed(1);
+				lineSegs.push('M' + Math.max(0, r[0].x - 1).toFixed(1) + ',' + py + ' L' + Math.min(WP_SCRUB_W, r[0].x + 1).toFixed(1) + ',' + py);
+				return;
+			}
+			var segs = r.map(function(p, idx) { return (idx === 0 ? 'M' : 'L') + p.x.toFixed(1) + ',' + p.y.toFixed(1); });
+			lineSegs.push(segs.join(' '));
+			areaParts.push('M' + r[0].x.toFixed(1) + ',' + baseY + ' L' + r[0].x.toFixed(1) + ',' + r[0].y.toFixed(1) + ' ' + segs.slice(1).join(' ') + ' L' + r[r.length - 1].x.toFixed(1) + ',' + baseY + ' Z');
+		};
+		for (i = 0; i < n; i++) {
+			var p = pts[i];
+			if (p.cn_ms != null) {
+				var sx = Math.max(0, Math.min(1, (p.ts - model.minTs) / domainSec)) * WP_SCRUB_W;
+				var sy = baseY - Math.max(0, Math.min(1, p.cn_ms / peak)) * plotH;
+				run.push({ x: sx, y: sy });
+			} else if (run.length) {
+				flushRun(run); run = [];
+			}
+		}
+		flushRun(run);
+
+		var cStart = Math.max(model.minTs, Math.min(model.maxTs, winStart));
+		var cEnd = Math.max(cStart, Math.min(model.maxTs, winEnd));
+		var selW = Math.max(1.8, Math.min(100, ((cEnd - cStart) / domainSec) * 100));
+		var selL = Math.max(0, Math.min(100 - selW, ((cStart - model.minTs) / domainSec) * 100));
+		var midTs = Math.round((model.minTs + model.maxTs) * 0.5);
+
+		return '<div class="zora-wp-scrubber" id="zora-wp-scrubber" role="region" aria-label="' + esc(en ? 'Latency history timeline — click to jump or drag to brush a range' : '延迟历史时间轴 — 点击跳转或拖拽框选任意时间段') + '">' +
+			'<div class="zora-wp-scrub-track">' +
+				'<svg class="zora-wp-scrub-svg" viewBox="0 0 ' + WP_SCRUB_W + ' ' + WP_SCRUB_H + '" preserveAspectRatio="none" aria-hidden="true">' +
+					(areaParts.length ? '<path d="' + areaParts.join(' ') + '" fill="var(--accent)" fill-opacity="0.14"/>' : '') +
+					(lineSegs.length ? '<path d="' + lineSegs.join(' ') + '" fill="none" stroke="var(--accent)" stroke-width="1.2" stroke-opacity="0.52" vector-effect="non-scaling-stroke"/>' : '') +
+				'</svg>' +
+				'<div class="zora-wp-scrub-sel' + (isLive ? ' is-live' : '') + '" id="zora-wp-scrub-sel" style="left:' + selL.toFixed(2) + '%;width:' + selW.toFixed(2) + '%;"></div>' +
+				'<div class="zora-wp-scrub-hover" id="zora-wp-scrub-hover"></div>' +
+			'</div>' +
+			'<div class="zora-wp-scrub-ticks mono tabular">' +
+				'<span>' + esc(fmtWpScrubTick(model.minTs, domainSec)) + '</span>' +
+				'<span>' + esc(fmtWpScrubTick(midTs, domainSec)) + '</span>' +
+				'<span>' + esc(en ? 'Now' : '现在') + '</span>' +
+			'</div>' +
+			'<div class="zora-wp-scrub-tip mono tabular" id="zora-wp-scrub-tip"></div>' +
+		'</div>';
+	},
+
 	buildWanSparklineHtml: function(samples, opts) {
 		var en = zi18n.isEn(); opts = opts || {};
 		var proxyActive = !!opts.proxyActive;
-		var range = (opts.range === '24h' || opts.range === '7d') ? opts.range : '15m';
-		var isHourly = (range === '24h' || range === '7d');
-		var hourlyRaw = Array.isArray(opts.hourly) ? opts.hourly : [];
-		var sortedHourly = hourlyRaw.filter(function(b) { return b && typeof b === 'object'; }).slice().sort(function(a, b) {
-			return (Number(a.ts || a.t) || 0) - (Number(b.ts || b.t) || 0);
-		});
-		var hasHourly = sortedHourly.length > 0;
+		var isLive = this._isWpLive(), span = this._wpSpan, sd = isLive ? null : opts.series;
+		var nowSec = Math.floor(Date.now() / 1000);
 		this._wpProxyActive = proxyActive;
 
-		var rawSeries;
-		if (isHourly) {
-			if (range === '24h') {
-				var lastHrTs = hasHourly ? (Number(sortedHourly[sortedHourly.length - 1].ts || sortedHourly[sortedHourly.length - 1].t) || 0) : 0;
-				var cut24h = Math.max(Math.floor(Date.now() / 1000), lastHrTs) - 86400;
-				var h24 = sortedHourly.filter(function(b) { return (Number(b.ts || b.t) || 0) >= cut24h; });
-				rawSeries = h24.length ? h24 : sortedHourly.slice(-24);
+		var rawSeries = isLive
+			? (Array.isArray(samples) ? samples : [])
+			: ((sd && Array.isArray(sd.points)) ? sd.points : []);
+		var resolution = isLive ? '15s' : String((sd && sd.resolution) || (span === '7d' ? '1h' : '1m'));
+		this._wpResolution = resolution;
+
+		var winStart = 0, winEnd = 0;
+		if (!isLive) {
+			if (this._wpZoom && this._wpZoom.end > this._wpZoom.start) {
+				winStart = this._wpZoom.start; winEnd = this._wpZoom.end;
+			} else if (sd && Number(sd.end_ts) > Number(sd.start_ts)) {
+				winStart = Math.floor(Number(sd.start_ts)); winEnd = Math.ceil(Number(sd.end_ts));
 			} else {
-				rawSeries = sortedHourly;
+				winEnd = nowSec; winStart = nowSec - (WP_SPAN_SEC[span] || 3600);
 			}
 		} else {
-			rawSeries = Array.isArray(samples) ? samples : [];
+			if (rawSeries.length >= 2) {
+				winStart = Math.floor(Number(rawSeries[0].ts) || (nowSec - 900));
+				winEnd = Math.ceil(Number(rawSeries[rawSeries.length - 1].ts) || nowSec);
+				if (winEnd <= winStart) winStart = winEnd - 900;
+			} else {
+				winEnd = nowSec; winStart = nowSec - 900;
+			}
 		}
+		this._wpViewStart = winStart;
+		this._wpViewEnd = winEnd;
+		var winSec = Math.max(1, winEnd - winStart);
 
+		var spanTips = {
+			'15m': en ? 'Live 15s samples (15m)' : '实时 15 秒采样（近 15 分钟）',
+			'1h': en ? 'Last 1 hour' : '近 1 小时',
+			'6h': en ? 'Last 6 hours' : '近 6 小时',
+			'24h': en ? 'Last 24 hours' : '近 24 小时',
+			'7d': en ? 'Last 7 days' : '近 7 天'
+		};
 		var rangesHtml = '<div class="zora-wp-ranges" role="tablist" aria-label="' + esc(en ? 'Latency range' : '延迟时间范围') + '">' +
-			[{ k: '15m', l: '15m' }, { k: '24h', l: '24h' }, { k: '7d', l: '7d' }].map(function(r) {
-				var act = (range === r.k);
-				var emptyHr = (r.k !== '15m' && !hasHourly);
-				var tip = emptyHr ? (en ? 'Hourly history is accumulating' : '小时历史数据正在自动累积') : (r.k === '15m' ? (en ? 'Live 15s samples' : '实时 15 秒采样') : (r.k === '24h' ? (en ? 'Last 24 hours (hourly)' : '近 24 小时（每小时聚合）') : (en ? 'Retained 7-day history (hourly)' : '近 7 天保留历史（每小时聚合）')));
-				return '<button type="button" class="zora-wp-range-btn' + (act ? ' is-active' : '') + (emptyHr ? ' is-empty' : '') + '" data-wp-range="' + r.k + '" role="tab" aria-selected="' + (act ? 'true' : 'false') + '" title="' + esc(tip) + '">' + r.l + '</button>';
-			}).join('') + '</div>';
+			WP_SPANS.map(function(k) {
+				var act = (k === '15m' ? isLive : (span === k && !this._wpZoom));
+				return '<button type="button" class="zora-wp-range-btn' + (act ? ' is-active' : '') + '" data-wp-range="' + k + '" role="tab" aria-selected="' + (act ? 'true' : 'false') + '" title="' + esc(spanTips[k]) + '">' + k + '</button>';
+			}, this).join('') +
+			'<button type="button" class="zora-wp-range-btn zora-wp-cal-btn' + (span === 'custom' ? ' is-active' : '') + '" data-wp-cal="1" title="' + esc(en ? 'Custom date & hour range' : '自定义日期与时段范围') + '" aria-label="' + esc(en ? 'Custom date & hour range' : '自定义日期与时段范围') + '">' + SVG_WP_CAL + '</button>' +
+		'</div>';
 
 		var leg = function(col, key) { return '<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:' + col + '"></span>' + esc(zi18n.t(key)) + '</span>'; };
-		var defaultLegend = '<div class="zora-wp-legend">' +
+		var modeBadge;
+		if (isLive) {
+			modeBadge = '<span class="zlc-d-badge is-live">' + esc(en ? '15m Live' : '15m 实时') + '</span>';
+		} else {
+			var bLbl = this._wpZoom ? (en ? 'Zoom' : '框选区间') : span;
+			modeBadge = '<span class="zlc-d-badge is-scrub">' + esc(bLbl + ' · ' + resolution) + '</span>' +
+				(rawSeries.length ? ('<span class="zora-muted-note tabular">' + esc(en ? (rawSeries.length + ' pts') : (rawSeries.length + ' 点')) + '</span>') : '');
+		}
+		var defaultLegend = '<div class="zora-wp-legend">' + modeBadge +
 			leg('var(--accent)', 'wp.leg_cn') + leg('var(--ok)', 'wp.leg_dns') +
 			(proxyActive ? '<span class="zora-wp-leg-item"><span class="zora-wp-leg-dash" aria-hidden="true"></span>' + esc(zi18n.t('wp.leg_proxy')) + '</span>' : '') +
 			leg('var(--danger)', 'wp.leg_loss') + '</div>';
 		this._wpLegendHtml = defaultLegend;
 
+		var bounds = this._getWpViewBounds();
+		var maxDur = Math.max(WP_MAX_ZOOM_SEC, bounds.maxAllowed - bounds.minAllowed);
+		var disPanL = winStart <= bounds.minAllowed + 10;
+		var disPanR = winEnd >= bounds.maxAllowed - 10;
+		var disZoomOut = winSec >= maxDur - 10;
+		var disZoomIn = winSec <= WP_MIN_ZOOM_SEC + 5;
+		var zbHint = this._wpSeriesLoading
+			? (en ? 'Loading…' : '加载中…')
+			: (this._wpSeriesError ? (en ? 'History unavailable' : '暂无历史接口') : '');
+		var zoombarHtml = '<div class="zora-wp-zoombar" id="zora-wp-zoombar"' + (isLive ? ' hidden' : '') + '>' +
+			'<div class="zora-wp-zb-info">' +
+				'<span class="mono tabular" id="zora-wp-zb-range">' + esc(fmtWpWindowRange(winStart, winEnd, resolution)) + '</span>' +
+				'<span class="zora-wp-zb-res">' + esc(resolution) + '</span>' +
+				(zbHint ? '<span class="zora-wp-hint">' + esc(zbHint) + '</span>' : '') +
+			'</div>' +
+			'<div class="zora-wp-zb-acts">' +
+				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="pan-left"' + (disPanL ? ' disabled' : '') + ' title="' + esc(en ? 'Pan earlier (50%)' : '向前平移 50%') + '" aria-label="' + esc(en ? 'Pan earlier' : '向前平移') + '">' + SVG_WP_LEFT + '</button>' +
+				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="pan-right"' + (disPanR ? ' disabled' : '') + ' title="' + esc(en ? 'Pan later (50%)' : '向后平移 50%') + '" aria-label="' + esc(en ? 'Pan later' : '向后平移') + '">' + SVG_WP_RIGHT + '</button>' +
+				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="zoom-out"' + (disZoomOut ? ' disabled' : '') + ' title="' + esc(en ? 'Zoom out 2×' : '缩小 2×') + '" aria-label="' + esc(en ? 'Zoom out' : '缩小') + '">' + SVG_WP_MINUS + '</button>' +
+				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="zoom-in"' + (disZoomIn ? ' disabled' : '') + ' title="' + esc(en ? 'Zoom in 2×' : '放大 2×') + '" aria-label="' + esc(en ? 'Zoom in' : '放大') + '">' + SVG_WP_PLUS + '</button>' +
+				'<button type="button" class="micro-pill is-xs is-live zora-wp-zb-live" data-wp-zb="live" title="' + esc(en ? 'Back to live 15m stream (or double-click chart)' : '返回 15 分钟实时监控（或双击图表）') + '"><span class="zora-wp-zb-dot" aria-hidden="true"></span><span>' + esc(en ? 'Live' : '实时') + '</span></button>' +
+			'</div>' +
+		'</div>';
+
+		var scrubberHtml = this._buildWpScrubberHtml(opts.scrubModel, winStart, winEnd, isLive, en);
+
 		if (!rawSeries.length) {
 			this._wpChartPts = [];
 			this._wpHoverIdx = -1;
-			var emptyTxt = isHourly
-				? (en ? 'No hourly latency history yet — buckets build automatically' : '暂无小时级延迟历史，系统将每小时自动累积')
-				: (en ? 'No latency samples' : '暂无延迟采样');
+			var emptyTxt = this._wpSeriesLoading
+				? (en ? 'Loading latency history…' : '正在加载历史延迟…')
+				: (!isLive
+					? (en ? 'No latency samples in this window — pan, zoom out, or return to Live' : '该时间段暂无延迟采样 — 可平移、缩小或点击返回实时')
+					: (en ? 'No latency samples' : '暂无延迟采样'));
 			return '<div class="zora-wp-chart-wrap zora-wan-chart-box">' +
 				'<div class="zora-wp-chart-head"><div class="zora-wp-readout tabular" id="zora-wp-readout">' + defaultLegend + '</div>' + rangesHtml + '</div>' +
-				emptyBox(esc(emptyTxt), 'margin-top:4px;') + '</div>';
+				zoombarHtml +
+				emptyBox(esc(emptyTxt), 'margin-top:4px;') +
+				scrubberHtml + '</div>';
 		}
 
-		var W = 540, H = 120, PAD_R = 10, PLOT_W = W - PAD_R, MIN_Y = 8, MAX_Y = H - 8, n = rawSeries.length;
+		var W = WP_SVG_W, H = WP_SVG_H, PLOT_W = WP_PLOT_W, MIN_Y = 8, MAX_Y = H - 8, n = rawSeries.length;
 		var validCn = [], maxAll = 20, minAll = Infinity, i;
-		var norm = new Array(n);
+		var norm = new Array(n), hasTimeX = (winEnd > winStart);
 		for (i = 0; i < n; i++) {
 			var s = rawSeries[i] || {};
 			var ts = Math.floor(Number(s.ts != null ? s.ts : s.t) || 0);
-			var cnLossFlag = (!isHourly && (s.cn_loss === 1 || s.cn_ms == null)) ? 1 : 0;
+			if (ts <= 0) hasTimeX = false;
+			var cnLossFlag = (isLive && (s.cn_loss === 1 || s.cn_ms == null)) ? 1 : 0;
 			var cnVal = cnLossFlag ? null : wpNumOrNull(s.cn_ms != null ? s.cn_ms : s.cn_avg);
 			var cnMax = wpNumOrNull(s.cn_max != null ? s.cn_max : s.cn_p95);
 			var dnsVal = wpNumOrNull(s.dns_ms != null ? s.dns_ms : s.dns_avg);
 			var prxVal = proxyActive ? wpNumOrNull(s.proxy_ms != null ? s.proxy_ms : s.proxy_avg) : null;
-			var lossCnt = isHourly ? (wpNumOrNull(s.loss) || 0) : (cnLossFlag ? 1 : 0);
-			var lossVal = isHourly
-				? (wpNumOrNull(s.loss_pct != null ? s.loss_pct : (s.loss != null ? s.loss : s.cn_loss)) || 0)
-				: (cnLossFlag ? 100 : (wpNumOrNull(s.loss_pct != null ? s.loss_pct : s.loss) || 0));
+			var lossCnt = isLive ? (cnLossFlag ? 1 : 0) : (wpNumOrNull(s.loss) || 0);
+			var lossVal = isLive
+				? (cnLossFlag ? 100 : (wpNumOrNull(s.loss_pct != null ? s.loss_pct : s.loss) || 0))
+				: (wpNumOrNull(s.loss_pct != null ? s.loss_pct : s.loss) || 0);
 			var dropsVal = wpNumOrNull(s.drops != null ? s.drops : s.q11_drops) || 0;
 			if (cnVal != null) { validCn.push(cnVal); if (cnVal > maxAll) maxAll = cnVal; if (cnVal < minAll) minAll = cnVal; }
 			if (dnsVal != null) { if (dnsVal > maxAll) maxAll = dnsVal; if (dnsVal < minAll) minAll = dnsVal; }
@@ -769,7 +1577,10 @@ return baseclass.extend({
 		}
 		if (yMax <= yMin) yMax = yMin + 10;
 		var yMid = Math.round((yMin + yMax) / 2), ySpan = Math.max(1, yMax - yMin);
-		var xOf = function(idx) { return n <= 1 ? (PLOT_W * 0.5) : ((idx / (n - 1)) * PLOT_W); };
+		var xOf = function(idx, ptTs) {
+			if (hasTimeX && ptTs > 0) return Math.max(0, Math.min(1, (ptTs - winStart) / winSec)) * PLOT_W;
+			return n <= 1 ? (PLOT_W * 0.5) : ((idx / (n - 1)) * PLOT_W);
+		};
 		var yOf = function(ms) {
 			var t = Math.max(0, Math.min(1, (Number(ms) - yMin) / ySpan));
 			return MAX_Y - t * (MAX_Y - MIN_Y);
@@ -777,7 +1588,7 @@ return baseclass.extend({
 
 		var pts = new Array(n), lossLines = [], lastCnX = null, lastCnY = null;
 		for (i = 0; i < n; i++) {
-			var r = norm[i], x = xOf(i);
+			var r = norm[i], x = xOf(i, r.ts);
 			var yCn = r.cn_ms != null ? yOf(r.cn_ms) : null;
 			var yDns = r.dns_ms != null ? yOf(r.dns_ms) : null;
 			var yPrx = r.proxy_ms != null ? yOf(r.proxy_ms) : null;
@@ -788,7 +1599,7 @@ return baseclass.extend({
 			pts[i] = {
 				idx: i, x: x, yCn: yCn, yDns: yDns, yPrx: yPrx, ts: r.ts,
 				cn_ms: r.cn_ms, cn_max: r.cn_max, dns_ms: r.dns_ms, proxy_ms: r.proxy_ms,
-				cn_loss: r.cn_loss, loss: r.loss, loss_cnt: r.loss_cnt, drops: r.drops, isHourly: isHourly
+				cn_loss: r.cn_loss, loss: r.loss, loss_cnt: r.loss_cnt, drops: r.drops
 			};
 		}
 		this._wpChartPts = pts;
@@ -799,15 +1610,14 @@ return baseclass.extend({
 		var prxPath = proxyActive ? wpBuildSparseSpline(pts, function(p) { return p.yPrx; }, monotoneFn, PLOT_W, MIN_Y, MAX_Y) : { stroke: '', area: '', count: 0 };
 
 		var rangeCnAvg = null;
-		if (!isHourly && opts.cnAvg != null && isFinite(Number(opts.cnAvg))) rangeCnAvg = Number(opts.cnAvg);
+		if (opts.cnAvg != null && isFinite(Number(opts.cnAvg))) rangeCnAvg = Number(opts.cnAvg);
 		else if (validCn.length >= 2) { var st = computeSeriesStats(validCn); if (st) rangeCnAvg = st.avg; }
 
 		var avgGuideHtml = (rangeCnAvg != null && validCn.length >= 2)
 			? '<line x1="0" y1="' + yOf(rangeCnAvg).toFixed(2) + '" x2="' + W + '" y2="' + yOf(rangeCnAvg).toFixed(2) + '" stroke="rgba(var(--accent-rgb), 0.25)" stroke-width="1.1" stroke-dasharray="4 3" vector-effect="non-scaling-stroke"><title>' + esc(zi18n.t('wp.avg_guide', { val: fmtMsNum(rangeCnAvg) })) + '</title></line>' : '';
-		var liveDotHtml = (!isHourly && lastCnX !== null && lastCnY !== null)
+		var liveDotHtml = (isLive && lastCnX !== null && lastCnY !== null)
 			? '<span class="zora-wan-live-dot' + ((pts[n - 1] && (pts[n - 1].cn_loss === 1 || pts[n - 1].cn_ms == null)) ? ' is-loss' : '') + '" style="left:' + Math.max(1.5, Math.min(99.5, (lastCnX / W) * 100)).toFixed(2) + '%;top:' + Math.max(4, Math.min(96, (lastCnY / H) * 100)).toFixed(2) + '%;" aria-hidden="true"></span>' : '';
 
-		var fmtAxisX = function(ts) { return range === '7d' ? fmtMonthDayHour(ts) : fmtClockShort(ts); };
 		var hGrid = [34, 60, 86].map(function(gy) {
 			return '<line x1="0" y1="' + gy + '" x2="' + W + '" y2="' + gy + '" stroke="var(--hairline)" stroke-width="1" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>';
 		}).join('');
@@ -815,10 +1625,15 @@ return baseclass.extend({
 			return '<line x1="' + gx + '" y1="0" x2="' + gx + '" y2="' + H + '" stroke="var(--hairline)" stroke-width="1" vector-effect="non-scaling-stroke" opacity="0.5"/>';
 		}).join('');
 
+		var axisStart = fmtWpAxisX(winStart, winSec, resolution);
+		var axisMid = fmtWpAxisX(Math.round((winStart + winEnd) * 0.5), winSec, resolution);
+		var axisEnd = isLive ? (en ? 'Now' : '现在') : fmtWpAxisX(winEnd, winSec, resolution);
+
 		return '<div class="zora-wp-chart-wrap zora-wan-chart-box">' +
 			'<div class="zora-wp-chart-head"><div class="zora-wp-readout tabular" id="zora-wp-readout">' + defaultLegend + '</div>' + rangesHtml + '</div>' +
+			zoombarHtml +
 			'<div class="zora-wp-plot"><div class="zora-wp-yaxis mono tabular"><span>' + yMax + 'ms</span><span>' + yMid + 'ms</span><span>' + yMin + 'ms</span></div>' +
-			'<div class="zora-wp-svg-box"><div class="zora-wp-svg-stage zora-wp-stage"><svg class="zora-wp-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-hidden="true">' +
+			'<div class="zora-wp-svg-box"><div class="zora-wp-svg-stage zora-wp-stage" title="' + esc(en ? 'Drag to brush-zoom · Ctrl/Cmd+Wheel zoom · Double-click live' : '拖拽框选放大 · Ctrl/Cmd+滚轮缩放 · 双击返回实时') + '"><svg class="zora-wp-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-hidden="true">' +
 				'<defs>' +
 					'<linearGradient id="zoraWpCnGrad" gradientUnits="userSpaceOnUse" x1="0" y1="' + MIN_Y + '" x2="0" y2="' + MAX_Y + '"><stop offset="0%" stop-color="var(--accent)" stop-opacity="0.22"/><stop offset="100%" stop-color="var(--accent)" stop-opacity="0.01"/></linearGradient>' +
 					'<linearGradient id="zoraWpDnsGrad" gradientUnits="userSpaceOnUse" x1="0" y1="' + MIN_Y + '" x2="0" y2="' + MAX_Y + '"><stop offset="0%" stop-color="var(--ok)" stop-opacity="0.10"/><stop offset="100%" stop-color="var(--ok)" stop-opacity="0"/></linearGradient>' +
@@ -832,12 +1647,14 @@ return baseclass.extend({
 				(cnPath.stroke ? '<path d="' + cnPath.stroke + '" fill="none" stroke="var(--accent)" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
 				'<line class="zora-wp-hover-line" id="zora-wp-hover-line" x1="0" y1="0" x2="0" y2="' + H + '" stroke="var(--ink-secondary)" stroke-width="1.2" stroke-dasharray="3 2" vector-effect="non-scaling-stroke"/>' +
 			'</svg>' + liveDotHtml +
+				'<div class="zora-wp-brush" id="zora-wp-brush" hidden></div>' +
 				'<span class="zora-wp-hover-dot is-cn" id="zora-wp-dot-cn" style="left:0;top:0;" aria-hidden="true"></span>' +
 				'<span class="zora-wp-hover-dot is-dns" id="zora-wp-dot-dns" style="left:0;top:0;" aria-hidden="true"></span>' +
 				'<span class="zora-wp-hover-dot is-prx" id="zora-wp-dot-prx" style="left:0;top:0;" aria-hidden="true"></span>' +
 			'</div><div class="zora-wp-xaxis mono tabular">' +
-				'<span>' + esc(fmtAxisX(pts[0] && pts[0].ts)) + '</span><span>' + esc(fmtAxisX(pts[Math.floor((n - 1) / 2)] && pts[Math.floor((n - 1) / 2)].ts)) + '</span><span>' + esc(fmtAxisX(pts[n - 1] && pts[n - 1].ts)) + '</span>' +
-			'</div></div></div></div>';
+				'<span>' + esc(axisStart) + '</span><span>' + esc(axisMid) + '</span><span>' + esc(axisEnd) + '</span>' +
+			'</div></div></div>' +
+			scrubberHtml + '</div>';
 	},
 
 	/* ======================================================================
