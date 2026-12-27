@@ -968,7 +968,7 @@ html[data-zora-mode="dark"] .orb-mini-bar, html[data-darkmode="true"] .orb-mini-
 @media (max-width: 980px) {
 	.zora-settings-grid { grid-template-columns: minmax(0, 1fr); }
 }
-.zora-settings-grid > *, .zora-settings-stack > *, .zora-set-card, .zora-set-stack, .zora-list-stack, .zora-scroll-table, .zora-compact-row, .zora-compact-main, .zora-check-item, .zora-check-left, .zora-check-left > div, .zora-wg-peer-card, .zora-feed-row, .zora-feed-meta { min-width: 0; max-width: 100%; }
+.zora-settings-grid > *, .zora-settings-stack > *, .zora-set-card, .zora-set-stack, .zora-list-stack, .zora-scroll-table, .zora-compact-row, .zora-compact-main, .zora-check-item, .zora-check-left, .zora-check-left > div, .zora-wg-peer-card, .zora-tunnel-card, .zora-feed-row, .zora-feed-meta { min-width: 0; max-width: 100%; }
 .zora-settings-stack { display: flex; flex-direction: column; gap: 14px; }
 .zora-set-card { padding: 20px 22px; }
 .zora-set-card h3 { margin: 0 0 8px; font-size: var(--fs-title); font-weight: 600; letter-spacing: -0.015em; line-height: 1.3; color: var(--ink-primary); }
@@ -1099,9 +1099,20 @@ html[data-zora-mode="dark"] .zora-toggle-chip.is-on, html[data-darkmode="true"] 
 @media (max-width: 560px) {
 	.zora-fd-guide-row { grid-template-columns: 1fr; gap: 2px; }
 }
-/* WireGuard Peer Cards & QR Modal */
+/* WireGuard Peer Cards, Live Telemetry & Tunnel Providers */
 .zora-wg-peer-card { padding: 11px 13px; border-radius: 16px; background: var(--surface-pure); border: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 6px; }
 .zora-wg-peer-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.zora-wg-dot { display: inline-block; width: 7px; height: 7px; border-radius: 999px; background: var(--ink-muted); opacity: 0.45; flex-shrink: 0; }
+.zora-wg-dot.is-on { background: var(--ok); opacity: 1; box-shadow: 0 0 0 2px var(--ok-soft); }
+.zora-wg-peer-live { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: var(--fs-xs); color: var(--ink-secondary); line-height: 1.35; }
+.zora-wg-live-sep { color: var(--ink-muted); opacity: 0.65; }
+.zora-tunnel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.zora-tunnel-card { padding: 11px 13px; border-radius: 16px; background: var(--surface-pure); border: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 5px; }
+.zora-tunnel-card.is-muted { opacity: 0.72; }
+.zora-tunnel-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.zora-tunnel-card-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; font-size: var(--fs-base); color: var(--ink-primary); }
+.zora-tunnel-meta { font-size: var(--fs-xs); color: var(--ink-secondary); overflow-wrap: anywhere; line-height: 1.35; }
+.zora-tunnel-note { font-size: var(--fs-xs); color: var(--ink-muted); line-height: 1.35; }
 .zora-wg-modal-grid { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 14px; align-items: start; }
 @media (max-width: 540px) {
 	.zora-wg-modal-grid { grid-template-columns: 1fr; }
@@ -2320,7 +2331,7 @@ html[data-zora-mode="dark"] .seg-control, html[data-darkmode="true"] .seg-contro
 /* Dark Mode KPI Letter-Spacing to Prevent Halation */
 html[data-zora-mode="dark"] .zora-kpi-val, html[data-darkmode="true"] .zora-kpi-val, html[data-zora-mode="dark"] .orb-metric-v, html[data-darkmode="true"] .orb-metric-v, html[data-zora-mode="dark"] .zora-pl-sum-item strong, html[data-darkmode="true"] .zora-pl-sum-item strong, html[data-zora-mode="dark"] .zora-ad-stat strong, html[data-darkmode="true"] .zora-ad-stat strong { letter-spacing: -0.028em; }
 /* Dark Mode Tonal Surfaces for Settings & Drawer Items */
-html[data-zora-mode="dark"] .ztd-dev-row, html[data-darkmode="true"] .ztd-dev-row, html[data-zora-mode="dark"] .zora-compact-row, html[data-darkmode="true"] .zora-compact-row, html[data-zora-mode="dark"] .zora-feed-row, html[data-darkmode="true"] .zora-feed-row, html[data-zora-mode="dark"] .zora-wg-peer-card, html[data-darkmode="true"] .zora-wg-peer-card, html[data-zora-mode="dark"] .zora-check-item:not(.is-bad), html[data-darkmode="true"] .zora-check-item:not(.is-bad), html[data-zora-mode="dark"] .switch-row:not(.is-cap-missing), html[data-darkmode="true"] .switch-row:not(.is-cap-missing) { background: rgba(255, 255, 255, 0.032); border-color: rgba(255, 255, 255, 0.055); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035); }
+html[data-zora-mode="dark"] .ztd-dev-row, html[data-darkmode="true"] .ztd-dev-row, html[data-zora-mode="dark"] .zora-compact-row, html[data-darkmode="true"] .zora-compact-row, html[data-zora-mode="dark"] .zora-feed-row, html[data-darkmode="true"] .zora-feed-row, html[data-zora-mode="dark"] .zora-wg-peer-card, html[data-darkmode="true"] .zora-wg-peer-card, html[data-zora-mode="dark"] .zora-tunnel-card, html[data-darkmode="true"] .zora-tunnel-card, html[data-zora-mode="dark"] .zora-check-item:not(.is-bad), html[data-darkmode="true"] .zora-check-item:not(.is-bad), html[data-zora-mode="dark"] .switch-row:not(.is-cap-missing), html[data-darkmode="true"] .switch-row:not(.is-cap-missing) { background: rgba(255, 255, 255, 0.032); border-color: rgba(255, 255, 255, 0.055); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035); }
 @media (hover: hover) and (pointer: fine) {
 	html[data-zora-mode="dark"] .ztd-dev-row:hover, html[data-darkmode="true"] .ztd-dev-row:hover { background: rgba(255, 255, 255, 0.058); border-color: rgba(255, 255, 255, 0.11); }
 }

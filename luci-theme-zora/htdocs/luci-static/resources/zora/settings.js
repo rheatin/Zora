@@ -28,6 +28,20 @@ function fmtRemaining(expTs, nowSec) {
 	if (left < 86400) { var h = Math.round(left / 3600); return L('剩余 ' + h + 'h', h + 'h left'); }
 	var d = Math.round(left / 86400); return L('剩余 ' + d + 'd', d + 'd left');
 }
+function formatAgo(ts) {
+	var n = Number(ts) || 0;
+	if (n <= 0) return L('从未', 'Never');
+	var diff = Math.max(0, Math.floor(Date.now() / 1000) - n);
+	if (diff < 60) return L(diff + '秒前', diff + 's ago');
+	if (diff < 3600) { var m = Math.floor(diff / 60); return L(m + '分钟前', m + 'm ago'); }
+	if (diff < 86400) { var h = Math.floor(diff / 3600); return L(h + '小时前', h + 'h ago'); }
+	var days = Math.floor(diff / 86400);
+	return L(days + '天前', days + 'd ago');
+}
+function wgEngineLabel(d) {
+	if (!d) return 'WireGuard';
+	return d.version || (d.engine === 'kernel' ? 'WireGuard (kernel)' : d.engine === 'wireguard-go' ? 'WireGuard (wireguard-go)' : d.engine === 'sing-box' ? 'WireGuard (sing-box)' : 'WireGuard');
+}
 
 /* ---- Declarative HTML & DOM Micro-Builders ---- */
 function gEl(id) { return dom.byId(id); }
@@ -2098,9 +2112,13 @@ return baseclass.extend({
 	renderWg: function(silent) {
 		var self = this;
 		if (!silent) this.bodyEl.innerHTML = zui.skeletonSettingsGridHtml();
-		safeCall(zrpc.callWgGet()).then(function(res) {
+		var tunnelsP = (typeof zrpc.callTunnelsGet === 'function')
+			? zrpc.callTunnelsGet().catch(function() { return null; })
+			: Promise.resolve(null);
+		Promise.all([safeCall(zrpc.callWgGet()), tunnelsP]).then(function(pair) {
 			if (self.section !== 'wg') return;
-			self.wgData = res || {};
+			self.wgData = pair[0] || {};
+			self.tunnelsData = pair[1] || null;
 			self.paintPreservingScroll(silent, function() { self.paintWg(); });
 		});
 	},
@@ -2108,13 +2126,82 @@ return baseclass.extend({
 	paintWg: function() {
 		var self = this;
 		var d = this.wgData || {};
+		var tData = this.tunnelsData;
+		var providers = (tData && Array.isArray(tData.providers)) ? tData.providers : [];
+		var buildProvidersCard = function() {
+			if (!providers.length) return '';
+			var activeCnt = (tData && tData.summary && tData.summary.active != null)
+				? (Number(tData.summary.active) || 0)
+				: providers.filter(function(pr) { return !!(pr && pr.running); }).length;
+			var kindLabel = function(k) {
+				if (k === 'vpn') return 'VPN';
+				if (k === 'mesh') return 'Mesh';
+				if (k === 'proxy_inbound') return L('入站', 'Inbound');
+				return k ? String(k) : 'Tunnel';
+			};
+			var cardsHtml = providers.map(function(pr) {
+				if (!pr) return '';
+				var isRun = !!pr.running, isInst = !!pr.installed;
+				var stCls = isRun ? 'is-ok' : (isInst ? 'is-warn' : '');
+				var stTxt = isRun ? L('运行中', 'Active') : (isInst ? L('已停止', 'Stopped') : L('未安装', 'Not Installed'));
+				var metaParts = [];
+				if (pr.engine) metaParts.push(String(pr.engine));
+				if (pr.interface && pr.interface !== pr.engine) metaParts.push(String(pr.interface));
+				if (pr.listen) metaParts.push(String(pr.listen));
+				if (Array.isArray(pr.ips) && pr.ips.length) metaParts.push(pr.ips.join(', '));
+				var pCnt = Number(pr.peer_count) || 0;
+				if (pCnt > 0) {
+					metaParts.push(pr.online_peers != null
+						? (Number(pr.online_peers) + '/' + pCnt + ' ' + L('在线', 'peers'))
+						: (pCnt + ' ' + L('节点', 'peers')));
+				}
+				var noteTxt;
+				if (pr.id === 'wireguard' || pr.managed) {
+					noteTxt = L('由 Zora 原生托管', 'Managed in Zora') + (pr.detail ? (' · ' + pr.detail) : '');
+				} else if (pr.detail) {
+					noteTxt = String(pr.detail);
+				} else if (isRun) {
+					noteTxt = L('已探测到运行实例', 'Live instance detected');
+				} else if (isInst) {
+					noteTxt = L('已安装，当前未运行', 'Installed, currently stopped');
+				} else {
+					noteTxt = L('未安装 · 安装后自动探测', 'Ready to detect once installed');
+				}
+				return '<div class="zora-tunnel-card' + (isRun ? ' is-active' : (!isInst ? ' is-muted' : '')) + '">' +
+					'<div class="zora-tunnel-card-head">' +
+						'<div class="zora-tunnel-card-title">' +
+							'<strong>' + esc(pr.label || pr.id || 'Provider') + '</strong>' +
+							'<span class="micro-pill">' + esc(kindLabel(pr.kind)) + '</span>' +
+						'</div>' +
+						'<span class="badge-pill ' + stCls + '">' + esc(stTxt) + '</span>' +
+					'</div>' +
+					(metaParts.length ? '<div class="zora-tunnel-meta mono tabular">' + esc(metaParts.join(' · ')) + '</div>' : '') +
+					'<div class="zora-tunnel-note">' + esc(noteTxt) + '</div>' +
+				'</div>';
+			}).join('');
+			return '<article class="bento-card zora-set-card" style="grid-column:1 / -1;">' +
+				'<div class="card-head">' +
+					'<div><h2 class="card-title">' + esc(L('隧道与入口提供方', 'Tunnel & Ingress Providers')) + '</h2>' +
+					'<p class="zora-card-desc">' + esc(L('自动探测本机 VPN、Mesh 组网与入站代理组件', 'Auto-detected local VPN, mesh, and inbound proxy providers')) + '</p></div>' +
+					'<span class="badge-pill tabular' + (activeCnt > 0 ? ' is-ok' : '') + '">' + activeCnt + ' / ' + providers.length + ' ' + esc(L('活跃', 'Active')) + '</span>' +
+				'</div>' +
+				'<div class="zora-tunnel-grid">' + cardsHtml + '</div>' +
+			'</article>';
+		};
 		if (d.success === false) {
-			this.bodyEl.innerHTML = '<div class="bento-card"><div class="alert-message warning"><h4>' + esc(L('WireGuard 端点未就绪', 'WireGuard Endpoint Not Ready')) + '</h4><p>' + esc(d.error || L('无法读取 wg-home 配置', 'Unable to read wg-home config')) + '</p></div></div>';
+			var pCardOnly = buildProvidersCard();
+			this.bodyEl.innerHTML = pCardOnly
+				? ('<div class="zora-settings-grid"><article class="bento-card zora-set-card" style="grid-column:1 / -1;"><div class="alert-message warning"><h4>' + esc(L('WireGuard 端点未就绪', 'WireGuard Endpoint Not Ready')) + '</h4><p>' + esc(d.error || L('无法读取 WireGuard 配置', 'Unable to read WireGuard config')) + '</p></div></article>' + pCardOnly + '</div>')
+				: ('<div class="bento-card"><div class="alert-message warning"><h4>' + esc(L('WireGuard 端点未就绪', 'WireGuard Endpoint Not Ready')) + '</h4><p>' + esc(d.error || L('无法读取 wg-home 配置', 'Unable to read wg-home config')) + '</p></div></div>');
 			return;
 		}
 		var running = !!d.service_running;
 		var listening = !!d.listening;
 		var peers = d.peers || [];
+		var onlineCount = (d.online_peers != null)
+			? (Number(d.online_peers) || 0)
+			: peers.filter(function(p) { return !!(p && p.online); }).length;
+		var engineLabel = wgEngineLabel(d);
 		var addr0 = (d.addresses || [])[0] || '';
 		var epHost = d.endpoint_host || window.location.hostname || '192.168.1.5';
 		var endpoint = epHost + (d.listen_port ? ':' + d.listen_port : '');
@@ -2124,7 +2211,14 @@ return baseclass.extend({
 			'<div class="zora-settings-grid">' +
 				'<article class="bento-card zora-set-card">' +
 					'<div class="card-head">' +
-						'<div><h2 class="card-title">' + esc(L('服务端', 'Server')) + '</h2><p class="zora-card-desc mono">' + esc(endpoint) + ' · ' + esc(d.version || 'sing-box') + '</p></div>' +
+						'<div style="min-width:0;">' +
+							'<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+								'<h2 class="card-title">' + esc(L('服务端', 'Server')) + '</h2>' +
+								(d.interface ? '<span class="badge-pill mono">' + esc(d.interface) + '</span>' : '') +
+								(peers.length ? '<span class="badge-pill tabular' + (onlineCount > 0 ? ' is-ok' : '') + '">' + onlineCount + ' / ' + peers.length + ' ' + esc(L('在线', 'online')) + '</span>' : '') +
+							'</div>' +
+							'<p class="zora-card-desc mono">' + esc(endpoint) + ' · ' + esc(engineLabel) + '</p>' +
+						'</div>' +
 						'<span class="badge-pill ' + (listening ? 'is-ok' : (running ? 'is-warn' : 'is-danger')) + '">' + esc(svcStatus) + '</span>' +
 					'</div>' +
 					'<div class="zora-set-stack">' +
@@ -2163,9 +2257,15 @@ return baseclass.extend({
 								var pk = p.public_key || '';
 								var shortPk = pk.length > 20 ? (pk.slice(0, 10) + '…' + pk.slice(-6)) : pk;
 								var hasKey = !!(pk && self.cache.wgConfigs[pk]);
+								var isOn = !!p.online;
+								var rxB = Number(p.rx_bytes) || 0, txB = Number(p.tx_bytes) || 0;
+								var liveParts = ['<span>' + esc(L('握手 ', 'Handshake ') + formatAgo(p.last_handshake)) + '</span>'];
+								if (p.endpoint) liveParts.push('<span class="mono">' + esc(p.endpoint) + '</span>');
+								if (rxB > 0 || txB > 0) liveParts.push('<span class="mono tabular">↓ ' + esc(fmtBytes(rxB)) + ' · ↑ ' + esc(fmtBytes(txB)) + '</span>');
 								return '<div class="zora-wg-peer-card">' +
 									'<div class="zora-wg-peer-top">' +
 										'<div style="min-width:0;flex:1 1 150px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+											'<span class="zora-wg-dot' + (isOn ? ' is-on' : '') + '" title="' + esc(isOn ? L('在线', 'Online') : L('离线', 'Offline')) + '" aria-label="' + esc(isOn ? L('在线', 'Online') : L('离线', 'Offline')) + '"></span>' +
 											'<strong style="min-width:0;overflow-wrap:anywhere;">' + esc(zrpc.stripEmoji(p.name) || L('未命名节点', 'Unnamed Peer')) + '</strong>' +
 											'<span class="badge-pill is-accent mono">' + esc(p.tunnel_ip || '-') + '</span>' +
 										'</div>' +
@@ -2176,6 +2276,7 @@ return baseclass.extend({
 											'<button type="button" class="btn-ghost is-sm is-danger-txt" data-wg-del="' + esc(pk) + '">' + esc(L('删除', 'Delete')) + '</button>' +
 										'</div>' +
 									'</div>' +
+									'<div class="zora-wg-peer-live">' + liveParts.join('<span class="zora-wg-live-sep">·</span>') + '</div>' +
 									'<div class="zora-muted-note mono">' + esc(L('公钥', 'Key')) + ': ' +
 										(pk
 											? ('<span data-wg-copy-pk="' + esc(pk) + '" title="' + esc(pk + ' · ' + L('点击复制公钥', 'Click to copy public key')) + '" role="button" tabindex="0" style="cursor:pointer;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:2px;">' + esc(shortPk) + '</span>')
@@ -2187,6 +2288,7 @@ return baseclass.extend({
 						'</div>' +
 					'</div>' +
 				'</article>' +
+				buildProvidersCard() +
 			'</div>';
 
 		var copyPkText = function(text) {
