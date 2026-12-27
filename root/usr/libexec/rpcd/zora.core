@@ -122,6 +122,7 @@ IDX.RPC_SCHEMA = {
 	autoget     = {},
 	autoset     = { enabled = "", threshold = "", window = "", ttl = "", ssh_password = "", ssh_user = "", web_auth = "" },
 	wgget       = {},
+	tunnelsget  = {},
 	wgadd       = { name = "" },
 	wgdel       = { pubkey = "" },
 	wgservice   = { action = "" },
@@ -345,9 +346,19 @@ do
 	end
 	local pfx = lan_ip:match("^(%d+%.%d+%.%d+%.)") or "192.168.1."
 	wgm = require "zora.wg"
-	wgm.setup({ conf = "/etc/wg-home/config.json", peers_file = STATE_DIR .. "/wg-peers.json", init = "/etc/init.d/wg-home",
-		rcdir = "/etc/rc.d", endpoint_host = "", lan_dns = lan_ip, lan_subnet = pfx .. "0/24",
-		server_public_key = "" })
+	wgm.setup({
+		iface = "wg0", conf = "/etc/wg-home/wg0.conf", sb_conf = "/etc/wg-home/config.json",
+		sock = "/var/run/wireguard/wg0.sock", init = "/etc/init.d/wg-go", sb_init = "/etc/init.d/wg-home",
+		rcdir = "/etc/rc.d", peers_file = STATE_DIR .. "/wg-peers.json",
+		endpoint_host = "", lan_dns = lan_ip, lan_subnet = pfx .. "0/24", server_public_key = "",
+	})
+end
+do
+	local ok_tm, tm = pcall(require, "zora.tunnels")
+	if ok_tm and type(tm) == "table" then
+		IDX.tunnelsm = tm
+		if IDX.tunnelsm.setup then IDX.tunnelsm.setup({ wg = wgm }) end
+	end
 end
 
 IDX.pid_alive = function(pid)
@@ -4248,6 +4259,7 @@ do
 		dnshits_clear = function() return domm.clear_hits and domm.clear_hits() end,
 		group_list = function() return methods.grouplist() end, port_list = function() return methods.portlist() end, port_presets = function() return methods.portpresets() end,
 		trusted_proxies = function() return (methods.proxylist() or {}).proxies or {} end, wg_status = function() return wgm and wgm.get and wgm.get() or nil end,
+		tunnels_status = function() return IDX.tunnelsm and IDX.tunnelsm.snapshot and IDX.tunnelsm.snapshot() or nil end,
 		presence_view = function() return IDX.presence and IDX.presence.view() or err("presence module missing") end,
 		traffic_reset = function() return IDX.traffic and IDX.traffic.trafficreset and IDX.traffic.trafficreset() or err("traffic module missing") end,
 		traffic_apply_policy = function() return IDX.traffic and IDX.traffic.apply_storage_policy and IDX.traffic.apply_storage_policy() end,
@@ -4475,14 +4487,15 @@ local HANDLERS = {
 	autoget            = { f = function() return methods.autoget() end },
 	autoset            = { f = function() return methods.autoset(req.enabled, req.threshold, req.window, req.ttl, req.ssh_password, req.ssh_user, req.web_auth) end, audit = "action" },
 	wgget              = { f = function() return methods.wgget() end, arrays = { "peers", "addresses", "allowed_ips" } },
+	tunnelsget         = { f = function() return IDX.tunnelsm and IDX.tunnelsm.snapshot and IDX.tunnelsm.snapshot() or { success = true, running = true, providers = {}, summary = { installed = 0, active = 0 } } end, arrays = { "providers", "ports", "ips", "addresses" } },
 	wgadd              = { f = function() return methods.wgadd(req.name) end, audit = "action" },
 	wgdel              = { f = function() return methods.wgdel(req.pubkey) end, audit = "action" },
 	wgservice          = { f = function() return methods.wgservice(req.action) end, audit = "action" },
 	wgset              = { f = function() return methods.wgset(req.listen_port, req.address, req.mtu) end, arrays = { "addresses" }, audit = "action" },
 	wgpeerips          = { f = function() return methods.wgpeerips(req.pubkey, req.allowed_ips) end, arrays = { "allowed_ips" }, audit = "action" },
 	wgrename           = { f = function() return methods.wgrename(req.pubkey, req.name) end, audit = "action" },
-	capabilities       = { f = function() return IDX.modules.capabilities(false) end },
-	modules_snapshot   = { f = function() return IDX.modules.modules_snapshot(req.wants) end, arrays = { "devices", "slots", "events", "addresses", "peers", "allowed_ips", "candidates", "priorities", "log", "schedules", "exclude", "egress_nodes", "egress_regions", "trusted_proxies", "attack_countries", "regions", "groups", "top_hosts", "nodes", "sample_hosts", "live_ring", "series", "daily", "samples", "hourly", "ip_changes", "countries", "recent_blocks", "pending", "hits", "top_clients", "top_domains", "flows", "rules", "days", "bound_groups" } },
+	capabilities       = { f = function() return IDX.modules.capabilities(false) end, arrays = { "tunnels" } },
+	modules_snapshot   = { f = function() return IDX.modules.modules_snapshot(req.wants) end, arrays = { "devices", "slots", "events", "addresses", "peers", "allowed_ips", "candidates", "priorities", "log", "schedules", "exclude", "egress_nodes", "egress_regions", "trusted_proxies", "attack_countries", "regions", "groups", "top_hosts", "nodes", "sample_hosts", "live_ring", "series", "daily", "samples", "hourly", "ip_changes", "countries", "recent_blocks", "pending", "hits", "top_clients", "top_domains", "flows", "rules", "days", "bound_groups", "tunnels", "ingresses", "providers", "ips" } },
 	proxyledger        = { f = function() return IDX.modules.proxyledger(req.range, req.show_stale) end, arrays = { "groups", "nodes", "hosts", "top_hosts", "sample_hosts" } },
 	proxyledgerprune   = { f = function() return IDX.modules.proxyledgerprune(req.mode) end, audit = "action" },
 	proxybudgetset     = { f = function() return IDX.modules.proxybudgetset(req.payload) end, audit = "action", redact = { payload = true } },
@@ -4497,7 +4510,7 @@ local HANDLERS = {
 	wanpulsesample     = { f = function() return methods.wanpulsesample() end, audit = "daemon" },
 	ingressradar       = { f = function() return IDX.modules.ingressradar() end, arrays = { "countries", "recent_blocks", "pending" } },
 	dnsradar           = { f = function() return IDX.modules.dnsradar(req.range) end, arrays = { "hits", "top_clients", "top_domains", "series", "samples" } },
-	proxymap           = { f = function() return IDX.modules.proxymap() end, arrays = { "egress_nodes", "egress_regions", "trusted_proxies", "attack_countries", "peers", "allowed_ips", "addresses", "regions", "groups", "top_hosts", "nodes", "sample_hosts" } },
+	proxymap           = { f = function() return IDX.modules.proxymap() end, arrays = { "egress_nodes", "egress_regions", "trusted_proxies", "attack_countries", "peers", "allowed_ips", "addresses", "regions", "groups", "top_hosts", "nodes", "sample_hosts", "ingresses", "ips" } },
 	proxyselect        = { f = function() return IDX.modules.proxyselect(req.group, req.node) end, audit = "action" },
 	devicetimeline     = { f = function() return IDX.presence and IDX.presence.view() or err("presence module missing") end, arrays = { "devices", "slots", "events" } },
 	devapps            = { f = function() return IDX.devapps and IDX.devapps.view(req.ip, req.mac, req.range) or err("devapps module missing") end, arrays = { "apps", "hours", "active_now" } },

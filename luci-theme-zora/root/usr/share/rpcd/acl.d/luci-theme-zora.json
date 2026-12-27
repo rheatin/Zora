@@ -28,6 +28,7 @@
 					"schedlist",
 					"feedlist",
 					"wgget",
+					"tunnelsget",
 					"notifyget",
 					"alertcfgget",
 					"dailyreportpreview",

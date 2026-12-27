@@ -2499,7 +2499,18 @@ function M.syshealth()
 	else
 		qos_svc = { id = "qosmate", name = "qosmate", label = "QoSmate (HFSC+CAKE)", ok = false, installed = true, optional = true, state = "down", detail = "inactive" }
 	end
-	local wg_installed = (fs.access("/etc/wg-home/config.json") ~= nil) or (fs.access("/etc/init.d/wg-home") ~= nil)
+	local wg0_present = (fs.access("/sys/class/net/wg0") ~= nil) or (trim(sys.exec("uci -q get network.wg0 2>/dev/null") or "") ~= "")
+	local has_wg_kernel = wg0_present and ((fs.access("/sys/module/wireguard") ~= nil) or (fs.access("/usr/bin/wg") ~= nil))
+	local has_wg_go = (fs.access("/etc/init.d/wg-go") ~= nil) or (fs.access("/usr/bin/wireguard-go") ~= nil) or (fs.access("/etc/wg-home/wg0.conf") ~= nil)
+	local has_wg_sb = (fs.access("/etc/wg-home/config.json") ~= nil) or (fs.access("/etc/init.d/wg-home") ~= nil)
+	local wg_installed, wg_label, wg_check = false, "WireGuard", ""
+	if has_wg_kernel and (fs.access("/var/run/wireguard/wg0.sock") == nil) and ((fs.access("/sys/module/wireguard") ~= nil) or not has_wg_go) then
+		wg_installed, wg_label, wg_check = true, "WireGuard (kernel)", "[ -d /sys/class/net/wg0 ] && echo wg0"
+	elseif has_wg_go then
+		wg_installed, wg_label, wg_check = true, "WireGuard (wireguard-go)", "p=$(pgrep -f wireguard-go | head -n1); if [ -n \"$p\" ]; then echo \"$p\"; elif [ -d /sys/class/net/wg0 ]; then echo wg0; fi"
+	elseif has_wg_sb then
+		wg_installed, wg_label, wg_check = true, "WireGuard (sing-box)", "pgrep -f 'wg-home/config.json' | head -n1"
+	end
 	local lucky_installed = (fs.access("/etc/init.d/lucky") ~= nil) or (fs.access("/usr/bin/lucky") ~= nil) or (fs.access("/usr/sbin/lucky") ~= nil)
 	local st = load_json(D.STUN_CACHE or P.STUN_CACHE, function() return nil end)
 
@@ -2546,7 +2557,7 @@ function M.syshealth()
 		services = {
 			honk_svc,
 			qos_svc,
-			opt_svc("wghome", "wg-home", "WireGuard (sing-box)", wg_installed, "pgrep -f 'wg-home/config.json' | head -n1"),
+			opt_svc("wghome", "wg-home", wg_label, wg_installed, wg_check),
 			opt_svc("lucky", "lucky", "Lucky", lucky_installed, "pidof lucky"),
 			svc("dnsmasq", "Dnsmasq", "pidof dnsmasq"),
 			svc("zorawatch", "Zora Watcher", "p=$(awk '{print $1}' /var/run/zora-watch.pid 2>/dev/null); [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null && echo \"$p\""),

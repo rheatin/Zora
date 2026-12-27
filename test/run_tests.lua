@@ -5355,6 +5355,189 @@ do
 	proxym.setup({})
 end
 
+-- ---------- 32. 3-engine zora.wg + extensible zora.tunnels registry ----------
+do
+	local wgm = require "zora.wg"
+	local tunnelsm = require "zora.tunnels"
+
+	-- 32a. _b64_to_hex / _hex_to_b64 roundtrip on a 32-byte key
+	local key1_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+	local key1_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	local key2_b64 = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="
+	local key2_hex = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+	check("zora.wg _b64_to_hex / _hex_to_b64 roundtrip on 32-byte key",
+		wgm._b64_to_hex(key1_b64) == key1_hex
+		and wgm._hex_to_b64(key1_hex) == key1_b64
+		and wgm._b64_to_hex(key2_b64) == key2_hex
+		and wgm._hex_to_b64(key2_hex) == key2_b64)
+
+	-- 32b. _parse_wg_conf / _format_wg_conf roundtrip
+	local sample_conf = table.concat({
+		"[Interface]",
+		"PrivateKey = " .. key1_b64,
+		"ListenPort = 51820",
+		"Address = 10.66.0.1/24",
+		"MTU = 1380",
+		"",
+		"[Peer]",
+		"PublicKey = " .. key1_b64,
+		"AllowedIPs = 10.66.0.2/32, fd00::2/128",
+		"PersistentKeepalive = 25",
+		"",
+		"[Peer]",
+		"PublicKey = " .. key2_b64,
+		"AllowedIPs = 10.66.0.3/32",
+		"",
+	}, "\n")
+	local ep1 = wgm._parse_wg_conf(sample_conf)
+	local formatted = wgm._format_wg_conf(ep1)
+	local ep2 = wgm._parse_wg_conf(formatted)
+	check("zora.wg _parse_wg_conf / _format_wg_conf roundtrip preserves interface and peers",
+		ep1.private_key == key1_b64 and ep1.listen_port == 51820 and ep1.mtu == 1380
+		and ep1.address[1] == "10.66.0.1/24" and #ep1.peers == 2
+		and ep2.private_key == key1_b64 and ep2.listen_port == 51820 and #ep2.peers == 2
+		and ep2.peers[1].public_key == key1_b64
+		and ep2.peers[1].allowed_ips[1] == "10.66.0.2/32"
+		and ep2.peers[1].allowed_ips[2] == "fd00::2/128"
+		and ep2.peers[1].persistent_keepalive == 25
+		and ep2.peers[2].public_key == key2_b64)
+
+	-- 32c. _parse_uapi_get (endpoint, handshake, rx/tx, hex->b64 pubkey)
+	local uapi_raw = table.concat({
+		"listen_port=51820",
+		"fwmark=0",
+		"public_key=" .. key1_hex,
+		"endpoint=203.0.113.5:41234",
+		"last_handshake_time_sec=1700000170",
+		"rx_bytes=123456",
+		"tx_bytes=654321",
+		"allowed_ip=10.66.0.2/32",
+		"public_key=" .. key2_hex,
+		"endpoint=(none)",
+		"last_handshake_time_sec=1699999000",
+		"rx_bytes=10",
+		"tx_bytes=20",
+		"allowed_ip=10.66.0.3/32",
+		"errno=0",
+		"",
+	}, "\n")
+	local uapi = wgm._parse_uapi_get(uapi_raw)
+	local up1, up2 = uapi.peers[key1_b64], uapi.peers[key2_b64]
+	check("zora.wg _parse_uapi_get decodes hex pubkey, endpoint, handshake, and rx/tx bytes",
+		uapi.listen_port == 51820 and uapi.errno == 0 and up1 ~= nil and up2 ~= nil
+		and up1.endpoint == "203.0.113.5:41234" and up1.last_handshake == 1700000170
+		and up1.rx_bytes == 123456 and up1.tx_bytes == 654321
+		and up1.allowed_ips[1] == "10.66.0.2/32" and up2.endpoint == "")
+
+	-- 32d. _parse_wg_dump (kernel dump parsing)
+	local dump_raw = table.concat({
+		"priv_ignored\tserver_pub_b64\t51820\toff",
+		key1_b64 .. "\t(none)\t198.51.100.9:51234\t10.66.0.2/32\t1700000180\t4096\t8192\t25",
+		key2_b64 .. "\t(none)\t(none)\t10.66.0.3/32\t0\t0\t0\toff",
+	}, "\n")
+	local dump = wgm._parse_wg_dump(dump_raw)
+	local dp1, dp2 = dump.peers[key1_b64], dump.peers[key2_b64]
+	check("zora.wg _parse_wg_dump parses kernel interface and peer telemetry",
+		dump.public_key == "server_pub_b64" and dump.listen_port == 51820
+		and dp1 ~= nil and dp1.endpoint == "198.51.100.9:51234"
+		and dp1.last_handshake == 1700000180 and dp1.rx_bytes == 4096 and dp1.tx_bytes == 8192
+		and dp1.allowed_ips[1] == "10.66.0.2/32"
+		and dp2 ~= nil and dp2.endpoint == "" and dp2.last_handshake == 0)
+
+	-- 32e. Mock wireguard-go & kernel M.get()
+	with_tmpdir(function(dir)
+		local conf_path = dir .. "/wg0.conf"
+		local meta_path = dir .. "/wg-peers.json"
+		write_all(conf_path, sample_conf)
+		jsonm.save(meta_path, {
+			server_public_key = "server_pub_b64",
+			peers = { [key1_b64] = { name = "Laptop" }, [key2_b64] = { name = "Tablet" } },
+		})
+
+		wgm.setup({
+			engine_override = "wireguard-go", iface = "wg0",
+			conf = conf_path, peers_file = meta_path,
+			init = dir .. "/wg-go", rcdir = dir .. "/rc.d",
+			mock_now = 1700000200, mock_uapi = uapi_raw,
+			mock_ip_addr = {
+				addr = "2: wg0 inet 10.66.0.1/24 scope global wg0",
+				link = "2: wg0: <POINTOPOINT,UP> mtu 1380",
+			},
+			mock_exec = function(cmd)
+				if cmd:find("wireguard%-go %-%-version") then return "wireguard-go v0.0.20230223" end
+				if cmd:find("ps w") then return "123 wireguard-go wg0" end
+				return ""
+			end,
+		})
+		local wgo_r = wgm.get()
+		check("zora.wg mock wireguard-go M.get() returns engine, online_peers, and peer telemetry",
+			wgo_r and wgo_r.success == true and wgo_r.engine == "wireguard-go"
+			and wgo_r.interface == "wg0" and wgo_r.service_running == true
+			and wgo_r.online_peers == 1 and #wgo_r.peers == 2 and wgo_r.mtu == 1380
+			and wgo_r.peers[1].name == "Laptop" and wgo_r.peers[1].online == true
+			and wgo_r.peers[1].endpoint == "203.0.113.5:41234"
+			and wgo_r.peers[1].rx_bytes == 123456 and wgo_r.peers[1].tx_bytes == 654321
+			and wgo_r.peers[2].name == "Tablet" and wgo_r.peers[2].online == false)
+
+		wgm.setup({
+			engine_override = "kernel", iface = "wg0",
+			peers_file = meta_path, mock_now = 1700000200,
+			mock_uci = {
+				["network.wg0"] = "interface",
+				["network.wg0.proto"] = "wireguard",
+				["network.wg0.listen_port"] = "51820",
+				["network.wg0.addresses"] = { "10.66.0.1/24" },
+				["network.wg0.mtu"] = "1420",
+				["network.p1"] = "wireguard_wg0",
+				["network.p1.public_key"] = key1_b64,
+				["network.p1.allowed_ips"] = { "10.66.0.2/32" },
+				["network.p1.description"] = "Phone",
+			},
+			mock_wg_dump = dump_raw,
+			mock_exec = function(cmd)
+				if cmd:find("wg %-%-version") then return "wireguard-tools v1.0.20210914" end
+				return ""
+			end,
+		})
+		local krn_r = wgm.get()
+		check("zora.wg mock kernel M.get() returns engine='kernel' and dump telemetry",
+			krn_r and krn_r.success == true and krn_r.engine == "kernel"
+			and krn_r.interface == "wg0" and krn_r.listen_port == 51820
+			and krn_r.service_running == true and krn_r.online_peers == 1 and #krn_r.peers == 1
+			and krn_r.peers[1].endpoint == "198.51.100.9:51234"
+			and krn_r.peers[1].rx_bytes == 4096 and krn_r.peers[1].tx_bytes == 8192
+			and krn_r.peers[1].online == true)
+		wgm.setup({})
+	end)
+
+	-- 32f. zora.tunnels M.snapshot() with mocked probes (all 5 providers & summary counts)
+	tunnelsm.setup({
+		probes = {
+			wireguard = function() return { id = "wireguard", kind = "vpn", label = "WireGuard", installed = true, running = true, managed = true, engine = "wireguard-go", interface = "wg0", peer_count = 2, online_peers = 1, ips = { "10.66.0.1/24" } } end,
+			tailscale = function() return { id = "tailscale", kind = "mesh", label = "Tailscale", installed = true, running = false, managed = false, engine = "tailscaled", ips = {} } end,
+			zerotier = function() return { id = "zerotier", kind = "mesh", label = "ZeroTier", installed = false, running = false, managed = false, ips = {} } end,
+			socks_http = function() return { id = "socks_http", kind = "proxy_inbound", label = "SOCKS5 / HTTP", installed = true, running = true, managed = false, listen = ":1080", ips = {} } end,
+			https_proxy = function() return { id = "https_proxy", kind = "proxy_inbound", label = "HTTPS / Reverse Proxy", installed = false, running = false, managed = false, ips = {} } end,
+		},
+	})
+	local tsnap = tunnelsm.snapshot()
+	local ids = {}
+	for i, p in ipairs(tsnap.providers or {}) do ids[i] = p.id end
+	local aids = tunnelsm.active_ids()
+	check("zora.tunnels M.snapshot() returns all 5 providers and accurate summary counts",
+		tsnap.success == true and tsnap.running == true
+		and #ids == 5 and ids[1] == "wireguard" and ids[2] == "tailscale"
+		and ids[3] == "zerotier" and ids[4] == "socks_http" and ids[5] == "https_proxy"
+		and tsnap.summary and tsnap.summary.installed == 3 and tsnap.summary.active == 2
+		and #aids == 3 and aids[1] == "wireguard" and aids[2] == "tailscale" and aids[3] == "socks_http")
+	tunnelsm.setup({})
+
+	-- 32g. tunnelsget RPC & ACL lockstep
+	local lt = core_list()
+	check("tunnelsget is registered in zora.core list and both ACL read lists",
+		type(lt) == "table" and type(lt.tunnelsget) == "table" and acl_has("read", "tunnelsget"))
+end
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 if fail > 0 then os.exit(1) end
 os.exit(0)

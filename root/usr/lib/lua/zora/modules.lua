@@ -265,9 +265,14 @@ function H.probe_shell_caps(force)
 	end
 	local has_tcpdump = fs.access("/usr/sbin/tcpdump") ~= nil or fs.access("/usr/bin/tcpdump") ~= nil
 		or sys.call("command -v tcpdump >/dev/null 2>&1") == 0
+	local has_wg_native = (fs.access("/sys/class/net/wg0") ~= nil)
+		or (fs.access("/etc/wg-home/wg0.conf") ~= nil)
+		or (fs.access("/etc/init.d/wg-go") ~= nil)
+		or (fs.access("/usr/bin/wireguard-go") ~= nil)
+		or ((fs.access("/usr/bin/wg") ~= nil) and (H.uci_get_path("network.wg0") ~= ""))
 	local res = {
 		ts = now, qosmate = (sys.call("nft list table inet dscptag >/dev/null 2>&1") == 0),
-		wg_home = (fs.access("/etc/wg-home/config.json") ~= nil) or H.proc_running_name("sing-box"),
+		wg_home = has_wg_native or (fs.access("/etc/wg-home/config.json") ~= nil) or H.proc_running_name("sing-box"),
 		lucky = H.proc_running_name("lucky"), has_tcpdump = has_tcpdump,
 		tcpdump_running = has_tcpdump and H.proc_running_name("tcpdump"),
 	}
@@ -294,6 +299,15 @@ function M.capabilities(force)
 		if not dns_learn then dns_learn_reason = "被动 DNS 学习进程未运行" end
 	end
 
+	local tunnels = {}
+	local t_snap = D.tunnels_status and D.tunnels_status() or nil
+	if type(t_snap) == "table" and type(t_snap.providers) == "table" then
+		for _, pr in ipairs(t_snap.providers) do
+			if type(pr) == "table" and type(pr.id) == "string" and pr.id ~= "" and (pr.installed or pr.running) then
+				tunnels[#tunnels + 1] = pr.id
+			end
+		end
+	end
 	local mem_mb = H.read_mem_mb()
 	local res = {
 		proxy_engine = p.engine, proxy_label = p.label, proxy_active = (p.engine ~= "none"),
@@ -301,7 +315,7 @@ function M.capabilities(force)
 		dns_learn = dns_learn, dns_learn_reason = dns_learn_reason,
 		domain_log = (H.uci_get_path("dhcp.@dnsmasq[0].logqueries") == "1"),
 		qosmate = sc.qosmate and true or false, wg_home = sc.wg_home and true or false,
-		lucky = sc.lucky and true or false, features = feat, mem_total_mb = mem_mb,
+		lucky = sc.lucky and true or false, tunnels = tunnels, features = feat, mem_total_mb = mem_mb,
 		recommend_full = (feat and feat.profile == "light" and mem_mb >= 512) and true or false,
 	}
 	if H.snap then H.snap.caps = res end
@@ -2154,18 +2168,30 @@ local function build_proxymap(caps)
 			wg_peers[#wg_peers + 1] = {
 				name = tostring(pr.name or ""), public_key = tostring(pr.public_key or ""),
 				tunnel_ip = tostring(pr.tunnel_ip or ""), allowed_ips = type(pr.allowed_ips) == "table" and pr.allowed_ips or {},
+				endpoint = tostring(pr.endpoint or ""), last_handshake = tonumber(pr.last_handshake) or 0,
+				rx_bytes = tonumber(pr.rx_bytes) or 0, tx_bytes = tonumber(pr.tx_bytes) or 0,
+				online = pr.online and true or false,
 			}
 		end
+	end
+	local wg_online = 0
+	if wg_ok and wg_raw.online_peers ~= nil then
+		wg_online = tonumber(wg_raw.online_peers) or 0
+	else
+		for _, pr in ipairs(wg_peers) do if pr.online then wg_online = wg_online + 1 end end
 	end
 	local wg_info = {
 		available = (wg_feat_on and caps.wg_home) and true or false,
 		running = wg_ok and (wg_raw.service_running and true or false) or false,
 		listening = wg_ok and (wg_raw.listening and true or false) or false,
+		engine = wg_ok and tostring(wg_raw.engine or "") or "",
+		interface = wg_ok and tostring(wg_raw.interface or "") or "",
+		version = wg_ok and tostring(wg_raw.version or "") or "",
 		endpoint_host = wg_ok and tostring(wg_raw.endpoint_host or "") or "",
 		listen_port = wg_ok and (tonumber(wg_raw.listen_port) or 0) or 0,
 		addresses = (wg_ok and type(wg_raw.addresses) == "table") and wg_raw.addresses or {},
 		server_public_key = wg_ok and tostring(wg_raw.server_public_key or "") or "",
-		mtu = wg_ok and wg_raw.mtu or nil, peer_count = #wg_peers, peers = wg_peers,
+		mtu = wg_ok and wg_raw.mtu or nil, peer_count = #wg_peers, online_peers = wg_online, peers = wg_peers,
 	}
 
 	local ir, pl = M.ingressradar(), build_proxyledger(caps)
@@ -2271,9 +2297,11 @@ local function build_proxymap(caps)
 	end
 	table.sort(direct_regions, function(a, b) if a.active_flows ~= b.active_flows then return a.active_flows > b.active_flows end; return a.cc < b.cc end)
 
+	local ingresses = (D.tunnels_status and ((D.tunnels_status() or {}).providers)) or {}
+	if type(ingresses) ~= "table" then ingresses = {} end
 	return ok({
 		ts = now, engine = caps.proxy_engine, engine_label = caps.proxy_label, hub = hub,
-		trusted_proxies = trusted_proxies, lucky = caps.lucky and true or false, wg = wg_info,
+		trusted_proxies = trusted_proxies, lucky = caps.lucky and true or false, wg = wg_info, ingresses = ingresses,
 		attack_countries = type(ir.countries) == "table" and ir.countries or {},
 		fail_24h = tonumber(ir.fail_24h) or 0, auto_24h = tonumber(ir.auto_24h) or 0, realip_ok = ir.realip_ok and true or false,
 		egress_nodes = egress_nodes, egress_regions = egress_regions, group_now = group_now,
