@@ -1,10 +1,12 @@
 -- zora/tunnels.lua — Extensible multi-tunnel & ingress provider registry (Lua 5.1)
 local M = { providers = {}, order = {} }
-local S = { wg = nil, exec = nil, fs = nil, probes = nil, ing_cache = nil, mock_ingress = nil }
+local S = { wg = nil, exec = nil, fs = nil, probes = nil, ing_cache = nil, mock_ingress = nil, snap_cache = nil, snap_cache_ts = 0 }
 local ok_fs, nixio_fs = pcall(require, "nixio.fs"); if not ok_fs then nixio_fs = nil end
 local ok_json, jsonc = pcall(require, "luci.jsonc"); if not ok_json then jsonc = nil end
 local ok_net, netm = pcall(require, "zora.net"); if not ok_net then netm = nil end
+local ok_u, util = pcall(require, "zora.util"); if not ok_u then util = nil end
 local ts_cache = { ts = 0, data = nil }
+local SNAP_CACHE_TTL = 5
 
 local trim, exec_cmd, exists, any_exists, read_file, list_dir
 local proc_running, uci_get, parse_json, mk, ipv4_to_int, cidr_match, endpoint_is_local
@@ -101,11 +103,24 @@ end
 
 proc_running = function(name)
 	if S.probes and type(S.probes.proc_running) == "function" then return S.probes.proc_running(name) == true end
+	if type(S.exec) ~= "function" and util and type(util.proc_find) == "function" then
+		local ok_p, pids = pcall(util.proc_find, function(_, cmd, comm)
+			if comm == name then return true end
+			if type(cmd) ~= "string" or cmd == "" then return false end
+			local a0 = cmd:match("^([^%z%s]+)") or ""
+			return (a0:match("([^/]+)$") or a0) == name
+		end)
+		if ok_p and type(pids) == "table" then return #pids > 0 end
+	end
 	return exec_cmd("pidof " .. name):match("%d+") ~= nil
 end
 
 uci_get = function(key)
 	if S.probes and type(S.probes.uci_get) == "function" then return trim(S.probes.uci_get(key) or "") end
+	if type(S.exec) ~= "function" and util and type(util.uci_get_path) == "function" then
+		local ok_g, v, uerr = pcall(util.uci_get_path, key)
+		if ok_g and uerr ~= "no_uci" then return trim(v or "") end
+	end
 	return trim(exec_cmd("uci -q get " .. key))
 end
 
@@ -261,12 +276,19 @@ probe_https_proxy = function()
 	return mk("https_proxy", "proxy_inbound", "HTTPS / Reverse Proxy", false, e)
 end
 
+function M.invalidate_cache()
+	S.snap_cache = nil
+	S.snap_cache_ts = 0
+	S.ing_cache = nil
+end
+
 function M.setup(opts)
 	opts = opts or {}
 	S = {
 		wg = opts.wg, exec = opts.exec, fs = opts.fs, probes = opts.probes,
 		ing_cache = nil,
 		mock_ingress = opts.ingress_entries or opts.mock_ingress,
+		snap_cache = nil, snap_cache_ts = 0,
 	}
 	ts_cache = { ts = 0, data = nil }
 end
@@ -445,10 +467,18 @@ function M.register(id, fn)
 	if type(id) ~= "string" or id == "" or type(fn) ~= "function" then return false end
 	if not M.providers[id] then M.order[#M.order + 1] = id end
 	M.providers[id] = fn
+	M.invalidate_cache()
 	return true
 end
 
-function M.snapshot()
+function M.snapshot(force)
+	local daemon = rawget(_G, "ZORA_DAEMON") == true
+	if force == true then M.invalidate_cache() end
+	local now = daemon and os.time() or nil
+	if daemon and not force and S.snap_cache ~= nil and S.snap_cache_ts
+		and now >= S.snap_cache_ts and (now - S.snap_cache_ts) < SNAP_CACHE_TTL then
+		return S.snap_cache
+	end
 	local list, installed, active = {}, 0, 0
 	for i = 1, #M.order do
 		local id = M.order[i]
@@ -460,7 +490,12 @@ function M.snapshot()
 		if p.running then active = active + 1 end
 		list[#list + 1] = p
 	end
-	return { success = true, running = true, providers = list, summary = { installed = installed, active = active } }
+	local snap = { success = true, running = true, providers = list, summary = { installed = installed, active = active } }
+	if daemon then
+		S.snap_cache = snap
+		S.snap_cache_ts = os.time()
+	end
+	return snap
 end
 
 function M.active_ids()

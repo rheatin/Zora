@@ -482,37 +482,44 @@ discover_lan_topology = function(now)
 		local found_for_net = false
 		local ubus_excluded = false
 
-		-- Primary: ubus call network.interface.<net> status
-		if jsonc then
+		-- Primary: ubus network.interface.<net> status (zero-fork via libubus when unmocked)
+		local st = nil
+		if not cfg.exec and util and type(util.ubus_call) == "function" then
+			local res, uerr = util.ubus_call("network.interface." .. net_name, "status", {})
+			if type(res) == "table" then
+				st = res
+			elseif uerr == "no_ubus" and jsonc then
+				local out = run_exec("ubus call " .. shq("network.interface." .. net_name) .. " status 2>/dev/null")
+				if out ~= "" then st = jsonc.parse(out) end
+			end
+		elseif jsonc then
 			local out = run_exec("ubus call " .. shq("network.interface." .. net_name) .. " status 2>/dev/null")
-			if out ~= "" then
-				local st = jsonc.parse(out)
-				if type(st) == "table" then
-					local dev = (type(st.l3_device) == "string" and st.l3_device ~= "") and st.l3_device
-						or ((type(st.device) == "string" and st.device ~= "") and st.device or nil)
-					if dev then
-						if M.is_excluded_lan_dev(dev, wan_dev) then
-							ubus_excluded = true
-						else
-							if type(st["ipv4-address"]) == "table" then
-								for j = 1, #st["ipv4-address"] do
-									local a = st["ipv4-address"][j]
-									if type(a) == "table" and type(a.address) == "string" then
-										local plen = netmask_to_plen(a.mask)
-										if plen and plen >= 1 and plen <= 32 then
-											raw_subnets[#raw_subnets + 1] = { dev = dev, ip = a.address, plen = plen }
-											found_for_net = true
-										end
-									end
-								end
-							end
-							if not found_for_net then
-								local cidrs = iface_cidrs(dev)
-								for j = 1, #cidrs do
-									raw_subnets[#raw_subnets + 1] = { dev = dev, ip = cidrs[j].ip, plen = cidrs[j].plen }
+			if out ~= "" then st = jsonc.parse(out) end
+		end
+		if type(st) == "table" then
+			local dev = (type(st.l3_device) == "string" and st.l3_device ~= "") and st.l3_device
+				or ((type(st.device) == "string" and st.device ~= "") and st.device or nil)
+			if dev then
+				if M.is_excluded_lan_dev(dev, wan_dev) then
+					ubus_excluded = true
+				else
+					if type(st["ipv4-address"]) == "table" then
+						for j = 1, #st["ipv4-address"] do
+							local a = st["ipv4-address"][j]
+							if type(a) == "table" and type(a.address) == "string" then
+								local plen = netmask_to_plen(a.mask)
+								if plen and plen >= 1 and plen <= 32 then
+									raw_subnets[#raw_subnets + 1] = { dev = dev, ip = a.address, plen = plen }
 									found_for_net = true
 								end
 							end
+						end
+					end
+					if not found_for_net then
+						local cidrs = iface_cidrs(dev)
+						for j = 1, #cidrs do
+							raw_subnets[#raw_subnets + 1] = { dev = dev, ip = cidrs[j].ip, plen = cidrs[j].plen }
+							found_for_net = true
 						end
 					end
 				end
@@ -809,6 +816,32 @@ end
 
 function M.parse_static_hosts()
 	local map = {}
+	if not cfg.exec and uci_mod and type(uci_mod.cursor) == "function" then
+		local ok_c, cur = pcall(uci_mod.cursor)
+		if ok_c and cur then
+			local ok_f = pcall(function()
+				cur:foreach("dhcp", "host", function(s)
+					if type(s) == "table" and type(s.ip) == "string" and s.ip ~= "" and s.mac ~= nil then
+						local hname = (type(s.name) == "string") and s.name or nil
+						if type(s.mac) == "table" then
+							for i = 1, #s.mac do
+								if type(s.mac[i]) == "string" then
+									for mac in s.mac[i]:gmatch("%S+") do
+										map[mac:lower()] = { ip = s.ip, host = hname }
+									end
+								end
+							end
+						elseif type(s.mac) == "string" then
+							for mac in s.mac:gmatch("%S+") do
+								map[mac:lower()] = { ip = s.ip, host = hname }
+							end
+						end
+					end
+				end)
+			end)
+			if ok_f then return map end
+		end
+	end
 	local out = run_exec("uci -q show dhcp 2>/dev/null")
 	local cur = {}
 	for line in out:gmatch("[^\n]+") do

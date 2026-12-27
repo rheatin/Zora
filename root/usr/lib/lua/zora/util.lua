@@ -13,6 +13,8 @@ local M = {}
 
 local _uci_mod = nil
 local _uci_checked = false
+local _ubus_mod = nil
+local _ubus_checked = false
 
 -- ---------- Core string / response / FS helpers ----------
 
@@ -51,6 +53,57 @@ function M.chmod_644(path)
 		if okm and r then return true end
 	end
 	return os.execute("chmod 644 " .. M.shq(path) .. " >/dev/null 2>&1") == 0
+end
+
+function M.file_executable(path)
+	if type(path) ~= "string" or path == "" then return false end
+	if fs and type(fs.access) == "function" then
+		local ok_a, r = pcall(fs.access, path, "x")
+		if ok_a then return r and true or false end
+	end
+	return os.execute("[ -x " .. M.shq(path) .. " ] >/dev/null 2>&1") == 0
+end
+
+-- ---------- Zero-fork native ubus client ----------
+
+local function get_ubus()
+	if not _ubus_checked then
+		_ubus_checked = true
+		local ok_u, mod = pcall(require, "ubus")
+		if ok_u and type(mod) == "table" and type(mod.connect) == "function" then
+			_ubus_mod = mod
+		end
+	end
+	return _ubus_mod
+end
+
+function M.has_ubus()
+	return get_ubus() ~= nil
+end
+
+-- Call another ubus object via libubus-lua (0 forks).
+-- Never allows calling zora.core itself (would deadlock single-threaded uloop inside zora-daemon).
+function M.ubus_call(obj, method, args)
+	if obj == "zora.core" then
+		return nil, "self_call"
+	end
+	if type(obj) ~= "string" or obj == "" or type(method) ~= "string" or method == "" then
+		return nil, "invalid_args"
+	end
+	local ubus = get_ubus()
+	if not ubus then
+		return nil, "no_ubus"
+	end
+	local ok_c, c = pcall(ubus.connect)
+	if not ok_c or not c then
+		return nil, "connect_failed"
+	end
+	local ok_call, res = pcall(c.call, c, obj, method, (type(args) == "table") and args or {})
+	pcall(c.close, c)
+	if not ok_call then
+		return nil, tostring(res)
+	end
+	return res
 end
 
 -- ---------- Zero-fork native UCI reader ----------
