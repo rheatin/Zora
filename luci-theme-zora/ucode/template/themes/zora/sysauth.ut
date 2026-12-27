@@ -88,7 +88,7 @@
 
 			{% if (auth_message): %}
 			<div class="zora-login-err" role="alert">{{ entityencode(striptags(auth_message), true) }}</div>
-			{% elseif (fuser): %}
+			{% elif (fuser): %}
 			<div class="zora-login-err" role="alert">
 				{{ _('Invalid username and/or password! Please try again.') }}
 			</div>
