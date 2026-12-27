@@ -51,7 +51,7 @@ jobs:
 
       - name: Compile CO-RE eBPF object (zora_tcx.bpf.o)
         run: |
-          clang -O2 -g -target bpf -D__TARGET_ARCH_x86 \
+          clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 \
             -I/usr/include -I/usr/include/x86_64-linux-gnu \
             -c zorad/ebpf/zora_tcx.bpf.c -o zorad/ebpf/zora_tcx.bpf.o
           ls -lh zorad/ebpf/zora_tcx.bpf.o
@@ -103,7 +103,7 @@ jobs:
 
       - name: Compile CO-RE eBPF object (${{ matrix.bpf_arch }})
         run: |
-          clang -O2 -g -target bpf -D__TARGET_ARCH_${{ matrix.bpf_arch }} \
+          clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_${{ matrix.bpf_arch }} \
             -I/usr/include -I/usr/include/x86_64-linux-gnu \
             -c zorad/ebpf/zora_tcx.bpf.c -o zorad/ebpf/zora_tcx.bpf.o
           ls -lh zorad/ebpf/zora_tcx.bpf.o

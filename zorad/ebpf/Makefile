@@ -12,7 +12,7 @@ else
 endif
 
 CFLAGS := -O2 -g -Wall -Wextra \
-          -target bpf \
+          -target bpf -mcpu=v3 \
           -D__TARGET_ARCH_$(ARCH) \
           -I/usr/include/$(DEB_ARCH)-linux-gnu
 

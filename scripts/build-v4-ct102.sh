@@ -128,7 +128,7 @@ run_container_build() {
                 # 1. Compile CO-RE eBPF TCX object (preserve -g BTF; never llvm-strip -g)
                 if [ -f ebpf/zora_tcx.bpf.c ]; then
                     echo \"==> Compiling ebpf/zora_tcx.bpf.o (clang -target bpf)\"
-                    clang -O2 -g -target bpf -D__TARGET_ARCH_x86 \
+                    clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 \
                         -I/usr/include -I/usr/include/x86_64-linux-gnu \
                         -c ebpf/zora_tcx.bpf.c -o ebpf/zora_tcx.bpf.o
                     ls -lh ebpf/zora_tcx.bpf.o

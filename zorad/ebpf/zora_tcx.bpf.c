@@ -176,21 +176,26 @@ static __always_inline void emit_dns_event(struct __sk_buff *skb,
 		return;
 	}
 
-	/* Prevent clang from eliding the bounds check after bpf_ringbuf_reserve(). */
-	barrier_var(copy_len);
-	if (copy_len < DNS_MIN_HEADER || copy_len > DNS_MAX_PAYLOAD) {
-		bpf_ringbuf_discard(ev, 0);
-		bump_global(STAT_DNS_EVENTS_DROPPED);
-		return;
-	}
-
 	ev->ifindex = skb->ifindex;
 	ev->src_ip = src_ip;
 	ev->dst_ip = dst_ip;
 	ev->len = (__u16)copy_len;
 	ev->pad = 0;
 
-	if (bpf_skb_load_bytes(skb, dns_off, ev->payload, copy_len) < 0) {
+	/*
+	 * Use a 64-bit register with an explicit barrier right before
+	 * bpf_skb_load_bytes() so the BPF verifier tracks [12, 512] on the
+	 * exact same register passed in R4 (no <<=32 / >>=32 register split).
+	 */
+	__u64 r4_len = copy_len;
+	barrier_var(r4_len);
+	if (r4_len < DNS_MIN_HEADER || r4_len > DNS_MAX_PAYLOAD) {
+		bpf_ringbuf_discard(ev, 0);
+		bump_global(STAT_DNS_EVENTS_DROPPED);
+		return;
+	}
+
+	if (bpf_skb_load_bytes(skb, dns_off, ev->payload, r4_len) < 0) {
 		bpf_ringbuf_discard(ev, 0);
 		bump_global(STAT_DNS_EVENTS_DROPPED);
 		return;

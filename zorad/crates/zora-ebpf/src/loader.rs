@@ -306,13 +306,26 @@ impl Drop for EbpfRuntime {
     }
 }
 
+const MAX_DEGRADED_REASON_CHARS: usize = 300;
+
+fn truncate_reason(reason: &str, max_chars: usize) -> String {
+    if reason.chars().count() <= max_chars {
+        return reason.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = reason.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
 impl EbpfRuntime {
     fn degraded(cfg: &EbpfConfig, reason: impl Into<String>) -> Self {
-        let reason = reason.into();
-        warn!(reason = %reason, "zora-ebpf running in degraded mode");
+        let full_reason = reason.into();
+        warn!(reason = %full_reason, "zora-ebpf running in degraded mode");
+        let capped = truncate_reason(&full_reason, MAX_DEGRADED_REASON_CHARS);
         Self {
             active: false,
-            degraded_reason: Some(reason),
+            degraded_reason: Some(capped),
             attached: Vec::new(),
             dns_cache: Arc::new(RwLock::new(DnsCache::new(
                 cfg.dns_cache_max,
