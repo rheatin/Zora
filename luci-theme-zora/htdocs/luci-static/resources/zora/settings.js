@@ -2159,6 +2159,7 @@ return baseclass.extend({
 			var standbyProviders = providers.filter(function(pr) { return !!(pr && !pr.installed && !pr.running); });
 			var cardsHtml = installedProviders.map(function(pr) {
 				var isRun = !!pr.running;
+				var isFocused = (pr.id === 'wireguard' && d && d.success !== false);
 				var stCls = isRun ? 'is-ok' : 'is-warn';
 				var stTxt = isRun ? L('运行中', 'Active') : L('已停止', 'Stopped');
 				var chips = [];
@@ -2185,7 +2186,7 @@ return baseclass.extend({
 						noteHtml = '<div class="zora-tunnel-note">' + esc(detailStr) + '</div>';
 					}
 				}
-				return '<div class="zora-tunnel-card' + (isRun ? ' is-active' : '') + '">' +
+				return '<div class="zora-tunnel-card' + (isRun ? ' is-active' : '') + (isFocused ? ' is-focused' : '') + '">' +
 					'<div class="zora-tunnel-card-head">' +
 						'<div class="zora-tunnel-card-title">' +
 							'<strong>' + esc(providerLabel(pr)) + '</strong>' +
@@ -2219,7 +2220,7 @@ return baseclass.extend({
 		};
 		if (d.success === false) {
 			var pCardOnly = buildProvidersCard();
-			this.bodyEl.innerHTML = '<div class="zora-settings-grid"><article class="bento-card zora-set-card" style="grid-column:1 / -1;"><div class="alert-message warning"><h4>' + esc(L('WireGuard 端点未就绪', 'WireGuard Endpoint Not Ready')) + '</h4><p>' + esc(d.error || L('无法读取 WireGuard 配置', 'Unable to read WireGuard config')) + '</p></div></article>' + pCardOnly + '</div>';
+			this.bodyEl.innerHTML = '<div class="zora-settings-grid">' + pCardOnly + '<article class="bento-card zora-set-card" style="grid-column:1 / -1;"><div class="alert-message warning"><h4>' + esc(L('WireGuard 端点未就绪', 'WireGuard Endpoint Not Ready')) + '</h4><p>' + esc(d.error || L('无法读取 WireGuard 配置', 'Unable to read WireGuard config')) + '</p></div></article></div>';
 			return;
 		}
 		var running = !!d.service_running;
@@ -2237,6 +2238,7 @@ return baseclass.extend({
 
 		this.bodyEl.innerHTML =
 			'<div class="zora-settings-grid">' +
+				buildProvidersCard() +
 				'<article class="bento-card zora-set-card">' +
 					'<div class="card-head">' +
 						'<div style="min-width:0;">' +
@@ -2326,7 +2328,6 @@ return baseclass.extend({
 						'</div>' +
 					'</div>' +
 				'</article>' +
-				buildProvidersCard() +
 			'</div>';
 
 		var copyPkText = function(text) {

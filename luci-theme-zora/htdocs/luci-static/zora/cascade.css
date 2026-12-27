@@ -1119,11 +1119,13 @@ html[data-zora-mode="dark"] .zora-toggle-chip.is-on, html[data-darkmode="true"] 
 .zora-wg-key-chip:active { transform: scale(0.97); }
 .zora-wg-key-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .zora-tunnel-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; }
+.zora-tunnel-card { padding: 12px 14px; border-radius: 16px; background: var(--surface-pure); border: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 8px; }
+.zora-tunnel-card.is-focused { border-color: rgba(var(--accent-rgb), 0.38); box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.08); }
+.zora-tunnel-card.is-muted { opacity: 0.72; }
 @media (max-width: 640px) {
 	.zora-tunnel-grid { grid-template-columns: 1fr; gap: 8px; }
+	.zora-tunnel-card { padding: 10px 12px; gap: 6px; }
 }
-.zora-tunnel-card { padding: 12px 14px; border-radius: 16px; background: var(--surface-pure); border: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 8px; }
-.zora-tunnel-card.is-muted { opacity: 0.72; }
 .zora-tunnel-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; }
 .zora-tunnel-card-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
 .zora-tunnel-card-title strong { font-size: var(--fs-sm); font-weight: 600; color: var(--ink-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2356,6 +2358,7 @@ html[data-zora-mode="dark"] .seg-control, html[data-darkmode="true"] .seg-contro
 html[data-zora-mode="dark"] .zora-kpi-val, html[data-darkmode="true"] .zora-kpi-val, html[data-zora-mode="dark"] .orb-metric-v, html[data-darkmode="true"] .orb-metric-v, html[data-zora-mode="dark"] .zora-pl-sum-item strong, html[data-darkmode="true"] .zora-pl-sum-item strong, html[data-zora-mode="dark"] .zora-ad-stat strong, html[data-darkmode="true"] .zora-ad-stat strong { letter-spacing: -0.028em; }
 /* Dark Mode Tonal Surfaces for Settings & Drawer Items */
 html[data-zora-mode="dark"] .ztd-dev-row, html[data-darkmode="true"] .ztd-dev-row, html[data-zora-mode="dark"] .zora-compact-row, html[data-darkmode="true"] .zora-compact-row, html[data-zora-mode="dark"] .zora-feed-row, html[data-darkmode="true"] .zora-feed-row, html[data-zora-mode="dark"] .zora-wg-peer-card, html[data-darkmode="true"] .zora-wg-peer-card, html[data-zora-mode="dark"] .zora-tunnel-card, html[data-darkmode="true"] .zora-tunnel-card, html[data-zora-mode="dark"] .zora-check-item:not(.is-bad), html[data-darkmode="true"] .zora-check-item:not(.is-bad), html[data-zora-mode="dark"] .switch-row:not(.is-cap-missing), html[data-darkmode="true"] .switch-row:not(.is-cap-missing) { background: rgba(255, 255, 255, 0.032); border-color: rgba(255, 255, 255, 0.055); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035); }
+html[data-zora-mode="dark"] .zora-tunnel-card.is-focused, html[data-darkmode="true"] .zora-tunnel-card.is-focused { border-color: rgba(var(--accent-rgb), 0.42); box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.12); }
 @media (hover: hover) and (pointer: fine) {
 	html[data-zora-mode="dark"] .ztd-dev-row:hover, html[data-darkmode="true"] .ztd-dev-row:hover { background: rgba(255, 255, 255, 0.058); border-color: rgba(255, 255, 255, 0.11); }
 }
