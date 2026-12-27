@@ -2734,6 +2734,7 @@ function M.storageclean(target, confirm)
 		local st = load_json_map(sp.appstat, empty_tbl)
 		st.apps, st.dev, st.low, st.hist = {}, {}, nil, {} -- preserve proxy ledger fields
 		st.apps_up, st.apps_dn, st.dev_up, st.dev_dn = {}, {}, {}, {}
+		st.apps_4w, st.dev_4w = {}, {}
 		local saved = save_json_map(sp.appstat, st); jsonm.unlock(lk)
 		if not saved then return err("cannot save appstats") end
 		save_json_map(sp.appips, {}); if D.invalidate_idx then pcall(D.invalidate_idx) end
