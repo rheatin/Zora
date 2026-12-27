@@ -4941,6 +4941,329 @@ with_tmpdir(function(dir)
 	end
 end)
 
+-- ---------- 30. True 4-way app traffic counters (dd/du/pd/pu) across apps.lua & devapps.lua ----------
+with_tmpdir(function(dir)
+	-- 30a. apps.applist, apps.appstats (today/yesterday/week), appdel, seed_presets migration & legacy fallback
+	do
+		local now = os.time()
+		local today, yday = os.date("%Y-%m-%d", now), os.date("%Y-%m-%d", now - 86400)
+		local as_f = dir .. "/appstats_4w.json"
+		local apps_db = {
+			seq = 2,
+			apps = {
+				{ id = 1, name = "YouTube", class = "video", curated = true, sigs = { { host = "youtube.com" } } },
+				{ id = 2, name = "Custom4W", class = "other", curated = false, sigs = { { host = "custom4w.example", manual = true } } },
+			},
+		}
+		jsonm.save(as_f, {
+			day = today,
+			apps = { YouTube = 15000, Custom4W = 5000 },
+			apps_up = { YouTube = 3000, Custom4W = 3500 },
+			apps_dn = { YouTube = 12000, Custom4W = 1500 },
+			apps_4w = { YouTube = { 2000, 500, 10000, 2500 }, Custom4W = { 1000, 3000, 500, 500 } },
+			dev = {
+				["192.168.1.10"] = { YouTube = 10000, Custom4W = 5000 },
+				["192.168.1.20"] = { YouTube = 5000 },
+			},
+			dev_up = {
+				["192.168.1.10"] = { YouTube = 2000, Custom4W = 3500 },
+				["192.168.1.20"] = { YouTube = 1000 },
+			},
+			dev_dn = {
+				["192.168.1.10"] = { YouTube = 8000, Custom4W = 1500 },
+				["192.168.1.20"] = { YouTube = 4000 },
+			},
+			dev_4w = {
+				["192.168.1.10"] = { YouTube = { 1500, 400, 6500, 1600 }, Custom4W = { 1000, 3000, 500, 500 } },
+				["192.168.1.20"] = { YouTube = { 500, 100, 3500, 900 } },
+			},
+			hist = {
+				[yday] = {
+					apps = { YouTube = 6000, Custom4W = 2000 },
+					apps_up = { YouTube = 1000, Custom4W = 1200 },
+					apps_dn = { YouTube = 5000, Custom4W = 800 },
+					apps_4w = { YouTube = { 1000, 200, 4000, 800 }, Custom4W = { 600, 1000, 200, 200 } },
+					dev = { ["192.168.1.10"] = { YouTube = 6000, Custom4W = 2000 } },
+					dev_up = { ["192.168.1.10"] = { YouTube = 1000, Custom4W = 1200 } },
+					dev_dn = { ["192.168.1.10"] = { YouTube = 5000, Custom4W = 800 } },
+					dev_4w = { ["192.168.1.10"] = { YouTube = { 1000, 200, 4000, 800 }, Custom4W = { 600, 1000, 200, 200 } } },
+				},
+			},
+		})
+		if jsonm.invalidate_cache then jsonm.invalidate_cache() end
+		appsm.setup(make_mock_deps(dir, {
+			APPSTAT_FILE = as_f,
+			load_apps = function() return apps_db end,
+			save_apps = function(d) apps_db = d; return true end,
+		}))
+
+		local al = appsm.applist()
+		local al_m = by_key(al.apps, "name")
+		check("apps.applist exposes dd_bytes/du_bytes/pd_bytes/pu_bytes from apps_4w",
+			al.success == true
+			and al_m.YouTube.bytes == 15000 and al_m.YouTube.up_bytes == 3000 and al_m.YouTube.dn_bytes == 12000
+			and al_m.YouTube.dd_bytes == 2000 and al_m.YouTube.du_bytes == 500
+			and al_m.YouTube.pd_bytes == 10000 and al_m.YouTube.pu_bytes == 2500
+			and al_m.Custom4W.dd_bytes == 1000 and al_m.Custom4W.du_bytes == 3000
+			and al_m.Custom4W.pd_bytes == 500 and al_m.Custom4W.pu_bytes == 500)
+
+		appsm.setup(make_mock_deps(dir, {
+			APPSTAT_FILE = as_f,
+			load_apps_summary = function()
+				return { { id = 1, name = "YouTube", class = "video", sigs = 1, manual = 0 } }
+			end,
+			load_apps = function() return apps_db end,
+			save_apps = function(d) apps_db = d; return true end,
+		}))
+		local al_s = appsm.applist()
+		check("apps.applist summary path exposes 4-way counters",
+			al_s.success == true and #al_s.apps == 1
+			and al_s.apps[1].dd_bytes == 2000 and al_s.apps[1].du_bytes == 500
+			and al_s.apps[1].pd_bytes == 10000 and al_s.apps[1].pu_bytes == 2500)
+
+		local st_t = appsm.appstats("today")
+		local a_t, d_t = by_key(st_t.apps, "name"), by_key(st_t.dev, "ip")
+		local d10_a = by_key(d_t["192.168.1.10"].apps, "name")
+		local pa_yt = by_key(st_t.per_app.YouTube, "ip")
+		check("apps.appstats today aggregates 4-way counters on apps, dev, dev.apps and per_app",
+			a_t.YouTube.dd_bytes == 2000 and a_t.YouTube.du_bytes == 500 and a_t.YouTube.pd_bytes == 10000 and a_t.YouTube.pu_bytes == 2500
+			and d_t["192.168.1.10"].dd_bytes == 2500 and d_t["192.168.1.10"].du_bytes == 3400
+			and d_t["192.168.1.10"].pd_bytes == 7000 and d_t["192.168.1.10"].pu_bytes == 2100
+			and d10_a.YouTube.dd_bytes == 1500 and d10_a.YouTube.du_bytes == 400 and d10_a.YouTube.pd_bytes == 6500 and d10_a.YouTube.pu_bytes == 1600
+			and d10_a.Custom4W.dd_bytes == 1000 and d10_a.Custom4W.du_bytes == 3000 and d10_a.Custom4W.pd_bytes == 500 and d10_a.Custom4W.pu_bytes == 500
+			and pa_yt["192.168.1.10"].dd_bytes == 1500 and pa_yt["192.168.1.10"].pu_bytes == 1600
+			and pa_yt["192.168.1.20"].dd_bytes == 500 and pa_yt["192.168.1.20"].du_bytes == 100
+			and pa_yt["192.168.1.20"].pd_bytes == 3500 and pa_yt["192.168.1.20"].pu_bytes == 900)
+
+		local st_w = appsm.appstats("week")
+		local a_w, d_w = by_key(st_w.apps, "name"), by_key(st_w.dev, "ip")
+		local pa_w_yt = by_key(st_w.per_app.YouTube, "ip")
+		check("apps.appstats week sums 4-way counters across today and historical buckets",
+			a_w.YouTube.dd_bytes == 3000 and a_w.YouTube.du_bytes == 700 and a_w.YouTube.pd_bytes == 14000 and a_w.YouTube.pu_bytes == 3300
+			and a_w.Custom4W.dd_bytes == 1600 and a_w.Custom4W.du_bytes == 4000 and a_w.Custom4W.pd_bytes == 700 and a_w.Custom4W.pu_bytes == 700
+			and d_w["192.168.1.10"].dd_bytes == 4100 and d_w["192.168.1.10"].du_bytes == 4600
+			and d_w["192.168.1.10"].pd_bytes == 11200 and d_w["192.168.1.10"].pu_bytes == 3100
+			and pa_w_yt["192.168.1.10"].dd_bytes == 2500 and pa_w_yt["192.168.1.10"].du_bytes == 600
+			and pa_w_yt["192.168.1.10"].pd_bytes == 10500 and pa_w_yt["192.168.1.10"].pu_bytes == 2400)
+
+		-- appdel clears Custom4W from apps_4w and dev_4w in current + hist
+		local del_r = appsm.appdel(2, "yes")
+		local st_del = load_j(as_f)
+		check("apps.appdel clears apps_4w and dev_4w in current and historical buckets",
+			del_r.success == true
+			and st_del.apps_4w.Custom4W == nil and st_del.apps_4w.YouTube ~= nil
+			and st_del.dev_4w["192.168.1.10"].Custom4W == nil and st_del.dev_4w["192.168.1.10"].YouTube ~= nil
+			and st_del.hist[yday].apps_4w.Custom4W == nil
+			and st_del.hist[yday].dev_4w["192.168.1.10"].Custom4W == nil)
+
+		-- seed_presets merges & migrates apps_4w and dev_4w across current and hist on alias fold
+		local mig_f = dir .. "/appstats_4w_mig.json"
+		local mig_db = { seq = 1, apps = { { id = 1, name = "DOUYIN", class = "video", sigs = { { proto = "tcp", dport = "", host = "x.douyin.example", dict = "" } } } } }
+		jsonm.save(mig_f, {
+			day = today,
+			apps = { DOUYIN = 500, ["抖音"] = 1000 },
+			apps_4w = { DOUYIN = { 100, 50, 250, 100 }, ["抖音"] = { 400, 100, 300, 200 } },
+			dev = { ["192.168.1.10"] = { DOUYIN = 500, ["抖音"] = 1000 } },
+			dev_4w = { ["192.168.1.10"] = { DOUYIN = { 100, 50, 250, 100 }, ["抖音"] = { 400, 100, 300, 200 } } },
+			hist = {
+				[yday] = {
+					apps = { DOUYIN = 300 },
+					apps_4w = { DOUYIN = { 60, 40, 150, 50 } },
+					dev = { ["192.168.1.10"] = { DOUYIN = 300 } },
+					dev_4w = { ["192.168.1.10"] = { DOUYIN = { 60, 40, 150, 50 } } },
+				},
+			},
+		})
+		appsm.setup(make_mock_deps(dir, { APPSTAT_FILE = mig_f, load_apps = function() return mig_db end, save_apps = function(d) mig_db = d; return true end }))
+		local rn = appsm.seed_presets(mig_db, true)
+		local tgt = rn["DOUYIN"]
+		local mig_st = load_j(mig_f)
+		local cur_a4, cur_d4 = mig_st.apps_4w[tgt], mig_st.dev_4w["192.168.1.10"][tgt]
+		local h_a4, h_d4 = mig_st.hist[yday].apps_4w[tgt], mig_st.hist[yday].dev_4w["192.168.1.10"][tgt]
+		check("apps.seed_presets migrates and merges apps_4w and dev_4w in current and hist buckets",
+			tgt ~= nil and mig_st.apps_4w.DOUYIN == nil and mig_st.dev_4w["192.168.1.10"].DOUYIN == nil
+			and cur_a4[1] == 500 and cur_a4[2] == 150 and cur_a4[3] == 550 and cur_a4[4] == 300
+			and cur_d4[1] == 500 and cur_d4[2] == 150 and cur_d4[3] == 550 and cur_d4[4] == 300
+			and mig_st.hist[yday].apps_4w.DOUYIN == nil
+			and h_a4[1] == 60 and h_a4[2] == 40 and h_a4[3] == 150 and h_a4[4] == 50
+			and h_d4[1] == 60 and h_d4[2] == 40 and h_d4[3] == 150 and h_d4[4] == 50)
+
+		-- Legacy fallback without apps_4w/dev_4w defaults 4-way fields to 0 while keeping legacy fields intact
+		local leg_f = dir .. "/appstats_4w_legacy.json"
+		jsonm.save(leg_f, {
+			day = today,
+			apps = { YouTube = 7777 }, apps_up = { YouTube = 1111 }, apps_dn = { YouTube = 6666 },
+			dev = { ["192.168.1.50"] = { YouTube = 7777 } },
+			dev_up = { ["192.168.1.50"] = { YouTube = 1111 } },
+			dev_dn = { ["192.168.1.50"] = { YouTube = 6666 } },
+		})
+		if jsonm.invalidate_cache then jsonm.invalidate_cache() end
+		appsm.setup(make_mock_deps(dir, {
+			APPSTAT_FILE = leg_f,
+			load_apps = function() return { seq = 1, apps = { { id = 1, name = "YouTube", class = "video", sigs = {} } } } end,
+		}))
+		local al_l, st_l = appsm.applist(), appsm.appstats("today")
+		check("apps.applist and apps.appstats default 4-way fields to 0 on legacy appstats.json",
+			al_l.apps[1].bytes == 7777 and al_l.apps[1].up_bytes == 1111 and al_l.apps[1].dn_bytes == 6666
+			and al_l.apps[1].dd_bytes == 0 and al_l.apps[1].du_bytes == 0 and al_l.apps[1].pd_bytes == 0 and al_l.apps[1].pu_bytes == 0
+			and st_l.apps[1].dd_bytes == 0 and st_l.apps[1].du_bytes == 0 and st_l.apps[1].pd_bytes == 0 and st_l.apps[1].pu_bytes == 0
+			and st_l.dev[1].dd_bytes == 0 and st_l.dev[1].pu_bytes == 0
+			and st_l.dev[1].apps[1].dd_bytes == 0 and st_l.dev[1].apps[1].pd_bytes == 0
+			and st_l.per_app.YouTube[1].du_bytes == 0 and st_l.per_app.YouTube[1].pu_bytes == 0)
+	end
+
+	-- 30b. devapps.record_batch (direct + proxy) -> view + endpoints + merge_dev_bucket + st.dev_4w fallback + reclassify_dest conservation
+	do
+		local dd = dir .. "/devapps_4w"
+		nfs.mkdirr(dd)
+		local t1 = mk_ts(2026, 9, 10, 10, 5, 0)
+		local t2 = mk_ts(2026, 9, 10, 11, 5, 0)
+		local cur_t, known_mac = t1, {}
+		devapps.setup(make_mock_deps(dd, {
+			now_fn = function() return cur_t end,
+			ip_to_mac = function() return known_mac end,
+		}))
+
+		-- First record .81 before MAC is known (stored under IP key), then resolve MAC to exercise merge_dev_bucket
+		devapps.record_batch(t1, {
+			{ ip = "192.168.1.81", app = "未识别", bytes = 4000, up = 800, dn = 3200, host = "direct.stay.example", dst_ip = "198.51.100.81", mode = "direct", outbound = "direct" },
+		})
+		known_mac = { ["192.168.1.81"] = "aa:bb:cc:dd:ee:81", ["192.168.1.82"] = "aa:bb:cc:dd:ee:82" }
+		devapps.record_batch(t1 + 10, {
+			{ ip = "192.168.1.81", app = "未识别", bytes = 10000, up = 2000, dn = 8000, host = "cdn.move4w.example", dst_ip = "198.51.100.82", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.81", app = "未识别", bytes = 3000, up = 600, dn = 2400, host = "cdn.move4w.example", dst_ip = "198.51.100.82", mode = "direct", outbound = "direct" },
+			{ ip = "192.168.1.81", app = "GitHub", bytes = 9000, up = 6000, dn = 3000, host = "api.github.com", dst_ip = "140.82.113.5", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.81", app = "GitHub", bytes = 2000, up = 400, dn = 1600, host = "direct.github.com", dst_ip = "198.51.100.85", mode = "direct", outbound = "direct" },
+			{ ip = "192.168.1.82", app = "GitHub", bytes = 5000, up = 1000, dn = 4000, host = "api.github.com", dst_ip = "140.82.113.5", mode = "proxy", outbound = "Proxy" },
+			-- Today_map fallback device (.83 has no host/dst_ip so not in dests, only in doc.days)
+			{ ip = "192.168.1.83", app = "GitHub", bytes = 1500, up = 500, dn = 1000, mode = "direct", outbound = "direct" },
+		})
+		cur_t = t2
+		devapps.record_batch(t2, {
+			{ ip = "192.168.1.81", app = "未识别", bytes = 5000, up = 2500, dn = 2500, host = "direct.stay.example", dst_ip = "198.51.100.81", mode = "direct", outbound = "direct" },
+		})
+
+		-- Verify compact JSON omits zero 4-way keys (e.g., direct.stay.example has no pd/pu)
+		local raw_dest = load_j(dd .. "/zora-app-dests.json")
+		local stay_rec = raw_dest.devs["192.168.1.81"]["未识别"]["direct.stay.example"]
+		local gh_p_rec = raw_dest.devs["192.168.1.81"].GitHub["api.github.com"]
+		check("devapps.record_dests omits zero 4-way fields for compact JSON",
+			stay_rec.dd == 5700 and stay_rec.du == 3300 and stay_rec.pd == nil and stay_rec.pu == nil
+			and gh_p_rec.pd == 3000 and gh_p_rec.pu == 6000 and gh_p_rec.dd == nil and gh_p_rec.du == nil)
+
+		-- Verify devapps.view (including merge_dev_bucket IP->MAC merge)
+		local vw = devapps.view("192.168.1.81", "", "today", t2 + 10)
+		local vw_a, vw_h = by_key(vw.apps, "name"), by_key(vw.hours, "hour")
+		local h10_a, h11_a = by_key(vw_h["10"].apps, "name"), by_key(vw_h["11"].apps, "name")
+		check("devapps.view exposes exact 4-way totals on top-level, apps, hours, and per-hour apps",
+			vw.total_bytes == 33000 and vw.total_up_bytes == 12300 and vw.total_dn_bytes == 20700
+			and vw.total_dd_bytes == 9700 and vw.total_du_bytes == 4300
+			and vw.total_pd_bytes == 11000 and vw.total_pu_bytes == 8000
+			and vw_a["未识别"].dd_bytes == 8100 and vw_a["未识别"].du_bytes == 3900
+			and vw_a["未识别"].pd_bytes == 8000 and vw_a["未识别"].pu_bytes == 2000
+			and vw_a.GitHub.dd_bytes == 1600 and vw_a.GitHub.du_bytes == 400
+			and vw_a.GitHub.pd_bytes == 3000 and vw_a.GitHub.pu_bytes == 6000
+			and vw_h["10"].total_dd_bytes == 7200 and vw_h["10"].total_du_bytes == 1800
+			and vw_h["10"].total_pd_bytes == 11000 and vw_h["10"].total_pu_bytes == 8000
+			and h10_a["未识别"].dd_bytes == 5600 and h10_a["未识别"].du_bytes == 1400
+			and h10_a["未识别"].pd_bytes == 8000 and h10_a["未识别"].pu_bytes == 2000
+			and vw_h["11"].total_dd_bytes == 2500 and vw_h["11"].total_du_bytes == 2500
+			and vw_h["11"].total_pd_bytes == 0 and vw_h["11"].total_pu_bytes == 0
+			and h11_a["未识别"].dd_bytes == 2500 and h11_a["未识别"].du_bytes == 2500)
+
+		-- Verify devapps.endpoints (global + single-device + today_map fallback)
+		local ep_g = devapps.endpoints("GitHub", "", "", t2 + 10, {})
+		local ep_g_eps, ep_g_devs = by_key(ep_g.endpoints, "key"), by_key(ep_g.devices, "ip")
+		local ep_d = devapps.endpoints("GitHub", "192.168.1.81", "", t2 + 10, {})
+		local ep_d_eps = by_key(ep_d.endpoints, "key")
+		check("devapps.endpoints aggregates 4-way counters across top-level, endpoints, devices, and today_map fallback",
+			ep_g.total_bytes == 16000 and ep_g.direct_bytes == 2000 and ep_g.proxy_bytes == 14000
+			and ep_g.dd_bytes == 1600 and ep_g.du_bytes == 400 and ep_g.pd_bytes == 7000 and ep_g.pu_bytes == 7000
+			and ep_g_eps["api.github.com"].pd_bytes == 7000 and ep_g_eps["api.github.com"].pu_bytes == 7000
+			and ep_g_eps["api.github.com"].dd_bytes == 0 and ep_g_eps["api.github.com"].du_bytes == 0
+			and ep_g_eps["direct.github.com"].dd_bytes == 1600 and ep_g_eps["direct.github.com"].du_bytes == 400
+			and ep_g_devs["192.168.1.81"].dd_bytes == 1600 and ep_g_devs["192.168.1.81"].du_bytes == 400
+			and ep_g_devs["192.168.1.81"].pd_bytes == 3000 and ep_g_devs["192.168.1.81"].pu_bytes == 6000
+			and ep_g_devs["192.168.1.82"].pd_bytes == 4000 and ep_g_devs["192.168.1.82"].pu_bytes == 1000
+			and ep_g_devs["192.168.1.83"].dd_bytes == 1000 and ep_g_devs["192.168.1.83"].du_bytes == 500
+			and ep_d.dd_bytes == 1600 and ep_d.du_bytes == 400 and ep_d.pd_bytes == 3000 and ep_d.pu_bytes == 6000
+			and ep_d_eps["api.github.com"].pd_bytes == 3000 and ep_d_eps["api.github.com"].pu_bytes == 6000
+			and ep_d_eps["direct.github.com"].dd_bytes == 1600 and ep_d_eps["direct.github.com"].du_bytes == 400)
+
+		-- Verify devapps.reclassify_dest exact 4-way conservation + by_src_4w/by_dev_4w
+		local rc = devapps.reclassify_dest("Moved4W", "cdn.move4w.example", "")
+		local vw_after = devapps.view("192.168.1.81", "", "today", t2 + 20)
+		local vwa, vwh = by_key(vw_after.apps, "name"), by_key(vw_after.hours, "hour")
+		local sh_dd, sh_du, sh_pd, sh_pu = 0, 0, 0, 0
+		for _, hr in ipairs(vw_after.hours) do
+			sh_dd, sh_du = sh_dd + hr.total_dd_bytes, sh_du + hr.total_du_bytes
+			sh_pd, sh_pu = sh_pd + hr.total_pd_bytes, sh_pu + hr.total_pu_bytes
+		end
+		local ep_m = devapps.endpoints("Moved4W", "192.168.1.81", "", t2 + 20, {})
+		local ep_u = devapps.endpoints("未识别", "192.168.1.81", "", t2 + 20, {})
+		local s4 = rc.by_src_4w and rc.by_src_4w["未识别"]
+		local d4 = rc.by_dev_4w and rc.by_dev_4w["192.168.1.81"] and rc.by_dev_4w["192.168.1.81"]["未识别"]
+		check("devapps.reclassify_dest returns by_src_4w/by_dev_4w and conserves 4-way bytes across dests, apps, and hours",
+			rc.moved == 1 and rc.bytes == 13000
+			and s4 and s4[1] == 2400 and s4[2] == 600 and s4[3] == 8000 and s4[4] == 2000
+			and d4 and d4[1] == 2400 and d4[2] == 600 and d4[3] == 8000 and d4[4] == 2000
+			and ep_m.dd_bytes == 2400 and ep_m.du_bytes == 600 and ep_m.pd_bytes == 8000 and ep_m.pu_bytes == 2000
+			and ep_u.dd_bytes == 5700 and ep_u.du_bytes == 3300 and ep_u.pd_bytes == 0 and ep_u.pu_bytes == 0
+			and vwa.Moved4W.dd_bytes == 2400 and vwa.Moved4W.du_bytes == 600
+			and vwa.Moved4W.pd_bytes == 8000 and vwa.Moved4W.pu_bytes == 2000
+			and vwa["未识别"].dd_bytes == 5700 and vwa["未识别"].du_bytes == 3300
+			and vwa["未识别"].pd_bytes == 0 and vwa["未识别"].pu_bytes == 0
+			and vw_after.total_dd_bytes == 9700 and vw_after.total_du_bytes == 4300
+			and vw_after.total_pd_bytes == 11000 and vw_after.total_pu_bytes == 8000
+			and sh_dd == 9700 and sh_du == 4300 and sh_pd == 11000 and sh_pu == 8000
+			and vwh["10"].total_dd_bytes == 7200 and vwh["10"].total_du_bytes == 1800
+			and vwh["10"].total_pd_bytes == 11000 and vwh["10"].total_pu_bytes == 8000
+			and vwh["11"].total_dd_bytes == 2500 and vwh["11"].total_du_bytes == 2500)
+
+		-- Verify devapps.view st.dev_4w fallback floor from appstats.json
+		jsonm.save(dd .. "/appstats.json", {
+			day = os.date("%Y-%m-%d", t2),
+			apps = { FloorApp = 12000 },
+			dev = { ["192.168.1.81"] = { FloorApp = 12000 } },
+			dev_up = { ["192.168.1.81"] = { FloorApp = 4000 } },
+			dev_dn = { ["192.168.1.81"] = { FloorApp = 8000 } },
+			dev_4w = { ["192.168.1.81"] = { FloorApp = { 3000, 1000, 5000, 3000 } } },
+		})
+		local vw_fl = devapps.view("192.168.1.81", "", "today", t2 + 25)
+		local vwf_a = by_key(vw_fl.apps, "name")
+		check("devapps.view merges appstats.json st.dev_4w fallback floor accurately",
+			vwf_a.FloorApp ~= nil and vwf_a.FloorApp.bytes == 12000
+			and vwf_a.FloorApp.dd_bytes == 3000 and vwf_a.FloorApp.du_bytes == 1000
+			and vwf_a.FloorApp.pd_bytes == 5000 and vwf_a.FloorApp.pu_bytes == 3000
+			and vw_fl.total_dd_bytes == 12700 and vw_fl.total_du_bytes == 5300
+			and vw_fl.total_pd_bytes == 16000 and vw_fl.total_pu_bytes == 11000)
+
+		-- Legacy record_batch without up/dn omits 4-way fields on disk and defaults to 0
+		local dd_l = dir .. "/devapps_4w_leg"
+		nfs.mkdirr(dd_l)
+		devapps.setup(make_mock_deps(dd_l, {
+			now_fn = function() return t1 end,
+			ip_to_mac = function() return { ["192.168.1.89"] = "aa:bb:cc:dd:ee:89" } end,
+		}))
+		devapps.record_batch(t1, {
+			{ ip = "192.168.1.89", app = "Legacy4W", bytes = 7000, host = "leg.example", dst_ip = "203.0.113.89", mode = "proxy", outbound = "Proxy" },
+		})
+		local raw_l_doc = load_j(dd_l .. "/zora-devapps.json")
+		local raw_l_dst = load_j(dd_l .. "/zora-app-dests.json")
+		local l_arow = raw_l_doc.days[os.date("%Y-%m-%d", t1)]["aa:bb:cc:dd:ee:89"].apps.Legacy4W
+		local l_ep = raw_l_dst.devs["192.168.1.89"].Legacy4W["leg.example"]
+		local vw_l = devapps.view("192.168.1.89", "", "today", t1 + 5)
+		local ep_l = devapps.endpoints("Legacy4W", "192.168.1.89", "", t1 + 5, {})
+		check("devapps omits 4-way fields for legacy up/dn-free entries and defaults to 0",
+			l_arow.dd == nil and l_arow.du == nil and l_arow.pd == nil and l_arow.pu == nil
+			and l_ep.dd == nil and l_ep.du == nil and l_ep.pd == nil and l_ep.pu == nil
+			and vw_l.total_dd_bytes == 0 and vw_l.total_du_bytes == 0 and vw_l.total_pd_bytes == 0 and vw_l.total_pu_bytes == 0
+			and vw_l.apps[1].dd_bytes == 0 and vw_l.apps[1].pu_bytes == 0
+			and ep_l.dd_bytes == 0 and ep_l.du_bytes == 0 and ep_l.pd_bytes == 0 and ep_l.pu_bytes == 0
+			and ep_l.endpoints[1].dd_bytes == 0 and ep_l.endpoints[1].pu_bytes == 0)
+	end
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 if fail > 0 then os.exit(1) end
 os.exit(0)
