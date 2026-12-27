@@ -1,0 +1,498 @@
+//! Hardened pure-Rust RFC 1035 DNS wire response parser.
+//!
+//! Designed for untrusted kernel ringbuf payloads: strictly bounds-checked,
+//! zero panics, rejects cyclic/self/forward compression pointers and excessive
+//! jump chains.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const DNS_HEADER_LEN: usize = 12;
+const MAX_POINTER_JUMPS: usize = 16;
+const MAX_LABEL_LEN: usize = 63;
+const MAX_DOMAIN_LEN: usize = 255;
+
+const CLASS_IN: u16 = 1;
+const TYPE_A: u16 = 1;
+const TYPE_CNAME: u16 = 5;
+const TYPE_AAAA: u16 = 28;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum DnsError {
+    #[error("DNS packet shorter than 12-byte header")]
+    TruncatedHeader,
+    #[error("DNS packet is a query (QR=0), not a response")]
+    NotAResponse,
+    #[error("DNS response has non-zero RCODE ({0})")]
+    NonZeroRcode(u16),
+    #[error("DNS name truncated before root terminator")]
+    TruncatedName,
+    #[error("DNS label length exceeds remaining packet")]
+    TruncatedLabel,
+    #[error("DNS label uses invalid or reserved length byte 0x{0:02x}")]
+    InvalidLabelLength(u8),
+    #[error("DNS label contains invalid UTF-8")]
+    InvalidLabelEncoding,
+    #[error("DNS domain name exceeds 255 bytes")]
+    DomainTooLong,
+    #[error("DNS compression pointer truncated")]
+    TruncatedPointer,
+    #[error("DNS compression pointer offset {0} out of bounds")]
+    PointerOutOfBounds(usize),
+    #[error("DNS compression pointer loop detected")]
+    PointerLoop,
+    #[error("DNS forward compression pointer to offset {0} rejected")]
+    ForwardPointer(usize),
+    #[error("DNS compression pointer chain exceeds maximum of 16 jumps")]
+    TooManyPointerJumps,
+    #[error("DNS question section truncated")]
+    TruncatedQuestion,
+    #[error("DNS answer header truncated")]
+    TruncatedAnswer,
+    #[error("DNS answer RDATA truncated past packet end")]
+    TruncatedRdata,
+    #[error("DNS answer RDATA length {rdlength} invalid for type {rtype}")]
+    InvalidRdataLength { rtype: u16, rdlength: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsParsed {
+    pub txid: u16,
+    pub qname: String,
+    pub cnames: Vec<String>,
+    pub ipv4: Vec<Ipv4Addr>,
+    pub ipv6: Vec<Ipv6Addr>,
+}
+
+/// Fast visited-offset tracker: inline 512-bit bitset covers standard UDP/ringbuf
+/// packets without allocation, with a fallback vector for oversized EDNS0 frames.
+struct OffsetVisited {
+    bits: [u64; 8],
+    extra: Vec<usize>,
+}
+
+impl OffsetVisited {
+    fn new() -> Self {
+        Self {
+            bits: [0u64; 8],
+            extra: Vec::new(),
+        }
+    }
+
+    fn is_set(&self, off: usize) -> bool {
+        if off < 512 {
+            let word = off / 64;
+            let bit = off % 64;
+            (self.bits[word] & (1u64 << bit)) != 0
+        } else {
+            self.extra.contains(&off)
+        }
+    }
+
+    fn set(&mut self, off: usize) {
+        if off < 512 {
+            let word = off / 64;
+            let bit = off % 64;
+            self.bits[word] |= 1u64 << bit;
+        } else if !self.extra.contains(&off) {
+            self.extra.push(off);
+        }
+    }
+}
+
+fn read_u16_be(pkt: &[u8], off: usize) -> Option<u16> {
+    let b0 = *pkt.get(off)?;
+    let b1 = *pkt.get(off + 1)?;
+    Some(u16::from_be_bytes([b0, b1]))
+}
+
+/// Decode an RFC 1035 domain name starting at `start_off`.
+/// Returns `(lowercased_domain, next_offset_after_name_field)`.
+fn read_name(pkt: &[u8], start_off: usize) -> Result<(String, usize), DnsError> {
+    if start_off >= pkt.len() {
+        return Err(DnsError::TruncatedName);
+    }
+
+    let mut pos = start_off;
+    let mut end_off: Option<usize> = None;
+    let mut jumps: usize = 0;
+    let mut visited = OffsetVisited::new();
+    let mut name = String::new();
+
+    loop {
+        if pos >= pkt.len() {
+            return Err(DnsError::TruncatedName);
+        }
+        if visited.is_set(pos) {
+            return Err(DnsError::PointerLoop);
+        }
+        visited.set(pos);
+
+        let b = pkt[pos];
+        if b == 0 {
+            let next = end_off.unwrap_or(pos + 1);
+            return Ok((name, next));
+        }
+
+        match b & 0xC0 {
+            0xC0 => {
+                if pos + 1 >= pkt.len() {
+                    return Err(DnsError::TruncatedPointer);
+                }
+                let target = (((b & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
+                if target >= pkt.len() {
+                    return Err(DnsError::PointerOutOfBounds(target));
+                }
+                if target == pos || visited.is_set(target) {
+                    return Err(DnsError::PointerLoop);
+                }
+                if target > pos {
+                    return Err(DnsError::ForwardPointer(target));
+                }
+                jumps += 1;
+                if jumps > MAX_POINTER_JUMPS {
+                    return Err(DnsError::TooManyPointerJumps);
+                }
+                if end_off.is_none() {
+                    end_off = Some(pos + 2);
+                }
+                pos = target;
+            }
+            0x00 => {
+                let label_len = b as usize;
+                if label_len > MAX_LABEL_LEN {
+                    return Err(DnsError::InvalidLabelLength(b));
+                }
+                let label_start = pos + 1;
+                let label_end = label_start
+                    .checked_add(label_len)
+                    .ok_or(DnsError::TruncatedLabel)?;
+                if label_end > pkt.len() {
+                    return Err(DnsError::TruncatedLabel);
+                }
+                let added = if name.is_empty() {
+                    label_len
+                } else {
+                    label_len + 1
+                };
+                if name.len() + added > MAX_DOMAIN_LEN {
+                    return Err(DnsError::DomainTooLong);
+                }
+                let label = std::str::from_utf8(&pkt[label_start..label_end])
+                    .map_err(|_| DnsError::InvalidLabelEncoding)?;
+                if !name.is_empty() {
+                    name.push('.');
+                }
+                name.push_str(&label.to_ascii_lowercase());
+                pos = label_end;
+            }
+            _ => {
+                // Reserved 01xxxxxx / 10xxxxxx label length prefix (> 63 bytes).
+                return Err(DnsError::InvalidLabelLength(b));
+            }
+        }
+    }
+}
+
+/// Parse an RFC 1035 DNS wire response, extracting `qname`, `CNAME`, `A`, and `AAAA` records.
+pub fn parse_dns_response(payload: &[u8]) -> Result<DnsParsed, DnsError> {
+    if payload.len() < DNS_HEADER_LEN {
+        return Err(DnsError::TruncatedHeader);
+    }
+
+    let txid = read_u16_be(payload, 0).ok_or(DnsError::TruncatedHeader)?;
+    let flags = read_u16_be(payload, 2).ok_or(DnsError::TruncatedHeader)?;
+    let qr = (flags >> 15) & 1;
+    if qr != 1 {
+        return Err(DnsError::NotAResponse);
+    }
+    let rcode = flags & 0x000F;
+    if rcode != 0 {
+        return Err(DnsError::NonZeroRcode(rcode));
+    }
+
+    let qdcount = read_u16_be(payload, 4).ok_or(DnsError::TruncatedHeader)? as usize;
+    let ancount = read_u16_be(payload, 6).ok_or(DnsError::TruncatedHeader)? as usize;
+
+    let mut pos = DNS_HEADER_LEN;
+    let mut qname = String::new();
+
+    for idx in 0..qdcount {
+        let (name, next_pos) = read_name(payload, pos)?;
+        let qend = next_pos
+            .checked_add(4)
+            .ok_or(DnsError::TruncatedQuestion)?;
+        if qend > payload.len() {
+            return Err(DnsError::TruncatedQuestion);
+        }
+        if idx == 0 {
+            qname = name;
+        }
+        pos = qend;
+    }
+
+    let mut cnames: Vec<String> = Vec::new();
+    let mut ipv4: Vec<Ipv4Addr> = Vec::new();
+    let mut ipv6: Vec<Ipv6Addr> = Vec::new();
+
+    for _ in 0..ancount {
+        let (_aname, next_pos) = read_name(payload, pos)?;
+        let rdata_start = next_pos
+            .checked_add(10)
+            .ok_or(DnsError::TruncatedAnswer)?;
+        if rdata_start > payload.len() {
+            return Err(DnsError::TruncatedAnswer);
+        }
+
+        let rtype = read_u16_be(payload, next_pos).ok_or(DnsError::TruncatedAnswer)?;
+        let rclass = read_u16_be(payload, next_pos + 2).ok_or(DnsError::TruncatedAnswer)?;
+        let rdlength = read_u16_be(payload, next_pos + 8).ok_or(DnsError::TruncatedAnswer)? as usize;
+
+        let rdata_end = rdata_start
+            .checked_add(rdlength)
+            .ok_or(DnsError::TruncatedRdata)?;
+        if rdata_end > payload.len() {
+            return Err(DnsError::TruncatedRdata);
+        }
+
+        if rclass == CLASS_IN {
+            match rtype {
+                TYPE_A => {
+                    if rdlength != 4 {
+                        return Err(DnsError::InvalidRdataLength { rtype, rdlength });
+                    }
+                    let ip = Ipv4Addr::new(
+                        payload[rdata_start],
+                        payload[rdata_start + 1],
+                        payload[rdata_start + 2],
+                        payload[rdata_start + 3],
+                    );
+                    if !ipv4.contains(&ip) {
+                        ipv4.push(ip);
+                    }
+                }
+                TYPE_AAAA => {
+                    if rdlength != 16 {
+                        return Err(DnsError::InvalidRdataLength { rtype, rdlength });
+                    }
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&payload[rdata_start..rdata_end]);
+                    let ip = Ipv6Addr::from(octets);
+                    if !ipv6.contains(&ip) {
+                        ipv6.push(ip);
+                    }
+                }
+                TYPE_CNAME => {
+                    let (cname, cname_end) = read_name(payload, rdata_start)?;
+                    if cname_end > rdata_end {
+                        return Err(DnsError::TruncatedRdata);
+                    }
+                    if !cname.is_empty() && !cnames.contains(&cname) {
+                        cnames.push(cname);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        pos = rdata_end;
+    }
+
+    Ok(DnsParsed {
+        txid,
+        qname,
+        cnames,
+        ipv4,
+        ipv6,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_header(buf: &mut Vec<u8>, txid: u16, flags: u16, qd: u16, an: u16) {
+        buf.extend_from_slice(&txid.to_be_bytes());
+        buf.extend_from_slice(&flags.to_be_bytes());
+        buf.extend_from_slice(&qd.to_be_bytes());
+        buf.extend_from_slice(&an.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes()); // nscount
+        buf.extend_from_slice(&0u16.to_be_bytes()); // arcount
+    }
+
+    fn push_labels(buf: &mut Vec<u8>, domain: &str) {
+        for label in domain.split('.') {
+            buf.push(label.len() as u8);
+            buf.extend_from_slice(label.as_bytes());
+        }
+        buf.push(0);
+    }
+
+    fn push_rr_header(buf: &mut Vec<u8>, name_ptr: u16, rtype: u16, rdlen: u16) {
+        buf.extend_from_slice(&(0xC000u16 | name_ptr).to_be_bytes());
+        buf.extend_from_slice(&rtype.to_be_bytes());
+        buf.extend_from_slice(&1u16.to_be_bytes()); // IN
+        buf.extend_from_slice(&300u32.to_be_bytes()); // TTL
+        buf.extend_from_slice(&rdlen.to_be_bytes());
+    }
+
+    #[test]
+    fn valid_response_qname_cname_a_aaaa_with_compression() {
+        let mut pkt = Vec::new();
+        push_header(&mut pkt, 0x1234, 0x8180, 1, 3);
+
+        // Offset 12: www.Example.COM
+        let qname_off = pkt.len() as u16;
+        assert_eq!(qname_off, 12);
+        push_labels(&mut pkt, "www.Example.COM");
+        // Offset 16 is "Example.COM"
+        let domain_suffix_off: u16 = 16;
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+
+        // Answer 1: CNAME -> cdn.<ptr to Example.COM>
+        push_rr_header(&mut pkt, qname_off, TYPE_CNAME, 6);
+        let cname_rdata_off = pkt.len() as u16;
+        pkt.push(3);
+        pkt.extend_from_slice(b"cdn");
+        pkt.extend_from_slice(&(0xC000u16 | domain_suffix_off).to_be_bytes());
+
+        // Answer 2: A for cdn.example.com (via pointer to CNAME RDATA)
+        push_rr_header(&mut pkt, cname_rdata_off, TYPE_A, 4);
+        pkt.extend_from_slice(&[93, 184, 216, 34]);
+
+        // Answer 3: AAAA for cdn.example.com
+        let v6: Ipv6Addr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        push_rr_header(&mut pkt, cname_rdata_off, TYPE_AAAA, 16);
+        pkt.extend_from_slice(&v6.octets());
+
+        let parsed = parse_dns_response(&pkt).expect("valid DNS response must parse");
+        assert_eq!(parsed.txid, 0x1234);
+        assert_eq!(parsed.qname, "www.example.com");
+        assert_eq!(parsed.cnames, vec!["cdn.example.com".to_string()]);
+        assert_eq!(parsed.ipv4, vec![Ipv4Addr::new(93, 184, 216, 34)]);
+        assert_eq!(parsed.ipv6, vec![v6]);
+    }
+
+    #[test]
+    fn rejects_empty_and_truncated_header() {
+        assert_eq!(parse_dns_response(&[]), Err(DnsError::TruncatedHeader));
+        assert_eq!(
+            parse_dns_response(&[0u8; 11]),
+            Err(DnsError::TruncatedHeader)
+        );
+    }
+
+    #[test]
+    fn rejects_query_packet_qr_zero() {
+        let mut pkt = Vec::new();
+        push_header(&mut pkt, 0x0001, 0x0100, 1, 0); // QR=0
+        push_labels(&mut pkt, "example.com");
+        pkt.extend_from_slice(&[0, 1, 0, 1]);
+        assert_eq!(parse_dns_response(&pkt), Err(DnsError::NotAResponse));
+    }
+
+    #[test]
+    fn rejects_truncated_label_beyond_buffer() {
+        let mut pkt = Vec::new();
+        push_header(&mut pkt, 0x0002, 0x8180, 1, 0);
+        pkt.push(10); // claims 10 bytes
+        pkt.extend_from_slice(b"abc"); // only 3 bytes present
+        assert_eq!(parse_dns_response(&pkt), Err(DnsError::TruncatedLabel));
+    }
+
+    #[test]
+    fn rejects_label_length_over_63_bytes() {
+        let mut pkt = Vec::new();
+        push_header(&mut pkt, 0x0003, 0x8180, 1, 0);
+        pkt.push(64); // 0x40 reserved / > 63
+        pkt.extend_from_slice(&[b'a'; 64]);
+        pkt.push(0);
+        pkt.extend_from_slice(&[0, 1, 0, 1]);
+        assert_eq!(
+            parse_dns_response(&pkt),
+            Err(DnsError::InvalidLabelLength(64))
+        );
+    }
+
+    #[test]
+    fn rejects_direct_self_referencing_pointer_loop() {
+        let mut pkt = Vec::new();
+        push_header(&mut pkt, 0x0004, 0x8180, 1, 0);
+        // Offset 12 points directly to offset 12 (0xC0 0x0C)
+        pkt.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
+        assert_eq!(parse_dns_response(&pkt), Err(DnsError::PointerLoop));
+    }
+
+    #[test]
+    fn rejects_two_hop_cyclic_pointer_loop() {
+        // Test backward-then-cyclic loop: Answer NAME at offset 20 -> offset 12 -> offset 20
+        let mut pkt = Vec::new();
+        push_header(&mut pkt, 0x0005, 0x8180, 0, 1);
+        // Padding/bytes at offset 12..14: pointer to offset 14 (forward)
+        // Put pointer to 16 at offset 12, and start answer at offset 16 pointing to 12.
+        // Wait: qdcount=0, so answer starts at 12. Use qdcount=1 with a valid question first,
+        // then corrupt a 2-hop loop in answer? Even cleaner: test read_name directly AND
+        // full packet where offset 12 -> 14 -> 12!
+        pkt.extend_from_slice(&[0xC0, 0x0E, 0xC0, 0x0C]);
+        // Forward hop 12 -> 14 is immediately rejected as ForwardPointer
+        assert!(parse_dns_response(&pkt).is_err());
+
+        // Also explicitly verify backward-then-visited cycle A(16) -> B(12) -> A(16):
+        let mut pkt2 = vec![0u8; 18];
+        pkt2[12] = 0xC0;
+        pkt2[13] = 0x10; // 12 -> 16
+        pkt2[16] = 0xC0;
+        pkt2[17] = 0x0C; // 16 -> 12
+        assert_eq!(read_name(&pkt2, 16), Err(DnsError::PointerLoop));
+    }
+
+    #[test]
+    fn rejects_excessive_jump_chain_over_16() {
+        // Build a strictly-backward 17-hop chain ending in root label 0x00 at offset 12:
+        // offset 12: 0x00
+        // offset 13: ptr -> 12
+        // offset 15: ptr -> 13
+        // ... 17 hops -> start at offset 13 + 16*2 = 45
+        let mut pkt = vec![0u8; 12];
+        pkt.push(0x00); // offset 12 = root
+        let mut prev_off: u16 = 12;
+        for _ in 0..17 {
+            let cur_off = pkt.len() as u16;
+            pkt.extend_from_slice(&(0xC000u16 | prev_off).to_be_bytes());
+            prev_off = cur_off;
+        }
+        assert_eq!(
+            read_name(&pkt, prev_off as usize),
+            Err(DnsError::TooManyPointerJumps)
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_rdata_past_packet_end() {
+        let mut pkt = Vec::new();
+        push_header(&mut pkt, 0x0006, 0x8180, 1, 1);
+        push_labels(&mut pkt, "example.com");
+        pkt.extend_from_slice(&[0, 1, 0, 1]); // QTYPE=A, QCLASS=IN
+        // Answer claims rdlength=4, but only 2 bytes follow
+        push_rr_header(&mut pkt, 12, TYPE_A, 4);
+        pkt.extend_from_slice(&[1, 2]);
+        assert_eq!(parse_dns_response(&pkt), Err(DnsError::TruncatedRdata));
+    }
+
+    #[test]
+    fn rejects_domain_exceeding_255_bytes() {
+        let mut pkt = Vec::new();
+        push_header(&mut pkt, 0x0007, 0x8180, 1, 0);
+        // 5 labels of 60 bytes each = 304 bytes > 255
+        for _ in 0..5 {
+            pkt.push(60);
+            pkt.extend_from_slice(&[b'a'; 60]);
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&[0, 1, 0, 1]);
+        assert_eq!(parse_dns_response(&pkt), Err(DnsError::DomainTooLong));
+    }
+}
