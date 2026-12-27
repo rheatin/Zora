@@ -1333,7 +1333,7 @@ return baseclass.extend({
 
 				if (proxyActive) readoutParts.push(mkDotMetric('prx', 'var(--proxy-down)', en ? 'Proxy' : '代理', prxValStr, prxTip));
 				readoutParts.push(mkDotMetric('cn', 'var(--direct-down)', en ? 'WAN' : '宽带', cnValStr, cnTip));
-				readoutParts.push(mkDotMetric('dns', 'var(--ok)', 'DNS', dnsValStr, dnsTip));
+				readoutParts.push(mkDotMetric('dns', 'var(--warn)', 'DNS', dnsValStr, dnsTip));
 				readoutParts.push('<span class="zora-wp-sep" aria-hidden="true">·</span>');
 				readoutParts.push(mkStatMetric(en ? 'Jit' : '抖动', jitValStr, jitTip));
 				readoutParts.push(mkStatMetric(en ? 'Loss' : '丢包', lossValStr, lossTip, lossNum > 0 ? 'is-loss' : ''));
@@ -1387,7 +1387,7 @@ return baseclass.extend({
 				readoutParts.push(mkDotMetric('cn', 'var(--direct-down)', en ? 'Avg' : '均值', hCnAvgStr, hCnTip));
 				readoutParts.push(mkStatMetric('P95', hCnP95Str, hCnTip));
 				readoutParts.push(mkStatMetric(en ? 'Max' : '峰', hCnMaxStr, hCnTip));
-				readoutParts.push(mkDotMetric('dns', 'var(--ok)', 'DNS', hDnsAvgStr, hDnsTip));
+				readoutParts.push(mkDotMetric('dns', 'var(--warn)', 'DNS', hDnsAvgStr, hDnsTip));
 				readoutParts.push(mkStatMetric(en ? 'Loss' : '丢包', hLossStr, hLossTip, (sLossPct > 0 || sLossCnt > 0) ? 'is-loss' : ''));
 			}
 
@@ -1430,7 +1430,7 @@ return baseclass.extend({
 			parts.push('<span class="zora-wp-leg-item' + (h.cn ? ' is-muted' : '') + '"><span class="cbd-dot" style="background:var(--direct-down)"></span><span>' + esc(en ? 'WAN' : '宽带') + '</span><strong>--</strong></span>');
 		}
 		if (pt.dns_ms != null) {
-			parts.push('<span class="zora-wp-leg-item' + (h.dns ? ' is-muted' : '') + '"><span class="cbd-dot" style="background:var(--ok)"></span><span>DNS</span><strong>' + fmtMsNum(pt.dns_ms) + 'ms</strong></span>');
+			parts.push('<span class="zora-wp-leg-item' + (h.dns ? ' is-muted' : '') + '"><span class="cbd-dot" style="background:var(--warn)"></span><span>DNS</span><strong>' + fmtMsNum(pt.dns_ms) + 'ms</strong></span>');
 		}
 		if (pt.cn_loss === 1 || pt.loss > 0 || pt.loss_cnt > 0) {
 			var lossTxt = (this._isWpLive() && pt.cn_loss === 1)
@@ -1596,7 +1596,7 @@ return baseclass.extend({
 		};
 		var defaultLegend = opts.readoutHtml || ('<div class="zora-wp-legend">' +
 			(proxyActive ? leg('prx', 'var(--proxy-down)', 'wp.leg_proxy') : '') +
-			leg('cn', 'var(--direct-down)', 'wp.leg_cn') + leg('dns', 'var(--ok)', 'wp.leg_dns') +
+			leg('cn', 'var(--direct-down)', 'wp.leg_cn') + leg('dns', 'var(--warn)', 'wp.leg_dns') +
 			'<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--danger)"></span>' + esc(zi18n.t('wp.leg_loss')) + '</span></div>');
 		this._wpLegendHtml = defaultLegend;
 
@@ -1753,7 +1753,7 @@ return baseclass.extend({
 						(cnPath.area ? '<path d="' + cnPath.area + '" fill="url(#zoraWpCnGrad)"/>' : '') +
 						lossLines.join('') +
 						(prxPath.stroke ? '<path d="' + prxPath.stroke + '" fill="none" stroke="var(--proxy-down)" stroke-width="1.65" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
-						(dnsPath.stroke ? '<path d="' + dnsPath.stroke + '" fill="none" stroke="var(--ok)" stroke-width="1.45" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
+						(dnsPath.stroke ? '<path d="' + dnsPath.stroke + '" fill="none" stroke="var(--warn)" stroke-width="1.45" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
 						(cnPath.stroke ? '<path d="' + cnPath.stroke + '" fill="none" stroke="var(--direct-down)" stroke-width="1.85" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
 						'<line class="zora-wp-hover-line" id="zora-wp-hover-line" x1="0" y1="0" x2="0" y2="' + H + '" stroke="var(--ink-secondary)" stroke-width="1.2" stroke-dasharray="3 2" vector-effect="non-scaling-stroke"/>' +
 					'</svg>' + liveDotsHtml +
