@@ -2122,16 +2122,20 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 .zora-ad-dry-pre { margin: 6px 0 0; padding: 6px 8px; border-radius: 7px; background: var(--surface-recessed); border: 1px solid var(--hairline); font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.45; color: var(--ink-primary); max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
 /* 4. Live Flows */
 .zora-lf-row { position: relative; padding: 8px 6px; border-radius: 10px; background: transparent; border: none; box-shadow: none; display: flex; flex-direction: column; gap: 4px; min-width: 0; transition: background-color 140ms var(--ease-out); }
+.zora-lf-row.is-active-rate { background: color-mix(in srgb, var(--ok) 4%, transparent); }
 @media (hover: hover) and (pointer: fine) {
-	.zora-lf-row:hover { background: var(--surface-recessed-hover); }
+	.zora-lf-row:hover, .zora-lf-row.is-active-rate:hover { background: var(--surface-recessed-hover); }
 }
 .zora-lf-line1 { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: nowrap; }
+.zora-lf-live-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--ok); box-shadow: 0 0 6px var(--ok); flex-shrink: 0; }
 .zora-lf-dev { font-size: var(--fs-sm); font-weight: 500; color: var(--ink-secondary); max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0; }
 .zora-lf-arrow { display: inline-flex; align-items: center; color: var(--ink-muted); flex-shrink: 0; }
 .zora-lf-target { flex: 1 1 120px; min-width: 0; font-size: var(--fs-base); font-weight: 500; letter-spacing: -0.01em; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .zora-lf-line2 { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; min-width: 0; }
 .zora-lf-meta { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--ink-muted); }
 .zora-lf-meta > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-lf-rate { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; font-size: 11px; font-weight: 600; line-height: 1.35; font-variant-numeric: tabular-nums; padding: 1px 6px; border-radius: 999px; background: var(--surface-recessed); border: 1px solid var(--hairline); }
+.zora-lf-meta > .zora-lf-rate { overflow: visible; text-overflow: clip; }
 .zora-lf-acts { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
 .zora-lf-acts .btn-ghost { height: var(--ctrl-h-xs); min-height: var(--ctrl-h-xs); padding: 0 9px; font-size: var(--fs-sm); font-weight: var(--fw-regular); background: transparent; border: 0; color: var(--btn-ink); box-shadow: none; }
 .zora-lf-acts .btn-ghost.is-danger-txt { color: var(--danger); background: linear-gradient(180deg, rgba(196, 36, 59, 0.13) 0%, rgba(196, 36, 59, 0.07) 100%); box-shadow: 0 0 0 0.5px rgba(196, 36, 59, 0.22); }

@@ -720,6 +720,7 @@ return view.extend({
 			if (activeWrap) triggerTransientAnim(activeWrap, 'zora-sec-enter', ['zora-sec-enter'], 260);
 		}
 		if (nextSurf === 'settings') {
+			if (this.zwidgets && typeof this.zwidgets.stopFlowsLiveTimer === 'function') this.zwidgets.stopFlowsLiveTimer();
 			this.setEditMode(false, true);
 			this.settingsCtrl.mount(this.settingsWrapEl, this.settingsSection);
 		} else {
@@ -2634,7 +2635,7 @@ return view.extend({
 		if (this.isWidgetVisible('clients')) this.updateClientsWidget(false);
 		if (this.isWidgetVisible('device_timeline') && this.zdevtimeline) this.zdevtimeline.render();
 		if (this.isWidgetVisible('apps')) this.updateAppsCard();
-		if (this.isWidgetVisible('live_flows') && this.zwidgets && typeof this.zwidgets.renderLiveFlows === 'function') this.zwidgets.renderLiveFlows();
+		if (this.isWidgetVisible('live_flows') && this.zwidgets && typeof this.zwidgets.refreshLiveFlows === 'function') this.zwidgets.refreshLiveFlows(true);
 	},
 
 	applyDeviceIcon: function(mac, key) {
@@ -4020,6 +4021,7 @@ return view.extend({
 		var teardown = function() {
 			if (window.ZoraShell && typeof window.ZoraShell.registerCommandProvider === 'function') window.ZoraShell.registerCommandProvider('overview', null);
 			self.stopUptimeTicker(); self.disconnectCardObserver(); cancelAllTweens(self._tweens);
+			if (self.zwidgets && typeof self.zwidgets.destroy === 'function') self.zwidgets.destroy();
 			if (self.zlivechart && self.zlivechart.destroy) self.zlivechart.destroy();
 			if (self.zproxymap && self.zproxymap.destroy) self.zproxymap.destroy();
 			if (self.settingsCtrl && typeof self.settingsCtrl.destroy === 'function') self.settingsCtrl.destroy();
