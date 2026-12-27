@@ -160,6 +160,7 @@ IDX.RPC_SCHEMA = {
 	devapps          = { ip = "", mac = "", range = "" },
 	appendpoints     = { app = "", ip = "", mac = "" },
 	customiconsget   = {},
+	iconsearch       = { q = "", limit = "" },
 	customiconset    = { key = "", label = "", bg = "", stroke = "", body = "", vb = "" },
 }
 
@@ -3450,6 +3451,91 @@ function methods.customiconset(key, label, bg, stroke, body, vb)
 	return ok({ key = key, icon = entry })
 end
 
+IDX.icon_fetch = function(url)
+	local qfn = (IDX.util and IDX.util.shq) or shq
+	local fh = io.popen("curl -fsS --max-time 6 " .. qfn(url) .. " 2>/dev/null", "r")
+	if not fh then return nil end
+	local raw = fh:read("*a")
+	fh:close()
+	if not raw or raw == "" then return nil end
+	local ok_, doc = pcall(jsonc.parse, raw)
+	return (ok_ and type(doc) == "table") and doc or nil
+end
+
+function methods.iconsearch(q, limit)
+	q = tostring(q or ""):gsub("[^%w%s_%-%+]", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+	if q == "" or #q > 64 then return ok({ icons = {} }) end
+	local lim = math.floor(tonumber(limit) or 24)
+	if lim < 1 then lim = 1 elseif lim > 32 then lim = 32 end
+
+	local enc = q:gsub("%+", "%%2B"):gsub(" ", "%%20")
+	local search_doc = IDX.icon_fetch("https://api.iconify.design/search?query=" .. enc .. "&prefixes=lucide,mdi,simple-icons&limit=32")
+	if type(search_doc) ~= "table" then return err("iconify unreachable") end
+	if type(search_doc.icons) ~= "table" or #search_doc.icons == 0 then
+		return ok({ icons = {}, query = q })
+	end
+
+	local allowed = { lucide = true, mdi = true, ["simple-icons"] = true }
+	local ordered, seen, by_prefix, prefix_order = {}, {}, {}, {}
+	for _, id in ipairs(search_doc.icons) do
+		if #ordered >= lim then break end
+		if type(id) == "string" then
+			local pfx, name = id:match("^([^:]+):(.+)$")
+			if pfx and name and allowed[pfx] and #name <= 64 and name:match("^[a-z0-9][a-z0-9_%-]*$") and not seen[id] then
+				seen[id] = true
+				ordered[#ordered + 1] = { prefix = pfx, name = name }
+				if not by_prefix[pfx] then
+					by_prefix[pfx] = {}
+					prefix_order[#prefix_order + 1] = pfx
+				end
+				by_prefix[pfx][#by_prefix[pfx] + 1] = name
+			end
+		end
+	end
+	if #ordered == 0 then return ok({ icons = {}, query = q }) end
+
+	local cols, fetched_any = {}, false
+	for _, pfx in ipairs(prefix_order) do
+		local col = IDX.icon_fetch("https://api.iconify.design/" .. pfx .. ".json?icons=" .. table.concat(by_prefix[pfx], ","))
+		if type(col) == "table" then
+			cols[pfx] = col
+			fetched_any = true
+		end
+	end
+	if not fetched_any then return err("iconify unreachable") end
+
+	local results = {}
+	for _, item in ipairs(ordered) do
+		local col = cols[item.prefix]
+		if type(col) == "table" and type(col.icons) == "table" then
+			local ic = col.icons[item.name]
+			local al = nil
+			if type(ic) ~= "table" and type(col.aliases) == "table" then
+				al = col.aliases[item.name]
+				local hops = 0
+				while type(al) == "table" and type(al.parent) == "string" and hops < 4 do
+					ic = col.icons[al.parent]
+					if type(ic) == "table" then break end
+					al = col.aliases[al.parent]
+					hops = hops + 1
+				end
+			end
+			if type(ic) == "table" and type(ic.body) == "string" and ic.body ~= "" and #ic.body <= 4096 then
+				local w = tonumber((al and al.width) or ic.width or col.width) or 24
+				local h = tonumber((al and al.height) or ic.height or col.height) or 24
+				results[#results + 1] = {
+					prefix = item.prefix,
+					name = item.name,
+					body = ic.body,
+					width = w,
+					height = h,
+				}
+			end
+		end
+	end
+	return ok({ icons = results, query = q })
+end
+
 -- Called from the init script at boot: rules may be missing after a reboot
 function methods.sync()
 	pcall(methods.ensure_dnsmasq)
@@ -4620,6 +4706,7 @@ local HANDLERS = {
 	wallpaperrefresh   = { f = function() return methods.wallpaperrefresh(req.force) end, audit = "action" },
 	wallpaperupload    = { f = function() return methods.wallpaperupload(req.action, req.data, req.seq) end, audit = "action", redact = { data = true } },
 	customiconsget     = { f = function() return methods.customiconsget() end },
+	iconsearch         = { f = function() return methods.iconsearch(req.q, req.limit) end, arrays = { "icons" } },
 	customiconset      = { f = function() return methods.customiconset(req.key, req.label, req.bg, req.stroke, req.body, req.vb) end, audit = "action", redact = { body = true } },
 }
 

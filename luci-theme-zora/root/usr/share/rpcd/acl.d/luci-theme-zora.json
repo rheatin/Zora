@@ -62,7 +62,8 @@
 					"adguardstatus",
 					"feedpresets",
 					"featuresget",
-					"customiconsget"
+					"customiconsget",
+					"iconsearch"
 				],
 				"system": [
 					"board",

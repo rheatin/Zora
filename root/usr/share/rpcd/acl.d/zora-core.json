@@ -64,7 +64,8 @@
 					"adguardstatus",
 					"feedpresets",
 					"featuresget",
-					"customiconsget"
+					"customiconsget",
+					"iconsearch"
 				]
 			}
 		},

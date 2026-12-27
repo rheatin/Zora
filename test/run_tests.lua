@@ -5707,6 +5707,11 @@ do
 		and H.core_src:find("customiconset      = { f = function() return methods.customiconset(req.key, req.label, req.bg, req.stroke, req.body, req.vb) end", 1, true) ~= nil)
 	check("customiconsget (read) and customiconset (write) are granted in both ACL files",
 		acl_has("read", "customiconsget") and acl_has("write", "customiconset"))
+	check("iconsearch is registered in zora.core RPC schema, HANDLERS, and both read ACL files",
+		type(lt) == "table" and type(lt.iconsearch) == "table"
+		and lt.iconsearch.q == "" and lt.iconsearch.limit == ""
+		and H.core_src:find('iconsearch         = { f = function() return methods.iconsearch(req.q, req.limit) end, arrays = { "icons" } }', 1, true) ~= nil
+		and acl_has("read", "iconsearch"))
 
 	-- 34b. Harness tests for deviceiconset 64-char limit, IDX.valid_svg_body, customiconsget & customiconset
 	with_tmpdir(function(dir)
@@ -5778,6 +5783,44 @@ do
 				check("customiconset enforces 128-icon cap for new keys while allowing updates to existing keys",
 					m.customiconset("ext-cap-129", "New", "#2C2C2E", "0", valid_svg, "0 0 24 24").success == false
 					and m.customiconset("ext-cap-1", "Updated", "#112233", "1", valid_svg, "0 0 24 24").success == true)
+
+				-- 34c. methods.iconsearch sanitization, alias resolution, filtering & error path
+				local fetched_urls = {}
+				hidx.icon_fetch = function(url)
+					fetched_urls[#fetched_urls + 1] = url
+					if url:find("/search?", 1, true) then
+						return { icons = { "lucide:wifi", "mdi:router-wireless", "mdi:router-alias", "evil:hack", "mdi:bad;cmd", "simple-icons:apple" } }
+					elseif url:find("/lucide.json?", 1, true) then
+						return { width = 24, height = 24, icons = { wifi = { body = '<path d="M1 1"/>' } } }
+					elseif url:find("/mdi.json?", 1, true) then
+						return {
+							width = 24, height = 24,
+							icons = { ["router-wireless"] = { body = '<path d="M2 2"/>', width = 24, height = 24 } },
+							aliases = { ["router-alias"] = { parent = "router-wireless" } },
+						}
+					elseif url:find("/simple-icons.json?", 1, true) then
+						return { width = 24, height = 24, icons = { apple = { body = string.rep("x", 4100) } } }
+					end
+					return nil
+				end
+				local r_empty = m.iconsearch("!!!;;;$$$", 10)
+				local r_long = m.iconsearch(string.rep("a", 65), 10)
+				local r_ok = m.iconsearch("  wi-fi; $(rm)  home ", 10)
+				check("iconsearch rejects empty/oversized queries and sanitizes/resolves icons + aliases while dropping >4096B",
+					r_empty and r_empty.success and #r_empty.icons == 0
+					and r_long and r_long.success and #r_long.icons == 0
+					and r_ok and r_ok.success and r_ok.query == "wi-fi rm home"
+					and #r_ok.icons == 3
+					and r_ok.icons[1].prefix == "lucide" and r_ok.icons[1].name == "wifi"
+					and r_ok.icons[2].prefix == "mdi" and r_ok.icons[2].name == "router-wireless"
+					and r_ok.icons[3].prefix == "mdi" and r_ok.icons[3].name == "router-alias"
+					and r_ok.icons[3].body == '<path d="M2 2"/>'
+					and fetched_urls[1]:find("query=wi-fi%20rm%20home&prefixes=lucide,mdi,simple-icons&limit=32", 1, true) ~= nil)
+
+				hidx.icon_fetch = function() return nil end
+				local r_err = m.iconsearch("wifi", 5)
+				check("iconsearch returns clean error when iconify is unreachable",
+					r_err and r_err.success == false and r_err.error == "iconify unreachable")
 			end
 		end
 	end)
