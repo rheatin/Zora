@@ -642,6 +642,9 @@ function H.is_autodirect_running()
 	end
 	return trim(sys.exec("pidof zora-autodirect 2>/dev/null") or "") ~= ""
 end
+function H.valid_honk_group(v)
+	return type(v) == "string" and v ~= "" and #v <= 64 and not v:find("[%s%c]")
+end
 function H.norm_autodirect_exclude(v)
 	local out, seen = {}, {}
 	if type(v) ~= "table" then return out end
@@ -658,12 +661,46 @@ function H.norm_autodirect_exclude(v)
 end
 function H.norm_autodirect_cfg(raw)
 	if type(raw) ~= "table" then raw = {} end
-	local cfg = { enabled = (raw.enabled == true), exclude = H.norm_autodirect_exclude(raw.exclude) }
+	local sg = H.valid_honk_group(raw.source_group) and raw.source_group or "Final"
+	local tg = H.valid_honk_group(raw.target_group) and raw.target_group or "AutoDirect"
+	local cfg = {
+		enabled = (raw.enabled == true),
+		source_group = sg,
+		target_group = tg,
+		exclude = H.norm_autodirect_exclude(raw.exclude),
+	}
 	for _, f in ipairs(H.AD_NUM_FIELDS) do cfg[f[1]] = H.clamp_num(raw[f[1]], f[2], f[3], f[4], f[5]) end
 	return cfg
 end
 function H.ad_default_cfg()
-	return { enabled = false, run_hour = 2, max_new = 40, retest_max = 10, retry_days = 7, tls_max = 5, probe_timeout = 12 }
+	return {
+		enabled = false, run_hour = 2, max_new = 40, retest_max = 10, retry_days = 7, tls_max = 5, probe_timeout = 12,
+		source_group = "Final", target_group = "AutoDirect",
+	}
+end
+function H.honk_group_names(caps)
+	if not caps or caps.proxy_engine ~= "honk" then return {} end
+	local function collect(list)
+		local out, seen = {}, {}
+		if type(list) == "table" then
+			for _, g in ipairs(list) do
+				local name = type(g) == "table" and g.name or g
+				if H.valid_honk_group(name) and not seen[name] then seen[name] = true; out[#out + 1] = name end
+			end
+			table.sort(out)
+		end
+		return out
+	end
+	if D.honk_groups then
+		local list = type(D.honk_groups) == "function" and D.honk_groups(caps) or D.honk_groups
+		return collect(list)
+	end
+	local sec = trim(read_all(sdir() .. "/honk_secret.txt") or read_all("/etc/zora/honk_secret.txt") or "")
+	local hdr = sec ~= "" and ("-H " .. shq("Authorization: Bearer " .. sec) .. " ") or ""
+	local raw = H.exec("curl -s --max-time 2 " .. hdr .. "'http://127.0.0.1:9527/api/v1/groups' 2>/dev/null") or ""
+	local doc = raw ~= "" and jsonc.parse(raw) or nil
+	local arr = type(doc) == "table" and (type(doc.groups) == "table" and doc.groups or doc) or nil
+	return collect(arr)
 end
 function H.update_autodirect_cfg(sd, def_fn, mutate_fn)
 	local cpath = sd .. "/autodirect.json"
@@ -695,7 +732,7 @@ local function build_autodirectview(caps)
 			available = false, writable = false, engine = "none",
 			reason = "未检测到 Honk / OpenClash / sing-box 代理内核，暂无兜底分流数据",
 			enabled = ad_cfg.enabled, run_hour = ad_cfg.run_hour, config = ad_cfg, dry_run = dry_info,
-			candidates = {}, priorities = {}, last_run = {},
+			groups = {}, candidates = {}, priorities = {}, last_run = {},
 		})
 	end
 
@@ -712,12 +749,14 @@ local function build_autodirectview(caps)
 			cand_map[target] = { domain = target, bytes = tonumber(e.b) or 0, hits = tonumber(e.n) or 1, in_priority = H.host_in_priority(target, pri_set) }
 		end
 	end
+	local sg_low = ad_cfg.source_group:lower()
+	local function is_src_group(g) return H.is_final_group(g) or tostring(g or ""):lower() == sg_low end
 	for host, e0 in pairs(st.ph or {}) do
 		if type(e0) == "table" and not fw.seen[host] then
 			local fb = 0
 			if type(e0.g) == "table" then
-				for g, gb in pairs(e0.g) do if H.is_final_group(g) then fb = fb + (tonumber(gb) or 0) end end
-			elseif type(e0.g) == "string" and H.is_final_group(e0.g) then fb = tonumber(e0.b) or 0 end
+				for g, gb in pairs(e0.g) do if is_src_group(g) then fb = fb + (tonumber(gb) or 0) end end
+			elseif type(e0.g) == "string" and is_src_group(e0.g) then fb = tonumber(e0.b) or 0 end
 			if fb > 0 then
 				local cur = cand_map[host]
 				if cur then if fb > cur.bytes then cur.bytes = fb end
@@ -733,14 +772,23 @@ local function build_autodirectview(caps)
 		if a.hits ~= b.hits then return a.hits > b.hits end
 		return a.domain < b.domain
 	end)
+	local lr = type(ad_st.last_run) == "table" and ad_st.last_run or {}
 	return ok({
 		available = true, writable = caps.autodirect and true or false,
 		engine = caps.proxy_engine, engine_label = caps.proxy_label, reason = caps.autodirect_reason or "",
 		enabled = ad_cfg.enabled, run_hour = ad_cfg.run_hour, config = ad_cfg, dry_run = dry_info,
+		groups = H.honk_group_names(caps),
 		candidates = H.take_n(cand_arr, 40), priorities = pri_list,
 		last_run = {
 			updated = tonumber(ad_st.updated) or 0, members_count = H.count_keys(ad_st.members),
 			rejected_count = H.count_keys(ad_st.rejected), log = H.tail_lines(sd .. "/autodirect.log", 15),
+			ts = tonumber(lr.ts) or 0,
+			status = type(lr.status) == "string" and lr.status or "",
+			error = type(lr.error) == "string" and lr.error or "",
+			added = tonumber(lr.added) or 0,
+			dropped = tonumber(lr.dropped) or 0,
+			tested = tonumber(lr.tested) or 0,
+			consecutive_failures = tonumber(lr.consecutive_failures) or 0,
 		},
 	})
 end
@@ -772,6 +820,14 @@ function M.autodirectact(action, target)
 			if p.exclude ~= nil then
 				if type(p.exclude) ~= "table" then return nil, "invalid exclude list" end
 				raw.exclude = H.norm_autodirect_exclude(p.exclude)
+			end
+			if p.source_group ~= nil then
+				if not H.valid_honk_group(p.source_group) then return nil, "invalid source_group" end
+				raw.source_group = p.source_group
+			end
+			if p.target_group ~= nil then
+				if not H.valid_honk_group(p.target_group) then return nil, "invalid target_group" end
+				raw.target_group = p.target_group
 			end
 			local c = H.norm_autodirect_cfg(raw)
 			for k, v in pairs(c) do raw[k] = v end

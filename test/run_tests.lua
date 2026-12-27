@@ -2678,26 +2678,63 @@ with_tmpdir(function(dir)
 		end
 	end
 
-	-- 24f. modules.autodirectact("set_config", ...) & ("run") + autodirectview().config
+	-- 24f. modules.autodirectact("set_config", ...) & ("run") + autodirectview().config / groups / last_run
 	local ad_dir = dir .. "/ad24"; os.execute("mkdir -p " .. ad_dir .. " 2>/dev/null")
-	jsonm.save(ad_dir .. "/autodirect.json", { source_id = "src-keep-42", enabled = false, run_hour = 2 })
+	jsonm.save(ad_dir .. "/autodirect.json", { source_id = "src-keep-42", exclude_migrated = true, enabled = false, run_hour = 2 })
+	jsonm.save(ad_dir .. "/autodirect_state.json", {
+		updated = 1798262400, members = { ["domain(suffix: example.com)"] = {} }, rejected = { ["domain(full: bad.test)"] = { n = 3, t = 1798262000 } },
+		last_run = { ts = 1798262400, status = "failed", error = "honk 主配置含 listener secret", added = 3, dropped = 1, tested = 12, consecutive_failures = 2 },
+	})
+	jsonm.save(ad_dir .. "/appstats.json", { ph = { ["custom-src.example.org"] = { g = { Fallback = 4096 }, b = 4096 } } })
 	local ad_eng, ad_run = { engine = "honk", label = "Honk" }, false
 	modm.setup(make_mock_deps(ad_dir, {
 		autodirect_running = function() return ad_run end,
+		honk_groups = function() return { "Proxy", "DirectPool", "Fallback", "DirectPool" } end,
 		proxy = { detect = function() return ad_eng end, fetch_connections = function() return {} end },
 	}))
 	check("autodirectact set_config rejects invalid JSON", modm.autodirectact("set_config", "{bad json").success == false)
+	check("autodirectact set_config rejects invalid source_group/target_group values",
+		modm.autodirectact("set_config", jsonc.stringify({ source_group = "" })).success == false
+		and modm.autodirectact("set_config", jsonc.stringify({ source_group = "bad group" })).success == false
+		and modm.autodirectact("set_config", jsonc.stringify({ target_group = "bad\ngroup" })).success == false
+		and modm.autodirectact("set_config", jsonc.stringify({ target_group = string.rep("a", 65) })).success == false
+		and modm.autodirectact("set_config", jsonc.stringify({ source_group = 123 })).success == false)
 	local sc_ok = modm.autodirectact("set_config", jsonc.stringify({
 		enabled = true, run_hour = 29, max_new = 999, retest_max = -5, retry_days = 0, tls_max = 0.1, probe_timeout = 120,
+		source_group = "Fallback", target_group = "DirectPool",
 		exclude = { " SFFYN.COM ", "foo-bar.example.cn", "sffyn.com", "nodot", "bad;rm -rf /", "a..b.com", ".leading.com" },
 	}))
 	local adv = modm.autodirectview()
-	local c = adv and adv.config
-	check("autodirectact set_config validates, clamps, preserves source_id, filters exclude & reflects in autodirectview().config",
-		sc_ok.success and sc_ok.enabled and sc_ok.run_hour == 23 and load_j(ad_dir .. "/autodirect.json").source_id == "src-keep-42"
+	local c, ad_saved, lr = adv and adv.config, load_j(ad_dir .. "/autodirect.json"), adv and adv.last_run
+	local has_custom_cand = false
+	for _, cand in ipairs(adv and adv.candidates or {}) do
+		if cand.domain == "custom-src.example.org" and cand.bytes == 4096 then has_custom_cand = true end
+	end
+	check("autodirectact set_config validates, clamps, preserves source_id & exclude_migrated, filters exclude & reflects in autodirectview().config",
+		sc_ok.success and sc_ok.enabled and sc_ok.run_hour == 23
+		and ad_saved.source_id == "src-keep-42" and ad_saved.exclude_migrated == true
 		and c and adv.enabled and adv.run_hour == 23 and c.enabled and c.run_hour == 23 and c.max_new == 200
 		and c.retest_max == 0 and c.retry_days == 1 and c.tls_max == 0.5 and c.probe_timeout == 60
-		and #c.exclude == 2 and c.exclude[1] == "sffyn.com" and c.exclude[2] == "foo-bar.example.cn")
+		and c.source_group == "Fallback" and c.target_group == "DirectPool"
+		and #c.exclude == 2 and c.exclude[1] == "sffyn.com" and c.exclude[2] == "foo-bar.example.cn"
+		and has_custom_cand)
+	check("autodirectview returns sorted unique honk groups and extended last_run fields",
+		type(adv.groups) == "table" and #adv.groups == 3
+		and adv.groups[1] == "DirectPool" and adv.groups[2] == "Fallback" and adv.groups[3] == "Proxy"
+		and lr and lr.updated == 1798262400 and lr.members_count == 1 and lr.rejected_count == 1
+		and lr.ts == 1798262400 and lr.status == "failed" and lr.error == "honk 主配置含 listener secret"
+		and lr.added == 3 and lr.dropped == 1 and lr.tested == 12 and lr.consecutive_failures == 2)
+	ad_eng = { engine = "none", label = "未启用" }
+	local adv_none = modm.autodirectview()
+	ad_eng = { engine = "openclash", label = "OpenClash" }
+	local adv_oc = modm.autodirectview()
+	ad_eng = { engine = "honk", label = "Honk" }
+	check("autodirectview returns empty groups when proxy is none or non-honk",
+		type(adv_none.groups) == "table" and #adv_none.groups == 0
+		and type(adv_oc.groups) == "table" and #adv_oc.groups == 0)
+	local ad_handler_line = H.core_src:match("autodirectview%s*=%s*{%s*f%s*=[^\n]+") or ""
+	check("zora.core HANDLERS.autodirectview.arrays includes groups",
+		ad_handler_line:find('"groups"', 1, true) ~= nil)
 
 	local spawned, orig_acc = nil, nfs.access
 	local r_un, r_bu, r_st
@@ -3510,6 +3547,49 @@ with_tmpdir(function(dir)
 		and ad_src:find("guard_or_abort", 1, true) ~= nil
 		and ad_src:find("restore FAILED", 1, true) ~= nil
 		and ad_src:find("SUM_KEPT=$kept", 1, true) ~= nil)
+	check("zora-autodirect includes configurable groups, main source discovery, null-safe selection snapshot, legacy exclude migration & result tracking",
+		ad_src:find("SOURCE_GROUP", 1, true) ~= nil
+		and ad_src:find("TARGET_GROUP", 1, true) ~= nil
+		and ad_src:find("snapshot_selections", 1, true) ~= nil
+		and ad_src:find("group_exists", 1, true) ~= nil
+		and ad_src:find('select(.kind=="main")', 1, true) ~= nil
+		and ad_src:find("listener_secret_source", 1, true) ~= nil
+		and ad_src:find("migrate_exclusions", 1, true) ~= nil
+		and ad_src:find("LEGACY_EXCLUDE_SEED", 1, true) ~= nil
+		and ad_src:find("record_result", 1, true) ~= nil
+		and ad_src:find("consecutive_failures", 1, true) ~= nil
+		and ad_src:find("RESULT_RECORDED", 1, true) ~= nil)
+	local dry_arm = ad_src:match("dry%)%s*(.-);;") or ""
+	check("zora-autodirect dry mode stays read-only and does not invoke migrate_exclusions",
+		dry_arm ~= "" and dry_arm:find("migrate_exclusions", 1, true) == nil and dry_arm:find("load_cfg ro", 1, true) ~= nil)
+	local sh_rc = os.execute("sh -n ./root/usr/sbin/zora-autodirect >/dev/null 2>&1")
+	check("zora-autodirect passes POSIX sh -n syntax check", sh_rc == 0 or sh_rc == true)
+	local jq_rc = os.execute("command -v jq >/dev/null 2>&1")
+	if jq_rc == 0 or jq_rc == true then
+		local jq_expr = ad_src:match("jq %-r %-%-slurpfile nd \"[^\"]+\" '([^']+)'")
+		check("zora-autodirect snapshot_selections jq filter extracted", jq_expr ~= nil and jq_expr ~= "")
+		if jq_expr then
+			local nf, gf, ff, of = dir .. "/nodes.json", dir .. "/groups.json", dir .. "/snap.jq", dir .. "/snap.out"
+			write_all(nf, '{"nodes":[{"id":"n1","name":"NodeA"},{"id":"n2","name":"NodeB"},{"id":null,"name":"BadNull"}]}')
+			write_all(gf, '['
+				.. '{"id":"g-null","name":"NullSel","policy":{"kind":"selector"},"selection":{"tcp_member_id":null,"udp_member_id":null}},'
+				.. '{"id":"g-node","name":"NodeSel","policy":{"kind":"selector"},"selection":{"tcp_member_id":"n1","udp_member_id":"n2"}},'
+				.. '{"id":"g-auto","name":"AutoPool","policy":{"kind":"min_moving_avg"},"selection":{"tcp_member_id":"n1","udp_member_id":"n2"}},'
+				.. '{"id":"g-nest","name":"NestedSel","policy":{"kind":"selector"},"selection":{"tcp_member_id":"g-auto","udp_member_id":"unknown-9"}}'
+				.. ']')
+			write_all(ff, jq_expr)
+			local run_rc = os.execute("jq -r --slurpfile nd " .. nf .. " -f " .. ff .. " " .. gf .. " > " .. of .. " 2>/dev/null")
+			local out_txt = read_all(of) or ""
+			local expected = table.concat({
+				"AutoPool\t-\t-",
+				"NestedSel\tAutoPool\tunknown-9",
+				"NodeSel\tNodeA\tNodeB",
+				"NullSel\t-\t-",
+			}, "\n") .. "\n"
+			check("snapshot_selections jq filter handles null member_ids, node IDs, nested group IDs & non-selector groups",
+				(run_rc == 0 or run_rc == true) and out_txt == expected)
+		end
+	end
 	local cl = core_list()
 	check("zora.core list exposes notifychannelset, dailyreportpreview and alertcfgset report_opts",
 		cl and cl.notifychannelset and cl.dailyreportpreview and cl.alertcfgset
