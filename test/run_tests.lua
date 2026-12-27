@@ -1815,9 +1815,9 @@ with_tmpdir(function(dir)
 			local set_ic = di_ld()
 			local r_bm = set_ic("not-a-mac", "homepod")
 			check("deviceiconset rejects invalid MAC", r_bm and r_bm.success == false and r_bm.error == "invalid mac")
-			check("deviceiconset rejects uppercase, leading dash, traversal, and >32-char icons",
+			check("deviceiconset rejects uppercase, leading dash, traversal, and >64-char icons",
 				set_ic("aa:bb:cc:dd:ee:01", "HomePod").success == false and set_ic("aa:bb:cc:dd:ee:01", "-bad").success == false
-				and set_ic("aa:bb:cc:dd:ee:01", "../evil").success == false and set_ic("aa:bb:cc:dd:ee:01", string.rep("a", 33)).success == false)
+				and set_ic("aa:bb:cc:dd:ee:01", "../evil").success == false and set_ic("aa:bb:cc:dd:ee:01", string.rep("a", 65)).success == false)
 			local r_set = set_ic("AA-BB-CC-DD-EE-01", "homepod_mini-1")
 			check("deviceiconset normalizes MAC, persists icon, and invalidates /tmp/zora-devmeta.json",
 				r_set.success and r_set.mac == "aa:bb:cc:dd:ee:01" and r_set.icon == "homepod_mini-1"
@@ -5575,29 +5575,32 @@ do
 	local m_zt = tunnelsm.match_ingress("10.147.20.5", now_t)
 	local m_lan = tunnelsm.match_ingress("192.168.1.50", now_t)
 	local m_pub = tunnelsm.match_ingress("8.8.8.8", now_t)
-	check("zora.tunnels.match_ingress matches WG/TS/ZT peers and excludes router-self, LAN & public IPs",
-		m_wg and m_wg.ingress == "wg" and m_wg.tag == "WG" and m_wg.name == "iPhone" and m_wg.online == true
+	check("zora.tunnels.match_ingress matches WG/TS/ZT peers with self_ip and excludes router-self, LAN & public IPs",
+		m_wg and m_wg.ingress == "wg" and m_wg.tag == "WG" and m_wg.name == "iPhone" and m_wg.online == true and m_wg.self_ip == "10.66.0.1"
 		and m_wg_self == nil
-		and m_wg_anon and m_wg_anon.ingress == "wg" and m_wg_anon.tag == "WG" and m_wg_anon.name == ""
-		and m_ts and m_ts.ingress == "tailscale" and m_ts.tag == "TS"
+		and m_wg_anon and m_wg_anon.ingress == "wg" and m_wg_anon.tag == "WG" and m_wg_anon.name == "" and m_wg_anon.self_ip == "10.66.0.1"
+		and m_ts and m_ts.ingress == "tailscale" and m_ts.tag == "TS" and m_ts.self_ip == "100.64.0.1"
 		and m_ts_self == nil
-		and m_zt and m_zt.ingress == "zerotier" and m_zt.tag == "ZT"
+		and m_zt and m_zt.ingress == "zerotier" and m_zt.tag == "ZT" and m_zt.self_ip == "10.147.20.1"
 		and m_lan == nil and m_pub == nil)
 
-	-- 33b. traffic.poll() + trafficlive() accounts WG Honk proxy + direct WAN, ignores WG->LAN & outer UDP
+	-- 33b. traffic.poll() + trafficlive() accounts WG Honk proxy, direct WAN & WG->home LAN server; ignores WG->router self, outer UDP & LAN->LAN
 	with_tmpdir(function(dir)
 		local sdir = dir .. "/ingress_traffic"
 		nfs.mkdirr(sdir)
 		local ct_file = sdir .. "/nf_conntrack"
 		local t0 = mk_ts(2026, 8, 1, 12, 0, 0)
-		jsonm.save(sdir .. "/zora-lan.json", { ts = t0, ip = "192.168.1.1", prefix = "192.168.1." })
+		jsonm.save(sdir .. "/zora-lan.json", { ts = t0, ip = "192.168.1.5", prefix = "192.168.1." })
 		jsonm.save(sdir .. "/limits.json", { rules = {} })
 
-		local function write_ct(wan_u, wan_d, lan_u, lan_d, out_u, out_d)
+		local function write_ct(wan_u, wan_d, jf_u, jf_d, self_u, self_d, out_u, out_d, ll_u, ll_d)
 			write_all(ct_file, table.concat({
 				string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=1.1.1.1 sport=51234 dport=443 packets=10 bytes=%d src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51234 packets=20 bytes=%d [ASSURED] mark=0 use=2", wan_u, wan_d),
-				string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.50 sport=51235 dport=8080 packets=10 bytes=%d src=192.168.1.50 dst=10.66.0.4 sport=8080 dport=51235 packets=20 bytes=%d [ASSURED] mark=0 use=2", lan_u, lan_d),
+				string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.20 sport=51235 dport=8096 packets=10 bytes=%d src=192.168.1.20 dst=10.66.0.4 sport=8096 dport=51235 packets=20 bytes=%d [ASSURED] mark=0 use=2", jf_u, jf_d),
+				string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.5 sport=51236 dport=443 packets=10 bytes=%d src=192.168.1.5 dst=10.66.0.4 sport=443 dport=51236 packets=20 bytes=%d [ASSURED] mark=0 use=2", self_u, self_d),
+				string.format("ipv4     2 udp     17 180 src=10.66.0.4 dst=10.66.0.1 sport=51237 dport=53 packets=10 bytes=%d src=10.66.0.1 dst=10.66.0.4 sport=53 dport=51237 packets=20 bytes=%d [ASSURED] mark=0 use=2", self_u, self_d),
 				string.format("ipv4     2 udp     17 180 src=203.0.113.1 dst=198.51.100.2 sport=51820 dport=51820 packets=10 bytes=%d src=198.51.100.2 dst=203.0.113.1 sport=51820 dport=51820 packets=10 bytes=%d [ASSURED] mark=0 use=2", out_u, out_d),
+				string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.50 dst=192.168.1.20 sport=51238 dport=8096 packets=10 bytes=%d src=192.168.1.20 dst=192.168.1.50 sport=8096 dport=51238 packets=20 bytes=%d [ASSURED] mark=0 use=2", ll_u, ll_d),
 			}, "\n") .. "\n")
 		end
 
@@ -5609,12 +5612,12 @@ do
 			match_ingress = function(ip, now) return tunnelsm.match_ingress(ip, now) end,
 		}))
 
-		write_ct(1000, 4000, 5000, 50000, 1000, 1000)
+		write_ct(1000, 4000, 5000, 50000, 1000, 2000, 1000, 1000, 1000, 1000)
 		trm.poll(t0, {
 			tcp = { { id = "wg-hk-1", network = "tcp", src = "10.66.0.4:52000", dst = "93.184.216.34:443", domain = "example.com", outbound = "Proxy", upload_bytes = 500, download_bytes = 1500 } },
 			udp = {},
 		})
-		write_ct(3000, 12000, 55000, 140000, 99999, 99999)
+		write_ct(3000, 12000, 10000, 100000, 71000, 82000, 99999, 99999, 61000, 91000)
 		trm.poll(t0 + 10, {
 			tcp = { { id = "wg-hk-1", network = "tcp", src = "10.66.0.4:52000", dst = "93.184.216.34:443", domain = "example.com", outbound = "Proxy", upload_bytes = 3500, download_bytes = 11500 } },
 			udp = {},
@@ -5623,27 +5626,37 @@ do
 		local tl = trm.trafficlive("today")
 		local devs = by_key((tl and tl.devices) or {}, "ip")
 		local wg_row = devs["10.66.0.4"]
-		check("traffic.poll + trafficlive accounts WG proxy & direct WAN, ignores WG->LAN & outer UDP, and tags ingress",
+		check("traffic.poll + trafficlive accounts WG proxy, direct WAN & WG->home LAN server; excludes WG->router self, outer UDP & LAN->LAN",
 			wg_row ~= nil
-			and wg_row.direct_up == 2000 and wg_row.direct_dn == 8000
+			and wg_row.direct_up == 7000 and wg_row.direct_dn == 58000
 			and wg_row.proxy_up == 3000 and wg_row.proxy_dn == 10000
 			and wg_row.ingress == "wg" and wg_row.ingress_tag == "WG"
 			and wg_row.name == "iPhone" and wg_row.online == true
-			and devs["203.0.113.1"] == nil and devs["198.51.100.2"] == nil and devs["192.168.1.50"] == nil)
+			and devs["203.0.113.1"] == nil and devs["198.51.100.2"] == nil
+			and devs["192.168.1.5"] == nil and devs["10.66.0.1"] == nil
+			and devs["192.168.1.50"] == nil and devs["192.168.1.20"] == nil)
 
-		-- 33c. modules.liveflows() includes WG Honk & direct WAN flows with ingress tagging and excludes WG->LAN
+		-- 33c. modules.liveflows() includes WG Honk, direct WAN & WG->home LAN server; excludes WG->router self, outer UDP & LAN->LAN
 		local mdir = dir .. "/ingress_liveflows"
 		nfs.mkdirr(mdir)
 		local mct = mdir .. "/nf_conntrack"
 		write_all(mct, table.concat({
 			"ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=1.1.1.1 sport=51234 dport=443 packets=10 bytes=2000 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51234 packets=20 bytes=8000 [ASSURED] mark=0 use=2",
-			"ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.50 sport=51235 dport=8080 packets=10 bytes=9000 src=192.168.1.50 dst=10.66.0.4 sport=8080 dport=51235 packets=20 bytes=9000 [ASSURED] mark=0 use=2",
+			"ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.20 sport=51235 dport=8096 packets=10 bytes=5000 src=192.168.1.20 dst=10.66.0.4 sport=8096 dport=51235 packets=20 bytes=50000 [ASSURED] mark=0 use=2",
+			"ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.5 sport=51236 dport=443 packets=10 bytes=4000 src=192.168.1.5 dst=10.66.0.4 sport=443 dport=51236 packets=20 bytes=4000 [ASSURED] mark=0 use=2",
+			"ipv4     2 udp     17 180 src=10.66.0.4 dst=10.66.0.1 sport=51237 dport=53 packets=10 bytes=3000 src=10.66.0.1 dst=10.66.0.4 sport=53 dport=51237 packets=20 bytes=3000 [ASSURED] mark=0 use=2",
+			"ipv4     2 udp     17 180 src=203.0.113.1 dst=198.51.100.2 sport=51820 dport=51820 packets=10 bytes=9000 src=198.51.100.2 dst=203.0.113.1 sport=51820 dport=51820 packets=10 bytes=9000 [ASSURED] mark=0 use=2",
+			"ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.50 dst=192.168.1.20 sport=51238 dport=8096 packets=10 bytes=9000 src=192.168.1.20 dst=192.168.1.50 sport=8096 dport=51238 packets=20 bytes=9000 [ASSURED] mark=0 use=2",
 		}, "\n") .. "\n")
 		modm.setup(make_mock_deps(mdir, {
 			now_fn = function() return now_t end,
 			NF_CONNTRACK = mct,
 			HONK_SEEN = mdir .. "/missing-honk-seen.json",
 			NF_CT = mdir .. "/missing-nf-ct.json",
+			load_json_map = function(p, def)
+				if p == "/tmp/zora-lan.json" then return { ts = now_t, ip = "192.168.1.5", prefix = "192.168.1." } end
+				return jsonm.load(p, def)
+			end,
 			match_ingress = function(ip, now) return tunnelsm.match_ingress(ip, now) end,
 			proxy = {
 				detect = function() return { engine = "honk", label = "Honk" } end,
@@ -5658,21 +5671,116 @@ do
 		}))
 		local lf = modm.liveflows(30, "all", "")
 		local fl = (lf and lf.flows) or {}
-		local f_wg_hk, f_wg_ct, f_wg_lan, f_lan = nil, nil, nil, nil
+		local f_wg_hk, f_wg_ct, f_wg_jf, f_wg_rself, f_wg_tself, f_outer, f_lan_lan, f_lan = nil, nil, nil, nil, nil, nil, nil, nil
 		for _, r in ipairs(fl) do
 			if r.src_ip == "10.66.0.4" and r.dst_ip == "93.184.216.34" then f_wg_hk = r
 			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "1.1.1.1" then f_wg_ct = r
-			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "192.168.1.50" then f_wg_lan = r
+			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "192.168.1.20" then f_wg_jf = r
+			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "192.168.1.5" then f_wg_rself = r
+			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "10.66.0.1" then f_wg_tself = r
+			elseif r.src_ip == "203.0.113.1" or r.dst_ip == "198.51.100.2" then f_outer = r
+			elseif r.src_ip == "192.168.1.50" and r.dst_ip == "192.168.1.20" then f_lan_lan = r
 			elseif r.src_ip == "192.168.1.10" then f_lan = r end
 		end
-		check("modules.liveflows includes WG Honk & direct WAN flows with dev_name/ingress/ingress_tag and excludes WG->LAN",
-			#fl == 3
+		check("modules.liveflows includes WG Honk, direct WAN & WG->home LAN server; excludes WG->router self, outer UDP & LAN->LAN",
+			#fl == 4
 			and f_wg_hk and f_wg_hk.dev_name == "iPhone" and f_wg_hk.ingress == "wg" and f_wg_hk.ingress_tag == "WG"
 			and f_wg_ct and f_wg_ct.dev_name == "iPhone" and f_wg_ct.ingress == "wg" and f_wg_ct.ingress_tag == "WG"
-			and f_wg_lan == nil
+			and f_wg_jf and f_wg_jf.dev_name == "iPhone" and f_wg_jf.ingress == "wg" and f_wg_jf.ingress_tag == "WG"
+			and f_wg_rself == nil and f_wg_tself == nil and f_outer == nil and f_lan_lan == nil
 			and f_lan and f_lan.ingress == "" and f_lan.ingress_tag == "")
 	end)
 	tunnelsm.setup({})
+end
+
+-- ---------- 34. Custom device icon storage (customiconsget / customiconset) & XSS-proof SVG validator ----------
+do
+	-- 34a. Registration in zora.core RPC schema, HANDLERS, IDX.custom_icons_file, and both ACL files
+	local lt = core_list()
+	check("customiconsget and customiconset are registered in zora.core RPC schema",
+		type(lt) == "table" and type(lt.customiconsget) == "table" and type(lt.customiconset) == "table"
+		and lt.customiconset.key == "" and lt.customiconset.label == "" and lt.customiconset.bg == ""
+		and lt.customiconset.stroke == "" and lt.customiconset.body == "" and lt.customiconset.vb == "")
+	check("zora.core wires IDX.custom_icons_file and HANDLERS for customiconsget/customiconset",
+		H.core_src:find('IDX.custom_icons_file = STATE_DIR .. "/custom_icons.json"', 1, true) ~= nil
+		and H.core_src:find("customiconsget     = { f = function() return methods.customiconsget() end }", 1, true) ~= nil
+		and H.core_src:find("customiconset      = { f = function() return methods.customiconset(req.key, req.label, req.bg, req.stroke, req.body, req.vb) end", 1, true) ~= nil)
+	check("customiconsget (read) and customiconset (write) are granted in both ACL files",
+		acl_has("read", "customiconsget") and acl_has("write", "customiconset"))
+
+	-- 34b. Harness tests for deviceiconset 64-char limit, IDX.valid_svg_body, customiconsget & customiconset
+	with_tmpdir(function(dir)
+		local ci_s = extract_core_slice(H.core_src, "function methods.deviceiconset(", "\n-- Called from the init script at boot:")
+		check("zora.core custom icon block located for harness", ci_s ~= nil)
+		if ci_s then
+			local dev_p, cust_p = dir .. "/device_icons.json", dir .. "/custom_icons.json"
+			local ci_ld, ci_err = compile_harness("zora_customicons_harness", ci_s .. "\nreturn methods, IDX\n", {
+				methods = {}, IDX = { dev_icons_file = dev_p, custom_icons_file = cust_p },
+				normalize_mac = netm.normalize_mac,
+				lock_acquire = jsonm.lock, lock_release = jsonm.unlock,
+				load_json_map = jsonm.load, save_json_map = jsonm.save,
+				fs = { unlink = function() end }, ok = ok_fn, err = err_fn,
+			})
+			check("zora.core custom icon block compiles cleanly under Lua 5.1", ci_ld ~= nil and ci_err == nil)
+			if ci_ld then
+				local m, hidx = ci_ld()
+				local long_ext = "ext-mdi-air-conditioner-smart-livingroom" -- 40 chars
+				local r_ext = m.deviceiconset("aa:bb:cc:dd:ee:02", long_ext)
+				check("deviceiconset accepts 40-char ext-mdi-air-conditioner keys",
+					#long_ext == 40 and r_ext and r_ext.success and r_ext.icon == long_ext
+					and m.deviceiconset("aa:bb:cc:dd:ee:02", "ext-mdi-air-conditioner").success == true)
+
+				local valid_svg = '<path d="M0 0h24v24H0z"/><circle cx="12" cy="12" r="4"/>'
+				check("IDX.valid_svg_body accepts clean SVG geometry",
+					hidx.valid_svg_body(valid_svg) == true
+					and hidx.valid_svg_body('<g stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="1" width="10" height="10"/><line x1="0" y1="0" x2="5" y2="5"/><polyline points="0,0 4,4"/><polygon points="0,0 4,4 0,4"/><ellipse cx="6" cy="6" rx="2" ry="3"/></g>') == true)
+
+				check("IDX.valid_svg_body rejects script, onclick, javascript:, image, use, foreignObject, style=, and >4096B",
+					hidx.valid_svg_body('<script>alert(1)</script>') == false
+					and hidx.valid_svg_body('<path d="M0 0" onclick="alert(1)"/>') == false
+					and hidx.valid_svg_body('<path d="M0 0" OnLoad = "x()"/>') == false
+					and hidx.valid_svg_body('<a href="javascript:alert(1)"><path d="M0 0"/></a>') == false
+					and hidx.valid_svg_body('<image href="https://evil.example/x.png"/>') == false
+					and hidx.valid_svg_body('<use xlink:href="#x"/>') == false
+					and hidx.valid_svg_body('<foreignObject><div/></foreignObject>') == false
+					and hidx.valid_svg_body('<path d="M0 0" style="fill:red"/>') == false
+					and hidx.valid_svg_body('<path d="M0 0" style = "fill:red"/>') == false
+					and hidx.valid_svg_body('<!-- comment --><path d="M0 0"/>') == false
+					and hidx.valid_svg_body('<?xml version="1.0"?><path d="M0 0"/>') == false
+					and hidx.valid_svg_body('<svg><path d="M0 0"/></svg>') == false
+					and hidx.valid_svg_body(string.rep('<path d="M0 0"/>', 300)) == false
+					and hidx.valid_svg_body('') == false)
+
+				local r_save = m.customiconset("ext-mdi-air-conditioner", "  " .. string.rep("A", 50) .. "  ", "", "true", valid_svg, "")
+				local r_get = m.customiconsget()
+				check("customiconset saves validated icon with defaults/trim and customiconsget returns it",
+					r_save and r_save.success and r_save.key == "ext-mdi-air-conditioner"
+					and r_save.icon.bg == "#2C2C2E" and r_save.icon.vb == "0 0 24 24"
+					and r_save.icon.stroke == true and #r_save.icon.label == 40
+					and r_get and r_get.success and r_get.icons["ext-mdi-air-conditioner"] ~= nil)
+
+				check("customiconset rejects bad keys, bad bg, bad viewBox, and unsafe SVG body",
+					m.customiconset("mdi-bad", "Bad", "#112233", "0", valid_svg, "0 0 24 24").success == false
+					and m.customiconset("ext-ok", "BadBg", "red", "0", valid_svg, "0 0 24 24").success == false
+					and m.customiconset("ext-ok", "BadVb", "#112233", "0", valid_svg, "0 0 24").success == false
+					and m.customiconset("ext-ok", "Xss", "#112233", "0", '<script>alert(1)</script>', "0 0 24 24").success == false)
+
+				local r_del = m.customiconset("ext-mdi-air-conditioner", "", "", "", "", "")
+				local r_get2 = m.customiconsget()
+				check("customiconset deletes icon when body is empty string",
+					r_del and r_del.success and r_del.deleted == true
+					and r_get2 and r_get2.success and r_get2.icons["ext-mdi-air-conditioner"] == nil)
+
+				-- Verify 128-icon cap and in-place update allowance
+				local seed = {}
+				for i = 1, 128 do seed["ext-cap-" .. i] = { label = "x", bg = "#2C2C2E", stroke = false, body = valid_svg, vb = "0 0 24 24" } end
+				jsonm.save(cust_p, seed)
+				check("customiconset enforces 128-icon cap for new keys while allowing updates to existing keys",
+					m.customiconset("ext-cap-129", "New", "#2C2C2E", "0", valid_svg, "0 0 24 24").success == false
+					and m.customiconset("ext-cap-1", "Updated", "#112233", "1", valid_svg, "0 0 24 24").success == true)
+			end
+		end
+	end)
 end
 
 print(string.format("\n%d passed, %d failed", pass, fail))

@@ -61,7 +61,8 @@
 					"devapps",
 					"adguardstatus",
 					"feedpresets",
-					"featuresget"
+					"featuresget",
+					"customiconsget"
 				],
 				"system": [
 					"board",
@@ -80,6 +81,7 @@
 					"trafficreset",
 					"rename",
 					"deviceiconset",
+					"customiconset",
 					"block",
 					"unblock",
 					"unblock_all",

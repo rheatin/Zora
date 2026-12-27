@@ -159,6 +159,8 @@ IDX.RPC_SCHEMA = {
 	evlogdebug       = { enabled = "" },
 	devapps          = { ip = "", mac = "", range = "" },
 	appendpoints     = { app = "", ip = "", mac = "" },
+	customiconsget   = {},
+	customiconset    = { key = "", label = "", bg = "", stroke = "", body = "", vb = "" },
 }
 
 if arg and arg[1] == "list" and not rawget(_G, "ZORA_DAEMON") then
@@ -187,6 +189,7 @@ local RULE_FILE, LEASE_FILE, NEIGH_CMD = "/usr/share/nftables.d/ruleset-post/90-
 
 local methods = {}
 IDX.dev_icons_file = STATE_DIR .. "/device_icons.json"
+IDX.custom_icons_file = STATE_DIR .. "/custom_icons.json"
 local _known_cache, ok, err, read_all
 local load_ipstate, save_ipstate, is_trusted_proxy, extract_forwarded
 local render_rules, reload_firewall, nft_chunk, set_exists, rebuild_sets, unload_rules, set_element_live
@@ -3363,7 +3366,7 @@ function methods.deviceiconset(mac, icon)
 	mac = normalize_mac(mac); if not mac then return err("invalid mac") end
 	if icon == nil then icon = "" end
 	if type(icon) ~= "string" then return err("invalid icon") end
-	if icon ~= "" and (#icon > 32 or not icon:match("^[a-z0-9][a-z0-9_%-]*$")) then return err("invalid icon") end
+	if icon ~= "" and (#icon > 64 or not icon:match("^[a-z0-9][a-z0-9_%-]*$")) then return err("invalid icon") end
 	local lk = lock_acquire(IDX.dev_icons_file, 2)
 	local icons = load_json_map(IDX.dev_icons_file, function() return {} end)
 	icons[mac] = (icon ~= "") and icon or nil
@@ -3371,6 +3374,80 @@ function methods.deviceiconset(mac, icon)
 	if not saved then return err("cannot write device icons") end
 	fs.unlink("/tmp/zora-devmeta.json")
 	return ok({ mac = mac, icon = icon })
+end
+
+function IDX.valid_svg_body(body)
+	if type(body) ~= "string" or body == "" or #body > 4096 then return false end
+	local lo = body:lower()
+	local bad = {
+		"<script", "javascript:", "<foreignobject", "<iframe", "<object",
+		"<embed", "<image", "<use", "href", "xlink:", "style=", "<!", "<?",
+	}
+	for _, pat in ipairs(bad) do
+		if lo:find(pat, 1, true) then return false end
+	end
+	if lo:find("style%s*=") or lo:find("on%w+%s*=") then return false end
+	local allow = {
+		path = true, circle = true, rect = true, line = true,
+		polyline = true, polygon = true, ellipse = true, g = true,
+	}
+	local count = 0
+	for tag in body:gmatch("<%s*([a-zA-Z][a-zA-Z0-9_%-:]*)") do
+		if not allow[tag:lower()] then return false end
+		count = count + 1
+	end
+	for tag in body:gmatch("</%s*([a-zA-Z][a-zA-Z0-9_%-:]*)") do
+		if not allow[tag:lower()] then return false end
+	end
+	return count > 0
+end
+
+function methods.customiconsget()
+	local icons = load_json_map(IDX.custom_icons_file, function() return {} end)
+	return ok({ icons = icons })
+end
+
+function methods.customiconset(key, label, bg, stroke, body, vb)
+	if type(key) ~= "string" or #key > 64 or not key:match("^ext%-[a-z0-9][a-z0-9_%-]*$") then
+		return err("invalid key")
+	end
+	if body == nil then body = "" end
+	if type(body) ~= "string" then return err("invalid svg body") end
+	if body == "" then
+		local lk = lock_acquire(IDX.custom_icons_file, 2)
+		local icons = load_json_map(IDX.custom_icons_file, function() return {} end)
+		icons[key] = nil
+		local saved = save_json_map(IDX.custom_icons_file, icons); lock_release(lk)
+		if not saved then return err("cannot write custom icons") end
+		return ok({ key = key, deleted = true })
+	end
+	if bg == nil or bg == "" then bg = "#2C2C2E" end
+	if type(bg) ~= "string" or not bg:match("^#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$") then
+		return err("invalid bg")
+	end
+	if vb == nil or vb == "" then vb = "0 0 24 24" end
+	if type(vb) ~= "string" or not vb:match("^%d+ %d+ %d+ %d+$") then
+		return err("invalid viewBox")
+	end
+	if not IDX.valid_svg_body(body) then return err("invalid svg body") end
+	if label == nil then label = "" end
+	label = tostring(label):gsub("^%s+", ""):gsub("%s+$", ""):sub(1, 40)
+	local is_stroke = (stroke == true or stroke == "true" or stroke == "1")
+	local lk = lock_acquire(IDX.custom_icons_file, 2)
+	local icons = load_json_map(IDX.custom_icons_file, function() return {} end)
+	if icons[key] == nil then
+		local n = 0
+		for _ in pairs(icons) do n = n + 1 end
+		if n >= 128 then
+			lock_release(lk)
+			return err("custom icon limit reached")
+		end
+	end
+	local entry = { label = label, bg = bg, stroke = is_stroke, body = body, vb = vb }
+	icons[key] = entry
+	local saved = save_json_map(IDX.custom_icons_file, icons); lock_release(lk)
+	if not saved then return err("cannot write custom icons") end
+	return ok({ key = key, icon = entry })
 end
 
 -- Called from the init script at boot: rules may be missing after a reboot
@@ -4542,6 +4619,8 @@ local HANDLERS = {
 	wallpaperget       = { f = function() return methods.wallpaperget() end },
 	wallpaperrefresh   = { f = function() return methods.wallpaperrefresh(req.force) end, audit = "action" },
 	wallpaperupload    = { f = function() return methods.wallpaperupload(req.action, req.data, req.seq) end, audit = "action", redact = { data = true } },
+	customiconsget     = { f = function() return methods.customiconsget() end },
+	customiconset      = { f = function() return methods.customiconset(req.key, req.label, req.bg, req.stroke, req.body, req.vb) end, audit = "action", redact = { body = true } },
 }
 
 IDX.audit_rpc = function(name, h, ok_run, res, ms)

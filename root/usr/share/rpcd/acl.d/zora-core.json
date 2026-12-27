@@ -63,7 +63,8 @@
 					"storagestatus",
 					"adguardstatus",
 					"feedpresets",
-					"featuresget"
+					"featuresget",
+					"customiconsget"
 				]
 			}
 		},
@@ -75,6 +76,7 @@
 					"unblock_all",
 					"rename",
 					"deviceiconset",
+					"customiconset",
 					"ipadd",
 					"ipdel",
 					"ipflush",
