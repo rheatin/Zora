@@ -2904,7 +2904,11 @@ html[data-zora-mode="dark"] .client-card.is-offline .zora-ico-badge, html[data-d
 .zora-insp-head-wrap { position: relative; }
 .zora-insp-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
 .zora-insp-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
-.zora-insp-head-text { min-width: 0; flex: 1; }
+.zora-insp-head-text { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.zora-insp-title-live { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+.zora-insp-title-live .zora-overlay-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-insp-rate-slot { display: inline-flex; align-items: center; flex-shrink: 0; }
+.zora-insp-rate-slot:empty { display: none; }
 .zora-insp-icon-btn { position: relative; padding: 0; margin: 0; border: 0; background: transparent; cursor: pointer; border-radius: 11px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; transition: transform 140ms var(--ease-out), box-shadow 140ms var(--ease-out); }
 .zora-insp-icon-btn:disabled { cursor: default; }
 .zora-insp-icon-btn:not(:disabled):hover, .zora-insp-icon-btn:not(:disabled):focus-visible, .zora-insp-icon-btn[aria-expanded="true"] { box-shadow: 0 0 0 2.5px var(--accent-soft), 0 0 0 1px var(--accent); }
@@ -2954,8 +2958,10 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-app-dev-mid { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .zora-app-dev-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .zora-app-dev-name { font-size: var(--fs-base); font-weight: 600; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.zora-app-dev-bytes { margin-left: auto; font-size: var(--fs-xs); font-weight: 600; color: var(--ink-secondary); white-space: nowrap; flex-shrink: 0; }
+.zora-app-dev-top-r { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; white-space: nowrap; }
+.zora-app-dev-bytes { font-size: var(--fs-xs); font-weight: 600; color: var(--ink-secondary); white-space: nowrap; flex-shrink: 0; }
 .zora-app-dev-sub { font-size: var(--fs-xs); color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-app-dev-bot { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 5px; font-size: var(--fs-micro); line-height: 1.25; color: var(--ink-muted); }
 /* Device×App KPI Strip & Action Toolbar */
 .zora-ep-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; }
 .zora-ep-kpi { display: flex; flex-direction: column; gap: 2px; padding: 8px 9px; border-radius: 11px; background: var(--surface-recessed); border: 1px solid var(--hairline); min-width: 0; }
@@ -2976,7 +2982,11 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-ep-row { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; border: none; transition: background-color 140ms var(--ease-out); }
 .zora-ep-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .zora-ep-live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 2.5px var(--ok-soft); flex-shrink: 0; }
+.zora-ep-target-wrap { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; }
 .zora-ep-target { font-size: var(--fs-base); font-weight: 600; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.zora-ep-target-wrap .zora-ep-target { flex: 0 1 auto; }
+.zora-ep-top-r { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; white-space: nowrap; }
+.zora-ep-top-r .zora-lf-rate, .zora-app-dev-top-r .zora-lf-rate { background: var(--surface-pure); }
 .zora-ep-copy-inline { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--ink-muted); opacity: 0.42; cursor: pointer; transition: opacity 150ms var(--ease-out), background-color 150ms var(--ease-out), color 150ms var(--ease-out); }
 .zora-ep-row:hover .zora-ep-copy-inline, .zora-ep-copy-inline:focus-visible { opacity: 0.85; }
 .zora-ep-row:hover .zora-ep-copy-inline:hover, .zora-ep-copy-inline:hover { opacity: 1; background: var(--surface-recessed); color: var(--ink-primary); }
@@ -2986,6 +2996,9 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-ep-mode.is-proxy { color: var(--accent); background: var(--accent-soft); }
 .zora-ep-mode.is-mix { color: var(--warn); background: var(--warn-soft); }
 .zora-ep-bytes { font-size: var(--fs-xs); font-weight: 600; color: var(--ink-secondary); white-space: nowrap; flex-shrink: 0; }
+.zora-ep-tot-grp { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.zora-ep-tot { font-weight: 600; color: var(--ink-secondary); white-space: nowrap; }
+.zora-ep-dir-muted { color: var(--ink-muted); font-weight: 400; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .zora-ep-bot { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; min-width: 0; }
 .zora-ep-meta-wrap { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
 .zora-ep-ips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }

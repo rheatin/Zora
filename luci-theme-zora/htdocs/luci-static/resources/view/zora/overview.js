@@ -123,16 +123,23 @@ function buildLiveRatePillHtml(upBps, dnBps) {
 	'</span>';
 }
 
-function setInspMetaWithRate(metaParts, upBps, dnBps) {
-	var metaEl = dom.byId('zora-insp-meta');
-	if (!metaEl) return;
-	var text = metaParts.join(' · '), rateHtml = buildLiveRatePillHtml(upBps, dnBps);
-	if (rateHtml) {
-		var html = '<span>' + esc(text) + '</span> ' + rateHtml;
-		if (metaEl._zoraMetaHtml !== html || metaEl.childNodes.length <= 1) { metaEl.innerHTML = html; metaEl._zoraMetaHtml = html; }
-	} else {
-		metaEl._zoraMetaHtml = null;
-		setTextIf(metaEl, text);
+function setInspMetaWithRate(metaParts, upBps, dnBps, tipText) {
+	var metaEl = dom.byId('zora-insp-meta'), rateEl = dom.byId('zora-insp-rate');
+	if (metaEl) {
+		setTextIf(metaEl, metaParts.join(' · '));
+		var tip = tipText ? String(tipText) : '';
+		if (tip) {
+			if (metaEl.getAttribute('data-tip') !== tip) metaEl.setAttribute('data-tip', tip);
+		} else if (metaEl.hasAttribute('data-tip')) {
+			metaEl.removeAttribute('data-tip');
+		}
+	}
+	if (rateEl) {
+		var rateHtml = buildLiveRatePillHtml(upBps, dnBps);
+		if (rateEl._zoraRateHtml !== rateHtml) {
+			rateEl.innerHTML = rateHtml;
+			rateEl._zoraRateHtml = rateHtml;
+		}
 	}
 }
 
@@ -2655,7 +2662,10 @@ return view.extend({
 						backBtn,
 						E('button', { 'type': 'button', 'class': 'zora-insp-icon-btn', 'id': 'zora-insp-icon-btn', 'title': T('icon.change'), 'aria-label': T('icon.change'), 'aria-expanded': 'false', 'aria-haspopup': 'true', 'click': function(ev) { ev.stopPropagation(); self.toggleIconPicker(); } }),
 						E('div', { 'class': 'zora-insp-head-text' }, [
-							E('div', { 'class': 'zora-overlay-title', 'id': 'zora-insp-name' }, '-'),
+							E('div', { 'class': 'zora-insp-title-live' }, [
+								E('div', { 'class': 'zora-overlay-title', 'id': 'zora-insp-name' }, '-'),
+								E('span', { 'class': 'zora-insp-rate-slot', 'id': 'zora-insp-rate' })
+							]),
 							E('div', { 'class': 'zora-overlay-sub mono', 'id': 'zora-insp-meta' }, '-')
 						])
 					]),
@@ -2902,6 +2912,9 @@ return view.extend({
 		this._inspDevFlowsToken = (this._inspDevFlowsToken || 0) + 1;
 		this._inspDevFlowsRefresh = null; this._inspDevFlowsBusy = false; this._inspDevFlowsExpanded = false;
 		this.syncInspectorBackBtn();
+		var rateEl = dom.byId('zora-insp-rate'), metaEl = dom.byId('zora-insp-meta');
+		if (rateEl) { rateEl.innerHTML = ''; rateEl._zoraRateHtml = ''; }
+		if (metaEl && metaEl.hasAttribute('data-tip')) metaEl.removeAttribute('data-tip');
 		if (entry.kind === 'app') this.renderAppInspector(entry);
 		else if (entry.kind === 'devapp') this.renderDevAppInspector(entry);
 		else this.renderDeviceInspector(entry);
@@ -3362,10 +3375,9 @@ return view.extend({
 				if (appUpBps + appDnBps <= 0 && eps.length) eps.forEach(function(ep) { appUpBps += Number(ep.up_bps || 0); appDnBps += Number(ep.dn_bps || 0); });
 				if (resolvedCls) metaParts.push(resolvedCls);
 				metaParts.push(fmtBytes(totalBytes));
-				if (totUp + totDn > 0) metaParts.push('↓ ' + fmtBytes(totDn) + ' / ↑ ' + fmtBytes(totUp));
 				if (dirB > 0 || prxB > 0) metaParts.push(T('ep.direct') + ' ' + fmtBytes(dirB) + ' / ' + T('ep.proxy') + ' ' + fmtBytes(prxB));
 				metaParts.push(T('apps.dev_count', { n: devs.length }));
-				setInspMetaWithRate(metaParts, appUpBps, appDnBps);
+				setInspMetaWithRate(metaParts, appUpBps, appDnBps, fmtDirTip(totUp, totDn, res));
 				setTextIf(dom.byId('zora-app-tab-devices'), T('ep.tab_devices') + (devs.length ? (' (' + devs.length + ')') : ''));
 				setTextIf(dom.byId('zora-app-tab-endpoints'), T('ep.tab_endpoints') + (eps.length ? (' (' + eps.length + ')') : ''));
 
@@ -3382,27 +3394,36 @@ return view.extend({
 							var epCnt = Number(d.endpoints_count || 0), lastStr = fmtHHMM(d.last_ts), subParts = [];
 							var dQ = readAppQuad(d);
 							var dUp = Number(d.up_bytes || 0) || (dQ ? (dQ.du + dQ.pu) : 0), dDn = Number(d.dn_bytes || 0) || (dQ ? (dQ.dd + dQ.pd) : 0);
-							var dDirHtml = fmtDirCompact(dUp, dDn, true), dDirTip = fmtDirTip(dUp, dDn, d);
-							var dLiveHtml = buildLiveRatePillHtml(d.up_bps, d.dn_bps);
+							var dDirTip = fmtDirTip(dUp, dDn, d), dTipAttr = dDirTip ? (' data-tip="' + esc(dDirTip) + '"') : '';
+							var dDirText = (dUp + dDn > 0) ? ('&darr;&nbsp;' + esc(fmtBytesCompact(dDn)) + ' &uarr;&nbsp;' + esc(fmtBytesCompact(dUp))) : '';
+							var dLiveHtml = buildLiveRatePillHtml(d.up_bps, d.dn_bps), dHasLive = !!dLiveHtml;
+							var dBytesLbl = fmtBytes(d.bytes || 0) + ' · ' + share + '%';
 							if (d.ip && dn !== d.ip) subParts.push(d.ip);
 							if (epCnt > 0) subParts.push(T('ep.ep_count', { n: epCnt }));
 							if (lastStr) subParts.push(lastStr);
-							var devSubHtml = (subParts.length || dLiveHtml)
-								? ('<div class="zora-app-dev-sub mono tabular"' + (dLiveHtml ? ' style="display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;white-space:normal;"' : '') + '>' +
-									(subParts.length ? ('<span>' + esc(subParts.join(' · ')) + '</span>') : '') + dLiveHtml + '</div>')
-								: '';
+							var devSubHtml = subParts.length ? ('<div class="zora-app-dev-sub mono tabular">' + esc(subParts.join(' · ')) + '</div>') : '';
+							var devBotParts = [];
+							if (dHasLive) {
+								devBotParts.push('<span class="zora-ep-tot tabular"' + dTipAttr + '>' + esc(dBytesLbl) + '</span>');
+								if (dDirText) devBotParts.push('<span class="zora-ep-dir-muted tabular"' + dTipAttr + '>(' + dDirText + ')</span>');
+							} else if (dDirText) {
+								devBotParts.push('<span class="zora-ep-dir-muted tabular"' + dTipAttr + '>' + dDirText + '</span>');
+							}
+							var devBotHtml = devBotParts.length ? ('<div class="zora-app-dev-bot mono tabular">' + devBotParts.join(' ') + '</div>') : '';
 							return hRow('zora-app-dev-card', hRow('zora-app-dev-row', [
 								zicons.deviceBadgeHTML(info, 30),
 								hRow('zora-app-dev-mid', [
 									hRow('zora-app-dev-top', [
-										(d.active || dLiveHtml) ? '<span class="zora-ep-live-dot" title="' + esc(T('ep.live')) + '"></span>' : '',
+										(d.active || dHasLive) ? '<span class="zora-ep-live-dot" title="' + esc(T('ep.live')) + '"></span>' : '',
 										'<span class="zora-app-dev-name">' + esc(dn) + '</span>',
-										'<span class="zora-app-dev-bytes mono tabular">' + fmtBytes(d.bytes || 0) + ' · ' + share + '%</span>',
-										'<span class="zora-app-chev">' + SVG_CHEVRON_RIGHT + '</span>'
+										hRow('zora-app-dev-top-r', [
+											dHasLive ? dLiveHtml : ('<span class="zora-app-dev-bytes mono tabular"' + dTipAttr + '>' + esc(dBytesLbl) + '</span>'),
+											'<span class="zora-app-chev">' + SVG_CHEVRON_RIGHT + '</span>'
+										])
 									]),
 									devSubHtml,
 									buildAppBarHtml(pct, dUp, dDn, 'var(--accent)', d),
-									dDirHtml ? ('<div class="zora-app-dir mono tabular"' + (dDirTip ? (' title="' + esc(dDirTip) + '"') : '') + '>' + dDirHtml + '</div>') : ''
+									devBotHtml
 								])
 							]), { role: 'button', tabindex: '0', 'data-app-dev-idx': idx });
 						}));
@@ -3542,8 +3563,7 @@ return view.extend({
 				var mParts = [devTitle];
 				if (resolvedIp) mParts.push(resolvedIp);
 				if (totB > 0) mParts.push(fmtBytes(totB));
-				if (totUp + totDn > 0) mParts.push('↓ ' + fmtBytes(totDn) + ' / ↑ ' + fmtBytes(totUp));
-				setInspMetaWithRate(mParts, daUpBps, daDnBps);
+				setInspMetaWithRate(mParts, daUpBps, daDnBps, fmtDirTip(totUp, totDn, res));
 				setTextIf(dom.byId('zora-devapp-tot'), fmtBytes(totB));
 				setTextIf(dom.byId('zora-devapp-dir'), fmtBytes(dirB));
 				setTextIf(dom.byId('zora-devapp-prx'), fmtBytes(prxB));
@@ -3644,11 +3664,19 @@ return view.extend({
 			if (mode === 'app' && Number(ep.dev_count || 0) > 1) metaItems.push(T('apps.dev_count', { n: Number(ep.dev_count) }));
 			var epQ = readAppQuad(ep);
 			var epUp = Number(ep.up_bytes || 0) || (epQ ? (epQ.du + epQ.pu) : 0), epDn = Number(ep.dn_bytes || 0) || (epQ ? (epQ.dd + epQ.pd) : 0);
-			var epLiveHtml = buildLiveRatePillHtml(ep.up_bps, ep.dn_bps);
-			var epDirHtml = fmtDirCompact(epUp, epDn), epDirTip = fmtDirTip(epUp, epDn, ep), epSubParts = [];
-			if (epDirHtml) epSubParts.push('<span class="zora-app-dir"' + (epDirTip ? (' title="' + esc(epDirTip) + '"') : '') + '>' + epDirHtml + '</span>');
+			var epLiveHtml = buildLiveRatePillHtml(ep.up_bps, ep.dn_bps), epHasLive = !!epLiveHtml;
+			var epDirTip = fmtDirTip(epUp, epDn, ep), epTipAttr = epDirTip ? (' data-tip="' + esc(epDirTip) + '"') : '';
+			var epDirText = (epUp + epDn > 0) ? ('&darr;&nbsp;' + esc(fmtBytesCompact(epDn)) + ' &uarr;&nbsp;' + esc(fmtBytesCompact(epUp))) : '';
+			var epSubParts = [];
+			if (epHasLive) {
+				var totFrag = '<span class="zora-ep-tot tabular"' + epTipAttr + '>' + esc(fmtBytes(ep.bytes || 0)) + '</span>';
+				if (epDirText) totFrag += ' <span class="zora-ep-dir-muted tabular"' + epTipAttr + '>(' + epDirText + ')</span>';
+				epSubParts.push('<span class="zora-ep-tot-grp">' + totFrag + '</span>');
+			} else if (epDirText) {
+				epSubParts.push('<span class="zora-ep-dir-muted tabular"' + epTipAttr + '>' + epDirText + '</span>');
+			}
 			if (metaItems.length) epSubParts.push('<span>' + esc(metaItems.join(' · ')) + '</span>');
-			var epSubBody = epLiveHtml + epSubParts.join('<span class="zora-dir-sep">·</span>');
+			var epSubBody = epSubParts.join('<span class="zora-dir-sep">&middot;</span>');
 			var epSubHtml = epSubBody ? ('<div class="zora-ep-sub mono tabular">' + epSubBody + '</div>') : '';
 			var copyTarget = host || rawIps[0] || primary, canDomAct = isDomainHost(host), primaryVal = (primary && primary !== '-') ? primary : '';
 			var epHost = canDomAct ? host : '', epIp = rawIps[0] || (!canDomAct ? primaryVal : ''), canClassify = !!(canDomAct || rawIps.length > 0 || primaryVal);
@@ -3659,11 +3687,14 @@ return view.extend({
 				canDomAct ? (hBtn('zora-ep-act-btn is-danger', esc(T('ep.block')), { 'data-ep-block': host, title: T('ep.block') + ' ' + host }) + hBtn('zora-ep-act-btn is-ok', esc(T('ep.allow')), { 'data-ep-allow': host, title: T('dom.allow_title', { domain: host }) })) : '',
 				canClassify ? hBtn('zora-ep-act-btn zora-ep-cls-btn' + (isUnclassified ? '' : ' is-reassign'), esc(clsLbl), { 'data-ep-classify': '1', 'data-ep-host': epHost, 'data-ep-ip': epIp, title: clsTip }) : ''
 			]);
+			var epTopRightHtml = hRow('zora-ep-top-r', epHasLive
+				? [epLiveHtml, modePill]
+				: [modePill, '<span class="zora-ep-bytes mono tabular"' + epTipAttr + '>' + esc(fmtBytes(ep.bytes || 0)) + '</span>']);
 			return hRow('zora-ep-row', [
 				hRow('zora-ep-top', [
-					(ep.active || epLiveHtml) ? '<span class="zora-ep-live-dot" title="' + esc(T('ep.live')) + '"></span>' : '',
-					'<div class="zora-ep-target-wrap" style="display:flex;align-items:center;gap:4px;min-width:0;flex:1;"><span class="zora-ep-target mono" style="flex:0 1 auto;" title="' + esc(primary) + '">' + esc(primary) + '</span>' + hBtn('zora-ep-copy-inline', SVG_COPY, { 'data-ep-copy': copyTarget, title: T('ep.copy'), 'aria-label': T('ep.copy') }) + '</div>',
-					modePill, '<span class="zora-ep-bytes mono tabular">' + fmtBytes(ep.bytes || 0) + '</span>'
+					(ep.active || epHasLive) ? '<span class="zora-ep-live-dot" title="' + esc(T('ep.live')) + '"></span>' : '',
+					'<div class="zora-ep-target-wrap"><span class="zora-ep-target mono" title="' + esc(primary) + '">' + esc(primary) + '</span>' + hBtn('zora-ep-copy-inline', SVG_COPY, { 'data-ep-copy': copyTarget, title: T('ep.copy'), 'aria-label': T('ep.copy') }) + '</div>',
+					epTopRightHtml
 				]),
 				hRow('zora-ep-bot', [hRow('zora-ep-meta-wrap', [ipsHtml, epSubHtml]), actsHtml])
 			]);
