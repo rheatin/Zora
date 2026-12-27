@@ -4664,6 +4664,170 @@ with_tmpdir(function(dir)
 	end
 end)
 
+-- ---------- 29. Zero-overhead real-time per-connection rates (up_bps / dn_bps) in liveflows ----------
+with_tmpdir(function(dir)
+	-- 29a. traffic.poll populates M.get_flow_rates() for Honk/Clash (id + 4-tuple) and nf_conntrack (outbound + inbound NAT)
+	do
+		local sdir = dir .. "/flow_rates_poll"
+		nfs.mkdirr(sdir)
+		local ct_file = sdir .. "/nf_conntrack"
+		local t0 = mk_ts(2026, 8, 1, 12, 0, 0)
+		jsonm.save(sdir .. "/zora-lan.json", { ts = t0, ip = "192.168.1.1", prefix = "192.168.1." })
+		jsonm.save(sdir .. "/limits.json", { rules = {} })
+
+		local function write_ct(out_b1, out_b2, in_b1, in_b2)
+			write_all(ct_file, table.concat({
+				string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.50 dst=1.1.1.1 sport=51000 dport=443 packets=10 bytes=%d src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51000 packets=20 bytes=%d [ASSURED] mark=0 use=2", out_b1, out_b2),
+				string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=8.8.8.8 dst=203.0.113.1 sport=5353 dport=8080 packets=10 bytes=%d src=192.168.1.60 dst=8.8.8.8 sport=8080 dport=5353 packets=20 bytes=%d [ASSURED] mark=0 use=2", in_b1, in_b2),
+			}, "\n") .. "\n")
+		end
+
+		trm.setup(make_mock_deps(sdir, {
+			lan_prefix = function() return "192.168.1." end,
+			NF_CONNTRACK = ct_file,
+			wan_bytes_fn = function() return 0, 0 end,
+			now_fn = function() return t0 + 12 end,
+		}))
+
+		-- Poll 1 (t0): cold baseline + enters warmup
+		write_ct(1000, 4000, 5000, 2000)
+		trm.poll(t0, {
+			tcp = { { id = "hk-1", network = "TCP", src = "192.168.1.10:50100", dst = "93.184.216.34:443", outbound = "Proxy", upload_bytes = 1000, download_bytes = 2000 } },
+			udp = { { id = "hk-u1", src = "192.168.1.10:50200", dst = "8.8.4.4:443", outbound = "Proxy", upload_bytes = 500, download_bytes = 1500 } },
+		})
+		local fr0, fr0_ts = trm.get_flow_rates()
+		check("traffic.get_flow_rates is empty during cold/warmup poll",
+			type(fr0) == "table" and next(fr0) == nil and fr0_ts == t0)
+
+		-- Poll 2 (t0 + 10): past 8s warmup, dt = 10
+		write_ct(3000, 14000, 15000, 6000)
+		trm.poll(t0 + 10, {
+			tcp = { { id = "hk-1", network = "TCP", src = "192.168.1.10:50100", dst = "93.184.216.34:443", outbound = "Proxy", upload_bytes = 3500, download_bytes = 12000 } },
+			udp = { { id = "hk-u1", src = "192.168.1.10:50200", dst = "8.8.4.4:443", outbound = "Proxy", upload_bytes = 1500, download_bytes = 6500 } },
+		})
+		local fr1, fr1_ts = trm.get_flow_rates()
+		local r_id = fr1["id:hk-1"]
+		local r_4t = fr1["tcp|192.168.1.10:50100>93.184.216.34:443"]
+		local r_u = fr1["udp|192.168.1.10:50200>8.8.4.4:443"]
+		local r_out = fr1["tcp|192.168.1.50:51000>1.1.1.1:443"]
+		local r_in = fr1["tcp|192.168.1.60:8080>8.8.8.8:5353"]
+		check("traffic.poll populates exact per-connection rates for Honk (id + 4-tuple) and direct nf_conntrack (outbound + inbound NAT)",
+			fr1_ts == t0 + 10
+			and r_id and r_id.up_bps == 250 and r_id.dn_bps == 1000 and r_id.ts == t0 + 10
+			and r_4t == r_id
+			and r_u and r_u.up_bps == 100 and r_u.dn_bps == 500
+			and r_out and r_out.up_bps == 200 and r_out.dn_bps == 1000
+			and r_in and r_in.up_bps == 400 and r_in.dn_bps == 1000)
+
+		-- Poll 3 (t0 + 12): no byte delta -> fresh table replaces previous rates (zero stale entries)
+		trm.poll(t0 + 12, {
+			tcp = { { id = "hk-1", network = "TCP", src = "192.168.1.10:50100", dst = "93.184.216.34:443", outbound = "Proxy", upload_bytes = 3500, download_bytes = 12000 } },
+			udp = {},
+		})
+		local fr2, fr2_ts = trm.get_flow_rates()
+		check("traffic.poll replaces S.flow_rates each pass so idle flows drop to empty",
+			fr2_ts == t0 + 12 and next(fr2) == nil)
+	end
+
+	-- 29b. modules.liveflows attaches up_bps/dn_bps, sorts active ahead of idle, rejects stale >5s, and supports CLI fallback
+	do
+		local mdir = dir .. "/liveflows_rates"
+		nfs.mkdirr(mdir)
+		local ct_file = mdir .. "/nf_conntrack"
+		local cur_now = 1700000100
+		write_all(ct_file, table.concat({
+			"ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.50 dst=1.1.1.1 sport=51000 dport=443 packets=10 bytes=5000 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51000 packets=20 bytes=10000 [ASSURED] mark=0 use=2",
+			"ipv4     2 tcp      6 431999 ESTABLISHED src=8.8.8.8 dst=203.0.113.1 sport=5353 dport=8080 packets=10 bytes=15000 src=192.168.1.60 dst=8.8.8.8 sport=8080 dport=5353 packets=20 bytes=6000 [ASSURED] mark=0 use=2",
+		}, "\n") .. "\n")
+
+		local mock_rates = {
+			["id:hk-fast"] = { up_bps = 500, dn_bps = 4500, ts = cur_now - 2 },
+			["tcp|192.168.1.10:50101>93.184.216.35:443"] = { up_bps = 100, dn_bps = 900, ts = cur_now - 2 },
+			["tcp|192.168.1.50:51000>1.1.1.1:443"] = { up_bps = 200, dn_bps = 1800, ts = cur_now - 2 },
+			["tcp|192.168.1.60:8080>8.8.8.8:5353"] = { up_bps = 300, dn_bps = 2700, ts = cur_now - 2 },
+		}
+		local mock_rates_ts = cur_now - 2
+		local mock_conns = {
+			{ id = "hk-idle-big", src_ip = "192.168.1.10", src_port = 50100, dst_ip = "93.184.216.34", dst_port = 443, network = "tcp", domain = "big-idle.example", outbound = "Proxy", node = "HK-01", up = 1000000, dn = 9000000, is_direct = false, is_final = false },
+			{ id = "hk-idle-small", src_ip = "192.168.1.10", src_port = 50102, dst_ip = "93.184.216.36", dst_port = 443, network = "tcp", domain = "small-idle.example", outbound = "Proxy", node = "HK-01", up = 1000, dn = 2000, is_direct = false, is_final = false },
+			{ id = "hk-fast", src_ip = "192.168.1.10", src_port = 50103, dst_ip = "93.184.216.37", dst_port = 443, network = "tcp", domain = "fast.example", outbound = "Proxy", node = "HK-01", up = 500, dn = 4500, is_direct = false, is_final = false },
+			{ id = "hk-4tuple-only", src_ip = "192.168.1.10", src_port = 50101, dst_ip = "93.184.216.35", dst_port = 443, network = "tcp", domain = "tuple.example", outbound = "Proxy", node = "HK-01", up = 200, dn = 800, is_direct = false, is_final = false },
+		}
+
+		modm.setup(make_mock_deps(mdir, {
+			now_fn = function() return cur_now end,
+			NF_CONNTRACK = ct_file,
+			HONK_SEEN = mdir .. "/missing-honk-seen.json",
+			NF_CT = mdir .. "/missing-nf-ct.json",
+			flow_rates = function() return mock_rates, mock_rates_ts end,
+			proxy = {
+				detect = function() return { engine = "honk", label = "Honk" } end,
+				fetch_connections = function() return mock_conns end,
+				probe_proxy_latency = function() return nil end,
+			},
+		}))
+
+		local lf_fresh = modm.liveflows(30, "all", "")
+		local fl = lf_fresh and lf_fresh.flows or {}
+		-- Expected order:
+		-- 1. fast.example (5000 B/s)
+		-- 2. 192.168.1.60:8080>8.8.8.8:5353 inbound NAT (3000 B/s)
+		-- 3. 192.168.1.50:51000>1.1.1.1:443 outbound direct (2000 B/s)
+		-- 4. tuple.example matched via 4-tuple (1000 B/s)
+		-- 5. big-idle.example (0 B/s, 10,000,000 bytes)
+		-- 6. small-idle.example (0 B/s, 3,000 bytes)
+		check("modules.liveflows attaches up_bps/dn_bps and ranks active flows ahead of idle flows by live rate",
+			#fl == 6
+			and fl[1].domain == "fast.example" and fl[1].up_bps == 500 and fl[1].dn_bps == 4500
+			and fl[2].src_ip == "192.168.1.60" and fl[2].src_port == 8080 and fl[2].dst_ip == "8.8.8.8" and fl[2].up_bps == 300 and fl[2].dn_bps == 2700
+			and fl[3].src_ip == "192.168.1.50" and fl[3].dst_ip == "1.1.1.1" and fl[3].up_bps == 200 and fl[3].dn_bps == 1800
+			and fl[4].domain == "tuple.example" and fl[4].up_bps == 100 and fl[4].dn_bps == 900
+			and fl[5].domain == "big-idle.example" and fl[5].up_bps == 0 and fl[5].dn_bps == 0
+			and fl[6].domain == "small-idle.example" and fl[6].up_bps == 0 and fl[6].dn_bps == 0)
+
+		-- Stale rates (> 5s old): ignored, all up_bps/dn_bps == 0, sorted strictly by descending bytes
+		mock_rates_ts = cur_now - 6
+		local lf_stale = modm.liveflows(30, "all", "")
+		local fls = lf_stale and lf_stale.flows or {}
+		check("modules.liveflows ignores stale flow_rates (>5s) and preserves cumulative bytes sort for idle flows",
+			#fls == 6
+			and fls[1].domain == "big-idle.example" and fls[1].up_bps == 0 and fls[1].dn_bps == 0
+			and fls[2].src_ip == "192.168.1.60" and fls[2].bytes == 21000 and fls[2].up_bps == 0 and fls[2].dn_bps == 0
+			and fls[3].src_ip == "192.168.1.50" and fls[3].bytes == 15000 and fls[3].up_bps == 0 and fls[3].dn_bps == 0
+			and fls[4].domain == "fast.example" and fls[4].bytes == 5000 and fls[4].up_bps == 0 and fls[4].dn_bps == 0
+			and fls[5].domain == "small-idle.example" and fls[5].bytes == 3000
+			and fls[6].domain == "tuple.example" and fls[6].bytes == 1000)
+
+		-- CLI fallback: nf_ct snapshot within [1, 60]s estimates direct rates (including inbound NAT swap)
+		local nf_ct_f = mdir .. "/zora-traffic-ct.json"
+		jsonm.save(nf_ct_f, {
+			["tcp|192.168.1.50:51000>1.1.1.1:443"] = { 1000, 2000, cur_now - 10 },
+			["tcp|8.8.8.8:5353>203.0.113.1:8080"] = { 5000, 2000, cur_now - 10 },
+		})
+		modm.setup(make_mock_deps(mdir, {
+			now_fn = function() return cur_now end,
+			NF_CONNTRACK = ct_file,
+			HONK_SEEN = mdir .. "/missing-honk-seen.json",
+			NF_CT = nf_ct_f,
+			flow_rates = function() return nil, 0 end,
+			proxy = {
+				detect = function() return { engine = "none", label = "Direct" } end,
+				fetch_connections = function() return {} end,
+				probe_proxy_latency = function() return nil end,
+			},
+		}))
+		local lf_cli = modm.liveflows(30, "all", "")
+		local flc = lf_cli and lf_cli.flows or {}
+		check("modules.liveflows CLI fallback computes direct outbound and inbound NAT rates from zora-traffic-ct.json",
+			#flc == 2
+			and flc[1].src_ip == "192.168.1.60" and flc[1].up_bps == 400 and flc[1].dn_bps == 1000
+			and flc[2].src_ip == "192.168.1.50" and flc[2].up_bps == 400 and flc[2].dn_bps == 800)
+
+		check("zora.core wires IDX.traffic.get_flow_rates into IDX.modules.setup",
+			H.core_src:find("flow_rates = function() if IDX.traffic and IDX.traffic.get_flow_rates", 1, true) ~= nil)
+	end
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 if fail > 0 then os.exit(1) end
 os.exit(0)

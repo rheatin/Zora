@@ -4175,6 +4175,7 @@ do
 		evlog_apply_policy = function() return IDX.evlog and IDX.evlog.apply_storage_policy and IDX.evlog.apply_storage_policy() end,
 		evlog_clear = function() return IDX.evlog and IDX.evlog.clear and IDX.evlog.clear() or err("evlog module missing") end,
 		invalidate_idx = function() IDX.invalidate_apps_cache(); IDX.invalidate_appips() end,
+		flow_rates = function() if IDX.traffic and IDX.traffic.get_flow_rates then return IDX.traffic.get_flow_rates() end; return nil, 0 end,
 		read_all = read_all, trim = trim, shq = shq, ok = ok, err = err, proxy = IDX.proxy,
 	})
 	local ok_ev, evm = pcall(require, "zora.evlog")
