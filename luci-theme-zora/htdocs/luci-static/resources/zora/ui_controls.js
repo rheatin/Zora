@@ -333,17 +333,19 @@ function buildTimeTrackHtml(opts) {
 	var badgeTxt = (sp.overnight ? (en ? 'Overnight · ' : '跨夜 · ') : (en ? 'Span ' : '共 ')) + fmtSpanDuration(sp.mins, en);
 	var nowDt = new Date(), nowPct = ((nowDt.getHours() * 60 + nowDt.getMinutes()) / 1440 * 100).toFixed(2);
 	return '<div class="zora-ttrack" data-ttrack="1">' +
-		'<div class="zora-ttrack-presets">' + presets.map(function(p) {
-			var on = (minToTime(sMin, false) === p.s && minToTime(eMin, false) === p.e);
-			return '<button type="button" class="micro-pill zora-ttrack-preset' + (on ? ' is-active' : '') + '" data-tt-pre-s="' + p.s + '" data-tt-pre-e="' + p.e + '">' + esc(en ? p.en : p.zh) + '</button>';
-		}).join('') + '</div>' +
-		'<div class="zora-ttrack-readout">' +
-			'<div class="zora-ttrack-inputs">' +
-				'<input type="text" inputmode="numeric" maxlength="5" class="zora-ttrack-val mono tabular"' + startIdAttr + startAttr + ' data-tt-start value="' + esc(minToTime(sMin, false)) + '" aria-label="' + esc(en ? 'Start time (HH:MM)' : '开始时间 (HH:MM)') + '">' +
-				'<span class="zora-muted-note" aria-hidden="true">–</span>' +
-				'<input type="text" inputmode="numeric" maxlength="5" class="zora-ttrack-val mono tabular"' + stopIdAttr + stopAttr + ' data-tt-stop value="' + esc(minToTime(eMin, false)) + '" aria-label="' + esc(en ? 'End time (HH:MM)' : '结束时间 (HH:MM)') + '">' +
+		'<div class="zora-ttrack-head">' +
+			'<div class="zora-ttrack-readout">' +
+				'<div class="zora-ttrack-inputs">' +
+					'<input type="text" inputmode="numeric" maxlength="5" class="zora-ttrack-val mono tabular"' + startIdAttr + startAttr + ' data-tt-start value="' + esc(minToTime(sMin, false)) + '" aria-label="' + esc(en ? 'Start time (HH:MM)' : '开始时间 (HH:MM)') + '">' +
+					'<span class="zora-ttrack-sep" aria-hidden="true">&ndash;</span>' +
+					'<input type="text" inputmode="numeric" maxlength="5" class="zora-ttrack-val mono tabular"' + stopIdAttr + stopAttr + ' data-tt-stop value="' + esc(minToTime(eMin, false)) + '" aria-label="' + esc(en ? 'End time (HH:MM)' : '结束时间 (HH:MM)') + '">' +
+				'</div>' +
+				'<span class="zora-ttrack-badge' + (sp.overnight ? ' is-night' : '') + '" data-tt-badge>' + esc(badgeTxt) + '</span>' +
 			'</div>' +
-			'<span class="zora-ttrack-badge' + (sp.overnight ? ' is-night' : '') + '" data-tt-badge>' + esc(badgeTxt) + '</span>' +
+			'<div class="zora-ttrack-presets">' + presets.map(function(p) {
+				var on = (minToTime(sMin, false) === p.s && minToTime(eMin, false) === p.e);
+				return '<button type="button" class="micro-pill zora-ttrack-preset' + (on ? ' is-active' : '') + '" data-tt-pre-s="' + p.s + '" data-tt-pre-e="' + p.e + '">' + esc(en ? p.en : p.zh) + '</button>';
+			}).join('') + '</div>' +
 		'</div>' +
 		'<div class="zora-ttrack-rail-wrap">' +
 			'<div class="zora-ttrack-rail" data-tt-rail>' +
@@ -582,12 +584,25 @@ function bindLogSliders(root, onChange) {
 		inp.addEventListener('blur', function() { closeEdit(false); });
 		inp.addEventListener('keydown', function(ev) {
 			if (ev.key === 'Enter') { ev.preventDefault(); closeEdit(true); }
-			else if (ev.key === 'Escape') { ev.preventDefault(); cancelEdit(); }
+			else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancelEdit(); }
 		});
 	});
 }
 
 /* ---------- 4. Tactile Pill Stepper ---------- */
+function stepDecimals(step) {
+	if (!isFinite(step) || step <= 0 || step >= 1) return 0;
+	var s = String(step), expIdx = s.indexOf('e-');
+	if (expIdx !== -1) {
+		var mant = s.slice(0, expIdx), dot = mant.indexOf('.');
+		var frac = dot !== -1 ? (mant.length - dot - 1) : 0;
+		var exp = Number(s.slice(expIdx + 2)) || 0;
+		return Math.min(10, frac + exp);
+	}
+	var parts = s.split('.');
+	return parts[1] ? Math.min(10, parts[1].length) : 0;
+}
+
 function buildStepperHtml(opts) {
 	opts = opts || {};
 	var min = opts.min != null ? Number(opts.min) : 0;
@@ -610,8 +625,8 @@ function bindSteppers(root) {
 		var inp = el.querySelector('.zora-stepper-inp'); if (!inp) return;
 		var min = Number(el.getAttribute('data-st-min')); if (!isFinite(min)) min = 0;
 		var max = Number(el.getAttribute('data-st-max')); if (!isFinite(max)) max = 100;
-		var step = Number(el.getAttribute('data-st-step')) || 1;
-		var dec = step < 1 ? String(step).split('.')[1].length : 0;
+		var step = Number(el.getAttribute('data-st-step')); if (!isFinite(step) || step <= 0) step = 1;
+		var dec = stepDecimals(step);
 		var clamp = function(n) {
 			var v = Math.max(min, Math.min(max, n));
 			return dec > 0 ? Number(v.toFixed(dec)) : Math.round(v);

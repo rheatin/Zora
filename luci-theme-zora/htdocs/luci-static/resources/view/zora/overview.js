@@ -650,8 +650,22 @@ return view.extend({
 		window.dispatchEvent(new CustomEvent('zora:subview-changed', { detail: { sub: this.surface, section: this.settingsSection, edit: this.editMode } }));
 	},
 
-	switchSurface: function(surface, editMode, section, silent) {
+	switchSurface: function(surface, editMode, section, silent, forceDiscard) {
 		var nextSurf = (surface === 'settings') ? 'settings' : 'dashboard', surfaceChanged = (this.surface !== nextSurf), self = this;
+		if (!forceDiscard && this.surface === 'settings' && nextSurf === 'dashboard' &&
+			this.settingsCtrl && typeof this.settingsCtrl.hasDirtyChanges === 'function' && this.settingsCtrl.hasDirtyChanges() &&
+			typeof this.settingsCtrl.confirmDiscard === 'function') {
+			// Restore URL hash and nav active state while confirmation is open (covers Dock/Topbar clicks)
+			setTimeout(function() { if (self.surface === 'settings') self.syncUrlHash(false); }, 0);
+			this.settingsCtrl.confirmDiscard(function() {
+				self.switchSurface(nextSurf, editMode, section, false, true);
+			});
+			return;
+		}
+		if (surfaceChanged && nextSurf === 'dashboard' && this.settingsCtrl) {
+			if (typeof this.settingsCtrl.clearDirtyMarks === 'function') this.settingsCtrl.clearDirtyMarks();
+			if (typeof this.settingsCtrl.updateDirtyBar === 'function') this.settingsCtrl.updateDirtyBar();
+		}
 		this.surface = nextSurf;
 		if (typeof editMode === 'boolean') this.editMode = (nextSurf === 'dashboard') ? editMode : false;
 		if (section) this.settingsSection = zsettings.normalizeSection(section);
@@ -3885,6 +3899,7 @@ return view.extend({
 			self.stopUptimeTicker(); self.disconnectCardObserver(); cancelAllTweens(self._tweens);
 			if (self.zlivechart && self.zlivechart.destroy) self.zlivechart.destroy();
 			if (self.zproxymap && self.zproxymap.destroy) self.zproxymap.destroy();
+			if (self.settingsCtrl && typeof self.settingsCtrl.destroy === 'function') self.settingsCtrl.destroy();
 		};
 		window.addEventListener('zora:navigate', function(ev) { if (!ev || !ev.detail) return; var r = parseRoute(ev.detail.sub || ''); self.switchSurface(r.surface, r.edit, r.section, true); });
 		window.addEventListener('zora:toggle-bento-edit', function() { if (self.surface !== 'dashboard') self.switchSurface('dashboard', true, 'appearance', false); else self.setEditMode(!self.editMode); });

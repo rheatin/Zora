@@ -1159,6 +1159,30 @@ return baseclass.extend({
 		if (!tipEl) return;
 		this._tipGlobalBound = true;
 		var isFine = !!(window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches);
+		var lastPointerDown = 0;
+		var findTipTarget = function(raw) {
+			if (!raw || raw.nodeType !== 1) return null;
+			return raw.closest ? raw.closest('[data-tip], [title], [data-zora-tip]') : null;
+		};
+		var getTipText = function(el) {
+			if (!el || el.nodeType !== 1 || el.tagName === 'IFRAME') return '';
+			var nat = el.getAttribute('title');
+			if (nat !== null) {
+				var natTrim = nat.trim();
+				if (natTrim) {
+					el.setAttribute('data-zora-tip', natTrim);
+					if (!el.getAttribute('aria-label') && !(el.textContent || '').trim()) {
+						el.setAttribute('aria-label', natTrim);
+					}
+				} else {
+					el.removeAttribute('data-zora-tip');
+				}
+				el.removeAttribute('title');
+			}
+			var dt = el.getAttribute('data-tip');
+			var raw = (dt && dt.trim()) ? dt : (el.getAttribute('data-zora-tip') || '');
+			return raw.trim();
+		};
 		var stopAlive = function() { if (self._tipAliveTimer) { clearInterval(self._tipAliveTimer); self._tipAliveTimer = 0; } };
 		var hideTip = function() {
 			clearTimeout(self.tipTimer); stopAlive(); self._tipTarget = null;
@@ -1166,10 +1190,22 @@ return baseclass.extend({
 		};
 		var showFor = function(btn) {
 			if (!btn || !btn.isConnected) { hideTip(); return; }
-			var text = btn.getAttribute('data-tip'); if (!text) return;
+			var text = getTipText(btn);
+			if (!text) { hideTip(); return; }
 			var sub = btn.getAttribute('data-tip-sub') || '';
-			tipEl.innerHTML = '<span class="zora-tip-main">' + escHtml(text) + '</span>' +
-				(sub ? ('<span class="zora-tip-sub">' + escHtml(sub) + '</span>') : '');
+			if (sub) {
+				tipEl.textContent = '';
+				var mainSpan = document.createElement('span');
+				mainSpan.className = 'zora-tip-main';
+				mainSpan.textContent = text;
+				var subSpan = document.createElement('span');
+				subSpan.className = 'zora-tip-sub';
+				subSpan.textContent = sub;
+				tipEl.appendChild(mainSpan);
+				tipEl.appendChild(subSpan);
+			} else {
+				tipEl.textContent = text;
+			}
 			var r = btn.getBoundingClientRect();
 			var tipW = tipEl.offsetWidth || 120, tipH = tipEl.offsetHeight || 32;
 			var below = (r.top - tipH - 12) < 10;
@@ -1187,8 +1223,13 @@ return baseclass.extend({
 		if (isFine) {
 			document.addEventListener('pointerover', function(ev) {
 				if (ev.pointerType && ev.pointerType !== 'mouse') return;
-				var btn = ev.target && ev.target.closest ? ev.target.closest('[data-tip]') : null;
+				var btn = findTipTarget(ev.target);
 				if (!btn) {
+					if (self._tipTarget) { hideTip(); clearTimeout(self.tipWarmTimer); self.tipWarmTimer = setTimeout(function() { self.tipIsWarm = false; }, 320); }
+					return;
+				}
+				var txt = getTipText(btn);
+				if (!txt) {
 					if (self._tipTarget) { hideTip(); clearTimeout(self.tipWarmTimer); self.tipWarmTimer = setTimeout(function() { self.tipIsWarm = false; }, 320); }
 					return;
 				}
@@ -1201,25 +1242,28 @@ return baseclass.extend({
 				if (!self._tipTarget) return;
 				var rel = ev.relatedTarget;
 				if (rel && self._tipTarget.contains && self._tipTarget.contains(rel)) return;
-				var next = rel && rel.closest ? rel.closest('[data-tip]') : null;
+				var next = findTipTarget(rel);
 				if (next && next !== self._tipTarget) return;
 				hideTip(); clearTimeout(self.tipWarmTimer);
 				self.tipWarmTimer = setTimeout(function() { self.tipIsWarm = false; }, 320);
 			}, true);
 		}
 		document.addEventListener('focusin', function(ev) {
-			var btn = ev.target && ev.target.closest ? ev.target.closest('[data-tip]') : null;
+			if ((Date.now() - lastPointerDown) < 500) return;
+			var btn = findTipTarget(ev.target);
 			if (!btn) return;
+			if (btn.matches && !(function() { try { return btn.matches(':focus-visible'); } catch (e) { return true; } })()) return;
+			if (!getTipText(btn)) return;
 			self._tipTarget = btn; clearTimeout(self.tipTimer);
 			showFor(btn);
 		}, true);
 		document.addEventListener('focusout', function(ev) {
 			if (!self._tipTarget) return;
-			var btn = ev.target && ev.target.closest ? ev.target.closest('[data-tip]') : null;
+			var btn = findTipTarget(ev.target);
 			if (btn === self._tipTarget) hideTip();
 		}, true);
 		document.addEventListener('keydown', function(ev) { if (ev.key === 'Escape' && self._tipTarget) hideTip(); }, true);
-		document.addEventListener('pointerdown', hideTip, true);
+		document.addEventListener('pointerdown', function() { lastPointerDown = Date.now(); hideTip(); }, true);
 		window.addEventListener('scroll', hideTip, { passive: true, capture: true });
 	},
 

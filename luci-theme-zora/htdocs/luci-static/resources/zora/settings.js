@@ -165,21 +165,23 @@ var STORAGE_ALIASES = {
 	security_logs: 'sec', security: 'sec', loginlog: 'sec', login_logs: 'sec', audit: 'sec', block_audit: 'sec',
 	evlog: 'evlog', event_log: 'evlog', events: 'evlog', runtime_log: 'evlog',
 	dnshits: 'dnshits',
+	wan_pulse: 'wan_pulse', wanpulse: 'wan_pulse', latency: 'wan_pulse', latency_pulse: 'wan_pulse',
 	legacy: 'legacy', obsolete: 'legacy', orphan: 'legacy'
 };
 function getStorageItemMeta(id) {
 	var c = STORAGE_ALIASES[String(id || '').toLowerCase()];
 	if (!c) return null;
 	var defs = {
-		traffic:  [L('流量历史', 'Traffic History'),         L('小时/日流量趋势与实时采样数据', 'Hourly/daily trends and live traffic ring')],
-		ledger:   [L('代理账本', 'Proxy Ledger'),            L('代理节点与分流组月度流量账本', 'Monthly proxy node and group traffic ledger')],
-		apps:     [L('应用统计', 'App Statistics'),          L('被动应用识别流量与命中统计', 'Passive AppID traffic and hit statistics')],
-		presence: [L('上下线记录', 'Device Activity'),       L('终端上下线状态切换时间轴与快照', 'Client online/offline timeline and checkpoints')],
-		devapps:  [L('设备应用时长', 'App Usage History'),   L('单终端应用使用时长与明细历史', 'Per-device app usage duration history')],
-		sec:      [L('安全与登录日志', 'Security & Login Logs'), L('登录审计、封禁记录与攻击来源统计', 'Login audit, ban history, and attack sources')],
-		evlog:    [L('运行事件日志', 'Runtime Event Log'),   L('守护进程调度与系统运行事件记录', 'Daemon scheduling and runtime event log')],
-		dnshits:  [L('DNS 拦截历史', 'DNS Block History'),   L('按小时聚合的持久化 DNS 拦截趋势与明细', 'Persistent hourly DNS block history and recent hits')],
-		legacy:   [L('历史遗留缓存', 'Obsolete Legacy Files'), L('旧版本残留数据文件，可安全清理', 'Leftover files from earlier versions, safe to clear')]
+		traffic:   [L('流量历史', 'Traffic History'),         L('小时/日流量趋势与实时采样数据', 'Hourly/daily trends and live traffic ring')],
+		ledger:    [L('代理账本', 'Proxy Ledger'),            L('代理节点与分流组月度流量账本', 'Monthly proxy node and group traffic ledger')],
+		apps:      [L('应用统计', 'App Statistics'),          L('被动应用识别流量与命中统计', 'Passive AppID traffic and hit statistics')],
+		presence:  [L('上下线记录', 'Device Activity'),       L('终端上下线状态切换时间轴与快照', 'Client online/offline timeline and checkpoints')],
+		devapps:   [L('设备应用时长', 'App Usage History'),   L('单终端应用使用时长与明细历史', 'Per-device app usage duration history')],
+		sec:       [L('安全与登录日志', 'Security & Login Logs'), L('登录审计、封禁记录与攻击来源统计', 'Login audit, ban history, and attack sources')],
+		evlog:     [L('运行事件日志', 'Runtime Event Log'),   L('守护进程调度与系统运行事件记录', 'Daemon scheduling and runtime event log')],
+		dnshits:   [L('DNS 拦截历史', 'DNS Block History'),   L('按小时聚合的持久化 DNS 拦截趋势与明细', 'Persistent hourly DNS block history and recent hits')],
+		wan_pulse: [L('延迟监测', 'Latency Pulse'),           L('WAN/DNS/代理延迟与公网 IP 变更历史', 'WAN/DNS/Proxy latency & public IP change history')],
+		legacy:    [L('历史遗留缓存', 'Obsolete Legacy Files'), L('旧版本残留数据文件，可安全清理', 'Leftover files from earlier versions, safe to clear')]
 	};
 	return defs[c] ? { name: defs[c][0], desc: defs[c][1] } : null;
 }
@@ -539,7 +541,20 @@ return baseclass.extend({
 		this.hostEl.innerHTML = '';
 		var backBtn = E('button', {
 			type: 'button', 'class': 'btn-tactile', id: 'zora-settings-back',
-			click: function() { self.stopLogsPoll(); if (self.opts.onBack) self.opts.onBack(); }
+			click: function() {
+				var goBack = function() { self.stopLogsPoll(); if (self.opts.onBack) self.opts.onBack(); };
+				if (self.hasDirtyChanges()) {
+					self.confirmDiscard(
+						goBack,
+						'当前页面有未保存的设置更改，确定放弃并返回总览吗？',
+						'You have unsaved settings on this tab. Discard changes and return to Dashboard?',
+						'放弃并返回',
+						'Discard & Leave'
+					);
+					return;
+				}
+				goBack();
+			}
 		});
 		backBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg><span>' + esc(L('返回总览', 'Overview')) + '</span>';
 		var header = E('header', { 'class': 'zora-settings-header bento-card' }, [
@@ -625,22 +640,46 @@ return baseclass.extend({
 		}
 	},
 
+	hasDirtyChanges: function() {
+		return !!(this.bodyEl && this.bodyEl.querySelector('.btn-tactile.is-primary.is-dirty'));
+	},
+
 	clearDirtyMarks: function() {
 		if (!this.bodyEl) return;
 		this.bodyEl.querySelectorAll('.btn-tactile.is-primary.is-dirty').forEach(function(btn) { btn.classList.remove('is-dirty'); });
 	},
 
+	clearDirtyState: function() {
+		this.clearDirtyMarks();
+		this.updateDirtyBar();
+	},
+
+	confirmDiscard: function(onConfirm, msgZh, msgEn, okZh, okEn) {
+		var self = this;
+		return zConfirm(L(msgZh || '当前页面有未保存的设置更改，确定放弃吗？', msgEn || 'You have unsaved settings on this tab. Discard changes?'), {
+			title: L('放弃未保存更改', 'Discard Unsaved Changes'),
+			confirmText: L(okZh || '放弃更改', okEn || 'Discard'),
+			danger: true
+		}).then(function(ok) {
+			if (!ok) return false;
+			self.clearDirtyState();
+			if (typeof onConfirm === 'function') onConfirm();
+			return true;
+		});
+	},
+
 	destroy: function() {
 		if (this._dirtyObserver) { try { this._dirtyObserver.disconnect(); } catch (e) {} this._dirtyObserver = null; }
+		if (this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = null; }
 		this.stopLogsPoll();
-		var bar = document.getElementById('zora-dirty-bar');
+		this.clearDirtyState();
+		var bar = (this.rootEl && this.rootEl.querySelector ? this.rootEl.querySelector('#zora-dirty-bar') : null) || document.getElementById('zora-dirty-bar');
 		if (bar && bar.parentNode) bar.parentNode.removeChild(bar);
 	},
 
 	revertDirtyChanges: function() {
 		var name = SECTION_RENDERERS[this.section];
-		this.clearDirtyMarks();
-		this.updateDirtyBar();
+		this.clearDirtyState();
 		if (name && typeof this[name] === 'function') this[name](true);
 	},
 
@@ -654,8 +693,7 @@ return baseclass.extend({
 	renderSection: function(sec, silent) {
 		var name = SECTION_RENDERERS[sec];
 		if (!name || typeof this[name] !== 'function') return;
-		this.clearDirtyMarks();
-		this.updateDirtyBar();
+		this.clearDirtyState();
 		if (this.bodyEl) this.bodyEl.innerHTML = zui.skeletonSettingsGridHtml();
 		this[name](silent);
 	},
@@ -688,19 +726,18 @@ return baseclass.extend({
 
 	switchSection: function(rawSec, silent, forceDiscard) {
 		var self = this, sec = normalizeSection(rawSec);
-		if (!silent && !forceDiscard && this.section && this.section !== sec && this.bodyEl && this.bodyEl.querySelector('.btn-tactile.is-primary.is-dirty')) {
-			zConfirm(L('当前页面有未保存的设置更改，确定放弃并切换标签页吗？', 'You have unsaved settings on this tab. Discard changes and switch?'), {
-				title: L('放弃未保存更改', 'Discard Unsaved Changes'),
-				okLabel: L('放弃并切换', 'Discard & Switch'),
-				danger: true
-			}).then(function(ok) {
-				if (ok) self.switchSection(sec, false, true);
-			});
+		if (!silent && !forceDiscard && this.section && this.section !== sec && this.hasDirtyChanges()) {
+			this.confirmDiscard(
+				function() { self.switchSection(sec, false, true); },
+				'当前页面有未保存的设置更改，确定放弃并切换标签页吗？',
+				'You have unsaved settings on this tab. Discard changes and switch?',
+				'放弃并切换',
+				'Discard & Switch'
+			);
 			return;
 		}
 		if (this.section && this.section !== sec) {
-			this.clearDirtyMarks();
-			this.updateDirtyBar();
+			this.clearDirtyState();
 		}
 		if (this.section === 'system' && sec !== 'system' && this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = null; }
 		if (sec !== 'logs') this.stopLogsPoll();
@@ -1134,15 +1171,16 @@ return baseclass.extend({
 
 		/* Card 4: Reusable Block Schedules */
 		var schedBody =
-			'<div style="display:flex;flex-direction:column;gap:8px;">' +
+			'<div class="zora-sch-form">' +
 				'<input type="text" class="zora-input" id="zora-g-sch-name" placeholder="' + esc(L('策略名称，如：工作日夜间', 'Profile name, e.g. Weeknight')) + '">' +
-				'<div style="display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;">' +
-					'<div style="flex:1 1 320px;min-width:0;">' + zui.buildTimeTrackHtml({ start: '23:00', stop: '07:00', startId: 'zora-g-sch-start', stopId: 'zora-g-sch-stop' }) + '</div>' +
-					actBtn('+ ' + L('添加策略', 'Add Profile'), 'btn-tactile is-primary', { id: 'zora-g-sch-add', style: 'flex-shrink:0;' }) +
+				zui.buildTimeTrackHtml({ start: '23:00', stop: '07:00', startId: 'zora-g-sch-start', stopId: 'zora-g-sch-stop' }) +
+				'<div class="zora-sch-footer">' +
+					'<div class="zora-day-seg" id="zora-g-sch-days" role="group" aria-label="' + esc(L('生效星期', 'Active days')) + '">' + [1, 2, 3, 4, 5, 6, 0].map(function(d) {
+						return '<button type="button" class="zora-day-btn is-on" data-day="' + d + '" aria-pressed="true">' + esc(L('周' + dayZh[d], dayEn[d])) + '</button>';
+					}).join('') + '</div>' +
+					actBtn('+ ' + L('添加策略', 'Add Profile'), 'btn-tactile is-primary', { id: 'zora-g-sch-add' }) +
 				'</div>' +
-				'<div class="zora-day-pills zora-toggle-group" id="zora-g-sch-days">' + [1, 2, 3, 4, 5, 6, 0].map(function(d) {
-					return '<button type="button" class="micro-pill zora-toggle-chip is-on" data-day="' + d + '" aria-pressed="true"><span class="zora-toggle-box" aria-hidden="true">' + TOGGLE_CHECK_SVG + '</span><span>' + esc(L('周' + dayZh[d], dayEn[d])) + '</span></button>';
-				}).join('') + '</div></div><div class="zora-divider"></div>' +
+			'</div><div class="zora-divider"></div>' +
 			'<div><div class="zora-field-label">' + esc(L('已创建策略', 'Saved Profiles')) + ' (' + scheds.length + ')</div><div class="zora-list-stack" style="margin-top:8px;">' +
 				(scheds.length ? scheds.map(function(r) {
 					var dTxt = asArr(r.days).map(function(d) { return L('周' + (dayZh[d] || d), dayEn[d] || String(d)); }).join(' ');
@@ -3687,6 +3725,7 @@ return baseclass.extend({
 							var pap = pol.app_days || 7;
 							var ppr = pol.presence_days || 7;
 							var pdh = pol.dnshits_days || 30;
+							var pwp = pol.wan_pulse_days || 7;
 							var pkb = pol.log_max_kb || 256;
 							var pev = pol.evlog_max_lines || 800;
 							return '<div class="zora-st-policy-box" id="zora-st-policy-box">' +
@@ -3707,6 +3746,7 @@ return baseclass.extend({
 									'<label class="zora-field"><span>' + esc(L('应用/设备统计 (3–365 天)', 'App & Device Stats (3–365d)')) + '</span><input type="number" class="zora-input tabular" id="zora-sp-app" min="3" max="365" value="' + esc(pap) + '"></label>' +
 									'<label class="zora-field"><span>' + esc(L('离线终端记录 (1–365 天)', 'Offline Presence (1–365d)')) + '</span><input type="number" class="zora-input tabular" id="zora-sp-pr" min="1" max="365" value="' + esc(ppr) + '"></label>' +
 									'<label class="zora-field"><span>' + esc(L('DNS 拦截历史 (1–365 天)', 'DNS Block History (1–365d)')) + '</span><input type="number" class="zora-input tabular" id="zora-sp-dh" min="1" max="365" value="' + esc(pdh) + '"></label>' +
+									'<label class="zora-field"><span>' + esc(L('延迟监测历史 (1–90 天)', 'Latency History (1–90d)')) + '</span><input type="number" class="zora-input tabular" id="zora-sp-wp" min="1" max="90" value="' + esc(pwp) + '"></label>' +
 									'<label class="zora-field"><span>' + esc(L('日志回滚上限 (64–16384 KB)', 'Log Rollover Cap (64–16384 KB)')) + '</span><input type="number" class="zora-input tabular" id="zora-sp-kb" min="64" max="16384" step="64" value="' + esc(pkb) + '"></label>' +
 									'<label class="zora-field"><span>' + esc(L('事件日志条数上限 (200–20000)', 'Event Log Max Lines (200–20000)')) + '</span><input type="number" class="zora-input tabular" id="zora-sp-ev" min="200" max="20000" step="100" value="' + esc(pev) + '"></label>' +
 								'</div>' +
@@ -3908,10 +3948,10 @@ return baseclass.extend({
 		var stPolicyBox = document.getElementById('zora-st-policy-box');
 		if (stPolicyBox) {
 			var ST_PRESETS = {
-				lite:     { label: L('省空间', 'Compact'),    '1m': 2,  '1h': 14,  '1d': 30,  ld: 14,  app: 3,   pr: 3,   dh: 7,   kb: 128,  ev: 400 },
-				balanced: { label: L('均衡 (默认)', 'Balanced'), '1m': 7,  '1h': 30,  '1d': 90,  ld: 35,  app: 7,   pr: 7,   dh: 30,  kb: 256,  ev: 800 },
-				halfyear: { label: L('半年归档', '6 Months'),   '1m': 30, '1h': 180, '1d': 365, ld: 180, app: 180, pr: 180, dh: 180, kb: 2048, ev: 3000 },
-				year:     { label: L('年度满配', '1 Year+'),    '1m': 60, '1h': 365, '1d': 730, ld: 365, app: 365, pr: 365, dh: 365, kb: 8192, ev: 10000 }
+				lite:     { label: L('省空间', 'Compact'),    '1m': 2,  '1h': 14,  '1d': 30,  ld: 14,  app: 3,   pr: 3,   dh: 7,   wp: 3,  kb: 128,  ev: 400 },
+				balanced: { label: L('均衡 (默认)', 'Balanced'), '1m': 7,  '1h': 30,  '1d': 90,  ld: 35,  app: 7,   pr: 7,   dh: 30,  wp: 7,  kb: 256,  ev: 800 },
+				halfyear: { label: L('半年归档', '6 Months'),   '1m': 30, '1h': 180, '1d': 365, ld: 180, app: 180, pr: 180, dh: 180, wp: 30, kb: 2048, ev: 3000 },
+				year:     { label: L('年度满配', '1 Year+'),    '1m': 60, '1h': 365, '1d': 730, ld: 365, app: 365, pr: 365, dh: 365, wp: 90, kb: 8192, ev: 10000 }
 			};
 			var setSpVal = function(id, v) {
 				var el = document.getElementById(id);
@@ -3926,12 +3966,13 @@ return baseclass.extend({
 					app:  Number((document.getElementById('zora-sp-app') || {}).value),
 					pr:   Number((document.getElementById('zora-sp-pr') || {}).value),
 					dh:   Number((document.getElementById('zora-sp-dh') || {}).value),
+					wp:   Number((document.getElementById('zora-sp-wp') || {}).value),
 					kb:   Number((document.getElementById('zora-sp-kb') || {}).value),
 					ev:   Number((document.getElementById('zora-sp-ev') || {}).value)
 				};
 				stPolicyBox.querySelectorAll('[data-st-preset]').forEach(function(b) {
 					var p = ST_PRESETS[b.getAttribute('data-st-preset')];
-					var match = !!(p && cur['1m'] === p['1m'] && cur['1h'] === p['1h'] && cur['1d'] === p['1d'] && cur.ld === p.ld && cur.app === p.app && cur.pr === p.pr && cur.dh === p.dh && cur.kb === p.kb && cur.ev === p.ev);
+					var match = !!(p && cur['1m'] === p['1m'] && cur['1h'] === p['1h'] && cur['1d'] === p['1d'] && cur.ld === p.ld && cur.app === p.app && cur.pr === p.pr && cur.dh === p.dh && cur.wp === p.wp && cur.kb === p.kb && cur.ev === p.ev);
 					b.classList.toggle('is-active', match);
 					b.setAttribute('aria-pressed', match ? 'true' : 'false');
 				});
@@ -3948,6 +3989,7 @@ return baseclass.extend({
 					setSpVal('zora-sp-app', p.app);
 					setSpVal('zora-sp-pr', p.pr);
 					setSpVal('zora-sp-dh', p.dh);
+					setSpVal('zora-sp-wp', p.wp);
 					setSpVal('zora-sp-kb', p.kb);
 					setSpVal('zora-sp-ev', p.ev);
 					syncPresetHighlight();
@@ -3969,6 +4011,7 @@ return baseclass.extend({
 						{ id: 'zora-sp-app', key: 'app_days',        min: 3,   max: 365,   label: L('应用识别历史', 'App History') },
 						{ id: 'zora-sp-pr',  key: 'presence_days',   min: 1,   max: 365,   label: L('在线状态记录', 'Presence History') },
 						{ id: 'zora-sp-dh',  key: 'dnshits_days',    min: 1,   max: 365,   label: L('DNS 拦截历史', 'DNS Block History') },
+						{ id: 'zora-sp-wp',  key: 'wan_pulse_days',  min: 1,   max: 90,    label: L('延迟监测历史', 'Latency History') },
 						{ id: 'zora-sp-kb',  key: 'log_max_kb',      min: 64,  max: 16384, label: L('单日志上限 (KB)', 'Log Cap (KB)') },
 						{ id: 'zora-sp-ev',  key: 'evlog_max_lines', min: 200, max: 20000, label: L('运行日志条数', 'Event Log Lines') }
 					];
@@ -3995,6 +4038,7 @@ return baseclass.extend({
 						setSpVal('zora-sp-app', pol.app_days);
 						setSpVal('zora-sp-pr', pol.presence_days);
 						setSpVal('zora-sp-dh', pol.dnshits_days);
+						setSpVal('zora-sp-wp', pol.wan_pulse_days != null ? pol.wan_pulse_days : payload.wan_pulse_days);
 						setSpVal('zora-sp-kb', pol.log_max_kb);
 						setSpVal('zora-sp-ev', pol.evlog_max_lines);
 						syncPresetHighlight();

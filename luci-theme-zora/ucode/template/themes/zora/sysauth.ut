@@ -33,44 +33,54 @@
 		const rh = fs.readfile('/proc/sys/kernel/hostname');
 		if (rh && trim(rh)) host_name = trim(rh);
 	} catch (e) {}
+
+	let req_uri = '';
+	try {
+		req_uri = http.getenv('REQUEST_URI') || '';
+	} catch (e) {}
 -%}
 
 {% include('header', { blank_page: true }) %}
 
 <main class="zora-login-stage" role="main">
 	<div class="zora-login-card{{ fuser ? ' is-error' : '' }}" id="zora-login-card">
-		<div class="zora-login-brand">
+		<header class="zora-login-brand">
 			<div class="zora-login-mark" aria-hidden="true">
 				<img src="{{ media }}/logo.svg" width="28" height="28" alt="">
 			</div>
 			<h1 class="zora-login-title">{{ entityencode(host_name, true) }}</h1>
-			<p class="zora-login-sub">Zora v{{ entityencode(zora_ver, true) }} · OpenWrt</p>
-		</div>
+			<p class="zora-login-sub">Zora &middot; v{{ entityencode(zora_ver, true) }}</p>
+		</header>
 
-		<form method="post" class="zora-login-form" id="zora-login-form" autocomplete="on">
-			<div class="zora-login-field">
-				<label for="luci_username">{{ _('Username') }}</label>
-				<input name="luci_username" id="luci_username" type="text" autocomplete="username" value="{{ entityencode(duser || 'root', true) }}" required>
-			</div>
+		<form class="zora-login-form" id="zora-login-form" method="post"{% if (req_uri): %} action="{{ entityencode(req_uri, true) }}"{% endif %} autocomplete="on">
+			<div class="zora-login-well">
+				<div class="zora-login-row">
+					<label class="zora-login-lbl" for="luci_username">{{ _('Username') }}</label>
+					<input id="luci_username" name="luci_username" type="text" autocomplete="username" value="{{ entityencode(duser || 'root', true) }}" placeholder="{{ _('Username') }}" required>
+				</div>
 
-			<div class="zora-login-field">
-				<label for="luci_password">{{ _('Password') }}</label>
-				<div class="zora-login-pw-wrap">
-					<input name="luci_password" id="luci_password" type="password" autocomplete="current-password" placeholder="{{ _('Enter password') }}">
-					<button type="button" class="zora-login-eye" id="zora-login-eye" aria-label="{{ _('Show/Hide Password') }}" aria-pressed="false">
-						<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+				<div class="zora-login-row zora-login-pw-wrap">
+					<label class="zora-login-lbl" for="luci_password">{{ _('Password') }}</label>
+					<input id="luci_password" name="luci_password" type="password" autocomplete="current-password" placeholder="{{ _('Password') }}">
+					<button type="button" class="zora-login-eye" id="zora-login-eye" aria-pressed="false" aria-label="{{ _('Password') }}" title="{{ _('Password') }}">
+						<svg class="zora-eye-open" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+						<svg class="zora-eye-closed" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>
 					</button>
 				</div>
-			</div>
 
-			{% if (type(auth_fields) == 'array'): %}
-			{% for (let field in auth_fields): %}
-			<div class="zora-login-field">
-				{% if (field.label): %}<label for="{{ entityencode(field.id || field.name || '', true) }}">{{ entityencode(field.label, true) }}</label>{% endif %}
-				<input name="{{ entityencode(field.name || '', true) }}" id="{{ entityencode(field.id || field.name || '', true) }}" type="{{ entityencode(field.type || 'text', true) }}"{% if (field.autocomplete): %} autocomplete="{{ entityencode(field.autocomplete, true) }}"{% endif %}{% if (field.value != null): %} value="{{ entityencode(field.value, true) }}"{% endif %}{% if (field.required): %} required{% endif %}>
+				{% if (type(auth_fields) == 'array'): %}
+				{% for (let field in auth_fields): %}
+				{% if (field.type == 'hidden'): %}
+				<input name="{{ entityencode(field.name || '', true) }}" id="{{ entityencode(field.id || field.name || '', true) }}" type="hidden"{% if (field.value != null): %} value="{{ entityencode(field.value, true) }}"{% endif %}>
+				{% else %}
+				<div class="zora-login-row">
+					{% if (field.label): %}<label class="zora-login-lbl" for="{{ entityencode(field.id || field.name || '', true) }}">{{ entityencode(field.label, true) }}</label>{% endif %}
+					<input name="{{ entityencode(field.name || '', true) }}" id="{{ entityencode(field.id || field.name || '', true) }}" type="{{ entityencode(field.type || 'text', true) }}"{% if (field.autocomplete): %} autocomplete="{{ entityencode(field.autocomplete, true) }}"{% endif %}{% if (field.value != null): %} value="{{ entityencode(field.value, true) }}"{% endif %}{% if (field.placeholder): %} placeholder="{{ entityencode(field.placeholder, true) }}"{% endif %}{% if (field.required): %} required{% endif %}>
+				</div>
+				{% endif %}
+				{% endfor %}
+				{% endif %}
 			</div>
-			{% endfor %}
-			{% endif %}
 
 			{% if (auth_html): %}
 			<div class="zora-login-ext">{{ auth_html }}</div>
@@ -88,6 +98,7 @@
 				<span class="zora-login-submit-lbl">{{ _('Log in') }}</span>
 			</button>
 		</form>
+
 		{% if (type(auth_assets) == 'array'): %}
 		{% for (let asset in auth_assets): %}
 		{% if (type(asset) == 'string' && length(asset) > 0): %}<script src="{{ entityencode(asset, true) }}"></script>{% endif %}
@@ -106,18 +117,26 @@
 	if (p && u && u.value) { try { p.focus(); } catch (e) {} }
 	else if (u) { try { u.focus(); } catch (e) {} }
 	if (eye && p) {
+		var eyeOpen = eye.querySelector('.zora-eye-open');
+		var eyeClosed = eye.querySelector('.zora-eye-closed');
 		eye.addEventListener('click', function() {
 			var show = p.type === 'password';
 			p.type = show ? 'text' : 'password';
 			eye.setAttribute('aria-pressed', show ? 'true' : 'false');
 			eye.classList.toggle('is-shown', show);
+			if (eyeOpen) eyeOpen.hidden = show;
+			if (eyeClosed) eyeClosed.hidden = !show;
 			try { p.focus(); } catch (e) {}
 		});
 	}
 	if (form && btn) {
-		form.addEventListener('submit', function() {
-			btn.disabled = true;
-			btn.classList.add('is-busy');
+		form.addEventListener('submit', function(ev) {
+			if (ev && ev.defaultPrevented) return;
+			setTimeout(function() {
+				if (ev && ev.defaultPrevented) return;
+				btn.disabled = true;
+				btn.classList.add('is-busy');
+			}, 0);
 		});
 		window.addEventListener('pageshow', function(ev) {
 			if (ev && ev.persisted) { btn.disabled = false; btn.classList.remove('is-busy'); }
