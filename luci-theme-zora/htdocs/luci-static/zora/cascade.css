@@ -443,10 +443,10 @@ html[data-zora-mode="dark"] .zora-update-pill, html[data-darkmode="true"] .zora-
 	.zora-topbar-right { flex-wrap: nowrap; flex-shrink: 0; gap: 6px; }
 	.zora-indicators { flex-wrap: nowrap; gap: 4px; }
 	.zora-indicators > :not([data-indicator="uci-changes"]) { display: none; }
-	.circle-pill-btn { width: 36px; height: 36px; flex-shrink: 0; }
-	.zora-theme-cycle-btn { width: 36px; padding: 0; }
-	.zora-lang-btn { height: 36px; padding: 0 9px; font-size: var(--fs-xs); }
-	.zora-update-pill { height: 32px; padding: 0 8px; font-size: var(--fs-xs); }
+	.circle-pill-btn { width: 34px; height: 34px; min-height: 34px; flex-shrink: 0; }
+	.zora-theme-cycle-btn { width: 34px; height: 34px; min-height: 34px; padding: 0; }
+	.zora-lang-btn { height: 34px; min-height: 34px; padding: 0 9px; font-size: var(--fs-xs); }
+	.zora-update-pill { height: 34px; min-height: 34px; padding: 0 8px; font-size: var(--fs-xs); }
 	.zora-theme-lbl { display: none; }
 	.zora-maincontent { padding-left: 0; padding-right: 0; }
 	.zora-footer { padding: 6px 12px; }
@@ -712,15 +712,16 @@ html[data-zora-mode="dark"] .orb-mini-bar, html[data-darkmode="true"] .orb-mini-
 @media (max-width: 760px) {
 	.bento-card { padding: 16px; border-radius: 20px; }
 	.wan-capsule { width: 100%; height: auto; padding: 7px 11px; border-radius: 14px; gap: 5px 10px; }
-	.card-head-right { flex-wrap: nowrap; overflow-x: auto; gap: 5px; max-width: 100%; scrollbar-width: none; padding: 4px 1px; margin: -4px -1px; }
+	.card-head-right { flex-wrap: nowrap; overflow-x: auto; gap: 5px; max-width: 100%; scrollbar-width: none; padding: 5px 2px; margin: -5px -2px; }
 	.card-head-right::-webkit-scrollbar { display: none; }
 	.card-head-right > .zora-cselect-wrap { flex-shrink: 0; }
 	.micro-pill { position: relative; height: 28px; min-height: 28px; padding: 0 8px; }
-	.micro-pill::after { content: ""; position: absolute; inset: -4px -2px; }
+	.micro-pill::after { content: ""; position: absolute; inset: -5px -2px; }
 	.micro-pill.zora-icon-pill { width: 28px; height: 28px; min-height: 28px; padding: 0; }
+	.seg-control.zora-mini-seg { height: 28px; min-height: 28px; }
 	.traffic-split-bar { padding: 10px 12px; }
 	.orb-action-pill { position: relative; height: 28px; min-height: 28px; padding: 0 8px; }
-	.orb-action-pill::after { content: ""; position: absolute; inset: -4px -2px; }
+	.orb-action-pill::after { content: ""; position: absolute; inset: -5px -2px; }
 	.orb-net-row { flex-wrap: wrap; padding: 5px 9px; }
 	.orb-svc-dots { flex-wrap: wrap; }
 	.bento-widget-orb.bento-h-1 .orb-widget-inner { flex-direction: column; align-items: stretch; }
@@ -800,8 +801,8 @@ html[data-zora-mode="dark"] .orb-mini-bar, html[data-darkmode="true"] .orb-mini-
 .active-clients-list.is-compact-cards .client-split-meta { order: 2; flex-shrink: 0; font-size: var(--fs-xs); gap: 8px; }
 .active-clients-list.is-compact-cards .cbd-io, .active-clients-list.is-compact-cards .client-split-sub { display: none; }
 .active-clients-list.is-compact-cards .flow-status-pill { order: 3; flex-shrink: 0; height: 19px; padding: 0 7px; font-size: var(--fs-xs); }
-.seg-control.zora-mini-seg { height: var(--ctrl-h-sm); padding: 2px; align-items: center; }
-.zora-mini-seg .seg-btn { height: 22px; padding: 0 9px; font-size: var(--fs-sm); line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
+.seg-control.zora-mini-seg { height: var(--ctrl-h-sm); min-height: var(--ctrl-h-sm); padding: 2px; align-items: center; }
+.zora-mini-seg .seg-btn { height: 22px; min-height: 22px; padding: 0 9px; font-size: var(--fs-sm); line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
 .zora-cl-search-bar { height: 34px; padding: 0 10px; border-radius: 11px; background: var(--surface-recessed); border: 1px solid var(--hairline-strong); box-shadow: var(--well-shadow); display: flex; align-items: center; gap: 8px; margin-bottom: 8px; transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out); }
 .zora-cl-search-bar:focus-within { border-color: var(--accent); box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.32); }
 .zora-cl-search-ico { display: inline-flex; align-items: center; color: var(--ink-muted); flex-shrink: 0; }
@@ -1186,7 +1187,7 @@ select option { background-color: var(--option-bg); color: var(--ink-primary); }
 .zora-cselect-trigger, .zora-cselect-trigger.is-pill { position: relative; display: inline-flex; align-items: center; justify-content: space-between; gap: 6px; height: var(--ctrl-h-sm); min-height: var(--ctrl-h-sm); padding: 0 9px 0 10px; border-radius: var(--radius-pill); font-family: inherit; font-size: var(--fs-sm); font-weight: var(--fw-regular); line-height: 1; color: var(--btn-ink); background: var(--btn-ghost-bg); border: 0; box-shadow: var(--btn-ghost-shadow); cursor: pointer; white-space: nowrap; max-width: 100%; outline: none; transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out), box-shadow 160ms var(--ease-out), transform 140ms var(--ease-spring); }
 @media (max-width: 760px) {
 	.zora-cselect-trigger.is-pill { position: relative; height: 28px; min-height: 28px; padding: 0 7px 0 9px; gap: 4px; }
-	.zora-cselect-trigger.is-pill::after { content: ""; position: absolute; inset: -4px -2px; }
+	.zora-cselect-trigger.is-pill::after { content: ""; position: absolute; inset: -5px -2px; }
 }
 .zora-cselect-trigger .zora-cselect-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 @media (hover: hover) and (pointer: fine) {
@@ -1947,7 +1948,7 @@ html[data-zora-mode="dark"] #view div[style]:not([id^="zora-"]):not([class*="zor
 .zora-wp-zb-info { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .zora-wp-zb-res { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--radius-pill); background: var(--pill-flat-bg); border: 1px solid var(--hairline); font-family: var(--font-mono); font-size: 10px; font-weight: 600; line-height: 1.3; color: var(--ink-primary); flex-shrink: 0; }
 .zora-wp-zb-acts { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; }
-.zora-wp-zb-btn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; min-width: 24px; min-height: 24px; padding: 0; line-height: 0; border-radius: 999px; flex-shrink: 0; }
+.zora-wp-zb-btn, .btn-ghost.zora-wp-zb-btn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; min-width: 24px; min-height: 24px; padding: 0; line-height: 0; border-radius: 999px; flex-shrink: 0; }
 .zora-wp-zb-btn svg { display: block; width: 12px; height: 12px; flex-shrink: 0; }
 .zora-wp-zb-live { display: inline-flex; align-items: center; gap: 5px; height: 24px; min-height: 24px; padding: 0 9px; border-radius: var(--radius-pill); font-size: var(--fs-micro); font-weight: 600; white-space: nowrap; flex-shrink: 0; }
 .zora-wp-zb-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
@@ -3222,7 +3223,9 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-sig-list.has-scroll-bottom:not(.has-scroll-top) { -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%); mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%); }
 .zora-sig-list.has-scroll-top.has-scroll-bottom { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%); mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%); }
 @media (pointer: coarse) {
-	.btn-tactile, .btn-ghost, .micro-pill, .orb-action-pill, .seg-btn { min-height: 38px; }
+	.btn-tactile:not(.is-sm):not(.is-xs),
+	.btn-ghost:not(.is-sm):not(.is-xs):not(.zora-wp-zb-btn) { min-height: 38px; }
+	.seg-control:not(.zora-mini-seg) > .seg-btn { min-height: 36px; }
 	.zora-input, .zora-select, .zora-cselect-search-input, .zora-dd-search-input, #maincontent input[type="text"], #maincontent input[type="password"], #maincontent input[type="number"], #maincontent input[type="search"], #maincontent textarea { font-size: 16px; }
 }
 
