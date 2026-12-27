@@ -67,7 +67,10 @@ function parseCfTrace(txt) {
 function L(zh, en) { return zi18n.isEn() ? en : zh; }
 function pad2(x) { return (x < 10 ? '0' : '') + x; }
 function ingressTagHtml(f) {
-	return (f && f.ingress_tag) ? ('<span class="zora-ingress-tag' + (f.ingress ? (' is-' + esc(f.ingress)) : '') + '">' + esc(f.ingress_tag) + '</span>') : '';
+	if (!f || !f.ingress_tag) return '';
+	var tag = String(f.ingress_tag);
+	var tip = L(tag + ' 隧道入口 · 方向按家庭宽带出口统计（访问家里影音/NAS 记为宽带上传）', tag + ' tunnel ingress · Directions reflect home WAN exit (LAN media/NAS counts as WAN upload)');
+	return '<span class="zora-ingress-tag' + (f.ingress ? (' is-' + esc(f.ingress)) : '') + '" title="' + esc(tip) + '">' + esc(tag) + '</span>';
 }
 function filterSchedTemplates(rules) { return Array.isArray(rules) ? rules.filter(function(r) { return r && (r.is_template || !r.mac); }) : []; }
 

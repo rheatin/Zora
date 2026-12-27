@@ -123,8 +123,14 @@ function buildLiveRatePillHtml(upBps, dnBps) {
 	'</span>';
 }
 
+function ingressTagTitle(tag) {
+	return Ltxt(tag + ' 隧道入口 · 方向按家庭宽带出口统计（访问家里影音/NAS 记为宽带上传）', tag + ' tunnel ingress · Directions reflect home WAN exit (LAN media/NAS counts as WAN upload)');
+}
+
 function ingressTagHtml(d) {
-	return (d && d.ingress_tag) ? ('<span class="zora-ingress-tag' + (d.ingress ? (' is-' + esc(d.ingress)) : '') + '">' + esc(d.ingress_tag) + '</span>') : '';
+	if (!d || !d.ingress_tag) return '';
+	var tag = String(d.ingress_tag);
+	return '<span class="zora-ingress-tag' + (d.ingress ? (' is-' + esc(d.ingress)) : '') + '" title="' + esc(ingressTagTitle(tag)) + '">' + esc(tag) + '</span>';
 }
 
 function setInspMetaWithRate(metaParts, upBps, dnBps, tipText) {
@@ -1843,13 +1849,14 @@ return view.extend({
 			if (tmp.firstElementChild && refs.badgeEl && refs.badgeEl.parentNode === refs.idWrap) { refs.idWrap.replaceChild(tmp.firstElementChild, refs.badgeEl); refs.badgeEl = refs.idWrap.firstElementChild; }
 		}
 		setTextIf(refs.nameEl, dispName);
-		var ingSig = (d.ingress || '') + '|' + (d.ingress_tag || '');
+		var ingSig = (d.ingress || '') + '|' + (d.ingress_tag || '') + '|' + zi18n.getLang();
 		if (refs.ingressSig !== ingSig) {
 			refs.ingressSig = ingSig;
 			if (refs.ingressEl && refs.ingressEl.parentNode === refs.nameRow) { refs.nameRow.removeChild(refs.ingressEl); refs.ingressEl = null; }
 			if (d.ingress_tag && refs.nameRow) {
 				var ingSpan = document.createElement('span');
 				ingSpan.className = 'zora-ingress-tag' + (d.ingress ? (' is-' + d.ingress) : '');
+				ingSpan.title = ingressTagTitle(String(d.ingress_tag));
 				ingSpan.textContent = d.ingress_tag;
 				refs.nameRow.appendChild(ingSpan);
 				refs.ingressEl = ingSpan;
@@ -3260,7 +3267,7 @@ return view.extend({
 				'<div class="switch-row"><div class="switch-info"><span class="switch-title">' + Ltxt('分流流量分布', 'Traffic Split') + '</span><span class="switch-desc mono">' + T('common.direct') + ' ' + fmtBytes(dev.direct) + ' · ' + T('common.proxy') + ' ' + fmtBytes(dev.proxy) + '</span></div><span class="badge-pill is-accent" id="zora-insp-conns">CT ' + dev.conns + '</span></div>' +
 				(dev.ip ? ('<section class="zora-df-wrap" id="zora-insp-liveflows" aria-label="' + esc(Ltxt('活跃连接', 'Active Connections')) + '"></section>') : '') +
 				'<section class="zora-dh-wrap" id="zora-insp-history" aria-label="' + esc(Ltxt('流量时光轴', 'Traffic Timeline')) + '"></section>' +
-				(!dev.mac && dev.ingress ? ('<div class="switch-row"><div class="switch-info"><span class="switch-title">' + Ltxt('隧道接入终端', 'Tunnel Ingress Peer') + ' ' + ingressTagHtml(dev) + '</span><span class="switch-desc">' + Ltxt('经由虚拟隧道接入（无局域网 MAC），不支持按 MAC 改名或断网', 'Connected via virtual tunnel (no LAN MAC); MAC alias and block controls do not apply') + '</span></div><button type="button" class="btn-ghost is-xs" id="zora-insp-tunnel-btn">' + Ltxt('隧道设置', 'Tunnel Settings') + '</button></div>') : '') +
+				(!dev.mac && dev.ingress ? ('<div class="switch-row"><div class="switch-info"><span class="switch-title">' + Ltxt('隧道接入终端', 'Tunnel Ingress Peer') + ' ' + ingressTagHtml(dev) + '</span><span class="switch-desc">' + Ltxt('经由 ' + esc(dev.ingress_tag || dev.ingress) + ' 隧道连入 · 方向按家庭宽带出口统计（访问家里内网影音/NAS 计为宽带上传）', 'Connected via ' + esc(dev.ingress_tag || dev.ingress) + ' tunnel · Directions reflect home WAN exit (LAN media/NAS counts as WAN upload)') + '</span></div><button type="button" class="btn-ghost is-xs" id="zora-insp-tunnel-btn">' + Ltxt('隧道设置', 'Tunnel Settings') + '</button></div>') : '') +
 				(dev.mac ? ('<div class="switch-row" style="flex-direction:column;align-items:stretch;gap:8px;"><span class="switch-title">' + Ltxt('设备备注名称', 'Client Alias') + '</span><div class="zora-inline-form"><input type="text" class="zora-input" id="zora-insp-rename-inp" value="' + esc(dev.rawHost || '') + '" placeholder="' + esc(dev.vendor ? (Ltxt('输入设备名称 (厂商: ', 'Client name (Vendor: ') + dev.vendor + ')') : Ltxt('输入设备名称，留空清除', 'Enter alias (blank to clear)')) + '"><button type="button" class="btn-tactile" id="zora-insp-rename-btn">' + Ltxt('改名', 'Rename') + '</button></div></div>') : '') +
 				(dev.ip ? (
 					'<div class="switch-row" id="zora-insp-limit-box" style="flex-direction:column;align-items:stretch;gap:12px;">' +
