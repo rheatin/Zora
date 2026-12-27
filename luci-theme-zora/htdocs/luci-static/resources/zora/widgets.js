@@ -24,7 +24,8 @@ var WP_SITE_MAP = {};
 WP_SITES.forEach(function(s) { WP_SITE_MAP[s.id] = s; });
 var WP_PROBE_TIMEOUT_MS = 4500;
 var WP_WARM_WINDOW_MS = 45000;
-var WP_SITE_HIST_MAX = 16;
+var WP_SITE_SLOTS = 12;
+var WP_SITE_HIST_MAX = WP_SITE_SLOTS;
 var WP_SITE_HEARTBEAT_MS = 30000;
 
 function wpCopy(text, label) {
@@ -102,7 +103,7 @@ var WP_MIN_ZOOM_SEC = 120;
 var WP_MAX_ZOOM_SEC = 365 * 86400;
 var WP_SCRUB_TTL_MS = 5 * 60 * 1000;
 var WP_SCRUB_FAIL_MS = 30000;
-var WP_SVG_W = 540, WP_SVG_H = 110, WP_PLOT_W = 530, WP_SCRUB_W = 540, WP_SCRUB_H = 22;
+var WP_SVG_W = 540, WP_SVG_H = 120, WP_PLOT_W = 530, WP_SCRUB_W = 540, WP_SCRUB_H = 22;
 var WP_SPAN_SEC = { '15m': 900, '1h': 3600, '6h': 21600, '24h': 86400, '7d': 7 * 86400, 'custom': 86400 };
 var WP_SPANS = ['15m', '1h', '6h', '24h', '7d'];
 
@@ -189,6 +190,19 @@ function wpNumOrNull(v) {
 	var n = Number(v);
 	return (isFinite(n) && n >= 0) ? n : null;
 }
+function niceMsCeil(val, minVal) {
+	var floor = Math.max(1, Number(minVal) || 10);
+	var v = Number(val);
+	if (!isFinite(v) || v <= floor) return floor;
+	var exp = Math.pow(10, Math.floor(Math.log(v) / Math.LN10));
+	var norm = v / exp;
+	var steps = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10], mult = 10;
+	for (var i = 0; i < steps.length; i++) {
+		if (norm <= steps[i] + 1e-9) { mult = steps[i]; break; }
+	}
+	var res = Math.round(mult * exp);
+	return res < floor ? floor : res;
+}
 function wpFallbackMonotone(xs, ys, baseY, minY, maxY) {
 	var n = xs.length;
 	if (!n) return { stroke: '', area: '' };
@@ -201,7 +215,7 @@ function wpFallbackMonotone(xs, ys, baseY, minY, maxY) {
 		area: 'M' + xs[0].toFixed(2) + ',' + bS + ' L' + xs[0].toFixed(2) + ',' + y0 + (n > 1 ? (' ' + segs.slice(1).join(' ')) : '') + ' L' + xs[n - 1].toFixed(2) + ',' + bS + ' Z'
 	};
 }
-function wpBuildSparseSpline(pts, getY, monotoneFn, plotW, minY, maxY) {
+function wpBuildSparseSpline(pts, getY, monotoneFn, plotW, baseY, minY, maxY) {
 	var runs = [], curX = [], curY = [], totalValid = 0, i;
 	for (i = 0; i < pts.length; i++) {
 		var y = getY(pts[i]);
@@ -211,7 +225,7 @@ function wpBuildSparseSpline(pts, getY, monotoneFn, plotW, minY, maxY) {
 	if (curX.length) runs.push({ xs: curX, ys: curY });
 	if (!totalValid) return { stroke: '', area: '', count: 0 };
 	if (totalValid === 1) {
-		var sy = Math.max(minY, Math.min(maxY, runs[0].ys[0])).toFixed(2), bS = maxY.toFixed(2);
+		var sy = Math.max(minY, Math.min(maxY, runs[0].ys[0])).toFixed(2), bS = baseY.toFixed(2);
 		return {
 			stroke: 'M0,' + sy + ' L' + plotW + ',' + sy,
 			area: 'M0,' + bS + ' L0,' + sy + ' L' + plotW + ',' + sy + ' L' + plotW + ',' + bS + ' Z',
@@ -222,7 +236,7 @@ function wpBuildSparseSpline(pts, getY, monotoneFn, plotW, minY, maxY) {
 	for (i = 0; i < runs.length; i++) {
 		var r = runs[i];
 		if (r.xs.length >= 2) {
-			var p = monotoneFn(r.xs, r.ys, maxY, minY, maxY);
+			var p = monotoneFn(r.xs, r.ys, baseY, minY, maxY);
 			if (p && p.stroke) strokes.push(p.stroke);
 			if (p && p.area) areas.push(p.area);
 		} else {
@@ -575,19 +589,25 @@ return baseclass.extend({
 		var cls = wpSiteStateCls(st);
 		var name = en ? site.en : site.zh;
 		var valTxt = st.state === 'ok' ? (Math.round(st.ms) + 'ms') : (st.state === 'err' ? (en ? 'Fail' : '超时') : '--');
-		var ticksHtml;
-		if (!hist.length) {
-			ticksHtml = '<span class="zora-wp-tick is-pending" aria-hidden="true"></span>';
-		} else {
-			ticksHtml = hist.map(function(h) {
+		var slots = [];
+		for (var i = 0; i < WP_SITE_SLOTS; i++) {
+			if (i < hist.length) {
+				var h = hist[i];
 				var tCls = wpTickGradeCls(h.ok, h.ms);
 				var tVal = (h.ok && h.ms != null) ? (Math.round(h.ms) + 'ms') : (en ? 'Timeout' : '超时');
-				return '<span class="zora-wp-tick ' + tCls + '" data-tip="' + esc(fmtClockHMS(h.ts) + ' · ' + tVal) + '"></span>';
-			}).join('');
+				slots.push('<span class="zora-wp-tick ' + tCls + '" data-tip="' + esc(fmtClockHMS(h.ts) + ' · ' + tVal) + '"></span>');
+			} else if (i === 0 && !hist.length && (st.state === 'idle' || st.state === 'probing')) {
+				slots.push('<span class="zora-wp-tick is-pending" aria-hidden="true"></span>');
+			} else {
+				slots.push('<span class="zora-wp-tick is-empty" aria-hidden="true"></span>');
+			}
 		}
-		return '<span class="zora-wp-site-name">' + esc(name) + '</span>' +
-			'<span class="zora-wp-ticks">' + ticksHtml + '</span>' +
-			'<span class="zora-wp-site-ms mono tabular ' + cls + '">' + esc(valTxt) + '</span>';
+		return '<span class="zora-wp-site-top">' +
+			'<span class="zora-wp-site-left">' + zicons.appBadgeHTML(site.icon, '', 14, 'zora-wp-site-ico is-micro') +
+				'<span class="zora-wp-site-name">' + esc(name) + '</span></span>' +
+			'<span class="zora-wp-site-ms mono tabular ' + cls + '">' + esc(valTxt) + '</span>' +
+		'</span>' +
+		'<span class="zora-wp-ticks">' + slots.join('') + '</span>';
 	},
 
 	siteTileTip: function(site, en) {
@@ -1280,9 +1300,9 @@ return baseclass.extend({
 				var jitTip = (en ? 'Jitter ' : '抖动 ') + jitValStr + ' · ' + (en ? 'Peak ' : '峰抖 ') + peakJitterStr + (cnStats ? (' · P95 ' + fmtMsNum(cnStats.p95) + 'ms') : '');
 				var lossTip = (en ? 'Packet Loss ' : '丢包率 ') + lossValStr + (d.qosmate ? (' · QoS 1:11 ' + Number(latest.q11_drops || 0) + (en ? ' drops' : ' 次丢包')) : '');
 
+				if (proxyActive) readoutParts.push(mkDotMetric('var(--proxy-down)', en ? 'Proxy' : '代理', prxValStr, prxTip));
 				readoutParts.push(mkDotMetric('var(--direct-down)', en ? 'WAN' : '宽带', cnValStr, cnTip));
 				readoutParts.push(mkDotMetric('var(--ok)', 'DNS', dnsValStr, dnsTip));
-				if (proxyActive) readoutParts.push(mkDotMetric('var(--proxy-down)', en ? 'Proxy' : '代理', prxValStr, prxTip));
 				readoutParts.push('<span class="zora-wp-sep" aria-hidden="true">·</span>');
 				readoutParts.push(mkStatMetric(en ? 'Jit' : '抖动', jitValStr, jitTip));
 				readoutParts.push(mkStatMetric(en ? 'Loss' : '丢包', lossValStr, lossTip, lossNum > 0 ? 'is-loss' : ''));
@@ -1332,11 +1352,11 @@ return baseclass.extend({
 					? (en ? (sLossCnt + ' loss · ' + sDrops + ' QoS drops · ' + sCount + ' pts') : (sLossCnt + ' 次丢包 · ' + sDrops + ' 队列丢 · ' + sCount + ' 样本'))
 					: (en ? (sLossCnt + ' loss · ' + sCount + ' pts') : (sLossCnt + ' 次丢包 · ' + sCount + ' 样本'));
 
+				if (proxyActive) readoutParts.push(mkDotMetric('var(--proxy-down)', en ? 'Proxy' : '代理', hPrxAvgStr, hPrxTip));
 				readoutParts.push(mkDotMetric('var(--direct-down)', en ? 'Avg' : '均值', hCnAvgStr, hCnTip));
 				readoutParts.push(mkStatMetric('P95', hCnP95Str, hCnTip));
 				readoutParts.push(mkStatMetric(en ? 'Max' : '峰', hCnMaxStr, hCnTip));
 				readoutParts.push(mkDotMetric('var(--ok)', 'DNS', hDnsAvgStr, hDnsTip));
-				if (proxyActive) readoutParts.push(mkDotMetric('var(--proxy-down)', en ? 'Proxy' : '代理', hPrxAvgStr, hPrxTip));
 				readoutParts.push(mkStatMetric(en ? 'Loss' : '丢包', hLossStr, hLossTip, (sLossPct > 0 || sLossCnt > 0) ? 'is-loss' : ''));
 			}
 
@@ -1368,6 +1388,9 @@ return baseclass.extend({
 		var en = zi18n.isEn();
 		var tsStr = fmtWpHoverTime(pt.ts, this._wpResolution, this._isWpLive());
 		var parts = ['<span class="zlc-d-badge is-scrub mono tabular">' + esc(tsStr) + '</span>'];
+		if (this._wpProxyActive && pt.proxy_ms != null) {
+			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--proxy-down)"></span><span>' + esc(en ? 'Proxy' : '代理') + '</span><strong>' + fmtMsNum(pt.proxy_ms) + 'ms</strong></span>');
+		}
 		if (pt.cn_ms != null) {
 			var showPeak = (!this._isWpLive() && pt.cn_max != null && pt.cn_max > pt.cn_ms + 0.5);
 			var peakHtml = showPeak ? (' <span class="zora-muted-note">(' + (en ? 'max ' : '峰 ') + fmtMsNum(pt.cn_max) + ')</span>') : '';
@@ -1377,9 +1400,6 @@ return baseclass.extend({
 		}
 		if (pt.dns_ms != null) {
 			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--ok)"></span><span>DNS</span><strong>' + fmtMsNum(pt.dns_ms) + 'ms</strong></span>');
-		}
-		if (this._wpProxyActive && pt.proxy_ms != null) {
-			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--proxy-down)"></span><span>' + esc(en ? 'Proxy' : '代理') + '</span><strong>' + fmtMsNum(pt.proxy_ms) + 'ms</strong></span>');
 		}
 		if (pt.cn_loss === 1 || pt.loss > 0 || pt.loss_cnt > 0) {
 			var lossTxt = (this._isWpLive() && pt.cn_loss === 1)
@@ -1576,12 +1596,13 @@ return baseclass.extend({
 			return '<div class="zora-wp-chart-wrap zora-wan-chart-box">' +
 				'<div class="zora-wp-chart-head"><div class="zora-wp-readout tabular" id="zora-wp-readout">' + defaultLegend + '</div>' + rangesHtml + '</div>' +
 				zoombarHtml +
-				emptyBox(esc(emptyTxt), 'margin-top:4px;') +
+				emptyBox(esc(emptyTxt), 'flex:1;display:flex;align-items:center;justify-content:center;') +
 				scrubberHtml + '</div>';
 		}
 
-		var W = WP_SVG_W, H = WP_SVG_H, PLOT_W = WP_PLOT_W, MIN_Y = 8, MAX_Y = H - 8, n = rawSeries.length;
-		var validCn = [], maxAll = 20, minAll = Infinity, i;
+		var W = WP_SVG_W, H = WP_SVG_H, PLOT_W = WP_PLOT_W;
+		var TOP_MIN_Y = 6, MID_Y = 60, BOT_MAX_Y = H - 6, n = rawSeries.length;
+		var maxPrx = 0, maxBot = 0, i;
 		var norm = new Array(n), hasTimeX = (winEnd > winStart);
 		for (i = 0; i < n; i++) {
 			var s = rawSeries[i] || {};
@@ -1597,37 +1618,42 @@ return baseclass.extend({
 				? (cnLossFlag ? 100 : (wpNumOrNull(s.loss_pct != null ? s.loss_pct : s.loss) || 0))
 				: (wpNumOrNull(s.loss_pct != null ? s.loss_pct : s.loss) || 0);
 			var dropsVal = wpNumOrNull(s.drops != null ? s.drops : s.q11_drops) || 0;
-			if (cnVal != null) { validCn.push(cnVal); if (cnVal > maxAll) maxAll = cnVal; if (cnVal < minAll) minAll = cnVal; }
-			if (dnsVal != null) { if (dnsVal > maxAll) maxAll = dnsVal; if (dnsVal < minAll) minAll = dnsVal; }
-			if (prxVal != null) { if (prxVal > maxAll) maxAll = prxVal; if (prxVal < minAll) minAll = prxVal; }
+			if (cnVal != null && cnVal > maxBot) maxBot = cnVal;
+			if (dnsVal != null && dnsVal > maxBot) maxBot = dnsVal;
+			if (prxVal != null && prxVal > maxPrx) maxPrx = prxVal;
 			norm[i] = { ts: ts, cn_ms: cnVal, cn_max: cnMax, dns_ms: dnsVal, proxy_ms: prxVal, cn_loss: cnLossFlag, loss: lossVal, loss_cnt: lossCnt, drops: dropsVal };
 		}
 
-		var yMin = 0, yMax = Math.ceil(maxAll * 1.15);
-		if (validCn.length >= 2 && isFinite(minAll) && minAll > 15 && (maxAll - minAll) < maxAll * 0.4) {
-			yMin = Math.max(0, Math.floor(minAll * 0.72));
-			yMax = Math.ceil(maxAll * 1.18);
-		}
-		if (yMax <= yMin) yMax = yMin + 10;
-		var yMid = Math.round((yMin + yMax) / 2), ySpan = Math.max(1, yMax - yMin);
+		var topMax = niceMsCeil(maxPrx * 1.18, 50);
+		var botMax = niceMsCeil(maxBot * 1.25, 10);
 		var xOf = function(idx, ptTs) {
 			if (hasTimeX && ptTs > 0) return Math.max(0, Math.min(1, (ptTs - winStart) / winSec)) * PLOT_W;
 			return n <= 1 ? (PLOT_W * 0.5) : ((idx / (n - 1)) * PLOT_W);
 		};
-		var yOf = function(ms) {
-			var t = Math.max(0, Math.min(1, (Number(ms) - yMin) / ySpan));
-			return MAX_Y - t * (MAX_Y - MIN_Y);
+		var yOfPrx = function(ms) {
+			var t = Math.max(0, Math.min(1, Number(ms) / topMax));
+			return MID_Y - t * (MID_Y - TOP_MIN_Y);
+		};
+		var yOfBot = function(ms) {
+			var t = Math.max(0, Math.min(1, Number(ms) / botMax));
+			return MID_Y + t * (BOT_MAX_Y - MID_Y);
+		};
+		var yOfSingle = function(ms) {
+			var t = Math.max(0, Math.min(1, Number(ms) / botMax));
+			return BOT_MAX_Y - t * (BOT_MAX_Y - TOP_MIN_Y);
 		};
 
-		var pts = new Array(n), lossLines = [], lastCnX = null, lastCnY = null;
+		var pts = new Array(n), lossLines = [], lastCnX = null, lastCnY = null, lastPrxX = null, lastPrxY = null;
+		var lossY1 = proxyActive ? MID_Y : TOP_MIN_Y;
 		for (i = 0; i < n; i++) {
 			var r = norm[i], x = xOf(i, r.ts);
-			var yCn = r.cn_ms != null ? yOf(r.cn_ms) : null;
-			var yDns = r.dns_ms != null ? yOf(r.dns_ms) : null;
-			var yPrx = r.proxy_ms != null ? yOf(r.proxy_ms) : null;
+			var yCn = r.cn_ms != null ? (proxyActive ? yOfBot(r.cn_ms) : yOfSingle(r.cn_ms)) : null;
+			var yDns = r.dns_ms != null ? (proxyActive ? yOfBot(r.dns_ms) : yOfSingle(r.dns_ms)) : null;
+			var yPrx = (proxyActive && r.proxy_ms != null) ? yOfPrx(r.proxy_ms) : null;
 			if (yCn != null) { lastCnX = x; lastCnY = yCn; }
+			if (yPrx != null) { lastPrxX = x; lastPrxY = yPrx; }
 			if (r.cn_loss === 1 || r.loss > 0 || r.loss_cnt > 0) {
-				lossLines.push('<line x1="' + x.toFixed(2) + '" y1="' + MIN_Y + '" x2="' + x.toFixed(2) + '" y2="' + MAX_Y + '" stroke="var(--danger)" stroke-width="1.8" vector-effect="non-scaling-stroke" opacity="0.78"/>');
+				lossLines.push('<line x1="' + x.toFixed(2) + '" y1="' + lossY1 + '" x2="' + x.toFixed(2) + '" y2="' + BOT_MAX_Y + '" stroke="var(--danger)" stroke-width="1.8" vector-effect="non-scaling-stroke" opacity="0.78"/>');
 			}
 			pts[i] = {
 				idx: i, x: x, yCn: yCn, yDns: yDns, yPrx: yPrx, ts: r.ts,
@@ -1638,22 +1664,44 @@ return baseclass.extend({
 		this._wpChartPts = pts;
 
 		var monotoneFn = (zlc && typeof zlc.buildMonotonePaths === 'function') ? zlc.buildMonotonePaths : wpFallbackMonotone;
-		var cnPath = wpBuildSparseSpline(pts, function(p) { return p.yCn; }, monotoneFn, PLOT_W, MIN_Y, MAX_Y);
-		var dnsPath = wpBuildSparseSpline(pts, function(p) { return p.yDns; }, monotoneFn, PLOT_W, MIN_Y, MAX_Y);
-		var prxPath = proxyActive ? wpBuildSparseSpline(pts, function(p) { return p.yPrx; }, monotoneFn, PLOT_W, MIN_Y, MAX_Y) : { stroke: '', area: '', count: 0 };
+		var prxPath = proxyActive
+			? wpBuildSparseSpline(pts, function(p) { return p.yPrx; }, monotoneFn, PLOT_W, MID_Y, TOP_MIN_Y, MID_Y)
+			: { stroke: '', area: '', count: 0 };
+		var cnPath = proxyActive
+			? wpBuildSparseSpline(pts, function(p) { return p.yCn; }, monotoneFn, PLOT_W, MID_Y, MID_Y, BOT_MAX_Y)
+			: wpBuildSparseSpline(pts, function(p) { return p.yCn; }, monotoneFn, PLOT_W, BOT_MAX_Y, TOP_MIN_Y, BOT_MAX_Y);
+		var dnsPath = proxyActive
+			? wpBuildSparseSpline(pts, function(p) { return p.yDns; }, monotoneFn, PLOT_W, MID_Y, MID_Y, BOT_MAX_Y)
+			: wpBuildSparseSpline(pts, function(p) { return p.yDns; }, monotoneFn, PLOT_W, BOT_MAX_Y, TOP_MIN_Y, BOT_MAX_Y);
 
-		var rangeCnAvg = null;
-		if (opts.cnAvg != null && isFinite(Number(opts.cnAvg))) rangeCnAvg = Number(opts.cnAvg);
-		else if (validCn.length >= 2) { var st = computeSeriesStats(validCn); if (st) rangeCnAvg = st.avg; }
+		var liveDotsHtml = '';
+		if (isLive && proxyActive && lastPrxX !== null && lastPrxY !== null) {
+			liveDotsHtml += '<span class="zora-wan-live-dot is-prx" style="left:' + Math.max(1.5, Math.min(99.5, (lastPrxX / W) * 100)).toFixed(2) + '%;top:' + Math.max(4, Math.min(96, (lastPrxY / H) * 100)).toFixed(2) + '%;" aria-hidden="true"></span>';
+		}
+		if (isLive && lastCnX !== null && lastCnY !== null) {
+			liveDotsHtml += '<span class="zora-wan-live-dot' + ((pts[n - 1] && (pts[n - 1].cn_loss === 1 || pts[n - 1].cn_ms == null)) ? ' is-loss' : '') + '" style="left:' + Math.max(1.5, Math.min(99.5, (lastCnX / W) * 100)).toFixed(2) + '%;top:' + Math.max(4, Math.min(96, (lastCnY / H) * 100)).toFixed(2) + '%;" aria-hidden="true"></span>';
+		}
 
-		var avgGuideHtml = (rangeCnAvg != null && validCn.length >= 2)
-			? '<line x1="0" y1="' + yOf(rangeCnAvg).toFixed(2) + '" x2="' + W + '" y2="' + yOf(rangeCnAvg).toFixed(2) + '" stroke="rgba(var(--accent-rgb), 0.25)" stroke-width="1.1" stroke-dasharray="4 3" vector-effect="non-scaling-stroke"><title>' + esc(zi18n.t('wp.avg_guide', { val: fmtMsNum(rangeCnAvg) })) + '</title></line>' : '';
-		var liveDotHtml = (isLive && lastCnX !== null && lastCnY !== null)
-			? '<span class="zora-wan-live-dot' + ((pts[n - 1] && (pts[n - 1].cn_loss === 1 || pts[n - 1].cn_ms == null)) ? ' is-loss' : '') + '" style="left:' + Math.max(1.5, Math.min(99.5, (lastCnX / W) * 100)).toFixed(2) + '%;top:' + Math.max(4, Math.min(96, (lastCnY / H) * 100)).toFixed(2) + '%;" aria-hidden="true"></span>' : '';
-
-		var hGrid = [30, 55, 80].map(function(gy) {
-			return '<line x1="0" y1="' + gy + '" x2="' + W + '" y2="' + gy + '" stroke="var(--hairline)" stroke-width="1" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>';
-		}).join('');
+		var hGrid, defsHtml, yaxisHtml;
+		if (proxyActive) {
+			hGrid = '<line x1="0" y1="33" x2="' + W + '" y2="33" stroke="var(--hairline)" stroke-width="1" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>' +
+				'<line x1="0" y1="' + MID_Y + '" x2="' + W + '" y2="' + MID_Y + '" stroke="var(--hairline-strong)" stroke-width="1" vector-effect="non-scaling-stroke"/>' +
+				'<line x1="0" y1="87" x2="' + W + '" y2="87" stroke="var(--hairline)" stroke-width="1" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>';
+			defsHtml = '<defs>' +
+				'<linearGradient id="zoraWpPrxGrad" gradientUnits="userSpaceOnUse" x1="0" y1="' + TOP_MIN_Y + '" x2="0" y2="' + MID_Y + '"><stop offset="0%" stop-color="var(--proxy-down)" stop-opacity="0.22"/><stop offset="100%" stop-color="var(--proxy-down)" stop-opacity="0.02"/></linearGradient>' +
+				'<linearGradient id="zoraWpCnGrad" gradientUnits="userSpaceOnUse" x1="0" y1="' + BOT_MAX_Y + '" x2="0" y2="' + MID_Y + '"><stop offset="0%" stop-color="var(--direct-down)" stop-opacity="0.22"/><stop offset="100%" stop-color="var(--direct-down)" stop-opacity="0.02"/></linearGradient>' +
+			'</defs>';
+			yaxisHtml = '<span class="is-prx">' + topMax + 'ms</span><span class="is-zero">0ms</span><span class="is-cn">' + botMax + 'ms</span>';
+		} else {
+			hGrid = [33, 60, 87].map(function(gy) {
+				return '<line x1="0" y1="' + gy + '" x2="' + W + '" y2="' + gy + '" stroke="var(--hairline)" stroke-width="1" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>';
+			}).join('') +
+				'<line x1="0" y1="' + BOT_MAX_Y + '" x2="' + W + '" y2="' + BOT_MAX_Y + '" stroke="var(--hairline-strong)" stroke-width="1" vector-effect="non-scaling-stroke"/>';
+			defsHtml = '<defs>' +
+				'<linearGradient id="zoraWpCnGrad" gradientUnits="userSpaceOnUse" x1="0" y1="' + TOP_MIN_Y + '" x2="0" y2="' + BOT_MAX_Y + '"><stop offset="0%" stop-color="var(--direct-down)" stop-opacity="0.22"/><stop offset="100%" stop-color="var(--direct-down)" stop-opacity="0.02"/></linearGradient>' +
+			'</defs>';
+			yaxisHtml = '<span class="is-cn">' + botMax + 'ms</span><span>' + Math.round(botMax * 0.5) + 'ms</span><span class="is-zero">0ms</span>';
+		}
 		var vGrid = [135, 270, 405].map(function(gx) {
 			return '<line x1="' + gx + '" y1="0" x2="' + gx + '" y2="' + H + '" stroke="var(--hairline)" stroke-width="1" vector-effect="non-scaling-stroke" opacity="0.5"/>';
 		}).join('');
@@ -1665,28 +1713,29 @@ return baseclass.extend({
 		return '<div class="zora-wp-chart-wrap zora-wan-chart-box">' +
 			'<div class="zora-wp-chart-head"><div class="zora-wp-readout tabular" id="zora-wp-readout">' + defaultLegend + '</div>' + rangesHtml + '</div>' +
 			zoombarHtml +
-			'<div class="zora-wp-plot"><div class="zora-wp-yaxis mono tabular"><span>' + yMax + 'ms</span><span>' + yMid + 'ms</span><span>' + yMin + 'ms</span></div>' +
-			'<div class="zora-wp-svg-box"><div class="zora-wp-svg-stage zora-wp-stage" title="' + esc(en ? 'Drag to brush-zoom · Ctrl/Cmd+Wheel zoom · Double-click live' : '拖拽框选放大 · Ctrl/Cmd+滚轮缩放 · 双击返回实时') + '"><svg class="zora-wp-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-hidden="true">' +
-				'<defs>' +
-					'<linearGradient id="zoraWpCnGrad" gradientUnits="userSpaceOnUse" x1="0" y1="' + MIN_Y + '" x2="0" y2="' + MAX_Y + '"><stop offset="0%" stop-color="var(--direct-down)" stop-opacity="0.22"/><stop offset="100%" stop-color="var(--direct-down)" stop-opacity="0.01"/></linearGradient>' +
-					'<linearGradient id="zoraWpDnsGrad" gradientUnits="userSpaceOnUse" x1="0" y1="' + MIN_Y + '" x2="0" y2="' + MAX_Y + '"><stop offset="0%" stop-color="var(--ok)" stop-opacity="0.10"/><stop offset="100%" stop-color="var(--ok)" stop-opacity="0"/></linearGradient>' +
-				'</defs>' +
-				hGrid + vGrid + avgGuideHtml +
-				(dnsPath.area ? '<path d="' + dnsPath.area + '" fill="url(#zoraWpDnsGrad)"/>' : '') +
-				(cnPath.area ? '<path d="' + cnPath.area + '" fill="url(#zoraWpCnGrad)"/>' : '') +
-				lossLines.join('') +
-				(dnsPath.stroke ? '<path d="' + dnsPath.stroke + '" fill="none" stroke="var(--ok)" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
-				(prxPath.stroke ? '<path d="' + prxPath.stroke + '" fill="none" stroke="var(--proxy-down)" stroke-width="1.45" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
-				(cnPath.stroke ? '<path d="' + cnPath.stroke + '" fill="none" stroke="var(--direct-down)" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
-				'<line class="zora-wp-hover-line" id="zora-wp-hover-line" x1="0" y1="0" x2="0" y2="' + H + '" stroke="var(--ink-secondary)" stroke-width="1.2" stroke-dasharray="3 2" vector-effect="non-scaling-stroke"/>' +
-			'</svg>' + liveDotHtml +
-				'<div class="zora-wp-brush" id="zora-wp-brush" hidden></div>' +
-				'<span class="zora-wp-hover-dot is-cn" id="zora-wp-dot-cn" style="left:0;top:0;" aria-hidden="true"></span>' +
-				'<span class="zora-wp-hover-dot is-dns" id="zora-wp-dot-dns" style="left:0;top:0;" aria-hidden="true"></span>' +
-				'<span class="zora-wp-hover-dot is-prx" id="zora-wp-dot-prx" style="left:0;top:0;" aria-hidden="true"></span>' +
-			'</div><div class="zora-wp-xaxis mono tabular">' +
+			'<div class="zora-wp-plot-row">' +
+				'<div class="zora-wp-yaxis mono tabular">' + yaxisHtml + '</div>' +
+				'<div class="zora-wp-stage zora-wp-svg-stage" title="' + esc(en ? 'Drag to brush-zoom · Ctrl/Cmd+Wheel zoom · Double-click live' : '拖拽框选放大 · Ctrl/Cmd+滚轮缩放 · 双击返回实时') + '">' +
+					'<svg class="zora-wp-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-hidden="true">' +
+						defsHtml +
+						hGrid + vGrid +
+						(prxPath.area ? '<path d="' + prxPath.area + '" fill="url(#zoraWpPrxGrad)"/>' : '') +
+						(cnPath.area ? '<path d="' + cnPath.area + '" fill="url(#zoraWpCnGrad)"/>' : '') +
+						lossLines.join('') +
+						(prxPath.stroke ? '<path d="' + prxPath.stroke + '" fill="none" stroke="var(--proxy-down)" stroke-width="1.75" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
+						(dnsPath.stroke ? '<path d="' + dnsPath.stroke + '" fill="none" stroke="var(--ok)" stroke-width="1.45" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
+						(cnPath.stroke ? '<path d="' + cnPath.stroke + '" fill="none" stroke="var(--direct-down)" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
+						'<line class="zora-wp-hover-line" id="zora-wp-hover-line" x1="0" y1="0" x2="0" y2="' + H + '" stroke="var(--ink-secondary)" stroke-width="1.2" stroke-dasharray="3 2" vector-effect="non-scaling-stroke"/>' +
+					'</svg>' + liveDotsHtml +
+					'<div class="zora-wp-brush" id="zora-wp-brush" hidden></div>' +
+					'<span class="zora-wp-hover-dot is-cn" id="zora-wp-dot-cn" style="left:0;top:0;" aria-hidden="true"></span>' +
+					'<span class="zora-wp-hover-dot is-dns" id="zora-wp-dot-dns" style="left:0;top:0;" aria-hidden="true"></span>' +
+					'<span class="zora-wp-hover-dot is-prx" id="zora-wp-dot-prx" style="left:0;top:0;" aria-hidden="true"></span>' +
+				'</div>' +
+			'</div>' +
+			'<div class="zora-wp-xaxis mono tabular">' +
 				'<span>' + esc(axisStart) + '</span><span>' + esc(axisMid) + '</span><span>' + esc(axisEnd) + '</span>' +
-			'</div></div></div>' +
+			'</div>' +
 			scrubberHtml + '</div>';
 	},
 
