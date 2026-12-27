@@ -5872,6 +5872,243 @@ do
 	end)
 end
 
+-- ---------- 35. Multi-VLAN / Multi-Subnet LAN Support ----------
+do
+	local utilm = require "zora.util"
+
+	-- 35a. zora.util + zora.net Multi-LAN Discovery
+	check("util.netmask_to_plen converts /24, /22, /25, /16 and rejects non-contiguous masks",
+		utilm.netmask_to_plen("255.255.255.0") == 24
+		and utilm.netmask_to_plen("255.255.252.0") == 22
+		and utilm.netmask_to_plen("255.255.255.128") == 25
+		and utilm.netmask_to_plen("255.255.0.0") == 16
+		and utilm.netmask_to_plen("255.0.255.0") == nil)
+
+	local excl_ok = true
+	for _, d in ipairs({ "lo", "pppoe-wan", "wg0", "tailscale0", "zt0", "docker0", "veth123", "dae0", "ifb-pppoe-wan" }) do
+		if not netm.is_excluded_lan_dev(d) then excl_ok = false end
+	end
+	local allow_ok = true
+	for _, d in ipairs({ "br-lan", "br-lan.10", "br-iot", "br-guest", "eth2.20" }) do
+		if netm.is_excluded_lan_dev(d) then allow_ok = false end
+	end
+	check("net.is_excluded_lan_dev rejects non-LAN/virtual devs and allows LAN/VLAN bridges",
+		excl_ok and allow_ok)
+
+	local topo_ts = 1700000000
+	local multi_topo = netm.build_lan_topology({
+		{ dev = "br-lan",    ip = "192.168.1.5",    plen = 24 },
+		{ dev = "br-lan.10", ip = "10.10.0.1",      plen = 22 },
+		{ dev = "br-iot",    ip = "192.168.50.129", plen = 25 },
+	}, { ts = topo_ts })
+
+	check("net.is_lan_client_ip matches all 3 subnets (/24, /22, /25) and rejects out-of-range, router IPs & public IPs",
+		netm.is_lan_client_ip("192.168.1.50", multi_topo) == true
+		and netm.is_lan_client_ip("10.10.3.200", multi_topo) == true
+		and netm.is_lan_client_ip("192.168.50.200", multi_topo) == true
+		and netm.is_lan_client_ip("192.168.50.10", multi_topo) == false
+		and netm.is_lan_client_ip("192.168.1.5", multi_topo) == false
+		and netm.is_lan_client_ip("10.10.0.1", multi_topo) == false
+		and netm.is_lan_client_ip("192.168.50.129", multi_topo) == false
+		and netm.is_lan_client_ip("8.8.8.8", multi_topo) == false)
+
+	local lpm_topo = netm.build_lan_topology({
+		{ dev = "br-lan.10",  ip = "10.10.0.1", plen = 22 },
+		{ dev = "br-lan.103", ip = "10.10.3.1", plen = 24 },
+	}, { ts = topo_ts })
+	check("net.dev_for_ip resolves exact LAN device across VLANs including longest-prefix match",
+		netm.dev_for_ip("192.168.1.50", multi_topo) == "br-lan"
+		and netm.dev_for_ip("10.10.3.200", multi_topo) == "br-lan.10"
+		and netm.dev_for_ip("192.168.50.200", multi_topo) == "br-iot"
+		and netm.dev_for_ip("192.168.50.10", multi_topo) == nil
+		and netm.dev_for_ip("10.10.3.200", lpm_topo) == "br-lan.103"
+		and netm.dev_for_ip("10.10.1.200", lpm_topo) == "br-lan.10")
+
+	local cidrs = netm.lan_cidrs(multi_topo)
+	check("net.lan_cidrs returns canonical multi-VLAN CIDRs in order",
+		type(cidrs) == "table" and #cidrs == 3
+		and cidrs[1] == "192.168.1.0/24"
+		and cidrs[2] == "10.10.0.0/22"
+		and cidrs[3] == "192.168.50.128/25")
+
+	-- 35b. zora.traffic Multi-VLAN accounting & limit nft generation
+	with_tmpdir(function(dir)
+		netm.setup({ lan_topology = multi_topo, lan_cache = false })
+		local ok_35b, err_35b = pcall(function()
+			local t0 = mk_ts(2026, 8, 1, 12, 0, 0)
+			local ct_file = dir .. "/nf_conntrack"
+			local lim_nft = dir .. "/92-zora-limit.nft"
+			jsonm.save(dir .. "/limits.json", { rules = {} })
+			local function write_ct(lan_u, lan_d, v22_u, v22_d, iot_u, iot_d, r1_u, r2_u, r3_u, iv_u, iv_d)
+				write_all(ct_file, table.concat({
+					string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.50 dst=1.1.1.1 sport=51001 dport=443 packets=10 bytes=%d src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51001 packets=20 bytes=%d [ASSURED] mark=0 use=2", lan_u, lan_d),
+					string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=10.10.3.200 dst=8.8.8.8 sport=51002 dport=443 packets=10 bytes=%d src=8.8.8.8 dst=203.0.113.1 sport=443 dport=51002 packets=20 bytes=%d [ASSURED] mark=0 use=2", v22_u, v22_d),
+					string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.50.200 dst=9.9.9.9 sport=51003 dport=443 packets=10 bytes=%d src=9.9.9.9 dst=203.0.113.1 sport=443 dport=51003 packets=20 bytes=%d [ASSURED] mark=0 use=2", iot_u, iot_d),
+					-- All 3 router gateway IPs must be excluded
+					string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.5 dst=1.1.1.1 sport=52001 dport=443 packets=10 bytes=%d src=1.1.1.1 dst=203.0.113.1 sport=443 dport=52001 packets=10 bytes=%d [ASSURED] mark=0 use=2", r1_u, r1_u),
+					string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=10.10.0.1 dst=1.1.1.1 sport=52002 dport=443 packets=10 bytes=%d src=1.1.1.1 dst=203.0.113.1 sport=443 dport=52002 packets=10 bytes=%d [ASSURED] mark=0 use=2", r2_u, r2_u),
+					string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.50.129 dst=1.1.1.1 sport=52003 dport=443 packets=10 bytes=%d src=1.1.1.1 dst=203.0.113.1 sport=443 dport=52003 packets=10 bytes=%d [ASSURED] mark=0 use=2", r3_u, r3_u),
+					-- Inter-VLAN LAN-to-LAN traffic must be ignored
+					string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.50 dst=10.10.3.200 sport=53001 dport=8080 packets=10 bytes=%d src=10.10.3.200 dst=192.168.1.50 sport=8080 dport=53001 packets=10 bytes=%d [ASSURED] mark=0 use=2", iv_u, iv_d),
+				}, "\n") .. "\n")
+			end
+
+			trm.setup(make_mock_deps(dir, {
+				lan_topology = multi_topo,
+				NF_CONNTRACK = ct_file,
+				LIMIT_NFT = lim_nft,
+				wan_bytes_fn = function() return 0, 0 end,
+				now_fn = function() return t0 + 10 end,
+				-- Even with match_ingress active, VLAN clients must stay LAN (ingress == "")
+				match_ingress = function(ip)
+					if ip == "10.10.3.200" or ip == "192.168.50.200" then
+						return { ingress = "wg", tag = "WG", name = "MisclassifiedTunnel", online = true }
+					end
+					return nil
+				end,
+			}))
+
+			write_ct(1000, 2000, 1000, 3000, 500, 1500, 100, 100, 100, 1000, 1000)
+			trm.poll(t0, {
+				tcp = {
+					{ id = "mv-hk-1", network = "tcp", src = "10.10.3.200:54001", dst = "93.184.216.34:443", domain = "vlan.example", outbound = "Proxy", upload_bytes = 500, download_bytes = 1000 },
+					{ id = "mv-hk-r", network = "tcp", src = "10.10.0.1:54002", dst = "93.184.216.34:443", domain = "router.example", outbound = "Proxy", upload_bytes = 500, download_bytes = 1000 },
+				},
+				udp = {},
+			})
+			write_ct(3000, 8000, 4000, 13000, 2500, 9500, 9000, 9000, 9000, 51000, 61000)
+			trm.poll(t0 + 10, {
+				tcp = {
+					{ id = "mv-hk-1", network = "tcp", src = "10.10.3.200:54001", dst = "93.184.216.34:443", domain = "vlan.example", outbound = "Proxy", upload_bytes = 2500, download_bytes = 9000 },
+					{ id = "mv-hk-r", network = "tcp", src = "10.10.0.1:54002", dst = "93.184.216.34:443", domain = "router.example", outbound = "Proxy", upload_bytes = 5500, download_bytes = 9000 },
+				},
+				udp = {},
+			})
+
+			local tl = trm.trafficlive("today")
+			local devs = by_key((tl and tl.devices) or {}, "ip")
+			local d_lan, d_v22, d_iot = devs["192.168.1.50"], devs["10.10.3.200"], devs["192.168.50.200"]
+			check("traffic.poll + trafficlive tracks all 3 VLANs with ingress=='' and excludes router IPs & inter-VLAN traffic",
+				d_lan ~= nil and d_lan.direct_up == 2000 and d_lan.direct_dn == 6000 and d_lan.ingress == ""
+				and d_v22 ~= nil and d_v22.direct_up == 3000 and d_v22.direct_dn == 10000
+				and d_v22.proxy_up == 2000 and d_v22.proxy_dn == 8000 and d_v22.ingress == ""
+				and d_iot ~= nil and d_iot.direct_up == 2000 and d_iot.direct_dn == 8000 and d_iot.ingress == ""
+				and devs["192.168.1.5"] == nil and devs["10.10.0.1"] == nil and devs["192.168.50.129"] == nil)
+
+			local r_gw1, r_gw2, r_gw3, r_ok1, r_ok2, nft_txt
+			with_sys({ call = function() return 0 end }, function()
+				r_gw1 = trm.limitset("192.168.1.5", "", 10, 10, 0, "", "", "", true, "gw1")
+				r_gw2 = trm.limitset("10.10.0.1", "", 10, 10, 0, "", "", "", true, "gw2")
+				r_gw3 = trm.limitset("192.168.50.129", "", 10, 10, 0, "", "", "", true, "gw3")
+				r_ok1 = trm.limitset("10.10.3.200", "", 5, 10, 0, "", "", "", true, "vlan10")
+				r_ok2 = trm.limitset("192.168.50.200", "", 2, 4, 0, "", "", "", true, "iot")
+				nft_txt = read_all(lim_nft) or ""
+			end)
+			check("traffic.limitset rejects all 3 router gateway IPs and build_limit_nft emits multi-LAN iifname/oifname & router IP sets",
+				r_gw1 and r_gw1.success == false
+				and r_gw2 and r_gw2.success == false
+				and r_gw3 and r_gw3.success == false
+				and r_ok1 and r_ok1.success == true
+				and r_ok2 and r_ok2.success == true
+				and nft_txt:find('iifname { "br-lan", "br-lan.10", "br-iot" }', 1, true) ~= nil
+				and nft_txt:find('oifname { "br-lan", "br-lan.10", "br-iot" }', 1, true) ~= nil
+				and nft_txt:find("ip daddr != { 10.10.0.1, 192.168.1.5, 192.168.50.129 }", 1, true) ~= nil
+				and nft_txt:find("ip saddr != { 10.10.0.1, 192.168.1.5, 192.168.50.129 }", 1, true) ~= nil
+				and nft_txt:find("ip saddr 10.10.3.200", 1, true) ~= nil
+				and nft_txt:find("ip daddr 192.168.50.200", 1, true) ~= nil)
+
+			-- 35c. zora.modules.liveflows Multi-VLAN
+			local mdir = dir .. "/mv_liveflows"
+			nfs.mkdirr(mdir)
+			local mct = mdir .. "/nf_conntrack"
+			write_all(mct, table.concat({
+				"ipv4     2 tcp      6 431999 ESTABLISHED src=10.10.3.200 dst=8.8.8.8 sport=55001 dport=443 packets=10 bytes=2000 src=8.8.8.8 dst=203.0.113.1 sport=443 dport=55001 packets=20 bytes=6000 [ASSURED] mark=0 use=2",
+				"ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.50.200 dst=9.9.9.9 sport=55002 dport=443 packets=10 bytes=1000 src=9.9.9.9 dst=203.0.113.1 sport=443 dport=55002 packets=20 bytes=4000 [ASSURED] mark=0 use=2",
+				"ipv4     2 tcp      6 431999 ESTABLISHED src=10.10.0.1 dst=1.1.1.1 sport=55003 dport=443 packets=10 bytes=3000 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=55003 packets=20 bytes=3000 [ASSURED] mark=0 use=2",
+				"ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.50.129 dst=1.1.1.1 sport=55004 dport=443 packets=10 bytes=3000 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=55004 packets=20 bytes=3000 [ASSURED] mark=0 use=2",
+				"ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.50 dst=10.10.3.200 sport=55005 dport=8080 packets=10 bytes=9000 src=10.10.3.200 dst=192.168.1.50 sport=8080 dport=55005 packets=20 bytes=9000 [ASSURED] mark=0 use=2",
+			}, "\n") .. "\n")
+
+			modm.setup(make_mock_deps(mdir, {
+				now_fn = function() return topo_ts + 20 end,
+				lan_topology = multi_topo,
+				NF_CONNTRACK = mct,
+				HONK_SEEN = mdir .. "/missing-honk-seen.json",
+				NF_CT = mdir .. "/missing-nf-ct.json",
+				proxy = {
+					detect = function() return { engine = "honk", label = "Honk" } end,
+					fetch_connections = function()
+						return {
+							{ id = "lf-v22", src_ip = "10.10.3.200", src_port = 56001, dst_ip = "93.184.216.34", dst_port = 443, network = "tcp", domain = "v22.example", outbound = "Proxy", node = "HK-01", up = 1500, dn = 4500, is_direct = false, is_final = false },
+							{ id = "lf-iot", src_ip = "192.168.50.200", src_port = 56002, dst_ip = "93.184.216.35", dst_port = 443, network = "tcp", domain = "iot.example", outbound = "Proxy", node = "HK-01", up = 800, dn = 2400, is_direct = false, is_final = false },
+							{ id = "lf-gw", src_ip = "10.10.0.1", src_port = 56003, dst_ip = "93.184.216.36", dst_port = 443, network = "tcp", domain = "gw.example", outbound = "Proxy", node = "HK-01", up = 999, dn = 999, is_direct = false, is_final = false },
+						}
+					end,
+					probe_proxy_latency = function() return nil end,
+				},
+			}))
+
+			local lf = modm.liveflows(30, "all", "")
+			local fl = (lf and lf.flows) or {}
+			local f_hk_v22, f_hk_iot, f_ct_v22, f_ct_iot, f_gw, f_iv
+			for _, r in ipairs(fl) do
+				if r.src_ip == "10.10.3.200" and r.dst_ip == "93.184.216.34" then f_hk_v22 = r
+				elseif r.src_ip == "192.168.50.200" and r.dst_ip == "93.184.216.35" then f_hk_iot = r
+				elseif r.src_ip == "10.10.3.200" and r.dst_ip == "8.8.8.8" then f_ct_v22 = r
+				elseif r.src_ip == "192.168.50.200" and r.dst_ip == "9.9.9.9" then f_ct_iot = r
+				elseif r.src_ip == "10.10.0.1" or r.src_ip == "192.168.50.129" or r.src_ip == "192.168.1.5" then f_gw = r
+				elseif r.src_ip == "192.168.1.50" and r.dst_ip == "10.10.3.200" then f_iv = r
+				end
+			end
+			check("modules.liveflows includes Honk & direct WAN flows from /22 & /25 VLANs and excludes router IPs & inter-VLAN local traffic",
+				f_hk_v22 ~= nil and f_hk_v22.domain == "v22.example" and f_hk_v22.ingress == ""
+				and f_hk_iot ~= nil and f_hk_iot.domain == "iot.example" and f_hk_iot.ingress == ""
+				and f_ct_v22 ~= nil and f_ct_v22.is_direct == true and f_ct_v22.ingress == ""
+				and f_ct_iot ~= nil and f_ct_iot.is_direct == true and f_ct_iot.ingress == ""
+				and f_gw == nil and f_iv == nil)
+		end)
+		trm.setup({})
+		netm.setup({ reset = true })
+		if not ok_35b then error(err_35b, 0) end
+	end)
+
+	-- 35d. zora.dnslearn.parse_frame SLL2 (linktype == 276) + ifindex filtering & 802.1Q tag
+	local function be16(n) return string.char(math.floor(n / 256) % 256, n % 256) end
+	local function be32(n)
+		local b1 = math.floor(n / 16777216) % 256
+		local b2 = math.floor(n / 65536) % 256
+		local b3 = math.floor(n / 256) % 256
+		local b4 = n % 256
+		return string.char(b1, b2, b3, b4)
+	end
+	local qname = string.char(3) .. "api" .. string.char(7) .. "example" .. string.char(3) .. "com" .. string.char(0)
+	local dnshdr = be16(0x4321) .. be16(0x8180) .. be16(1) .. be16(1) .. be16(0) .. be16(0)
+	local ans = string.char(0xc0, 0x0c) .. be16(1) .. be16(1) .. be32(60) .. be16(4) .. string.char(93, 184, 216, 34)
+	local pay = dnshdr .. qname .. be16(1) .. be16(1) .. ans
+	local udp = be16(53) .. be16(53000) .. be16(8 + #pay) .. be16(0)
+	local ip4 = string.char(0x45, 0x00) .. be16(20 + #udp + #pay) .. be16(1) .. be16(0)
+		.. string.char(64, 17, 0, 0) .. string.char(10, 10, 0, 1) .. string.char(10, 10, 3, 200)
+
+	local sll2_plain = be16(0x0800) .. be16(0) .. be32(7) .. string.rep("\0", 12) .. ip4 .. udp .. pay
+	local n_ok, i_ok = dnslearn.parse_frame(sll2_plain, 276, { [7] = true })
+	local n_2arg, i_2arg = dnslearn.parse_frame(sll2_plain, 276)
+	local n_deny, i_deny = dnslearn.parse_frame(sll2_plain, 276, { [9] = true })
+	check("dnslearn.parse_frame decodes SLL2 (linktype=276) when ifindex allowed and drops non-LAN ifindexes",
+		type(n_ok) == "table" and n_ok[1] == "api.example.com"
+		and type(i_ok) == "table" and i_ok[1] == "93.184.216.34"
+		and type(n_2arg) == "table" and n_2arg[1] == "api.example.com"
+		and type(i_2arg) == "table" and i_2arg[1] == "93.184.216.34"
+		and n_deny == nil and i_deny == nil)
+
+	local sll2_vlan = be16(0x8100) .. be16(0) .. be32(7) .. string.rep("\0", 12) .. be16(10) .. be16(0x0800) .. ip4 .. udp .. pay
+	local nv_ok, iv_ok = dnslearn.parse_frame(sll2_vlan, 276, { [7] = true })
+	local nv_deny, iv_deny = dnslearn.parse_frame(sll2_vlan, 276, { [9] = true })
+	check("dnslearn.parse_frame decodes 802.1Q-tagged SLL2 (0x8100) and enforces allow_ifindexes",
+		type(nv_ok) == "table" and nv_ok[1] == "api.example.com"
+		and type(iv_ok) == "table" and iv_ok[1] == "93.184.216.34"
+		and nv_deny == nil and iv_deny == nil)
+end
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 if fail > 0 then os.exit(1) end
 os.exit(0)

@@ -28,6 +28,8 @@ local H = { orig_sys_exec = sys.exec, snap = nil }
 do
 	local ok_u, um = pcall(require, "zora.util")
 	if ok_u and type(um) == "table" then H.util = um end
+	local ok_n, nm = pcall(require, "zora.net")
+	if ok_n and type(nm) == "table" then H.netm = nm end
 end
 
 local function empty_tbl() return {} end
@@ -165,8 +167,14 @@ function H.is_private_or_special(ip)
 	return a == 10 or a == 127 or a == 0 or a >= 224 or (a == 192 and b == 168)
 		or (a == 172 and b >= 16 and b <= 31) or (a == 100 and b >= 64 and b <= 127) or (a == 169 and b == 254)
 end
-function H.valid_ingress_peer(peer_ip, r_ip, self_ip)
-	if type(peer_ip) ~= "string" or peer_ip == "" or peer_ip == r_ip then return false end
+function H.valid_ingress_peer(peer_ip, r_ip_or_topo, self_ip)
+	if type(peer_ip) ~= "string" or peer_ip == "" then return false end
+	if type(r_ip_or_topo) == "table" then
+		if type(r_ip_or_topo.router_ips) == "table" and r_ip_or_topo.router_ips[peer_ip] == true then return false end
+		if type(r_ip_or_topo.primary_ip) == "string" and peer_ip == r_ip_or_topo.primary_ip then return false end
+	elseif type(r_ip_or_topo) == "string" and r_ip_or_topo ~= "" and peer_ip == r_ip_or_topo then
+		return false
+	end
 	if self_ip and self_ip ~= "" and peer_ip == self_ip then return false end
 	local a, b = peer_ip:match("^(%d+)%.(%d+)%.")
 	a, b = tonumber(a), tonumber(b)
@@ -179,15 +187,65 @@ function H.clean_dev(d)
 	if not d or d == "" or not d:match("^[%w%-%._]+$") then return nil end
 	return d
 end
+function H.get_lan_topo(now)
+	if H.snap and type(H.snap.lan_topo) == "table" then return H.snap.lan_topo end
+	now = tonumber(now) or (D.now_fn and D.now_fn()) or os.time()
+	local topo = nil
+	if D.lan_topology ~= nil then
+		local src = (type(D.lan_topology) == "function") and D.lan_topology(now) or D.lan_topology
+		if type(src) == "table" then
+			if type(src.subnets) == "table" and type(src.router_ips) == "table" and type(src.devs) == "table" then
+				topo = src
+			elseif H.netm and H.netm.build_lan_topology then
+				local list = (type(src.subnets) == "table") and src.subnets or src
+				topo = H.netm.build_lan_topology(list, { ts = now })
+				if type(src.router_ips) == "table" then
+					for ip, v in pairs(src.router_ips) do if v == true then topo.router_ips[ip] = true end end
+				end
+			end
+		end
+	end
+	if not topo and D.load_json_map and D.load_json_map ~= jsonm.load then
+		local c = H.cached_json(PATHS.LAN_CACHE, nil_fn)
+		if type(c) == "table" and c.ts and (now - (tonumber(c.ts) or 0)) < 60 then
+			if type(c.subnets) == "table" and #c.subnets > 0 and H.netm and H.netm.build_lan_topology then
+				topo = H.netm.build_lan_topology(c.subnets, { ts = tonumber(c.ts) or now })
+				if type(c.router_ips) == "table" then
+					for ip, v in pairs(c.router_ips) do if v == true then topo.router_ips[ip] = true end end
+				end
+			elseif type(c.ip) == "string" and c.ip ~= "" and H.netm and H.netm.build_lan_topology then
+				topo = H.netm.build_lan_topology({ { dev = c.dev or "br-lan", ip = c.ip, plen = tonumber(c.plen) or 24 } }, { ts = tonumber(c.ts) or now })
+			end
+		end
+	end
+	if not topo and H.netm and H.netm.get_lan_topology then
+		local ok_t, t = pcall(H.netm.get_lan_topology, now)
+		if ok_t and type(t) == "table" and type(t.subnets) == "table" and #t.subnets > 0 then
+			topo = t
+		end
+	end
+	if not topo then
+		local dev = "br-lan"
+		local ip = (not H.is_real_exec() and H.uci_get_path("network.lan.ipaddr"):match("(%d+%.%d+%.%d+%.%d+)")) or "192.168.1.1"
+		local p = ip:match("^(%d+%.%d+%.%d+%.)") or "192.168.1."
+		if H.netm and H.netm.build_lan_topology then
+			topo = H.netm.build_lan_topology({ { dev = dev, ip = ip, plen = 24 } }, { ts = now })
+		else
+			topo = {
+				v = 2, ts = now, devs = { dev }, dev_set = { [dev] = true },
+				router_ips = { [ip] = true }, primary_dev = dev, primary_ip = ip, primary_prefix = p,
+				subnets = {},
+			}
+		end
+	end
+	if H.snap then H.snap.lan_topo = topo end
+	return topo
+end
 function H.detect_lan_dev()
-	if fs.access("/sys/class/net/br-lan") ~= nil then return "br-lan" end
-	if H.util and H.util.uci_get_path then
-		local ok1, v1 = pcall(H.util.uci_get_path, "network.lan.device")
-		local d1 = ok1 and H.clean_dev(v1) or nil
-		if d1 and d1 ~= "lo" then return d1 end
-		local ok2, v2 = pcall(H.util.uci_get_path, "network.lan.ifname")
-		local d2 = ok2 and H.clean_dev(v2) or nil
-		if d2 and d2 ~= "lo" then return d2 end
+	local topo = H.get_lan_topo()
+	if type(topo) == "table" then
+		if type(topo.primary_dev) == "string" and topo.primary_dev ~= "" then return topo.primary_dev end
+		if type(topo.devs) == "table" and type(topo.devs[1]) == "string" and topo.devs[1] ~= "" then return topo.devs[1] end
 	end
 	return "br-lan"
 end
@@ -220,21 +278,14 @@ function H.detect_wan_dev()
 end
 function H.get_lan_info(now)
 	if H.snap and H.snap.lan_ip and H.snap.lan_prefix then return H.snap.lan_ip, H.snap.lan_prefix end
-	now = now or os.time()
-	local c = H.cached_json(PATHS.LAN_CACHE, nil_fn)
-	if c and c.ts and (now - (tonumber(c.ts) or 0)) < 60 and c.ip and c.prefix then
-		if H.snap then H.snap.lan_ip, H.snap.lan_prefix = c.ip, c.prefix end; return c.ip, c.prefix
-	end
-	local lan_dev = H.detect_lan_dev()
-	local ip = H.uci_get_path("network.lan.ipaddr"):match("(%d+%.%d+%.%d+%.%d+)")
-	if not ip and H.is_real_exec() and H.util and H.util.iface_ipv4 then
-		local ok_i, iface_ip = pcall(H.util.iface_ipv4, lan_dev)
-		if ok_i and type(iface_ip) == "string" then ip = iface_ip:match("(%d+%.%d+%.%d+%.%d+)") end
-	end
-	if not ip then ip = (H.exec("ip -4 addr show dev " .. shq(lan_dev) .. " 2>/dev/null") or ""):match("inet%s+(%d+%.%d+%.%d+%.%d+)") or "192.168.1.1" end
-	local p = ip:match("^(%d+%.%d+%.%d+%.)") or "192.168.1."
-	save_json_map(PATHS.LAN_CACHE, { ts = now, ip = ip, prefix = p })
-	if H.snap then H.snap.lan_ip, H.snap.lan_prefix = ip, p end; return ip, p
+	local topo = H.get_lan_topo(now)
+	local ip = (type(topo) == "table" and type(topo.primary_ip) == "string" and topo.primary_ip ~= "") and topo.primary_ip
+		or (type(topo) == "table" and type(topo.subnets) == "table" and topo.subnets[1] and topo.subnets[1].ip)
+		or "192.168.1.1"
+	local p = (type(topo) == "table" and type(topo.primary_prefix) == "string" and topo.primary_prefix ~= "") and topo.primary_prefix
+		or ip:match("^(%d+%.%d+%.%d+%.)") or "192.168.1."
+	if H.snap then H.snap.lan_ip, H.snap.lan_prefix = ip, p end
+	return ip, p
 end
 function H.split_fields(line, sep)
 	local out = {}; for v in (tostring(line or "") .. sep):gmatch("([^" .. sep .. "]*)" .. sep) do out[#out + 1] = v end; return out
@@ -936,7 +987,7 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 	filter_mode = H.FLOW_MODES[tostring(filter_mode or "all")] and tostring(filter_mode or "all") or "all"
 	filter_ip = trim(filter_ip or "")
 	local now = (D.now_fn and D.now_fn()) or os.time()
-	local r_ip, prefix = H.get_lan_info(now)
+	local topo = H.get_lan_topo(now)
 	local dns_ips, dev_by_ip = H.cached_json(PATHS.DNS_IPS, empty_tbl), H.index_devices("ip")
 	local apps_loaded, apps, all_flows, seen_4t = false, nil, {}, {}
 	local rates, rates_ts = nil, 0
@@ -953,8 +1004,18 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 		return dom
 	end
 	local function match_client(sip)
-		if not sip or sip == "" or sip == r_ip then return false, nil end
-		if sip:sub(1, #prefix) == prefix then return true, nil end
+		if not sip or sip == "" then return false, nil end
+		if H.netm and H.netm.is_lan_client_ip then
+			if H.netm.is_lan_client_ip(sip, topo) then return true, nil end
+		else
+			local r_ip = topo and topo.primary_ip or "192.168.1.1"
+			local prefix = topo and topo.primary_prefix or "192.168.1."
+			if sip == r_ip then return false, nil end
+			if sip:sub(1, #prefix) == prefix then return true, nil end
+		end
+		if type(topo) == "table" and type(topo.router_ips) == "table" and topo.router_ips[sip] == true then
+			return false, nil
+		end
 		if D.match_ingress then
 			local ing = D.match_ingress(sip, now)
 			if ing then return true, ing end
@@ -1036,13 +1097,13 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 				local lan_ip, rem_ip, is_in, ing
 				if os_ and od_ then
 					local ok_o, ing_o = match_client(os_)
-					if ok_o and ((ing_o and H.valid_ingress_peer(od_, r_ip, type(ing_o) == "table" and ing_o.self_ip or nil)
+					if ok_o and ((ing_o and H.valid_ingress_peer(od_, topo, type(ing_o) == "table" and ing_o.self_ip or nil)
 						and not (type(ing_o) == "table" and ing_o.is_local_endpoint and H.is_private_or_special(od_)))
 						or (not ing_o and not H.is_private_or_special(od_))) then
 						lan_ip, rem_ip, is_in, ing = os_, od_, false, ing_o
 					elseif rs_ then
 						local ok_r, ing_r = match_client(rs_)
-						if ok_r and ((ing_r and H.valid_ingress_peer(os_, r_ip, type(ing_r) == "table" and ing_r.self_ip or nil)
+						if ok_r and ((ing_r and H.valid_ingress_peer(os_, topo, type(ing_r) == "table" and ing_r.self_ip or nil)
 							and not (type(ing_r) == "table" and ing_r.is_local_endpoint and H.is_private_or_special(os_)))
 							or (not ing_r and not H.is_private_or_special(os_))) then
 							lan_ip, rem_ip, is_in, ing = rs_, os_, true, ing_r

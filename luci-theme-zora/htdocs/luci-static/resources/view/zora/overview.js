@@ -2079,7 +2079,12 @@ return view.extend({
 			setTextIf(gr.ctSub, ctSub); setClassIf(gr.ctFill, 'orb-mini-fill ' + ctTone); setStyleIf(gr.ctFill, 'width', ctPct.toFixed(1) + '%');
 			setTextIf(gr.upVal, upVal); setTextIf(gr.upSub, upSub); setClassIf(gr.upSub, 'orb-metric-sub' + (oomCnt > 0 ? ' is-warn' : '')); setStyleIf(gr.devFill, 'width', devPct + '%');
 			setClassIf(gr.wanDot, 'orb-dot is-wan' + (wanUp ? '' : ' is-down')); setTextIf(gr.wanLbl, 'WAN · ' + wanPhys); setTitleIf(gr.wanLbl, wanDev !== wanPhys ? (wanPhys + ' (' + wanDev + ')') : wanPhys);
-			setTextIf(gr.lanLbl, 'LAN · ' + lanPhys); setTitleIf(gr.lanLbl, lanDev !== lanPhys ? (lanPhys + ' (' + lanDev + ')') : lanPhys);
+			var lanDevs = asArr(gw.lan_devs), lanSubnets = asArr(gw.lan_subnets), extraVlans = lanDevs.length > 1 ? (lanDevs.length - 1) : 0;
+			var lanLblTxt = 'LAN · ' + lanPhys + (extraVlans > 0 ? (' +' + extraVlans + ' VLAN') : '');
+			var lanLblTip = extraVlans > 0
+				? (lanDevs.join(', ') + (lanSubnets.length ? (' · ' + lanSubnets.join(', ')) : ''))
+				: (lanDev !== lanPhys ? (lanPhys + ' (' + lanDev + ')') : lanPhys);
+			setTextIf(gr.lanLbl, lanLblTxt); setTitleIf(gr.lanLbl, lanLblTip);
 
 			var wanIpSig = wanIp + '|' + lang;
 			if (gr.wanIpSig !== wanIpSig) {
