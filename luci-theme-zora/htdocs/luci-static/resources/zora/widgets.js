@@ -1715,7 +1715,7 @@ return baseclass.extend({
 			zoombarHtml +
 			'<div class="zora-wp-plot-row">' +
 				'<div class="zora-wp-yaxis mono tabular">' + yaxisHtml + '</div>' +
-				'<div class="zora-wp-stage zora-wp-svg-stage" title="' + esc(en ? 'Drag to brush-zoom · Ctrl/Cmd+Wheel zoom · Double-click live' : '拖拽框选放大 · Ctrl/Cmd+滚轮缩放 · 双击返回实时') + '">' +
+				'<div class="zora-wp-stage zora-wp-svg-stage" role="img" aria-label="' + esc(en ? 'WAN latency timeline' : 'WAN 延迟趋势') + '">' +
 					'<svg class="zora-wp-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-hidden="true">' +
 						defsHtml +
 						hGrid + vGrid +
