@@ -1954,15 +1954,20 @@ html[data-zora-mode="dark"] #view div[style]:not([id^="zora-"]):not([class*="zor
 .zora-wp-hint { font-size: var(--fs-micro); color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .zora-wp-legend { display: flex; align-items: center; gap: 8px; font-size: var(--fs-xs); color: var(--ink-secondary); white-space: nowrap; }
 .zora-wp-leg-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.zora-wp-leg-item.is-muted { opacity: 0.42; text-decoration: line-through; }
+.zora-wp-leg-btn { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 5px; margin: 0 -2px; border: none; border-radius: 6px; background: transparent; color: inherit; font: inherit; line-height: 1; white-space: nowrap; cursor: pointer; transition: background-color 140ms var(--ease-out), opacity 140ms var(--ease-out); }
+@media (hover: hover) and (pointer: fine) {
+	.zora-wp-leg-btn:hover { background: var(--surface-recessed-hover); }
+}
+.zora-wp-leg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.zora-wp-leg-btn.is-muted { opacity: 0.42; text-decoration: line-through; }
 .zora-wp-stat { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; color: var(--ink-muted); }
 .zora-wp-stat strong { color: var(--ink-primary); font-weight: 600; }
 .zora-wp-stat.is-loss, .zora-wp-stat.is-loss strong { color: var(--danger); }
 .zora-wp-sep { color: var(--ink-muted); opacity: 0.42; user-select: none; }
 .zora-wp-plot-row { flex: 1; min-height: 100px; display: flex; align-items: stretch; gap: 6px; min-width: 0; }
-.zora-wp-yaxis { width: 38px; flex-shrink: 0; display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end; text-align: right; font-size: 10px; line-height: 1; color: var(--ink-muted); padding: 2px 0; user-select: none; white-space: nowrap; }
+.zora-wp-yaxis { width: 38px; flex-shrink: 0; display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end; text-align: right; font-size: 10px; line-height: 1; color: var(--ink-muted); padding: 1px 0; user-select: none; white-space: nowrap; }
 .zora-wp-yaxis .is-zero { color: var(--ink-secondary); font-weight: 600; }
-.zora-wp-yaxis .is-prx { color: var(--proxy-down); opacity: 0.86; }
-.zora-wp-yaxis .is-cn { color: var(--direct-down); opacity: 0.86; }
 .zora-wp-stage, .zora-wp-svg-stage { flex: 1; min-width: 0; height: auto; position: relative; overflow: visible; cursor: crosshair; user-select: none; touch-action: pan-y; }
 .zora-wp-svg { width: 100%; height: 100%; display: block; }
 .zora-wp-brush { position: absolute; top: 0; bottom: 0; background: rgba(var(--accent-rgb), 0.16); border-left: 1.5px solid var(--accent); border-right: 1.5px solid var(--accent); border-radius: 3px; pointer-events: none; z-index: 4; }
@@ -1978,6 +1983,7 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-wp-hover-dot { box-shadow: 0 0 0 2px var(--card-bg); }
 .zora-wan-live-dot { position: absolute; width: 7px; height: 7px; border-radius: 50%; background: var(--direct-down); border: 1.5px solid var(--surface-pure); box-shadow: none; transform: translate(-50%, -50%); pointer-events: none; }
 .zora-wan-live-dot.is-prx { background: var(--proxy-down); }
+.zora-wan-live-dot.is-dns { background: var(--ok); }
 .zora-wan-live-dot.is-loss { background: var(--danger); box-shadow: none; }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-wan-live-dot { border-color: var(--card-bg); }
 .zora-wp-xaxis { flex-shrink: 0; display: flex; justify-content: space-between; padding-left: 44px; margin-top: -3px; font-size: 9.5px; line-height: 11px; color: var(--ink-muted); user-select: none; }
