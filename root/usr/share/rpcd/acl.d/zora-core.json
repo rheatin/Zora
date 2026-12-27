@@ -80,6 +80,7 @@
 					"scan",
 					"autoset",
 					"schedadd",
+					"schedset",
 					"scheddel",
 					"schedtoggle",
 					"schedeval",

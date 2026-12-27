@@ -104,6 +104,7 @@
 					"wladd",
 					"wldel",
 					"schedadd",
+					"schedset",
 					"scheddel",
 					"schedtoggle",
 					"feedadd",

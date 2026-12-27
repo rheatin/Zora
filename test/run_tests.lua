@@ -2661,6 +2661,39 @@ with_tmpdir(function(dir)
 			check("scheddel cascades: removes deleted sid from groups.json and unblocks schedule entries",
 				rdel.success and gaft and #gaft.schedules == 1 and gaft.schedules[1] == s_in and not smap["aa:bb:cc:dd:ee:01"] and not smap["aa:bb:cc:dd:ee:02"])
 
+			local as_str = string.format("%02d:%02d", math.floor(as_m / 60), as_m % 60)
+			local ae_str = string.format("%02d:%02d", math.floor(ae_m / 60), ae_m % 60)
+			local in_day = tostring(((tonumber(os.date("%w", now)) or 0) + 2) % 7)
+			check("schedset rejects invalid time, identical start/stop, empty days, and unknown id",
+				m.schedset(9999, "1,2", "22:00", "06:00", "Missing").success == false
+				and m.schedset(9999, "1,2", "22:00", "06:00", "Missing").error == "no such rule"
+				and m.schedset(s_in, "1,2", "25:00", "06:00", "BadTime").error == "time must be HH:MM"
+				and m.schedset(s_in, "1,2", "08:00", "08:00", "Same").error == "start and end must differ"
+				and m.schedset(s_in, "", "22:00", "06:00", "NoDays").error == "pick at least one day")
+
+			m.schedtoggle(s_in, false)
+			local rl_ed = rl_cnt
+			local r_ed1 = m.schedset(s_in, "0,1,2,3,4,5,6", as_str, ae_str, "  Edited Active  ")
+			check("schedset edits name/days/start/stop in place, preserves id & bound_groups, re-enables, and triggers schedeval",
+				r_ed1.success and r_ed1.id == s_in and r_ed1.rule.id == s_in and r_ed1.rule.name == "Edited Active"
+				and r_ed1.rule.start == as_str and r_ed1.rule.stop == ae_str and #r_ed1.rule.days == 7
+				and r_ed1.rule.enabled and r_ed1.rule.active and r_ed1.rule.is_template
+				and #r_ed1.rule.bound_groups == 1 and r_ed1.rule.bound_groups[1] == "Kids Devices"
+				and rl_cnt > rl_ed
+				and smap["aa:bb:cc:dd:ee:01"] and smap["aa:bb:cc:dd:ee:01"].source == "schedule"
+				and smap["aa:bb:cc:dd:ee:02"] and smap["aa:bb:cc:dd:ee:02"].source == "schedule"
+				and not smap["aa:bb:cc:dd:ee:03"] and not smap["aa:bb:cc:dd:ee:04"]
+				and smap["aa:bb:cc:dd:ee:05"].source == "manual" and smap["aa:bb:cc:dd:ee:06"].source == "curfew")
+
+			local rl_ed2 = rl_cnt
+			local r_ed2 = m.schedset(s_in, in_day, "01:00", "02:00", "")
+			check("schedset with empty template name falls back to 'start-stop', preserves bound_groups, and unblocks via schedeval",
+				r_ed2.success and r_ed2.id == s_in and r_ed2.rule.name == "01:00-02:00"
+				and #r_ed2.rule.days == 1 and not r_ed2.rule.active
+				and #r_ed2.rule.bound_groups == 1 and r_ed2.rule.bound_groups[1] == "Kids Devices"
+				and rl_cnt > rl_ed2 and not smap["aa:bb:cc:dd:ee:01"] and not smap["aa:bb:cc:dd:ee:02"]
+				and smap["aa:bb:cc:dd:ee:05"].source == "manual" and smap["aa:bb:cc:dd:ee:06"].source == "curfew")
+
 			local gcsv = m.groupset(gid, nil, nil, s_in .. "," .. sid1)
 			check("groupset with comma-string schedules='2,1' binds sorted deduped IDs {sid1, sid_inact}",
 				gcsv.success and #gcsv.schedules == 2 and gcsv.schedules[1] == sid1 and gcsv.schedules[2] == s_in)
@@ -2675,6 +2708,11 @@ with_tmpdir(function(dir)
 			check("zora.core RPC list schema declares string macs/schedules/policy on groupadd and groupset",
 				lf:find('groupadd     = { name = "", macs = "", schedules = "", policy = "" }', 1, true) ~= nil
 				and lf:find('groupset     = { id = "", name = "", macs = "", schedules = "", policy = "" }', 1, true) ~= nil)
+			local s_lf = extract_core_slice(H.core_src, "schedlist   =", "schedeval   =") or ""
+			check("schedset is declared in RPC_SCHEMA, wired in HANDLERS, and granted in both write ACLs",
+				s_lf:find('schedset    = { id = "", days = "", start = "", stop = "", name = "" }', 1, true) ~= nil
+				and H.core_src:find('schedset%s*=%s*{.-methods%.schedset%(req%.id, req%.days, req%.start, req%.stop, req%.name%)') ~= nil
+				and acl_has("write", "schedset"))
 		end
 	end
 

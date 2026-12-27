@@ -38,7 +38,7 @@ var RPC_DEFS = {
 	callDomainAdd: ['domainadd', 'name,note', 1], callDomainDel: ['domaindel', 'name', 1],
 	callDomainAllow: ['domainallow', 'name,note', 1], callDomainAllowDel: ['domainallowdel', 'name', 1],
 	callDomainToggle: ['domaintoggle', 'on_', 1], callWlList: ['wllist'], callWlAdd: ['wladd', 'mac', 1], callWlDel: ['wldel', 'mac', 1],
-	callSchedList: ['schedlist'], callSchedAdd: ['schedadd', 'mac,days,start,stop,name', 1],
+	callSchedList: ['schedlist'], callSchedAdd: ['schedadd', 'mac,days,start,stop,name', 1], callSchedSet: ['schedset', 'id,days,start,stop,name', 1],
 	callSchedDel: ['scheddel', 'id', 1], callSchedToggle: ['schedtoggle', 'id,enabled', 1],
 	callFeedList: ['feedlist'], callFeedAdd: ['feedadd', 'name,url,interval,kind,cls', 1],
 	callFeedSet: ['feedset', 'id,interval', 1], callFeedDel: ['feeddel', 'id', 1], callFeedRefresh: ['feedrefresh', 'id', 1],

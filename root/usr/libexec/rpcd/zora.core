@@ -113,6 +113,7 @@ IDX.RPC_SCHEMA = {
 	tick        = {},
 	schedlist   = {},
 	schedadd    = { mac = "", days = "", start = "", stop = "", name = "" },
+	schedset    = { id = "", days = "", start = "", stop = "", name = "" },
 	scheddel    = { id = "" },
 	schedtoggle = { id = "", enabled = "" },
 	schedeval   = {},
@@ -3777,6 +3778,24 @@ function methods.schedadd(mac, days, start, stop_, name)
 	return ok({ id = rule.id, rule = pub[#pub] or rule, rules = pub })
 end
 
+function methods.schedset(id, days, start, stop_, name)
+	local sc = load_sched(); local r = sched_rule_by_id(sc, id)
+	if not r then return err("no such rule") end
+	local sm, em = hm_to_min(start), hm_to_min(stop_)
+	if not sm or not em then return err("time must be HH:MM") end
+	if sm == em then return err("start and end must differ") end
+	local nd = norm_days(days); if #nd == 0 then return err("pick at least one day") end
+	local nm = trim(tostring(name or ""))
+	if nm ~= "" then r.name = nm
+	elseif not r.mac or r.mac == "" then r.name = tostring(start) .. "-" .. tostring(stop_) end
+	r.days, r.start, r.stop, r.enabled = nd, start, stop_, true
+	if not save_sched(sc) then return err("cannot write schedule") end
+	methods.schedeval()
+	local pub, pub_rule = sched_public(sc), nil
+	for _, pr in ipairs(pub) do if tostring(pr.id) == tostring(r.id) then pub_rule = pr; break end end
+	return ok({ id = r.id, rule = pub_rule or r, rules = pub })
+end
+
 function methods.scheddel(id)
 	local sc = load_sched(); local r, i = sched_rule_by_id(sc, id)
 	if not r then return err("no such rule") end
@@ -4218,6 +4237,7 @@ local HANDLERS = {
 	tick               = { f = function() return methods.tick() end, arrays = { "expired" }, audit = "daemon" },
 	schedlist          = { f = function() return methods.schedlist() end, arrays = { "rules", "bound_groups", "days" } },
 	schedadd           = { f = function() return methods.schedadd(req.mac, req.days, req.start, req.stop, req.name) end, arrays = { "rules", "bound_groups", "days" }, audit = "action" },
+	schedset           = { f = function() return methods.schedset(req.id, req.days, req.start, req.stop, req.name) end, arrays = { "rules", "bound_groups", "days" }, audit = "action" },
 	scheddel           = { f = function() return methods.scheddel(req.id) end, arrays = { "rules", "bound_groups", "days" }, audit = "action" },
 	schedtoggle        = { f = function() return methods.schedtoggle(req.id, req.enabled) end, arrays = { "rules", "bound_groups", "days" }, audit = "action" },
 	schedeval          = { f = function() return methods.schedeval() end, audit = "daemon" },
