@@ -21,6 +21,7 @@ var RPC_DEFS = {
 	callList: ['list', 'probe'], callKnownList: ['knownlist'], callKnownAdd: ['knownadd', 'mac', 1],
 	callRename: ['rename', 'mac,name', 1], callDeviceIconSet: ['deviceiconset', 'mac,icon', 1],
 	callCustomIconsGet: ['customiconsget'], callCustomIconSet: ['customiconset', 'key,label,bg,stroke,body,vb', 1],
+	callIconSearch: ['iconsearch', 'q,limit'],
 	callBlock: ['block', 'mac,host,ip,source,minutes', 1], callUnblock: ['unblock', 'mac', 1],
 	callUnblockAll: ['unblock_all', 'confirm', 1], callDashboard: ['dashboard'],
 	callTrafficSeries: ['trafficseries', 'span,start_ts,end_ts,max_points'], callTrafficReset: ['trafficreset', null, 1],

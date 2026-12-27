@@ -2801,8 +2801,17 @@ return view.extend({
 			return h;
 		};
 
+		var quickTags = [
+			{ q: 'nas', lbl: 'NAS' }, { q: 'car', lbl: Ltxt('汽车', 'Car') },
+			{ q: 'tv', lbl: 'TV' }, { q: 'camera', lbl: Ltxt('监控', 'Camera') },
+			{ q: 'speaker', lbl: Ltxt('音箱', 'Speaker') }, { q: 'router', lbl: Ltxt('路由', 'Router') },
+			{ q: 'game', lbl: Ltxt('游戏', 'Game') }, { q: 'smart', lbl: Ltxt('智能', 'Smart') }
+		];
 		var headHtml = '<div class="zora-ipick-head">' +
 			'<input id="zora-ipick-search" class="zora-ipick-search" type="search" autocomplete="off" spellcheck="false" placeholder="' + esc(Ltxt('搜索本地或在线 20万+ 图标 (中/英)...', 'Search local or online icons...')) + '" aria-label="' + esc(Ltxt('搜索设备图标', 'Search device icons')) + '">' +
+			'<div class="zora-ipick-quick">' + quickTags.map(function(tg) {
+				return '<button type="button" class="zora-ipick-chip" data-quick-q="' + esc(tg.q) + '">' + esc(tg.lbl) + '</button>';
+			}).join('') + '</div>' +
 			'<div class="zora-ipick-colors">' +
 				'<span class="zora-ipick-colors-lbl">' + esc(Ltxt('在线图标底色', 'Badge tone')) + '</span>' +
 				'<div class="zora-ipick-swatches">' + swatches.map(function(hex) {
@@ -2814,14 +2823,38 @@ return view.extend({
 		picker.hidden = false; void picker.offsetWidth; picker.classList.add('is-open'); btn.setAttribute('aria-expanded', 'true');
 
 		var searchEl = dom.byId('zora-ipick-search'), bodyEl = dom.byId('zora-ipick-body');
+		var onlineSecTitle = '<div class="zora-ipick-sec-title">' + esc(Ltxt('在线图标 (Iconify)', 'Online Icons (Iconify)')) + '</div>';
 		var abortSearch = function() {
 			if (self._iconSearchTimer) { clearTimeout(self._iconSearchTimer); self._iconSearchTimer = null; }
 			if (self._iconSearchAbort) { try { self._iconSearchAbort.abort(); } catch (_) {} self._iconSearchAbort = null; }
 		};
-		var runOnlineSearch = function(rawQ, seq) {
-			var onlineEl = dom.byId('zora-ipick-online');
-			if (!onlineEl || seq !== self._iconSearchSeq) return;
-			var apiQ = (typeof zicons.translateIconQuery === 'function') ? zicons.translateIconQuery(rawQ) : rawQ;
+		var setOnlineStatus = function(msg) {
+			var el = dom.byId('zora-ipick-online');
+			if (el) el.innerHTML = onlineSecTitle + '<div class="zora-ipick-status">' + esc(msg) + '</div>';
+		};
+		var renderOnlineItems = function(items, seq) {
+			if (seq !== self._iconSearchSeq) return;
+			self._onlineIconList = items;
+			var el = dom.byId('zora-ipick-online');
+			if (!el) return;
+			if (!items.length) {
+				setOnlineStatus(Ltxt('未找到匹配的在线图标', 'No online icons found'));
+				return;
+			}
+			el.innerHTML = onlineSecTitle +
+				hRow('zora-ipick-grid', items.map(function(it, idx) {
+					var badge = zicons.deviceBadgeHTML({ body: it.body, vb: it.vb, stroke: it.stroke, bg: self._iconPickColor, label: it.label }, 28);
+					return hBtn('zora-ipick-tile', badge + '<span class="zora-ipick-lbl">' + esc(it.label) + '</span>', { 'data-online-idx': String(idx), title: it.prefix + ':' + it.name, 'aria-label': it.label });
+				}));
+		};
+		var resolveOnlineQuery = function(rawQ) {
+			if (typeof zicons.translateIconQueryStrict === 'function') return zicons.translateIconQueryStrict(rawQ);
+			var q = (typeof zicons.translateIconQuery === 'function') ? zicons.translateIconQuery(rawQ) : String(rawQ || '').trim();
+			if (/[\u4e00-\u9fff]/.test(q) && !/[a-z0-9]/i.test(q)) return '';
+			return q;
+		};
+		var runBrowserFallback = function(apiQ, seq) {
+			if (seq !== self._iconSearchSeq) return;
 			var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
 			self._iconSearchAbort = ctrl;
 			var fOpts = ctrl ? { signal: ctrl.signal } : {};
@@ -2830,11 +2863,7 @@ return view.extend({
 				.then(function(data) {
 					if (seq !== self._iconSearchSeq) return null;
 					var ids = Array.isArray(data && data.icons) ? data.icons : [];
-					if (!ids.length) {
-						var el = dom.byId('zora-ipick-online');
-						if (el) el.innerHTML = '<div class="zora-ipick-sec-title">' + esc(Ltxt('在线图标 (Iconify)', 'Online Icons (Iconify)')) + '</div><div class="zora-ipick-status">' + esc(Ltxt('未找到匹配的在线图标', 'No online icons found')) + '</div>';
-						return null;
-					}
+					if (!ids.length) { renderOnlineItems([], seq); return null; }
 					var byPrefix = {}, order = [];
 					ids.forEach(function(id) {
 						var idx = String(id).indexOf(':');
@@ -2857,69 +2886,116 @@ return view.extend({
 						batches.forEach(function(b) { if (b && b.data) cols[b.prefix] = b.data; });
 						var items = [];
 						order.forEach(function(o) {
-							var col = cols[o.prefix], raw = col && col.icons && col.icons[o.name];
+							var col = cols[o.prefix];
+							var raw = col && col.icons && col.icons[o.name];
+							if (!raw && col && col.aliases && col.aliases[o.name] && col.icons) {
+								var al = col.aliases[o.name], parent = al && col.icons[al.parent];
+								if (parent && parent.body) raw = { body: parent.body, width: al.width || parent.width, height: al.height || parent.height };
+							}
 							if (!raw || !raw.body) return;
 							var san = zicons.sanitizeIconifyBody(raw.body, raw.width || col.width || 24, raw.height || col.height || 24, o.prefix);
 							if (!san) return;
 							items.push({ prefix: o.prefix, name: o.name, key: makeKey(o.prefix, o.name), label: fmtLabel(o.name), body: san.body, vb: san.vb, stroke: san.stroke });
 						});
-						self._onlineIconList = items;
-						var el = dom.byId('zora-ipick-online');
-						if (!el) return;
-						if (!items.length) {
-							el.innerHTML = '<div class="zora-ipick-sec-title">' + esc(Ltxt('在线图标 (Iconify)', 'Online Icons (Iconify)')) + '</div><div class="zora-ipick-status">' + esc(Ltxt('未找到可用的在线图标', 'No usable online icons found')) + '</div>';
-							return;
-						}
-						el.innerHTML = '<div class="zora-ipick-sec-title">' + esc(Ltxt('在线图标 (Iconify)', 'Online Icons (Iconify)')) + '</div>' +
-							hRow('zora-ipick-grid', items.map(function(it, idx) {
-								var badge = zicons.deviceBadgeHTML({ body: it.body, vb: it.vb, stroke: it.stroke, bg: self._iconPickColor, label: it.label }, 28);
-								return hBtn('zora-ipick-tile', badge + '<span class="zora-ipick-lbl">' + esc(it.label) + '</span>', { 'data-online-idx': String(idx), title: it.prefix + ':' + it.name, 'aria-label': it.label });
-							}));
+						renderOnlineItems(items, seq);
 					});
 				})
 				.catch(function(err) {
 					if ((err && err.name === 'AbortError') || seq !== self._iconSearchSeq) return;
-					var el = dom.byId('zora-ipick-online');
-					if (el) el.innerHTML = '<div class="zora-ipick-sec-title">' + esc(Ltxt('在线图标 (Iconify)', 'Online Icons (Iconify)')) + '</div><div class="zora-ipick-status">' + esc(Ltxt('离线或无法访问 Iconify，仅显示本地图标', 'Offline — showing local icons only')) + '</div>';
+					setOnlineStatus(Ltxt('离线或无法访问 Iconify，仅显示本地图标', 'Offline — showing local icons only'));
 				});
+		};
+		var runOnlineSearch = function(rawQ, seq) {
+			var onlineEl = dom.byId('zora-ipick-online');
+			if (!onlineEl || seq !== self._iconSearchSeq) return;
+			var apiQ = resolveOnlineQuery(rawQ);
+			if (!apiQ || (/[\u4e00-\u9fff]/.test(apiQ) && !/[a-z0-9]/i.test(apiQ))) {
+				setOnlineStatus(Ltxt('暂未收录该中文词，试试英文关键词（如 car / nas / tv / speaker）或点击上方快捷词', 'Try an English keyword (e.g. car, nas, tv, speaker) or tap a quick tag above'));
+				return;
+			}
+			// Primary: router-side proxy RPC (works reliably on mobile 5G / China / Safari)
+			if (typeof zrpc.callIconSearch === 'function' && (!zrpc.hasZoraCore || zrpc.hasZoraCore())) {
+				zrpc.callIconSearch(apiQ, '24').then(function(res) {
+					if (seq !== self._iconSearchSeq) return;
+					if (res && res.success === true && Array.isArray(res.icons)) {
+						var items = [];
+						res.icons.forEach(function(it) {
+							if (!it || !it.prefix || !it.name || !it.body) return;
+							var san = zicons.sanitizeIconifyBody(it.body, it.width || 24, it.height || 24, it.prefix);
+							if (!san) return;
+							items.push({ prefix: it.prefix, name: it.name, key: makeKey(it.prefix, it.name), label: fmtLabel(it.name), body: san.body, vb: san.vb, stroke: san.stroke });
+						});
+						renderOnlineItems(items, seq);
+						return;
+					}
+					runBrowserFallback(apiQ, seq);
+				}).catch(function() {
+					if (seq !== self._iconSearchSeq) return;
+					runBrowserFallback(apiQ, seq);
+				});
+				return;
+			}
+			runBrowserFallback(apiQ, seq);
+		};
+		var syncQuickActive = function(qStr) {
+			var ql = String(qStr || '').trim().toLowerCase();
+			picker.querySelectorAll('.zora-ipick-chip').forEach(function(ch) {
+				ch.classList.toggle('is-active', !!ql && (ch.getAttribute('data-quick-q') || '').toLowerCase() === ql);
+			});
+		};
+		var triggerSearch = function(rawVal, immediate) {
+			var rawQ = String(rawVal || '').trim();
+			abortSearch();
+			syncQuickActive(rawQ);
+			var seq = ++self._iconSearchSeq;
+			self._onlineIconList = [];
+			if (!rawQ) {
+				if (bodyEl) bodyEl.innerHTML = buildDefaultBody();
+				return;
+			}
+			var qLower = rawQ.toLowerCase();
+			var enLower = (typeof zicons.translateIconQuery === 'function' ? zicons.translateIconQuery(rawQ) : rawQ).toLowerCase();
+			var matches = [], seen = {};
+			var pushIfMatch = function(it) {
+				if (!it || seen[it.key]) return;
+				var hay = (String(it.key || '') + ' ' + String(it.label || '')).toLowerCase();
+				if (hay.indexOf(qLower) !== -1 || (enLower && hay.indexOf(enLower) !== -1)) { seen[it.key] = 1; matches.push(it); }
+			};
+			((typeof zicons.listCustomIcons === 'function') ? zicons.listCustomIcons() : []).forEach(pushIfMatch);
+			zicons.listDeviceIcons().forEach(function(g) { g.items.forEach(pushIfMatch); });
+			var h = '';
+			if (matches.length > 0) {
+				h += hRow('zora-ipick-sec', [
+					'<div class="zora-ipick-sec-title">' + esc(Ltxt('本地匹配', 'Local Matches')) + '</div>',
+					hRow('zora-ipick-grid', matches.map(renderLocalTile))
+				]);
+			}
+			h += '<div id="zora-ipick-online" class="zora-ipick-sec">' +
+				onlineSecTitle +
+				'<div class="zora-ipick-status">' + esc(Ltxt('正在搜索在线图标...', 'Searching online icons...')) + '</div>' +
+			'</div>';
+			if (bodyEl) bodyEl.innerHTML = h;
+			if (immediate || !resolveOnlineQuery(rawQ)) runOnlineSearch(rawQ, seq);
+			else self._iconSearchTimer = setTimeout(function() { self._iconSearchTimer = null; runOnlineSearch(rawQ, seq); }, 350);
 		};
 
 		if (searchEl) {
+			var isComposing = false;
 			searchEl.addEventListener('click', function(ev) { ev.stopPropagation(); });
-			searchEl.addEventListener('input', function() {
-				var rawQ = String(searchEl.value || '').trim();
-				abortSearch();
-				var seq = ++self._iconSearchSeq;
-				self._onlineIconList = [];
-				if (!rawQ) {
-					if (bodyEl) bodyEl.innerHTML = buildDefaultBody();
-					return;
-				}
-				var qLower = rawQ.toLowerCase();
-				var enLower = (typeof zicons.translateIconQuery === 'function' ? zicons.translateIconQuery(rawQ) : rawQ).toLowerCase();
-				var matches = [], seen = {};
-				var pushIfMatch = function(it) {
-					if (!it || seen[it.key]) return;
-					var hay = (String(it.key || '') + ' ' + String(it.label || '')).toLowerCase();
-					if (hay.indexOf(qLower) !== -1 || (enLower && hay.indexOf(enLower) !== -1)) { seen[it.key] = 1; matches.push(it); }
-				};
-				((typeof zicons.listCustomIcons === 'function') ? zicons.listCustomIcons() : []).forEach(pushIfMatch);
-				zicons.listDeviceIcons().forEach(function(g) { g.items.forEach(pushIfMatch); });
-				var h = '';
-				if (matches.length > 0) {
-					h += hRow('zora-ipick-sec', [
-						'<div class="zora-ipick-sec-title">' + esc(Ltxt('本地匹配', 'Local Matches')) + '</div>',
-						hRow('zora-ipick-grid', matches.map(renderLocalTile))
-					]);
-				}
-				h += '<div id="zora-ipick-online" class="zora-ipick-sec">' +
-					'<div class="zora-ipick-sec-title">' + esc(Ltxt('在线图标 (Iconify)', 'Online Icons (Iconify)')) + '</div>' +
-					'<div class="zora-ipick-status">' + esc(Ltxt('正在搜索在线图标...', 'Searching online icons...')) + '</div>' +
-				'</div>';
-				if (bodyEl) bodyEl.innerHTML = h;
-				self._iconSearchTimer = setTimeout(function() { self._iconSearchTimer = null; runOnlineSearch(rawQ, seq); }, 350);
-			});
+			searchEl.addEventListener('compositionstart', function() { isComposing = true; });
+			searchEl.addEventListener('compositionend', function() { isComposing = false; triggerSearch(searchEl.value, false); });
+			searchEl.addEventListener('input', function() { if (!isComposing) triggerSearch(searchEl.value, false); });
 		}
+
+		picker.querySelectorAll('.zora-ipick-chip').forEach(function(ch) {
+			ch.addEventListener('click', function(ev) {
+				ev.stopPropagation();
+				var q = ch.getAttribute('data-quick-q') || '';
+				if (!q) return;
+				if (searchEl) searchEl.value = q;
+				triggerSearch(q, true);
+			});
+		});
 
 		picker.querySelectorAll('.zora-ipick-swatch').forEach(function(sw) {
 			sw.addEventListener('click', function(ev) {

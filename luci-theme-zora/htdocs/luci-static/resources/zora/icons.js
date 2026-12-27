@@ -389,14 +389,39 @@ var SVG_ALLOWED_ATTRS = {
 };
 
 var ICON_ZH_QUERY_MAP = [
+	// 3-char phrases first so longer keywords match before shorter substrings
 	['洗衣机', 'washing-machine'], ['无人机', 'drone'], ['服务器', 'server'], ['传感器', 'thermometer'],
-	['笔记本', 'laptop'], ['威联通', 'qnap'], ['特斯拉', 'tesla'], ['小米', 'xiaomi'], ['华为', 'huawei'],
-	['群晖', 'synology'], ['华硕', 'asus'], ['汽车', 'car'], ['扫地', 'vacuum'], ['空调', 'air-conditioner'],
-	['冰箱', 'fridge'], ['电视', 'tv'], ['音箱', 'speaker'], ['监控', 'camera'], ['摄像', 'camera'],
-	['打印', 'printer'], ['游戏', 'gamepad'], ['路由', 'router'], ['手机', 'smartphone'], ['电脑', 'laptop'],
-	['平板', 'tablet'], ['手表', 'watch'], ['耳机', 'headphones'], ['投影', 'projector'], ['门锁', 'lock'],
-	['插座', 'plug'], ['风扇', 'fan'], ['宠物', 'cat'], ['咖啡', 'coffee'], ['硬盘', 'hard-drive'],
-	['存储', 'hard-drive'], ['开关', 'toggle'], ['车', 'car'], ['灯', 'lamp'], ['猫', 'cat']
+	['笔记本', 'laptop'], ['威联通', 'qnap'], ['特斯拉', 'tesla'], ['显示器', 'monitor'],
+	['台式机', 'desktop'], ['极空间', 'nas'], ['黑群晖', 'synology'], ['铁威马', 'nas'],
+	['树莓派', 'raspberrypi'], ['香橙派', 'cpu'], ['软路由', 'router'], ['交换机', 'network'],
+	['低音炮', 'speaker'], ['游戏机', 'gamepad'], ['任天堂', 'nintendo'], ['净化器', 'air-purifier'],
+	['加湿器', 'droplets'], ['除湿机', 'droplets'], ['微波炉', 'microwave'], ['电饭煲', 'utensils'],
+	['烘干机', 'washing-machine'], ['洗碗机', 'utensils'], ['热水器', 'flame'], ['扫地机', 'robot-vacuum'],
+	['体脂秤', 'scale'], ['机顶盒', 'tv'], ['电视盒', 'tv'], ['投影仪', 'projector'],
+	['电动车', 'car-electric'], ['比亚迪', 'car'], ['智能锁', 'lock'], ['指纹锁', 'fingerprint'],
+	['温湿度', 'thermometer'], ['太阳能', 'sun'], ['虚拟机', 'layers'],
+	// 2-char keywords
+	['小米', 'xiaomi'], ['华为', 'huawei'], ['群晖', 'synology'], ['华硕', 'asus'],
+	['苹果', 'apple'], ['索尼', 'sony'], ['微软', 'microsoft'], ['三星', 'samsung'],
+	['联想', 'lenovo'], ['戴尔', 'dell'], ['惠普', 'hp'], ['海康', 'cctv'],
+	['大华', 'cctv'], ['萤石', 'cctv'], ['小爱', 'speaker'], ['米家', 'xiaomi'],
+	['飞牛', 'nas'], ['绿联', 'nas'], ['光猫', 'router'], ['网关', 'router'],
+	['无线', 'wifi'], ['台式', 'desktop'], ['主机', 'server'], ['容器', 'container'],
+	['汽车', 'car'], ['电车', 'car-electric'], ['蔚来', 'car'], ['理想', 'car'],
+	['极氪', 'car'], ['问界', 'car'], ['扫地', 'vacuum'], ['空调', 'air-conditioner'],
+	['冰箱', 'fridge'], ['电视', 'tv'], ['音箱', 'speaker'], ['音响', 'speaker'],
+	['功放', 'speaker'], ['监控', 'camera'], ['摄像', 'camera'], ['相机', 'camera'],
+	['打印', 'printer'], ['游戏', 'gamepad'], ['手柄', 'gamepad'], ['路由', 'router'],
+	['手机', 'smartphone'], ['电脑', 'laptop'], ['平板', 'tablet'], ['手表', 'watch'],
+	['耳机', 'headphones'], ['投影', 'projector'], ['门锁', 'lock'], ['插座', 'plug'],
+	['风扇', 'fan'], ['宠物', 'cat'], ['鱼缸', 'fish'], ['咖啡', 'coffee'],
+	['硬盘', 'hard-drive'], ['存储', 'hard-drive'], ['开关', 'toggle'], ['除湿', 'droplets'],
+	['窗帘', 'blinds'], ['门铃', 'bell'], ['猫眼', 'eye'], ['血压', 'heart'],
+	['蓝牙', 'bluetooth'], ['键盘', 'keyboard'], ['鼠标', 'mouse'], ['烟雾', 'flame'],
+	['水浸', 'droplets'], ['电池', 'battery'], ['电源', 'zap'], ['储能', 'battery-charging'],
+	['音乐', 'music'], ['影音', 'film'], ['电影', 'film'],
+	// 1-char fallbacks
+	['车', 'car'], ['灯', 'lamp'], ['猫', 'cat'], ['狗', 'dog'], ['书', 'book']
 ];
 
 function persistCustomIcons() {
@@ -508,11 +533,26 @@ function sanitizeIconifyBody(rawBody, width, height, prefix) {
 	return { vb: vb, stroke: stroke, body: body };
 }
 
+function hasNonAscii(s) {
+	return /[^\x00-\x7f]/.test(String(s || ''));
+}
+
 function translateIconQuery(raw) {
 	var q = String(raw || '').trim();
 	if (!q) return '';
 	for (var i = 0; i < ICON_ZH_QUERY_MAP.length; i++) {
 		if (q.indexOf(ICON_ZH_QUERY_MAP[i][0]) !== -1) return ICON_ZH_QUERY_MAP[i][1];
+	}
+	return q;
+}
+
+// Returns '' for unmatched CJK-only queries so Iconify isn't queried with raw Chinese
+function translateIconQueryStrict(raw) {
+	var q = translateIconQuery(raw);
+	if (!q) return '';
+	if (/[\u4e00-\u9fff]/.test(q)) {
+		var ascii = q.replace(/[^\x20-\x7e]+/g, ' ').replace(/\s+/g, ' ').trim();
+		return /[a-z0-9]/i.test(ascii) ? ascii : '';
 	}
 	return q;
 }
@@ -536,7 +576,9 @@ return baseclass.extend({
 	registerCustomIcon: registerCustomIcon,
 	listCustomIcons: listCustomIcons,
 	sanitizeIconifyBody: sanitizeIconifyBody,
+	hasNonAscii: hasNonAscii,
 	translateIconQuery: translateIconQuery,
+	translateIconQueryStrict: translateIconQueryStrict,
 	getDeviceIcon: function(key) {
 		var k = DEVICE_ICONS[key] ? key : 'generic', e = DEVICE_ICONS[k];
 		return { key: k, label: e.label, bg: e.bg, fg: e.fg, svg: wrapSvg(e, 16, false) };
