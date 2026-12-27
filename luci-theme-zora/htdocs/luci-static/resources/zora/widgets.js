@@ -1128,6 +1128,7 @@ return baseclass.extend({
 
 	updateWanPulse: function(doc) {
 		var ov = this.ov, box = ov.byId('zora-wp-body'); if (!box) return;
+		if (box.classList) box.classList.toggle('is-wp-history', !this._isWpLive());
 		if (doc && typeof doc === 'object') this.data.wan_pulse = doc;
 		var lang = zi18n.getLang(), en = (lang === 'en'), d = this.data.wan_pulse;
 		var splitBtn = ov.byId('zora-wp-split-btn'), probeBtn = ov.byId('zora-wp-probe-btn');
