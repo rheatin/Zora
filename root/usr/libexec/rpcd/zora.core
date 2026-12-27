@@ -4251,9 +4251,14 @@ function methods.appendpoints(app_name, ip, mac)
 		end
 	end
 	local canon_app = (matched_app and matched_app.name) or cname
+	local dr, dr_ts = nil, 0
+	if IDX.traffic and IDX.traffic.get_dest_rates then dr, dr_ts = IDX.traffic.get_dest_rates() end
+	local dns_ips = (jsonm and jsonm.load_cached) and jsonm.load_cached("/tmp/zora-dns-ips.json", function() return {} end)
+		or load_json_map("/tmp/zora-dns-ips.json", function() return {} end)
 	return IDX.devapps.endpoints(canon_app, ip, mac, os.time(), {
 		names = names_map, ips_by_mac = ips_by_mac, sigs = sigs_out, learned_ips = learned_out,
 		app_class = (matched_app and matched_app.class) or "", app_display = canon_app,
+		dest_rates = dr, dest_rates_ts = dr_ts, dns_ips = dns_ips,
 	})
 end
 

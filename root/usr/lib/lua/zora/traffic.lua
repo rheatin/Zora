@@ -31,7 +31,7 @@ local S = {
 	hist_mem = nil, hist_stat_key = nil, hist_tmp_ts = 0, hist_tmp_dirty = false,
 	honk_ct = nil, nf_ct = nil, wan_ct = nil, mincur = nil, mincur_ts = 0,
 	ct_app_mem = nil, ct_app_ts = 0, ct_save_ts = 0,
-	flow_rates = {}, flow_rates_ts = 0,
+	flow_rates = {}, dest_rates = {}, flow_rates_ts = 0,
 	gw_static = nil, df_cache = nil,
 }
 
@@ -67,6 +67,7 @@ local function clear_daemon_caches()
 	S.ct_app_ts = 0
 	S.ct_save_ts = 0
 	S.flow_rates = {}
+	S.dest_rates = {}
 	S.flow_rates_ts = 0
 end
 
@@ -538,7 +539,7 @@ function M.poll(now, honk_doc)
 		local in_warmup = (warmup_start > 0 and (now - warmup_start) < 8)
 		if not in_warmup then warmup_start = 0 end
 
-		local delta, flow_rates = {}, {}
+		local delta, flow_rates, dest_rates = {}, {}, {}
 		local function add_d(ip, du, dd, pu, pd)
 			if not ip or ip == r_ip or ip:sub(1, #prefix) ~= prefix or du + dd + pu + pd <= 0 then return end
 			local d = delta[ip]; if not d then d = { 0, 0, 0, 0 }; delta[ip] = d end
@@ -579,6 +580,14 @@ function M.poll(now, honk_doc)
 				local is_proxy = is_honk_proxy(c); if is_proxy == nil then return end
 				local ip = tostring(c.src or ""):match("^(%d+%.%d+%.%d+%.%d+)") or (c.src_mac and mac2ip[tostring(c.src_mac):lower()])
 				if not ip then return end
+				if ubps + dbps > 0 then
+					local src_ip = src_s:match("^(%d+%.%d+%.%d+%.%d+)") or ip
+					local dst_ip = dst_s:match("^(%d+%.%d+%.%d+%.%d+)") or ""
+					dest_rates[#dest_rates + 1] = {
+						src_ip = src_ip, dst_ip = dst_ip, domain = tostring(c.domain or ""),
+						up_bps = ubps, dn_bps = dbps,
+					}
+				end
 				if is_proxy then add_d(ip, 0, 0, du, dd) else add_d(ip, du, dd, 0, 0) end
 			end
 			for _, c in ipairs(honk_doc.tcp or {}) do take_h(c, "tcp") end
@@ -643,7 +652,14 @@ function M.poll(now, honk_doc)
 									local lport = is_in and dp1 or sp1
 									local rport = is_in and sp1 or dp1
 									local k4 = proto .. "|" .. ip .. ":" .. lport .. ">" .. rem_ip .. ":" .. rport
-									flow_rates[k4] = { up_bps = math.floor(du_ct / dt), dn_bps = math.floor(dd_ct / dt), ts = now }
+									local ubps, dbps = math.floor(du_ct / dt), math.floor(dd_ct / dt)
+									flow_rates[k4] = { up_bps = ubps, dn_bps = dbps, ts = now }
+									if ubps + dbps > 0 then
+										dest_rates[#dest_rates + 1] = {
+											src_ip = ip, dst_ip = rem_ip, domain = "",
+											up_bps = ubps, dn_bps = dbps,
+										}
+									end
 									if ct_app then
 										local cak = ip .. "|" .. rem_ip .. "|" .. proto .. "|" .. dp1
 										local prev_e = ct_app[cak]
@@ -820,6 +836,7 @@ function M.poll(now, honk_doc)
 		if cap_changed then M.apply_limits(now, true, capped) end
 
 		S.flow_rates = flow_rates
+		S.dest_rates = dest_rates
 		S.flow_rates_ts = now
 		save_json(D.LIVE_FILE or P.LIVE, { ts = now, dt = dt, warmup_ts = warmup_start, bps = bps, conns = conns, capped = capped, ring = ring })
 		return true
@@ -828,6 +845,10 @@ end
 
 function M.get_flow_rates()
 	return S.flow_rates, S.flow_rates_ts
+end
+
+function M.get_dest_rates()
+	return S.dest_rates, S.flow_rates_ts
 end
 
 -- CE-16b: dirty-gated flash writes for traffic_history.json & traffic_mins.json

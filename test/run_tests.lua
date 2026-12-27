@@ -1922,6 +1922,7 @@ with_tmpdir(function(dir)
 			IDX = { devapps = devapps, collect_devices_lite = function() return { { ip = "192.168.1.113", mac = "aa:bb:cc:dd:ee:21", host = "MacBook-Pro" } } end },
 			load_apps = function() return { apps = { { name = "GitHub", class = "dev", sigs = { { host = "github.com" }, { ip = "140.82.113.0/24" } } } } } end,
 			load_appips = function() return { GitHub = { "140.82.113.8" } } end,
+			load_json_map = function() return {} end,
 		})
 		check("zora.core methods.appendpoints compiles and handles nil fields safely", ae_ld ~= nil and ae_err == nil)
 		if ae_ld then
@@ -4692,20 +4693,23 @@ with_tmpdir(function(dir)
 		-- Poll 1 (t0): cold baseline + enters warmup
 		write_ct(1000, 4000, 5000, 2000)
 		trm.poll(t0, {
-			tcp = { { id = "hk-1", network = "TCP", src = "192.168.1.10:50100", dst = "93.184.216.34:443", outbound = "Proxy", upload_bytes = 1000, download_bytes = 2000 } },
+			tcp = { { id = "hk-1", network = "TCP", src = "192.168.1.10:50100", dst = "93.184.216.34:443", domain = "api.github.com", outbound = "Proxy", upload_bytes = 1000, download_bytes = 2000 } },
 			udp = { { id = "hk-u1", src = "192.168.1.10:50200", dst = "8.8.4.4:443", outbound = "Proxy", upload_bytes = 500, download_bytes = 1500 } },
 		})
 		local fr0, fr0_ts = trm.get_flow_rates()
-		check("traffic.get_flow_rates is empty during cold/warmup poll",
-			type(fr0) == "table" and next(fr0) == nil and fr0_ts == t0)
+		local dr0, dr0_ts = trm.get_dest_rates()
+		check("traffic.get_flow_rates and get_dest_rates are empty during cold/warmup poll",
+			type(fr0) == "table" and next(fr0) == nil and fr0_ts == t0
+			and type(dr0) == "table" and #dr0 == 0 and dr0_ts == t0)
 
 		-- Poll 2 (t0 + 10): past 8s warmup, dt = 10
 		write_ct(3000, 14000, 15000, 6000)
 		trm.poll(t0 + 10, {
-			tcp = { { id = "hk-1", network = "TCP", src = "192.168.1.10:50100", dst = "93.184.216.34:443", outbound = "Proxy", upload_bytes = 3500, download_bytes = 12000 } },
+			tcp = { { id = "hk-1", network = "TCP", src = "192.168.1.10:50100", dst = "93.184.216.34:443", domain = "api.github.com", outbound = "Proxy", upload_bytes = 3500, download_bytes = 12000 } },
 			udp = { { id = "hk-u1", src = "192.168.1.10:50200", dst = "8.8.4.4:443", outbound = "Proxy", upload_bytes = 1500, download_bytes = 6500 } },
 		})
 		local fr1, fr1_ts = trm.get_flow_rates()
+		local dr1, dr1_ts = trm.get_dest_rates()
 		local r_id = fr1["id:hk-1"]
 		local r_4t = fr1["tcp|192.168.1.10:50100>93.184.216.34:443"]
 		local r_u = fr1["udp|192.168.1.10:50200>8.8.4.4:443"]
@@ -4719,14 +4723,28 @@ with_tmpdir(function(dir)
 			and r_out and r_out.up_bps == 200 and r_out.dn_bps == 1000
 			and r_in and r_in.up_bps == 400 and r_in.dn_bps == 1000)
 
+		local dr_map = {}
+		for _, item in ipairs(dr1) do dr_map[item.src_ip .. "|" .. item.dst_ip .. "|" .. item.domain] = item end
+		local d_hk1 = dr_map["192.168.1.10|93.184.216.34|api.github.com"]
+		local d_hku = dr_map["192.168.1.10|8.8.4.4|"]
+		local d_out = dr_map["192.168.1.50|1.1.1.1|"]
+		local d_in = dr_map["192.168.1.60|8.8.8.8|"]
+		check("traffic.poll populates M.get_dest_rates() for Honk and direct nf_conntrack",
+			dr1_ts == t0 + 10 and #dr1 == 4
+			and d_hk1 and d_hk1.up_bps == 250 and d_hk1.dn_bps == 1000
+			and d_hku and d_hku.up_bps == 100 and d_hku.dn_bps == 500
+			and d_out and d_out.up_bps == 200 and d_out.dn_bps == 1000
+			and d_in and d_in.up_bps == 400 and d_in.dn_bps == 1000)
+
 		-- Poll 3 (t0 + 12): no byte delta -> fresh table replaces previous rates (zero stale entries)
 		trm.poll(t0 + 12, {
-			tcp = { { id = "hk-1", network = "TCP", src = "192.168.1.10:50100", dst = "93.184.216.34:443", outbound = "Proxy", upload_bytes = 3500, download_bytes = 12000 } },
+			tcp = { { id = "hk-1", network = "TCP", src = "192.168.1.10:50100", dst = "93.184.216.34:443", domain = "api.github.com", outbound = "Proxy", upload_bytes = 3500, download_bytes = 12000 } },
 			udp = {},
 		})
 		local fr2, fr2_ts = trm.get_flow_rates()
-		check("traffic.poll replaces S.flow_rates each pass so idle flows drop to empty",
-			fr2_ts == t0 + 12 and next(fr2) == nil)
+		local dr2, dr2_ts = trm.get_dest_rates()
+		check("traffic.poll replaces S.flow_rates and S.dest_rates each pass so idle flows drop to empty",
+			fr2_ts == t0 + 12 and next(fr2) == nil and dr2_ts == t0 + 12 and #dr2 == 0)
 	end
 
 	-- 29b. modules.liveflows attaches up_bps/dn_bps, sorts active ahead of idle, rejects stale >5s, and supports CLI fallback
@@ -4825,6 +4843,101 @@ with_tmpdir(function(dir)
 
 		check("zora.core wires IDX.traffic.get_flow_rates into IDX.modules.setup",
 			H.core_src:find("flow_rates = function() if IDX.traffic and IDX.traffic.get_flow_rates", 1, true) ~= nil)
+	end
+
+	-- 29c. devapps.endpoints joins live dest_rates with zero double-counting, zero cross-app leakage, stale rejection, and live-rate ranking
+	do
+		local ddir = dir .. "/devapps_dest_rates"
+		nfs.mkdirr(ddir)
+		local t1 = mk_ts(2026, 8, 1, 14, 0, 0)
+		local now_t = t1 + 120 -- past DEST_ACTIVE_SEC (30s) so active requires live speed
+		devapps.setup(make_mock_deps(ddir, {
+			now_fn = function() return now_t end,
+			ip_to_mac = function()
+				return {
+					["192.168.1.71"] = "aa:bb:cc:dd:ee:71",
+					["192.168.1.72"] = "aa:bb:cc:dd:ee:72",
+				}
+			end,
+		}))
+
+		devapps.record_batch(t1, {
+			-- Device .71 (larger cumulative bytes: 68000 for GitHub)
+			{ ip = "192.168.1.71", app = "GitHub", bytes = 50000, up = 5000, dn = 45000, host = "big-idle.github.com", dst_ip = "140.82.113.1", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.71", app = "GitHub", bytes = 5000, up = 1000, dn = 4000, host = "api.github.com", dst_ip = "140.82.113.5", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.71", app = "GitHub", bytes = 3000, up = 500, dn = 2500, host = "api.github.com", dst_ip = "140.82.113.6", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.71", app = "GitHub", bytes = 3000, up = 500, dn = 2500, host = "cdn.github.com", dst_ip = "140.82.113.5", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.71", app = "GitHub", bytes = 3000, up = 500, dn = 2500, host = "cdn.github.com", dst_ip = "104.16.1.1", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.71", app = "GitHub", bytes = 4000, up = 1000, dn = 3000, host = "direct.github.com", dst_ip = "198.51.100.77", mode = "direct", outbound = "direct" },
+			-- Device .71 UnrelatedApp (both distinct IP and shared CDN IP 104.16.1.1)
+			{ ip = "192.168.1.71", app = "UnrelatedApp", bytes = 12000, up = 2000, dn = 10000, host = "other.cdn.example", dst_ip = "104.16.1.1", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.71", app = "UnrelatedApp", bytes = 9000, up = 1000, dn = 8000, host = "noise.other.example", dst_ip = "9.9.9.9", mode = "proxy", outbound = "Proxy" },
+			-- Device .72 (smaller cumulative bytes: 23000 for GitHub, but higher live speed!)
+			{ ip = "192.168.1.72", app = "GitHub", bytes = 20000, up = 2000, dn = 18000, host = "big-idle.github.com", dst_ip = "140.82.113.1", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.72", app = "GitHub", bytes = 3000, up = 500, dn = 2500, host = "api.github.com", dst_ip = "140.82.113.5", mode = "proxy", outbound = "Proxy" },
+		})
+
+		local live_rates = {
+			-- Exact domain match (uppercase + trailing dot normalized) on .71 -> api.github.com (+100 / +900)
+			{ src_ip = "192.168.1.71", dst_ip = "140.82.113.5", domain = "API.GitHub.com.", up_bps = 100, dn_bps = 900 },
+			-- Multi-IP fallback match on .71 second IP (140.82.113.6) -> api.github.com (+50 / +450)
+			{ src_ip = "192.168.1.71", dst_ip = "140.82.113.6", domain = "", up_bps = 50, dn_bps = 450 },
+			-- Shared IP (140.82.113.5 belongs to both api.github.com=8000B and cdn.github.com=6000B): must assign ONCE to highest-bytes api.github.com (+20 / +80)
+			{ src_ip = "192.168.1.71", dst_ip = "140.82.113.5", domain = "", up_bps = 20, dn_bps = 80 },
+			-- Direct flow resolved through dns_ips -> direct.github.com (+300 / +1700)
+			{ src_ip = "192.168.1.71", dst_ip = "198.51.100.77", domain = "", up_bps = 300, dn_bps = 1700 },
+			-- Device .72 live flow (higher total rate than .71 despite fewer bytes) -> api.github.com (+500 / +4500)
+			{ src_ip = "192.168.1.72", dst_ip = "140.82.113.5", domain = "api.github.com", up_bps = 500, dn_bps = 4500 },
+			-- Unrelated app distinct IP -> must not leak
+			{ src_ip = "192.168.1.71", dst_ip = "9.9.9.9", domain = "noise.other.example", up_bps = 9999, dn_bps = 9999 },
+			-- Unrelated app sharing CDN IP 104.16.1.1 -> must not leak into cdn.github.com
+			{ src_ip = "192.168.1.71", dst_ip = "104.16.1.1", domain = "other.cdn.example", up_bps = 8888, dn_bps = 8888 },
+		}
+		local dns_ips = { ["198.51.100.77"] = { h = "direct.github.com", t = now_t - 5 } }
+
+		-- App-wide fresh join
+		local g = devapps.endpoints("GitHub", "", "", now_t, {
+			dest_rates = live_rates, dest_rates_ts = now_t - 2, dns_ips = dns_ips,
+		})
+		check("devapps.endpoints (app-wide) joins live rates accurately, prevents double-counting & cross-app leakage, and ranks active ahead of idle",
+			g.up_bps == 970 and g.dn_bps == 7630
+			and #g.endpoints == 4
+			and g.endpoints[1].key == "api.github.com" and g.endpoints[1].up_bps == 670 and g.endpoints[1].dn_bps == 5930 and g.endpoints[1].active == true
+			and g.endpoints[2].key == "direct.github.com" and g.endpoints[2].up_bps == 300 and g.endpoints[2].dn_bps == 1700 and g.endpoints[2].active == true
+			and g.endpoints[3].key == "big-idle.github.com" and g.endpoints[3].up_bps == 0 and g.endpoints[3].dn_bps == 0 and g.endpoints[3].active == false
+			and g.endpoints[4].key == "cdn.github.com" and g.endpoints[4].up_bps == 0 and g.endpoints[4].dn_bps == 0 and g.endpoints[4].active == false
+			and #g.devices == 2
+			and g.devices[1].ip == "192.168.1.72" and g.devices[1].up_bps == 500 and g.devices[1].dn_bps == 4500 and g.devices[1].active == true
+			and g.devices[2].ip == "192.168.1.71" and g.devices[2].up_bps == 470 and g.devices[2].dn_bps == 3130 and g.devices[2].active == true)
+
+		-- Per-device fresh join (.71 only; .72 flows excluded, direct.github.com 2000B/s beats api.github.com 1600B/s)
+		local d71 = devapps.endpoints("GitHub", "192.168.1.71", "", now_t, {
+			dest_rates = live_rates, dest_rates_ts = now_t - 1, dns_ips = dns_ips,
+		})
+		check("devapps.endpoints (per-device) scopes live rates strictly to target device and ranks by live speed",
+			d71.up_bps == 470 and d71.dn_bps == 3130
+			and #d71.endpoints == 4
+			and d71.endpoints[1].key == "direct.github.com" and d71.endpoints[1].up_bps == 300 and d71.endpoints[1].dn_bps == 1700 and d71.endpoints[1].active == true
+			and d71.endpoints[2].key == "api.github.com" and d71.endpoints[2].up_bps == 170 and d71.endpoints[2].dn_bps == 1430 and d71.endpoints[2].active == true
+			and d71.endpoints[3].key == "big-idle.github.com" and d71.endpoints[3].up_bps == 0 and d71.endpoints[3].dn_bps == 0 and d71.endpoints[3].active == false
+			and d71.endpoints[4].key == "cdn.github.com" and d71.endpoints[4].up_bps == 0 and d71.endpoints[4].dn_bps == 0 and d71.endpoints[4].active == false)
+
+		-- Stale dest_rates (>5s) ignored; falls back to descending cumulative bytes order
+		local gs = devapps.endpoints("GitHub", "", "", now_t, {
+			dest_rates = live_rates, dest_rates_ts = now_t - 6, dns_ips = dns_ips,
+		})
+		check("devapps.endpoints ignores stale dest_rates (>5s) and preserves cumulative bytes ordering",
+			gs.up_bps == 0 and gs.dn_bps == 0
+			and gs.endpoints[1].key == "big-idle.github.com" and gs.endpoints[1].up_bps == 0 and gs.endpoints[1].dn_bps == 0 and gs.endpoints[1].active == false
+			and gs.endpoints[2].key == "api.github.com" and gs.endpoints[2].up_bps == 0 and gs.endpoints[2].dn_bps == 0
+			and gs.endpoints[3].key == "cdn.github.com" and gs.endpoints[3].up_bps == 0 and gs.endpoints[3].dn_bps == 0
+			and gs.endpoints[4].key == "direct.github.com" and gs.endpoints[4].up_bps == 0 and gs.endpoints[4].dn_bps == 0
+			and gs.devices[1].ip == "192.168.1.71" and gs.devices[1].up_bps == 0 and gs.devices[1].dn_bps == 0 and gs.devices[1].active == false
+			and gs.devices[2].ip == "192.168.1.72" and gs.devices[2].up_bps == 0 and gs.devices[2].dn_bps == 0 and gs.devices[2].active == false)
+
+		check("zora.core wires IDX.traffic.get_dest_rates and dns_ips into methods.appendpoints",
+			H.core_src:find("IDX.traffic.get_dest_rates", 1, true) ~= nil
+			and H.core_src:find("dest_rates = dr, dest_rates_ts = dr_ts, dns_ips = dns_ips", 1, true) ~= nil)
 	end
 end)
 

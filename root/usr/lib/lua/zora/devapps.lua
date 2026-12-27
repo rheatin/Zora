@@ -839,6 +839,17 @@ local function cmp_bytes_last(key_f)
 	end
 end
 
+local function cmp_rate_bytes_last(key_f)
+	return function(a, b)
+		local ra = (tonumber(a.up_bps) or 0) + (tonumber(a.dn_bps) or 0)
+		local rb = (tonumber(b.up_bps) or 0) + (tonumber(b.dn_bps) or 0)
+		if ra ~= rb then return ra > rb end
+		if a.bytes ~= b.bytes then return a.bytes > b.bytes end
+		if a.last_ts ~= b.last_ts then return a.last_ts > b.last_ts end
+		return a[key_f] < b[key_f]
+	end
+end
+
 function M.view(ip, mac, range, now_override)
 	local now = tonumber(now_override) or now_ts()
 	if range ~= "yesterday" and range ~= "week" then range = "today" end
@@ -1111,14 +1122,117 @@ function M.endpoints(app_name, filter_ip, filter_mac, now_override, meta)
 	local ddoc = jm().load(dests_path(), function() return nil end)
 	local devs_map = (type(ddoc) == "table" and ddoc.day == today and type(ddoc.devs) == "table") and ddoc.devs or {}
 	local app_lc, endpoints_out, devices_out, total_direct, total_proxy, total_up, total_dn = cname:lower(), {}, {}, 0, 0, 0, 0
+	local is_dev_mode = (resolved_ip ~= "" or req_mac ~= "")
+	local dest_rates, rates_ts = meta.dest_rates, tonumber(meta.dest_rates_ts) or 0
+	local dns_ips = (type(meta.dns_ips) == "table") and meta.dns_ips or {}
+	local rates_fresh = (type(dest_rates) == "table" and rates_ts > 0 and (now - rates_ts) <= 5 and (rates_ts - now) <= 5)
+	local ep_rate, dev_rate, total_up_bps, total_dn_bps = {}, {}, 0, 0
 
-	if resolved_ip ~= "" or req_mac ~= "" then
+	if rates_fresh then
+		local ep_keys, ip_to_key, other_hosts = {}, {}, {}
+		local function index_dev_app(dip, amap)
+			local epmap = find_app_bucket(amap, cname, app_lc)
+			if type(epmap) ~= "table" then return end
+			local ek, ik, ik_rank = {}, {}, {}
+			for key, rec in pairs(epmap) do
+				if type(rec) == "table" then
+					ek[key] = key
+					local ckey = norm_dest_entry(key, "")
+					if ckey and ckey ~= key and not ek[ckey] then ek[ckey] = key end
+					local rank_b = (tonumber(rec.d) or 0) + (tonumber(rec.p) or 0)
+					local rank_t = tonumber(rec.t) or 0
+					local function bind_ip(rip)
+						if type(rip) ~= "string" or rip == "" then return end
+						local prev = ik_rank[rip]
+						if not prev or rank_b > prev[1] or (rank_b == prev[1] and (rank_t > prev[2] or (rank_t == prev[2] and key < prev[3]))) then
+							ik[rip] = key
+							ik_rank[rip] = { rank_b, rank_t, key }
+						end
+					end
+					if type(rec.ips) == "table" then
+						for _, rip in ipairs(rec.ips) do bind_ip(rip) end
+					end
+					if key:match("^%d+%.%d+%.%d+%.%d+$") then bind_ip(key) end
+				end
+			end
+			if next(ek) ~= nil then
+				ep_keys[dip], ip_to_key[dip] = ek, ik
+				-- Track hostnames explicitly owned by other apps on this device so shared CDN IPs never leak across apps.
+				local oh = {}
+				for _, other_ep in pairs(amap) do
+					if other_ep ~= epmap and type(other_ep) == "table" then
+						for okey in pairs(other_ep) do
+							if type(okey) == "string" and okey ~= "" and not okey:match("^%d+%.%d+%.%d+%.%d+$") then
+								local ck = norm_dest_entry(okey, "")
+								if ck and ck ~= "" then oh[ck] = true end
+							end
+						end
+					end
+				end
+				if next(oh) ~= nil then other_hosts[dip] = oh end
+			end
+		end
+		if is_dev_mode then
+			if resolved_ip ~= "" and type(devs_map[resolved_ip]) == "table" then
+				index_dev_app(resolved_ip, devs_map[resolved_ip])
+			end
+		else
+			for dip, amap in pairs(devs_map) do
+				if type(amap) == "table" then index_dev_app(dip, amap) end
+			end
+		end
+
+		if next(ep_keys) ~= nil then
+			for _, r in ipairs(dest_rates) do
+				if type(r) == "table" then
+					local src_ip = type(r.src_ip) == "string" and r.src_ip or ""
+					local ek = (src_ip ~= "") and (not is_dev_mode or src_ip == resolved_ip) and ep_keys[src_ip] or nil
+					if ek then
+						local ubps, dbps = tonumber(r.up_bps) or 0, tonumber(r.dn_bps) or 0
+						if ubps < 0 then ubps = 0 end
+						if dbps < 0 then dbps = 0 end
+						if ubps + dbps > 0 then
+							local dst_ip = type(r.dst_ip) == "string" and r.dst_ip or ""
+							local dom = type(r.domain) == "string" and r.domain or ""
+							if dom == "" and dst_ip ~= "" then
+								local de = dns_ips[dst_ip]
+								if type(de) == "table" and type(de.h) == "string" then dom = de.h
+								elseif type(de) == "string" then dom = de end
+							end
+							local rate_key, rate_h, rate_ip = norm_dest_entry(dom, dst_ip)
+							local matched_key = rate_key and ek[rate_key] or nil
+							if not matched_key and rate_ip ~= "" then
+								local oh = other_hosts[src_ip]
+								if not (rate_h ~= "" and oh and oh[rate_h]) then
+									local ik = ip_to_key[src_ip]
+									matched_key = ik and ik[rate_ip] or nil
+								end
+							end
+							if matched_key then
+								local er = ep_rate[matched_key]
+								if not er then er = { up_bps = 0, dn_bps = 0 }; ep_rate[matched_key] = er end
+								er.up_bps, er.dn_bps = er.up_bps + ubps, er.dn_bps + dbps
+								local drr = dev_rate[src_ip]
+								if not drr then drr = { up_bps = 0, dn_bps = 0 }; dev_rate[src_ip] = drr end
+								drr.up_bps, drr.dn_bps = drr.up_bps + ubps, drr.dn_bps + dbps
+								total_up_bps, total_dn_bps = total_up_bps + ubps, total_dn_bps + dbps
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if is_dev_mode then
 		local epmap = (resolved_ip ~= "") and find_app_bucket(devs_map[resolved_ip], cname, app_lc) or nil
 		if type(epmap) == "table" then
 			for key, rec in pairs(epmap) do
 				if type(rec) == "table" then
 					local db, pb, lt = tonumber(rec.d) or 0, tonumber(rec.p) or 0, tonumber(rec.t) or 0
 					local ub, dnb = tonumber(rec.u) or 0, tonumber(rec.dn) or 0
+					local er = ep_rate[key]
+					local eu, ed = er and er.up_bps or 0, er and er.dn_bps or 0
 					total_direct, total_proxy = total_direct + db, total_proxy + pb
 					total_up, total_dn = total_up + ub, total_dn + dnb
 					endpoints_out[#endpoints_out + 1] = {
@@ -1126,14 +1240,15 @@ function M.endpoints(app_name, filter_ip, filter_mac, now_override, meta)
 						ips = merge_ips_dedup(rec.ips, nil, MAX_DEST_IPS),
 						bytes = db + pb, direct_bytes = db, proxy_bytes = pb,
 						up_bytes = ub, dn_bytes = dnb,
+						up_bps = eu, dn_bps = ed,
 						hits = tonumber(rec.n) or 0, last_ts = lt,
-						active = (lt > 0 and (now - lt) <= DEST_ACTIVE_SEC),
+						active = ((eu + ed) > 0) or (lt > 0 and (now - lt) <= DEST_ACTIVE_SEC),
 						outbound = type(rec.g) == "string" and rec.g or "", dev_count = 1,
 					}
 				end
 			end
 		end
-		table.sort(endpoints_out, cmp_bytes_last("key"))
+		table.sort(endpoints_out, cmp_rate_bytes_last("key"))
 	else
 		local ep_agg, dev_agg = {}, {}
 		for dip, amap in pairs(devs_map) do
@@ -1197,29 +1312,35 @@ function M.endpoints(app_name, filter_ip, filter_mac, now_override, meta)
 		end
 
 		for _, cur in pairs(ep_agg) do
+			local er = ep_rate[cur.key]
+			local eu, ed = er and er.up_bps or 0, er and er.dn_bps or 0
 			total_direct, total_proxy = total_direct + cur.d, total_proxy + cur.p
 			total_up, total_dn = total_up + cur.u, total_dn + cur.dn
 			endpoints_out[#endpoints_out + 1] = {
 				key = cur.key, host = cur.host, ips = cur.ips, bytes = cur.d + cur.p,
 				direct_bytes = cur.d, proxy_bytes = cur.p, up_bytes = cur.u, dn_bytes = cur.dn,
+				up_bps = eu, dn_bps = ed,
 				hits = cur.n, last_ts = cur.t,
-				active = (cur.t > 0 and (now - cur.t) <= DEST_ACTIVE_SEC), outbound = cur.g, dev_count = cur.dev_count,
+				active = ((eu + ed) > 0) or (cur.t > 0 and (now - cur.t) <= DEST_ACTIVE_SEC), outbound = cur.g, dev_count = cur.dev_count,
 			}
 		end
-		table.sort(endpoints_out, cmp_bytes_last("key"))
+		table.sort(endpoints_out, cmp_rate_bytes_last("key"))
 		if #endpoints_out > MAX_GLOBAL_DESTS then endpoints_out = copy_capped(endpoints_out, MAX_GLOBAL_DESTS) end
 
 		for _, dr in pairs(dev_agg) do
 			local dmac = dr.mac ~= "" and dr.mac or (dr.ip ~= "" and ip_to_mac[dr.ip]) or ""
+			local drr = (dr.ip ~= "") and dev_rate[dr.ip] or nil
+			local du, dd = drr and drr.up_bps or 0, drr and drr.dn_bps or 0
 			devices_out[#devices_out + 1] = {
 				ip = dr.ip, mac = dmac, name = resolve_dev_name(dr.ip, dmac, names_norm, meta.names, dev_by_mac, dev_by_ip),
 				bytes = dr.bytes, direct_bytes = dr.direct_bytes, proxy_bytes = dr.proxy_bytes,
 				up_bytes = dr.up_bytes, dn_bytes = dr.dn_bytes,
+				up_bps = du, dn_bps = dd,
 				endpoints_count = dr.endpoints_count, last_ts = dr.last_ts,
-				active = (dr.last_ts > 0 and (now - dr.last_ts) <= DEST_ACTIVE_SEC),
+				active = ((du + dd) > 0) or (dr.last_ts > 0 and (now - dr.last_ts) <= DEST_ACTIVE_SEC),
 			}
 		end
-		table.sort(devices_out, cmp_bytes_last("ip"))
+		table.sort(devices_out, cmp_rate_bytes_last("ip"))
 	end
 
 	local res = {
@@ -1229,6 +1350,7 @@ function M.endpoints(app_name, filter_ip, filter_mac, now_override, meta)
 		ip = resolved_ip, mac = resolved_mac,
 		total_bytes = total_direct + total_proxy, direct_bytes = total_direct, proxy_bytes = total_proxy,
 		up_bytes = total_up, dn_bytes = total_dn,
+		up_bps = total_up_bps, dn_bps = total_dn_bps,
 		endpoints = endpoints_out, devices = devices_out,
 		sigs = copy_capped(meta.sigs, MAX_META_LIST), learned_ips = copy_capped(meta.learned_ips, MAX_META_LIST),
 	}
