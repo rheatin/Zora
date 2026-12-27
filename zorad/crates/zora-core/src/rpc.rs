@@ -1,0 +1,4568 @@
+//! All 18 strictly read-only M1 RPC handlers, `ZoraDispatcher`, and trait
+//! implementations for `zora_ubus::UbusHandler` and `zora_api::RpcDispatcher`.
+//!
+//! STRICT M1 INVARIANT: No handler in this module ever writes to `/etc/zora/*`,
+//! `/tmp/zora-*`, `nftables`, `uci`, `dnsmasq`, or `honk`.
+
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{json, Map, Value};
+use tokio::process::Command;
+use tokio::time::{timeout, Duration};
+use tracing::debug;
+use zora_api::{RpcDispatchError, RpcDispatcher};
+use zora_ebpf::EbpfRuntime;
+use zora_geoip::GeoIpManager;
+use zora_ubus::{MethodSpec, UbusHandler, UbusInvokeError};
+
+use crate::honk::{HonkClient, ProxyEngineInfo};
+use crate::params::{param_bool, param_csv, param_i64, param_str, param_usize};
+use crate::state::{
+    read_uptime_secs,
+    detect_wan_dev, extract_ep_ip, format_local_day, format_local_hour,
+    is_private_or_special_ip, list_sys_net_devs, local_day_start_ts, local_tm, normalize_mac,
+    now_unix_secs, parse_day_ts, parse_wg_ini, pid_alive, proc_find_pid_by_cmdline,
+    proc_find_pid_by_name, read_arp_entries, read_conntrack_entries, read_conntrack_stat,
+    read_dhcp_leases, read_gateway_static, read_global_ipv6, read_loadavg, read_meminfo,
+    read_string_bounded, read_sys_br_ports, read_sys_net_attr, read_temp_c, read_trimmed,
+    read_u64_file, read_uci_option, read_uci_section_exists, read_wg_uapi_socket, scan_procs,
+    statvfs_storage, udp_port_listening, JsonFileCache, ProcEntry,
+};
+use crate::{is_allowed_external, is_write_method, rpc_schema_json, ubus_method_specs};
+
+/// Runtime path configuration for [`ZoraDispatcher`]. All paths are strictly read-only in M1.
+#[derive(Debug, Clone)]
+pub struct ZoraConfig {
+    pub state_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub leases_path: PathBuf,
+    pub arp_path: PathBuf,
+    pub conntrack_path: PathBuf,
+    pub wg_conf_path: PathBuf,
+    pub wg_sb_conf_path: PathBuf,
+    pub wg_sock_path: PathBuf,
+    pub rule_file: PathBuf,
+    pub watch_pid_file: PathBuf,
+    pub daemon_timers_file: PathBuf,
+    pub dispatcher_uc_path: PathBuf,
+    pub uci_dir: PathBuf,
+    pub run_nft_selfcheck: bool,
+}
+
+impl Default for ZoraConfig {
+    fn default() -> Self {
+        Self {
+            state_dir: PathBuf::from("/etc/zora"),
+            tmp_dir: PathBuf::from("/tmp"),
+            leases_path: PathBuf::from("/tmp/dhcp.leases"),
+            arp_path: PathBuf::from("/proc/net/arp"),
+            conntrack_path: PathBuf::from("/proc/net/nf_conntrack"),
+            wg_conf_path: PathBuf::from("/etc/wg-home/wg0.conf"),
+            wg_sb_conf_path: PathBuf::from("/etc/wg-home/config.json"),
+            wg_sock_path: PathBuf::from("/var/run/wireguard/wg0.sock"),
+            rule_file: PathBuf::from("/usr/share/nftables.d/ruleset-post/90-zora-block.nft"),
+            watch_pid_file: PathBuf::from("/var/run/zora-watch.pid"),
+            daemon_timers_file: PathBuf::from("/var/run/zora-daemon.timers"),
+            dispatcher_uc_path: PathBuf::from("/usr/share/ucode/luci/dispatcher.uc"),
+            uci_dir: PathBuf::from("/etc/config"),
+            run_nft_selfcheck: true,
+        }
+    }
+}
+
+/// Core M1 read-only RPC dispatcher serving both `zora-ubus` (`zora.v4`) and `zora-api` (`:9530`).
+pub struct ZoraDispatcher {
+    cfg: ZoraConfig,
+    cache: JsonFileCache,
+    honk: HonkClient,
+    geoip: Arc<GeoIpManager>,
+    ebpf: Arc<EbpfRuntime>,
+}
+
+impl ZoraDispatcher {
+    pub fn new(cfg: ZoraConfig, geoip: Arc<GeoIpManager>, ebpf: Arc<EbpfRuntime>) -> Self {
+        let cache = JsonFileCache::new();
+        let honk = HonkClient::new(cfg.state_dir.clone(), cfg.tmp_dir.clone(), cache.clone());
+        Self {
+            cfg,
+            cache,
+            honk,
+            geoip,
+            ebpf,
+        }
+    }
+
+    pub fn with_defaults(geoip: Arc<GeoIpManager>, ebpf: Arc<EbpfRuntime>) -> Self {
+        Self::new(ZoraConfig::default(), geoip, ebpf)
+    }
+
+    /// Returns `zora_ubus::MethodSpec` definitions for all 18 M1 ubus methods.
+    pub fn ubus_method_specs(&self) -> Vec<MethodSpec> {
+        ubus_method_specs()
+    }
+
+    fn state_path(&self, name: &str) -> PathBuf {
+        self.cfg.state_dir.join(name)
+    }
+
+    fn tmp_path(&self, name: &str) -> PathBuf {
+        self.cfg.tmp_dir.join(name)
+    }
+
+    fn current_version(&self) -> String {
+        read_trimmed(&self.state_path("version"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "3.10.1".to_string())
+    }
+
+    fn load_features(&self) -> Value {
+        if let Some(doc) = self.cache.load(&self.state_path("features.json")) {
+            if doc.is_object() {
+                return (*doc).clone();
+            }
+        }
+        json!({
+            "profile": "full",
+            "appid": true,
+            "adblock": true,
+            "presence": true,
+            "dns_learn": true,
+            "dns_radar": true,
+            "wg": true,
+            "qos": true
+        })
+    }
+
+    fn feature_enabled(&self, feat: &Value, key: &str) -> bool {
+        feat.get(key).and_then(|v| v.as_bool()).unwrap_or(true)
+    }
+
+    /// Core dispatch switch for all 18 strictly read-only M1 RPCs.
+    pub async fn dispatch_m1(&self, method: &str, params: Value) -> Result<Value, String> {
+        debug!(method, "dispatching read-only M1 RPC");
+        match method {
+            "status" => Ok(self.rpc_status()),
+            "capabilities" => Ok(self.rpc_capabilities().await),
+            "syshealth" => Ok(self.rpc_syshealth().await),
+            "ipv6get" => Ok(self.rpc_ipv6get()),
+            "trafficlive" => Ok(self.rpc_trafficlive(&params)),
+            "liveflows" => Ok(self.rpc_liveflows(&params).await),
+            "proxymap" => Ok(self.rpc_proxymap().await),
+            "modules_snapshot" => Ok(self.rpc_modules_snapshot(&params).await),
+            "devicetimeline" => Ok(self.rpc_devicetimeline()),
+            "dashboard" => Ok(self.rpc_dashboard().await),
+            "selfcheck" => Ok(self.rpc_selfcheck().await),
+            "feedlist" => Ok(self.rpc_feedlist()),
+            "feedpresets" => Ok(self.rpc_feedpresets()),
+            "geoipstatus" => Ok(self.rpc_geoipstatus()),
+            "wgget" => Ok(self.rpc_wgget().await),
+            "tunnelsget" => Ok(self.rpc_tunnelsget().await),
+            "list" => Ok(self.rpc_list(&params)),
+            "ebpfstats" => Ok(self.rpc_ebpfstats()),
+            _ => Err(format!("unknown or disabled RPC method: {method}")),
+        }
+    }
+
+    // =========================================================================
+    // 1. status
+    // =========================================================================
+    fn rpc_status(&self) -> Value {
+        let blocked = self.cache.load_object_or_empty(&self.state_path("blocked.json"));
+        let blocked_count = blocked.as_object().map(|m| m.len()).unwrap_or(0);
+        json!({
+            "success": true,
+            "running": true,
+            "version": self.current_version(),
+            "engine": "zorad-v4-m1",
+            "blocked_count": blocked_count,
+            "ebpf_active": self.ebpf.is_active(),
+        })
+    }
+
+    // =========================================================================
+    // 2. capabilities
+    // =========================================================================
+    async fn rpc_capabilities(&self) -> Value {
+        let engine_info = self.honk.detect_engine().await;
+        self.build_capabilities(&engine_info).await
+    }
+
+    async fn build_capabilities(&self, p: &ProxyEngineInfo) -> Value {
+        let procs = scan_procs();
+        let net_devs = list_sys_net_devs();
+        let caps_cache = self.cache.load(&self.tmp_path("zora-caps-cache.json"));
+
+        let qosmate_from_cache = caps_cache
+            .as_ref()
+            .and_then(|c| c.get("qosmate"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let qosmate_from_sys = net_devs.iter().any(|d| d.starts_with("ifb-"));
+        let qosmate = qosmate_from_cache || qosmate_from_sys;
+
+        let wg_home = Path::new("/sys/class/net/wg0").exists()
+            || self.cfg.wg_conf_path.exists()
+            || self.cfg.wg_sb_conf_path.exists()
+            || Path::new("/etc/init.d/wg-go").exists()
+            || Path::new("/usr/bin/wireguard-go").exists()
+            || proc_find_pid_by_name(&procs, "sing-box").is_some()
+            || proc_find_pid_by_name(&procs, "wireguard-go").is_some();
+
+        let lucky = caps_cache
+            .as_ref()
+            .and_then(|c| c.get("lucky"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || proc_find_pid_by_name(&procs, "lucky").is_some();
+
+        let has_tcpdump = Path::new("/usr/sbin/tcpdump").exists()
+            || Path::new("/usr/bin/tcpdump").exists()
+            || caps_cache
+                .as_ref()
+                .and_then(|c| c.get("has_tcpdump"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let tcpdump_running = proc_find_pid_by_name(&procs, "tcpdump").is_some();
+
+        let feat = self.load_features();
+        let proxy_active = p.engine != "none";
+        let autodirect = p.engine == "honk" && Path::new("/usr/sbin/zora-autodirect").exists();
+        let autodirect_reason = if !proxy_active {
+            "未检测到 Honk / OpenClash / sing-box 代理内核".to_string()
+        } else if p.engine != "honk" {
+            format!(
+                "AutoDirect 自动写入仅支持 Honk 规则源，当前为 {}（仅提供兜底观测）",
+                p.label
+            )
+        } else if !autodirect {
+            "未安装 /usr/sbin/zora-autodirect".to_string()
+        } else {
+            String::new()
+        };
+
+        let (dns_learn, dns_learn_reason) = if !self.feature_enabled(&feat, "dns_learn") {
+            (false, "被动 DNS 学习已在功能模块中关闭".to_string())
+        } else if self.ebpf.is_active() {
+            (true, String::new())
+        } else if !has_tcpdump {
+            (false, "tcpdump 未安装，被动 DNS 学习未启用".to_string())
+        } else if !Path::new("/usr/sbin/zora-dnslearn").exists() {
+            (
+                false,
+                "zora-dnslearn 未安装，被动 DNS 学习未启用".to_string(),
+            )
+        } else {
+            let active = tcpdump_running || self.tmp_path("zora-dns-ips.json").exists();
+            (
+                active,
+                if active {
+                    String::new()
+                } else {
+                    "被动 DNS 学习进程未运行".to_string()
+                },
+            )
+        };
+
+        let domain_log = read_uci_option(&self.cfg.uci_dir.join("dhcp"), "@dnsmasq[0]", "logqueries")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+
+        let tunnels_doc = self.build_tunnels_snapshot(&procs, &net_devs).await;
+        let tunnels: Vec<String> = tunnels_doc
+            .get("providers")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|pr| {
+                        pr.get("installed").and_then(|v| v.as_bool()).unwrap_or(false)
+                            || pr.get("running").and_then(|v| v.as_bool()).unwrap_or(false)
+                    })
+                    .filter_map(|pr| pr.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mem_mb = read_meminfo().total_mb;
+        let ebpf_st = self.ebpf.stats();
+        let recommend_full =
+            feat.get("profile").and_then(|v| v.as_str()) == Some("light") && mem_mb >= 512;
+
+        json!({
+            "success": true,
+            "running": true,
+            "proxy_engine": &p.engine,
+            "proxy_label": &p.label,
+            "proxy_active": proxy_active,
+            "autodirect": autodirect,
+            "autodirect_reason": autodirect_reason,
+            "dns_learn": dns_learn,
+            "dns_learn_reason": dns_learn_reason,
+            "domain_log": domain_log,
+            "qosmate": qosmate,
+            "wg_home": wg_home,
+            "lucky": lucky,
+            "tunnels": tunnels,
+            "features": feat,
+            "mem_mb": mem_mb,
+            "mem_total_mb": mem_mb,
+            "recommend_full": recommend_full,
+            "ebpf": {
+                "active": ebpf_st.active,
+                "degraded_reason": ebpf_st.degraded_reason,
+                "attached": ebpf_st.attached,
+                "dns_cache_entries": ebpf_st.dns_cache_entries,
+            }
+        })
+    }
+
+    // =========================================================================
+    // 3. syshealth (ZERO shell forks)
+    // =========================================================================
+    async fn rpc_syshealth(&self) -> Value {
+        let now = now_unix_secs();
+        let ct_count = read_u64_file(Path::new("/proc/sys/net/netfilter/nf_conntrack_count")).unwrap_or(0);
+        let ct_max = read_u64_file(Path::new("/proc/sys/net/netfilter/nf_conntrack_max")).unwrap_or(262144);
+        let ct_pct = if ct_max > 0 {
+            ((ct_count as f64 * 1000.0 / ct_max as f64).floor()) / 10.0
+        } else {
+            0.0
+        };
+        let ct_stat = read_conntrack_stat();
+
+        let mem = read_meminfo();
+        let load = read_loadavg();
+        let uptime_s = read_uptime_secs();
+        let gws = read_gateway_static();
+        let temp_c = read_temp_c();
+        let storage = statvfs_storage("/overlay").or_else(|| statvfs_storage("/"));
+
+        let lan_info = self.read_lan_info();
+        let lan_dev = lan_info.primary_dev.clone();
+        let lan_mac = read_sys_net_attr(&lan_dev, "address")
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+
+        let wp = self
+            .cache
+            .load(&self.tmp_path("zora-wan-pulse.json"))
+            .or_else(|| self.cache.load(&self.state_path("wan_pulse.json")));
+        let wp_ts = wp
+            .as_ref()
+            .and_then(|d| d.get("ts"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let wp_fresh = wp_ts > 0 && now.saturating_sub(wp_ts) <= 300;
+
+        let wan_dev = wp
+            .as_ref()
+            .and_then(|d| d.get("wan_dev"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(detect_wan_dev);
+
+        let oper = read_sys_net_attr(&wan_dev, "operstate").unwrap_or_default();
+        let carrier = read_sys_net_attr(&wan_dev, "carrier").unwrap_or_default();
+        let mut wan_up =
+            oper == "up" || (wan_dev.starts_with("ppp") && oper == "unknown") || carrier == "1";
+        if !wan_up && wp_fresh {
+            wan_up = wp
+                .as_ref()
+                .and_then(|d| d.get("wan_up"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        }
+
+        let wan_ip = wp
+            .as_ref()
+            .and_then(|d| d.get("wan_ip"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let wan_ip6 = wp
+            .as_ref()
+            .and_then(|d| d.get("wan_ip6"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                read_global_ipv6(Some(&wan_dev))
+                    .into_iter()
+                    .next()
+                    .map(|(_, ip)| ip)
+                    .unwrap_or_default()
+            });
+
+        let (wan_isp, wan_loc, wan_geo) = if !wan_ip.is_empty() {
+            if let Some(f) = self.geoip.fields(&wan_ip) {
+                let loc = if !f.province.is_empty() && !f.city.is_empty() && f.province != f.city {
+                    format!("{}/{}", f.province, f.city)
+                } else if !f.city.is_empty() {
+                    f.city.clone()
+                } else if !f.province.is_empty() {
+                    f.province.clone()
+                } else {
+                    f.cc.clone()
+                };
+                (f.isp.clone(), loc, self.geoip.short(&wan_ip))
+            } else {
+                (String::new(), String::new(), String::new())
+            }
+        } else {
+            (String::new(), String::new(), String::new())
+        };
+
+        let latest = wp.as_ref().and_then(|d| d.get("latest")).cloned();
+        let wan_latency_ms = latest.as_ref().and_then(|l| {
+            l.get("cn_ms")
+                .or_else(|| l.get("proxy_ms"))
+                .or_else(|| l.get("dns_ms"))
+                .and_then(|v| v.as_f64())
+        });
+        let wan_loss_pct = wp
+            .as_ref()
+            .and_then(|d| d.get("loss_pct"))
+            .and_then(|v| v.as_f64());
+
+        let stun = self
+            .cache
+            .load(&self.tmp_path("zora-stun-cache.json"))
+            .filter(|d| {
+                d.get("verdict")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+            })
+            .map(|d| (*d).clone());
+
+        let procs = scan_procs();
+        let net_devs = list_sys_net_devs();
+        let engine_info = self.honk.detect_engine().await;
+        let proxy_active = engine_info.engine != "none";
+        let proxy_installed = proxy_active
+            || Path::new("/etc/init.d/honk").exists()
+            || Path::new("/usr/bin/honk-core").exists()
+            || Path::new("/etc/honk/config.dae").exists()
+            || Path::new("/etc/init.d/openclash").exists()
+            || Path::new("/etc/init.d/homeproxy").exists()
+            || Path::new("/etc/init.d/sing-box").exists();
+
+        let honk_svc = if !proxy_installed {
+            json!({
+                "id": "honk", "name": "honk", "label": "代理内核", "engine": "none",
+                "ok": true, "running": false, "installed": false, "optional": true,
+                "state": "not_installed", "detail": "未安装（可选）"
+            })
+        } else if proxy_active {
+            json!({
+                "id": "honk", "name": &engine_info.engine, "label": &engine_info.label,
+                "engine": &engine_info.engine, "ok": true, "running": true,
+                "installed": true, "optional": true, "state": "running",
+                "detail": format!("{} active", engine_info.label)
+            })
+        } else {
+            json!({
+                "id": "honk", "name": "honk", "label": "代理内核", "engine": "none",
+                "ok": false, "running": false, "installed": true, "optional": true,
+                "state": "down", "detail": "stopped"
+            })
+        };
+
+        let ifb_dev = format!("ifb-{wan_dev}");
+        let qos_ok = net_devs.iter().any(|d| d == &ifb_dev || d.starts_with("ifb-"))
+            || self
+                .cache
+                .load(&self.tmp_path("zora-caps-cache.json"))
+                .and_then(|c| c.get("qosmate").and_then(|v| v.as_bool()))
+                .unwrap_or(false);
+        let qos_installed = qos_ok
+            || Path::new("/etc/init.d/qosmate").exists()
+            || Path::new("/etc/config/qosmate").exists();
+        let qos_svc = if !qos_installed {
+            json!({
+                "id": "qosmate", "name": "qosmate", "label": "QoSmate (HFSC+CAKE)",
+                "ok": true, "installed": false, "optional": true,
+                "state": "not_installed", "detail": "未安装（可选）"
+            })
+        } else if qos_ok {
+            json!({
+                "id": "qosmate", "name": "qosmate", "label": "QoSmate (HFSC+CAKE)",
+                "ok": true, "installed": true, "optional": true,
+                "state": "running", "detail": "active"
+            })
+        } else {
+            json!({
+                "id": "qosmate", "name": "qosmate", "label": "QoSmate (HFSC+CAKE)",
+                "ok": false, "installed": true, "optional": true,
+                "state": "down", "detail": "inactive"
+            })
+        };
+
+        let wg_installed = self.cfg.wg_conf_path.exists()
+            || self.cfg.wg_sb_conf_path.exists()
+            || Path::new("/sys/class/net/wg0").exists()
+            || Path::new("/etc/init.d/wg-go").exists()
+            || Path::new("/etc/init.d/wg-home").exists();
+        let wg_pid = proc_find_pid_by_cmdline(&procs, "wireguard-go")
+            .or_else(|| proc_find_pid_by_cmdline(&procs, "wg-home/config.json"));
+        let wg_running = wg_pid.is_some() || Path::new("/sys/class/net/wg0").exists();
+        let wg_svc = make_opt_svc(
+            "wghome",
+            "wg-home",
+            "WireGuard",
+            wg_installed,
+            wg_running,
+            wg_pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| if wg_running { "wg0".to_string() } else { "stopped".to_string() }),
+        );
+
+        let lucky_installed = Path::new("/etc/init.d/lucky").exists()
+            || Path::new("/usr/bin/lucky").exists()
+            || Path::new("/usr/sbin/lucky").exists();
+        let lucky_pid = proc_find_pid_by_name(&procs, "lucky");
+        let lucky_svc = make_opt_svc(
+            "lucky",
+            "lucky",
+            "Lucky",
+            lucky_installed || lucky_pid.is_some(),
+            lucky_pid.is_some(),
+            lucky_pid.map(|p| p.to_string()).unwrap_or_else(|| "stopped".to_string()),
+        );
+
+        let dnsmasq_pid = proc_find_pid_by_name(&procs, "dnsmasq");
+        let dnsmasq_svc = make_req_svc(
+            "dnsmasq",
+            "Dnsmasq",
+            dnsmasq_pid.is_some(),
+            dnsmasq_pid.map(|p| p.to_string()).unwrap_or_else(|| "stopped".to_string()),
+        );
+
+        let watch_pid = read_u64_file(&self.cfg.watch_pid_file).and_then(|p| u32::try_from(p).ok());
+        let watch_up = watch_pid.map(pid_alive).unwrap_or(false)
+            || proc_find_pid_by_cmdline(&procs, "zora-watch").is_some();
+        let watch_detail = if let Some(p) = watch_pid.filter(|&p| pid_alive(p)) {
+            p.to_string()
+        } else if let Some(p) = proc_find_pid_by_cmdline(&procs, "zora-watch") {
+            p.to_string()
+        } else {
+            "stopped".to_string()
+        };
+        let watch_svc = make_req_svc("zorawatch", "Zora Watcher", watch_up, watch_detail);
+
+        let mut wan_phys =
+            read_uci_option(&self.cfg.uci_dir.join("network"), "wan", "device").unwrap_or_default();
+        if wan_phys.is_empty() || wan_phys.starts_with('@') {
+            wan_phys = wan_dev.clone();
+        }
+        let wan_br = read_sys_br_ports(&wan_phys);
+        if let Some(first) = wan_br.first() {
+            wan_phys = first.clone();
+        }
+        let lan_br = read_sys_br_ports(&lan_dev);
+        let lan_phys = match lan_br.len() {
+            0 => lan_dev.clone(),
+            1 => lan_br[0].clone(),
+            n => format!("{}+{}", lan_br[0], n - 1),
+        };
+
+        let dnssec_proxy = check_dnssec_proxy(Path::new("/etc/dnsmasq.conf"));
+
+        json!({
+            "success": true,
+            "running": true,
+            "ts": now,
+            "wan_dev": &wan_dev,
+            "lan_dev": &lan_dev,
+            "conntrack": {
+                "count": ct_count,
+                "max": ct_max,
+                "pct": ct_pct,
+                "drop": ct_stat.drop,
+                "early_drop": ct_stat.early_drop,
+                "insert_failed": ct_stat.insert_failed,
+            },
+            "memory": {
+                "total_kb": mem.total_kb,
+                "avail_kb": mem.avail_kb,
+                "used_kb": mem.used_kb,
+                "pct": mem.pct,
+            },
+            "system": {
+                "load1": load.load1,
+                "load5": load.load5,
+                "load15": load.load15,
+                "uptime_s": uptime_s,
+                "cpu_cores": gws.cpu_cores,
+                "temp_c": temp_c,
+                "oom_count": 0,
+                "oom_last": "",
+            },
+            "storage": &storage,
+            "gateway": {
+                "hostname": gws.hostname,
+                "model": gws.model,
+                "arch": gws.arch,
+                "cpu_model": gws.cpu_model,
+                "cpu_cores": gws.cpu_cores,
+                "openwrt_ver": gws.openwrt_ver,
+                "kernel": gws.kernel,
+                "temp_c": temp_c,
+                "uptime_s": uptime_s,
+                "storage": &storage,
+                "lan_dev": &lan_dev,
+                "lan_devs": lan_info.devs,
+                "lan_subnets": lan_info.subnets,
+                "lan_phys": lan_phys,
+                "lan_ip": lan_info.primary_ip,
+                "lan_mac": lan_mac,
+                "wan_dev": &wan_dev,
+                "wan_phys": wan_phys,
+                "wan_up": wan_up,
+                "wan_ip": wan_ip,
+                "wan_ip6": wan_ip6,
+                "wan_isp": wan_isp,
+                "wan_loc": wan_loc,
+                "wan_geo": wan_geo,
+                "wan_latency_ms": wan_latency_ms,
+                "wan_loss_pct": wan_loss_pct,
+                "wan_latency": latest.as_ref().map(|l| json!({
+                    "cn_ms": l.get("cn_ms"),
+                    "proxy_ms": l.get("proxy_ms"),
+                    "dns_ms": l.get("dns_ms"),
+                })),
+                "dnssec_proxy": dnssec_proxy,
+                "stun": stun,
+            },
+            "services": [
+                honk_svc,
+                qos_svc,
+                wg_svc,
+                lucky_svc,
+                dnsmasq_svc,
+                watch_svc,
+            ],
+            "qos": {
+                "active": qos_ok,
+                "up": [],
+                "down": [],
+            }
+        })
+    }
+
+    // =========================================================================
+    // 4. ipv6get (pure /proc/net/if_inet6 + /etc/config/{network,dhcp})
+    // =========================================================================
+    fn rpc_ipv6get(&self) -> Value {
+        let wan_dev = detect_wan_dev();
+        let wan_v6 = read_uci_option(&self.cfg.uci_dir.join("network"), "wan", "ipv6")
+            .unwrap_or_default();
+        let lan_ra =
+            read_uci_option(&self.cfg.uci_dir.join("dhcp"), "lan", "ra").unwrap_or_default();
+
+        let all_v6 = read_global_ipv6(None);
+        let wan_ip6 = all_v6
+            .iter()
+            .find(|(d, _)| d == &wan_dev)
+            .map(|(_, ip)| ip.clone())
+            .unwrap_or_default();
+        let enabled = (!wan_v6.is_empty() && wan_v6 != "0")
+            || lan_ra == "server"
+            || !wan_ip6.is_empty();
+
+        let addrs: Vec<Value> = all_v6
+            .into_iter()
+            .map(|(dev, addr)| json!({ "dev": dev, "addr": addr }))
+            .collect();
+
+        json!({
+            "success": true,
+            "running": true,
+            "enabled": enabled,
+            "wan_ip6": wan_ip6,
+            "lan_ra": lan_ra,
+            "wan_dev": wan_dev,
+            "addrs": addrs,
+        })
+    }
+
+    // =========================================================================
+    // 5. trafficlive
+    // =========================================================================
+    fn rpc_trafficlive(&self, params: &Value) -> Value {
+        let now = now_unix_secs() as i64;
+        let mut range = param_str(params, "range", "today");
+        let day_raw = param_str(params, "day", "");
+        let day_sel = if is_yyyy_mm_dd(&day_raw) {
+            day_raw
+        } else {
+            String::new()
+        };
+        let start_at = param_str(params, "start_at", "");
+        let end_at = param_str(params, "end_at", "");
+        let s_ts = param_i64(params, "start_ts")
+            .or_else(|| (!start_at.is_empty()).then(|| start_at.parse::<i64>().ok()).flatten());
+        let e_ts = param_i64(params, "end_ts")
+            .or_else(|| (!end_at.is_empty()).then(|| end_at.parse::<i64>().ok()).flatten());
+
+        let live = self.cache.load_object_or_empty(&self.tmp_path("zora-traffic-live.json"));
+        let hist = self
+            .cache
+            .load(&self.tmp_path("zora-traffic-hist.json"))
+            .filter(|v| v.get("hours").is_some() || v.get("days").is_some())
+            .or_else(|| self.cache.load(&self.state_path("traffic_history.json")))
+            .unwrap_or_else(|| Arc::new(json!({ "hours": {}, "days": {} })));
+        let _mins = self.cache.load(&self.tmp_path("zora-traffic-mins.json"));
+        let limits = self.cache.load_object_or_empty(&self.state_path("limits.json"));
+        let names = self.load_normalized_names();
+        let known = self.cache.load_object_or_empty(&self.state_path("known_devices.json"));
+        let presence = self.load_presence_doc();
+
+        let mut rule_by_ip: HashMap<String, Value> = HashMap::new();
+        if let Some(rules) = limits.get("rules").and_then(|v| v.as_array()) {
+            for r in rules {
+                if let Some(ip) = r.get("ip").and_then(|v| v.as_str()) {
+                    if !ip.is_empty() {
+                        rule_by_ip.insert(ip.to_string(), r.clone());
+                    }
+                }
+            }
+        }
+
+        let ip_to_mac = build_ip_to_mac(&known, presence.as_deref());
+        let devs_list = self.collect_devices_readonly();
+        let mut by_ip_dev: HashMap<String, &DeviceRow> = HashMap::new();
+        for d in &devs_list {
+            if !d.ip.is_empty() {
+                by_ip_dev.insert(d.ip.clone(), d);
+            }
+        }
+
+        let hours_map = hist.get("hours").and_then(|v| v.as_object());
+        let days_map = hist.get("days").and_then(|v| v.as_object());
+
+        let mut dkeys: Vec<String> = days_map
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        dkeys.sort_by(|a, b| b.cmp(a));
+
+        let mut daily_rows = Vec::with_capacity(dkeys.len());
+        for k in &dkeys {
+            if let Some(b) = days_map.and_then(|m| m.get(k)) {
+                let (du, dd, pu, pd) = bucket_4way(b);
+                daily_rows.push(json!({
+                    "day": k,
+                    "direct_up": du, "direct_dn": dd, "proxy_up": pu, "proxy_dn": pd,
+                    "direct": du + dd, "proxy": pu + pd, "up": du + pu, "dn": dd + pd,
+                    "total": du + dd + pu + pd,
+                    "wan_rx": val_u64(b.get("wrx")),
+                    "wan_tx": val_u64(b.get("wtx")),
+                }));
+            }
+        }
+
+        let mut agg_dev: HashMap<String, [u64; 4]> = HashMap::new();
+        let mut sum_wrx = 0u64;
+        let mut sum_wtx = 0u64;
+        let mut series: Vec<Value> = Vec::new();
+
+        let mut merge_bucket = |b: Option<&Value>| {
+            let Some(b) = b else { return };
+            sum_wrx = sum_wrx.saturating_add(val_u64(b.get("wrx")));
+            sum_wtx = sum_wtx.saturating_add(val_u64(b.get("wtx")));
+            if let Some(dev_map) = b.get("dev").and_then(|v| v.as_object()) {
+                for (ip, arr_v) in dev_map {
+                    if let Some(arr) = arr_v.as_array() {
+                        let e = agg_dev.entry(ip.clone()).or_insert([0; 4]);
+                        for (slot, item) in e.iter_mut().zip(arr.iter()) {
+                            *slot = slot.saturating_add(val_u64(Some(item)));
+                        }
+                    }
+                }
+            }
+        };
+
+        let push_pt = |series: &mut Vec<Value>, label: String, key: String, b: Option<&Value>, ts: Option<i64>| {
+            let (du, dd, pu, pd) = b.map(bucket_4way).unwrap_or((0, 0, 0, 0));
+            series.push(json!({
+                "label": label,
+                "key": key,
+                "ts": ts,
+                "du": du, "dd": dd, "pu": pu, "pd": pd,
+                "direct": du + dd, "proxy": pu + pd, "up": du + pu, "dn": dd + pd,
+            }));
+        };
+
+        let is_hist = !day_sel.is_empty() || range == "custom" || range == "yesterday";
+
+        if !day_sel.is_empty() {
+            range = "day".to_string();
+            merge_bucket(days_map.and_then(|m| m.get(&day_sel)));
+            for h in 0..24 {
+                let k = format!("{day_sel} {h:02}");
+                push_pt(&mut series, format!("{h:02}"), k.clone(), hours_map.and_then(|m| m.get(&k)), None);
+            }
+        } else if range == "custom" && (s_ts.is_some() || e_ts.is_some()) {
+            let mut st = s_ts.unwrap_or_else(|| e_ts.unwrap_or(now) - 86400);
+            let mut et = e_ts.unwrap_or(now);
+            if st > et {
+                std::mem::swap(&mut st, &mut et);
+            }
+            if et - st <= 72 * 3600 {
+                let mut t = st - st.rem_euclid(3600);
+                let df = format_local_day(st);
+                let dt = format_local_day(et);
+                while t <= et {
+                    let k = format_local_hour(t);
+                    let b = hours_map.and_then(|m| m.get(&k));
+                    merge_bucket(b);
+                    let lbl = if df == dt {
+                        k.get(11..13).unwrap_or(&k).to_string()
+                    } else {
+                        k.get(5..13).unwrap_or(&k).to_string()
+                    };
+                    push_pt(&mut series, lbl, k, b, Some(t));
+                    t += 3600;
+                }
+            } else {
+                let mut t = local_day_start_ts(st);
+                let end_day = local_day_start_ts(et);
+                while t <= end_day {
+                    let k = format_local_day(t);
+                    let b = days_map.and_then(|m| m.get(&k));
+                    merge_bucket(b);
+                    push_pt(&mut series, k.get(5..10).unwrap_or(&k).to_string(), k, b, Some(t));
+                    t += 86400;
+                }
+            }
+        } else if range == "yesterday" {
+            let day = format_local_day(now - 86400);
+            merge_bucket(days_map.and_then(|m| m.get(&day)));
+            for h in 0..24 {
+                let k = format!("{day} {h:02}");
+                push_pt(&mut series, format!("{h:02}"), k.clone(), hours_map.and_then(|m| m.get(&k)), None);
+            }
+        } else if range == "24h" {
+            for i in (0..24).rev() {
+                let t = now - i * 3600;
+                let k = format_local_hour(t);
+                let b = hours_map.and_then(|m| m.get(&k));
+                merge_bucket(b);
+                push_pt(&mut series, k.get(11..13).unwrap_or(&k).to_string(), k, b, Some(t));
+            }
+        } else if matches!(range.as_str(), "7d" | "30d" | "90d" | "180d" | "this_week" | "this_month" | "all") {
+            let today_start = local_day_start_ts(now);
+            let start_day = match range.as_str() {
+                "7d" => today_start - 6 * 86400,
+                "30d" => today_start - 29 * 86400,
+                "90d" => today_start - 89 * 86400,
+                "180d" => today_start - 179 * 86400,
+                "this_week" => {
+                    let (_, _, _, _, wday) = local_tm(now);
+                    let iso = if wday == 0 { 7 } else { wday as i64 };
+                    today_start - (iso - 1) * 86400
+                }
+                "this_month" => {
+                    let (_, _, mday, _, _) = local_tm(now);
+                    today_start - (mday as i64 - 1) * 86400
+                }
+                _ => dkeys
+                    .last()
+                    .and_then(|d| parse_day_ts(d))
+                    .map(|oldest| oldest.min(today_start))
+                    .unwrap_or(today_start),
+            };
+            let mut t = start_day;
+            while t <= today_start {
+                let k = format_local_day(t);
+                let b = days_map.and_then(|m| m.get(&k));
+                merge_bucket(b);
+                push_pt(&mut series, k.get(5..10).unwrap_or(&k).to_string(), k, b, Some(t));
+                t += 86400;
+            }
+        } else {
+            // Default: "today"
+            let day = format_local_day(now);
+            merge_bucket(days_map.and_then(|m| m.get(&day)));
+            for h in 0..24 {
+                let k = format!("{day} {h:02}");
+                push_pt(&mut series, format!("{h:02}"), k.clone(), hours_map.and_then(|m| m.get(&k)), None);
+            }
+        }
+
+        let mut dev_days_map: HashMap<String, Vec<Value>> = HashMap::new();
+        for k in &dkeys {
+            if let Some(dev_m) = days_map
+                .and_then(|m| m.get(k))
+                .and_then(|b| b.get("dev"))
+                .and_then(|v| v.as_object())
+            {
+                for (ip, arr_v) in dev_m {
+                    if let Some(arr) = arr_v.as_array() {
+                        let du = val_u64(arr.first());
+                        let dd = val_u64(arr.get(1));
+                        let pu = val_u64(arr.get(2));
+                        let pd = val_u64(arr.get(3));
+                        if du + dd + pu + pd > 0 {
+                            dev_days_map.entry(ip.clone()).or_default().push(json!({
+                                "day": k,
+                                "direct_up": du, "direct_dn": dd, "proxy_up": pu, "proxy_dn": pd,
+                                "direct": du + dd, "proxy": pu + pd, "up": du + pu, "dn": dd + pd,
+                                "total": du + dd + pu + pd,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let live_bps = live.get("bps").and_then(|v| v.as_object());
+        let live_conns = live.get("conns").and_then(|v| v.as_object());
+        let live_capped = live.get("capped").and_then(|v| v.as_object());
+
+        let mut all_ips: HashSet<String> = agg_dev.keys().cloned().collect();
+        if !is_hist {
+            if let Some(m) = live_bps {
+                all_ips.extend(m.keys().cloned());
+            }
+            if let Some(m) = live_conns {
+                all_ips.extend(m.keys().cloned());
+            }
+        }
+        all_ips.extend(rule_by_ip.keys().cloned());
+
+        let mut rows: Vec<(u64, u64, Value)> = Vec::new();
+        let (mut tot_du, mut tot_dd, mut tot_pu, mut tot_pd) = (0u64, 0u64, 0u64, 0u64);
+        let (mut tot_du_bps, mut tot_dd_bps, mut tot_pu_bps, mut tot_pd_bps) = (0u64, 0u64, 0u64, 0u64);
+        let mut active_hosts = 0usize;
+
+        for ip in all_ips {
+            let a = agg_dev.get(&ip).copied().unwrap_or([0; 4]);
+            let bp = if !is_hist {
+                live_bps.and_then(|m| m.get(&ip))
+            } else {
+                None
+            };
+            let du_b = val_u64(bp.and_then(|v| v.get("du")));
+            let dd_b = val_u64(bp.and_then(|v| v.get("dd")));
+            let pu_b = val_u64(bp.and_then(|v| v.get("pu")));
+            let pd_b = val_u64(bp.and_then(|v| v.get("pd")));
+            let up_bps = du_b + pu_b;
+            let dn_bps = dd_b + pd_b;
+            let total = a[0] + a[1] + a[2] + a[3];
+
+            tot_du += a[0];
+            tot_dd += a[1];
+            tot_pu += a[2];
+            tot_pd += a[3];
+            tot_du_bps += du_b;
+            tot_dd_bps += dd_b;
+            tot_pu_bps += pu_b;
+            tot_pd_bps += pd_b;
+
+            let dev = by_ip_dev.get(&ip).copied();
+            let rule = rule_by_ip.get(&ip);
+            let conns = if !is_hist {
+                val_u64(live_conns.and_then(|m| m.get(&ip)))
+            } else {
+                0
+            };
+
+            let raw_mac = dev
+                .map(|d| d.mac.as_str())
+                .filter(|m| !m.is_empty())
+                .or_else(|| rule.and_then(|r| r.get("mac")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+                .or_else(|| ip_to_mac.get(&ip).map(|s| s.as_str()))
+                .unwrap_or("");
+            let mac = normalize_mac(raw_mac).unwrap_or_else(|| raw_mac.to_string());
+
+            let is_online = dev.map(|d| d.online).unwrap_or(false) || (up_bps + dn_bps > 0);
+            if is_online {
+                active_hosts += 1;
+            }
+
+            let name = (!mac.is_empty())
+                .then(|| names.get(&mac).cloned())
+                .flatten()
+                .or_else(|| {
+                    dev.and_then(|d| {
+                        if !d.host.is_empty() {
+                            Some(d.host.clone())
+                        } else if !d.vendor.is_empty() {
+                            Some(d.vendor.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .or_else(|| {
+                    rule.and_then(|r| r.get("note"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+
+            let row = json!({
+                "ip": &ip,
+                "mac": mac,
+                "name": name,
+                "online": is_online,
+                "blocked": dev.map(|d| d.blocked).unwrap_or(false),
+                "ingress": "",
+                "ingress_tag": "",
+                "direct_up": a[0], "direct_dn": a[1], "proxy_up": a[2], "proxy_dn": a[3],
+                "direct": a[0] + a[1], "proxy": a[2] + a[3], "up": a[0] + a[2], "dn": a[1] + a[3],
+                "total": total,
+                "up_bps": up_bps, "dn_bps": dn_bps,
+                "direct_up_bps": du_b, "direct_dn_bps": dd_b,
+                "proxy_up_bps": pu_b, "proxy_dn_bps": pd_b,
+                "conns": conns,
+                "ct_limit": val_u64(rule.and_then(|r| r.get("ct_limit"))),
+                "ct_capped": live_capped.and_then(|m| m.get(&ip)).and_then(|v| v.as_bool()).unwrap_or(false),
+                "days": dev_days_map.remove(&ip).unwrap_or_default(),
+                "rule": rule.cloned(),
+            });
+            rows.push((total, up_bps + dn_bps, row));
+        }
+
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let devices: Vec<Value> = rows.into_iter().map(|(_, _, v)| v).collect();
+
+        let lan_info = self.read_lan_info();
+        let totals = json!({
+            "up_bps": tot_du_bps + tot_pu_bps,
+            "dn_bps": tot_dd_bps + tot_pd_bps,
+            "direct_up_bps": tot_du_bps,
+            "direct_dn_bps": tot_dd_bps,
+            "proxy_up_bps": tot_pu_bps,
+            "proxy_dn_bps": tot_pd_bps,
+            "direct_up": tot_du,
+            "direct_dn": tot_dd,
+            "proxy_up": tot_pu,
+            "proxy_dn": tot_pd,
+            "direct_bytes": tot_du + tot_dd,
+            "proxy_bytes": tot_pu + tot_pd,
+            "up_bytes": tot_du + tot_pu,
+            "dn_bytes": tot_dd + tot_pd,
+            "total_bytes": tot_du + tot_dd + tot_pu + tot_pd,
+            "wan_rx": sum_wrx,
+            "wan_tx": sum_wtx,
+            "active_hosts": active_hosts,
+            "ct_count": read_u64_file(Path::new("/proc/sys/net/netfilter/nf_conntrack_count")).unwrap_or(0),
+            "ct_max": read_u64_file(Path::new("/proc/sys/net/netfilter/nf_conntrack_max")).unwrap_or(262144),
+        });
+
+        let live_ring = if !is_hist {
+            live.get("ring")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        json!({
+            "success": true,
+            "running": true,
+            "range": range,
+            "day": day_sel,
+            "start_at": start_at,
+            "end_at": end_at,
+            "start_ts": s_ts,
+            "end_ts": e_ts,
+            "ts": now,
+            "sample_ts": val_u64(live.get("ts")),
+            "wan_dev": detect_wan_dev(),
+            "lan_dev": lan_info.primary_dev,
+            "lan_devs": lan_info.devs,
+            "summary": &totals,
+            "totals": totals,
+            "daily": daily_rows,
+            "devices": devices,
+            "series": series,
+            "live_ring": live_ring,
+        })
+    }
+
+    // =========================================================================
+    // 6. liveflows
+    // =========================================================================
+    async fn rpc_liveflows(&self, params: &Value) -> Value {
+        let engine_info = self.honk.detect_engine().await;
+        self.build_liveflows(&engine_info, params).await
+    }
+
+    async fn build_liveflows(&self, engine_info: &ProxyEngineInfo, params: &Value) -> Value {
+        let limit = param_usize(params, "limit", 30).clamp(5, 60);
+        let mode_raw = param_str(params, "mode", "all");
+        let filter_mode = match mode_raw.as_str() {
+            "proxy" | "direct" | "final" => mode_raw.as_str(),
+            _ => "all",
+        };
+        let filter_ip = param_str(params, "ip", "").trim().to_string();
+
+        let lan_info = self.read_lan_info();
+        let dns_ips = self.cache.load_object_or_empty(&self.tmp_path("zora-dns-ips.json"));
+        let devs = self.collect_devices_readonly();
+        let mut dev_by_ip: HashMap<String, String> = HashMap::new();
+        for d in &devs {
+            if !d.ip.is_empty() {
+                let name = if !d.host.is_empty() {
+                    d.host.clone()
+                } else {
+                    d.vendor.clone()
+                };
+                dev_by_ip.insert(d.ip.clone(), name);
+            }
+        }
+
+        let resolve_dom = |dom_raw: &str, dip: &str| -> String {
+            if !dom_raw.is_empty() {
+                return dom_raw.to_string();
+            }
+            if !dip.is_empty() {
+                if let Some(h) = dns_ips
+                    .get(dip)
+                    .and_then(|e| e.get("h"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return h.to_string();
+                }
+                if let Some(sample) = self.ebpf.dns_lookup(dip) {
+                    if !sample.host.is_empty() {
+                        return sample.host;
+                    }
+                }
+            }
+            String::new()
+        };
+
+        let mut seen_4t: HashSet<String> = HashSet::new();
+        let mut total_active = 0usize;
+        let mut filtered: Vec<FlowItem> = Vec::new();
+
+        let mut push_flow = |item: FlowItem| {
+            total_active += 1;
+            let pass = match filter_mode {
+                "proxy" => !item.is_direct,
+                "direct" => item.is_direct,
+                "final" => item.is_final,
+                _ => true,
+            };
+            if !pass {
+                return;
+            }
+            if !filter_ip.is_empty() && item.src_ip != filter_ip && item.dst_ip != filter_ip {
+                return;
+            }
+            filtered.push(item);
+        };
+
+        if engine_info.engine != "none" {
+            let conns = self.honk.fetch_connections(engine_info).await;
+            for c in conns {
+                if !lan_info.is_lan_client(&c.src_ip) {
+                    continue;
+                }
+                let k4 = format!(
+                    "{}|{}:{}>{}:{}",
+                    c.network, c.src_ip, c.src_port, c.dst_ip, c.dst_port
+                );
+                seen_4t.insert(k4);
+                let domain = resolve_dom(&c.domain, &c.dst_ip);
+                let dev_name = dev_by_ip.get(&c.src_ip).cloned().unwrap_or_default();
+                push_flow(FlowItem {
+                    src_ip: c.src_ip,
+                    src_port: c.src_port,
+                    dst_ip: c.dst_ip,
+                    dst_port: c.dst_port,
+                    network: c.network,
+                    domain,
+                    outbound: c.outbound,
+                    node: c.node,
+                    up: c.up,
+                    dn: c.dn,
+                    up_bps: 0,
+                    dn_bps: 0,
+                    is_direct: c.is_direct,
+                    is_final: c.is_final,
+                    dev_name,
+                });
+            }
+        }
+
+        for ct in read_conntrack_entries(&self.cfg.conntrack_path) {
+            let (lan_ip, rem_ip, is_in) =
+                if lan_info.is_lan_client(&ct.orig_src) && !is_private_or_special_ip(&ct.orig_dst) {
+                    (ct.orig_src.clone(), ct.orig_dst.clone(), false)
+                } else if lan_info.is_lan_client(&ct.rep_src)
+                    && !is_private_or_special_ip(&ct.orig_src)
+                {
+                    (ct.rep_src.clone(), ct.orig_src.clone(), true)
+                } else {
+                    continue;
+                };
+            let (lport, rport) = if is_in {
+                (ct.orig_dport, ct.orig_sport)
+            } else {
+                (ct.orig_sport, ct.orig_dport)
+            };
+            let k4 = format!("{}|{}:{}>{}:{}", ct.proto, lan_ip, lport, rem_ip, rport);
+            if !seen_4t.insert(k4) {
+                continue;
+            }
+            let (up, dn) = if is_in {
+                (ct.rep_bytes, ct.orig_bytes)
+            } else {
+                (ct.orig_bytes, ct.rep_bytes)
+            };
+            let domain = resolve_dom("", &rem_ip);
+            let dev_name = dev_by_ip.get(&lan_ip).cloned().unwrap_or_default();
+            push_flow(FlowItem {
+                src_ip: lan_ip,
+                src_port: lport,
+                dst_ip: rem_ip,
+                dst_port: rport,
+                network: ct.proto,
+                domain,
+                outbound: "direct".to_string(),
+                node: String::new(),
+                up,
+                dn,
+                up_bps: 0,
+                dn_bps: 0,
+                is_direct: true,
+                is_final: false,
+                dev_name,
+            });
+        }
+
+        filtered.sort_by(|a, b| {
+            let ra = a.up_bps + a.dn_bps;
+            let rb = b.up_bps + b.dn_bps;
+            rb.cmp(&ra).then_with(|| (b.up + b.dn).cmp(&(a.up + a.dn)))
+        });
+
+        let matched = filtered.len();
+        filtered.truncate(limit);
+
+        // Apply GeoIP strictly AFTER Top-N truncation (control-plane only).
+        let mut geo_memo: HashMap<String, String> = HashMap::new();
+        let flows: Vec<Value> = filtered
+            .into_iter()
+            .map(|f| {
+                let dst_geo = if !f.dst_ip.is_empty() && !is_private_or_special_ip(&f.dst_ip) {
+                    geo_memo
+                        .entry(f.dst_ip.clone())
+                        .or_insert_with(|| self.geoip.short(&f.dst_ip))
+                        .clone()
+                } else {
+                    String::new()
+                };
+                json!({
+                    "src_ip": f.src_ip,
+                    "src_port": f.src_port,
+                    "dst_ip": f.dst_ip,
+                    "dst_port": f.dst_port,
+                    "network": f.network,
+                    "domain": f.domain,
+                    "outbound": f.outbound,
+                    "node": f.node,
+                    "up": f.up,
+                    "dn": f.dn,
+                    "bytes": f.up + f.dn,
+                    "up_bps": f.up_bps,
+                    "dn_bps": f.dn_bps,
+                    "is_direct": f.is_direct,
+                    "is_final": f.is_final,
+                    "kind": if f.is_direct { "direct" } else { "proxy" },
+                    "app": "",
+                    "dev_name": f.dev_name,
+                    "dst_geo": dst_geo,
+                    "ingress": "",
+                    "ingress_tag": "",
+                })
+            })
+            .collect();
+
+        let proxy_active = engine_info.engine != "none";
+        json!({
+            "success": true,
+            "running": true,
+            "flows": flows,
+            "mode": if proxy_active { "4way" } else { "direct_only" },
+            "engine": &engine_info.engine,
+            "engine_label": &engine_info.label,
+            "total_active": total_active,
+            "matched": matched,
+        })
+    }
+
+    // =========================================================================
+    // 7. proxymap
+    // =========================================================================
+    async fn rpc_proxymap(&self) -> Value {
+        let engine_info = self.honk.detect_engine().await;
+        let caps = self.build_capabilities(&engine_info).await;
+        self.build_proxymap(&engine_info, &caps).await
+    }
+
+    async fn build_proxymap(&self, engine_info: &ProxyEngineInfo, caps: &Value) -> Value {
+        let now = now_unix_secs();
+        let wp = self.build_wanpulse(caps);
+        let wan_ip = wp.get("wan_ip").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let wan_ip6 = wp.get("wan_ip6").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let (hub_cc, hub_prov, hub_city, hub_isp) = if !wan_ip.is_empty() {
+            self.geoip
+                .fields(&wan_ip)
+                .map(|f| (f.cc, f.province, f.city, f.isp))
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let latest = wp.get("latest").cloned().unwrap_or_else(|| json!({}));
+        let mut hub = json!({
+            "wan_dev": wp.get("wan_dev").and_then(|v| v.as_str()).unwrap_or(""),
+            "wan_up": wp.get("wan_up").and_then(|v| v.as_bool()).unwrap_or(false),
+            "wan_ip": &wan_ip,
+            "wan_ip6": &wan_ip6,
+            "cn_ms": latest.get("cn_ms"),
+            "dns_ms": latest.get("dns_ms"),
+            "proxy_ms": latest.get("proxy_ms"),
+            "loss_pct": wp.get("loss_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            "cc": hub_cc,
+            "province": hub_prov,
+            "city": hub_city,
+            "isp": hub_isp,
+        });
+        if !wan_ip6.is_empty() {
+            if let Some(m) = hub.as_object_mut() {
+                m.insert("wan_ip6_geo".to_string(), json!(self.geoip.short(&wan_ip6)));
+            }
+        }
+
+        let tp_raw = self
+            .cache
+            .load_object_or_empty(&self.state_path("trusted_proxies.json"));
+        let mut trusted_proxies = Vec::new();
+        if let Some(obj) = tp_raw.as_object() {
+            let mut ips: Vec<&String> = obj.keys().collect();
+            ips.sort();
+            for ip in ips {
+                let (cc, city, isp) = self
+                    .geoip
+                    .fields(ip)
+                    .map(|f| (f.cc, f.city, f.isp))
+                    .unwrap_or_default();
+                trusted_proxies.push(json!({ "ip": ip, "cc": cc, "city": city, "isp": isp }));
+            }
+        }
+
+        let (wg_raw, tunnels_raw, (health_map, health_nodes, group_now), conns) = tokio::join!(
+            self.rpc_wgget(),
+            self.rpc_tunnelsget(),
+            self.honk.fetch_nodes_and_groups(engine_info),
+            self.honk.fetch_connections(engine_info),
+        );
+
+        let wg_ok = wg_raw.get("success").and_then(|v| v.as_bool()).unwrap_or(false)
+            && !wg_raw.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let wg_peers = wg_raw
+            .get("peers")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let wg_info = json!({
+            "available": caps.get("wg_home").and_then(|v| v.as_bool()).unwrap_or(false),
+            "running": wg_ok && wg_raw.get("service_running").and_then(|v| v.as_bool()).unwrap_or(false),
+            "listening": wg_ok && wg_raw.get("listening").and_then(|v| v.as_bool()).unwrap_or(false),
+            "engine": wg_raw.get("engine").and_then(|v| v.as_str()).unwrap_or(""),
+            "interface": wg_raw.get("interface").and_then(|v| v.as_str()).unwrap_or(""),
+            "version": wg_raw.get("version").and_then(|v| v.as_str()).unwrap_or(""),
+            "endpoint_host": wg_raw.get("endpoint_host").and_then(|v| v.as_str()).unwrap_or(""),
+            "listen_port": wg_raw.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(0),
+            "addresses": wg_raw.get("addresses").cloned().unwrap_or_else(|| json!([])),
+            "server_public_key": wg_raw.get("server_public_key").and_then(|v| v.as_str()).unwrap_or(""),
+            "mtu": wg_raw.get("mtu"),
+            "peer_count": wg_peers.len(),
+            "online_peers": wg_raw.get("online_peers").and_then(|v| v.as_u64()).unwrap_or(0),
+            "peers": wg_peers,
+        });
+
+        let ir = self.build_ingressradar();
+        let pl = self.build_proxyledger(caps);
+
+        let mut pl_node_map: HashMap<String, &Value> = HashMap::new();
+        if let Some(arr) = pl.get("nodes").and_then(|v| v.as_array()) {
+            for n in arr {
+                if let Some(name) = n.get("name").and_then(|v| v.as_str()) {
+                    pl_node_map.insert(name.to_string(), n);
+                }
+            }
+        }
+
+        let mut node_groups: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut live_node: HashMap<String, (usize, u64, HashMap<String, u64>)> = HashMap::new();
+        let mut direct_reg_map: HashMap<String, (usize, HashMap<String, u64>)> = HashMap::new();
+        let (mut active_proxy_flows, mut active_direct_flows) = (0usize, 0usize);
+
+        for f in &conns {
+            let fbytes = f.up + f.dn;
+            if f.is_direct {
+                active_direct_flows += 1;
+                let mut dcc = self
+                    .geoip
+                    .fields(&f.dst_ip)
+                    .map(|g| g.cc)
+                    .unwrap_or_default();
+                if dcc.is_empty() && !f.dst_ip.is_empty() && !is_private_or_special_ip(&f.dst_ip) {
+                    dcc = "UN".to_string();
+                }
+                if !dcc.is_empty() {
+                    let dr = direct_reg_map.entry(dcc).or_insert_with(|| (0, HashMap::new()));
+                    dr.0 += 1;
+                    let hname = if !f.domain.is_empty() {
+                        &f.domain
+                    } else {
+                        &f.dst_ip
+                    };
+                    if !hname.is_empty() {
+                        *dr.1.entry(hname.clone()).or_insert(0) += fbytes.max(1);
+                    }
+                }
+            } else {
+                active_proxy_flows += 1;
+                let nname = if !f.node.is_empty() {
+                    &f.node
+                } else {
+                    &f.outbound
+                };
+                if !nname.is_empty() {
+                    let lv = live_node
+                        .entry(nname.clone())
+                        .or_insert_with(|| (0, 0, HashMap::new()));
+                    lv.0 += 1;
+                    lv.1 += fbytes;
+                    if !f.domain.is_empty() {
+                        *lv.2.entry(f.domain.clone()).or_insert(0) += fbytes.max(1);
+                    }
+                    if !f.outbound.is_empty() {
+                        node_groups
+                            .entry(nname.clone())
+                            .or_default()
+                            .insert(f.outbound.clone());
+                    }
+                }
+            }
+        }
+
+        let mut cand_names = Vec::new();
+        let mut seen_names = HashSet::new();
+        for name in live_node
+            .keys()
+            .cloned()
+            .chain(pl_node_map.keys().cloned())
+            .chain(health_nodes.iter().map(|n| n.name.clone()))
+        {
+            if !name.is_empty() && seen_names.insert(name.clone()) {
+                cand_names.push(name);
+            }
+        }
+
+        let mut egress_nodes: Vec<Value> = Vec::new();
+        let mut total_proxy_bytes = 0u64;
+        for name in cand_names {
+            let lv = live_node.get(&name);
+            let pn = pl_node_map.get(&name).copied();
+            let hm = health_map.get(&name);
+            let tot_b = pn.and_then(|v| v.get("bytes")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let act_f = lv.map(|x| x.0).unwrap_or(0);
+            if is_info_pseudo_node(&name) && tot_b == 0 && act_f == 0 {
+                continue;
+            }
+            total_proxy_bytes += tot_b;
+
+            let mut grps: Vec<String> = node_groups
+                .get(&name)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            grps.sort();
+
+            let mut merged_hosts: HashMap<String, u64> = HashMap::new();
+            if let Some(arr) = pn.and_then(|v| v.get("top_hosts")).and_then(|v| v.as_array()) {
+                for th in arr {
+                    if let Some(h) = th.get("host").and_then(|v| v.as_str()) {
+                        *merged_hosts.entry(h.to_string()).or_insert(0) +=
+                            val_u64(th.get("bytes"));
+                    }
+                }
+            }
+            if let Some((_, _, lhosts)) = lv {
+                for (dh, db) in lhosts {
+                    merged_hosts.entry(dh.clone()).or_insert(*db);
+                }
+            }
+
+            egress_nodes.push(json!({
+                "name": &name,
+                "cc": infer_node_cc(&name),
+                "protocol": hm.and_then(|h| h.protocol.clone()),
+                "latency_ms": hm.and_then(|h| h.latency_ms),
+                "state": hm.and_then(|h| h.state.clone()),
+                "active_flows": act_f,
+                "live_bytes": lv.map(|x| x.1).unwrap_or(0),
+                "total_bytes": tot_b,
+                "effective_bytes": pn.and_then(|v| v.get("effective_bytes")).and_then(|v| v.as_u64()).unwrap_or(tot_b),
+                "mult": pn.and_then(|v| v.get("mult")).and_then(|v| v.as_f64()).unwrap_or(1.0),
+                "groups": grps,
+                "top_hosts": top_hosts_json(&merged_hosts, 5),
+            }));
+        }
+
+        egress_nodes.sort_by(|a, b| {
+            val_u64(b.get("active_flows"))
+                .cmp(&val_u64(a.get("active_flows")))
+                .then_with(|| val_u64(b.get("live_bytes")).cmp(&val_u64(a.get("live_bytes"))))
+                .then_with(|| val_u64(b.get("total_bytes")).cmp(&val_u64(a.get("total_bytes"))))
+                .then_with(|| {
+                    a.get("name")
+                        .and_then(|v| v.as_str())
+                        .cmp(&b.get("name").and_then(|v| v.as_str()))
+                })
+        });
+
+        type RegionAgg = (usize, usize, u64, Option<f64>, Vec<String>, HashMap<String, u64>);
+        let mut reg_map: HashMap<String, RegionAgg> = HashMap::new();
+        for n in &egress_nodes {
+            let cc_raw = n.get("cc").and_then(|v| v.as_str()).unwrap_or("");
+            let rcc = if cc_raw.is_empty() { "UN" } else { cc_raw }.to_string();
+            let r = reg_map
+                .entry(rcc)
+                .or_insert_with(|| (0, 0, 0, None, Vec::new(), HashMap::new()));
+            r.0 += 1;
+            r.1 += val_u64(n.get("active_flows")) as usize;
+            r.2 += val_u64(n.get("total_bytes"));
+            if let Some(lat) = n.get("latency_ms").and_then(|v| v.as_f64()) {
+                r.3 = Some(r.3.map(|prev| prev.min(lat)).unwrap_or(lat));
+            }
+            if let Some(name) = n.get("name").and_then(|v| v.as_str()) {
+                r.4.push(name.to_string());
+            }
+            if let Some(ths) = n.get("top_hosts").and_then(|v| v.as_array()) {
+                for th in ths {
+                    if let Some(h) = th.get("host").and_then(|v| v.as_str()) {
+                        *r.5.entry(h.to_string()).or_insert(0) += val_u64(th.get("bytes"));
+                    }
+                }
+            }
+        }
+        let mut egress_regions: Vec<Value> = reg_map
+            .into_iter()
+            .map(|(cc, (nc, af, tb, min_lat, nodes, rhosts))| {
+                json!({
+                    "cc": cc,
+                    "kind": "proxy",
+                    "node_count": nc,
+                    "active_flows": af,
+                    "total_bytes": tb,
+                    "min_latency_ms": min_lat,
+                    "nodes": nodes,
+                    "top_hosts": top_hosts_json(&rhosts, 5),
+                })
+            })
+            .collect();
+        egress_regions.sort_by(|a, b| {
+            val_u64(b.get("active_flows"))
+                .cmp(&val_u64(a.get("active_flows")))
+                .then_with(|| val_u64(b.get("total_bytes")).cmp(&val_u64(a.get("total_bytes"))))
+        });
+
+        let mut direct_regions: Vec<Value> = direct_reg_map
+            .into_iter()
+            .map(|(cc, (af, hosts))| {
+                let sample_hosts: Vec<String> = top_hosts_pairs(&hosts, 5)
+                    .into_iter()
+                    .map(|(h, _)| h)
+                    .collect();
+                json!({ "cc": cc, "active_flows": af, "sample_hosts": sample_hosts })
+            })
+            .collect();
+        direct_regions.sort_by(|a, b| {
+            val_u64(b.get("active_flows")).cmp(&val_u64(a.get("active_flows")))
+        });
+
+        let ingresses = tunnels_raw
+            .get("providers")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+
+        json!({
+            "success": true,
+            "running": true,
+            "ts": now,
+            "engine": &engine_info.engine,
+            "engine_label": &engine_info.label,
+            "hub": hub,
+            "trusted_proxies": trusted_proxies,
+            "lucky": caps.get("lucky").and_then(|v| v.as_bool()).unwrap_or(false),
+            "wg": wg_info,
+            "ingresses": ingresses,
+            "attack_countries": ir.get("countries").cloned().unwrap_or_else(|| json!([])),
+            "fail_24h": ir.get("fail_24h").and_then(|v| v.as_u64()).unwrap_or(0),
+            "auto_24h": ir.get("auto_24h").and_then(|v| v.as_u64()).unwrap_or(0),
+            "realip_ok": ir.get("realip_ok").and_then(|v| v.as_bool()).unwrap_or(true),
+            "egress_nodes": egress_nodes,
+            "egress_regions": egress_regions,
+            "group_now": group_now,
+            "direct_egress": {
+                "active_flows": active_direct_flows,
+                "cn_ms": latest.get("cn_ms"),
+                "regions": direct_regions,
+            },
+            "active_proxy_flows": active_proxy_flows,
+            "active_direct_flows": active_direct_flows,
+            "total_proxy_bytes": total_proxy_bytes,
+        })
+    }
+
+    // =========================================================================
+    // 8. modules_snapshot
+    // =========================================================================
+    async fn rpc_modules_snapshot(&self, params: &Value) -> Value {
+        let engine_info = self.honk.detect_engine().await;
+        let caps = self.build_capabilities(&engine_info).await;
+        let wants = param_csv(params, "wants");
+        let mut modules = Map::new();
+
+        for key in wants {
+            if modules.contains_key(&key) {
+                continue;
+            }
+            let val = match key.as_str() {
+                "live_flows" | "liveflows" => {
+                    Some(self.build_liveflows(&engine_info, &json!({ "limit": 30, "mode": "all" })).await)
+                }
+                "proxy_map" | "proxymap" => Some(self.build_proxymap(&engine_info, &caps).await),
+                "device_timeline" | "devicetimeline" => Some(self.rpc_devicetimeline()),
+                "wan_pulse" => Some(self.build_wanpulse(&caps)),
+                "dns_radar" => Some(self.build_dnsradar(&caps)),
+                "proxy_ledger" => Some(self.build_proxyledger(&caps)),
+                "ingress_radar" => Some(self.build_ingressradar()),
+                "autodirect" => Some(self.build_autodirectview(&caps)),
+                "groups_curfew" => Some(self.build_groups_curfew()),
+                _ => None,
+            };
+            if let Some(v) = val {
+                modules.insert(key, v);
+            }
+        }
+
+        json!({
+            "success": true,
+            "running": true,
+            "capabilities": caps,
+            "modules": Value::Object(modules),
+        })
+    }
+
+    // =========================================================================
+    // 9. devicetimeline (strictly read-only, never calls sample())
+    // =========================================================================
+    fn rpc_devicetimeline(&self) -> Value {
+        const SLOT_SEC: u64 = 900;
+        const NUM_SLOTS: usize = 96;
+
+        let now = now_unix_secs();
+        let doc = self
+            .load_presence_doc()
+            .unwrap_or_else(|| Arc::new(json!({ "devs": {}, "events": [] })));
+        let names = self.load_normalized_names();
+        let devs_list = self.collect_devices_readonly();
+        let mut dev_by_mac: HashMap<String, &DeviceRow> = HashMap::new();
+        for dv in &devs_list {
+            dev_by_mac.insert(dv.mac.clone(), dv);
+        }
+
+        let live = self.cache.load(&self.tmp_path("zora-traffic-live.json"));
+        let live_fresh = live
+            .as_ref()
+            .and_then(|l| l.get("ts"))
+            .and_then(|v| v.as_u64())
+            .map(|ts| now.saturating_sub(ts) <= 120)
+            .unwrap_or(false);
+        let live_bps = if live_fresh {
+            live.as_ref().and_then(|l| l.get("bps")).and_then(|v| v.as_object())
+        } else {
+            None
+        };
+        let live_conns = if live_fresh {
+            live.as_ref().and_then(|l| l.get("conns")).and_then(|v| v.as_object())
+        } else {
+            None
+        };
+
+        let hist = self
+            .cache
+            .load(&self.tmp_path("zora-traffic-hist.json"))
+            .or_else(|| self.cache.load(&self.state_path("traffic_history.json")));
+        let mut bytes_by_ip: HashMap<String, u64> = HashMap::new();
+        if let Some(hours) = hist
+            .as_ref()
+            .and_then(|h| h.get("hours"))
+            .and_then(|v| v.as_object())
+        {
+            let mut seen_h = HashSet::new();
+            for h in 0..=24 {
+                let hkey = format_local_hour(now as i64 - h * 3600);
+                if seen_h.insert(hkey.clone()) {
+                    if let Some(dev_m) = hours
+                        .get(&hkey)
+                        .and_then(|hb| hb.get("dev"))
+                        .and_then(|v| v.as_object())
+                    {
+                        for (ip, arr_v) in dev_m {
+                            if let Some(arr) = arr_v.as_array() {
+                                let s: u64 = arr.iter().map(|x| val_u64(Some(x))).sum();
+                                *bytes_by_ip.entry(ip.clone()).or_insert(0) += s;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let ev_cutoff = now.saturating_sub(86400);
+        let devs_obj = doc.get("devs").and_then(|v| v.as_object());
+        let mut events_out: Vec<Value> = Vec::new();
+        let mut ev_count_by_mac: HashMap<String, usize> = HashMap::new();
+        if let Some(events) = doc.get("events").and_then(|v| v.as_array()) {
+            for ev in events {
+                let ts = val_u64(ev.get("ts"));
+                if ts < ev_cutoff {
+                    continue;
+                }
+                let raw_mac = ev.get("mac").and_then(|v| v.as_str()).unwrap_or("");
+                let emac = normalize_mac(raw_mac).unwrap_or_else(|| raw_mac.to_string());
+                let dv = dev_by_mac.get(&emac).copied();
+                let dev_d = devs_obj.and_then(|m| m.get(&emac));
+                let ip = first_non_empty(&[
+                    ev.get("ip").and_then(|v| v.as_str()),
+                    dv.map(|x| x.ip.as_str()),
+                    dev_d.and_then(|x| x.get("ip")).and_then(|v| v.as_str()),
+                ]);
+                let name = first_non_empty(&[
+                    names.get(&emac).map(|s| s.as_str()),
+                    dv.map(|x| x.host.as_str()),
+                    dev_d.and_then(|x| x.get("name")).and_then(|v| v.as_str()),
+                    ev.get("name").and_then(|v| v.as_str()),
+                ]);
+                let vendor = first_non_empty(&[
+                    dv.map(|x| x.vendor.as_str()),
+                    dev_d.and_then(|x| x.get("vendor")).and_then(|v| v.as_str()),
+                    ev.get("vendor").and_then(|v| v.as_str()),
+                ]);
+                events_out.push(json!({
+                    "ts": ts,
+                    "kind": ev.get("kind").and_then(|v| v.as_str()).unwrap_or("online"),
+                    "mac": &emac,
+                    "ip": ip,
+                    "name": name,
+                    "vendor": vendor,
+                    "duration_s": val_u64(ev.get("duration_s")),
+                    "inferred": ev.get("inferred").and_then(|v| v.as_bool()).unwrap_or(false),
+                }));
+                if !emac.is_empty() {
+                    *ev_count_by_mac.entry(emac).or_insert(0) += 1;
+                }
+            }
+        }
+        events_out.sort_by_key(|a| Reverse(val_u64(a.get("ts"))));
+
+        let end_ts = (now / SLOT_SEC) * SLOT_SEC;
+        let start_ts = end_ts.saturating_sub((NUM_SLOTS as u64 - 1) * SLOT_SEC);
+        let mut any_slot_seen = [false; NUM_SLOTS];
+        let mut devices_tmp: Vec<Value> = Vec::new();
+        let (mut online_now, mut active_now) = (0usize, 0usize);
+
+        if let Some(dmap) = devs_obj {
+            for (mac, d) in dmap {
+                let Some(nm) = normalize_mac(mac) else {
+                    continue;
+                };
+                if !d.is_object() {
+                    continue;
+                }
+                let dv = dev_by_mac.get(&nm).copied();
+                let ip = first_non_empty(&[
+                    dv.map(|x| x.ip.as_str()),
+                    d.get("ip").and_then(|v| v.as_str()),
+                ]);
+                let smap = d.get("slots").and_then(|v| v.as_object());
+                let mut slots = Vec::with_capacity(NUM_SLOTS);
+                let (mut online_slots, mut active_slots) = (0usize, 0usize);
+                for (i, seen_flag) in any_slot_seen.iter_mut().enumerate() {
+                    let st = start_ts + (i as u64) * SLOT_SEC;
+                    let v = smap
+                        .and_then(|m| m.get(&st.to_string()))
+                        .and_then(|x| x.as_u64())
+                        .filter(|&x| x == 1 || x == 2)
+                        .unwrap_or(0);
+                    slots.push(v);
+                    if v >= 1 {
+                        online_slots += 1;
+                        *seen_flag = true;
+                    }
+                    if v == 2 {
+                        active_slots += 1;
+                    }
+                }
+                let conns = if !ip.is_empty() {
+                    val_u64(live_conns.and_then(|m| m.get(&ip)))
+                } else {
+                    0
+                };
+                let bp = if !ip.is_empty() {
+                    live_bps.and_then(|m| m.get(&ip))
+                } else {
+                    None
+                };
+                let dn_bps = val_u64(bp.and_then(|b| b.get("dd")))
+                    + val_u64(bp.and_then(|b| b.get("pd")));
+                let up_bps = val_u64(bp.and_then(|b| b.get("du")))
+                    + val_u64(bp.and_then(|b| b.get("pu")));
+                let is_online = d.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_active = is_online
+                    && (dn_bps + up_bps > 0
+                        || conns > 0
+                        || (!live_fresh && slots.last().copied().unwrap_or(0) == 2));
+                if is_online {
+                    online_now += 1;
+                }
+                if is_active {
+                    active_now += 1;
+                }
+                let uptime_24h_pct = ((online_slots as f64 * 1000.0 / NUM_SLOTS as f64).round()) / 10.0;
+                devices_tmp.push(json!({
+                    "mac": &nm,
+                    "ip": &ip,
+                    "name": first_non_empty(&[
+                        names.get(&nm).map(|s| s.as_str()),
+                        dv.map(|x| x.host.as_str()),
+                        d.get("name").and_then(|v| v.as_str()),
+                    ]),
+                    "vendor": first_non_empty(&[
+                        dv.map(|x| x.vendor.as_str()),
+                        d.get("vendor").and_then(|v| v.as_str()),
+                    ]),
+                    "online": is_online,
+                    "active": is_active,
+                    "blocked": dv.map(|x| x.blocked).unwrap_or(false),
+                    "always_online": false,
+                    "online_since": val_u64(d.get("online_since")),
+                    "offline_since": val_u64(d.get("offline_since")),
+                    "last_seen": val_u64(d.get("last_seen")),
+                    "first_seen": val_u64(d.get("first_seen")),
+                    "online_slots": online_slots,
+                    "active_slots": active_slots,
+                    "uptime_24h_pct": uptime_24h_pct,
+                    "bytes_24h": bytes_by_ip.get(&ip).copied().unwrap_or(0),
+                    "conns": conns,
+                    "dn_bps": dn_bps,
+                    "up_bps": up_bps,
+                    "slots": slots,
+                }));
+            }
+        }
+
+        let mut steady_online = 0usize;
+        for dev in &mut devices_tmp {
+            let is_on = dev.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mac = dev.get("mac").and_then(|v| v.as_str()).unwrap_or("");
+            if is_on && ev_count_by_mac.get(mac).copied().unwrap_or(0) == 0 {
+                let mut obs_cnt = 0usize;
+                let mut obs_ok = true;
+                if let Some(slots) = dev.get("slots").and_then(|v| v.as_array()) {
+                    for (i, seen) in any_slot_seen.iter().enumerate() {
+                        if *seen {
+                            obs_cnt += 1;
+                            if slots.get(i).and_then(|v| v.as_u64()).unwrap_or(0) == 0 {
+                                obs_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let on_since = val_u64(dev.get("online_since"));
+                if (obs_cnt > 0 && obs_ok)
+                    || (on_since > 0 && on_since <= now.saturating_sub(20 * 3600))
+                {
+                    if let Some(m) = dev.as_object_mut() {
+                        m.insert("always_online".to_string(), json!(true));
+                    }
+                    steady_online += 1;
+                }
+            }
+        }
+
+        devices_tmp.sort_by(|a, b| {
+            let ao = a.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+            let bo = b.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+            let aa = a.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ba = b.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+            bo.cmp(&ao)
+                .then_with(|| ba.cmp(&aa))
+                .then_with(|| val_u64(b.get("online_slots")).cmp(&val_u64(a.get("online_slots"))))
+                .then_with(|| val_u64(b.get("bytes_24h")).cmp(&val_u64(a.get("bytes_24h"))))
+                .then_with(|| {
+                    a.get("mac")
+                        .and_then(|v| v.as_str())
+                        .cmp(&b.get("mac").and_then(|v| v.as_str()))
+                })
+        });
+
+        let total_devices = devices_tmp.len();
+        json!({
+            "success": true,
+            "running": true,
+            "ts": now,
+            "slot_sec": SLOT_SEC,
+            "slot_count": NUM_SLOTS,
+            "start_ts": start_ts,
+            "end_ts": end_ts,
+            "summary": {
+                "total_devices": total_devices,
+                "online_now": online_now,
+                "active_now": active_now,
+                "offline_now": total_devices.saturating_sub(online_now),
+                "steady_online": steady_online,
+                "flapped_devices": ev_count_by_mac.len(),
+                "events_24h": events_out.len(),
+            },
+            "devices": devices_tmp,
+            "events": events_out,
+        })
+    }
+
+    // =========================================================================
+    // 10. dashboard
+    // =========================================================================
+    async fn rpc_dashboard(&self) -> Value {
+        let now = now_unix_secs();
+        let day_start = local_day_start_ts(now as i64).max(0) as u64;
+        let devs = self.collect_devices_readonly();
+        let total = devs.len();
+        let online = devs.iter().filter(|d| d.online).count();
+        let blocked_dev = devs.iter().filter(|d| d.blocked).count();
+
+        let ipstate = self
+            .cache
+            .load_object_or_empty(&self.state_path("blocked_ips.json"));
+        let (mut ip_total, mut ip_auto) = (0usize, 0usize);
+        if let Some(m) = ipstate.as_object() {
+            ip_total = m.len();
+            for v in m.values() {
+                if v.get("source").and_then(|s| s.as_str()) == Some("auto") {
+                    ip_auto += 1;
+                }
+            }
+        }
+
+        let (mut ok_today, mut fail_today, mut fail_24h) = (0usize, 0usize, 0usize);
+        let mut all_logins: Vec<Value> = Vec::new();
+        if let Some(raw) = read_string_bounded(&self.state_path("login.log"), 512 * 1024) {
+            for line in raw.lines() {
+                let mut parts = line.split('|');
+                let Some(ts) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let kind = parts.next().unwrap_or("");
+                let result = parts.next().unwrap_or("");
+                all_logins.push(json!({ "ts": ts, "kind": kind, "result": result }));
+                if ts >= day_start {
+                    if result == "success" {
+                        ok_today += 1;
+                    } else if result == "failure" {
+                        fail_today += 1;
+                    }
+                }
+                if result == "failure" && ts >= now.saturating_sub(86400) {
+                    fail_24h += 1;
+                }
+            }
+        }
+        let recent: Vec<Value> = all_logins.into_iter().rev().take(6).collect();
+
+        let (sc, engine_info) = tokio::join!(self.rpc_selfcheck(), self.honk.detect_engine());
+        let failing: Vec<Value> = sc
+            .get("checks")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| !c.get("ok").and_then(|v| v.as_bool()).unwrap_or(true))
+                    .map(|c| {
+                        json!({
+                            "id": c.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                            "detail": c.get("detail").and_then(|v| v.as_str()).unwrap_or(""),
+                            "hint": c.get("hint").and_then(|v| v.as_str()).unwrap_or(""),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let sched = self
+            .cache
+            .load_object_or_empty(&self.state_path("schedule.json"));
+        let sched_rules = sched
+            .get("rules")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let sched_active = sched
+            .get("rules")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter(|r| r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+                    .count()
+            })
+            .unwrap_or(0);
+
+        let grp = self.cache.load_object_or_empty(&self.state_path("groups.json"));
+        let prt = self.cache.load_object_or_empty(&self.state_path("ports.json"));
+        let ntf = self.cache.load_object_or_empty(&self.state_path("notify.json"));
+        let autocfg = self.cache.load_object_or_empty(&self.state_path("auto.json"));
+        let known = self
+            .cache
+            .load_object_or_empty(&self.state_path("known_devices.json"));
+        let pending = self
+            .cache
+            .load_object_or_empty(&self.state_path("pending.json"));
+        let panic = self.cache.load_object_or_empty(&self.state_path("panic.json"));
+        let arp = self
+            .cache
+            .load_object_or_empty(&self.state_path("arp_guard.json"));
+        let dmeta = self
+            .cache
+            .load_object_or_empty(&self.state_path("domains.meta.json"));
+        let feat = self.load_features();
+
+        let known_map = known.as_object();
+        let n_trusted = known_map.map(|m| m.len()).unwrap_or(0);
+        let n_pending = pending
+            .as_object()
+            .map(|m| {
+                m.keys()
+                    .filter(|mac| !known_map.map(|k| k.contains_key(*mac)).unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or(0);
+
+        let mut arp_recent = Vec::new();
+        if let Some(evs) = arp.get("events").and_then(|v| v.as_array()) {
+            for ev in evs {
+                if now.saturating_sub(val_u64(ev.get("ts"))) <= 86400 {
+                    arp_recent.push(ev.clone());
+                }
+            }
+        }
+        let arp_24h = arp_recent.len();
+
+        let v6 = self.rpc_ipv6get();
+        let ab_feat = self.feature_enabled(&feat, "adblock");
+        let paused_until = val_u64(dmeta.get("paused_until"));
+        let ab_en = dmeta.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+            && paused_until <= now;
+
+        json!({
+            "success": true,
+            "running": true,
+            "devices_total": total,
+            "devices_online": online,
+            "devices_blocked": blocked_dev,
+            "ips_blocked": ip_total,
+            "ips_auto": ip_auto,
+            "logins_ok_today": ok_today,
+            "logins_fail_today": fail_today,
+            "logins_fail_24h": fail_24h,
+            "schedules": sched_rules,
+            "schedules_active": sched_active,
+            "groups": grp.get("groups").and_then(|v| v.as_object().map(|m| m.len()).or_else(|| v.as_array().map(|a| a.len()))).unwrap_or(0),
+            "ports": prt.get("rules").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+            "channels": ntf.get("channels").and_then(|v| v.as_array().map(|a| a.len()).or_else(|| v.as_object().map(|m| m.len()))).unwrap_or(0),
+            "auto_enabled": autocfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "threshold": val_u64(autocfg.get("threshold")),
+            "window": val_u64(autocfg.get("window")),
+            "ttl": val_u64(autocfg.get("ttl")),
+            "health_ok": sc.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+            "health_failing": failing,
+            "trusted": n_trusted,
+            "pending": n_pending,
+            "panic_on": panic.get("on").and_then(|v| v.as_bool()).unwrap_or(false),
+            "panic_since": panic.get("since"),
+            "ipv6_on": v6.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "ipv6_addr": v6.get("wan_ip6").and_then(|v| v.as_str()).unwrap_or(""),
+            "adblock_enabled": ab_en,
+            "adblock_feature": ab_feat,
+            "adblock_count": val_u64(dmeta.get("count")),
+            "proxy_engine": engine_info.engine,
+            "proxy_label": engine_info.label,
+            "arp_24h": arp_24h,
+            "arp_recent": arp_recent,
+            "recent": recent,
+        })
+    }
+
+    // =========================================================================
+    // 11. selfcheck (STRICTLY READ-ONLY: checks state_dir metadata, NO .probe!)
+    // =========================================================================
+    async fn rpc_selfcheck(&self) -> Value {
+        let mut checks: Vec<Value> = Vec::new();
+        let mut add = |id: &str, ok_: bool, detail: String, hint: &str, extra: Option<Value>| {
+            let mut obj = json!({
+                "id": id,
+                "ok": ok_,
+                "detail": detail,
+                "hint": hint,
+            });
+            if let (Some(m), Some(ex)) = (obj.as_object_mut(), extra.and_then(|v| v.as_object().cloned())) {
+                for (k, v) in ex {
+                    m.insert(k, v);
+                }
+            }
+            checks.push(obj);
+        };
+
+        let watch_pid = read_u64_file(&self.cfg.watch_pid_file).and_then(|p| u32::try_from(p).ok());
+        let watch_alive = watch_pid.map(pid_alive).unwrap_or(false);
+        add(
+            "watcher",
+            watch_alive,
+            if let Some(p) = watch_pid.filter(|&p| pid_alive(p)) {
+                format!("running (pid {p})")
+            } else {
+                "not running".to_string()
+            },
+            if watch_alive { "" } else { "/etc/init.d/zora-watch restart" },
+            None,
+        );
+
+        let timers_pid =
+            read_u64_file(&self.cfg.daemon_timers_file).and_then(|p| u32::try_from(p).ok());
+        let timers_ok = timers_pid.map(pid_alive).unwrap_or(false);
+        add(
+            "daemon_timers",
+            timers_ok,
+            if let Some(p) = timers_pid.filter(|&p| pid_alive(p)) {
+                format!("running (pid {p})")
+            } else {
+                "not running".to_string()
+            },
+            if timers_ok { "" } else { "/etc/init.d/zora-daemon restart" },
+            Some(json!({ "optional": true })),
+        );
+
+        let patched = read_string_bounded(&self.cfg.dispatcher_uc_path, 256 * 1024)
+            .map(|s| s.contains("zora-realip"))
+            .unwrap_or(false);
+        let has_proxy = self
+            .cache
+            .load_object_or_empty(&self.state_path("trusted_proxies.json"))
+            .as_object()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+        add(
+            "luci_realip",
+            patched || !has_proxy,
+            if patched {
+                "patched".to_string()
+            } else if has_proxy {
+                "not applied".to_string()
+            } else {
+                "no trusted proxy".to_string()
+            },
+            if patched || !has_proxy {
+                ""
+            } else {
+                "lua /usr/libexec/zora-realip && /etc/init.d/uhttpd restart"
+            },
+            None,
+        );
+
+        let procs = scan_procs();
+        let logreads = if let Some(wpid) = watch_pid.filter(|&p| pid_alive(p)) {
+            procs
+                .iter()
+                .filter(|p| {
+                    p.ppid == wpid
+                        && (p.comm == "logread" || p.cmdline.contains("logread"))
+                        && p.cmdline.contains(" -f")
+                })
+                .count()
+        } else {
+            0
+        };
+        add(
+            "logread",
+            logreads > 0,
+            format!("{logreads} logread -f child(ren) of the watcher"),
+            if logreads > 0 {
+                ""
+            } else {
+                "watcher is not reading the log; restart the service"
+            },
+            None,
+        );
+
+        let blocked = self.cache.load_object_or_empty(&self.state_path("blocked.json"));
+        let ns = blocked.as_object().map(|m| m.len()).unwrap_or(0);
+        let rf = read_string_bounded(&self.cfg.rule_file, 512 * 1024).unwrap_or_default();
+        let rule_macs = rf.matches("zora:").count();
+        let file_ok = (ns == 0 && rule_macs == 0) || (ns > 0 && rule_macs >= 2 * ns);
+        add(
+            "rulesfile",
+            file_ok,
+            format!("{ns} device block(s) saved, {rule_macs} rule line(s) generated"),
+            if file_ok {
+                ""
+            } else {
+                "state and generated rules disagree; run sync"
+            },
+            None,
+        );
+
+        let ips = self
+            .cache
+            .load_object_or_empty(&self.state_path("blocked_ips.json"));
+        let (mut v4_state, mut v6_state) = (0usize, 0usize);
+        if let Some(m) = ips.as_object() {
+            for ip in m.keys() {
+                if ip.contains(':') {
+                    v6_state += 1;
+                } else {
+                    v4_state += 1;
+                }
+            }
+        }
+
+        let zb_out = if self.cfg.run_nft_selfcheck {
+            run_nft_list_zora_block().await
+        } else {
+            String::new()
+        };
+        let s4_out = extract_nft_block(&zb_out, "set", "blocked_ip4");
+        let s6_out = extract_nft_block(&zb_out, "set", "blocked_ip6");
+        let live4 = count_ipv4_tokens(&s4_out);
+        let live6 = usize::from(s6_out.contains("elements ="));
+        let set_ok = ((v4_state == 0 && live4 == 0)
+            || (v4_state > 0 && s4_out.contains("elements =")))
+            && ((v6_state == 0 && live6 == 0) || (v6_state > 0 && live6 > 0));
+        add(
+            "nftset",
+            set_ok,
+            format!(
+                "{v4_state}/{v6_state} IPv4/v6 in state, kernel v4={live4} v6={}",
+                if live6 > 0 { "present" } else { "empty" }
+            ),
+            if set_ok {
+                ""
+            } else {
+                "run sync to rebuild the nftables set"
+            },
+            None,
+        );
+
+        let hooked = extract_nft_block(&zb_out, "chain", "user_ip_input").contains("zora-ip")
+            || (v4_state + v6_state == 0);
+        let dev_rules = extract_nft_block(&zb_out, "chain", "user_pre_input")
+            .matches("zora:")
+            .count()
+            + extract_nft_block(&zb_out, "chain", "user_pre_forward")
+                .matches("zora:")
+                .count();
+        add(
+            "nfthook",
+            hooked,
+            format!(
+                "ip drop rule: {}, device rules in kernel: {dev_rules}",
+                if hooked { "present" } else { "missing" }
+            ),
+            if hooked {
+                ""
+            } else {
+                "firewall reload did not apply our rules"
+            },
+            None,
+        );
+
+        let gst = self.geoip.status();
+        let mut geo_parts = Vec::new();
+        if gst.v4.active {
+            geo_parts.push(format!("v4: {} ({})", gst.v4.path, gst.v4.source));
+        }
+        if gst.v6.active {
+            geo_parts.push(format!("v6: {} ({})", gst.v6.path, gst.v6.source));
+        }
+        add(
+            "geodb",
+            true,
+            if !geo_parts.is_empty() {
+                geo_parts.join("; ")
+            } else {
+                "未安装（可选，仅地区列留空）".to_string()
+            },
+            "",
+            Some(json!({ "optional": true, "installed": !geo_parts.is_empty() })),
+        );
+
+        let dmeta = self
+            .cache
+            .load(&self.state_path("domains.meta.json"));
+        let dmeta_cnt = dmeta
+            .as_ref()
+            .and_then(|d| d.get("count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        add(
+            "domains_meta",
+            true,
+            if dmeta.is_some() {
+                format!("{dmeta_cnt} blocked domains")
+            } else {
+                "no domains.meta.json".to_string()
+            },
+            "",
+            Some(json!({ "optional": true, "installed": dmeta.is_some() })),
+        );
+
+        // Read-only metadata check on state_dir — NEVER writes `.probe` in M1!
+        let state_ok = fs::metadata(&self.cfg.state_dir)
+            .map(|m| m.is_dir() && (m.permissions().mode() & 0o222) != 0)
+            .unwrap_or(false);
+        add(
+            "state",
+            state_ok,
+            if state_ok {
+                "writable (metadata check)".to_string()
+            } else {
+                format!("{} not writable", self.cfg.state_dir.display())
+            },
+            if state_ok {
+                ""
+            } else {
+                "check directory permissions"
+            },
+            None,
+        );
+
+        let feat = self.load_features();
+        let ts_doc = self
+            .cache
+            .load(&self.tmp_path("zora-tick.json"))
+            .or_else(|| self.cache.load(&self.state_path("tickstate.json")))
+            .unwrap_or_else(|| Arc::new(json!({})));
+        let now = now_unix_secs();
+        let ok_at = ts_doc.get("ok_at").and_then(|v| v.as_u64());
+        let ts_err = ts_doc.get("error").and_then(|v| v.as_str()).unwrap_or("");
+        if !self.feature_enabled(&feat, "appid") {
+            add("appstats", true, "轻装模式（AppID 已关闭）".to_string(), "", None);
+        } else if ok_at.is_none() && ts_err.is_empty() {
+            add("appstats", true, "等待首次采样".to_string(), "", None);
+        } else {
+            let age = ok_at.map(|t| now.saturating_sub(t));
+            let fresh = age.map(|a| a <= 300).unwrap_or(false);
+            let detail = match age {
+                Some(a) => format!("last successful tick {} min ago", a / 60),
+                None => "never recorded a successful tick".to_string(),
+            };
+            let hint = if fresh {
+                String::new()
+            } else if !ts_err.is_empty() {
+                format!("last error: {ts_err} — /etc/init.d/zora-watch restart")
+            } else {
+                "/etc/init.d/zora-watch restart".to_string()
+            };
+            add("appstats", fresh, detail, &hint, None);
+        }
+
+        let autocfg = self.cache.load_object_or_empty(&self.state_path("auto.json"));
+        let auto_on = autocfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let thresh = val_u64(autocfg.get("threshold"));
+        add(
+            "autoprot",
+            auto_on,
+            if auto_on {
+                format!("on, threshold {thresh}")
+            } else {
+                "off".to_string()
+            },
+            "",
+            None,
+        );
+
+        let all_ok = checks
+            .iter()
+            .all(|c| c.get("ok").and_then(|v| v.as_bool()).unwrap_or(true));
+
+        json!({
+            "success": true,
+            "running": true,
+            "ok": all_ok,
+            "checks": checks,
+        })
+    }
+
+    // =========================================================================
+    // 12. feedlist (uses domains.meta.json feed_counts — ZERO domains.json parse!)
+    // =========================================================================
+    fn rpc_feedlist(&self) -> Value {
+        let fdoc = self
+            .cache
+            .load_object_or_empty(&self.state_path("feeds.json"));
+        let ips = self
+            .cache
+            .load_object_or_empty(&self.state_path("blocked_ips.json"));
+        let dmeta = self
+            .cache
+            .load_object_or_empty(&self.state_path("domains.meta.json"));
+        let apps = self
+            .cache
+            .load_object_or_empty(&self.state_path("apps.json"));
+
+        let mut ip_counts: HashMap<String, u64> = HashMap::new();
+        if let Some(m) = ips.as_object() {
+            for meta in m.values() {
+                if let Some(fid) = json_id_opt(meta.get("feed")) {
+                    *ip_counts.entry(fid).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut dom_counts: HashMap<String, u64> = HashMap::new();
+        if let Some(fc) = dmeta.get("feed_counts").and_then(|v| v.as_object()) {
+            for (fid, cnt) in fc {
+                if !fid.is_empty() {
+                    dom_counts.insert(fid.clone(), val_u64(Some(cnt)));
+                }
+            }
+        }
+
+        let mut app_counts: HashMap<String, u64> = HashMap::new();
+        let mut apps_total = 0usize;
+        if let Some(arr) = apps.get("apps").and_then(|v| v.as_array()) {
+            apps_total = arr.len();
+            for a in arr {
+                if let Some(fid) = json_id_opt(a.get("feed")) {
+                    *app_counts.entry(fid).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        if let Some(feeds) = fdoc.get("feeds").and_then(|v| v.as_array()) {
+            for fd in feeds {
+                let fid = json_id_opt(fd.get("id")).unwrap_or_default();
+                let kind = fd
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ip");
+                let imported = match kind {
+                    "domain" => dom_counts.get(&fid).copied().unwrap_or(0),
+                    "geosite" | "app" | "urlpack" => app_counts
+                        .get(&fid)
+                        .copied()
+                        .unwrap_or_else(|| val_u64(fd.get("last_count"))),
+                    _ => ip_counts.get(&fid).copied().unwrap_or(0),
+                };
+                out.push(json!({
+                    "id": fd.get("id"),
+                    "name": fd.get("name"),
+                    "url": fd.get("url"),
+                    "enabled": fd.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                    "imported": imported,
+                    "last": fd.get("last"),
+                    "last_count": fd.get("last_count"),
+                    "interval": val_u64(fd.get("interval")),
+                    "kind": kind,
+                    "cls": fd.get("cls"),
+                    "last_error": fd.get("last_error"),
+                    "skipped": val_u64(fd.get("last_skipped")),
+                    "allow_count": val_u64(fd.get("last_allow")),
+                    "total": fd.get("last_total"),
+                    "truncated": fd.get("last_truncated"),
+                }));
+            }
+        }
+
+        json!({
+            "success": true,
+            "running": true,
+            "feeds": out,
+            "apps_count": apps_total,
+        })
+    }
+
+    // =========================================================================
+    // 13. feedpresets (exact 6 presets matching commit 625c765)
+    // =========================================================================
+    fn rpc_feedpresets(&self) -> Value {
+        json!({
+            "success": true,
+            "running": true,
+            "presets": [
+                {
+                    "id": "anti-ad",
+                    "group": "adblock",
+                    "name": "Anti-AD (CN)",
+                    "kind": "domain",
+                    "interval": 86400,
+                    "url": "https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-domains.txt",
+                    "desc_zh": "中文高命中广告与追踪过滤，兼顾国内 App 体验",
+                    "desc_en": "Popular China-focused ad & tracker filter list"
+                },
+                {
+                    "id": "adguard-dns",
+                    "group": "adblock",
+                    "name": "AdGuard DNS Filter",
+                    "kind": "domain",
+                    "interval": 86400,
+                    "url": "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
+                    "desc_zh": "AdGuard 官方 DNS 综合规则（支持 ||domain^ 与 @@ 放行）",
+                    "desc_en": "Official AdGuard DNS filter (||domain^ & @@ allow rules)"
+                },
+                {
+                    "id": "hagezi-light",
+                    "group": "adblock",
+                    "name": "HaGeZi Multi Light",
+                    "kind": "domain",
+                    "interval": 86400,
+                    "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt",
+                    "desc_zh": "轻量级低误杀规则，适合低内存路由器",
+                    "desc_en": "Lightweight low-false-positive list for small routers"
+                },
+                {
+                    "id": "zora-urlpack-cn",
+                    "group": "appid",
+                    "kind": "urlpack",
+                    "name": "v2fly 中文应用扩展库",
+                    "desc_zh": "829 个中文应用名 + 16,700+ 域名（MIT · 489 KB · 随时可删）",
+                    "desc_en": "829 Chinese app names + 16.7k domains (MIT · 489 KB · deletable)",
+                    "url": "https://raw.githubusercontent.com/appdpi/appdpi/main/rules/appdpi.urlpack",
+                    "interval": 604800
+                },
+                {
+                    "id": "loyalsoldier-geosite",
+                    "group": "appid",
+                    "kind": "geosite",
+                    "name": "Loyalsoldier GeoSite",
+                    "desc_zh": "主流社区 V2Ray geosite.dat 扩展识别库（随时可删）",
+                    "desc_en": "Popular community V2Ray geosite.dat AppID pack (deletable)",
+                    "url": "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+                    "interval": 604800
+                },
+                {
+                    "id": "v2fly-dlc",
+                    "group": "appid",
+                    "kind": "geosite",
+                    "name": "v2fly 官方 GeoSite (dlc.dat)",
+                    "desc_zh": "v2fly/domain-list-community 官方上游构建（MIT · 随时可删）",
+                    "desc_en": "Official v2fly/domain-list-community upstream build (MIT · deletable)",
+                    "url": "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat",
+                    "interval": 604800
+                }
+            ]
+        })
+    }
+
+    // =========================================================================
+    // 14. geoipstatus
+    // =========================================================================
+    fn rpc_geoipstatus(&self) -> Value {
+        let mut val = serde_json::to_value(self.geoip.status()).unwrap_or_else(|_| {
+            json!({ "success": false, "error": "failed to serialize geoip status" })
+        });
+        if let Some(m) = val.as_object_mut() {
+            m.insert("running".to_string(), json!(true));
+        }
+        val
+    }
+
+    // =========================================================================
+    // 15. wgget
+    // =========================================================================
+    async fn rpc_wgget(&self) -> Value {
+        let feat = self.load_features();
+        if !self.feature_enabled(&feat, "wg") {
+            return json!({
+                "success": true,
+                "running": true,
+                "disabled": true,
+                "feature_enabled": false,
+                "peers": [],
+                "addresses": [],
+            });
+        }
+
+        let meta = self
+            .cache
+            .load_object_or_empty(&self.state_path("wg-peers.json"));
+        let meta_peers = meta.get("peers").and_then(|v| v.as_object());
+        let server_pub = meta
+            .get("server_public_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let (engine, mut conf) = if let Some(raw) = read_string_bounded(&self.cfg.wg_conf_path, 256 * 1024) {
+            ("wireguard-go".to_string(), parse_wg_ini(&raw))
+        } else if let Some(sb) = self.cache.load(&self.cfg.wg_sb_conf_path) {
+            let mut c = crate::state::WgConf::default();
+            if let Some(eps) = sb.get("endpoints").and_then(|v| v.as_array()) {
+                if let Some(ep) = eps.iter().find(|e| e.get("type").and_then(|v| v.as_str()) == Some("wireguard")) {
+                    c.listen_port = ep
+                        .get("listen_port")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|p| u16::try_from(p).ok());
+                    c.mtu = ep
+                        .get("mtu")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|m| u16::try_from(m).ok());
+                    if let Some(addrs) = ep.get("address").and_then(|v| v.as_array()) {
+                        for a in addrs {
+                            if let Some(s) = a.as_str() {
+                                c.addresses.push(s.to_string());
+                            }
+                        }
+                    }
+                    if let Some(peers) = ep.get("peers").and_then(|v| v.as_array()) {
+                        for p in peers {
+                            let pk = p.get("public_key").and_then(|v| v.as_str()).unwrap_or("");
+                            if pk.is_empty() {
+                                continue;
+                            }
+                            let aips = p
+                                .get("allowed_ips")
+                                .and_then(|v| v.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|x| x.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            c.peers.push(crate::state::WgConfPeer {
+                                public_key: pk.to_string(),
+                                allowed_ips: aips,
+                                endpoint: String::new(),
+                                description: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            ("sing-box".to_string(), c)
+        } else {
+            return json!({
+                "success": false,
+                "running": true,
+                "error": "no WireGuard engine detected",
+                "peers": [],
+                "addresses": [],
+            });
+        };
+
+        let uapi = read_wg_uapi_socket(&self.cfg.wg_sock_path).await;
+        if conf.listen_port.is_none() {
+            conf.listen_port = uapi.as_ref().and_then(|u| u.listen_port);
+        }
+
+        let now = now_unix_secs();
+        let mut online_cnt = 0usize;
+        let mut peers_out = Vec::with_capacity(conf.peers.len());
+        for p in &conf.peers {
+            let live = uapi.as_ref().and_then(|u| u.peers.get(&p.public_key));
+            let hs = live.map(|l| l.last_handshake).unwrap_or(0);
+            let is_on = hs > 0 && now.saturating_sub(hs) <= 180;
+            if is_on {
+                online_cnt += 1;
+            }
+            let mname = meta_peers
+                .and_then(|m| m.get(&p.public_key))
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let ep_str = live
+                .map(|l| l.endpoint.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(p.endpoint.as_str());
+            let ep_ip = extract_ep_ip(ep_str);
+            let ep_geo = if !ep_ip.is_empty() {
+                self.geoip.short(&ep_ip)
+            } else {
+                String::new()
+            };
+            let first = p.allowed_ips.first().map(|s| s.as_str()).unwrap_or("");
+            let tunnel_ip = first.split('/').next().unwrap_or("").to_string();
+
+            peers_out.push(json!({
+                "name": if !mname.is_empty() { mname } else { &p.description },
+                "public_key": &p.public_key,
+                "allowed_ips": &p.allowed_ips,
+                "tunnel_ip": tunnel_ip,
+                "endpoint": ep_str,
+                "endpoint_geo": ep_geo,
+                "last_handshake": hs,
+                "rx_bytes": live.map(|l| l.rx_bytes).unwrap_or(0),
+                "tx_bytes": live.map(|l| l.tx_bytes).unwrap_or(0),
+                "online": is_on,
+            }));
+        }
+
+        let procs = scan_procs();
+        let listening = conf.listen_port.map(udp_port_listening).unwrap_or(false);
+        let service_running = uapi.is_some()
+            || Path::new("/sys/class/net/wg0").exists()
+            || proc_find_pid_by_cmdline(&procs, "wireguard-go").is_some()
+            || proc_find_pid_by_cmdline(&procs, "wg-home/config.json").is_some();
+
+        json!({
+            "success": true,
+            "running": true,
+            "engine": engine,
+            "interface": "wg0",
+            "listen_port": conf.listen_port,
+            "addresses": conf.addresses,
+            "mtu": conf.mtu,
+            "server_public_key": server_pub,
+            "endpoint_host": "",
+            "listening": listening,
+            "service_running": service_running,
+            "enabled": true,
+            "version": "",
+            "online_peers": online_cnt,
+            "peers": peers_out,
+        })
+    }
+
+    // =========================================================================
+    // 16. tunnelsget (pure /proc + /sys/class/net, ZERO shell forks)
+    // =========================================================================
+    async fn rpc_tunnelsget(&self) -> Value {
+        let procs = scan_procs();
+        let net_devs = list_sys_net_devs();
+        self.build_tunnels_snapshot(&procs, &net_devs).await
+    }
+
+    async fn build_tunnels_snapshot(&self, procs: &[ProcEntry], net_devs: &[String]) -> Value {
+        let wg = self.rpc_wgget().await;
+        let wg_ok = wg.get("success").and_then(|v| v.as_bool()).unwrap_or(false)
+            && !wg.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let wg_port = wg
+            .get("listen_port")
+            .and_then(|v| v.as_u64())
+            .map(|p| format!("UDP :{p}"))
+            .unwrap_or_default();
+        let wg_prov = json!({
+            "id": "wireguard",
+            "kind": "vpn",
+            "label": "WireGuard",
+            "installed": wg_ok,
+            "running": wg_ok && wg.get("service_running").and_then(|v| v.as_bool()).unwrap_or(false),
+            "managed": true,
+            "engine": wg.get("engine").and_then(|v| v.as_str()).unwrap_or(""),
+            "interface": wg.get("interface").and_then(|v| v.as_str()).unwrap_or("wg0"),
+            "listen": wg_port,
+            "peer_count": wg.get("peers").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+            "online_peers": wg.get("online_peers").and_then(|v| v.as_u64()).unwrap_or(0),
+            "ips": wg.get("addresses").cloned().unwrap_or_else(|| json!([])),
+            "detail": wg.get("version").and_then(|v| v.as_str()).unwrap_or(""),
+        });
+
+        let ts_inst = ["/usr/sbin/tailscaled", "/usr/bin/tailscaled", "/usr/bin/tailscale", "/etc/init.d/tailscale"]
+            .iter()
+            .any(|p| Path::new(p).exists());
+        let ts_run = net_devs.iter().any(|d| d == "tailscale0")
+            || (ts_inst && proc_find_pid_by_name(procs, "tailscaled").is_some());
+        let ts_prov = json!({
+            "id": "tailscale",
+            "kind": "mesh",
+            "label": "Tailscale",
+            "installed": ts_inst || ts_run,
+            "running": ts_run,
+            "managed": false,
+            "engine": if ts_inst || ts_run { "tailscaled" } else { "" },
+            "interface": if ts_run { "tailscale0" } else { "" },
+            "listen": "",
+            "peer_count": 0,
+            "online_peers": 0,
+            "ips": [],
+            "detail": "",
+        });
+
+        let zt_inst = ["/usr/bin/zerotier-one", "/usr/sbin/zerotier-one", "/etc/init.d/zerotier"]
+            .iter()
+            .any(|p| Path::new(p).exists());
+        let zt_ifaces: Vec<&String> = net_devs.iter().filter(|d| d.starts_with("zt")).collect();
+        let zt_run =
+            !zt_ifaces.is_empty() || (zt_inst && proc_find_pid_by_name(procs, "zerotier-one").is_some());
+        let zt_detail = if zt_ifaces.is_empty() {
+            String::new()
+        } else if zt_ifaces.len() == 1 {
+            "1 network".to_string()
+        } else {
+            format!("{} networks", zt_ifaces.len())
+        };
+        let zt_prov = json!({
+            "id": "zerotier",
+            "kind": "mesh",
+            "label": "ZeroTier",
+            "installed": zt_inst || zt_run,
+            "running": zt_run,
+            "managed": false,
+            "engine": if zt_inst || zt_run { "zerotier-one" } else { "" },
+            "interface": zt_ifaces.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","),
+            "listen": "",
+            "peer_count": 0,
+            "online_peers": 0,
+            "ips": [],
+            "detail": zt_detail,
+        });
+
+        let (sh_inst, sh_run, sh_eng, sh_listen, sh_detail) =
+            probe_socks_http_readonly(&self.cfg.uci_dir, procs, &self.cache);
+        let sh_prov = json!({
+            "id": "socks_http",
+            "kind": "proxy_inbound",
+            "label": "SOCKS5 / HTTP",
+            "installed": sh_inst,
+            "running": sh_run,
+            "managed": false,
+            "engine": sh_eng,
+            "interface": "",
+            "listen": sh_listen,
+            "peer_count": 0,
+            "online_peers": 0,
+            "ips": [],
+            "detail": sh_detail,
+        });
+
+        let (hp_inst, hp_run, hp_eng, hp_listen, hp_detail) =
+            probe_https_proxy_readonly(&self.cfg.uci_dir, procs);
+        let hp_prov = json!({
+            "id": "https_proxy",
+            "kind": "proxy_inbound",
+            "label": "HTTPS / Reverse Proxy",
+            "installed": hp_inst,
+            "running": hp_run,
+            "managed": false,
+            "engine": hp_eng,
+            "interface": "",
+            "listen": hp_listen,
+            "peer_count": 0,
+            "online_peers": 0,
+            "ips": [],
+            "detail": hp_detail,
+        });
+
+        let providers = vec![wg_prov, ts_prov, zt_prov, sh_prov, hp_prov];
+        let installed = providers
+            .iter()
+            .filter(|p| p.get("installed").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
+        let active = providers
+            .iter()
+            .filter(|p| p.get("running").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
+
+        json!({
+            "success": true,
+            "running": true,
+            "providers": providers,
+            "summary": {
+                "installed": installed,
+                "active": active,
+            }
+        })
+    }
+
+    // =========================================================================
+    // 17. list (STRICTLY READ-ONLY: probe ignored/disabled in M1!)
+    // =========================================================================
+    fn rpc_list(&self, params: &Value) -> Value {
+        let _probe_ignored_in_m1 = param_bool(params, "probe", false);
+        let rows = self.collect_devices_readonly();
+        let mut blocked_count = 0usize;
+        let devices: Vec<Value> = rows
+            .into_iter()
+            .map(|d| {
+                if d.blocked {
+                    blocked_count += 1;
+                }
+                json!({
+                    "mac": d.mac,
+                    "ip": d.ip,
+                    "host": d.host,
+                    "online": d.online,
+                    "blocked": d.blocked,
+                    "vendor": d.vendor,
+                    "device_type": d.device_type,
+                    "icon": d.icon,
+                    "is_new": d.is_new,
+                    "drop_packets": 0,
+                    "drop_bytes": 0,
+                })
+            })
+            .collect();
+
+        json!({
+            "success": true,
+            "running": true,
+            "devices": devices,
+            "blocked_count": blocked_count,
+            "rule_file": self.cfg.rule_file.to_string_lossy(),
+        })
+    }
+
+    // =========================================================================
+    // 18. ebpfstats
+    // =========================================================================
+    fn rpc_ebpfstats(&self) -> Value {
+        let stats = self.ebpf.stats();
+        let samples = self.ebpf.dns_snapshot(30);
+        json!({
+            "success": true,
+            "running": true,
+            "active": stats.active,
+            "degraded_reason": &stats.degraded_reason,
+            "attached": &stats.attached,
+            "l2_packets": stats.l2_packets,
+            "l3_packets": stats.l3_packets,
+            "dns_events_sent": stats.dns_events_sent,
+            "dns_events_dropped": stats.dns_events_dropped,
+            "dns_cache_entries": stats.dns_cache_entries,
+            "ip_counters": &stats.ip_counters,
+            "stats": &stats,
+            "dns_samples": samples,
+        })
+    }
+
+    // =========================================================================
+    // Shared Read-Only Helpers & Module Builders
+    // =========================================================================
+    fn load_normalized_names(&self) -> HashMap<String, String> {
+        let raw = self.cache.load_object_or_empty(&self.state_path("names.json"));
+        let mut out = HashMap::new();
+        if let Some(m) = raw.as_object() {
+            for (k, v) in m {
+                if let (Some(nm), Some(name)) = (normalize_mac(k), v.as_str()) {
+                    if !name.is_empty() {
+                        out.insert(nm, name.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn load_presence_doc(&self) -> Option<Arc<Value>> {
+        self.cache
+            .load(&self.tmp_path("zora-presence.json"))
+            .filter(|v| v.get("devs").and_then(|d| d.as_object()).is_some())
+            .or_else(|| {
+                self.cache
+                    .load(&self.state_path("presence.json"))
+                    .filter(|v| v.get("devs").and_then(|d| d.as_object()).is_some())
+            })
+    }
+
+    fn read_lan_info(&self) -> LanInfo {
+        if let Some(doc) = self.cache.load(&self.tmp_path("zora-lan.json")) {
+            let primary_dev = doc
+                .get("primary_dev")
+                .or_else(|| doc.get("dev"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("br-lan")
+                .to_string();
+            let primary_ip = doc
+                .get("primary_ip")
+                .or_else(|| doc.get("ip"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("192.168.1.1")
+                .to_string();
+            let devs = doc
+                .get("devs")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| vec![primary_dev.clone()]);
+            let subnets = doc
+                .get("subnets")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| {
+                            if let Some(str_v) = s.as_str() {
+                                Some(str_v.to_string())
+                            } else {
+                                let ip = s.get("ip").and_then(|v| v.as_str())?;
+                                let plen = s.get("plen").and_then(|v| v.as_u64()).unwrap_or(24);
+                                Some(format!("{ip}/{plen}"))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            return LanInfo::new(primary_dev, primary_ip, devs, subnets);
+        }
+
+        let primary_ip = read_uci_option(&self.cfg.uci_dir.join("network"), "lan", "ipaddr")
+            .unwrap_or_else(|| "192.168.1.1".to_string());
+        let primary_dev = read_uci_option(&self.cfg.uci_dir.join("network"), "lan", "device")
+            .or_else(|| read_uci_option(&self.cfg.uci_dir.join("network"), "lan", "ifname"))
+            .unwrap_or_else(|| "br-lan".to_string());
+        LanInfo::new(primary_dev.clone(), primary_ip, vec![primary_dev], Vec::new())
+    }
+
+    fn collect_devices_readonly(&self) -> Vec<DeviceRow> {
+        let now = now_unix_secs();
+        let blocked = self.cache.load_object_or_empty(&self.state_path("blocked.json"));
+        let names = self.load_normalized_names();
+        let icons = self
+            .cache
+            .load_object_or_empty(&self.state_path("device_icons.json"));
+        let aliases = self
+            .cache
+            .load_object_or_empty(&self.state_path("aliases.json"));
+        let known = self
+            .cache
+            .load_object_or_empty(&self.state_path("known_devices.json"));
+        let oui_cache = self
+            .cache
+            .load_object_or_empty(&self.state_path("oui_cache.json"));
+
+        let mut pres_online: HashMap<String, bool> = HashMap::new();
+        if let Some(pdoc) = self.load_presence_doc() {
+            let last_s = val_u64(pdoc.get("last_sample"));
+            if last_s > 0 && now.saturating_sub(last_s) <= 120 {
+                if let Some(dmap) = pdoc.get("devs").and_then(|v| v.as_object()) {
+                    for (mac, d) in dmap {
+                        if let Some(nm) = normalize_mac(mac) {
+                            if let Some(on) = d.get("online").and_then(|v| v.as_bool()) {
+                                pres_online.insert(nm, on);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let leases = read_dhcp_leases(&self.cfg.leases_path);
+        let arps = read_arp_entries(&self.cfg.arp_path);
+
+        let mut arp_by_mac: HashMap<String, String> = HashMap::new();
+        for a in &arps {
+            arp_by_mac.insert(a.mac.clone(), a.ip.clone());
+        }
+
+        let mut lease_by_mac: HashMap<String, (String, String)> = HashMap::new();
+        for l in &leases {
+            lease_by_mac.insert(l.mac.clone(), (l.ip.clone(), l.host.clone()));
+        }
+
+        let resolve_alias = |mac: &str| -> String {
+            if let Some(v) = aliases.get(mac) {
+                let target = v
+                    .as_str()
+                    .or_else(|| v.get("into").and_then(|x| x.as_str()));
+                if let Some(t) = target.and_then(normalize_mac) {
+                    return t;
+                }
+            }
+            mac.to_string()
+        };
+
+        let vendor_of = |mac: &str| -> String {
+            let prefix = mac.get(0..8).unwrap_or("");
+            oui_cache
+                .get(prefix)
+                .and_then(|e| {
+                    e.as_str()
+                        .or_else(|| e.get("v").and_then(|v| v.as_str()))
+                })
+                .unwrap_or("")
+                .to_string()
+        };
+
+        let mut order: Vec<String> = Vec::new();
+        let mut by_mac: HashMap<String, DeviceRow> = HashMap::new();
+
+        let mut add = |raw_mac: &str, ip: &str, host: &str, online: bool| {
+            let Some(norm) = normalize_mac(raw_mac) else {
+                return;
+            };
+            let mac = resolve_alias(&norm);
+            let eff_online = pres_online.get(&mac).copied().unwrap_or(online);
+            if let Some(existing) = by_mac.get_mut(&mac) {
+                if existing.ip.is_empty() && !ip.is_empty() {
+                    existing.ip = ip.to_string();
+                }
+                if existing.host.is_empty() && !host.is_empty() {
+                    existing.host = host.to_string();
+                }
+                if let Some(&po) = pres_online.get(&mac) {
+                    existing.online = po;
+                } else {
+                    existing.online = existing.online || eff_online;
+                }
+                return;
+            }
+
+            let st = blocked.get(&mac);
+            let vend = vendor_of(&mac);
+            let custom_name = st
+                .and_then(|s| s.get("host"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| names.get(&mac).map(|s| s.as_str()));
+            let lease_host = lease_by_mac
+                .get(&mac)
+                .map(|(_, h)| h.as_str())
+                .filter(|s| !s.is_empty());
+            let final_host = custom_name
+                .or(lease_host)
+                .or((!host.is_empty()).then_some(host))
+                .unwrap_or("")
+                .to_string();
+            let icon = icons
+                .get(&mac)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let is_new = known.get(&mac).is_none();
+
+            order.push(mac.clone());
+            by_mac.insert(
+                mac.clone(),
+                DeviceRow {
+                    mac,
+                    ip: ip.to_string(),
+                    host: final_host,
+                    online: eff_online,
+                    blocked: st.is_some(),
+                    vendor: vend,
+                    device_type: "unknown".to_string(),
+                    icon,
+                    is_new,
+                },
+            );
+        };
+
+        for l in &leases {
+            add(&l.mac, &l.ip, &l.host, arp_by_mac.contains_key(&l.mac));
+        }
+        for a in &arps {
+            add(&a.mac, &a.ip, "", true);
+        }
+        if let Some(m) = blocked.as_object() {
+            for (mac, st) in m {
+                let ip = st.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+                let host = st.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                add(mac, ip, host, arp_by_mac.contains_key(mac));
+            }
+        }
+
+        order
+            .into_iter()
+            .filter_map(|m| by_mac.remove(&m))
+            .collect()
+    }
+
+    fn build_wanpulse(&self, caps: &Value) -> Value {
+        let now = now_unix_secs();
+        let doc = self
+            .cache
+            .load(&self.tmp_path("zora-wan-pulse.json"))
+            .or_else(|| self.cache.load(&self.state_path("wan_pulse.json")))
+            .unwrap_or_else(|| Arc::new(json!({})));
+        let mut out = doc
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        out.remove("dirty");
+        out.remove("last_flush");
+        out.remove("last_q11_drops");
+
+        let wan_ip = out
+            .get("wan_ip")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let wan_ip6 = out
+            .get("wan_ip6")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        out.insert("wan_ip_geo".to_string(), json!(self.geoip.short(&wan_ip)));
+        out.insert("wan_ip6_geo".to_string(), json!(self.geoip.short(&wan_ip6)));
+        out.entry("samples".to_string()).or_insert_with(|| json!([]));
+        out.entry("hourly".to_string()).or_insert_with(|| json!([]));
+        out.entry("ip_changes".to_string()).or_insert_with(|| json!([]));
+        out.entry("ts".to_string()).or_insert_with(|| json!(now));
+        out.insert(
+            "proxy_active".to_string(),
+            json!(caps.get("proxy_active").and_then(|v| v.as_bool()).unwrap_or(false)),
+        );
+        out.insert(
+            "proxy_label".to_string(),
+            caps.get("proxy_label").cloned().unwrap_or_else(|| json!("未启用")),
+        );
+        out.insert(
+            "qosmate".to_string(),
+            json!(caps.get("qosmate").and_then(|v| v.as_bool()).unwrap_or(false)),
+        );
+        out.insert("success".to_string(), json!(true));
+        out.insert("running".to_string(), json!(true));
+        Value::Object(out)
+    }
+
+    fn build_proxyledger(&self, caps: &Value) -> Value {
+        let proxy_active = caps
+            .get("proxy_active")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !proxy_active {
+            return json!({
+                "success": true,
+                "running": true,
+                "available": false,
+                "engine": "none",
+                "range": "total",
+                "show_stale": false,
+                "stale_groups": 0,
+                "stale_nodes": 0,
+                "stale_count": 0,
+                "groups": [],
+                "nodes": [],
+                "hosts": [],
+                "budgets": {},
+            });
+        }
+        let st = self
+            .cache
+            .load_object_or_empty(&self.state_path("appstats.json"));
+        let budgets = self
+            .cache
+            .load_object_or_empty(&self.state_path("proxy_budget.json"));
+        let b_groups = budgets.get("groups").and_then(|v| v.as_object());
+        let b_nodes = budgets.get("nodes").and_then(|v| v.as_object());
+
+        let build_rows = |src: Option<&Map<String, Value>>, bmap: Option<&Map<String, Value>>| -> Vec<Value> {
+            let mut rows = Vec::new();
+            if let Some(m) = src {
+                for (name, raw_b) in m {
+                    if is_non_proxy_ob(name) {
+                        continue;
+                    }
+                    let bytes = val_u64(Some(raw_b));
+                    let cfg = bmap.and_then(|bm| bm.get(name));
+                    let mult = cfg.and_then(|c| c.get("mult")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+                    let limit_gb = cfg.and_then(|c| c.get("limit_gb")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    rows.push(json!({
+                        "name": name,
+                        "bytes": bytes,
+                        "mult": mult,
+                        "effective_bytes": (bytes as f64 * mult).floor() as u64,
+                        "limit_gb": limit_gb,
+                        "active": true,
+                        "top_hosts": [],
+                    }));
+                }
+            }
+            rows.sort_by_key(|a| Reverse(val_u64(a.get("effective_bytes"))));
+            rows
+        };
+
+        let groups = build_rows(st.get("proxy").and_then(|v| v.as_object()), b_groups);
+        let nodes = build_rows(st.get("node").and_then(|v| v.as_object()), b_nodes);
+        json!({
+            "success": true,
+            "running": true,
+            "available": true,
+            "engine": caps.get("proxy_engine").and_then(|v| v.as_str()).unwrap_or("none"),
+            "range": "total",
+            "show_stale": false,
+            "stale_groups": 0,
+            "stale_nodes": 0,
+            "stale_count": 0,
+            "groups": groups,
+            "nodes": nodes,
+            "hosts": [],
+            "budgets": &*budgets,
+        })
+    }
+
+    fn build_ingressradar(&self) -> Value {
+        let now = now_unix_secs();
+        let cutoff = now.saturating_sub(86400);
+        let devs = self.collect_devices_readonly();
+        let mut dev_by_mac: HashMap<String, &DeviceRow> = HashMap::new();
+        for d in &devs {
+            dev_by_mac.insert(d.mac.clone(), d);
+        }
+        let known = self
+            .cache
+            .load_object_or_empty(&self.state_path("known_devices.json"));
+        let oui_cache = self
+            .cache
+            .load_object_or_empty(&self.state_path("oui_cache.json"));
+        let pending_doc = self
+            .cache
+            .load_object_or_empty(&self.state_path("pending.json"));
+
+        let mut pending = Vec::new();
+        if let Some(m) = pending_doc.as_object() {
+            for (mac, meta) in m {
+                let ml = mac.to_ascii_lowercase();
+                if known.get(&ml).is_some() || !meta.is_object() {
+                    continue;
+                }
+                let dv = dev_by_mac.get(&ml).copied();
+                let oui_v = oui_cache
+                    .get(ml.get(0..8).unwrap_or(""))
+                    .and_then(|e| e.get("v").and_then(|v| v.as_str()).or_else(|| e.as_str()))
+                    .unwrap_or("");
+                pending.push(json!({
+                    "mac": ml,
+                    "ip": dv.map(|d| d.ip.as_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| meta.get("ip").and_then(|v| v.as_str()).unwrap_or("")),
+                    "host": dv.map(|d| d.host.as_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| meta.get("host").and_then(|v| v.as_str()).unwrap_or("")),
+                    "vendor": dv.map(|d| d.vendor.as_str()).filter(|s| !s.is_empty()).unwrap_or(oui_v),
+                    "first": val_u64(meta.get("first")),
+                    "online": dv.map(|d| d.online).unwrap_or(false),
+                }));
+            }
+        }
+        pending.sort_by_key(|a| Reverse(val_u64(a.get("first"))));
+
+        let mut fail_24h = 0usize;
+        let mut cc_counts: HashMap<String, usize> = HashMap::new();
+        if let Some(raw) = read_string_bounded(&self.state_path("login.log"), 512 * 1024) {
+            for line in raw.lines() {
+                let parts: Vec<&str> = line.split('|').collect();
+                if parts.len() >= 4 && parts[2] == "failure" {
+                    let ts = parts[0].parse::<u64>().unwrap_or(0);
+                    if ts >= cutoff {
+                        fail_24h += 1;
+                        if let Some(f) = self.geoip.fields(parts[3]) {
+                            if !f.cc.is_empty() {
+                                *cc_counts.entry(f.cc).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut cc_arr: Vec<(String, usize)> = cc_counts.into_iter().collect();
+        cc_arr.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let countries: Vec<Value> = cc_arr
+            .into_iter()
+            .take(8)
+            .map(|(cc, count)| json!({ "cc": cc, "count": count }))
+            .collect();
+
+        let ipstate = self
+            .cache
+            .load_object_or_empty(&self.state_path("blocked_ips.json"));
+        let mut auto_24h = 0usize;
+        let mut block_arr: Vec<Value> = Vec::new();
+        if let Some(m) = ipstate.as_object() {
+            for (ip, meta) in m {
+                if !meta.is_object() {
+                    continue;
+                }
+                let ts = val_u64(meta.get("since"));
+                let src = meta.get("source").and_then(|v| v.as_str()).unwrap_or("manual");
+                if src == "auto" && ts >= cutoff {
+                    auto_24h += 1;
+                }
+                if src != "feed" {
+                    block_arr.push(json!({
+                        "ip": ip,
+                        "note": meta.get("note").and_then(|v| v.as_str()).unwrap_or(""),
+                        "source": src,
+                        "ts": ts,
+                        "expires": meta.get("expires"),
+                    }));
+                }
+            }
+        }
+        block_arr.sort_by_key(|a| Reverse(val_u64(a.get("ts"))));
+        block_arr.truncate(50);
+        for b in &mut block_arr {
+            let ip = b.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+            let cc = self.geoip.fields(ip).map(|f| f.cc).unwrap_or_default();
+            if let Some(obj) = b.as_object_mut() {
+                obj.insert("cc".to_string(), json!(cc));
+            }
+        }
+
+        let patched = read_string_bounded(&self.cfg.dispatcher_uc_path, 256 * 1024)
+            .map(|s| s.contains("zora-realip"))
+            .unwrap_or(false);
+        let has_proxy = self
+            .cache
+            .load_object_or_empty(&self.state_path("trusted_proxies.json"))
+            .as_object()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+
+        json!({
+            "success": true,
+            "running": true,
+            "countries": countries,
+            "recent_blocks": block_arr,
+            "pending": pending,
+            "fail_24h": fail_24h,
+            "auto_24h": auto_24h,
+            "realip_ok": patched || !has_proxy,
+        })
+    }
+
+    fn build_dnsradar(&self, caps: &Value) -> Value {
+        let feat = caps.get("features").cloned().unwrap_or_else(|| self.load_features());
+        if !self.feature_enabled(&feat, "dns_radar") {
+            return json!({
+                "success": true,
+                "running": true,
+                "feature_enabled": false,
+                "domain_log": false,
+                "range": "24h",
+                "hits": [],
+                "top_domains": [],
+                "hit_count": 0,
+                "top_clients": [],
+                "series": [],
+                "dns_learn_active": false,
+                "dns_learn_reason": "DNS 命中雷达已在功能模块中关闭",
+                "learned_count": 0,
+                "samples": [],
+                "dnssec_proxy": false,
+            });
+        }
+
+        let dnshits = self
+            .cache
+            .load(&self.tmp_path("zora-dnshits.json"))
+            .or_else(|| self.cache.load(&self.state_path("dnshits.json")))
+            .unwrap_or_else(|| Arc::new(json!({})));
+        let hits = dnshits
+            .get("recent")
+            .or_else(|| dnshits.get("hits"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let dns_ips = self
+            .cache
+            .load_object_or_empty(&self.tmp_path("zora-dns-ips.json"));
+        let mut learned: Vec<(u64, String, String, String)> = Vec::new();
+        if let Some(m) = dns_ips.as_object() {
+            for (ip, e) in m {
+                let ts = val_u64(e.get("t"));
+                let host = e.get("h").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let app = e.get("a").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                learned.push((ts, ip.clone(), host, app));
+            }
+        }
+        // Merge in-memory eBPF DNS samples too
+        for s in self.ebpf.dns_snapshot(30) {
+            learned.push((s.ts, s.ip, s.host, String::new()));
+        }
+        let learned_count = learned.len();
+        learned.sort_by_key(|a| Reverse(a.0));
+        learned.truncate(15);
+
+        let samples: Vec<Value> = learned
+            .into_iter()
+            .map(|(ts, ip, host, app)| {
+                let geo = self.geoip.short(&ip);
+                json!({ "ip": ip, "host": host, "app": app, "ts": ts, "geo": geo })
+            })
+            .collect();
+
+        json!({
+            "success": true,
+            "running": true,
+            "feature_enabled": true,
+            "domain_log": caps.get("domain_log").and_then(|v| v.as_bool()).unwrap_or(false),
+            "range": "24h",
+            "hits": hits,
+            "top_domains": [],
+            "hit_count": hits.len(),
+            "top_clients": [],
+            "series": [],
+            "dns_learn_active": caps.get("dns_learn").and_then(|v| v.as_bool()).unwrap_or(false),
+            "dns_learn_reason": caps.get("dns_learn_reason").and_then(|v| v.as_str()).unwrap_or(""),
+            "learned_count": learned_count,
+            "samples": samples,
+            "dnssec_proxy": check_dnssec_proxy(Path::new("/etc/dnsmasq.conf")),
+        })
+    }
+
+    fn build_autodirectview(&self, caps: &Value) -> Value {
+        let ad_cfg = self
+            .cache
+            .load_object_or_empty(&self.state_path("autodirect.json"));
+        let ad_st = self
+            .cache
+            .load_object_or_empty(&self.state_path("autodirect_state.json"));
+        let fw = self
+            .cache
+            .load_object_or_empty(&self.state_path("final_seen.json"));
+        let proxy_active = caps
+            .get("proxy_active")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut candidates = Vec::new();
+        if proxy_active {
+            let seen = fw.get("seen").and_then(|v| v.as_object());
+            if let Some(pend) = fw.get("pending").and_then(|v| v.as_object()) {
+                for (dom, e) in pend {
+                    if seen.map(|s| s.contains_key(dom)).unwrap_or(false) {
+                        continue;
+                    }
+                    candidates.push(json!({
+                        "domain": dom,
+                        "bytes": val_u64(e.get("b")),
+                        "hits": val_u64(e.get("n")).max(1),
+                        "in_priority": false,
+                    }));
+                }
+            }
+            candidates.sort_by_key(|a| Reverse(val_u64(a.get("bytes"))));
+            candidates.truncate(40);
+        }
+
+        let lr = ad_st.get("last_run").cloned().unwrap_or_else(|| json!({}));
+        json!({
+            "success": true,
+            "running": true,
+            "available": proxy_active,
+            "writable": caps.get("autodirect").and_then(|v| v.as_bool()).unwrap_or(false),
+            "engine": caps.get("proxy_engine").and_then(|v| v.as_str()).unwrap_or("none"),
+            "engine_label": caps.get("proxy_label").and_then(|v| v.as_str()).unwrap_or("未启用"),
+            "reason": caps.get("autodirect_reason").and_then(|v| v.as_str()).unwrap_or(""),
+            "enabled": ad_cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "run_hour": val_u64(ad_cfg.get("run_hour")),
+            "config": &*ad_cfg,
+            "groups": [],
+            "candidates": candidates,
+            "priorities": [],
+            "last_run": {
+                "updated": val_u64(ad_st.get("updated")),
+                "members_count": ad_st.get("members").and_then(|v| v.as_object()).map(|m| m.len()).unwrap_or(0),
+                "rejected_count": ad_st.get("rejected").and_then(|v| v.as_object()).map(|m| m.len()).unwrap_or(0),
+                "ts": val_u64(lr.get("ts")),
+                "status": lr.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                "error": lr.get("error").and_then(|v| v.as_str()).unwrap_or(""),
+                "added": val_u64(lr.get("added")),
+                "dropped": val_u64(lr.get("dropped")),
+                "tested": val_u64(lr.get("tested")),
+                "log": [],
+            }
+        })
+    }
+
+    fn build_groups_curfew(&self) -> Value {
+        let g = self.cache.load_object_or_empty(&self.state_path("groups.json"));
+        let p = self.cache.load_object_or_empty(&self.state_path("ports.json"));
+        json!({
+            "groups": g.get("groups").cloned().unwrap_or_else(|| json!([])),
+            "ports": p.get("rules").cloned().unwrap_or_else(|| json!([])),
+            "presets": [],
+        })
+    }
+}
+
+// =============================================================================
+// Trait Impls: zora_ubus::UbusHandler & zora_api::RpcDispatcher
+// =============================================================================
+
+#[async_trait]
+impl UbusHandler for ZoraDispatcher {
+    async fn invoke(&self, method: &str, params: Value) -> Result<Value, UbusInvokeError> {
+        if !crate::is_m1_rpc(method) {
+            return Err(UbusInvokeError::method_not_found(method));
+        }
+        self.dispatch_m1(method, params)
+            .await
+            .map_err(UbusInvokeError::unknown)
+    }
+}
+
+#[async_trait]
+impl RpcDispatcher for ZoraDispatcher {
+    fn schema(&self) -> Value {
+        rpc_schema_json()
+    }
+
+    fn is_allowed_external(&self, method: &str) -> bool {
+        is_allowed_external(method)
+    }
+
+    fn is_write_method(&self, method: &str) -> bool {
+        is_write_method(method)
+    }
+
+    async fn dispatch(&self, method: &str, params: Value) -> Result<Value, RpcDispatchError> {
+        if !is_allowed_external(method) {
+            return Err(RpcDispatchError::new(
+                403,
+                format!("RPC method '{method}' is not allowed over external API"),
+            ));
+        }
+        self.dispatch_m1(method, params)
+            .await
+            .map_err(|e| RpcDispatchError::new(500, e))
+    }
+
+    async fn ws_snapshot(&self) -> Value {
+        let ts = now_unix_secs();
+        let status = self.rpc_status();
+        let trafficlive = self.rpc_trafficlive(&json!({ "range": "today" }));
+        let ebpf = self.rpc_ebpfstats();
+        json!({
+            "type": "telemetry",
+            "ts": ts,
+            "status": status,
+            "trafficlive": trafficlive,
+            "ebpf": ebpf,
+        })
+    }
+}
+
+// =============================================================================
+// Internal Data Structures & Pure Helpers
+// =============================================================================
+
+struct DeviceRow {
+    mac: String,
+    ip: String,
+    host: String,
+    online: bool,
+    blocked: bool,
+    vendor: String,
+    device_type: String,
+    icon: String,
+    is_new: bool,
+}
+
+struct FlowItem {
+    src_ip: String,
+    src_port: u16,
+    dst_ip: String,
+    dst_port: u16,
+    network: String,
+    domain: String,
+    outbound: String,
+    node: String,
+    up: u64,
+    dn: u64,
+    up_bps: u64,
+    dn_bps: u64,
+    is_direct: bool,
+    is_final: bool,
+    dev_name: String,
+}
+
+struct LanInfo {
+    primary_dev: String,
+    primary_ip: String,
+    primary_prefix: String,
+    devs: Vec<String>,
+    subnets: Vec<String>,
+}
+
+impl LanInfo {
+    fn new(primary_dev: String, primary_ip: String, devs: Vec<String>, subnets: Vec<String>) -> Self {
+        let primary_prefix = primary_ip
+            .rsplit_once('.')
+            .map(|(p, _)| format!("{p}."))
+            .unwrap_or_else(|| "192.168.1.".to_string());
+        Self {
+            primary_dev,
+            primary_ip,
+            primary_prefix,
+            devs,
+            subnets,
+        }
+    }
+
+    fn is_lan_client(&self, ip: &str) -> bool {
+        if ip.is_empty() || ip == self.primary_ip {
+            return false;
+        }
+        if ip.starts_with(&self.primary_prefix) {
+            return true;
+        }
+        for cidr in &self.subnets {
+            if ipv4_in_cidr(ip, cidr) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn ipv4_in_cidr(ip: &str, cidr: &str) -> bool {
+    let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let (net_s, bits_s) = cidr.split_once('/').unwrap_or((cidr, "32"));
+    let Ok(net) = net_s.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let Ok(bits) = bits_s.parse::<u32>() else {
+        return false;
+    };
+    if bits == 0 {
+        return true;
+    }
+    if bits > 32 {
+        return false;
+    }
+    let mask = !0u32 << (32 - bits);
+    (u32::from(addr) & mask) == (u32::from(net) & mask)
+}
+
+fn val_u64(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().filter(|&i| i >= 0).map(|i| i as u64))
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn json_id_opt(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn bucket_4way(b: &Value) -> (u64, u64, u64, u64) {
+    (
+        val_u64(b.get("du")),
+        val_u64(b.get("dd")),
+        val_u64(b.get("pu")),
+        val_u64(b.get("pd")),
+    )
+}
+
+fn is_yyyy_mm_dd(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+fn first_non_empty(candidates: &[Option<&str>]) -> String {
+    for &s in candidates.iter().flatten() {
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
+fn build_ip_to_mac(known: &Value, presence: Option<&Value>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Some(dmap) = presence.and_then(|p| p.get("devs")).and_then(|v| v.as_object()) {
+        for (mac, d) in dmap {
+            if let (Some(nm), Some(ip)) = (normalize_mac(mac), d.get("ip").and_then(|v| v.as_str()))
+            {
+                if !ip.is_empty() {
+                    out.insert(ip.to_string(), nm);
+                }
+            }
+        }
+    }
+    if let Some(kmap) = known.as_object() {
+        for (mac, d) in kmap {
+            if let (Some(nm), Some(ip)) = (normalize_mac(mac), d.get("ip").and_then(|v| v.as_str()))
+            {
+                if !ip.is_empty() {
+                    out.entry(ip.to_string()).or_insert(nm);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn make_req_svc(id: &str, label: &str, up: bool, detail: String) -> Value {
+    json!({
+        "id": id,
+        "name": id,
+        "label": label,
+        "ok": up,
+        "installed": true,
+        "optional": false,
+        "state": if up { "running" } else { "down" },
+        "detail": detail,
+    })
+}
+
+fn make_opt_svc(
+    id: &str,
+    name: &str,
+    label: &str,
+    installed: bool,
+    up: bool,
+    detail: String,
+) -> Value {
+    if !installed {
+        json!({
+            "id": id,
+            "name": name,
+            "label": label,
+            "ok": true,
+            "installed": false,
+            "optional": true,
+            "state": "not_installed",
+            "detail": "未安装（可选）",
+        })
+    } else {
+        json!({
+            "id": id,
+            "name": name,
+            "label": label,
+            "ok": up,
+            "installed": true,
+            "optional": true,
+            "state": if up { "running" } else { "down" },
+            "detail": detail,
+        })
+    }
+}
+
+fn check_dnssec_proxy(path: &Path) -> bool {
+    read_string_bounded(path, 64 * 1024)
+        .map(|raw| {
+            raw.lines().any(|line| {
+                let t = line.trim();
+                t == "proxy-dnssec" || t.starts_with("proxy-dnssec ") || t.starts_with("proxy-dnssec#")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn probe_socks_http_readonly(
+    uci_dir: &Path,
+    procs: &[ProcEntry],
+    cache: &JsonFileCache,
+) -> (bool, bool, &'static str, String, String) {
+    let ms_has = ["/usr/bin/microsocks", "/usr/sbin/microsocks", "/etc/init.d/microsocks"]
+        .iter()
+        .any(|p| Path::new(p).exists())
+        || read_uci_section_exists(&uci_dir.join("microsocks"), "microsocks");
+    if ms_has {
+        let run = proc_find_pid_by_name(procs, "microsocks").is_some();
+        let port = read_uci_option(&uci_dir.join("microsocks"), "@microsocks[0]", "port")
+            .unwrap_or_default();
+        let listen = if !port.is_empty() {
+            format!(":{port}")
+        } else if run {
+            ":1080".to_string()
+        } else {
+            String::new()
+        };
+        return (
+            true,
+            run,
+            "microsocks",
+            listen,
+            if run { "SOCKS5".to_string() } else { String::new() },
+        );
+    }
+
+    if let Some(sb) = cache.load(Path::new("/etc/sing-box/config.json")) {
+        if let Some(inbounds) = sb.get("inbounds").and_then(|v| v.as_array()) {
+            for ib in inbounds {
+                let ty = ib.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(ty, "socks" | "http" | "mixed") {
+                    let port = ib
+                        .get("listen_port")
+                        .and_then(|v| v.as_u64())
+                        .map(|p| format!(":{p}"))
+                        .unwrap_or_default();
+                    let run = proc_find_pid_by_name(procs, "sing-box").is_some();
+                    return (true, run, "sing-box", port, ty.to_ascii_uppercase());
+                }
+            }
+        }
+    }
+
+    if let Some(raw) = read_string_bounded(Path::new("/etc/honk/config.dae"), 128 * 1024) {
+        for (key, lbl) in [
+            ("mixed_port", "MIXED"),
+            ("socks_port", "SOCKS"),
+            ("http_port", "HTTP"),
+        ] {
+            for line in raw.lines() {
+                if let Some(pos) = line.find(key) {
+                    let rest = line[pos + key.len()..].trim();
+                    if let Some(after) = rest.strip_prefix(':') {
+                        let digits: String = after
+                            .trim()
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect();
+                        if !digits.is_empty() {
+                            let run = proc_find_pid_by_name(procs, "honk-core").is_some()
+                                || proc_find_pid_by_name(procs, "honk").is_some();
+                            return (true, run, "honk", format!(":{digits}"), lbl.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (false, false, "", String::new(), String::new())
+}
+
+fn probe_https_proxy_readonly(
+    uci_dir: &Path,
+    procs: &[ProcEntry],
+) -> (bool, bool, &'static str, String, String) {
+    let lucky_has = ["/usr/bin/lucky", "/usr/sbin/lucky", "/etc/init.d/lucky"]
+        .iter()
+        .any(|p| Path::new(p).exists())
+        || uci_dir.join("lucky").exists();
+    let lucky_run = proc_find_pid_by_name(procs, "lucky").is_some();
+    if lucky_has || lucky_run {
+        let port = read_uci_option(&uci_dir.join("lucky"), "@lucky[0]", "AdminWebPort")
+            .unwrap_or_default();
+        let listen = if !port.is_empty() {
+            format!(":{port}")
+        } else {
+            ":1443".to_string()
+        };
+        return (true, lucky_run, "lucky", listen, "Reverse Proxy".to_string());
+    }
+    for (name, paths) in [
+        ("nginx", ["/usr/sbin/nginx", "/usr/bin/nginx", "/etc/init.d/nginx"]),
+        ("haproxy", ["/usr/sbin/haproxy", "/usr/bin/haproxy", "/etc/init.d/haproxy"]),
+    ] {
+        if paths.iter().any(|p| Path::new(p).exists()) {
+            let run = proc_find_pid_by_name(procs, name).is_some();
+            return (
+                true,
+                run,
+                name,
+                if run { ":443".to_string() } else { String::new() },
+                "Reverse Proxy".to_string(),
+            );
+        }
+    }
+    (false, false, "", String::new(), String::new())
+}
+
+async fn run_nft_list_zora_block() -> String {
+    let fut = Command::new("nft")
+        .args(["list", "table", "inet", "zora_block"])
+        .output();
+    match timeout(Duration::from_secs(2), fut).await {
+        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    }
+}
+
+fn extract_nft_block(doc: &str, kind: &str, name: &str) -> String {
+    let needle = format!("{kind} {name} {{");
+    let Some(start) = doc.find(&needle) else {
+        return String::new();
+    };
+    let rest = &doc[start..];
+    let mut depth = 0i32;
+    for (idx, ch) in rest.char_indices() {
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return rest[..=idx].to_string();
+            }
+        }
+    }
+    rest.to_string()
+}
+
+fn count_ipv4_tokens(s: &str) -> usize {
+    s.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|tok| tok.parse::<std::net::Ipv4Addr>().is_ok())
+        .count()
+}
+
+fn is_non_proxy_ob(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "" | "direct" | "d1rect" | "autodirect" | "block" | "reject" | "dns" | "pass"
+    )
+}
+
+fn is_info_pseudo_node(name: &str) -> bool {
+    let s = name.trim();
+    if s.is_empty() {
+        return false;
+    }
+    const RAW_KW: &[&str] = &[
+        "剩余流量", "套餐到期", "距离下次重置", "下次重置", "到期时间", "流量重置",
+        "重置日", "重置时间", "官网", "订阅", "最新网址", "建议：", "建议:", "请切换",
+        "公告", "客服", "续费", "有效期",
+    ];
+    if RAW_KW.iter().any(|kw| s.contains(kw)) {
+        return true;
+    }
+    let low = s.to_ascii_lowercase();
+    const LOW_KW: &[&str] = &[
+        "traffic:", "traffic：", "expire:", "expire：", "expired:", "reset:", "reset：",
+        "remaining", "bandwidth", "website:", "subscription", "notice:", "support:",
+    ];
+    LOW_KW.iter().any(|kw| low.contains(kw))
+}
+
+fn infer_node_cc(name: &str) -> &'static str {
+    const FLAGS: &[(&str, &str)] = &[
+        ("🇭🇰", "HK"), ("🇹🇼", "TW"), ("🇲🇴", "MO"), ("🇯🇵", "JP"), ("🇸🇬", "SG"), ("🇰🇷", "KR"),
+        ("🇺🇸", "US"), ("🇩🇪", "DE"), ("🇬🇧", "GB"), ("🇫🇷", "FR"), ("🇳🇱", "NL"), ("🇨🇦", "CA"),
+        ("🇦🇺", "AU"), ("🇮🇳", "IN"), ("🇷🇺", "RU"), ("🇹🇷", "TR"), ("🇧🇷", "BR"), ("🇲🇾", "MY"),
+        ("🇹🇭", "TH"), ("🇻🇳", "VN"), ("🇵🇭", "PH"), ("🇮🇩", "ID"), ("🇦🇪", "AE"), ("🇨🇭", "CH"),
+    ];
+    for &(flag, cc) in FLAGS {
+        if name.contains(flag) {
+            return cc;
+        }
+    }
+    let low = name.to_ascii_lowercase();
+    const KWS: &[(&str, &[&str])] = &[
+        ("HK", &["香港", "hong kong", "hongkong"]),
+        ("TW", &["台湾", "台灣", "台北", "taiwan", "taipei"]),
+        ("MO", &["澳门", "澳門", "macau", "macao"]),
+        ("JP", &["日本", "东京", "東京", "大阪", "japan", "tokyo", "osaka"]),
+        ("SG", &["新加坡", "狮城", "singapore"]),
+        ("KR", &["韩国", "韓國", "首尔", "korea", "seoul"]),
+        ("US", &["美国", "美國", "洛杉矶", "圣何塞", "西雅图", "硅谷", "纽约", "united states", "los angeles", "seattle", "new york"]),
+        ("DE", &["德国", "德國", "法兰克福", "germany", "frankfurt"]),
+        ("GB", &["英国", "英國", "伦敦", "united kingdom", "london"]),
+        ("FR", &["法国", "巴黎", "france", "paris"]),
+        ("NL", &["荷兰", "阿姆斯特丹", "netherlands", "amsterdam"]),
+        ("CA", &["加拿大", "多伦多", "温哥华", "canada", "toronto"]),
+        ("AU", &["澳大利亚", "澳洲", "悉尼", "australia", "sydney"]),
+    ];
+    for &(cc, words) in KWS {
+        if words.iter().any(|w| low.contains(w)) {
+            return cc;
+        }
+    }
+    let up = format!(" {} ", name.to_ascii_uppercase());
+    const TOKENS: &[(&str, &[&str])] = &[
+        ("HK", &["HKG", "HK"]),
+        ("TW", &["TPE", "TWN", "TW"]),
+        ("JP", &["TYO", "OSA", "NRT", "JPN", "JP"]),
+        ("SG", &["SIN", "SGP", "SG"]),
+        ("KR", &["ICN", "SEL", "KOR", "KR"]),
+        ("US", &["USA", "LAX", "SJC", "SEA", "NYC", "US"]),
+        ("DE", &["FRA", "DEU", "DE"]),
+        ("GB", &["UK", "LON", "GBR"]),
+        ("FR", &["CDG", "FR"]),
+        ("NL", &["AMS", "NLD", "NL"]),
+        ("CA", &["YYZ", "YVR", "CA"]),
+        ("AU", &["SYD", "MEL", "AUS", "AU"]),
+    ];
+    for &(cc, toks) in TOKENS {
+        for &tok in toks {
+            if contains_ascii_word(&up, tok) {
+                return cc;
+            }
+        }
+    }
+    ""
+}
+
+fn contains_ascii_word(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let tlen = token.len();
+    for (idx, _) in haystack.match_indices(token) {
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphabetic();
+        let after_ok = idx + tlen >= bytes.len() || !bytes[idx + tlen].is_ascii_alphabetic();
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn top_hosts_pairs(map: &HashMap<String, u64>, limit: usize) -> Vec<(String, u64)> {
+    let mut pairs: Vec<(String, u64)> = map
+        .iter()
+        .filter(|(_, &b)| b > 0)
+        .map(|(k, &b)| (k.clone(), b))
+        .collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pairs.truncate(limit);
+    pairs
+}
+
+fn top_hosts_json(map: &HashMap<String, u64>, limit: usize) -> Vec<Value> {
+    top_hosts_pairs(map, limit)
+        .into_iter()
+        .map(|(host, bytes)| json!({ "host": host, "bytes": bytes }))
+        .collect()
+}
+
+// =============================================================================
+// Mandatory Unit Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::honk::{decode_chunked, parse_http_response};
+    use crate::params::{param_bool, param_csv, param_json_obj, param_str, param_usize};
+    use crate::{INTERNAL_ONLY_RPCS, KNOWN_WRITE_RPCS, M1_READ_ONLY_RPCS};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::watch;
+    use zora_ebpf::EbpfConfig;
+    use zora_geoip::GeoIpConfig;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir {
+        root: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "zora-core-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+        fn path(&self) -> &Path {
+            &self.root
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn snapshot_tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let Ok(rd) = fs::read_dir(cur) else { return };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    walk(base, &p, out);
+                } else if p.is_file() {
+                    let rel = p.strip_prefix(base).unwrap().to_path_buf();
+                    let data = fs::read(&p).unwrap_or_default();
+                    out.insert(rel, data);
+                }
+            }
+        }
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    async fn build_test_dispatcher(state_dir: &Path, tmp_dir: &Path) -> ZoraDispatcher {
+        let geo_cfg = GeoIpConfig {
+            cfg_file: state_dir.join("geoip.json"),
+            managed_dir: state_dir.join("ipdb"),
+            dl_status_file: tmp_dir.join("zora-geoip-dl.json"),
+            v4_candidates: vec![],
+            v6_candidates: vec![],
+            overlay_path: state_dir.to_path_buf(),
+        };
+        let geoip = Arc::new(GeoIpManager::new(geo_cfg));
+
+        let (_tx, rx) = watch::channel(false);
+        let ebpf_cfg = EbpfConfig {
+            enabled: false,
+            ..EbpfConfig::default()
+        };
+        let ebpf = Arc::new(EbpfRuntime::start(ebpf_cfg, rx).await);
+
+        let cfg = ZoraConfig {
+            state_dir: state_dir.to_path_buf(),
+            tmp_dir: tmp_dir.to_path_buf(),
+            leases_path: tmp_dir.join("dhcp.leases"),
+            arp_path: tmp_dir.join("arp"),
+            conntrack_path: tmp_dir.join("nf_conntrack"),
+            wg_conf_path: state_dir.join("wg0.conf"),
+            wg_sb_conf_path: state_dir.join("wg-config.json"),
+            wg_sock_path: tmp_dir.join("wg0.sock"),
+            rule_file: tmp_dir.join("90-zora-block.nft"),
+            watch_pid_file: tmp_dir.join("zora-watch.pid"),
+            daemon_timers_file: tmp_dir.join("zora-daemon.timers"),
+            dispatcher_uc_path: tmp_dir.join("dispatcher.uc"),
+            uci_dir: tmp_dir.join("uci"),
+            run_nft_selfcheck: false,
+        };
+        ZoraDispatcher::new(cfg, geoip, ebpf)
+    }
+
+    #[test]
+    fn test_relaxed_param_deserialization() {
+        let ubus_style = json!({
+            "limit": "30",
+            "probe": "1",
+            "disabled_flag": "0",
+            "range": "",
+            "payload": "{\"a\": 1, \"nested\": \"ok\"}",
+            "wants": "live_flows, proxy_map , device_timeline"
+        });
+        assert_eq!(param_usize(&ubus_style, "limit", 10), 30);
+        assert!(param_bool(&ubus_style, "probe", false));
+        assert!(!param_bool(&ubus_style, "disabled_flag", true));
+        assert_eq!(param_str(&ubus_style, "range", "today"), "today");
+        assert_eq!(
+            param_json_obj(&ubus_style, "payload").unwrap().get("a"),
+            Some(&json!(1))
+        );
+        assert_eq!(
+            param_csv(&ubus_style, "wants"),
+            vec!["live_flows", "proxy_map", "device_timeline"]
+        );
+
+        let native_json = json!({
+            "limit": 45,
+            "probe": true,
+            "disabled_flag": false,
+            "range": "7d",
+            "payload": { "a": 2 },
+            "wants": ["wan_pulse", "dns_radar"]
+        });
+        assert_eq!(param_usize(&native_json, "limit", 10), 45);
+        assert!(param_bool(&native_json, "probe", false));
+        assert!(!param_bool(&native_json, "disabled_flag", true));
+        assert_eq!(param_str(&native_json, "range", "today"), "7d");
+        assert_eq!(
+            param_json_obj(&native_json, "payload").unwrap().get("a"),
+            Some(&json!(2))
+        );
+        assert_eq!(
+            param_csv(&native_json, "wants"),
+            vec!["wan_pulse", "dns_radar"]
+        );
+
+        // Invalid/missing fallbacks
+        let bad = json!({ "limit": "-5", "probe": "maybe", "payload": "[1,2,3]" });
+        assert_eq!(param_usize(&bad, "limit", 30), 30);
+        assert!(param_bool(&bad, "probe", true));
+        assert!(param_json_obj(&bad, "payload").is_none());
+    }
+
+    #[test]
+    fn test_external_allowlist_and_internal_blocklist() {
+        assert_eq!(INTERNAL_ONLY_RPCS.len(), 10);
+        for &internal in INTERNAL_ONLY_RPCS {
+            assert!(
+                !is_allowed_external(internal),
+                "internal RPC '{internal}' MUST be hard-blocked"
+            );
+        }
+
+        assert_eq!(M1_READ_ONLY_RPCS.len(), 18);
+        for &m1 in M1_READ_ONLY_RPCS {
+            assert!(
+                is_allowed_external(m1),
+                "M1 RPC '{m1}' must be allowed externally"
+            );
+            assert!(
+                !is_write_method(m1),
+                "M1 RPC '{m1}' must be classified read-only"
+            );
+        }
+
+        assert!(!is_allowed_external("unknown_method"));
+        assert!(!is_allowed_external("block"));
+        for &w in KNOWN_WRITE_RPCS {
+            assert!(
+                is_write_method(w),
+                "M3 write RPC '{w}' must be classified as write"
+            );
+        }
+        assert_eq!(ubus_method_specs().len(), 18);
+    }
+
+    #[test]
+    fn test_http_response_parsing_content_length_and_chunked() {
+        let cl = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        assert_eq!(parse_http_response(cl).unwrap(), b"{\"ok\":true}");
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n6;ext=1\r\n12345}\r\n0\r\n\r\n";
+        assert_eq!(parse_http_response(chunked).unwrap(), b"{\"a\":12345}");
+        assert_eq!(decode_chunked(b"0\r\n\r\n").unwrap(), b"");
+    }
+
+    #[test]
+    fn test_json_file_cache_stat_key_and_512kb_cap() {
+        let td = TestDir::new("cache");
+        let cache = JsonFileCache::new();
+        let small = td.path().join("small.json");
+        fs::write(&small, r#"{"v":1}"#).unwrap();
+        let v1 = cache.load(&small).unwrap();
+        assert_eq!(v1["v"], 1);
+        assert_eq!(cache.len(), 1);
+
+        // Cache hit returns identical Arc
+        let v1b = cache.load(&small).unwrap();
+        assert!(Arc::ptr_eq(&v1, &v1b));
+
+        // File > 512 KB bypasses cache (never pinned in RAM)
+        let big = td.path().join("big.json");
+        let pad = "a".repeat(600 * 1024);
+        fs::write(&big, format!(r#"{{"pad":"{pad}"}}"#)).unwrap();
+        let vb = cache.load(&big).unwrap();
+        assert!(vb.get("pad").is_some());
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_end_to_end_m1_dispatch_and_strict_readonly_invariant() {
+        let state_td = TestDir::new("state");
+        let tmp_td = TestDir::new("tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        // Populate realistic fixture files
+        fs::write(sd.join("version"), "3.10.1\n").unwrap();
+        fs::write(
+            sd.join("blocked.json"),
+            r#"{"aa:bb:cc:dd:ee:01":{"since":1700000000,"ip":"192.168.1.50","host":"KidPhone"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            sd.join("names.json"),
+            r#"{"aa:bb:cc:dd:ee:02":"MacBook Pro"}"#,
+        )
+        .unwrap();
+        fs::write(
+            sd.join("known_devices.json"),
+            r#"{"aa:bb:cc:dd:ee:02":{"ip":"192.168.1.20"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            sd.join("feeds.json"),
+            r#"{"seq":2,"feeds":[{"id":1,"name":"Anti-AD","url":"https://example.com/ad.txt","kind":"domain","interval":86400},{"id":2,"name":"CN Pack","url":"https://example.com/cn.urlpack","kind":"urlpack","interval":604800}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            sd.join("domains.meta.json"),
+            r#"{"enabled":true,"count":12345,"feed_counts":{"1":12345}}"#,
+        )
+        .unwrap();
+        // Deliberately write invalid JSON into domains.json to prove feedlist NEVER parses it!
+        fs::write(sd.join("domains.json"), "NOT-PARSED-3MB-STUB").unwrap();
+        fs::write(
+            sd.join("apps.json"),
+            r#"{"seq":1,"apps":[{"id":1,"name":"WeChat","class":"social","feed":"2","sigs":[]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            td.join("dhcp.leases"),
+            "1799999999 aa:bb:cc:dd:ee:02 192.168.1.20 mbp *\n",
+        )
+        .unwrap();
+        fs::write(
+            td.join("arp"),
+            "IP address HW type Flags HW address Mask Device\n192.168.1.20 0x1 0x2 aa:bb:cc:dd:ee:02 * br-lan\n",
+        )
+        .unwrap();
+        fs::write(
+            td.join("zora-traffic-live.json"),
+            r#"{"ts":1700000100,"bps":{"192.168.1.20":{"du":100,"dd":500,"pu":200,"pd":800}},"conns":{"192.168.1.20":12},"capped":{},"ring":[{"ts":1700000100,"du":100,"dd":500,"pu":200,"pd":800}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            td.join("zora-traffic-hist.json"),
+            r#"{"hours":{},"days":{"2026-12-28":{"du":1000,"dd":5000,"pu":2000,"pd":8000,"wrx":13000,"wtx":3000,"dev":{"192.168.1.20":[1000,5000,2000,8000]}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            td.join("zora-presence.json"),
+            r#"{"last_sample":1700000100,"devs":{"aa:bb:cc:dd:ee:02":{"ip":"192.168.1.20","name":"MacBook Pro","online":true,"slots":{}}},"events":[]}"#,
+        )
+        .unwrap();
+
+        let state_before = snapshot_tree(sd);
+        let tmp_before = snapshot_tree(td);
+
+        let disp = build_test_dispatcher(sd, td).await;
+
+        // 1. status
+        let st = RpcDispatcher::dispatch(&disp, "status", json!({})).await.unwrap();
+        assert_eq!(st["success"], true);
+        assert_eq!(st["engine"], "zorad-v4-m1");
+        assert_eq!(st["version"], "3.10.1");
+        assert_eq!(st["blocked_count"], 1);
+        assert_eq!(st["ebpf_active"], false);
+
+        // 2. feedpresets (verifying urlpack + appid group + exact 6 presets)
+        let fp = RpcDispatcher::dispatch(&disp, "feedpresets", json!({})).await.unwrap();
+        let presets = fp["presets"].as_array().unwrap();
+        assert_eq!(presets.len(), 6);
+        let urlpack = presets
+            .iter()
+            .find(|p| p["id"] == "zora-urlpack-cn")
+            .expect("zora-urlpack-cn preset must exist");
+        assert_eq!(urlpack["group"], "appid");
+        assert_eq!(urlpack["kind"], "urlpack");
+
+        // 3. feedlist (uses domains.meta.json feed_counts, ignores domains.json)
+        let fl = RpcDispatcher::dispatch(&disp, "feedlist", json!({})).await.unwrap();
+        assert_eq!(fl["success"], true);
+        let feeds = fl["feeds"].as_array().unwrap();
+        assert_eq!(feeds.len(), 2);
+        assert_eq!(feeds[0]["imported"], 12345);
+        assert_eq!(feeds[1]["kind"], "urlpack");
+        assert_eq!(feeds[1]["imported"], 1);
+
+        // 4. geoipstatus
+        let gs = RpcDispatcher::dispatch(&disp, "geoipstatus", json!({})).await.unwrap();
+        assert_eq!(gs["success"], true);
+        assert!(gs.get("v4").is_some());
+        assert!(gs.get("v6").is_some());
+
+        // 5. ebpfstats
+        let es = RpcDispatcher::dispatch(&disp, "ebpfstats", json!({})).await.unwrap();
+        assert_eq!(es["success"], true);
+        assert_eq!(es["active"], false);
+        assert!(es["dns_samples"].is_array());
+
+        // 6. list (probe="1" ignored in M1, merges blocked + dhcp + arp + names)
+        let ls = RpcDispatcher::dispatch(&disp, "list", json!({ "probe": "1" }))
+            .await
+            .unwrap();
+        assert_eq!(ls["success"], true);
+        assert_eq!(ls["blocked_count"], 1);
+        let devs = ls["devices"].as_array().unwrap();
+        assert_eq!(devs.len(), 2);
+        let mbp = devs
+            .iter()
+            .find(|d| d["mac"] == "aa:bb:cc:dd:ee:02")
+            .unwrap();
+        assert_eq!(mbp["host"], "MacBook Pro");
+        assert_eq!(mbp["online"], true);
+        assert_eq!(mbp["is_new"], false);
+
+        // 7. trafficlive
+        let tl = RpcDispatcher::dispatch(&disp, "trafficlive", json!({ "range": "today" }))
+            .await
+            .unwrap();
+        assert_eq!(tl["success"], true);
+        assert_eq!(tl["range"], "today");
+        assert!(tl["devices"].is_array());
+        assert!(tl["series"].is_array());
+        assert!(tl["daily"].is_array());
+        assert!(tl["live_ring"].is_array());
+        assert!(tl["totals"].is_object());
+
+        // 8. modules_snapshot
+        let ms = RpcDispatcher::dispatch(
+            &disp,
+            "modules_snapshot",
+            json!({ "wants": "live_flows,device_timeline,wan_pulse,dns_radar,proxy_ledger,ingress_radar,autodirect,groups_curfew" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ms["success"], true);
+        assert!(ms["capabilities"].is_object());
+        let mods = ms["modules"].as_object().unwrap();
+        for k in [
+            "live_flows",
+            "device_timeline",
+            "wan_pulse",
+            "dns_radar",
+            "proxy_ledger",
+            "ingress_radar",
+            "autodirect",
+            "groups_curfew",
+        ] {
+            assert!(mods.contains_key(k), "missing module '{k}' in snapshot");
+        }
+
+        // 9. Remaining M1 RPCs (selfcheck, dashboard, syshealth, ipv6get, capabilities, wgget, tunnelsget, devicetimeline, liveflows, proxymap)
+        for m in [
+            "selfcheck",
+            "dashboard",
+            "syshealth",
+            "ipv6get",
+            "capabilities",
+            "wgget",
+            "tunnelsget",
+            "devicetimeline",
+            "liveflows",
+            "proxymap",
+        ] {
+            let r = UbusHandler::invoke(&disp, m, json!({})).await.unwrap();
+            assert!(r.is_object(), "RPC '{m}' must return a JSON object");
+        }
+
+        // 10. ws_snapshot
+        let ws = disp.ws_snapshot().await;
+        assert_eq!(ws["type"], "telemetry");
+        assert!(ws["ts"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(ws["status"]["engine"], "zorad-v4-m1");
+        assert_eq!(ws["trafficlive"]["success"], true);
+        assert_eq!(ws["ebpf"]["success"], true);
+
+        // 11. Blocked internal RPC rejected with 403 over RpcDispatcher
+        let blocked_err = RpcDispatcher::dispatch(&disp, "tick", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(blocked_err.code, 403);
+
+        // STRICT M1 READ-ONLY INVARIANT: ZERO files created, deleted, or modified!
+        let state_after = snapshot_tree(sd);
+        let tmp_after = snapshot_tree(td);
+        assert_eq!(
+            state_before, state_after,
+            "state_dir MUST NOT be modified by any M1 RPC!"
+        );
+        assert_eq!(
+            tmp_before, tmp_after,
+            "tmp_dir MUST NOT be modified by any M1 RPC!"
+        );
+    }
+}
