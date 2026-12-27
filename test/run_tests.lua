@@ -5612,12 +5612,12 @@ do
 			match_ingress = function(ip, now) return tunnelsm.match_ingress(ip, now) end,
 		}))
 
-		write_ct(1000, 4000, 5000, 50000, 1000, 2000, 1000, 1000, 1000, 1000)
+		write_ct(1000, 4000, 100, 5000, 1000, 2000, 1000, 1000, 1000, 1000)
 		trm.poll(t0, {
 			tcp = { { id = "wg-hk-1", network = "tcp", src = "10.66.0.4:52000", dst = "93.184.216.34:443", domain = "example.com", outbound = "Proxy", upload_bytes = 500, download_bytes = 1500 } },
 			udp = {},
 		})
-		write_ct(3000, 12000, 10000, 100000, 71000, 82000, 99999, 99999, 61000, 91000)
+		write_ct(3000, 12000, 300, 15000, 71000, 82000, 99999, 99999, 61000, 91000)
 		trm.poll(t0 + 10, {
 			tcp = { { id = "wg-hk-1", network = "tcp", src = "10.66.0.4:52000", dst = "93.184.216.34:443", domain = "example.com", outbound = "Proxy", upload_bytes = 3500, download_bytes = 11500 } },
 			udp = {},
@@ -5626,33 +5626,44 @@ do
 		local tl = trm.trafficlive("today")
 		local devs = by_key((tl and tl.devices) or {}, "ip")
 		local wg_row = devs["10.66.0.4"]
-		check("traffic.poll + trafficlive accounts WG proxy, direct WAN & WG->home LAN server; excludes WG->router self, outer UDP & LAN->LAN",
+		local wg_rates = trm.get_flow_rates() or {}
+		local jf_rate = wg_rates["tcp|10.66.0.4:51235>192.168.1.20:8096"]
+		-- Scheme A (Home WAN-exit direction): WG->1.1.1.1 adds du=2000, dd=8000;
+		-- WG downloading 10000B from Home LAN 192.168.1.20 (200B request) leaves pppoe-wan as du+=10000, dd+=200.
+		check("traffic.poll + trafficlive accounts WG proxy, direct WAN & WG->home LAN server (Scheme A WAN-exit direction); excludes WG->router self, outer UDP & LAN->LAN",
 			wg_row ~= nil
-			and wg_row.direct_up == 7000 and wg_row.direct_dn == 58000
+			and wg_row.direct_up == 12000 and wg_row.direct_dn == 8200
 			and wg_row.proxy_up == 3000 and wg_row.proxy_dn == 10000
+			and jf_rate ~= nil and jf_rate.up_bps == 1000 and jf_rate.dn_bps == 20
 			and wg_row.ingress == "wg" and wg_row.ingress_tag == "WG"
 			and wg_row.name == "iPhone" and wg_row.online == true
 			and devs["203.0.113.1"] == nil and devs["198.51.100.2"] == nil
 			and devs["192.168.1.5"] == nil and devs["10.66.0.1"] == nil
 			and devs["192.168.1.50"] == nil and devs["192.168.1.20"] == nil)
 
-		-- 33c. modules.liveflows() includes WG Honk, direct WAN & WG->home LAN server; excludes WG->router self, outer UDP & LAN->LAN
+		-- 33c. modules.liveflows() includes WG Honk, direct WAN & WG<->home LAN server (Scheme A WAN-exit + outbound=LAN); excludes WG->router self, outer UDP & LAN->LAN
 		local mdir = dir .. "/ingress_liveflows"
 		nfs.mkdirr(mdir)
 		local mct = mdir .. "/nf_conntrack"
 		write_all(mct, table.concat({
 			"ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=1.1.1.1 sport=51234 dport=443 packets=10 bytes=2000 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51234 packets=20 bytes=8000 [ASSURED] mark=0 use=2",
-			"ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.20 sport=51235 dport=8096 packets=10 bytes=5000 src=192.168.1.20 dst=10.66.0.4 sport=8096 dport=51235 packets=20 bytes=50000 [ASSURED] mark=0 use=2",
+			"ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.20 sport=51235 dport=8096 packets=10 bytes=200 src=192.168.1.20 dst=10.66.0.4 sport=8096 dport=51235 packets=20 bytes=10000 [ASSURED] mark=0 use=2",
+			"ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.20 dst=10.66.0.4 sport=44444 dport=55555 packets=10 bytes=6000 src=10.66.0.4 dst=192.168.1.20 sport=55555 dport=44444 packets=20 bytes=300 [ASSURED] mark=0 use=2",
 			"ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.5 sport=51236 dport=443 packets=10 bytes=4000 src=192.168.1.5 dst=10.66.0.4 sport=443 dport=51236 packets=20 bytes=4000 [ASSURED] mark=0 use=2",
 			"ipv4     2 udp     17 180 src=10.66.0.4 dst=10.66.0.1 sport=51237 dport=53 packets=10 bytes=3000 src=10.66.0.1 dst=10.66.0.4 sport=53 dport=51237 packets=20 bytes=3000 [ASSURED] mark=0 use=2",
 			"ipv4     2 udp     17 180 src=203.0.113.1 dst=198.51.100.2 sport=51820 dport=51820 packets=10 bytes=9000 src=198.51.100.2 dst=203.0.113.1 sport=51820 dport=51820 packets=10 bytes=9000 [ASSURED] mark=0 use=2",
 			"ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.50 dst=192.168.1.20 sport=51238 dport=8096 packets=10 bytes=9000 src=192.168.1.20 dst=192.168.1.50 sport=8096 dport=51238 packets=20 bytes=9000 [ASSURED] mark=0 use=2",
 		}, "\n") .. "\n")
+		local mct_prev = mdir .. "/zora-traffic-ct.json"
+		jsonm.save(mct_prev, {
+			["tcp|10.66.0.4:51235>192.168.1.20:8096"] = { 100, 5000, now_t - 10 },
+			["tcp|192.168.1.20:44444>10.66.0.4:55555"] = { 1000, 100, now_t - 10 },
+		})
 		modm.setup(make_mock_deps(mdir, {
 			now_fn = function() return now_t end,
 			NF_CONNTRACK = mct,
 			HONK_SEEN = mdir .. "/missing-honk-seen.json",
-			NF_CT = mdir .. "/missing-nf-ct.json",
+			NF_CT = mct_prev,
 			load_json_map = function(p, def)
 				if p == "/tmp/zora-lan.json" then return { ts = now_t, ip = "192.168.1.5", prefix = "192.168.1." } end
 				return jsonm.load(p, def)
@@ -5671,22 +5682,28 @@ do
 		}))
 		local lf = modm.liveflows(30, "all", "")
 		local fl = (lf and lf.flows) or {}
-		local f_wg_hk, f_wg_ct, f_wg_jf, f_wg_rself, f_wg_tself, f_outer, f_lan_lan, f_lan = nil, nil, nil, nil, nil, nil, nil, nil
+		local f_wg_hk, f_wg_ct, f_wg_jf, f_wg_jf_in, f_wg_rself, f_wg_tself, f_outer, f_lan_lan, f_lan = nil, nil, nil, nil, nil, nil, nil, nil, nil
 		for _, r in ipairs(fl) do
 			if r.src_ip == "10.66.0.4" and r.dst_ip == "93.184.216.34" then f_wg_hk = r
 			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "1.1.1.1" then f_wg_ct = r
-			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "192.168.1.20" then f_wg_jf = r
+			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "192.168.1.20" and r.dst_port == 8096 then f_wg_jf = r
+			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "192.168.1.20" and r.dst_port == 44444 then f_wg_jf_in = r
 			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "192.168.1.5" then f_wg_rself = r
 			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "10.66.0.1" then f_wg_tself = r
 			elseif r.src_ip == "203.0.113.1" or r.dst_ip == "198.51.100.2" then f_outer = r
 			elseif r.src_ip == "192.168.1.50" and r.dst_ip == "192.168.1.20" then f_lan_lan = r
 			elseif r.src_ip == "192.168.1.10" then f_lan = r end
 		end
-		check("modules.liveflows includes WG Honk, direct WAN & WG->home LAN server; excludes WG->router self, outer UDP & LAN->LAN",
-			#fl == 4
+		check("modules.liveflows aligns WG<->home LAN to Scheme A WAN-exit direction & outbound=LAN; keeps WG->WAN normal; excludes router self, outer UDP & LAN->LAN",
+			#fl == 5
 			and f_wg_hk and f_wg_hk.dev_name == "iPhone" and f_wg_hk.ingress == "wg" and f_wg_hk.ingress_tag == "WG"
 			and f_wg_ct and f_wg_ct.dev_name == "iPhone" and f_wg_ct.ingress == "wg" and f_wg_ct.ingress_tag == "WG"
+			and f_wg_ct.up == 2000 and f_wg_ct.dn == 8000 and f_wg_ct.outbound == "direct"
 			and f_wg_jf and f_wg_jf.dev_name == "iPhone" and f_wg_jf.ingress == "wg" and f_wg_jf.ingress_tag == "WG"
+			and f_wg_jf.up == 10000 and f_wg_jf.dn == 200 and f_wg_jf.outbound == "LAN"
+			and f_wg_jf.up_bps == 500 and f_wg_jf.dn_bps == 10
+			and f_wg_jf_in and f_wg_jf_in.up == 6000 and f_wg_jf_in.dn == 300 and f_wg_jf_in.outbound == "LAN"
+			and f_wg_jf_in.up_bps == 500 and f_wg_jf_in.dn_bps == 20
 			and f_wg_rself == nil and f_wg_tself == nil and f_outer == nil and f_lan_lan == nil
 			and f_lan and f_lan.ingress == "" and f_lan.ingress_tag == "")
 	end)

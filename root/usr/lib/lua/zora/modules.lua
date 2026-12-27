@@ -1059,6 +1059,10 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 						local k4 = proto .. "|" .. lan_ip .. ":" .. tostring(lport) .. ">" .. rem_ip .. ":" .. tostring(rport)
 						if not seen_4t[k4] then
 							seen_4t[k4] = true
+							-- Tunnel<->LAN bytes cross pppoe-wan in reverse: LAN serving a remote WG peer is home WAN upload.
+							local is_ing_lan = (ing ~= nil and H.is_private_or_special(rem_ip))
+							local dir_in = is_in
+							if is_ing_lan then dir_in = not dir_in end
 							local ubps, dbps = 0, 0
 							if rates_fresh then
 								local r = rates[k4]
@@ -1077,8 +1081,8 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 										if old_ts > 0 and ct_dt >= 1 and ct_dt <= 60 then
 											local d1 = b1 - (tonumber(old[1]) or 0)
 											local d2 = b2 - (tonumber(old[2]) or 0)
-											local du_ct = is_in and d2 or d1
-											local dd_ct = is_in and d1 or d2
+											local du_ct = dir_in and d2 or d1
+											local dd_ct = dir_in and d1 or d2
 											if du_ct > 0 then ubps = math.floor(du_ct / ct_dt) end
 											if dd_ct > 0 then dbps = math.floor(dd_ct / ct_dt) end
 										end
@@ -1086,7 +1090,7 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 								end
 							end
 							push_flow(lan_ip, lport, rem_ip, rport, proto, resolve_dom("", rem_ip),
-								"direct", "", is_in and b2 or b1, is_in and b1 or b2, true, false, ubps, dbps, ing)
+								is_ing_lan and "LAN" or "direct", "", dir_in and b2 or b1, dir_in and b1 or b2, true, false, ubps, dbps, ing)
 						end
 					end
 				end

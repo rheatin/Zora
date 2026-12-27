@@ -645,13 +645,16 @@ function M.poll(now, honk_doc)
 						idx = idx + 1; if idx == 1 then os_ = s elseif idx == 2 then rs_ = s; break end
 					end
 					if os_ and od_ then
-						local ip, is_in
+						local ip, is_in, wan_flip
 						if os_ ~= r_ip then
 							if os_:sub(1, #prefix) == prefix then
 								if not is_private_or_special(od_) then ip, is_in = os_, false end
 							elseif D.match_ingress then
 								local ing = D.match_ingress(os_, now)
-								if ing and S.valid_ingress_peer(od_, r_ip, type(ing) == "table" and ing.self_ip or nil) then ip, is_in = os_, false end
+								if ing and S.valid_ingress_peer(od_, r_ip, type(ing) == "table" and ing.self_ip or nil) then
+									-- Tunnel<->LAN bytes cross pppoe-wan in reverse: LAN serving a remote WG peer is home WAN upload.
+									ip, is_in, wan_flip = os_, false, is_private_or_special(od_)
+								end
 							end
 						end
 						if not ip and rs_ and rs_ ~= r_ip then
@@ -659,7 +662,9 @@ function M.poll(now, honk_doc)
 								if not is_private_or_special(os_) then ip, is_in = rs_, true end
 							elseif D.match_ingress then
 								local ing = D.match_ingress(rs_, now)
-								if ing and S.valid_ingress_peer(os_, r_ip, type(ing) == "table" and ing.self_ip or nil) then ip, is_in = rs_, true end
+								if ing and S.valid_ingress_peer(os_, r_ip, type(ing) == "table" and ing.self_ip or nil) then
+									ip, is_in, wan_flip = rs_, true, is_private_or_special(os_)
+								end
 							end
 						end
 						if ip then
@@ -676,7 +681,9 @@ function M.poll(now, honk_doc)
 								local d1, d2 = b1 - (old and tonumber(old[1]) or 0), b2 - (old and tonumber(old[2]) or 0)
 								if d1 < 0 then d1 = b1 end; if d2 < 0 then d2 = b2 end
 								if d1 + d2 > 0 then
-									local du_ct, dd_ct = is_in and d2 or d1, is_in and d1 or d2
+									local dir_in = is_in
+									if wan_flip then dir_in = not dir_in end
+									local du_ct, dd_ct = dir_in and d2 or d1, dir_in and d1 or d2
 									add_d(ip, du_ct, dd_ct, 0, 0)
 									local rem_ip = is_in and os_ or od_
 									local lport = is_in and dp1 or sp1
