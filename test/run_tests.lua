@@ -195,10 +195,13 @@ local function make_mock_deps(dir, overrides)
 		DOMAIN_FILE = dir .. "/domains.json", GROUPS_FILE = dir .. "/groups.json",
 		FEEDS_FILE = dir .. "/feeds.json", IPSTATE_FILE = dir .. "/ipstate.json",
 		KNOWN_FILE = dir .. "/known_devices.json", NAME_FILE = dir .. "/names.json",
-		LIMIT_FILE = dir .. "/limits.json", LOCK_FILE = dir .. "/traffic.lock",
+		LIMIT_FILE = dir .. "/limits.json", LIMIT_NFT = tmp .. "/92-zora-limit.nft", LOCK_FILE = dir .. "/traffic.lock",
 		HIST_FILE = dir .. "/traffic_history.json", HIST_TMP = tmp .. "/zora-traffic-hist.json",
 		MINS_FILE = dir .. "/traffic_mins.json", MINS_TMP = tmp .. "/zora-traffic-mins.json",
 		LIVE_FILE = tmp .. "/zora-traffic-live.json", MINCUR_TMP = tmp .. "/zora-traffic-mincur.json",
+		HONK_CT = tmp .. "/zora-traffic-honk.json", NF_CT = tmp .. "/zora-traffic-ct.json",
+		CT_APP = tmp .. "/zora-ct-app.json", WAN_CT = tmp .. "/zora-traffic-wan.json",
+		LAN_CACHE = tmp .. "/zora-lan.json", FLUSH_TS_FILE = tmp .. "/zora-traffic-flush.ts",
 		STUN_CACHE = tmp .. "/zora-stun-cache.json",
 		PRESENCE_FILE = dir .. "/presence.json", PRESENCE_TMP = tmp .. "/zora-presence.json",
 		DEVAPPS_FILE = dir .. "/devapps.json", DEVAPPS_TMP = tmp .. "/zora-devapps.json",
@@ -3582,6 +3585,317 @@ with_tmpdir(function(dir)
 				and txt:find('aa:bb:cc:dd:ee:03 oifname', 1, true) == nil)
 		end
 	end
+end)
+
+-- ---------- 26. Phase 1: json.load_cached size cap, IDX thin stubs & apps summary, traffic daemon mode ----------
+with_tmpdir(function(dir)
+	-- 26a. json.load_cached size cap (CACHE_MAX_BYTES == 512 * 1024)
+	check("json.CACHE_MAX_BYTES is 512 KB", jsonm.CACHE_MAX_BYTES == 512 * 1024)
+
+	local sp = dir .. "/small.json"
+	jsonm.save(sp, { k = "v1", n = 1 })
+	local s1 = jsonm.load_cached(sp, function() return {} end)
+	local s2 = jsonm.load_cached(sp, function() return {} end)
+	check("json.load_cached caches small (<512KB) file and returns same table ref",
+		type(s1) == "table" and s1.k == "v1" and s1.n == 1 and s1 == s2)
+
+	jsonm.save(sp, { k = "v2", n = 2 })
+	local s3 = jsonm.load_cached(sp, function() return {} end)
+	check("json.load_cached misses after save/replace on small file",
+		type(s3) == "table" and s3.k == "v2" and s3.n == 2 and s3 ~= s1)
+
+	-- Grow the SAME path past 512 KB via raw write (without invalidate_cache) to verify eviction + bypass
+	local big_pad = string.rep("x", 540 * 1024)
+	local bf = io.open(sp, "w")
+	bf:write('{"tag":"big","pad":"', big_pad, '"}')
+	bf:close()
+	local b1 = jsonm.load_cached(sp, function() return {} end)
+	local b2 = jsonm.load_cached(sp, function() return {} end)
+	check("json.load_cached parses >512KB file accurately without caching and evicts prior entry",
+		type(b1) == "table" and b1.tag == "big" and type(b1.pad) == "string" and #b1.pad == #big_pad
+		and type(b2) == "table" and b2.tag == "big" and b1 ~= b2 and b1 ~= s3)
+
+	-- Shrink back below 512 KB and verify fresh cache entry is populated cleanly
+	jsonm.save(sp, { k = "v3", n = 3 })
+	local s4 = jsonm.load_cached(sp, function() return {} end)
+	local s5 = jsonm.load_cached(sp, function() return {} end)
+	check("json.load_cached resumes caching once file shrinks below 512KB",
+		type(s4) == "table" and s4.k == "v3" and s4 ~= s3 and s4 == s5)
+
+	-- 26b. IDX.load_apps_summary, apps.lua applist non-mutation, IDX.build thin stubs, IDX.get_or_build APPIPS isolation
+	local apps_p = dir .. "/apps.json"
+	local appips_p = dir .. "/app_ips.json"
+	local appstat_p = dir .. "/appstats.json"
+	local sample_apps = {
+		seq = 4, _norm_ver = 1,
+		apps = {
+			{ id = 1, name = "YouTube", class = "video", curated = true, sigs = {
+				{ host = "youtube.com", manual = true },
+				{ host = "*.googlevideo.com" },
+				{ ip = "142.250.1.1", host = "yt.example.com" },
+			} },
+			{ id = 2, name = "MyApp", class = "work", curated = false, feed = false, generic = false, sigs = {
+				{ host = "myapp", manual = true },
+				{ dport = "7777", proto = "udp", manual = true },
+			} },
+			{ id = 3, name = "Cloudflare", class = "infra", generic = true, sigs = {
+				{ host = "cloudflare.com" },
+			} },
+			{ id = 4, name = "FeedApp", class = "web", feed = true, sigs = {
+				{ host = "feedapp.example.net" },
+			} },
+		},
+	}
+	jsonm.save(apps_p, sample_apps)
+	jsonm.save(appips_p, { YouTube = { "142.250.1.2" } })
+	jsonm.save(appstat_p, { day = "2026-12-27", apps = { YouTube = 5000, MyApp = 12000 } })
+
+	local idx_s = extract_core_slice(H.core_src, "IDX.invalidate_apps_cache = function()", "\nfunction IDX.get(apps)")
+	check("zora.core IDX cache & build slice located for Phase 1 harness", idx_s ~= nil)
+	if idx_s then
+		local IDX_env = {
+			NORM_VER = 1,
+			file_stat_key = function(path)
+				if not path or path == "" then return nil end
+				local st = nfs.stat(path)
+				return st and (tostring(st.ino or 0) .. ":" .. tostring(st.mtime or 0) .. ":" .. tostring(st.size or 0)) or ""
+			end,
+			normalize_apps = function() end,
+		}
+		local idx_code = "local load_apps, save_apps\n" .. idx_s .. "\nreturn IDX, load_apps\n"
+		local idx_ld, idx_err = compile_harness("zora_phase1_idx_harness", idx_code, {
+			IDX = IDX_env, APPS_FILE = apps_p, APPIPS_FILE = appips_p, STATE_DIR = dir,
+			load_json_map = jsonm.load, save_json_map = jsonm.save,
+			lock_acquire = jsonm.lock, lock_release = jsonm.unlock,
+			netm = netm, cidr_match = netm.cidr_match, jsonm = jsonm, fs = nfs, nixio = nixio,
+			read_all = read_all,
+		})
+		check("zora.core Phase 1 IDX harness compiles cleanly", idx_ld ~= nil and idx_err == nil)
+		if idx_ld then
+			local IDX_p = idx_ld()
+			local sum1 = IDX_p.load_apps_summary()
+			local sum2 = IDX_p.load_apps_summary()
+			local sby = by_key(sum1 and sum1.apps or {}, "name")
+			check("IDX.load_apps_summary caches exact summary fields for curated/custom/generic/feed apps",
+				sum1 == sum2 and type(sum1.apps) == "table" and #sum1.apps == 4
+				and sby.YouTube and sby.YouTube.id == 1 and sby.YouTube.class == "video" and sby.YouTube.curated == true
+				and sby.YouTube.custom == false and sby.YouTube.generic == false and sby.YouTube.sigs == 3 and sby.YouTube.manual == 1 and sby.YouTube.bytes == nil
+				and sby.MyApp and sby.MyApp.custom == true and sby.MyApp.curated == false and sby.MyApp.sigs == 2 and sby.MyApp.manual == 2
+				and sby.Cloudflare and sby.Cloudflare.generic == true and sby.Cloudflare.custom == false and sby.Cloudflare.sigs == 1 and sby.Cloudflare.manual == 0
+				and sby.FeedApp and sby.FeedApp.curated == false and sby.FeedApp.custom == false and sby.FeedApp.generic == false and sby.FeedApp.sigs == 1 and sby.FeedApp.manual == 0)
+
+			appsm.setup(make_mock_deps(dir, {
+				APPSTAT_FILE = appstat_p,
+				load_apps_summary = IDX_p.load_apps_summary,
+			}))
+			local al1 = appsm.applist()
+			check("appsm.applist merges bytes from summary sorted desc without mutating cached summary",
+				al1 and al1.success and al1.day == "2026-12-27" and #al1.apps == 4
+				and al1.apps[1].name == "MyApp" and al1.apps[1].bytes == 12000
+				and al1.apps[2].name == "YouTube" and al1.apps[2].bytes == 5000
+				and sby.MyApp.bytes == nil and sby.YouTube.bytes == nil)
+
+			jsonm.save(appstat_p, { day = "2026-12-27", apps = { YouTube = 99000, MyApp = 12000 } })
+			local al2 = appsm.applist()
+			check("appsm.applist picks up updated appstats without rebuilding or mutating apps summary",
+				al2 and al2.apps[1].name == "YouTube" and al2.apps[1].bytes == 99000
+				and IDX_p.load_apps_summary() == sum1 and sby.YouTube.bytes == nil)
+
+			-- Thin stubs on IDX.build(apps)
+			local ro1 = IDX_p.load_apps_ro()
+			local built = IDX_p.build(ro1)
+			local st_suf = built.suffix_layers[0]["youtube.com"]
+			local st_wc = built.suffix_layers[1]["googlevideo.com"]
+			local st_lbl = built.label_manual["myapp"]
+			local st_sub = built.substr[1] and built.substr[1].app
+			local st_ip = built.ip[1] and built.ip[1].app
+			local st_port = built.port[1] and built.port[1].app
+			check("IDX.build retains thin app stubs (no .sigs table) across all index layers",
+				st_suf and st_suf.name == "YouTube" and st_suf.sigs == nil
+				and st_wc and st_wc.name == "YouTube" and st_wc.sigs == nil
+				and st_lbl and st_lbl.name == "MyApp" and st_lbl.sigs == nil
+				and st_sub and st_sub.name == "YouTube" and st_sub.sigs == nil
+				and st_ip and st_ip.name == "YouTube" and st_ip.sigs == nil
+				and st_port and st_port.name == "MyApp" and st_port.sigs == nil)
+
+			-- IDX.get_or_build does NOT rebuild when APPIPS_FILE changes, ONLY when APPS_FILE changes
+			local ix1 = IDX_p.get_or_build(ro1)
+			jsonm.save(appips_p, { YouTube = { "142.250.1.2", "142.250.1.99" }, MyApp = { "203.0.113.5" } })
+			local ix2 = IDX_p.get_or_build(ro1)
+			check("IDX.get_or_build does NOT rebuild when APPIPS_FILE changes", ix2 == ix1)
+
+			sample_apps.apps[#sample_apps.apps + 1] = { id = 5, name = "ExtraApp", class = "web", sigs = { { host = "extra.example.com" } } }
+			jsonm.save(apps_p, sample_apps)
+			local ro2 = IDX_p.load_apps_ro()
+			local ix3 = IDX_p.get_or_build(ro2)
+			check("IDX.get_or_build rebuilds when APPS_FILE changes",
+				ix3 ~= ix1 and ix3.suffix_layers[1]["extra.example.com"] and ix3.suffix_layers[1]["extra.example.com"].name == "ExtraApp")
+
+			-- IDX.ensure_index builds index + summary without pinning raw apps.json in IDX._apps_cache
+			IDX_p.invalidate_apps_cache()
+			local ix_e1 = IDX_p.ensure_index()
+			local ix_e2 = IDX_p.get_or_build(IDX_p.CACHED_APPS)
+			local ix_e3 = IDX_p.get_or_build(nil)
+			check("IDX.ensure_index populates _idx_cache + _apps_summary without retaining _apps_cache",
+				ix_e1 ~= nil and ix_e1 == ix_e2 and ix_e1 == ix_e3
+				and IDX_p._apps_cache == nil
+				and IDX_p._apps_summary ~= nil and #IDX_p._apps_summary.apps == 5)
+		end
+	end
+
+	-- 26b2. domains.lua _attr_cache O(1) hit, negative cache, and invalidation
+	do
+		local ddir = dir .. "/dom_attr_cache"
+		nfs.mkdirr(ddir)
+		local df, ff, dhf = ddir .. "/domains.json", ddir .. "/feeds.json", ddir .. "/dnshits.json"
+		local dh_tmp = ddir .. "/dnshits.tmp.json"
+		local now_a = mk_ts(2026, 6, 15, 14, 0, 0)
+		local hk = tostring(math.floor(now_a / 3600))
+		jsonm.save(ddir .. "/features.json", { adblock = true, dns_radar = true })
+		jsonm.save(ff, { feeds = { { id = 7, name = "AdListA" } } })
+		-- Force >512KB bypass? Even for small file, count explicit load_json_map / load_cached via stub
+		jsonm.save(df, { enabled = true, paused_until = 0, names = { ["ads.example.com"] = "7" }, allow = {} })
+		jsonm.save(dhf, { updated_at = now_a, last_flush = now_a, dirty = false, recent = {}, hours = { [hk] = { total = 5, d = { ["ads.example.com"] = 3, ["gone.example.com"] = 2 }, c = { ["192.168.1.10"] = 5 } } } })
+		jsonm.save(dh_tmp, { updated_at = now_a, last_flush = now_a, dirty = false, recent = {}, hours = { [hk] = { total = 5, d = { ["ads.example.com"] = 3, ["gone.example.com"] = 2 }, c = { ["192.168.1.10"] = 5 } } } })
+		local load_cnt = 0
+		local orig_lc = jsonm.load_cached
+		jsonm.load_cached = function(p, def)
+			if p == df then load_cnt = load_cnt + 1 end
+			return orig_lc(p, def)
+		end
+		local ok_ac, err_ac = pcall(function()
+			domm.setup(make_mock_deps(ddir, {
+				domain_file = df, feeds_file = ff, dnshits_file = dhf, dnshits_tmp_file = dh_tmp,
+				meta_file = ddir .. "/domains.meta.json", hosts = ddir .. "/d.hosts", servers_file = ddir .. "/d.servers",
+				hits_cache = ddir .. "/hits.cache.json", dnshits_cursor = ddir .. "/cursor.json",
+				live_hosts_dir = "", serversfile_ok = true, upstream = "127.0.0.1#5399",
+				now_fn = function() return now_a end,
+				exec = function(cmd) if cmd:find("logqueries", 1, true) then return "1" end; return "" end,
+			}))
+			domm.load_meta(now_a)
+			load_cnt = 0
+			local h1 = domm.hits(20, "24h", { skip_collect = true })
+			local c1 = load_cnt
+			local h2 = domm.hits(20, "24h", { skip_collect = true })
+			local c2 = load_cnt
+			local td1 = by_key(h1 and h1.top_domains or {}, "domain")
+			local td2 = by_key(h2 and h2.top_domains or {}, "domain")
+			check("domains.hits caches both positive and negative attributions without reloading domains.json",
+				c1 == 1 and c2 == 1
+				and td1["ads.example.com"] and td1["ads.example.com"].blocked_by == "AdListA"
+				and td1["gone.example.com"] and td1["gone.example.com"].source == "removed"
+				and td2["ads.example.com"] and td2["ads.example.com"].blocked_by == "AdListA"
+				and td2["gone.example.com"] and td2["gone.example.com"].source == "removed")
+			-- Mutate feeds.json -> stat key mismatch invalidates _attr_cache automatically
+			jsonm.save(ff, { feeds = { { id = 7, name = "AdListRenamed" } } })
+			local h3 = domm.hits(20, "24h", { skip_collect = true })
+			local td3 = by_key(h3 and h3.top_domains or {}, "domain")
+			check("domains.hits invalidates _attr_cache when feeds.json changes",
+				load_cnt == 2 and td3["ads.example.com"] and td3["ads.example.com"].blocked_by == "AdListRenamed")
+		end)
+		jsonm.load_cached = orig_lc
+		if not ok_ac then check("domains.lua _attr_cache test ran without error: " .. tostring(err_ac), false) end
+	end
+
+	-- 26c. traffic.poll / flush / trafficreset parity under _G.ZORA_DAEMON = true vs legacy mode
+	local function run_traffic_scenario(daemon_mode, tag)
+		local sdir = dir .. "/tr_" .. tag
+		nfs.mkdirr(sdir)
+		local empty_ct = sdir .. "/empty_ct"
+		local f = io.open(empty_ct, "w"); f:close()
+		local t0 = mk_ts(2026, 6, 15, 14, 0, 0)
+		local hkey = os.date("%Y-%m-%d %H", t0)
+		local dkey = os.date("%Y-%m-%d", t0)
+		jsonm.save(sdir .. "/zora-lan.json", { ts = t0, ip = "192.168.1.1", prefix = "192.168.1." })
+		jsonm.save(sdir .. "/limits.json", { rules = {} })
+
+		local prev_daemon = rawget(_G, "ZORA_DAEMON")
+		rawset(_G, "ZORA_DAEMON", daemon_mode and true or nil)
+		local ok_s, res = pcall(function()
+			trm.setup(make_mock_deps(sdir, {
+				lan_prefix = function() return "192.168.1." end,
+				NF_CONNTRACK = empty_ct,
+				wan_bytes_fn = function(ts) return (ts - t0) * 1000, (ts - t0) * 500 end,
+				now_fn = function() return t0 + 14 end,
+			}))
+			local function mk_honk(d_up, d_dn, p_up, p_dn)
+				return {
+					tcp = {
+						{ id = "h-dir-1", src = "192.168.1.50:50001", outbound = "direct", upload_bytes = d_up, download_bytes = d_dn },
+						{ id = "h-prx-1", src = "192.168.1.50:50002", outbound = "Proxy", upload_bytes = p_up, download_bytes = p_dn },
+					},
+					udp = {},
+				}
+			end
+			-- Poll 1 (t0): cold baseline + enters 8s warmup
+			trm.poll(t0, mk_honk(1000, 2000, 3000, 4000))
+			-- Poll 2 (t0+10): past warmup, accounts delta (+1000 du, +4000 dd, +2000 pu, +8000 pd)
+			trm.poll(t0 + 10, mk_honk(2000, 6000, 5000, 12000))
+			-- Poll 3 (t0+12): +500 du, +1500 dd, +1000 pu, +3000 pd
+			trm.poll(t0 + 12, mk_honk(2500, 7500, 6000, 15000))
+			-- Poll 4 (t0+14): +250 du, +750 dd, +500 pu, +1500 pd (inside 5s deferred hist window in daemon mode)
+			trm.poll(t0 + 14, mk_honk(2750, 8250, 6500, 16500))
+
+			local live_before_flush = jsonm.load(sdir .. "/zora-traffic-live.json", function() return {} end)
+			local series_before_flush = trm.series({ span = "1h" })
+			local tl_before_flush = trm.trafficlive("today")
+
+			-- Flush at t0+70 (>50s flush window) so HIST_FILE + HIST_TMP + MINS_TMP are committed
+			trm.flush(t0 + 70)
+			local hist_disk = jsonm.load(sdir .. "/traffic_history.json", function() return {} end)
+			local mins_disk = jsonm.load(sdir .. "/zora-traffic-mins.json", function() return {} end)
+
+			-- Reset and verify cleanup of both disk files and daemon in-memory caches
+			local r_reset = trm.trafficreset()
+			local hist_after_reset = jsonm.load(sdir .. "/traffic_history.json", function() return {} end)
+			local tl_after_reset = trm.trafficlive("today")
+
+			return {
+				ring_n = type(live_before_flush.ring) == "table" and #live_before_flush.ring or 0,
+				ring_last = type(live_before_flush.ring) == "table" and live_before_flush.ring[#live_before_flush.ring] or nil,
+				bps50 = live_before_flush.bps and live_before_flush.bps["192.168.1.50"] or nil,
+				ser_tot = series_before_flush and series_before_flush.totals or nil,
+				tl_sum = tl_before_flush and tl_before_flush.summary or nil,
+				hb = hist_disk.hours and hist_disk.hours[hkey] or nil,
+				db = hist_disk.days and hist_disk.days[dkey] or nil,
+				mins_n = type(mins_disk.pts) == "table" and #mins_disk.pts or 0,
+				reset_ok = r_reset and r_reset.success == true,
+				reset_empty_disk = next(hist_after_reset.hours or {}) == nil and next(hist_after_reset.days or {}) == nil,
+				reset_live_gone = nfs.stat(sdir .. "/zora-traffic-live.json") == nil and nfs.stat(sdir .. "/zora-traffic-honk.json") == nil,
+				reset_tl_zero = tl_after_reset and tl_after_reset.summary and tl_after_reset.summary.total_bytes == 0,
+			}
+		end)
+		rawset(_G, "ZORA_DAEMON", prev_daemon)
+		assert(ok_s, tostring(res))
+		return res
+	end
+
+	local tr_leg = run_traffic_scenario(false, "legacy")
+	local tr_dae = run_traffic_scenario(true, "daemon")
+	check("_G.ZORA_DAEMON cleanly restored to nil after daemon mode test", rawget(_G, "ZORA_DAEMON") == nil)
+	check("traffic.poll in ZORA_DAEMON=true matches legacy byte accounting, ring, and 1m series",
+		tr_dae.ring_n == tr_leg.ring_n and tr_dae.ring_n == 3
+		and tr_dae.ring_last and tr_leg.ring_last
+		and tr_dae.ring_last.dd == tr_leg.ring_last.dd and tr_dae.ring_last.du == tr_leg.ring_last.du
+		and tr_dae.ring_last.pd == tr_leg.ring_last.pd and tr_dae.ring_last.pu == tr_leg.ring_last.pu
+		and tr_dae.bps50 and tr_leg.bps50 and tr_dae.bps50.dd == tr_leg.bps50.dd and tr_dae.bps50.pd == tr_leg.bps50.pd
+		and tr_dae.ser_tot and tr_leg.ser_tot
+		and tr_dae.ser_tot.dd == 6250 and tr_dae.ser_tot.du == 1750 and tr_dae.ser_tot.pd == 12500 and tr_dae.ser_tot.pu == 3500
+		and tr_dae.ser_tot.dd == tr_leg.ser_tot.dd and tr_dae.ser_tot.pd == tr_leg.ser_tot.pd
+		and tr_dae.tl_sum and tr_leg.tl_sum
+		and tr_dae.tl_sum.direct_dn == tr_leg.tl_sum.direct_dn and tr_dae.tl_sum.proxy_dn == tr_leg.tl_sum.proxy_dn
+		and tr_dae.tl_sum.total_bytes == tr_leg.tl_sum.total_bytes and tr_dae.tl_sum.total_bytes == 24000)
+	check("traffic.flush in ZORA_DAEMON=true persists identical hist/dev/wan/mins totals to disk",
+		tr_dae.hb and tr_leg.hb and tr_dae.db and tr_leg.db
+		and tr_dae.hb.dd == 6250 and tr_dae.hb.du == 1750 and tr_dae.hb.pd == 12500 and tr_dae.hb.pu == 3500
+		and tr_dae.hb.dd == tr_leg.hb.dd and tr_dae.hb.du == tr_leg.hb.du and tr_dae.hb.pd == tr_leg.hb.pd and tr_dae.hb.pu == tr_leg.hb.pu
+		and tr_dae.hb.wrx == tr_leg.hb.wrx and tr_dae.hb.wtx == tr_leg.hb.wtx
+		and tr_dae.db.dev["192.168.1.50"] and tr_leg.db.dev["192.168.1.50"]
+		and tr_dae.db.dev["192.168.1.50"].pd == tr_leg.db.dev["192.168.1.50"].pd
+		and tr_dae.mins_n == tr_leg.mins_n and tr_dae.mins_n >= 1)
+	check("traffic.trafficreset in ZORA_DAEMON=true clears disk files and in-memory daemon caches",
+		tr_dae.reset_ok and tr_dae.reset_empty_disk and tr_dae.reset_live_gone and tr_dae.reset_tl_zero
+		and tr_leg.reset_ok and tr_leg.reset_empty_disk and tr_leg.reset_live_gone and tr_leg.reset_tl_zero)
 end)
 
 print(string.format("\n%d passed, %d failed", pass, fail))
