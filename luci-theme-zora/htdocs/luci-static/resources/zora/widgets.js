@@ -66,6 +66,9 @@ function parseCfTrace(txt) {
 
 function L(zh, en) { return zi18n.isEn() ? en : zh; }
 function pad2(x) { return (x < 10 ? '0' : '') + x; }
+function ingressTagHtml(f) {
+	return (f && f.ingress_tag) ? ('<span class="zora-ingress-tag' + (f.ingress ? (' is-' + esc(f.ingress)) : '') + '">' + esc(f.ingress_tag) + '</span>') : '';
+}
 function filterSchedTemplates(rules) { return Array.isArray(rules) ? rules.filter(function(r) { return r && (r.is_template || !r.mac); }) : []; }
 
 function formatSchedDays(days, en) {
@@ -2028,7 +2031,7 @@ return baseclass.extend({
 		var lfSig = lang + '|' + this.flowsMode + '|' + flows.map(function(f) {
 			var rk = f.is_final ? 'F' : (f.is_direct ? 'D' : ('P:' + (f.outbound || '') + ':' + (f.node || '')));
 			var upBps = Number(f.up_bps) || 0, dnBps = Number(f.dn_bps) || 0;
-			return [f.src_ip || '', f.src_port || 0, f.dev_name || '', f.dst_ip || '', f.dst_port || 0, f.domain || '', f.network || '', f.app || '', f.app_class || f.class || '', rk, f.bytes || 0, f.dn || 0, f.up || 0, dnBps, upBps].join('~');
+			return [f.src_ip || '', f.src_port || 0, f.dev_name || '', f.ingress || '', f.ingress_tag || '', f.dst_ip || '', f.dst_port || 0, f.domain || '', f.network || '', f.app || '', f.app_class || f.class || '', rk, f.bytes || 0, f.dn || 0, f.up || 0, dnBps, upBps].join('~');
 		}).join('|');
 
 		var patched = safeHtmlPatch(box, '_lfSig', lfSig, function() {
@@ -2050,7 +2053,7 @@ return baseclass.extend({
 
 				return '<div class="zora-lf-row' + (liveBps > 0 ? ' is-active-rate' : '') + '"><div class="zora-lf-line1">' +
 					liveDotEl +
-					'<span class="zora-lf-dev" title="' + esc(f.src_ip + ':' + (f.src_port || 0)) + '">' + esc(devLabel) + '</span>' +
+					'<span class="zora-lf-dev" title="' + esc(f.src_ip + ':' + (f.src_port || 0)) + '"><span class="zora-lf-dev-lbl">' + esc(devLabel) + '</span>' + ingressTagHtml(f) + '</span>' +
 					'<span class="zora-lf-arrow">' + SVG_ARROW_RIGHT + '</span>' +
 					'<span class="zora-lf-target mono" title="' + esc(dom ? (dom + ' (' + dstAddr + ')') : dstAddr) + '">' + esc(dom || dstAddr) + '</span>' + appEl + '</div>' +
 					'<div class="zora-lf-line2" style="flex-wrap:nowrap;gap:6px;min-width:0;">' +
