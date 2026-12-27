@@ -3898,6 +3898,161 @@ with_tmpdir(function(dir)
 		and tr_leg.reset_ok and tr_leg.reset_empty_disk and tr_leg.reset_live_gone and tr_leg.reset_tl_zero)
 end)
 
+-- ---------- 27. WAN Pulse Persistence, Hourly Rollup, and Storage Policy ----------
+with_tmpdir(function(dir)
+	-- 27a. wan_pulse_days default (7) and clamping (1..90)
+	local p_def = jsonm.clamp_storage_policy({})
+	local p_lo  = jsonm.clamp_storage_policy({ wan_pulse_days = 0 })
+	local p_hi  = jsonm.clamp_storage_policy({ wan_pulse_days = 365 })
+	local p_mid = jsonm.clamp_storage_policy({ wan_pulse_days = 14 })
+	check("storage_policy defaults wan_pulse_days=7 and clamps to [1, 90]",
+		p_def.wan_pulse_days == 7 and p_lo.wan_pulse_days == 1
+		and p_hi.wan_pulse_days == 90 and p_mid.wan_pulse_days == 14)
+
+	-- 27b. wanpulse_sample hourly rollup, 900s dirty-gated checkpoint, cold-boot restore, pruning & storage integration
+	local sd, st = dir .. "/wp_state", dir .. "/wp_tmp"
+	nfs.mkdirr(sd); nfs.mkdirr(st)
+	local wp_tmp = st .. "/zora-wan-pulse.json"
+	local wp_persist = sd .. "/wan_pulse.json"
+	local wp_target = st .. "/zora-wan-target.json"
+	local cur_ping, cur_dns, cur_prx, cur_ip = "time=10.0 ms", 8.0, 42.0, "203.0.113.10"
+	local cur_now = mk_ts(2026, 6, 15, 10, 0, 0)
+	local function mock_exec(cmd)
+		if cmd:find("network%.interface%.wan'", 1, false) then
+			return jsonc.stringify({
+				up = true, uptime = 3600, l3_device = "pppoe-wan",
+				["ipv4-address"] = { { address = cur_ip } },
+				route = { { target = "0.0.0.0", mask = 0, nexthop = "203.0.113.1" } },
+			})
+		elseif cmd:find("network%.interface%.wan6'", 1, false) then
+			return "{}"
+		elseif cmd:find("^ping ") then
+			return cur_ping or ""
+		elseif cmd:find("^tc %-s class") then
+			return ""
+		end
+		return ""
+	end
+
+	with_sys({ exec = mock_exec }, function()
+		modm.setup(make_mock_deps(sd, {
+			TMP_DIR = st,
+			WAN_PULSE_FILE = wp_tmp,
+			WAN_PULSE_PERSIST = wp_persist,
+			WAN_TARGET_FILE = wp_target,
+			HONK_CONFIG = sd .. "/no_honk.dae",
+			RESOLV_AUTO = sd .. "/no_resolv.auto",
+			RESOLV_CONF = sd .. "/no_resolv.conf",
+			exec = mock_exec,
+			now_fn = function() return cur_now end,
+			probe_dns_ms = function() return cur_dns end,
+			proxy = {
+				detect = function() return { engine = "honk", label = "Honk" } end,
+				probe_proxy_latency = function() return cur_prx, "HK-01" end,
+			},
+		}))
+
+		-- Seed a 10-day-old bucket (pruned under 7d default) and a 2-day-old bucket (kept under 7d, pruned under 1d)
+		local t0 = mk_ts(2026, 6, 15, 10, 5, 0)
+		local old_h_ts = math.floor((t0 - 10 * 86400) / 3600) * 3600
+		local kept_h_ts = math.floor((t0 - 2 * 86400) / 3600) * 3600
+		jsonm.save(wp_persist, {
+			ts = kept_h_ts, wan_ip = "203.0.113.9", wan_ip6 = "", last_flush = t0 - 100, dirty = false,
+			samples = { { ts = kept_h_ts, cn_ms = 12.0, cn_loss = 0, dns_ms = 6.0, proxy_ms = 30.0 } },
+			hourly = {
+				{ h = os.date("%Y-%m-%d %H", old_h_ts), ts = old_h_ts, n = 4, cn_sum = 80, cn_n = 4, cn_max = 25, dns_sum = 20, dns_n = 4, proxy_sum = 160, proxy_n = 4, loss = 0, drops = 0 },
+				{ h = os.date("%Y-%m-%d %H", kept_h_ts), ts = kept_h_ts, n = 2, cn_sum = 24, cn_n = 2, cn_max = 14, dns_sum = 12, dns_n = 2, proxy_sum = 60, proxy_n = 2, loss = 0, drops = 0 },
+			},
+			ip_changes = {
+				{ ts = old_h_ts, kind = "ipv4", old_ip = "203.0.113.1", new_ip = "203.0.113.2" },
+				{ ts = kept_h_ts, kind = "ipv4", old_ip = "203.0.113.2", new_ip = "203.0.113.9" },
+			},
+		})
+
+		-- Cold-boot read (tmpfs missing) restores persist doc cleanly
+		local wp_boot = modm.wanpulse()
+		check("wanpulse cold-boot restores samples, hourly, and ip_changes from persist file when tmpfs missing",
+			wp_boot.success == true and #wp_boot.samples == 1 and #wp_boot.hourly == 2
+			and wp_boot.persisted_hours == 2 and wp_boot.retention_days == 7
+			and wp_boot.hourly[2].cn_ms == 12.0 and wp_boot.hourly[2].dns_ms == 6.0
+			and wp_boot.hourly[2].proxy_ms == 30.0 and #wp_boot.ip_changes == 2)
+
+		-- Sample 1 at t0 (100s since last_flush < 900s): writes tmpfs only, prunes >7d entries, leaves flash untouched
+		local persist_before = read_all(wp_persist)
+		cur_now = t0; cur_ping = "time=10.0 ms"; cur_dns = 8.0; cur_prx = 40.0; cur_ip = "203.0.113.10"
+		local d1 = modm.wanpulse_sample(t0)
+		local persist_after_1 = read_all(wp_persist)
+		check("wanpulse_sample within 900s window writes tmpfs only, prunes >7d history, and leaves persist untouched",
+			d1.dirty == true and nfs.stat(wp_tmp) ~= nil and persist_after_1 == persist_before
+			and #d1.hourly == 2 and d1.hourly[1].ts == kept_h_ts and #d1.ip_changes == 2)
+
+		-- Samples 2 & 3 in the same hour: check avg cn_ms/dns_ms/proxy_ms, cn_max, loss, loss_pct
+		cur_now = t0 + 15; cur_ping = "time=20.0 ms"; cur_dns = 12.0; cur_prx = 60.0
+		modm.wanpulse_sample(t0 + 15)
+		cur_now = t0 + 30; cur_ping = ""; cur_dns = 10.0; cur_prx = 50.0
+		modm.wanpulse_sample(t0 + 30)
+
+		local wp_agg = modm.wanpulse()
+		local hb = wp_agg.hourly[#wp_agg.hourly]
+		check("wanpulse hourly rollup computes avg cn_ms/dns_ms/proxy_ms, cn_max, loss, and loss_pct accurately",
+			hb and hb.h == os.date("%Y-%m-%d %H", t0) and hb.n == 3
+			and hb.cn_ms == 15.0 and hb.cn_max == 20.0
+			and hb.dns_ms == 10.0 and hb.proxy_ms == 50.0
+			and hb.loss == 1 and hb.loss_pct == 33.3)
+
+		-- wanpulse_flush before 900s elapsed (non-forced) skips flash write
+		local fl_early = modm.wanpulse_flush(t0 + 500, false)
+		check("wanpulse_flush skips flash write before 900s interval elapses",
+			fl_early.ok == true and fl_early.flushed == false and read_all(wp_persist) == persist_before)
+
+		-- wanpulse_flush after >=900s elapsed commits checkpoint and clears dirty flag
+		local fl_due = modm.wanpulse_flush(t0 + 900, false)
+		local persisted = load_j(wp_persist)
+		check("wanpulse_flush checkpoints to persist after 900s and clears dirty flag",
+			fl_due.ok == true and fl_due.flushed == true and persisted.dirty == false
+			and persisted.last_flush == t0 + 900 and #persisted.hourly == 2 and persisted.hourly[2].n == 3)
+
+		-- Clean doc does not re-flush
+		local fl_clean = modm.wanpulse_flush(t0 + 2000, false)
+		check("wanpulse_flush skips flash write when document is clean",
+			fl_clean.ok == true and fl_clean.flushed == false)
+
+		-- Sample at t0+1900 (>=900s since last_flush=t0+900) auto-checkpoints to flash
+		cur_now = t0 + 1900; cur_ping = "time=14.0 ms"; cur_dns = 9.0; cur_prx = 45.0
+		local d_ckpt = modm.wanpulse_sample(t0 + 1900)
+		local p_ckpt = load_j(wp_persist)
+		check("wanpulse_sample auto-checkpoints to flash once >=900s elapsed since last_flush",
+			d_ckpt.dirty == false and d_ckpt.last_flush == t0 + 1900
+			and p_ckpt.last_flush == t0 + 1900 and p_ckpt.dirty == false)
+
+		-- Cold-boot restore after tmpfs wipe recovers all checkpointed data
+		os.remove(wp_tmp)
+		local wp_cold = modm.wanpulse()
+		check("wanpulse recovers checkpointed samples and hourly buckets after tmpfs removal",
+			wp_cold.success == true and #wp_cold.samples == 5 and wp_cold.persisted_hours == 2)
+
+		-- storagepolicyset updates wan_pulse_days=1, prunes 2d-old bucket/ip_change, and flushes checkpoint
+		local gsp = modm.storagepolicyset('{"wan_pulse_days":1}')
+		local p_pruned = load_j(wp_persist)
+		local ss_wp = by_key(modm.storagestatus().items, "id").wan_pulse
+		check("storagepolicyset prunes wan_pulse to new wan_pulse_days and flushes checkpoint",
+			gsp.ok == true and gsp.policy.wan_pulse_days == 1
+			and #p_pruned.hourly == 1 and p_pruned.hourly[1].h == os.date("%Y-%m-%d %H", t0)
+			and #p_pruned.ip_changes == 1 and p_pruned.dirty == false)
+		check("storagestatus exposes wan_pulse flash+tmpfs item with retention_days",
+			ss_wp and ss_wp.location == "flash+tmpfs" and ss_wp.flash_bytes > 0 and ss_wp.tmpfs_bytes > 0
+			and ss_wp.retention_days == 1 and #ss_wp.files == 2)
+
+		-- storageclean("wan_pulse", "yes") deletes both persist and tmpfs files cleanly
+		local sc_wp = modm.storageclean("wan_pulse", "yes")
+		local ss_after = by_key(modm.storagestatus().items, "id").wan_pulse
+		check("storageclean wan_pulse deletes both persist and tmpfs files",
+			sc_wp.ok == true and sc_wp.cleaned == true and sc_wp.freed_bytes > 0
+			and nfs.stat(wp_persist) == nil and nfs.stat(wp_tmp) == nil
+			and ss_after and ss_after.bytes == 0)
+	end)
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 if fail > 0 then os.exit(1) end
 os.exit(0)

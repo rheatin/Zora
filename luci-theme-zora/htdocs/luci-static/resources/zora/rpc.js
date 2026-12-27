@@ -174,8 +174,8 @@ function toNetworkCidr(cidr) {
 	var net = (ipNum & (prefix === 0 ? 0 : ((0xFFFFFFFF << (32 - prefix)) >>> 0))) >>> 0;
 	return ((net >>> 24) & 255) + '.' + ((net >>> 16) & 255) + '.' + ((net >>> 8) & 255) + '.' + (net & 255) + '/' + prefix;
 }
-function toast(msg, tone) {
-	if (window.ZoraShell && window.ZoraShell.showToast) window.ZoraShell.showToast(msg, tone);
+function toast(msg, tone, opts) {
+	if (window.ZoraShell && window.ZoraShell.showToast) window.ZoraShell.showToast(msg, tone, opts);
 	else ui.addNotification(null, E('p', {}, msg), tone === 'danger' ? 'error' : 'info');
 }
 function guessDevKind(dev) {
