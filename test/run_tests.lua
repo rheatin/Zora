@@ -3952,12 +3952,17 @@ with_tmpdir(function(dir)
 			trm.poll(t0 + 10, mk_honk(2000, 6000, 5000, 12000))
 			-- Poll 3 (t0+12): +500 du, +1500 dd, +1000 pu, +3000 pd
 			trm.poll(t0 + 12, mk_honk(2500, 7500, 6000, 15000))
-			-- Poll 4 (t0+14): +250 du, +750 dd, +500 pu, +1500 pd (inside 5s deferred hist window in daemon mode)
+			-- Poll 4 (t0+14): +250 du, +750 dd, +500 pu, +1500 pd (inside 5s deferred hist & live write window in daemon mode)
 			trm.poll(t0 + 14, mk_honk(2750, 8250, 6500, 16500))
 
-			local live_before_flush = jsonm.load(sdir .. "/zora-traffic-live.json", function() return {} end)
+			local live_disk_throttled = jsonm.load(sdir .. "/zora-traffic-live.json", function() return {} end)
 			local series_before_flush = trm.series({ span = "1h" })
 			local tl_before_flush = trm.trafficlive("today")
+			local ram_ring = (type(tl_before_flush) == "table" and type(tl_before_flush.live_ring) == "table") and tl_before_flush.live_ring or {}
+			if daemon_mode then
+				trm.shutdown_flush(t0 + 14)
+			end
+			local live_before_flush = jsonm.load(sdir .. "/zora-traffic-live.json", function() return {} end)
 
 			-- Flush at t0+70 (>50s flush window) so HIST_FILE + HIST_TMP + MINS_TMP are committed
 			trm.flush(t0 + 70)
@@ -3970,6 +3975,9 @@ with_tmpdir(function(dir)
 			local tl_after_reset = trm.trafficlive("today")
 
 			return {
+				ram_ring_n = #ram_ring,
+				ram_ring_last = ram_ring[#ram_ring],
+				disk_throttled_ring_n = type(live_disk_throttled.ring) == "table" and #live_disk_throttled.ring or 0,
 				ring_n = type(live_before_flush.ring) == "table" and #live_before_flush.ring or 0,
 				ring_last = type(live_before_flush.ring) == "table" and live_before_flush.ring[#live_before_flush.ring] or nil,
 				bps50 = live_before_flush.bps and live_before_flush.bps["192.168.1.50"] or nil,
@@ -3992,8 +4000,11 @@ with_tmpdir(function(dir)
 	local tr_leg = run_traffic_scenario(false, "legacy")
 	local tr_dae = run_traffic_scenario(true, "daemon")
 	check("_G.ZORA_DAEMON cleanly restored to nil after daemon mode test", rawget(_G, "ZORA_DAEMON") == nil)
-	check("traffic.poll in ZORA_DAEMON=true matches legacy byte accounting, ring, and 1m series",
-		tr_dae.ring_n == tr_leg.ring_n and tr_dae.ring_n == 3
+	check("traffic.poll in ZORA_DAEMON=true serves fresh ring from RAM while throttling live tmpfs writes, and matches legacy after shutdown_flush",
+		tr_dae.ram_ring_n == 3 and tr_dae.ram_ring_last and tr_leg.ring_last
+		and tr_dae.ram_ring_last.dd == tr_leg.ring_last.dd and tr_dae.ram_ring_last.pd == tr_leg.ring_last.pd
+		and tr_dae.disk_throttled_ring_n < 3
+		and tr_dae.ring_n == tr_leg.ring_n and tr_dae.ring_n == 3
 		and tr_dae.ring_last and tr_leg.ring_last
 		and tr_dae.ring_last.dd == tr_leg.ring_last.dd and tr_dae.ring_last.du == tr_leg.ring_last.du
 		and tr_dae.ring_last.pd == tr_leg.ring_last.pd and tr_dae.ring_last.pu == tr_leg.ring_last.pu
@@ -6107,6 +6118,332 @@ do
 		type(nv_ok) == "table" and nv_ok[1] == "api.example.com"
 		and type(iv_ok) == "table" and iv_ok[1] == "93.184.216.34"
 		and nv_deny == nil and iv_deny == nil)
+end
+
+-- ---------- 36. Daemon Phase 0 + Phase 1 Performance & Integration Regressions ----------
+do
+	local utilm = require "zora.util"
+	local wgm = require "zora.wg"
+	local tunnelsm = require "zora.tunnels"
+
+	-- 36a. util.ubus_call("zora.core", ...) self-call deadlock guard
+	local u_res, u_err = utilm.ubus_call("zora.core", "status", {})
+	local u_bad, u_berr = utilm.ubus_call("", "status", {})
+	check("util.ubus_call rejects zora.core self-call with nil, 'self_call'",
+		u_res == nil and u_err == "self_call" and u_bad == nil and u_berr == "invalid_args")
+
+	-- 36b. domains.load_meta().feed_counts + lazy collect_hits skipping domains.json parse on 0 new DNS log lines
+	with_tmpdir(function(dir)
+		local ddir = dir .. "/dom_meta"
+		nfs.mkdirr(ddir)
+		local dom_f = ddir .. "/domains.json"
+		local t0 = 1798300000
+		jsonm.save_features(ddir, "full")
+		jsonm.save_storage_policy(ddir, { dnshits_days = 30 })
+		jsonm.save(ddir .. "/feeds.json", { seq = 2, feeds = { { id = 1, name = "Ads1" }, { id = 2, name = "Ads2" } } })
+
+		local log_lines = { dns_log(t0 - 15, 301, "192.168.1.30", "ad1.example.com") }
+		local dom_reads = 0
+		local orig_load_cached = jsonm.load_cached
+		local ok_36b, err_36b = pcall(function()
+			with_sys({ exec = function(cmd) return (type(cmd) == "string" and cmd:find("logqueries", 1, true)) and "1\n" or "" end }, function()
+				domm.setup(make_mock_deps(ddir, {
+					serversfile_ok = true, upstream = "1.1.1.1",
+					now_fn = function() return t0 end,
+					fetch_dns_log_lines = function() return log_lines end,
+					load_json_map = function(p, def)
+						if p == dom_f then dom_reads = dom_reads + 1 end
+						return jsonm.load(p, def)
+					end,
+				}))
+				domm.save({
+					enabled = true, paused_until = 0,
+					names = {
+						["ad1.example.com"] = "1",
+						["ad2.example.com"] = "1",
+						["ad3.example.com"] = { source = "feed", feed = "2" },
+						["man.example.com"] = { source = "manual", note = "manual" },
+					},
+					allow = {},
+				})
+				local meta = domm.load_meta(t0)
+				check("domains.load_meta computes per-feed feed_counts and manual/feed totals",
+					type(meta) == "table" and meta.count == 4 and meta.manual_count == 1 and meta.feed_count == 3
+					and type(meta.feed_counts) == "table" and meta.feed_counts["1"] == 2 and meta.feed_counts["2"] == 1)
+
+				-- First collect_hits advances cursor past line 1
+				local added1 = domm.collect_hits(t0)
+				-- Spy on jsonm.load_cached for domains.json during second call with 0 new log lines
+				dom_reads = 0
+				jsonm.load_cached = function(p, def)
+					if p == dom_f then dom_reads = dom_reads + 1 end
+					return orig_load_cached(p, def)
+				end
+				local added2 = domm.collect_hits(t0 + 10)
+				check("domains.collect_hits skips parsing domains.json when 0 new DNS log lines exist",
+					added1 == 1 and added2 == 0 and dom_reads == 0)
+			end)
+		end)
+		jsonm.load_cached = orig_load_cached
+		if not ok_36b then error(err_36b, 0) end
+	end)
+
+	-- 36c. feeds.feedlist() uses load_domains_meta + load_apps_summary without calling load_domains/load_apps + feeds.has_due_feeds
+	with_tmpdir(function(dir)
+		local fdir = dir .. "/feeds_meta"
+		nfs.mkdirr(fdir)
+		jsonm.save(fdir .. "/feeds.json", {
+			seq = 3,
+			feeds = {
+				{ id = 1, name = "DomFeed", url = "https://example.com/d.txt", kind = "domain", enabled = true, interval = 86400, last = 1000 },
+				{ id = 2, name = "AppFeed", url = "https://example.com/a.dat", kind = "geosite", enabled = true, interval = 86400, last = 1000 },
+				{ id = 3, name = "IpFeed", url = "https://example.com/i.txt", kind = "ip", enabled = true, interval = 3600, last = 1000 },
+			},
+		})
+		local meta_calls, sum_calls, full_dom_calls, full_app_calls = 0, 0, 0, 0
+		feedm.setup(make_mock_deps(fdir, {
+			load_ipstate = function() return { ["203.0.113.10"] = { feed = 3 }, ["203.0.113.11"] = { feed = 3 } } end,
+			load_domains_meta = function() meta_calls = meta_calls + 1; return { feed_counts = { ["1"] = 42 } } end,
+			load_apps_summary = function()
+				sum_calls = sum_calls + 1
+				return { apps = { { id = 1, name = "AppA", feed = "2" }, { id = 2, name = "AppB", feed = "2" }, { id = 3, name = "AppC" } } }
+			end,
+			load_domains = function() full_dom_calls = full_dom_calls + 1; return { names = {} } end,
+			load_apps = function() full_app_calls = full_app_calls + 1; return { apps = {} } end,
+		}))
+		local fl = feedm.feedlist()
+		local by_id = by_key(fl and fl.feeds or {}, "id")
+		local due_early = feedm.has_due_feeds(1000 + 1800)
+		local due_now = feedm.has_due_feeds(1000 + 3601)
+		check("feeds.feedlist uses load_domains_meta + load_apps_summary (never full load_domains/load_apps) and feeds.has_due_feeds checks due intervals",
+			fl and fl.success == true
+			and meta_calls == 1 and sum_calls == 1 and full_dom_calls == 0 and full_app_calls == 0
+			and by_id[1] and by_id[1].imported == 42
+			and by_id[2] and by_id[2].imported == 2
+			and by_id[3] and by_id[3].imported == 2
+			and due_early == false and due_now == true)
+	end)
+
+	-- 36d. traffic.get_conn_snapshot (fresh in daemon mode, nil when stale or non-daemon) + traffic.shutdown_flush
+	with_tmpdir(function(dir)
+		local tdir = dir .. "/tr_snap"
+		nfs.mkdirr(tdir)
+		local ct_f = tdir .. "/nf_conntrack"
+		write_all(ct_f, "ipv4     2 tcp      6 431999 ESTABLISHED src=192.168.1.50 dst=1.1.1.1 sport=51001 dport=443 packets=5 bytes=1200 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51001 packets=10 bytes=4800 [ASSURED] mark=0 use=2\n")
+		local t0 = mk_ts(2026, 6, 15, 10, 0, 0)
+		local prev_daemon = rawget(_G, "ZORA_DAEMON")
+		local ok_36d, err_36d = pcall(function()
+			rawset(_G, "ZORA_DAEMON", true)
+			trm.setup(make_mock_deps(tdir, {
+				lan_prefix = function() return "192.168.1." end,
+				NF_CONNTRACK = ct_f,
+				wan_bytes_fn = function(ts) return (ts - t0) * 100, (ts - t0) * 50 end,
+				now_fn = function() return t0 + 12 end,
+			}))
+			local function mk_h(u, d)
+				return { tcp = { { id = "s1", src = "192.168.1.50:52000", dst = "93.184.216.34:443", outbound = "Proxy", upload_bytes = u, download_bytes = d } }, udp = {} }
+			end
+			trm.poll(t0, mk_h(100, 200))
+			local snap_ok = trm.get_conn_snapshot(t0 + 1, 2)
+			local snap_stale = trm.get_conn_snapshot(t0 + 5, 2)
+			rawset(_G, "ZORA_DAEMON", nil)
+			local snap_nondaemon = trm.get_conn_snapshot(t0, 2)
+			rawset(_G, "ZORA_DAEMON", true)
+			trm.poll(t0 + 10, mk_h(600, 2200))
+			trm.poll(t0 + 12, mk_h(900, 3400))
+			local live_before = jsonm.load(tdir .. "/zora-traffic-live.json", function() return {} end)
+			local sf_ok = trm.shutdown_flush(t0 + 12)
+			local live_after = jsonm.load(tdir .. "/zora-traffic-live.json", function() return {} end)
+			local hist_after = jsonm.load(tdir .. "/traffic_history.json", function() return {} end)
+			check("traffic.get_conn_snapshot returns fresh snapshot only in daemon mode within max_age and shutdown_flush commits buffered state",
+				type(snap_ok) == "table" and snap_ok.ts == t0 and type(snap_ok.ct) == "table" and #snap_ok.ct == 1
+				and type(snap_ok.honk) == "table" and #snap_ok.honk == 1
+				and snap_stale == nil and snap_nondaemon == nil
+				and type(live_before.ring) == "table" and #live_before.ring == 1
+				and sf_ok == true and type(live_after.ring) == "table" and #live_after.ring == 2
+				and type(hist_after.days) == "table" and next(hist_after.days) ~= nil)
+		end)
+		rawset(_G, "ZORA_DAEMON", prev_daemon)
+		trm.setup({})
+		if not ok_36d then error(err_36d, 0) end
+	end)
+
+	-- 36e. devapps daemon RAM cache + 30s tmpfs write throttle + shutdown_flush
+	with_tmpdir(function(dir)
+		local ddir = dir .. "/devapps_ram"
+		nfs.mkdirr(ddir)
+		local t0 = mk_ts(2026, 6, 15, 11, 0, 0)
+		local prev_daemon = rawget(_G, "ZORA_DAEMON")
+		local ok_36e, err_36e = pcall(function()
+			rawset(_G, "ZORA_DAEMON", true)
+			devapps.setup(make_mock_deps(ddir, {
+				collect_devices_lite = function() return { { ip = "192.168.1.50", mac = "aa:bb:cc:dd:ee:01", host = "MacBook" } } end,
+				ip_to_mac = function() return { ["192.168.1.50"] = "aa:bb:cc:dd:ee:01" } end,
+			}))
+			devapps.record_batch(t0, {
+				{ ip = "192.168.1.50", app = "YouTube", bytes = 1000, up = 200, dn = 800, host = "googlevideo.com", dst_ip = "142.250.1.1", mode = "proxy", outbound = "Proxy" },
+			})
+			-- Second batch within 30s tmpfs write throttle: updates RAM immediately, suppresses tmpfs disk write
+			devapps.record_batch(t0 + 10, {
+				{ ip = "192.168.1.50", app = "YouTube", bytes = 2500, up = 500, dn = 2000, host = "googlevideo.com", dst_ip = "142.250.1.1", mode = "proxy", outbound = "Proxy" },
+			})
+			local view_ram = devapps.view("192.168.1.50", nil, "today", t0 + 10)
+			local disk_throttled = jsonm.load(ddir .. "/zora-devapps.json", function() return {} end)
+			local sf_ok = devapps.shutdown_flush(t0 + 10)
+			local disk_flushed = jsonm.load(ddir .. "/zora-devapps.json", function() return {} end)
+			local day_k = os.date("%Y-%m-%d", t0)
+			local d_th = disk_throttled.days and disk_throttled.days[day_k] and disk_throttled.days[day_k]["aa:bb:cc:dd:ee:01"]
+			local d_fl = disk_flushed.days and disk_flushed.days[day_k] and disk_flushed.days[day_k]["aa:bb:cc:dd:ee:01"]
+			local v_yt = view_ram and view_ram.apps and view_ram.apps[1] or nil
+			check("devapps serves fresh RAM totals during 30s tmpfs throttle and persists on shutdown_flush",
+				v_yt ~= nil and v_yt.name == "YouTube" and v_yt.bytes == 3500
+				and d_th and d_th.apps and d_th.apps["YouTube"] and d_th.apps["YouTube"].b == 1000
+				and sf_ok == true
+				and d_fl and d_fl.apps and d_fl.apps["YouTube"] and d_fl.apps["YouTube"].b == 3500)
+		end)
+		rawset(_G, "ZORA_DAEMON", prev_daemon)
+		if not ok_36e then error(err_36e, 0) end
+	end)
+
+	-- 36f. wg.invalidate_cache + tunnels.snapshot 5s daemon TTL cache
+	do
+		local probe_calls = 0
+		local mock_probes = {
+			wireguard = function() probe_calls = probe_calls + 1; return { id = "wireguard", kind = "vpn", label = "WireGuard", installed = true, running = true } end,
+			tailscale = function() return { id = "tailscale", kind = "vpn", label = "Tailscale", installed = false, running = false } end,
+			zerotier = function() return { id = "zerotier", kind = "vpn", label = "ZeroTier", installed = false, running = false } end,
+			socks_http = function() return { id = "socks_http", kind = "proxy", label = "SOCKS/HTTP", installed = false, running = false } end,
+			https_proxy = function() return { id = "https_proxy", kind = "proxy", label = "HTTPS Proxy", installed = false, running = false } end,
+		}
+		local prev_daemon = rawget(_G, "ZORA_DAEMON")
+		local ok_36f, err_36f = pcall(function()
+			tunnelsm.setup({ probes = mock_probes })
+			rawset(_G, "ZORA_DAEMON", true)
+			local s1 = tunnelsm.snapshot()
+			local s2 = tunnelsm.snapshot()
+			local c_cached = probe_calls
+			wgm.invalidate_cache()
+			local s3 = tunnelsm.snapshot()
+			local c_after_wg_inv = probe_calls
+			local s4 = tunnelsm.snapshot(true)
+			local c_after_force = probe_calls
+			rawset(_G, "ZORA_DAEMON", nil)
+			tunnelsm.snapshot()
+			tunnelsm.snapshot()
+			local c_nondaemon = probe_calls
+			check("tunnels.snapshot caches for 5s in daemon mode, wg.invalidate_cache clears it, and non-daemon always probes fresh",
+				s1 == s2 and c_cached == 1
+				and s3 ~= s2 and c_after_wg_inv == 2
+				and s4 ~= s3 and c_after_force == 3
+				and c_nondaemon == 5)
+		end)
+		rawset(_G, "ZORA_DAEMON", prev_daemon)
+		tunnelsm.setup({})
+		if not ok_36f then error(err_36f, 0) end
+	end
+
+	-- 36g. modules.build_liveflows reuses conn_snapshot and pre-filters before AppID classify
+	with_tmpdir(function(dir)
+		local ldir = dir .. "/lf_snap"
+		nfs.mkdirr(ldir)
+		local cur_now = 1700001000
+		local fetch_calls, classify_calls = 0, 0
+		modm.setup(make_mock_deps(ldir, {
+			now_fn = function() return cur_now end,
+			lan_topology = netm.build_lan_topology({ { dev = "br-lan", ip = "192.168.1.1", plen = 24 } }, { ts = cur_now }),
+			DNS_IPS = ldir .. "/missing_dns_ips.json",
+			NF_CONNTRACK = ldir .. "/missing_nf_conntrack",
+			HONK_SEEN = ldir .. "/missing_honk_seen.json",
+			NF_CT = ldir .. "/missing_nf_ct.json",
+			conn_snapshot = function(now_arg, max_age)
+				return {
+					ts = cur_now,
+					honk = {
+						{ id = "h1", src_ip = "192.168.1.50", src_port = 50001, dst_ip = "93.184.216.34", dst_port = 443, proto = "tcp", domain = "proxy-only.example", outbound = "Proxy", node = "HK-01", up = 1000, dn = 5000 },
+						{ id = "h2", src_ip = "192.168.1.60", src_port = 50002, dst_ip = "93.184.216.35", dst_port = 443, proto = "tcp", domain = "other-ip.example", outbound = "direct", node = "", up = 500, dn = 1500 },
+					},
+					ct = {
+						{ proto = "tcp", orig_src = "192.168.1.50", orig_dst = "1.1.1.1", rep_src = "1.1.1.1", orig_sport = 51000, orig_dport = 443, orig_bytes = 2000, rep_bytes = 8000 },
+						{ proto = "tcp", orig_src = "192.168.1.60", orig_dst = "8.8.8.8", rep_src = "8.8.8.8", orig_sport = 51001, orig_dport = 443, orig_bytes = 1000, rep_bytes = 3000 },
+					},
+				}
+			end,
+			classify_flow = function(_, net, dp, dip, dom)
+				classify_calls = classify_calls + 1
+				if dip == "1.1.1.1" then return { name = "Cloudflare" }, "high" end
+				return nil
+			end,
+			proxy = {
+				detect = function() return { engine = "honk", label = "Honk" } end,
+				fetch_connections = function() fetch_calls = fetch_calls + 1; return {} end,
+				probe_proxy_latency = function() return nil end,
+			},
+		}))
+		local lf = modm.liveflows(30, "direct", "192.168.1.50")
+		local fl = lf and lf.flows or {}
+		check("modules.liveflows reuses conn_snapshot (0 fetch_connections, works without /proc/net/nf_conntrack) and pre-filters before AppID classify",
+			fetch_calls == 0 and #fl == 1 and fl[1].src_ip == "192.168.1.50" and fl[1].dst_ip == "1.1.1.1"
+			and fl[1].app == "Cloudflare" and lf.total_active == 4 and classify_calls == 1)
+	end)
+
+	-- 36h. modules.build_proxymap passes { skip_mins = true } to build_wanpulse
+	with_tmpdir(function(dir)
+		local pdir = dir .. "/pm_skip_mins"
+		nfs.mkdirr(pdir)
+		local wp_tmp = pdir .. "/zora-wan-pulse.json"
+		local wp_persist = pdir .. "/wan_pulse.json"
+		local mins_tmp = pdir .. "/zora-wan-pulse-mins.json"
+		local mins_file = pdir .. "/wan_pulse_mins.json"
+		jsonm.save(wp_tmp, {
+			ts = 1700000000, wan_dev = "pppoe-wan", wan_up = true, wan_uptime = 3600,
+			wan_ip = "203.0.113.10", wan_ip6 = "", wan_target = "223.5.5.5", wan_target_label = "Public",
+			dns_target = "1.1.1.1:53", proxy_target = "", jitter_ms = 1.0, loss_pct = 0,
+			latest = { ts = 1700000000, cn_ms = 10, cn_loss = 0, dns_ms = 12 },
+			samples = { { ts = 1700000000, cn_ms = 10, cn_loss = 0, dns_ms = 12 } },
+			hourly = {}, ip_changes = {}, last_flush = 1700000000, dirty = false,
+		})
+		jsonm.save(mins_tmp, { pts = { { 1700000000, 10, 10, 12, 20, 0, 1 } } })
+		jsonm.save(mins_file, { pts = {} })
+		local mins_reads = 0
+		local function spy_load(p, def)
+			if p == mins_tmp or p == mins_file then mins_reads = mins_reads + 1 end
+			return jsonm.load(p, def)
+		end
+		modm.setup(make_mock_deps(pdir, {
+			WAN_PULSE_FILE = wp_tmp,
+			WAN_PULSE_PERSIST = wp_persist,
+			WAN_PULSE_MINS_TMP = mins_tmp,
+			WAN_PULSE_MINS_FILE = mins_file,
+			WAN_PULSE_MINCUR_TMP = pdir .. "/zora-wan-pulse-mincur.json",
+			load_json_map = spy_load,
+			load_json_cached = spy_load,
+			proxy = {
+				detect = function() return { engine = "none", label = "Direct" } end,
+				fetch_proxies = function() return nil end,
+				probe_proxy_latency = function() return nil end,
+			},
+		}))
+		local pm = modm.proxymap()
+		local reads_after_pm = mins_reads
+		local wp = modm.wanpulse()
+		local reads_after_wp = mins_reads
+		check("modules.proxymap skips loading wan_pulse_mins via { skip_mins = true } while modules.wanpulse loads it",
+			pm and pm.success == true and reads_after_pm == 0
+			and wp and wp.success == true and reads_after_wp >= 1 and wp.persisted_mins == 1)
+	end)
+
+	-- 36i. zora.core Batch E integration wiring assertions
+	check("zora.core wires Phase 0/1 daemon hooks (zora_daemon_shutdown, ouienrich, feedrefreshdue, dict_sigs, conn_snapshot, load_domains_meta, load_apps_summary)",
+		H.core_src:find("function zora_daemon_shutdown()", 1, true) ~= nil
+		and H.core_src:find("ouienrich", 1, true) ~= nil
+		and H.core_src:find("feedrefreshdue", 1, true) ~= nil
+		and H.core_src:find("dict_sigs", 1, true) ~= nil
+		and H.core_src:find("load_domains_meta = domm.load_meta", 1, true) ~= nil
+		and H.core_src:find("load_apps_summary = IDX.load_apps_summary", 1, true) ~= nil
+		and H.core_src:find("conn_snapshot = function", 1, true) ~= nil
+		and H.core_src:find("nft list table inet zora_block", 1, true) ~= nil
+		and H.core_src:find("IDX.selfcheck_cached(15)", 1, true) ~= nil
+		and H.core_src:find("IDX.has_pending_oui(now)", 1, true) ~= nil)
 end
 
 print(string.format("\n%d passed, %d failed", pass, fail))
