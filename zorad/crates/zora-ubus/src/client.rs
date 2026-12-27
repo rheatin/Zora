@@ -374,6 +374,9 @@ mod tests {
                     "empty_tbl": {},
                     "ok": true
                 })),
+                "large" => Ok(json!({
+                    "blob": "L".repeat(80 * 1024)
+                })),
                 "oversize" => Ok(json!({
                     "blob": "Z".repeat(UBUS_MAX_MSGLEN + 4096)
                 })),
@@ -405,6 +408,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let methods = vec![
             MethodSpec::new("echo", vec![("msg".into(), BlobMsgType::String)]),
+            MethodSpec::new("large", vec![]),
             MethodSpec::new("oversize", vec![]),
             MethodSpec::new("fail", vec![]),
         ];
@@ -478,7 +482,18 @@ mod tests {
             assert_eq!(replies[0].seq, 2); // UbusClient uses seq=1 for LOOKUP, seq=2 for INVOKE
         }
 
-        // 2. Oversized response (> 65536 bytes): returns clean UBUS_MSG_STATUS error
+        // 1b. Large response (> 64 KiB, ~80 KiB): succeeds cleanly within the 1 MiB limit.
+        let large_resp = client
+            .call("zora.v4", "large", json!({}))
+            .await
+            .expect("80 KiB response succeeds over ubus");
+        let large_blob = large_resp["blob"]
+            .as_str()
+            .expect("large response contains blob string");
+        assert_eq!(large_blob.len(), 80 * 1024);
+        assert!(large_blob.bytes().all(|b| b == b'L'));
+
+        // 2. Oversized response (> 1 MiB / UBUS_MAX_MSGLEN): returns clean UBUS_MSG_STATUS error
         //    without corrupting the UbusServer Unix stream!
         let err = client
             .call("zora.v4", "oversize", json!({}))
@@ -532,14 +547,17 @@ mod tests {
             f.await.unwrap();
         }
 
-        // 6. Client rejects oversized request (> UBUS_MAX_MSGLEN) cleanly.
+        // 6. Client rejects oversized request (> 1 MiB / UBUS_MAX_MSGLEN) cleanly.
         let oversized_req_err = client
             .call("zora.v4", "echo", json!({ "huge": "X".repeat(UBUS_MAX_MSGLEN) }))
             .await
             .expect_err("oversized request must fail");
         assert!(matches!(
             oversized_req_err,
-            UbusError::MessageTooLarge { .. }
+            UbusError::MessageTooLarge {
+                max: UBUS_MAX_MSGLEN,
+                ..
+            }
         ));
 
         // 7. Lookup of missing object returns UBUS_STATUS_NOT_FOUND cleanly.

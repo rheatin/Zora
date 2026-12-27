@@ -449,7 +449,7 @@ mod linux {
     use crate::dns::parse_dns_response;
 
     const DNS_EVENT_HDR_LEN: usize = 16;
-    const DNS_EVENT_MAX_PAYLOAD: usize = 256;
+    const DNS_EVENT_MAX_PAYLOAD: usize = 512;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
@@ -828,5 +828,42 @@ mod tests {
         let snap = rt.stats();
         assert!(!snap.active);
         assert_eq!(snap.dns_cache_entries, 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_ebpf_elf_parses_with_aya_obj() {
+        use aya_obj::{Object, ProgramSection};
+
+        let bytes = embedded::bytes();
+        if bytes.is_empty() {
+            return;
+        }
+
+        let obj = Object::parse(bytes).expect("aya_obj::Object::parse must accept zora_tcx.bpf.o");
+
+        for prog_name in [
+            "tcx_l2_ingress",
+            "tcx_l2_egress",
+            "tcx_l3_ingress",
+            "tcx_l3_egress",
+        ] {
+            let prog = obj
+                .programs
+                .get(prog_name)
+                .unwrap_or_else(|| panic!("missing BPF program '{prog_name}' in ELF"));
+            assert!(
+                matches!(prog.section, ProgramSection::SchedClassifier),
+                "program '{prog_name}' has unexpected section {:?}",
+                prog.section
+            );
+        }
+
+        for map_name in ["IP_STATS", "GLOBAL_STATS", "DNS_EVENTS"] {
+            assert!(
+                obj.maps.contains_key(map_name),
+                "missing BPF map '{map_name}' in ELF"
+            );
+        }
     }
 }

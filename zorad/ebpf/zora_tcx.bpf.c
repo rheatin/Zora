@@ -43,7 +43,7 @@
 
 #define DNS_PORT 53
 #define DNS_MIN_HEADER 12
-#define DNS_MAX_PAYLOAD 256
+#define DNS_MAX_PAYLOAD 512
 
 #ifndef barrier_var
 #define barrier_var(var) asm volatile("" : "+r"(var))
@@ -296,25 +296,25 @@ static __always_inline int run_l3(struct __sk_buff *skb, int is_ingress)
 	return TCX_NEXT;
 }
 
-SEC("tc")
+SEC("classifier/tcx_l2_ingress")
 int tcx_l2_ingress(struct __sk_buff *skb)
 {
 	return run_l2(skb, 1);
 }
 
-SEC("tc")
+SEC("classifier/tcx_l2_egress")
 int tcx_l2_egress(struct __sk_buff *skb)
 {
 	return run_l2(skb, 0);
 }
 
-SEC("tc")
+SEC("classifier/tcx_l3_ingress")
 int tcx_l3_ingress(struct __sk_buff *skb)
 {
 	return run_l3(skb, 1);
 }
 
-SEC("tc")
+SEC("classifier/tcx_l3_egress")
 int tcx_l3_egress(struct __sk_buff *skb)
 {
 	return run_l3(skb, 0);

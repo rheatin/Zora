@@ -12,8 +12,8 @@ use crate::UbusError;
 
 /// Default OpenWrt `ubusd` Unix domain socket path.
 pub const DEFAULT_UBUS_SOCK: &str = "/var/run/ubus/ubus.sock";
-/// Maximum permitted `ubus` root `blob_attr` message length (bytes).
-pub const UBUS_MAX_MSGLEN: usize = 65536;
+/// Maximum permitted `ubus` root `blob_attr` message length (1 MiB, matching OpenWrt 24.10/25.12 `ubusd`).
+pub const UBUS_MAX_MSGLEN: usize = 1_048_576;
 /// Wire protocol version (`0`).
 pub const UBUS_PROTO_VERSION: u8 = 0;
 /// Size of `struct ubus_msghdr` in bytes.
@@ -355,7 +355,16 @@ mod tests {
 
     #[test]
     fn frame_enforces_ubus_max_msglen_on_encode_and_decode() {
-        // Exact limit succeeds on encode and decode.
+        // Payloads larger than the legacy 64 KiB limit (e.g. ~80 KiB snapshots) now succeed.
+        let large_str = "b".repeat(80 * 1024);
+        let large_reply =
+            build_data_reply(1, 2, 3, &json!({ "snapshot": large_str })).expect("80 KiB fits");
+        assert!(large_reply.blob.len() > 65_536);
+        let large_wire = large_reply.encode().expect("80 KiB frame encodes");
+        let large_decoded = UbusFrame::decode(&large_wire).expect("80 KiB frame decodes");
+        assert_eq!(large_decoded, large_reply);
+
+        // Exact 1 MiB limit succeeds on encode and decode.
         let mut exact_blob = vec![0u8; UBUS_MAX_MSGLEN];
         exact_blob[0..4].copy_from_slice(&(UBUS_MAX_MSGLEN as u32).to_be_bytes());
         let exact_frame = UbusFrame {
@@ -366,7 +375,7 @@ mod tests {
         let decoded = UbusFrame::decode(&encoded).expect("exact UBUS_MAX_MSGLEN decodes");
         assert_eq!(decoded.blob.len(), UBUS_MAX_MSGLEN);
 
-        // 1 byte over limit fails cleanly on encode.
+        // Over 1 MiB limit fails cleanly on encode.
         let mut over_blob = vec![0u8; UBUS_MAX_MSGLEN + 4];
         over_blob[0..4].copy_from_slice(&((UBUS_MAX_MSGLEN + 4) as u32).to_be_bytes());
         let over_frame = UbusFrame {
@@ -375,32 +384,42 @@ mod tests {
         };
         assert!(matches!(
             over_frame.encode(),
-            Err(UbusError::MessageTooLarge { .. })
+            Err(UbusError::MessageTooLarge {
+                len,
+                max: UBUS_MAX_MSGLEN
+            }) if len == UBUS_MAX_MSGLEN + 4
         ));
 
-        // Oversized header on decode fails cleanly without panicking.
+        // Oversized header (> 1 MiB) on decode fails cleanly without panicking.
         let mut bad_wire = Vec::with_capacity(12);
         bad_wire.extend_from_slice(&UbusMsgHdr::new(UBUS_MSG_DATA, 1, 2).encode());
         bad_wire.extend_from_slice(&((UBUS_MAX_MSGLEN + 4) as u32).to_be_bytes());
         assert!(matches!(
             UbusFrame::decode(&bad_wire),
-            Err(UbusError::MessageTooLarge { .. })
+            Err(UbusError::MessageTooLarge {
+                len,
+                max: UBUS_MAX_MSGLEN
+            }) if len == UBUS_MAX_MSGLEN + 4
         ));
 
-        // Oversized JSON payload fails in build_data_reply cleanly.
+        // Oversized JSON payload (> 1 MiB) fails in build_data_reply cleanly.
         let huge = json!({ "big": "a".repeat(UBUS_MAX_MSGLEN) });
         assert!(matches!(
             build_data_reply(1, 2, 3, &huge),
-            Err(UbusError::MessageTooLarge { .. })
+            Err(UbusError::MessageTooLarge {
+                max: UBUS_MAX_MSGLEN,
+                ..
+            })
         ));
     }
 
     #[tokio::test]
     async fn read_frame_rejects_oversized_header_without_allocating() {
+        let over_len = UBUS_MAX_MSGLEN + 1024;
         let (mut client, mut server) = tokio::io::duplex(64);
         let mut prefix = Vec::with_capacity(12);
         prefix.extend_from_slice(&UbusMsgHdr::new(UBUS_MSG_DATA, 7, 9).encode());
-        prefix.extend_from_slice(&((UBUS_MAX_MSGLEN + 1024) as u32).to_be_bytes());
+        prefix.extend_from_slice(&(over_len as u32).to_be_bytes());
         client.write_all(&prefix).await.unwrap();
         drop(client);
 
@@ -408,9 +427,9 @@ mod tests {
         assert!(matches!(
             err,
             UbusError::MessageTooLarge {
-                len: 66560,
+                len,
                 max: UBUS_MAX_MSGLEN
-            }
+            } if len == over_len
         ));
     }
 }

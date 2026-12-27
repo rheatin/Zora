@@ -797,12 +797,51 @@ mod tests {
 
     #[test]
     fn blob_encode_enforces_ubus_max_msglen() {
+        // Payloads > 64 KiB (e.g. ~80 KiB) now encode and decode cleanly within the 1 MiB limit.
+        let large_val = "x".repeat(80 * 1024);
+        let large = json!({ "data": large_val });
+        let encoded = encode_json_to_blobmsg_entries(&large).expect("80 KiB blobmsg encodes");
+        assert!(encoded.len() > 65_536);
+        let decoded = decode_blobmsg_table(&encoded).expect("80 KiB blobmsg decodes");
+        assert_eq!(decoded, large);
+
+        let mut ok_buf = BlobBuf::new();
+        ok_buf
+            .put_nested(7, &encoded)
+            .expect("80 KiB nested attr fits in BlobBuf");
+        let root_bytes = ok_buf.finish().expect("80 KiB root blob finishes");
+        let (_root_id, root_payload) = parse_root_blob(&root_bytes).expect("80 KiB root parses");
+        assert_eq!(root_payload.len(), root_bytes.len() - 4);
+
+        // Payloads > 1 MiB (UBUS_MAX_MSGLEN) fail cleanly on encode and decode.
         let huge = json!({ "data": "x".repeat(UBUS_MAX_MSGLEN) });
         let err = encode_json_to_blobmsg_entries(&huge).unwrap_err();
-        assert!(matches!(err, UbusError::MessageTooLarge { .. }));
+        assert!(matches!(
+            err,
+            UbusError::MessageTooLarge {
+                max: UBUS_MAX_MSGLEN,
+                ..
+            }
+        ));
 
         let mut buf = BlobBuf::new();
         let err = buf.put_raw(7, &vec![0u8; UBUS_MAX_MSGLEN]).unwrap_err();
-        assert!(matches!(err, UbusError::MessageTooLarge { .. }));
+        assert!(matches!(
+            err,
+            UbusError::MessageTooLarge {
+                max: UBUS_MAX_MSGLEN,
+                ..
+            }
+        ));
+
+        let over_hdr = ((UBUS_MAX_MSGLEN + 4) as u32).to_be_bytes();
+        let err = parse_root_blob(&over_hdr).unwrap_err();
+        assert!(matches!(
+            err,
+            UbusError::MessageTooLarge {
+                len,
+                max: UBUS_MAX_MSGLEN
+            } if len == UBUS_MAX_MSGLEN + 4
+        ));
     }
 }

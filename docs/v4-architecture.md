@@ -38,7 +38,7 @@ Both transports feed a **single shared async RPC Dispatcher** (`Arc<AppState>`),
   | Transport A: zora-ubus   |              | Transport B: axum 0.8 API Server    |
   |  • Pure-Rust ubus wire   |              |  • GET  /api/v1/health              |
   |  • Server/Client split   |              |  • GET  /api/v1/schema              |
-  |  • UBUS_MAX_MSGLEN 64KiB |              |  • POST /api/v1/rpc/{method}        |
+  |  • UBUS_MAX_MSGLEN 1 MiB |              |  • POST /api/v1/rpc/{method}        |
   |  • M1/M2: zora.v4        |              |  • POST /api/v1/ws-ticket           |
   |  • M3:    zora.core      |              |  • GET  /api/v1/ws (1st-frame auth) |
   +------------+-------------+              |  • Optional --web-dir static SPA    |
@@ -72,8 +72,8 @@ Both transports feed a **single shared async RPC Dispatcher** (`Arc<AppState>`),
   - Every published method includes `UBUS_ATTR_SIGNATURE` containing its parameter policy **plus** `ubus_rpc_session` (`BLOBMSG_TYPE_STRING`), ensuring `uhttpd-mod-ubus` and LuCI `rpc.declare` pass session tokens without schema rejection.
 - **Wire Reply Framing**:
   - Each invocation emits `UBUS_MSG_DATA` carrying the serialized `blobmsg` table followed immediately by `UBUS_MSG_STATUS` with status code `0` (`UBUS_STATUS_OK`), or an appropriate `UBUS_STATUS_*` error frame on invalid input / permission error.
-- **Message Size Bound (`UBUS_MAX_MSGLEN = 65536`)**:
-  - Enforces the 64 KiB `ubusd` wire limit (`65536` bytes including header). Oversized list/series responses apply deterministic truncation or pagination before framing so `ubusd` never drops the peer socket.
+- **Message Size Bound (`UBUS_MAX_MSGLEN = 1048576`)**:
+  - Enforces the 1 MiB `ubusd` wire limit (`1048576` bytes, matching OpenWrt 24.10/25.12 `ubusd`). Oversized list/series responses apply deterministic truncation or pagination before framing so `ubusd` never drops the peer socket.
 - **Parallel Coexistence & Cutover**:
   - **M1 / M2**: registers `zora.v4` (non-invasive shadow object; legacy `zora.core` continues serving LuCI untouched).
   - **M3**: switches object name to `zora.core` with full 161+1 RPC parity.
@@ -95,9 +95,9 @@ Built with `axum 0.8` and `tokio`, listening on loopback **`127.0.0.1:9530`** by
 #### Security Model
 
 1. **Token CLI Management**:
-   - `zorad token create --name <label> --scope <readonly|admin>` generates a cryptographically random bearer token (`zora_<base64url>`), prints the plaintext **once**, and persists only its metadata and SHA-256 hex digest.
+   - `zorad token create --name <label> --scope <readonly|admin>` generates a cryptographically random bearer token (`zora_tok_<base64url>`), prints the plaintext **once**, and persists only its metadata and SHA-256 hex digest.
    - `zorad token list` displays token IDs, labels, scopes, creation timestamps, and last-used timestamps (never secrets).
-   - `zorad token revoke <id>` atomically removes the digest and immediately invalidates active HTTP/WS sessions backed by that token.
+   - `zorad token revoke <id>` atomically removes the digest from `/etc/zora/api_tokens.json` (`0600`). **M1 note**: `zorad` loads `/etc/zora/api_tokens.json` read-only at startup, so atomic `0600` token `create`/`revoke` changes take effect on `zorad` reload/restart (live hot-reload planned for M2/M3).
 2. **At-Rest Digest Storage**:
    - Stored in `/etc/zora/api_tokens.json` via atomic write-then-rename with strict **`0600`** permissions (`root:root`). Raw tokens are never written to disk or logs.
 3. **Constant-Time Verification**:
@@ -107,7 +107,7 @@ Built with `axum 0.8` and `tokio`, listening on loopback **`127.0.0.1:9530`** by
    - `admin`: permitted to call all externally exposed read and write (M3) RPCs.
 5. **WebSocket Authentication (Zero Query-String Secrets)**:
    - **Query-string `?token=...` is strictly banned**: any upgrade request carrying `token` or `access_token` in the URL query string is rejected immediately (`400 Bad Request`) so bearer credentials never enter Lucky access logs, proxy caches, or browser `Referer` headers.
-   - **First-Frame Auth**: after upgrade, the client has a **3-second deadline** to send `{"type":"auth","token":"zora_..."}` (or `{"type":"auth","ticket":"..."}` using a 30s single-use ticket from `POST /api/v1/ws-ticket`). Missing, invalid, or expired auth closes the socket immediately with WebSocket close code **`4001`**.
+   - **First-Frame Auth**: after upgrade, the client has a **3-second deadline** to send `{"type":"auth","token":"zora_tok_..."}` (or `{"type":"auth","ticket":"..."}` using a 30s single-use ticket from `POST /api/v1/ws-ticket`). Missing, invalid, or expired auth closes the socket immediately with WebSocket close code **`4001`**.
 6. **Strict CORS Allowlist & CSWSH Defense**:
    - HTTP responses apply an explicit origin allowlist (`--cors-origin` / config file; wildcard `*` is rejected for authenticated routes).
    - `GET /api/v1/ws` strictly validates the `Origin` header against the same allowlist before upgrading, blocking Cross-Site WebSocket Hijacking (CSWSH).
@@ -133,10 +133,12 @@ Built with `axum 0.8` and `tokio`, listening on loopback **`127.0.0.1:9530`** by
 
 Linux interfaces have different link-layer framing (`if_arp.h` `ARPHRD_*`). Casting an Ethernet header on a Layer-3 tunnel corrupts offsets or triggers BPF verifier rejection. `zorad` inspects `/sys/class/net/<iface>/type` before attaching and selects the matching TCX pair:
 
-| Program Pair | Interface `ARPHRD` Type | Target Interfaces | Packet Parsing Rule |
+| Program Pair (ELF Section) | Interface `ARPHRD` Type | Target Interfaces | Packet Parsing Rule |
 |---|---|---|---|
-| `tcx_l2_ingress` / `tcx_l2_egress` | `ARPHRD_ETHER` (`1`) | `br-lan`, tagged VLANs (`br-lan.10`, etc.) | Bounds-checked `struct ethhdr`, bounded loop peeling up to 2 VLAN tags (`0x8100` 802.1Q / `0x88A8` 802.1ad), then dispatch on EtherType `0x0800` (IPv4) / `0x86DD` (IPv6) |
-| `tcx_l3_ingress` / `tcx_l3_egress` | `ARPHRD_NONE` (`65534`) | `wg0` (`wg-home` / kernel WireGuard tunnels) | **Raw L3 IP packets — NEVER cast `struct ethhdr` on `wg0`!** Inspect first nibble `(data[0] >> 4)` directly (`4` = IPv4, `6` = IPv6) |
+| `SEC("classifier/tcx_l2_ingress")` / `SEC("classifier/tcx_l2_egress")` | `ARPHRD_ETHER` (`1`) | `br-lan`, tagged VLANs (`br-lan.10`, etc.) | Bounds-checked `struct ethhdr`, bounded loop peeling up to 2 VLAN tags (`0x8100` 802.1Q / `0x88A8` 802.1ad), then dispatch on EtherType `0x0800` (IPv4) / `0x86DD` (IPv6) |
+| `SEC("classifier/tcx_l3_ingress")` / `SEC("classifier/tcx_l3_egress")` | `ARPHRD_NONE` (`65534`) | `wg0` (`wg-home` / kernel WireGuard tunnels) | **Raw L3 IP packets — NEVER cast `struct ethhdr` on `wg0`!** Inspect first nibble `(data[0] >> 4)` directly (`4` = IPv4, `6` = IPv6) |
+
+- **Passive DNS Ringbuf Capture**: UDP/53 packets observed by either L2 or L3 entrypoints are copied read-only via `bpf_skb_load_bytes()` into the `DNS_EVENTS` ring buffer up to `DNS_MAX_PAYLOAD = 512` bytes.
 
 ### 3.3 `honk` & `qosmate` Coexistence Redlines
 
@@ -383,7 +385,8 @@ zorad token create --name web-panel --scope admin
 # Create a read-only token for a wallboard / monitoring widget
 zorad token create --name wallboard --scope readonly
 
-# Inspect & revoke
+# Inspect & revoke (M1 loads /etc/zora/api_tokens.json read-only at startup;
+# atomic 0600 create/revoke takes effect on zorad reload/restart until M2/M3 hot-reload)
 zorad token list
 zorad token revoke <token-id>
 ```
@@ -392,7 +395,7 @@ zorad token revoke <token-id>
 
 ```sh
 export ZORA_URL="http://127.0.0.1:9530"   # or https://zora.example.com:1443 via Lucky
-export ZORA_TOKEN="zora_replace_with_token"
+export ZORA_TOKEN="zora_tok_replace_with_token"
 
 # 1. Unauthenticated health check
 curl -sS "${ZORA_URL}/api/v1/health"
@@ -481,13 +484,13 @@ ws.addEventListener("close", (ev) => {
 ./scripts/build-v4-ct102.sh
 
 # Optional overrides
-CT102_SSH=root@192.168.1.102 SKIP_TESTS=0 REBUILD_IMAGE=0 ./scripts/build-v4-ct102.sh
+CT102_SSH=root@192.168.1.80 SKIP_TESTS=0 REBUILD_IMAGE=0 ./scripts/build-v4-ct102.sh
 
 # Run directly on CT 102 without SSH hop
 LOCAL_MODE=1 ./scripts/build-v4-ct102.sh
 
 # Copy artifact directly from CT 102 to the OpenWrt router (port 8622) for M1 shadow testing
-ssh root@192.168.1.102 "scp -P 8622 /var/lib/zora-v4-builder/out/zorad-x86_64-musl root@192.168.1.5:/tmp/zorad"
+ssh root@192.168.1.80 "scp -P 8622 /var/lib/zora-v4-builder/out/zorad-x86_64-musl root@192.168.1.5:/tmp/zorad"
 ```
 
 ### 6.2 GitHub Actions CI (`.github/workflows/v4-build.yml`)
