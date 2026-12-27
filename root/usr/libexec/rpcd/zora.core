@@ -206,7 +206,7 @@ nftm = require "zora.nft"; nftm.setup({ rule_file = RULE_FILE, load_ips = functi
 nft_chunk, set_exists, rebuild_sets, unload_rules, set_element_live, reload_firewall =
 	nftm.chunk, nftm.set_exists, nftm.rebuild_sets, nftm.unload, nftm.set_element_live, nftm.reload_firewall
 
-netm = require "zora.net"; netm.setup({ lease_file = LEASE_FILE, neigh_cmd = NEIGH_CMD })
+netm = require "zora.net"; netm.setup({ lease_file = LEASE_FILE })
 normalize_mac, normalize_ip, is_local_mac, ipv4_to_int, cidr_match, is_private_ip, parse_leases, parse_neigh, parse_static_hosts =
 	netm.normalize_mac, netm.normalize_ip, netm.is_local_mac, netm.ipv4_to_int, netm.cidr_match, netm.is_private_ip, netm.parse_leases, netm.parse_neigh, netm.parse_static_hosts
 
@@ -320,17 +320,17 @@ IDX.detect_wan_dev = function()
 	return "eth1"
 end
 
+IDX.lan_topo = function(now)
+	return netm.get_lan_topology(now)
+end
+
+IDX.is_lan_client_ip = function(ip, now)
+	return netm.is_lan_client_ip(ip, IDX.lan_topo(now))
+end
+
 IDX.detect_lan_dev = function()
-	if fs.access("/sys/class/net/br-lan") ~= nil then return "br-lan" end
-	if IDX.util and IDX.util.uci_get_path then
-		local ok1, v1 = pcall(IDX.util.uci_get_path, "network.lan.device")
-		local d1 = ok1 and IDX.clean_dev(v1) or nil
-		if d1 and d1 ~= "lo" then return d1 end
-		local ok2, v2 = pcall(IDX.util.uci_get_path, "network.lan.ifname")
-		local d2 = ok2 and IDX.clean_dev(v2) or nil
-		if d2 and d2 ~= "lo" then return d2 end
-	end
-	return "br-lan"
+	local topo = IDX.lan_topo()
+	return (topo and topo.primary_dev) or "br-lan"
 end
 
 IDX.detect_installed_proxy = function()
@@ -341,20 +341,22 @@ IDX.detect_installed_proxy = function()
 end
 
 do
-	local lan_dev = IDX.detect_lan_dev()
-	NEIGH_CMD = "ip -4 neigh show dev " .. shq(lan_dev) .. " 2>/dev/null"
-	netm.setup({ lease_file = LEASE_FILE, neigh_cmd = NEIGH_CMD })
-	local lan_ip = IDX.iface_ipv4(lan_dev)
+	local topo = IDX.lan_topo()
+	local lan_dev = (topo and topo.primary_dev) or IDX.detect_lan_dev()
+	netm.setup({ lease_file = LEASE_FILE })
+	local lan_ip = (topo and topo.primary_ip) or IDX.iface_ipv4(lan_dev)
 	if not lan_ip or lan_ip == "" then
 		lan_ip = IDX.uci_get_path("network.lan.ipaddr"):match("(%d+%.%d+%.%d+%.%d+)") or "192.168.1.1"
 	end
 	local pfx = lan_ip:match("^(%d+%.%d+%.%d+%.)") or "192.168.1."
+	local cidrs = netm.lan_cidrs(topo)
+	local lan_subnet = (#cidrs > 0) and table.concat(cidrs, ", ") or (pfx .. "0/24")
 	wgm = require "zora.wg"
 	wgm.setup({
 		iface = "wg0", conf = "/etc/wg-home/wg0.conf", sb_conf = "/etc/wg-home/config.json",
 		sock = "/var/run/wireguard/wg0.sock", init = "/etc/init.d/wg-go", sb_init = "/etc/init.d/wg-home",
 		rcdir = "/etc/rc.d", peers_file = STATE_DIR .. "/wg-peers.json",
-		endpoint_host = "", lan_dns = lan_ip, lan_subnet = pfx .. "0/24", server_public_key = "",
+		endpoint_host = "", lan_dns = lan_ip, lan_subnet = lan_subnet, server_public_key = "",
 	})
 end
 do
@@ -1475,8 +1477,8 @@ local function collect_app_stats(now)
 	if renamed then os.remove(drain_path) end
 	pcall(IDX.final_watch, now, flows)
 
-	local idx, prefix = IDX.ensure_index(), lan_prefix()
-	if not idx or #(IDX._apps_summary and IDX._apps_summary.apps or {}) == 0 or not prefix then return nil end
+	local idx = IDX.ensure_index()
+	if not idx or #(IDX._apps_summary and IDX._apps_summary.apps or {}) == 0 then return nil end
 	local apps = IDX.CACHED_APPS
 	local dns_ips = load_json_map("/tmp/zora-dns-ips.json", function() return {} end)
 	local st = load_json_map(APPSTAT_FILE, function() return { day = "", apps = {}, dev = {} } end)
@@ -1530,7 +1532,7 @@ local function collect_app_stats(now)
 		local up_b, dn_b = tonumber(f.up) or 0, tonumber(f.dn) or 0
 		if up_b < 0 then up_b = 0 end; if dn_b < 0 then dn_b = 0 end
 		local delta, dev_ip = up_b + dn_b, f.ip
-		if not dev_ip or (dev_ip:sub(1, #prefix) ~= prefix and not IDX.match_ingress(dev_ip, now)) then dev_ip = nil end
+		if not dev_ip or (not IDX.is_lan_client_ip(dev_ip, now) and not IDX.match_ingress(dev_ip, now)) then dev_ip = nil end
 		local remote_ip = f.dst and tostring(f.dst):match("^(%d+%.%d+%.%d+%.%d+)") or nil
 		local host = f.domain
 		if (not host or host == "") and remote_ip and type(dns_ips[remote_ip]) == "table" then host = dns_ips[remote_ip].h end
@@ -1595,7 +1597,7 @@ local function collect_app_stats(now)
 		if ub < 0 then ub = 0 end; if db < 0 then db = 0 end
 		if ub + db > 0 then
 			local dev_ip, remote_ip, proto, dport = k:match("^([^|]+)|([^|]+)|([^|]+)|(%d+)$")
-			if dev_ip and (dev_ip:sub(1, #prefix) == prefix or IDX.match_ingress(dev_ip, now)) and remote_ip then
+			if dev_ip and (IDX.is_lan_client_ip(dev_ip, now) or IDX.match_ingress(dev_ip, now)) and remote_ip then
 				local host = (type(dns_ips[remote_ip]) == "table" and dns_ips[remote_ip].h) or ""
 				if host == "" then host = IDX.ip_alias(apps, remote_ip) end
 				account_flow(dev_ip, remote_ip, proto, tonumber(dport), host, ub, db, "direct", "direct")
@@ -1965,11 +1967,34 @@ function methods.flows()
 	return { success = true, running = true, flows = out, by_outbound = alist, by_dscp = dlist }
 end
 
-function IDX.parse_tagview_conntrack(lines_iter, prefix, dns_ips, apps, wan_ips)
+function IDX.parse_tagview_conntrack(lines_iter, lan_pfx_or_fn, dns_ips, apps, wan_ips)
 	local marks, total, marked_flows, marked_total = {}, 0, {}, 0
 	if not lines_iter then return {}, 0, {}, 0 end
-	local has_prefix, has_wan = prefix and prefix ~= "", type(wan_ips) == "table"
-	local function is_lan(ip) return ip and has_prefix and ip:sub(1, #prefix) == prefix end
+	local has_wan, is_lan = type(wan_ips) == "table", nil
+	if type(lan_pfx_or_fn) == "function" then
+		is_lan = function(ip) return ip ~= nil and ip ~= "" and lan_pfx_or_fn(ip) == true end
+	elseif type(lan_pfx_or_fn) == "table" then
+		local topo = lan_pfx_or_fn
+		if netm and netm.is_lan_client_ip then
+			is_lan = function(ip) return ip ~= nil and ip ~= "" and netm.is_lan_client_ip(ip, topo) == true end
+		else
+			is_lan = function(ip)
+				if type(ip) ~= "string" or ip == "" then return false end
+				if type(topo.router_ips) == "table" and topo.router_ips[ip] == true then return false end
+				local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+				a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+				if not (a and b and c and d and a <= 255 and b <= 255 and c <= 255 and d <= 255) then return false end
+				local n = ((a * 256 + b) * 256 + c) * 256 + d
+				for _, sub in ipairs(type(topo.subnets) == "table" and topo.subnets or {}) do
+					if sub.mask_size and sub.net_int and math.floor(n / sub.mask_size) * sub.mask_size == sub.net_int then return true end
+				end
+				return false
+			end
+		end
+	else
+		local has_prefix = type(lan_pfx_or_fn) == "string" and lan_pfx_or_fn ~= ""
+		is_lan = function(ip) return ip and has_prefix and ip:sub(1, #lan_pfx_or_fn) == lan_pfx_or_fn end
+	end
 	for line in lines_iter do
 		local m = tonumber(line:match("mark=(%d+)"))
 		if m then
@@ -2014,7 +2039,7 @@ end
 
 function methods.tagview()
 	IDX.ensure_index()
-	local dns_ips, apps, prefix = load_json_map("/tmp/zora-dns-ips.json", function() return {} end), IDX.CACHED_APPS, lan_prefix()
+	local dns_ips, apps = load_json_map("/tmp/zora-dns-ips.json", function() return {} end), IDX.CACHED_APPS
 	local rules, classes, pending, clist, wan_ips = {}, {}, nil, {}, {}
 	for line in (sys.exec("nft list table inet zora_tag 2>/dev/null") or ""):gmatch("[^\n]+") do
 		local cm, pk, by = line:match('comment "([^"]*)"'), line:match("counter packets (%d+) bytes (%d+)")
@@ -2037,7 +2062,7 @@ function methods.tagview()
 		if wdev and wdev ~= "" and wdev ~= wan_dev then for _, ip in ipairs(IDX.iface_ipv4_all(wdev)) do wan_ips[ip] = true end end
 	end
 	local mlist, total, top_flows, marked_total, cf = {}, 0, {}, 0, io.open("/proc/net/nf_conntrack", "r")
-	if cf then mlist, total, top_flows, marked_total = IDX.parse_tagview_conntrack(cf:lines(), prefix, dns_ips, apps, wan_ips); cf:close() end
+	if cf then mlist, total, top_flows, marked_total = IDX.parse_tagview_conntrack(cf:lines(), IDX.is_lan_client_ip, dns_ips, apps, wan_ips); cf:close() end
 	return { success = true, running = true, rules = rules, classes = clist, dscp = mlist, total_flows = total, marked_total = marked_total, marked_flows = top_flows }
 end
 
@@ -2329,31 +2354,42 @@ end
 local function parse_pcap(data)
 	if type(data) ~= "string" or #data < 24 then return {} end
 	local magic, le = pcap_u32(data, 1, true), nil
-	if magic == 0xa1b2c3d4 then le = true elseif magic == 0xd4c3b2a1 then le = false else return {} end
+	if magic == 0xa1b2c3d4 or magic == 0xa1b23c4d then le = true
+	elseif magic == 0xd4c3b2a1 or magic == 0x4d3cb2a1 then le = false
+	else return {} end
+	local linktype = pcap_u32(data, 21, le) or 1
+	if linktype ~= 1 and linktype ~= 113 and linktype ~= 276 then return {} end
 	local pos, out = 25, {}
 	while pos + 16 <= #data do
 		local incl = pcap_u32(data, pos + 8, le)
 		if not incl or incl == 0 or incl > 65535 or pos + 15 + incl > #data then break end
 		local pkt = data:sub(pos + 16, pos + 15 + incl); pos = pos + 16 + incl
-		if #pkt >= 34 then
-			local etype, off = pcap_u16(pkt, 13, false), 14
+		local etype, off
+		if linktype == 1 and #pkt >= 34 then
+			etype, off = pcap_u16(pkt, 13, false), 14
 			if etype == 0x8100 then etype, off = (#pkt >= 38) and pcap_u16(pkt, 17, false) or 0, 18 end
-			if etype == 0x0800 then
-				local ipoff = off + 1; local vihl = pkt:byte(ipoff); local ihl = vihl and (vihl % 16) * 4 or 0
-				if ihl >= 20 and ipoff + ihl <= #pkt then
-					local proto, l4 = pkt:byte(ipoff + 9), ipoff + ihl
-					local dport, pl
-					if proto == 17 and l4 + 7 <= #pkt then dport, pl = pcap_u16(pkt, l4 + 2, false), pkt:sub(l4 + 8)
-					elseif proto == 6 and l4 + 13 <= #pkt then
-						dport = pcap_u16(pkt, l4 + 2, false)
-						local doff = math.floor((pkt:byte(l4 + 12) or 0) / 16) * 4
-						if doff >= 20 and l4 + doff <= #pkt + 1 then pl = pkt:sub(l4 + doff) end
-					end
-					if dport then
-						out[#out + 1] = { proto = (proto == 17) and "udp" or "tcp",
-							src = table.concat({ pkt:byte(ipoff + 12, ipoff + 15) }, "."),
-							dst = table.concat({ pkt:byte(ipoff + 16, ipoff + 19) }, "."), dport = dport, payload = pl or "" }
-					end
+		elseif linktype == 113 and #pkt >= 36 then
+			etype, off = pcap_u16(pkt, 15, false), 16
+			if etype == 0x8100 then etype, off = (#pkt >= 40) and pcap_u16(pkt, 19, false) or 0, 20 end
+		elseif linktype == 276 and #pkt >= 40 then
+			etype, off = pcap_u16(pkt, 1, false), 20
+			if etype == 0x8100 then etype, off = (#pkt >= 44) and pcap_u16(pkt, 23, false) or 0, 24 end
+		end
+		if etype == 0x0800 then
+			local ipoff = off + 1; local vihl = pkt:byte(ipoff); local ihl = vihl and (vihl % 16) * 4 or 0
+			if ihl >= 20 and ipoff + ihl <= #pkt then
+				local proto, l4 = pkt:byte(ipoff + 9), ipoff + ihl
+				local dport, pl
+				if proto == 17 and l4 + 7 <= #pkt then dport, pl = pcap_u16(pkt, l4 + 2, false), pkt:sub(l4 + 8)
+				elseif proto == 6 and l4 + 13 <= #pkt then
+					dport = pcap_u16(pkt, l4 + 2, false)
+					local doff = math.floor((pkt:byte(l4 + 12) or 0) / 16) * 4
+					if doff >= 20 and l4 + doff <= #pkt + 1 then pl = pkt:sub(l4 + doff) end
+				end
+				if dport then
+					out[#out + 1] = { proto = (proto == 17) and "udp" or "tcp",
+						src = table.concat({ pkt:byte(ipoff + 12, ipoff + 15) }, "."),
+						dst = table.concat({ pkt:byte(ipoff + 16, ipoff + 19) }, "."), dport = dport, payload = pl or "" }
 				end
 			end
 		end
@@ -2388,7 +2424,12 @@ local function fingerprint_scan(apps, now)
 		end
 	end
 	local filter = fingerprint_ports(apps)
-	if filter then sys.call("nice -n 19 timeout 25 tcpdump -i " .. shq(IDX.detect_lan_dev()) .. " -U -s 96 -c 400 -w /tmp/zora_fp_next.pcap " .. shq(filter) .. " >/dev/null 2>&1 &") end
+	if filter then
+		local topo = IDX.lan_topo(now)
+		local cap_dev = (type(topo) == "table" and type(topo.devs) == "table" and #topo.devs > 1) and "any"
+			or ((type(topo) == "table" and topo.primary_dev) or IDX.detect_lan_dev())
+		sys.call("nice -n 19 timeout 25 tcpdump -i " .. shq(cap_dev) .. " -U -s 96 -c 400 -w /tmp/zora_fp_next.pcap " .. shq(filter) .. " >/dev/null 2>&1 &")
+	end
 	return { hits = counted, learned = learned }
 end
 
@@ -2618,6 +2659,7 @@ do
 	local ok_tr, trm = pcall(require, "zora.traffic")
 	if ok_tr and trm then
 		trm.setup({ KNOWN_FILE = KNOWN_FILE, NAME_FILE = NAME_FILE, STATE_DIR = STATE_DIR, lan_prefix = function() return lan_prefix() end,
+			lan_topology = IDX.lan_topo,
 			APPSTAT_FILE = APPSTAT_FILE, AUDIT_LOG = STATE_DIR .. "/block-audit.log", PENDING_FILE = PENDING_FILE, LOGIN_LOG = LOG_FILE,
 			AUTODIRECT_STATE = STATE_DIR .. "/autodirect_state.json", DNSHITS_FILE = STATE_DIR .. "/dnshits.json", DNSHITS_TMP_FILE = "/tmp/zora-dnshits.json",
 			collect_devices = function() return collect_devices() end, collect_devices_lite = function() return IDX.collect_devices_lite() end,
@@ -2636,8 +2678,23 @@ function render_rules(state)
 	local lines = { "# Generated by zora.core - do not edit by hand", "# Revert: rm " .. RULE_FILE .. " && nft delete table inet zora_block",
 		"", "table inet zora_block", "delete table inet zora_block", "", "table inet zora_block {", "",
 		"chain user_pre_input {", "\ttype filter hook input priority -1; policy accept;" }
-	local lan_raw = (IDX and IDX.detect_lan_dev and IDX.detect_lan_dev()) or "br-lan"
-	local lan_dev = (type(lan_raw) == "string" and lan_raw:match("^[%w%.%-_]+$")) or "br-lan"
+	local topo = (IDX and IDX.lan_topo and IDX.lan_topo()) or nil
+	local raw_devs = (type(topo) == "table" and type(topo.devs) == "table" and #topo.devs > 0) and topo.devs
+		or { (IDX and IDX.detect_lan_dev and IDX.detect_lan_dev()) or "br-lan" }
+	local lan_devs, seen_dev = {}, {}
+	for _, d in ipairs(raw_devs) do
+		local cd = (type(d) == "string" and d:match("^[%w%.%-_]+$")) or nil
+		if cd and not seen_dev[cd] then seen_dev[cd] = true; lan_devs[#lan_devs + 1] = cd end
+	end
+	if #lan_devs == 0 then lan_devs[1] = "br-lan" end
+	local oif_expr
+	if #lan_devs > 1 then
+		local q = {}
+		for i = 1, #lan_devs do q[i] = '"' .. lan_devs[i] .. '"' end
+		oif_expr = "{ " .. table.concat(q, ", ") .. " }"
+	else
+		oif_expr = '"' .. lan_devs[1] .. '"'
+	end
 	local smacs, pol_by_mac = sorted_keys(state), {}
 	local norm_pol = devm and devm.norm_policy
 	for _, mac in ipairs(smacs) do
@@ -2689,7 +2746,7 @@ function render_rules(state)
 		local pol = pol_by_mac[mac]
 		local v = (pol.action == "reject") and "reject with icmpx type admin-prohibited" or "drop"
 		if pol.scope ~= "full_isolate" and pol.allow_lan_fwd ~= false then
-			lines[#lines + 1] = string.format("\tether saddr %s oifname != \"%s\" counter %s comment \"zora:%s\"", mac, lan_dev, v, mac)
+			lines[#lines + 1] = string.format("\tether saddr %s oifname != %s counter %s comment \"zora:%s\"", mac, oif_expr, v, mac)
 		else
 			lines[#lines + 1] = string.format("\tether saddr %s counter %s comment \"zora:%s\"", mac, v, mac)
 		end
@@ -2720,9 +2777,7 @@ function render_rules(state)
 end
 
 local function probe_online()
-	local base = (lan_prefix() or "192.168.1."):gsub("%.$", "")
-	sys.call(string.format("for i in $(seq 2 254); do (ping -c1 -W1 %s.$i >/dev/null 2>&1) & done; wait", base), 25)
-	return parse_neigh()
+	return netm.probe_online(IDX.lan_topo())
 end
 
 IDX.read_presence_online = function(now)
@@ -2739,18 +2794,27 @@ IDX.read_presence_online = function(now)
 end
 
 IDX.parse_neigh_state = function()
-	local cmd = "ip -4 neigh show dev " .. shq(IDX.detect_lan_dev()) .. " 2>/dev/null"
-	local map, live, fh = {}, {}, io.popen(cmd, "r")
-	if not fh then return map, live end
-	for line in fh:lines() do
-		local ip, mac = line:match("^(%d+%.%d+%.%d+%.%d+)%s+lladdr%s+(%S+)")
-		if ip and mac then
-			local nm, nud = mac:lower(), (line:match("%s+(%S+)%s*$") or ""):upper()
-			map[nm] = ip
-			if nud == "REACHABLE" or nud == "DELAY" or nud == "PROBE" or nud == "PERMANENT" then live[nm] = true end
+	local topo = IDX.lan_topo()
+	local devs = (type(topo) == "table" and type(topo.devs) == "table" and #topo.devs > 0) and topo.devs or { IDX.detect_lan_dev() }
+	local map, live = {}, {}
+	for _, dev in ipairs(devs) do
+		if type(dev) == "string" and dev ~= "" then
+			local fh = io.popen("ip -4 neigh show dev " .. shq(dev) .. " 2>/dev/null", "r")
+			if fh then
+				for line in fh:lines() do
+					local ip, mac = line:match("^(%d+%.%d+%.%d+%.%d+)%s+lladdr%s+(%S+)")
+					if ip and mac then
+						local nm, nud = mac:lower(), (line:match("%s+(%S+)%s*$") or ""):upper()
+						local is_live = (nud == "REACHABLE" or nud == "DELAY" or nud == "PROBE" or nud == "PERMANENT")
+						if is_live or not live[nm] then map[nm] = ip end
+						if is_live then live[nm] = true end
+					end
+				end
+				fh:close()
+			end
 		end
 	end
-	fh:close(); return map, live
+	return map, live
 end
 
 collect_devices = function()
@@ -2827,14 +2891,18 @@ IDX.collect_devices_lite = function()
 		return snap.devs
 	end
 	local state, names, dev_icons = load_state(), load_names(), load_json_map(IDX.dev_icons_file, function() return {} end)
+	local topo = IDX.lan_topo(now)
+	local dev_set = (type(topo) == "table" and type(topo.dev_set) == "table" and next(topo.dev_set) ~= nil) and topo.dev_set or nil
 	local leases, aliases, known, arp, af = parse_leases(), load_aliases(), _known_cache or load_json_map(KNOWN_FILE, function() return {} end), {}, io.open("/proc/net/arp", "r")
 	if af then
 		local first = true
 		for line in af:lines() do
 			if first then first = false
 			else
-				local ip, _, flags, mac = line:match("^(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
-				if ip and flags and flags ~= "0x0" and mac and mac ~= "00:00:00:00:00:00" then arp[mac:lower()] = ip end
+				local ip, _, flags, mac, _, dev = line:match("^(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
+				if ip and flags and flags ~= "0x0" and mac and mac ~= "00:00:00:00:00:00" and (not dev_set or (dev and dev_set[dev])) then
+					arp[mac:lower()] = ip
+				end
 			end
 		end
 		af:close()
@@ -4399,7 +4467,7 @@ do
 	IDX.proxy.setup({ shq = shq, read_all = read_all, trim = trim, load_json_map = load_json_map, save_json_map = save_json_map })
 	local ok_pr, prsm = pcall(require, "zora.presence")
 	if ok_pr and prsm then
-		prsm.setup({ STATE_DIR = STATE_DIR, KNOWN_FILE = KNOWN_FILE, NAME_FILE = NAME_FILE, collect_devices_lite = function() return IDX.collect_devices_lite() end,
+		prsm.setup({ STATE_DIR = STATE_DIR, KNOWN_FILE = KNOWN_FILE, NAME_FILE = NAME_FILE, lan_topology = IDX.lan_topo, collect_devices_lite = function() return IDX.collect_devices_lite() end,
 			load_names = function() return load_names() end, load_json_map = load_json_map, save_json_map = save_json_map, read_all = read_all, trim = trim, ok = ok, err = err })
 		IDX.presence = prsm
 	end
@@ -4413,12 +4481,13 @@ do
 		IDX.devapps = dam
 	end
 	IDX.stop_dnslearn = function()
-		sys.call([[for _dp in /proc/[0-9]*/cmdline; do [ -r "$_dp" ] || continue; _cmd=$(tr '\0' ' ' < "$_dp" 2>/dev/null); case "$_cmd" in *"/usr/sbin/zora-dnslearn"*|*"tcpdump -i "*"udp src port 53 and ip"*) _pid=${_dp#/proc/}; kill "${_pid%/cmdline}" 2>/dev/null || true ;; esac; done]])
+		sys.call([[for _dp in /proc/[0-9]*/cmdline; do [ -r "$_dp" ] || continue; _cmd=$(tr '\0' ' ' < "$_dp" 2>/dev/null); case "$_cmd" in *"/usr/sbin/zora-dnslearn"*|*"tcpdump -i any"*"udp src port 53"*|*"tcpdump -i "*"udp src port 53"*) _pid=${_dp#/proc/}; kill "${_pid%/cmdline}" 2>/dev/null || true ;; esac; done]])
 	end
 	IDX.modules = require "zora.modules"
 	IDX.modules.setup({
 		STATE_DIR = STATE_DIR, APPSTAT_FILE = APPSTAT_FILE, APPIPS_FILE = APPIPS_FILE, LOGIN_LOG = LOG_FILE, PENDING_FILE = PENDING_FILE,
 		DOMAIN_FILE = DOMAIN_FILE, DNSHITS_FILE = STATE_DIR .. "/dnshits.json", GROUPS_FILE = GROUPS_FILE,
+		lan_topology = IDX.lan_topo,
 		load_json_map = load_json_map, save_json_map = save_json_map, load_apps = function() IDX.ensure_index(); return IDX.CACHED_APPS end,
 		classify_flow = function(a, p, pt, ip, h) return classify_flow(a, p, pt, ip, h) end, ip_alias = function(apps, ip) return IDX.ip_alias(apps, ip) end,
 		collect_devices_lite = function() return IDX.collect_devices_lite() end, geo_lookup = function(ip) return geo_lookup(ip) end,
