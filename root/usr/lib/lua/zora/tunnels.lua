@@ -7,7 +7,7 @@ local ok_net, netm = pcall(require, "zora.net"); if not ok_net then netm = nil e
 local ts_cache = { ts = 0, data = nil }
 
 local trim, exec_cmd, exists, any_exists, read_file, list_dir
-local proc_running, uci_get, parse_json, mk, ipv4_to_int, cidr_match
+local proc_running, uci_get, parse_json, mk, ipv4_to_int, cidr_match, endpoint_is_local
 local probe_wireguard, probe_tailscale, probe_zerotier, probe_socks_http, probe_https_proxy
 
 trim = function(s) return type(s) == "string" and (s:match("^%s*(.-)%s*$") or "") or "" end
@@ -33,6 +33,29 @@ cidr_match = function(ip, cidr)
 	if bits > 32 then return false end
 	local size = 2 ^ (32 - bits)
 	return math.floor(a / size) == math.floor(b / size)
+end
+
+endpoint_is_local = function(ep)
+	if type(ep) ~= "string" or ep == "" then return false end
+	local host = ep:match("^%[([^%]]+)%]")
+	if not host then
+		host = ep:match("^(%d+%.%d+%.%d+%.%d+):%d+$") or ep:match("^(%d+%.%d+%.%d+%.%d+)$") or ep
+	end
+	local a, b, c, d = host:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+	if a then
+		a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+		if a > 255 or b > 255 or c > 255 or d > 255 then return false end
+		return a == 10 or a == 127
+			or (a == 192 and b == 168)
+			or (a == 172 and b >= 16 and b <= 31)
+			or (a == 100 and b >= 64 and b <= 127)
+			or (a == 169 and b == 254)
+	end
+	local low = host:lower():gsub("%%.*$", "")
+	if low:find(":", 1, true) then
+		return low == "::1" or low:match("^fe[89ab]") ~= nil or low:match("^f[cd]") ~= nil
+	end
+	return false
 end
 
 exec_cmd = function(cmd)
@@ -319,11 +342,13 @@ function M.ingress_entries(now)
 					local p = wd.peers[i]
 					if type(p) == "table" then
 						local pname = (type(p.name) == "string" and trim(p.name)) or ""
+						local local_ep = endpoint_is_local(p.endpoint)
 						local function mk_peer(pip)
 							return {
 								ingress = "wg", tag = "WG", name = pname,
 								online = (p.online == true), iface = wg_if,
 								self_ip = find_self_ip(pip, "wg"),
+								is_local_endpoint = local_ep,
 							}
 						end
 						if type(p.tunnel_ip) == "string" and p.tunnel_ip:match("^%d+%.%d+%.%d+%.%d+$") then
@@ -357,6 +382,7 @@ function M.ingress_entries(now)
 							ingress = "tailscale", tag = "TS", name = pname,
 							online = (p.Online == true), iface = "tailscale0",
 							self_ip = find_self_ip(tip, "tailscale"),
+							is_local_endpoint = false,
 						}
 					end
 				end
@@ -375,7 +401,14 @@ function M.match_ingress(ip, now)
 	local subs = entries.subnets
 	local p = type(entries.peers) == "table" and entries.peers[ip] or nil
 	if type(p) == "table" then
-		if type(p.self_ip) == "string" and p.self_ip ~= "" then return p end
+		if type(p.self_ip) == "string" and p.self_ip ~= "" then
+			if type(p.is_local_endpoint) == "boolean" then return p end
+			return {
+				ingress = p.ingress or "", tag = p.tag or "", name = p.name or "",
+				online = p.online == true, iface = p.iface or "", self_ip = p.self_ip,
+				is_local_endpoint = (p.is_local_endpoint == true),
+			}
+		end
 		local self_ip = ""
 		if type(subs) == "table" then
 			for i = 1, #subs do
@@ -386,10 +419,11 @@ function M.match_ingress(ip, now)
 				end
 			end
 		end
-		if p.self_ip == self_ip then return p end
+		if p.self_ip == self_ip and type(p.is_local_endpoint) == "boolean" then return p end
 		return {
 			ingress = p.ingress or "", tag = p.tag or "", name = p.name or "",
 			online = p.online == true, iface = p.iface or "", self_ip = self_ip,
+			is_local_endpoint = (p.is_local_endpoint == true),
 		}
 	end
 	if type(subs) == "table" then
@@ -399,6 +433,7 @@ function M.match_ingress(ip, now)
 				return {
 					ingress = sub.ingress or "", tag = sub.tag or "", name = "",
 					online = false, iface = sub.iface or "", self_ip = sub.self_ip or "",
+					is_local_endpoint = false,
 				}
 			end
 		end

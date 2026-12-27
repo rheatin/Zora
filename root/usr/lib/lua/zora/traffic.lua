@@ -652,8 +652,10 @@ function M.poll(now, honk_doc)
 							elseif D.match_ingress then
 								local ing = D.match_ingress(os_, now)
 								if ing and S.valid_ingress_peer(od_, r_ip, type(ing) == "table" and ing.self_ip or nil) then
-									-- Tunnel<->LAN bytes cross pppoe-wan in reverse: LAN serving a remote WG peer is home WAN upload.
-									ip, is_in, wan_flip = os_, false, is_private_or_special(od_)
+									-- Tunnel<->LAN bytes cross pppoe-wan in reverse; skip when peer is physically on home LAN (zero WAN bytes).
+									if not (type(ing) == "table" and ing.is_local_endpoint and is_private_or_special(od_)) then
+										ip, is_in, wan_flip = os_, false, is_private_or_special(od_)
+									end
 								end
 							end
 						end
@@ -663,7 +665,9 @@ function M.poll(now, honk_doc)
 							elseif D.match_ingress then
 								local ing = D.match_ingress(rs_, now)
 								if ing and S.valid_ingress_peer(os_, r_ip, type(ing) == "table" and ing.self_ip or nil) then
-									ip, is_in, wan_flip = rs_, true, is_private_or_special(os_)
+									if not (type(ing) == "table" and ing.is_local_endpoint and is_private_or_special(os_)) then
+										ip, is_in, wan_flip = rs_, true, is_private_or_special(os_)
+									end
 								end
 							end
 						end

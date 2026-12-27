@@ -1036,12 +1036,14 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 				local lan_ip, rem_ip, is_in, ing
 				if os_ and od_ then
 					local ok_o, ing_o = match_client(os_)
-					if ok_o and ((ing_o and H.valid_ingress_peer(od_, r_ip, type(ing_o) == "table" and ing_o.self_ip or nil))
+					if ok_o and ((ing_o and H.valid_ingress_peer(od_, r_ip, type(ing_o) == "table" and ing_o.self_ip or nil)
+						and not (type(ing_o) == "table" and ing_o.is_local_endpoint and H.is_private_or_special(od_)))
 						or (not ing_o and not H.is_private_or_special(od_))) then
 						lan_ip, rem_ip, is_in, ing = os_, od_, false, ing_o
 					elseif rs_ then
 						local ok_r, ing_r = match_client(rs_)
-						if ok_r and ((ing_r and H.valid_ingress_peer(os_, r_ip, type(ing_r) == "table" and ing_r.self_ip or nil))
+						if ok_r and ((ing_r and H.valid_ingress_peer(os_, r_ip, type(ing_r) == "table" and ing_r.self_ip or nil)
+							and not (type(ing_r) == "table" and ing_r.is_local_endpoint and H.is_private_or_special(os_)))
 							or (not ing_r and not H.is_private_or_special(os_))) then
 							lan_ip, rem_ip, is_in, ing = rs_, os_, true, ing_r
 						end
