@@ -25,11 +25,13 @@ jobs:
           chmod 755 "$STAGE/install.sh" "$STAGE/uninstall.sh" \
                     "$STAGE/root/usr/libexec/rpcd/zora.core" \
                     "$STAGE/root/usr/libexec/zora-realip" \
+                    "$STAGE/root/usr/sbin/zora-daemon" \
                     "$STAGE/root/usr/sbin/zora-watch" \
                     "$STAGE/root/usr/sbin/zora-dnslearn" \
                     "$STAGE/root/usr/sbin/zora-autodirect" \
                     "$STAGE/root/usr/sbin/zora-update" \
                     "$STAGE/root/www/cgi-bin/zora-upload" \
+                    "$STAGE/root/etc/init.d/zora-daemon" \
                     "$STAGE/root/etc/init.d/zora-watch"
           chmod 755 "$STAGE/root/usr/lib/lua/zora"
           chmod 644 "$STAGE/root/usr/lib/lua/zora"/*.lua \

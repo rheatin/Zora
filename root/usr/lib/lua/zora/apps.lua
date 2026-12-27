@@ -318,16 +318,34 @@ function M.prefsset(payload)
 end
 
 function M.applist()
-	local d, st, out = D.load_apps(), D.load_json_map(D.APPSTAT_FILE, function() return { day = "", apps = {} } end), {}
-	for _, a in ipairs(d.apps) do
-		local mcnt = 0
-		for _, sig in ipairs(a.sigs or {}) do if sig.manual then mcnt = mcnt + 1 end end
-		out[#out + 1] = { id = a.id, name = a.name, class = a.class, curated = a.curated or false,
-			custom = (not a.curated and not a.feed and not a.generic) or false, generic = a.generic or false,
-			sigs = #(a.sigs or {}), manual = mcnt, bytes = (st.apps or {})[a.name] or 0 }
+	local def_st = function() return { day = "", apps = {} } end
+	local st = (jsonm and jsonm.load_cached and D.APPSTAT_FILE)
+		and jsonm.load_cached(D.APPSTAT_FILE, def_st)
+		or D.load_json_map(D.APPSTAT_FILE, def_st)
+	local st_apps = (type(st) == "table" and type(st.apps) == "table") and st.apps or {}
+	local out = {}
+	if D.load_apps_summary then
+		local rows = D.load_apps_summary()
+		if type(rows) == "table" and type(rows.apps) == "table" then rows = rows.apps end
+		for _, a in ipairs(type(rows) == "table" and rows or {}) do
+			out[#out + 1] = {
+				id = a.id, name = a.name, class = a.class, curated = a.curated or false,
+				custom = a.custom or false, generic = a.generic or false,
+				sigs = a.sigs or 0, manual = a.manual or 0, bytes = st_apps[a.name] or 0,
+			}
+		end
+	else
+		local d = D.load_apps()
+		for _, a in ipairs(d.apps) do
+			local mcnt = 0
+			for _, sig in ipairs(a.sigs or {}) do if sig.manual then mcnt = mcnt + 1 end end
+			out[#out + 1] = { id = a.id, name = a.name, class = a.class, curated = a.curated or false,
+				custom = (not a.curated and not a.feed and not a.generic) or false, generic = a.generic or false,
+				sigs = #(a.sigs or {}), manual = mcnt, bytes = st_apps[a.name] or 0 }
+		end
 	end
 	table.sort(out, function(x, y) return (x.bytes or 0) > (y.bytes or 0) end)
-	return { success = true, running = true, apps = out, day = st.day or "" }
+	return { success = true, running = true, apps = out, day = (type(st) == "table" and st.day) or "" }
 end
 
 function M.appstats(range)
