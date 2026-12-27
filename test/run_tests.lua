@@ -4157,18 +4157,511 @@ with_tmpdir(function(dir)
 			gsp.ok == true and gsp.policy.wan_pulse_days == 1
 			and #p_pruned.hourly == 1 and p_pruned.hourly[1].h == os.date("%Y-%m-%d %H", t0)
 			and #p_pruned.ip_changes == 1 and p_pruned.dirty == false)
+		local wp_mins_file = sd .. "/wan_pulse_mins.json"
+		local wp_mins_tmp = st .. "/zora-wan-pulse-mins.json"
+		local wp_mincur_tmp = st .. "/zora-wan-pulse-mincur.json"
 		check("storagestatus exposes wan_pulse flash+tmpfs item with retention_days",
 			ss_wp and ss_wp.location == "flash+tmpfs" and ss_wp.flash_bytes > 0 and ss_wp.tmpfs_bytes > 0
-			and ss_wp.retention_days == 1 and #ss_wp.files == 2)
+			and ss_wp.retention_days == 1 and #ss_wp.files >= 2 and ss_wp.retention:find("1m", 1, true) ~= nil)
 
-		-- storageclean("wan_pulse", "yes") deletes both persist and tmpfs files cleanly
+		-- storageclean("wan_pulse", "yes") deletes all persist and tmpfs files (including 1m RRD) cleanly
 		local sc_wp = modm.storageclean("wan_pulse", "yes")
 		local ss_after = by_key(modm.storagestatus().items, "id").wan_pulse
-		check("storageclean wan_pulse deletes both persist and tmpfs files",
+		check("storageclean wan_pulse deletes both persist and tmpfs files including wan_pulse_mins.json",
 			sc_wp.ok == true and sc_wp.cleaned == true and sc_wp.freed_bytes > 0
 			and nfs.stat(wp_persist) == nil and nfs.stat(wp_tmp) == nil
+			and nfs.stat(wp_mins_file) == nil and nfs.stat(wp_mins_tmp) == nil and nfs.stat(wp_mincur_tmp) == nil
 			and ss_after and ss_after.bytes == 0)
 	end)
+
+	-- 27c. 1-minute compact RRD rollover, cold-boot restore, 900s dirty-gated flush & wanpulseseries
+	local sd2, st2 = dir .. "/wp2_state", dir .. "/wp2_tmp"
+	nfs.mkdirr(sd2); nfs.mkdirr(st2)
+	local wp2_tmp = st2 .. "/zora-wan-pulse.json"
+	local wp2_persist = sd2 .. "/wan_pulse.json"
+	local wp2_mins_tmp = st2 .. "/zora-wan-pulse-mins.json"
+	local wp2_mincur_tmp = st2 .. "/zora-wan-pulse-mincur.json"
+	local wp2_mins_file = sd2 .. "/wan_pulse_mins.json"
+	local wp2_target = st2 .. "/zora-wan-target.json"
+	local p2_ping, p2_dns, p2_prx = "time=12.0 ms", 7.0, 35.0
+	local p2_now = mk_ts(2026, 6, 15, 12, 0, 0)
+	local fail_mins_save = false
+	local function mock_exec2(cmd)
+		if cmd:find("network%.interface%.wan'", 1, false) then
+			return jsonc.stringify({
+				up = true, uptime = 7200, l3_device = "pppoe-wan",
+				["ipv4-address"] = { { address = "198.51.100.5" } },
+				route = { { target = "0.0.0.0", mask = 0, nexthop = "198.51.100.1" } },
+			})
+		elseif cmd:find("network%.interface%.wan6'", 1, false) then
+			return "{}"
+		elseif cmd:find("^ping ") then
+			return p2_ping or ""
+		end
+		return ""
+	end
+
+	with_sys({ exec = mock_exec2 }, function()
+		modm.setup(make_mock_deps(sd2, {
+			TMP_DIR = st2,
+			WAN_PULSE_FILE = wp2_tmp,
+			WAN_PULSE_PERSIST = wp2_persist,
+			WAN_PULSE_MINS_TMP = wp2_mins_tmp,
+			WAN_PULSE_MINCUR_TMP = wp2_mincur_tmp,
+			WAN_PULSE_MINS_FILE = wp2_mins_file,
+			WAN_TARGET_FILE = wp2_target,
+			HONK_CONFIG = sd2 .. "/no_honk.dae",
+			RESOLV_AUTO = sd2 .. "/no_resolv.auto",
+			RESOLV_CONF = sd2 .. "/no_resolv.conf",
+			exec = mock_exec2,
+			now_fn = function() return p2_now end,
+			probe_dns_ms = function() return p2_dns end,
+			save_json_map = function(path, tbl)
+				if fail_mins_save and path == wp2_mins_file then return false end
+				return jsonm.save(path, tbl)
+			end,
+			proxy = {
+				detect = function() return { engine = "honk", label = "Honk" } end,
+				probe_proxy_latency = function() return p2_prx, "JP-01" end,
+			},
+		}))
+
+		-- Minute 12:00 (2 samples: 10ms + 30ms -> avg 20.0, max 30.0) and Minute 12:01 (1 loss sample -> cn=-1, loss=1)
+		local m0 = mk_ts(2026, 6, 15, 12, 0, 0)
+		p2_now = m0; p2_ping = "time=10.0 ms"; p2_dns = 6.0; p2_prx = 30.0
+		modm.wanpulse_sample(m0)
+		p2_now = m0 + 15; p2_ping = "time=30.0 ms"; p2_dns = 10.0; p2_prx = 50.0
+		modm.wanpulse_sample(m0 + 15)
+		-- Cross minute boundary to 12:01: rolls over 12:00 into tmpfs mins without flashing (<900s since m0 initial flush)
+		local mins_flash_before = read_all(wp2_mins_file)
+		p2_now = m0 + 60; p2_ping = ""; p2_dns = 8.0; p2_prx = nil
+		modm.wanpulse_sample(m0 + 60)
+		local mins_tmp_doc = load_j(wp2_mins_tmp)
+		local mins_flash_after = read_all(wp2_mins_file)
+		check("wanpulse_sample rolls over minute into compact 7-tuple in tmpfs without premature flash write",
+			type(mins_tmp_doc) == "table" and mins_tmp_doc.dirty == true
+			and #mins_tmp_doc.pts == 1 and mins_tmp_doc.pts[1][1] == m0
+			and mins_tmp_doc.pts[1][2] == 20.0 and mins_tmp_doc.pts[1][3] == 30.0
+			and mins_tmp_doc.pts[1][4] == 8.0 and mins_tmp_doc.pts[1][5] == 40.0
+			and mins_tmp_doc.pts[1][6] == 0 and mins_tmp_doc.pts[1][7] == 0
+			and mins_flash_after == mins_flash_before)
+
+		-- Failed flash write restores dirty=true; subsequent flush at >=900s succeeds and merges active mcur without double-counting
+		fail_mins_save = true
+		p2_now = m0 + 960
+		local fl_fail = modm.wanpulse_flush(p2_now, false)
+		fail_mins_save = false
+		local fl_ok = modm.wanpulse_flush(p2_now, false)
+		local mins_disk = load_j(wp2_mins_file)
+		check("wanpulse_flush restores dirty on flash failure and checkpoints 1m RRD with -1 sentinels on retry",
+			fl_fail.ok == false and fl_ok.ok == true and fl_ok.flushed == true
+			and type(mins_disk) == "table" and mins_disk.dirty == false and mins_disk.last_flush == p2_now
+			and #mins_disk.pts == 2 and mins_disk.pts[2][1] == m0 + 60
+			and mins_disk.pts[2][2] == -1 and mins_disk.pts[2][3] == -1
+			and mins_disk.pts[2][4] == 8.0 and mins_disk.pts[2][5] == -1 and mins_disk.pts[2][6] == 1)
+
+		-- Cold-boot restore of 1m RRD after tmpfs wipe
+		os.remove(wp2_mins_tmp); os.remove(wp2_mincur_tmp); os.remove(wp2_tmp)
+		local wp2_boot = modm.wanpulse()
+		check("wanpulse cold-boot restores persisted_mins, min_ts, max_ts from wan_pulse_mins.json",
+			wp2_boot.success == true and wp2_boot.persisted_mins == 2
+			and wp2_boot.min_ts == m0 and wp2_boot.max_ts >= m0 + 60)
+
+		-- 27d. wanpulseseries across 15s / 1m / 1h / custom / downsampling / summary / available_days
+		local base_now = mk_ts(2026, 6, 15, 14, 0, 0)
+		p2_now = base_now
+		-- Seed 75 live 15s samples (verifies 120-cap in tmpfs & 60-cap in build_wanpulse),
+		-- 120 1m tuples (2h ending at base_now), and 5 days of hourly buckets (120h)
+		local seed_samples = {}
+		for i = 0, 74 do
+			local ts_i = base_now - (74 - i) * 15
+			local is_loss = (i == 10 or i == 20 or i == 30)
+			seed_samples[#seed_samples + 1] = {
+				ts = ts_i,
+				cn_ms = is_loss and nil or (10.0 + (i % 10)),
+				cn_loss = is_loss and 1 or 0,
+				dns_ms = 5.0 + (i % 4),
+				proxy_ms = 40.0 + (i % 6),
+				drops = (i % 25 == 0) and 2 or 0,
+			}
+		end
+		local seed_hourly = {}
+		local h0 = math.floor((base_now - 5 * 86400) / 3600) * 3600
+		for i = 0, 119 do
+			local hts = h0 + i * 3600
+			seed_hourly[#seed_hourly + 1] = {
+				h = os.date("%Y-%m-%d %H", hts), ts = hts, n = 20,
+				cn_sum = 300 + (i % 5) * 20, cn_n = 20, cn_max = 35.0 + (i % 10),
+				dns_sum = 140, dns_n = 20, proxy_sum = 900, proxy_n = 20,
+				loss = (i % 10 == 0) and 1 or 0, drops = (i % 20 == 0) and 3 or 0,
+			}
+		end
+		jsonm.save(wp2_tmp, {
+			ts = base_now, wan_ip = "198.51.100.5", wan_ip6 = "",
+			wan_target = "223.5.5.5", dns_target = "114.114.114.114:53", proxy_target = "JP-01",
+			proxy_active = true, last_flush = base_now, dirty = false,
+			samples = seed_samples, hourly = seed_hourly, ip_changes = {},
+		})
+		local seed_mpts = {}
+		for i = 0, 119 do
+			local mts = base_now - (119 - i) * 60
+			local peak = (i == 55) and 188.5 or (15.0 + (i % 10))
+			seed_mpts[#seed_mpts + 1] = {
+				mts,
+				10.0 + (i % 20),
+				peak,
+				6.0,
+				45.0,
+				(i % 12 == 0) and 1 or 0,
+				(i % 30 == 0) and 2 or 0,
+			}
+		end
+		jsonm.save(wp2_mins_tmp, { v = 1, last_flush = base_now, dirty = false, pts = seed_mpts })
+		os.remove(wp2_mincur_tmp)
+
+		-- build_wanpulse keeps snapshot lean (<=60 samples) even when tmpfs holds 75
+		local wp_lean = modm.wanpulse()
+		check("build_wanpulse trims snapshot samples to 60 while keeping full tmpfs ring",
+			#wp_lean.samples == 60 and wp_lean.samples[60].ts == base_now and wp_lean.persisted_mins == 120)
+
+		-- 15m -> 15s resolution
+		local s15 = modm.wanpulseseries({ span = "15m" })
+		check("wanpulseseries 15m uses 15s resolution with accurate summary and metadata",
+			s15.ok == true and s15.resolution == "15s" and s15.step_sec == 15
+			and #s15.points == 61 and s15.summary.count == 61
+			and s15.summary.cn_min == 10.0 and s15.summary.cn_max == 19.0
+			and s15.summary.cn_p95 == 19.0 and s15.summary.loss_cnt == 2
+			and s15.summary.loss_pct == 3.3 and s15.summary.drops == 4
+			and s15.proxy_active == true and s15.wan_target == "223.5.5.5"
+			and #s15.available_days >= 5)
+
+		-- 1h & 24h -> 1m resolution
+		local s1h = modm.wanpulseseries({ span = "1h" })
+		local s24h = modm.wanpulseseries({ span = "24h" })
+		check("wanpulseseries 1h and 24h select 1m resolution",
+			s1h.ok == true and s1h.resolution == "1m" and s1h.step_sec == 60 and #s1h.points == 61
+			and s24h.ok == true and s24h.resolution == "1m" and #s24h.points == 120
+			and s24h.summary.cn_max == 188.5 and s24h.summary.loss_cnt == 10 and s24h.summary.drops == 8)
+
+		-- 7d -> 1h resolution
+		local s7d = modm.wanpulseseries({ span = "7d" })
+		check("wanpulseseries 7d selects 1h resolution with hourly probe loss_pct",
+			s7d.ok == true and s7d.resolution == "1h" and s7d.step_sec == 3600
+			and #s7d.points == 120 and s7d.summary.count == 120
+			and s7d.summary.loss_cnt == 12 and s7d.summary.loss_pct == 0.5 and s7d.summary.drops == 18)
+
+		-- Custom brush range + downsampling preserving cn_max and summing loss/drops
+		local s_ds = modm.wanpulseseries({
+			start_ts = base_now - 119 * 60, end_ts = base_now, max_points = 30,
+		})
+		local ds_peak, ds_loss, ds_drops = 0, 0, 0
+		for _, pt in ipairs(s_ds.points) do
+			if pt.cn_max and pt.cn_max > ds_peak then ds_peak = pt.cn_max end
+			ds_loss = ds_loss + (pt.loss or 0)
+			ds_drops = ds_drops + (pt.drops or 0)
+		end
+		check("wanpulseseries custom brush downsamples <=max_points preserving peak cn_max and loss/drops sums",
+			s_ds.ok == true and s_ds.resolution == "1m" and #s_ds.points <= 30 and s_ds.step_sec == 240
+			and ds_peak == 188.5 and ds_loss == 10 and ds_drops == 8
+			and s_ds.summary.count == 120 and s_ds.summary.cn_max == 188.5
+			and s_ds.summary.loss_cnt == 10 and s_ds.summary.drops == 8)
+
+		-- Custom historical 20m brush outside 15s ring falls back to 1m cleanly
+		local s_hist = modm.wanpulseseries({ start_ts = base_now - 5400, end_ts = base_now - 4200 })
+		check("wanpulseseries custom short range outside 15s live ring falls back to 1m",
+			s_hist.ok == true and s_hist.resolution == "1m" and #s_hist.points == 21)
+
+		-- available_days is sorted ascending and unique
+		local days_sorted = (#s7d.available_days >= 5)
+		for i = 2, #s7d.available_days do
+			if s7d.available_days[i] <= s7d.available_days[i - 1] then days_sorted = false; break end
+		end
+		check("wanpulseseries available_days is sorted unique YYYY-MM-DD across tiers", days_sorted)
+
+		-- storagepolicyset prunes old 1m RRD tuples alongside hourly buckets, and storageclean removes all 5 files
+		local old_m_ts = base_now - 3 * 86400
+		local mpts_with_old = { { old_m_ts, 11.0, 12.0, 5.0, 30.0, 0, 0 } }
+		for _, pt in ipairs(seed_mpts) do mpts_with_old[#mpts_with_old + 1] = pt end
+		jsonm.save(wp2_mins_tmp, { v = 1, last_flush = base_now, dirty = false, pts = mpts_with_old })
+		local pol_res = modm.storagepolicyset('{"wan_pulse_days":1}')
+		local mins_pruned = load_j(wp2_mins_file)
+		check("storagepolicyset prunes wan_pulse_mins.json to new wan_pulse_days",
+			pol_res.ok == true and type(mins_pruned) == "table" and #mins_pruned.pts == 120
+			and mins_pruned.pts[1][1] == seed_mpts[1][1] and mins_pruned.dirty == false)
+		local sc2 = modm.storageclean("wan_pulse", "yes")
+		check("storageclean wan_pulse removes all 5 flash+tmpfs files including wan_pulse_mins.json",
+			sc2.ok == true and sc2.cleaned == true
+			and nfs.stat(wp2_persist) == nil and nfs.stat(wp2_mins_file) == nil
+			and nfs.stat(wp2_tmp) == nil and nfs.stat(wp2_mins_tmp) == nil and nfs.stat(wp2_mincur_tmp) == nil)
+
+		-- ACL & zora.core RPC schema lockstep for wanpulseseries
+		local lt = core_list()
+		check("wanpulseseries is registered in zora.core RPC_SCHEMA and both ACL read lists",
+			acl_has("read", "wanpulseseries")
+			and type(lt) == "table" and type(lt.wanpulseseries) == "table"
+			and lt.wanpulseseries.span == "" and lt.wanpulseseries.start_ts == ""
+			and lt.wanpulseseries.end_ts == "" and lt.wanpulseseries.max_points == "")
+	end)
+end)
+
+-- ---------- 28. Directional up_bytes / dn_bytes across zora.apps & zora.devapps ----------
+with_tmpdir(function(dir)
+	-- 28a. apps.applist() & apps.appstats("today" / "week") with directional maps + legacy fallback
+	do
+		local now_t = os.time()
+		local today, yday = os.date("%Y-%m-%d", now_t), os.date("%Y-%m-%d", now_t - 86400)
+		local as_f = dir .. "/appstats.json"
+		local apps_db = {
+			seq = 2,
+			apps = {
+				{ id = 1, name = "YouTube", class = "video", sigs = { { proto = "tcp", dport = "", host = "youtube.com", dict = "" } } },
+				{ id = 2, name = "CustomUp", class = "other", sigs = { { proto = "tcp", dport = "", host = "upload.example.com", dict = "" } } },
+			},
+		}
+		jsonm.save(as_f, {
+			day = today,
+			apps = { YouTube = 15000, CustomUp = 5000 },
+			apps_up = { YouTube = 3000, CustomUp = 4000 },
+			apps_dn = { YouTube = 12000, CustomUp = 1000 },
+			dev = {
+				["192.168.1.10"] = { YouTube = 10000, CustomUp = 5000 },
+				["192.168.1.20"] = { YouTube = 5000 },
+			},
+			dev_up = {
+				["192.168.1.10"] = { YouTube = 2000, CustomUp = 4000 },
+				["192.168.1.20"] = { YouTube = 1000 },
+			},
+			dev_dn = {
+				["192.168.1.10"] = { YouTube = 8000, CustomUp = 1000 },
+				["192.168.1.20"] = { YouTube = 4000 },
+			},
+			hist = {
+				[yday] = {
+					apps = { YouTube = 6000, CustomUp = 2000 },
+					apps_up = { YouTube = 1000, CustomUp = 1500 },
+					apps_dn = { YouTube = 5000, CustomUp = 500 },
+					dev = { ["192.168.1.10"] = { YouTube = 6000, CustomUp = 2000 } },
+					dev_up = { ["192.168.1.10"] = { YouTube = 1000, CustomUp = 1500 } },
+					dev_dn = { ["192.168.1.10"] = { YouTube = 5000, CustomUp = 500 } },
+				},
+			},
+		})
+		appsm.setup(make_mock_deps(dir, {
+			APPSTAT_FILE = as_f,
+			load_apps = function() return apps_db end,
+			save_apps = function(d) apps_db = d; return true end,
+		}))
+
+		local al = appsm.applist()
+		local al_m = by_key(al.apps, "name")
+		check("apps.applist exposes up_bytes and dn_bytes per app",
+			al.success == true
+			and al_m.YouTube and al_m.YouTube.bytes == 15000 and al_m.YouTube.up_bytes == 3000 and al_m.YouTube.dn_bytes == 12000
+			and al_m.CustomUp and al_m.CustomUp.bytes == 5000 and al_m.CustomUp.up_bytes == 4000 and al_m.CustomUp.dn_bytes == 1000)
+
+		-- Also verify load_apps_summary fast path in applist()
+		appsm.setup(make_mock_deps(dir, {
+			APPSTAT_FILE = as_f,
+			load_apps_summary = function()
+				return { { id = 1, name = "YouTube", class = "video", sigs = 1, manual = 0 } }
+			end,
+			load_apps = function() return apps_db end,
+			save_apps = function(d) apps_db = d; return true end,
+		}))
+		local al_s = appsm.applist()
+		check("apps.applist summary path exposes up_bytes and dn_bytes",
+			al_s.success == true and #al_s.apps == 1
+			and al_s.apps[1].bytes == 15000 and al_s.apps[1].up_bytes == 3000 and al_s.apps[1].dn_bytes == 12000)
+
+		-- appstats("today")
+		local st_today = appsm.appstats("today")
+		local a_t = by_key(st_today.apps, "name")
+		local d_t = by_key(st_today.dev, "ip")
+		local d10_apps = by_key(d_t["192.168.1.10"] and d_t["192.168.1.10"].apps, "name")
+		local pa_yt = by_key(st_today.per_app.YouTube, "ip")
+		check("apps.appstats today aggregates up_bytes/dn_bytes on apps, dev, dev.apps and per_app",
+			st_today.success == true
+			and a_t.YouTube.bytes == 15000 and a_t.YouTube.up_bytes == 3000 and a_t.YouTube.dn_bytes == 12000
+			and a_t.CustomUp.bytes == 5000 and a_t.CustomUp.up_bytes == 4000 and a_t.CustomUp.dn_bytes == 1000
+			and d_t["192.168.1.10"].bytes == 15000 and d_t["192.168.1.10"].up_bytes == 6000 and d_t["192.168.1.10"].dn_bytes == 9000
+			and d10_apps.YouTube.up_bytes == 2000 and d10_apps.YouTube.dn_bytes == 8000
+			and d10_apps.CustomUp.up_bytes == 4000 and d10_apps.CustomUp.dn_bytes == 1000
+			and pa_yt["192.168.1.10"].up_bytes == 2000 and pa_yt["192.168.1.10"].dn_bytes == 8000
+			and pa_yt["192.168.1.20"].up_bytes == 1000 and pa_yt["192.168.1.20"].dn_bytes == 4000)
+
+		-- appstats("week") sums today + hist
+		local st_week = appsm.appstats("week")
+		local a_w = by_key(st_week.apps, "name")
+		local d_w = by_key(st_week.dev, "ip")
+		local pa_w_yt = by_key(st_week.per_app.YouTube, "ip")
+		check("apps.appstats week aggregates up_bytes/dn_bytes across today and historical buckets",
+			a_w.YouTube.bytes == 21000 and a_w.YouTube.up_bytes == 4000 and a_w.YouTube.dn_bytes == 17000
+			and a_w.CustomUp.bytes == 7000 and a_w.CustomUp.up_bytes == 5500 and a_w.CustomUp.dn_bytes == 1500
+			and d_w["192.168.1.10"].bytes == 23000 and d_w["192.168.1.10"].up_bytes == 8500 and d_w["192.168.1.10"].dn_bytes == 14500
+			and pa_w_yt["192.168.1.10"].bytes == 16000 and pa_w_yt["192.168.1.10"].up_bytes == 3000 and pa_w_yt["192.168.1.10"].dn_bytes == 13000)
+
+		-- appdel clears CustomUp from apps_up/apps_dn/dev_up/dev_dn and hist buckets
+		local del_r = appsm.appdel(2, "yes")
+		local st_after_del = load_j(as_f)
+		check("apps.appdel clears directional maps in current and historical appstats buckets",
+			del_r.success == true
+			and st_after_del.apps.CustomUp == nil and st_after_del.apps_up.CustomUp == nil and st_after_del.apps_dn.CustomUp == nil
+			and st_after_del.dev["192.168.1.10"].CustomUp == nil
+			and st_after_del.dev_up["192.168.1.10"].CustomUp == nil
+			and st_after_del.dev_dn["192.168.1.10"].CustomUp == nil
+			and st_after_del.hist[yday].apps.CustomUp == nil
+			and st_after_del.hist[yday].apps_up.CustomUp == nil
+			and st_after_del.hist[yday].apps_dn.CustomUp == nil
+			and st_after_del.hist[yday].dev["192.168.1.10"].CustomUp == nil
+			and st_after_del.hist[yday].dev_up["192.168.1.10"].CustomUp == nil
+			and st_after_del.hist[yday].dev_dn["192.168.1.10"].CustomUp == nil)
+
+		-- seed_presets migrates apps_up/apps_dn/dev_up/dev_dn on alias fold
+		local mig_f = dir .. "/appstats_mig.json"
+		local mig_db = { seq = 1, apps = { { id = 1, name = "DOUYIN", class = "video", sigs = { { proto = "tcp", dport = "", host = "x.douyin.example", dict = "" } } } } }
+		jsonm.save(mig_f, {
+			day = today,
+			apps = { DOUYIN = 500 }, apps_up = { DOUYIN = 120 }, apps_dn = { DOUYIN = 380 },
+			dev = { ["192.168.1.10"] = { DOUYIN = 500 } },
+			dev_up = { ["192.168.1.10"] = { DOUYIN = 120 } },
+			dev_dn = { ["192.168.1.10"] = { DOUYIN = 380 } },
+		})
+		appsm.setup(make_mock_deps(dir, { APPSTAT_FILE = mig_f, load_apps = function() return mig_db end, save_apps = function(d) mig_db = d; return true end }))
+		local rn = appsm.seed_presets(mig_db, true)
+		local tgt = rn["DOUYIN"]
+		local mig_st = load_j(mig_f)
+		check("apps.seed_presets migrates apps_up/apps_dn and dev_up/dev_dn alongside apps/dev",
+			tgt ~= nil and mig_st.apps_up[tgt] == 120 and mig_st.apps_dn[tgt] == 380
+			and mig_st.dev_up["192.168.1.10"][tgt] == 120 and mig_st.dev_dn["192.168.1.10"][tgt] == 380
+			and mig_st.apps_up.DOUYIN == nil and mig_st.apps_dn.DOUYIN == nil)
+
+		-- Legacy scalar-only appstats.json yields up_bytes==0, dn_bytes==0 with exact bytes
+		local leg_f = dir .. "/appstats_legacy.json"
+		jsonm.save(leg_f, {
+			day = today,
+			apps = { YouTube = 9999 },
+			dev = { ["192.168.1.50"] = { YouTube = 9999 } },
+		})
+		if jsonm.invalidate_cache then jsonm.invalidate_cache() end
+		appsm.setup(make_mock_deps(dir, {
+			APPSTAT_FILE = leg_f,
+			load_apps = function() return { seq = 1, apps = { { id = 1, name = "YouTube", class = "video", sigs = {} } } } end,
+		}))
+		local al_leg = appsm.applist()
+		local st_leg = appsm.appstats("today")
+		check("apps.applist and apps.appstats handle legacy scalar-only appstats.json safely",
+			al_leg.apps[1].bytes == 9999 and al_leg.apps[1].up_bytes == 0 and al_leg.apps[1].dn_bytes == 0
+			and st_leg.apps[1].bytes == 9999 and st_leg.apps[1].up_bytes == 0 and st_leg.apps[1].dn_bytes == 0
+			and st_leg.dev[1].bytes == 9999 and st_leg.dev[1].up_bytes == 0 and st_leg.dev[1].dn_bytes == 0
+			and st_leg.dev[1].apps[1].up_bytes == 0 and st_leg.dev[1].apps[1].dn_bytes == 0
+			and st_leg.per_app.YouTube[1].up_bytes == 0 and st_leg.per_app.YouTube[1].dn_bytes == 0)
+	end
+
+	-- 28b. devapps.record_batch + view + endpoints + reclassify_dest conservation
+	do
+		local dd = dir .. "/devapps_dir"; os.execute("mkdir -p " .. dd .. " 2>/dev/null")
+		local t1 = mk_ts(2026, 7, 15, 10, 5, 0)
+		local t2 = mk_ts(2026, 7, 15, 11, 5, 0)
+		local cur_t = t1
+		devapps.setup(make_mock_deps(dd, {
+			now_fn = function() return cur_t end,
+			ip_to_mac = function()
+				return {
+					["192.168.1.31"] = "aa:bb:cc:dd:ee:31",
+					["192.168.1.32"] = "aa:bb:cc:dd:ee:32",
+				}
+			end,
+		}))
+
+		-- Hour 10: two devices + two endpoints under "未识别" (one will be reclassified) + one under "GitHub"
+		devapps.record_batch(t1, {
+			{ ip = "192.168.1.31", app = "未识别", bytes = 10000, up = 2000, dn = 8000, host = "cdn.move.example", dst_ip = "198.51.100.11", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.31", app = "未识别", bytes = 5000, up = 1000, dn = 4000, host = "stay.other.example", dst_ip = "198.51.100.12", mode = "direct", outbound = "direct" },
+			{ ip = "192.168.1.31", app = "GitHub", bytes = 8000, up = 6000, dn = 2000, host = "api.github.com", dst_ip = "140.82.113.5", mode = "proxy", outbound = "Proxy" },
+			{ ip = "192.168.1.32", app = "GitHub", bytes = 4000, up = 500, dn = 3500, host = "api.github.com", dst_ip = "140.82.113.5", mode = "proxy", outbound = "Proxy" },
+		})
+		-- Hour 11: more traffic on 192.168.1.31 for "未识别" so shift_hours spans 2 hours
+		cur_t = t2
+		devapps.record_batch(t2, {
+			{ ip = "192.168.1.31", app = "未识别", bytes = 5000, up = 2500, dn = 2500, host = "stay.other.example", dst_ip = "198.51.100.12", mode = "direct", outbound = "direct" },
+		})
+
+		-- Verify devapps.view reports directional totals on top-level, apps[], and hours[]
+		local vw = devapps.view("192.168.1.31", "", "today", t2 + 10)
+		local vw_a = by_key(vw.apps, "name")
+		local vw_h = by_key(vw.hours, "hour")
+		local h10_a = by_key(vw_h["10"].apps, "name")
+		local h11_a = by_key(vw_h["11"].apps, "name")
+		check("devapps.view reports accurate up_bytes/dn_bytes on top-level, apps, and hourly breakdowns",
+			vw.total_bytes == 28000 and vw.total_up_bytes == 11500 and vw.total_dn_bytes == 16500
+			and vw_a["未识别"].bytes == 20000 and vw_a["未识别"].up_bytes == 5500 and vw_a["未识别"].dn_bytes == 14500
+			and vw_a.GitHub.bytes == 8000 and vw_a.GitHub.up_bytes == 6000 and vw_a.GitHub.dn_bytes == 2000
+			and vw_h["10"].total_bytes == 23000 and vw_h["10"].total_up_bytes == 9000 and vw_h["10"].total_dn_bytes == 14000
+			and h10_a["未识别"].up_bytes == 3000 and h10_a["未识别"].dn_bytes == 12000
+			and h10_a.GitHub.up_bytes == 6000 and h10_a.GitHub.dn_bytes == 2000
+			and vw_h["11"].total_bytes == 5000 and vw_h["11"].total_up_bytes == 2500 and vw_h["11"].total_dn_bytes == 2500
+			and h11_a["未识别"].up_bytes == 2500 and h11_a["未识别"].dn_bytes == 2500)
+
+		-- Verify devapps.endpoints (global and single-device) reports directional totals on top-level, endpoints[], and devices[]
+		local ep_g = devapps.endpoints("GitHub", "", "", t2 + 10, {})
+		local ep_g_devs = by_key(ep_g.devices, "ip")
+		local ep_d = devapps.endpoints("GitHub", "192.168.1.31", "", t2 + 10, {})
+		check("devapps.endpoints aggregates up_bytes/dn_bytes across global endpoints, devices, and single-device view",
+			ep_g.total_bytes == 12000 and ep_g.up_bytes == 6500 and ep_g.dn_bytes == 5500
+			and #ep_g.endpoints == 1 and ep_g.endpoints[1].up_bytes == 6500 and ep_g.endpoints[1].dn_bytes == 5500
+			and ep_g_devs["192.168.1.31"].up_bytes == 6000 and ep_g_devs["192.168.1.31"].dn_bytes == 2000
+			and ep_g_devs["192.168.1.32"].up_bytes == 500 and ep_g_devs["192.168.1.32"].dn_bytes == 3500
+			and ep_d.total_bytes == 8000 and ep_d.up_bytes == 6000 and ep_d.dn_bytes == 2000
+			and ep_d.endpoints[1].up_bytes == 6000 and ep_d.endpoints[1].dn_bytes == 2000)
+
+		-- Verify reclassify_dest conserves bytes, up_bytes, dn_bytes across dests, apps, and multi-hour buckets
+		local rc = devapps.reclassify_dest("MovedApp", "cdn.move.example", "")
+		local vw_after = devapps.view("192.168.1.31", "", "today", t2 + 20)
+		local vwa = by_key(vw_after.apps, "name")
+		local vwh = by_key(vw_after.hours, "hour")
+		local sum_h_b, sum_h_u, sum_h_d = 0, 0, 0
+		for _, hr in ipairs(vw_after.hours) do
+			sum_h_b = sum_h_b + hr.total_bytes
+			sum_h_u = sum_h_u + hr.total_up_bytes
+			sum_h_d = sum_h_d + hr.total_dn_bytes
+		end
+		local ep_m = devapps.endpoints("MovedApp", "192.168.1.31", "", t2 + 20, {})
+		local ep_u = devapps.endpoints("未识别", "192.168.1.31", "", t2 + 20, {})
+		check("devapps.reclassify_dest conserves bytes, up_bytes and dn_bytes across dests, apps and hours",
+			rc.moved == 1 and rc.bytes == 10000 and rc.up_bytes == 2000 and rc.dn_bytes == 8000
+			and rc.by_src["未识别"] == 10000 and rc.by_src_up["未识别"] == 2000 and rc.by_src_dn["未识别"] == 8000
+			and ep_m.total_bytes == 10000 and ep_m.up_bytes == 2000 and ep_m.dn_bytes == 8000
+			and ep_u.total_bytes == 10000 and ep_u.up_bytes == 3500 and ep_u.dn_bytes == 6500
+			and vwa.MovedApp.bytes == 10000 and vwa.MovedApp.up_bytes == 2000 and vwa.MovedApp.dn_bytes == 8000
+			and vwa["未识别"].bytes == 10000 and vwa["未识别"].up_bytes == 3500 and vwa["未识别"].dn_bytes == 6500
+			and vw_after.total_bytes == 28000 and vw_after.total_up_bytes == 11500 and vw_after.total_dn_bytes == 16500
+			and sum_h_b == 28000 and sum_h_u == 11500 and sum_h_d == 16500
+			and vwh["10"].total_up_bytes == 9000 and vwh["10"].total_dn_bytes == 14000
+			and vwh["11"].total_up_bytes == 2500 and vwh["11"].total_dn_bytes == 2500)
+
+		-- Legacy record_batch without up/dn omits u/d keys for JSON compactness and reports 0 cleanly
+		local dd_leg = dir .. "/devapps_leg"; os.execute("mkdir -p " .. dd_leg .. " 2>/dev/null")
+		devapps.setup(make_mock_deps(dd_leg, {
+			now_fn = function() return t1 end,
+			ip_to_mac = function() return { ["192.168.1.40"] = "aa:bb:cc:dd:ee:40" } end,
+		}))
+		devapps.record_batch(t1, {
+			{ ip = "192.168.1.40", app = "LegacyApp", bytes = 7000, host = "old.example.com", dst_ip = "203.0.113.40", mode = "direct", outbound = "direct" },
+		})
+		local raw_doc = load_j(dd_leg .. "/zora-devapps.json")
+		local raw_dest = load_j(dd_leg .. "/zora-app-dests.json")
+		local leg_day = os.date("%Y-%m-%d", t1)
+		local leg_arow = raw_doc.days[leg_day]["aa:bb:cc:dd:ee:40"].apps.LegacyApp
+		local leg_eprec = raw_dest.devs["192.168.1.40"].LegacyApp["old.example.com"]
+		local vw_leg = devapps.view("192.168.1.40", "", "today", t1 + 5)
+		local ep_leg = devapps.endpoints("LegacyApp", "192.168.1.40", "", t1 + 5, {})
+		check("devapps keeps JSON compact when up/dn are absent and reports 0 cleanly",
+			leg_arow.u == nil and leg_arow.d == nil and leg_eprec.u == nil and leg_eprec.dn == nil
+			and vw_leg.total_bytes == 7000 and vw_leg.total_up_bytes == 0 and vw_leg.total_dn_bytes == 0
+			and vw_leg.apps[1].up_bytes == 0 and vw_leg.apps[1].dn_bytes == 0
+			and ep_leg.total_bytes == 7000 and ep_leg.up_bytes == 0 and ep_leg.dn_bytes == 0
+			and ep_leg.endpoints[1].up_bytes == 0 and ep_leg.endpoints[1].dn_bytes == 0)
+	end
 end)
 
 print(string.format("\n%d passed, %d failed", pass, fail))
