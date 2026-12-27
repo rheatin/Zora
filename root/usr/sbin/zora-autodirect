@@ -204,8 +204,24 @@ refresh_groups() { api "$API/api/v1/groups" > "$WORK/groups.json"; }
 # never names groups it does not own: whatever was selected before a write
 # must still be selected after the reload, or we roll back.
 snapshot_selections() { # $1=output file
+	# Only selector (manual-choice) groups are compared by selection:
+	# automatic policies (score/urltest/min_moving_avg/...) re-pick members
+	# on their own as latency probes land, so their selection drifting
+	# during a patrol is normal and must not trigger a rollback. Those
+	# groups contribute only their existence. Members are recorded by
+	# NAME (resolved via /nodes + group ids), not member_id, so an id
+	# remint across honk reload cannot fake a drift either.
 	refresh_groups || return 1
-	jq -r 'sort_by(.name)[] | "\(.name)\t\(.selection.tcp_member_id // "-")\t\(.selection.udp_member_id // "-")"' \
+	api "$API/api/v1/nodes" > "$WORK/nodes.json" 2>/dev/null || echo '{"nodes":[]}' > "$WORK/nodes.json"
+	jq -r --slurpfile nd "$WORK/nodes.json" '
+		([($nd[0].nodes // [])[] | {(.id): .name}] | add // {}) as $nodes
+		| ([.[] | {(.id): .name}] | add // {}) as $groups
+		| sort_by(.name)[]
+		| if (.policy.kind // "") == "selector" then
+			"\(.name)\t\($nodes[.selection.tcp_member_id] // $groups[.selection.tcp_member_id] // .selection.tcp_member_id // "-")\t\($nodes[.selection.udp_member_id] // $groups[.selection.udp_member_id] // .selection.udp_member_id // "-")"
+		  else
+			"\(.name)\t-\t-"
+		  end' \
 		"$WORK/groups.json" > "$1" 2>/dev/null && [ -s "$1" ]
 }
 
@@ -218,11 +234,13 @@ guard_or_abort() {
 	local now="$WORK/sel-now.txt"
 	if ! snapshot_selections "$now"; then
 		log "ERROR cannot snapshot group selections at $1"
+		record_result failed "cannot snapshot group selections at $1 (rolled back)" 0 0 0
 		restore_source; exit 4
 	fi
 	if ! cmp -s "$WORK/sel-before.txt" "$now"; then
 		log "ERROR group selections drifted at $1 — rolling back:"
 		diff "$WORK/sel-before.txt" "$now" 2>/dev/null | head -20 | while IFS= read -r l; do log "  drift: $l"; done
+		record_result failed "group selections drifted at $1 — rolled back" 0 0 0
 		restore_source; exit 4
 	fi
 }
@@ -367,6 +385,31 @@ excluded() {
 	return 1
 }
 
+# One-time migration of the exclusion list that used to be hardcoded in
+# build_exclusions(). The list below is only a seed: on the first run
+# after upgrade it is merged into autodirect.json "exclude" (visible and
+# editable in the settings page) and "exclude_migrated":true is stamped,
+# after which the config is authoritative — deleting an entry there
+# sticks and the seed never comes back. Without this, domains that were
+# silently excluded for months (own infrastructure, captcha/AI-relay
+# endpoints whose direct reachability is misleading) would become
+# patrol candidates on the first night after upgrading.
+LEGACY_EXCLUDE_SEED="ofchar.online hcaptcha.com awswaf.com gateway996.com
+venice.ai kilo.ai idsequoia.ai panxo.ai panxo-sys.com panxostack.com
+qoder.sh zenmux.ai 209422.xyz shayuapi.com lziapi.com zuidapic.com
+lbapiby.com"
+migrate_exclusions() {
+	[ -f "$CFG" ] || return 0
+	jq -e '.exclude_migrated == true' "$CFG" >/dev/null 2>&1 && return 0
+	local seed_json
+	seed_json=$(printf '%s' "$LEGACY_EXCLUDE_SEED" | tr ' \n' '\n\n' | grep . | jq -R . | jq -sc .)
+	jq --argjson seed "$seed_json" \
+		'.exclude = (((.exclude // []) + $seed) | unique) | .exclude_migrated = true' \
+		"$CFG" > "$WORK/cfg-migrated.json" 2>/dev/null \
+		&& mv "$WORK/cfg-migrated.json" "$CFG" \
+		&& log "INFO migrated legacy exclusion seed into $CFG exclude (edit in settings; one-time)"
+}
+
 build_exclusions() {
 	EXCL_SUFFIXES="lan local home.arpa"
 	local x
@@ -485,7 +528,13 @@ collect_candidates() {
 # ---- run result / failure visibility ---------------------------------------
 # last_run in the state file drives the UI red dot and summary; consecutive
 # failures (>=2) also fire the existing notify channels via zora.core.
+RESULT_RECORDED=0
 record_result() { # $1=status ok|no_candidates|failed  $2=error  $3=added $4=dropped $5=tested
+	# One run, one record: the first terminal result wins so layered
+	# failure paths (apply_block -> caller -> trap) cannot double-count
+	# consecutive_failures.
+	[ "$RESULT_RECORDED" = "1" ] && return 0
+	RESULT_RECORDED=1
 	local st=$1 err=$2
 	[ -f "$STATE" ] || echo '{"members":{},"rejected":{}}' > "$STATE"
 	jq -e . "$STATE" >/dev/null 2>&1 || echo '{"members":{},"rejected":{}}' > "$STATE"
@@ -580,7 +629,7 @@ note_added() {
 run_batch() {
 	load_cfg
 	enabled || { log "INFO disabled in $CFG, skipping"; return 0; }
-	load_secret || { log "ERROR no honk secret at $SECRET_FILE"; return 1; }
+	load_secret || { fail_run "no honk secret at $SECRET_FILE"; return 1; }
 	acquire_lock || { log "INFO another run holds the lock, skipping"; return 0; }
 
 	state_init
@@ -631,10 +680,11 @@ run_batch() {
 	done < "$WORK/block.txt"
 	if [ -s "$WORK/drops.txt" ]; then
 		block_minus "$WORK/drops.txt" "$WORK/block-new.txt"
-		apply_block "$WORK/block-new.txt" || { log "ERROR applying member drops"; restore_source; return 1; }
+		apply_block "$WORK/block-new.txt" || { fail_run "applying member drops failed (rolled back)"; restore_source; return 1; }
 		log "INFO dropped $removed member(s) in one write"
 	fi
 
+	migrate_exclusions
 	build_exclusions
 	collect_candidates
 	local tested=0 suspects=0 added=0 deferred=0
@@ -692,7 +742,7 @@ run_batch() {
 		log "INFO batch: adding $batchn candidates in one write, then probing"
 		cut -f7 "$WORK/batch.tsv" | sed 's/^/    /; s/$/ -> '"$GROUP"'/' > "$WORK/batch-lines.txt"
 		cat "$WORK/block.txt" "$WORK/batch-lines.txt" > "$WORK/block-new.txt"
-		apply_block "$WORK/block-new.txt" || { log "ERROR batch add failed"; restore_source; return 1; }
+		apply_block "$WORK/block-new.txt" || { fail_run "batch add failed (rolled back)"; restore_source; return 1; }
 		sleep 1
 		: > "$WORK/pass2.tsv"; : > "$WORK/batch-fail.txt"; : > "$WORK/pass-mrules.txt"
 		while IFS='	' read -r kind val rule origin cls n mrule; do
@@ -726,7 +776,7 @@ run_batch() {
 			grep -vxF -f "$WORK/pass-mrules.txt" "$WORK/bf.txt" > "$WORK/bf-keep.txt" || true
 			if [ -s "$WORK/bf-keep.txt" ]; then
 				block_minus "$WORK/bf-keep.txt" "$WORK/block-new.txt"
-				apply_block "$WORK/block-new.txt" || { log "ERROR batch cleanup failed"; restore_source; return 1; }
+				apply_block "$WORK/block-new.txt" || { fail_run "batch cleanup failed (rolled back)"; restore_source; return 1; }
 				log "INFO batch: removed $failed failure(s) in one write"
 			fi
 		fi
@@ -746,7 +796,7 @@ run_batch() {
 
 do_migrate() {
 	load_cfg
-	load_secret || { log "ERROR no honk secret at $SECRET_FILE"; return 1; }
+	load_secret || { fail_run "no honk secret at $SECRET_FILE"; return 1; }
 	acquire_lock || { log "INFO another run holds the lock, skipping"; return 0; }
 
 	state_init
@@ -819,6 +869,7 @@ case "$1" in
 	dry)
 		load_cfg; load_secret || { echo "no honk secret"; exit 1; }
 		get_source "$WORK/src-cur.txt" || { echo "cannot read source"; exit 1; }
+		migrate_exclusions
 		build_exclusions
 		collect_candidates
 		echo "candidates ($(grep -c . "$WORK/candidates.tsv")):"
