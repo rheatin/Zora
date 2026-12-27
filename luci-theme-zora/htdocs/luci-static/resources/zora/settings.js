@@ -68,7 +68,7 @@ function numField(label, id, val, min, max, opts) {
 }
 function toggleRow(title, desc, rightHtml, opts) {
 	var o = opts || {};
-	return '<div class="switch-row"><div class="switch-info">' +
+	return '<div class="switch-row"' + (o.rowAttrs ? ' ' + o.rowAttrs : '') + '><div class="switch-info">' +
 		'<span class="switch-title">' + (o.rawTitle ? title : esc(title)) + '</span>' +
 		'<span class="switch-desc' + (o.descCls ? ' ' + o.descCls : '') + '"' + (o.descAttrs || '') + '>' + (o.rawDesc ? desc : esc(desc)) + '</span>' +
 		'</div>' + rightHtml + '</div>';
@@ -690,11 +690,24 @@ return baseclass.extend({
 		this.updateDirtyBar();
 	},
 
+	paintPreservingScroll: function(silent, paintFn) {
+		if (!silent) {
+			paintFn();
+			return;
+		}
+		var prevScroll = window.scrollY || document.documentElement.scrollTop || 0;
+		paintFn();
+		window.scrollTo(0, prevScroll);
+		if (window.requestAnimationFrame) {
+			window.requestAnimationFrame(function() { window.scrollTo(0, prevScroll); });
+		}
+	},
+
 	renderSection: function(sec, silent) {
 		var name = SECTION_RENDERERS[sec];
 		if (!name || typeof this[name] !== 'function') return;
 		this.clearDirtyState();
-		if (this.bodyEl) this.bodyEl.innerHTML = zui.skeletonSettingsGridHtml();
+		if (!silent && this.bodyEl) this.bodyEl.innerHTML = zui.skeletonSettingsGridHtml();
 		this[name](silent);
 	},
 
@@ -736,7 +749,8 @@ return baseclass.extend({
 			);
 			return;
 		}
-		if (this.section && this.section !== sec) {
+		var changed = !!(this.section && this.section !== sec);
+		if (changed) {
 			this.clearDirtyState();
 		}
 		if (this.section === 'system' && sec !== 'system' && this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = null; }
@@ -756,6 +770,7 @@ return baseclass.extend({
 		}
 		if (!silent && this.opts.onSectionChange) this.opts.onSectionChange(sec);
 		this.renderSection(sec, silent);
+		if (!silent && changed) window.scrollTo(0, 0);
 		if (this.bodyEl) triggerTransientAnim(this.bodyEl, 'zora-sec-enter', ['zora-sec-enter'], 260);
 	},
 
@@ -1052,7 +1067,7 @@ return baseclass.extend({
 				knownRes: res[6] || {}, adguard: res[7] || {}
 			};
 			self.cache.devices = self.guardData.devices;
-			self.paintGuard();
+			self.paintPreservingScroll(silent, function() { self.paintGuard(); });
 		});
 	},
 
@@ -1178,24 +1193,25 @@ return baseclass.extend({
 					'<div class="zora-day-seg" id="zora-g-sch-days" role="group" aria-label="' + esc(L('生效星期', 'Active days')) + '">' + [1, 2, 3, 4, 5, 6, 0].map(function(d) {
 						return '<button type="button" class="zora-day-btn is-on" data-day="' + d + '" aria-pressed="true">' + esc(L('周' + dayZh[d], dayEn[d])) + '</button>';
 					}).join('') + '</div>' +
-					actBtn('+ ' + L('添加策略', 'Add Profile'), 'btn-tactile is-primary', { id: 'zora-g-sch-add' }) +
+					'<div class="zora-sch-actions">' +
+						'<button type="button" class="btn-ghost" id="zora-g-sch-cancel" hidden>' + esc(L('取消', 'Cancel')) + '</button>' +
+						'<button type="button" class="btn-tactile is-primary" id="zora-g-sch-add">' + esc(L('+ 添加策略', '+ Add Schedule')) + '</button>' +
+					'</div>' +
 				'</div>' +
 			'</div><div class="zora-divider"></div>' +
 			'<div><div class="zora-field-label">' + esc(L('已创建策略', 'Saved Profiles')) + ' (' + scheds.length + ')</div><div class="zora-list-stack" style="margin-top:8px;">' +
 				(scheds.length ? scheds.map(function(r) {
 					var dTxt = asArr(r.days).map(function(d) { return L('周' + (dayZh[d] || d), dayEn[d] || String(d)); }).join(' ');
 					var titleTxt = zrpc.stripEmoji(r.name) || (r.start + '–' + r.stop);
-					var bCls = r.active ? 'is-danger' : (r.enabled ? 'is-ok' : '');
-					var bTxt = r.active ? L('生效中', 'Active') : (r.enabled ? L('已启用', 'Enabled') : L('已暂停', 'Paused'));
 					var bg = asArr(r.bound_groups).filter(Boolean);
 					var boundH = bg.length ? dom.badge(L('已绑定: ', 'Bound: ') + bg.join(', ')) : '<span class="zora-muted-note">' + esc(L('未绑定分组', 'Unbound')) + '</span>';
 					return toggleRow(
-						esc(titleTxt) + (r.mac ? ' ' + dom.badge(r.mac, 'mono') : '') + ' ' + dom.badge(bTxt, bCls),
+						esc(titleTxt) + (r.mac ? ' ' + dom.badge(r.mac, 'mono') : '') + (r.active ? ' ' + dom.badge(L('生效中', 'Active'), 'is-danger') : ''),
 						'<span class="mono">' + esc(dTxt) + ' · ' + esc(r.start) + '–' + esc(r.stop) + '</span> ' + boundH,
 						'<div class="zora-btn-row">' +
-							actBtn(r.enabled ? L('暂停', 'Pause') : L('启用', 'Enable'), 'btn-ghost', { 'data-tog-sch': r.id, 'data-sch-en': r.enabled ? '0' : '1' }) +
+							actBtn(L('编辑', 'Edit'), 'btn-ghost', { 'data-edit-sch': r.id }) +
 							actBtn(L('删除', 'Delete'), 'btn-ghost is-danger-txt', { 'data-del-sch': r.id }) + '</div>',
-						{ rawTitle: true, rawDesc: true }
+						{ rawTitle: true, rawDesc: true, rowAttrs: 'data-sch-row="' + esc(r.id) + '"' }
 					);
 				}).join('') : '<div class="zora-muted-note">' + esc(L('暂无定时断网策略', 'No block schedules yet')) + '</div>') + '</div></div>';
 
@@ -1209,7 +1225,7 @@ return baseclass.extend({
 				secCard(L('定时断网策略', 'Block Schedules'), L('创建可复用的定时断网时间段，在仪表盘「宵禁」卡片中为各分组按需多选绑定', 'Create reusable cutoff time windows, then multi-select them per group in Dashboard → Curfew'), schedBody) +
 			'</div></div>';
 
-		this.bindGuardEvents(ips, domains);
+		this.bindGuardEvents(ips, domains, scheds);
 	},
 
 	renderDomainChipsHtml: function(domains, query, disabled) {
@@ -1256,8 +1272,8 @@ return baseclass.extend({
 		}).join('');
 	},
 
-	bindGuardEvents: function(ips, domains) {
-		var self = this, curIps = ips || [], curDomains = domains || [];
+	bindGuardEvents: function(ips, domains, scheds) {
+		var self = this, curIps = ips || [], curDomains = domains || [], curScheds = scheds || (this.guardData && this.guardData.scheds) || [];
 		zui.bindTimeTrack(this.bodyEl);
 		bindSwitch(gEl('zora-g-auto-sw'), function(next) { return zrpc.callAutoSet(next ? '1' : '0'); }, function(next) {
 			if (self.guardData && self.guardData.auto) self.guardData.auto.enabled = next;
@@ -1268,23 +1284,23 @@ return baseclass.extend({
 			runBtn(btn, function() {
 				return zrpc.callAutoSet(gEl('zora-g-auto-sw').getAttribute('aria-checked') === 'true' ? '1' : '0', gVal('zora-g-thr'), gVal('zora-g-win'), gVal('zora-g-ttl'),
 					gEl('zora-g-ssh-pw').checked ? '1' : '0', gEl('zora-g-ssh-usr').checked ? '1' : '0', gEl('zora-g-web').checked ? '1' : '0');
-			}, function() { btn.classList.remove('is-dirty'); self.updateDirtyBar(); toast(L('登录防护配置已保存', 'Login guard policy saved'), 'ok'); self.renderGuard(); }, L('保存失败', 'Save failed'), true);
+			}, function() { btn.classList.remove('is-dirty'); self.updateDirtyBar(); toast(L('登录防护配置已保存', 'Login guard policy saved'), 'ok'); self.renderGuard(true); }, L('保存失败', 'Save failed'), true);
 		});
 		onClick('zora-g-scan', function(btn) {
 			runBtn(btn, function() { return zrpc.callScan(); }, function(res) {
 				var banned = (res && res.banned) || [];
 				toast(banned.length ? L('新封禁 ' + banned.length + ' 个地址: ' + banned.join(', '), 'Banned ' + banned.length + ' IP(s): ' + banned.join(', ')) : L('日志扫描完成，未发现新攻击源', 'Log scan complete, no new attackers found'), 'ok');
-				self.renderGuard();
+				self.renderGuard(true);
 			}, L('扫描失败', 'Scan failed'), true);
 		});
 		onClick('zora-g-proxy-add', function(btn) {
 			var ip = gTrim('zora-g-proxy-ip'); if (!ip) return;
-			runBtn(btn, function() { return zrpc.callProxyAdd(ip); }, function() { toast(L('已添加信任代理 ' + ip, 'Added trusted proxy ' + ip), 'ok'); self.renderGuard(); }, L('添加失败', 'Add failed'), true);
+			runBtn(btn, function() { return zrpc.callProxyAdd(ip); }, function() { toast(L('已添加信任代理 ' + ip, 'Added trusted proxy ' + ip), 'ok'); self.renderGuard(true); }, L('添加失败', 'Add failed'), true);
 		});
 		this.bodyEl.querySelectorAll('[data-del-proxy]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
 				var ip = btn.getAttribute('data-del-proxy');
-				zrpc.callProxyDel(ip).then(function() { toast(L('已移除代理 ' + ip, 'Removed proxy ' + ip), 'ok'); self.renderGuard(); })
+				zrpc.callProxyDel(ip).then(function() { toast(L('已移除代理 ' + ip, 'Removed proxy ' + ip), 'ok'); self.renderGuard(true); })
 					.catch(function(e) { toast(e.message || L('移除失败', 'Remove failed'), 'danger'); });
 			});
 		});
@@ -1292,12 +1308,12 @@ return baseclass.extend({
 		onClick('zora-g-ip-add', function(btn) {
 			var ip = gTrim('zora-g-ip-val'), note = gTrim('zora-g-ip-note'), ttl = gVal('zora-g-ip-ttl') || '0';
 			if (!ip) return;
-			runBtn(btn, function() { return zrpc.callIpAdd(ip, note, 'manual', '', '', ttl); }, function() { toast(L('已封禁 ' + ip, 'Blocked ' + ip), 'ok'); self.renderGuard(); }, L('封禁失败', 'Block failed'), true);
+			runBtn(btn, function() { return zrpc.callIpAdd(ip, note, 'manual', '', '', ttl); }, function() { toast(L('已封禁 ' + ip, 'Blocked ' + ip), 'ok'); self.renderGuard(true); }, L('封禁失败', 'Block failed'), true);
 		});
 		onClick('zora-g-ip-flush', function(btn) {
 			zConfirm(L('确认清空全部已封禁 IP？', 'Flush all blocked IPs?'), { title: L('清空封禁列表', 'Flush Blocklist'), confirmText: L('确认清空', 'Flush All'), danger: true }).then(function(ok) {
 				if (!ok) return;
-				runBtn(btn, function() { return zrpc.callIpFlush('yes'); }, function() { toast(L('已清空 IP 封禁列表', 'IP blocklist flushed'), 'warn'); self.renderGuard(); }, L('清空失败', 'Flush failed'), true);
+				runBtn(btn, function() { return zrpc.callIpFlush('yes'); }, function() { toast(L('已清空 IP 封禁列表', 'IP blocklist flushed'), 'warn'); self.renderGuard(true); }, L('清空失败', 'Flush failed'), true);
 			});
 		});
 
@@ -1307,7 +1323,7 @@ return baseclass.extend({
 			ipListBox.querySelectorAll('[data-del-ip]').forEach(function(btn) {
 				btn.addEventListener('click', function() {
 					var ip = btn.getAttribute('data-del-ip');
-					runBtn(btn, function() { return zrpc.callIpDel(ip); }, function() { toast(L('已解封 ' + ip, 'Unblocked ' + ip), 'ok'); self.renderGuard(); }, L('解封失败', 'Unblock failed'), true);
+					runBtn(btn, function() { return zrpc.callIpDel(ip); }, function() { toast(L('已解封 ' + ip, 'Unblocked ' + ip), 'ok'); self.renderGuard(true); }, L('解封失败', 'Unblock failed'), true);
 				});
 			});
 		};
@@ -1345,7 +1361,7 @@ return baseclass.extend({
 				var secs = btn.getAttribute('data-dom-pause') || '0';
 				runBtn(btn, function() { return zrpc.callDomainPause(secs); }, function() {
 					toast(Number(secs) > 0 ? L('DNS 拦截已临时暂停，到期将自动恢复', 'DNS blocking snoozed; will auto-resume') : L('DNS 拦截已恢复', 'DNS blocking resumed'), 'ok');
-					self.renderGuard();
+					self.renderGuard(true);
 				}, L('操作失败', 'Action failed'), true);
 			});
 		});
@@ -1353,7 +1369,7 @@ return baseclass.extend({
 		onClick('zora-g-dom-add', function(btn) {
 			if (btn.disabled) return;
 			var d = gTrim('zora-g-dom-val'); if (!d) return;
-			runBtn(btn, function() { return zrpc.callDomainAdd(d); }, function() { toast(L('已添加拦截域名 ' + d, 'Blocked domain ' + d), 'ok'); self.renderGuard(); }, L('添加失败', 'Add failed'), true);
+			runBtn(btn, function() { return zrpc.callDomainAdd(d); }, function() { toast(L('已添加拦截域名 ' + d, 'Blocked domain ' + d), 'ok'); self.renderGuard(true); }, L('添加失败', 'Add failed'), true);
 		});
 
 		var domListBox = gEl('zora-g-dom-list'), domFilter = gEl('zora-g-dom-filter');
@@ -1361,7 +1377,7 @@ return baseclass.extend({
 			var btn = ev.target && ev.target.closest ? ev.target.closest('[data-del-dom]') : null;
 			if (!btn || btn.disabled) return;
 			var d = btn.getAttribute('data-del-dom');
-			runBtn(btn, function() { return zrpc.callDomainDel(d); }, function() { toast(L('已移除域名 ' + d, 'Removed domain ' + d), 'ok'); self.renderGuard(); }, L('删除失败', 'Delete failed'), true);
+			runBtn(btn, function() { return zrpc.callDomainDel(d); }, function() { toast(L('已移除域名 ' + d, 'Removed domain ' + d), 'ok'); self.renderGuard(true); }, L('删除失败', 'Delete failed'), true);
 		});
 		if (domFilter && domListBox) domFilter.addEventListener('input', function() {
 			var q = domFilter.value || ''; self.guardDomQuery = q;
@@ -1385,7 +1401,7 @@ return baseclass.extend({
 			if (!domAllowAdd || domAllowAdd.disabled || (domAllowVal && domAllowVal.disabled)) return;
 			var d = (domAllowVal && domAllowVal.value || '').trim(); if (!d) return;
 			domAllowAdd.disabled = true;
-			zrpc.callDomainAllow(d, '').then(function() { toast(zi18n.t('dom.toast_allowed', { domain: d }), 'ok'); self.renderGuard(); })
+			zrpc.callDomainAllow(d, '').then(function() { toast(zi18n.t('dom.toast_allowed', { domain: d }), 'ok'); self.renderGuard(true); })
 				.catch(function(e) { domAllowAdd.disabled = false; toast(zi18n.t('dom.toast_allow_failed', { msg: (e && e.message) || '' }), 'danger'); });
 		};
 		if (domAllowAdd) domAllowAdd.addEventListener('click', submitDomAllow);
@@ -1395,54 +1411,117 @@ return baseclass.extend({
 			var btn = ev.target && ev.target.closest ? ev.target.closest('[data-del-dom-allow]') : null;
 			if (!btn || btn.disabled) return;
 			var d = btn.getAttribute('data-del-dom-allow'); btn.disabled = true;
-			zrpc.callDomainAllowDel(d).then(function() { toast(zi18n.t('dom.toast_allow_removed', { domain: d }), 'ok'); self.renderGuard(); })
+			zrpc.callDomainAllowDel(d).then(function() { toast(zi18n.t('dom.toast_allow_removed', { domain: d }), 'ok'); self.renderGuard(true); })
 				.catch(function(e) { btn.disabled = false; toast(zi18n.t('dom.toast_allow_del_failed', { msg: (e && e.message) || '' }), 'danger'); });
 		});
 
 		this.bodyEl.querySelectorAll('#zora-g-sch-days [data-day]').forEach(function(btn) {
 			btn.addEventListener('click', function() { var next = !btn.classList.contains('is-on'); btn.classList.toggle('is-on', next); btn.setAttribute('aria-pressed', next ? 'true' : 'false'); });
 		});
-		var schAdd = gEl('zora-g-sch-add'), schName = gEl('zora-g-sch-name');
+		var editingSchedId = null, schedMap = {};
+		curScheds.forEach(function(r) { if (r && r.id != null) schedMap[String(r.id)] = r; });
+		var schAdd = gEl('zora-g-sch-add'), schCancel = gEl('zora-g-sch-cancel'), schName = gEl('zora-g-sch-name');
+		var schStart = gEl('zora-g-sch-start'), schStop = gEl('zora-g-sch-stop');
+		var setSchedEditMode = function(rule) {
+			if (rule) {
+				editingSchedId = String(rule.id);
+				if (schName) schName.value = zrpc.stripEmoji(rule.name) || rule.name || '';
+				if (schStart) schStart.value = rule.start || '23:00';
+				if (schStop) schStop.value = rule.stop || '07:00';
+				if (schStart) { schStart.dispatchEvent(new Event('blur')); schStart.dispatchEvent(new Event('change', { bubbles: true })); }
+				if (schStop) { schStop.dispatchEvent(new Event('blur')); schStop.dispatchEvent(new Event('change', { bubbles: true })); }
+				var daySet = {};
+				var rawDays = Array.isArray(rule.days) ? rule.days : String(rule.days || '').split(',');
+				rawDays.forEach(function(d) { var s = String(d).trim(); if (s !== '') daySet[s] = true; });
+				self.bodyEl.querySelectorAll('#zora-g-sch-days [data-day]').forEach(function(b) {
+					var on = !!daySet[String(b.getAttribute('data-day'))];
+					b.classList.toggle('is-on', on);
+					b.setAttribute('aria-pressed', on ? 'true' : 'false');
+				});
+				if (schAdd) schAdd.textContent = L('保存修改', 'Save Changes');
+				if (schCancel) schCancel.hidden = false;
+				self.bodyEl.querySelectorAll('[data-sch-row]').forEach(function(row) {
+					row.classList.toggle('is-editing', row.getAttribute('data-sch-row') === editingSchedId);
+				});
+				if (schName) {
+					try { schName.focus({ preventScroll: true }); } catch (e) { try { schName.focus(); } catch (e2) {} }
+				}
+			} else {
+				editingSchedId = null;
+				if (schName) schName.value = '';
+				if (schStart) schStart.value = '23:00';
+				if (schStop) schStop.value = '07:00';
+				if (schStart) { schStart.dispatchEvent(new Event('blur')); schStart.dispatchEvent(new Event('change', { bubbles: true })); }
+				if (schStop) { schStop.dispatchEvent(new Event('blur')); schStop.dispatchEvent(new Event('change', { bubbles: true })); }
+				self.bodyEl.querySelectorAll('#zora-g-sch-days [data-day]').forEach(function(b) {
+					b.classList.add('is-on');
+					b.setAttribute('aria-pressed', 'true');
+				});
+				if (schAdd) schAdd.textContent = L('+ 添加策略', '+ Add Schedule');
+				if (schCancel) schCancel.hidden = true;
+				self.bodyEl.querySelectorAll('[data-sch-row]').forEach(function(row) {
+					row.classList.remove('is-editing');
+				});
+			}
+		};
 		var submitSched = function() {
 			if (!schAdd) return;
 			var name = (schName && schName.value || '').trim(), st = gVal('zora-g-sch-start'), sp = gVal('zora-g-sch-stop'), days = [];
 			self.bodyEl.querySelectorAll('#zora-g-sch-days [data-day].is-on').forEach(function(b) { days.push(b.getAttribute('data-day')); });
 			if (!days.length) { toast(L('请至少选择一天', 'Select at least one day'), 'warn'); return; }
 			if (!st || !sp || st === sp) { toast(L('请设置不同的起止时间', 'Start and end time must differ'), 'warn'); return; }
-			runBtn(schAdd, function() { return zrpc.callSchedAdd('', days.join(','), st, sp, name); }, function() { toast(L('已添加定时断网策略', 'Block schedule added'), 'ok'); self.renderGuard(); }, L('添加失败', 'Add failed'), true);
+			var editId = editingSchedId;
+			if (editId) {
+				runBtn(schAdd, function() { return zrpc.callSchedSet(editId, days.join(','), st, sp, name); }, function() {
+					editingSchedId = null;
+					toast(L('策略已更新', 'Schedule updated'), 'ok');
+					self.renderGuard(true);
+				}, L('更新失败', 'Update failed'), true);
+			} else {
+				runBtn(schAdd, function() { return zrpc.callSchedAdd('', days.join(','), st, sp, name); }, function() {
+					toast(L('策略已添加', 'Schedule added'), 'ok');
+					self.renderGuard(true);
+				}, L('添加失败', 'Add failed'), true);
+			}
 		};
 		if (schAdd) schAdd.addEventListener('click', submitSched);
-		if (schName) schName.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); submitSched(); } });
-		this.bodyEl.querySelectorAll('[data-tog-sch]').forEach(function(btn) {
+		if (schCancel) schCancel.addEventListener('click', function() { setSchedEditMode(null); });
+		if (schName) schName.addEventListener('keydown', function(ev) {
+			if (ev.key === 'Enter') { ev.preventDefault(); submitSched(); }
+			else if (ev.key === 'Escape' && editingSchedId) { ev.preventDefault(); setSchedEditMode(null); }
+		});
+		this.bodyEl.querySelectorAll('[data-edit-sch]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
-				var en = btn.getAttribute('data-sch-en');
-				zrpc.callSchedToggle(btn.getAttribute('data-tog-sch'), en).then(function() {
-					toast(en === '1' ? L('已启用定时策略', 'Schedule enabled') : L('已暂停定时策略', 'Schedule paused'), 'ok'); self.renderGuard();
-				}).catch(function(e) { toast(e.message || L('操作失败', 'Operation failed'), 'danger'); });
+				var rule = schedMap[String(btn.getAttribute('data-edit-sch'))];
+				if (rule) setSchedEditMode(rule);
 			});
 		});
 		this.bodyEl.querySelectorAll('[data-del-sch]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
-				zrpc.callSchedDel(btn.getAttribute('data-del-sch')).then(function() { toast(L('已删除定时策略', 'Block schedule deleted'), 'ok'); self.renderGuard(); })
-					.catch(function(e) { toast(e.message || L('删除失败', 'Delete failed'), 'danger'); });
+				var id = btn.getAttribute('data-del-sch');
+				runBtn(btn, function() { return zrpc.callSchedDel(id); }, function() {
+					if (editingSchedId && String(editingSchedId) === String(id)) editingSchedId = null;
+					toast(L('策略已删除', 'Schedule deleted'), 'ok');
+					self.renderGuard(true);
+				}, L('删除失败', 'Delete failed'), true);
 			});
 		});
 		onClick('zora-g-unblock-all', function(btn) {
 			zConfirm(L('确认解封全部已封禁终端？', 'Unblock all blocked clients?'), { title: L('解封全部终端', 'Unblock All Clients'), confirmText: L('确认解封', 'Unblock All'), danger: true }).then(function(ok) {
 				if (!ok) return;
-				runBtn(btn, function() { return zrpc.callUnblockAll('yes'); }, function() { toast(L('已解封全部终端', 'All clients unblocked'), 'ok'); self.renderGuard(); }, L('全部解封失败', 'Unblock all failed'), true);
+				runBtn(btn, function() { return zrpc.callUnblockAll('yes'); }, function() { toast(L('已解封全部终端', 'All clients unblocked'), 'ok'); self.renderGuard(true); }, L('全部解封失败', 'Unblock all failed'), true);
 			});
 		});
 		this.bodyEl.querySelectorAll('[data-unblock-mac]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
 				var mac = btn.getAttribute('data-unblock-mac');
-				runBtn(btn, function() { return zrpc.callUnblock(mac); }, function() { toast(L('已解封终端 ' + mac, 'Unblocked client ' + mac), 'ok'); self.renderGuard(); }, L('解封失败', 'Unblock failed'), true);
+				runBtn(btn, function() { return zrpc.callUnblock(mac); }, function() { toast(L('已解封终端 ' + mac, 'Unblocked client ' + mac), 'ok'); self.renderGuard(true); }, L('解封失败', 'Unblock failed'), true);
 			});
 		});
 		this.bodyEl.querySelectorAll('[data-known-add]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
 				var mac = btn.getAttribute('data-known-add');
-				runBtn(btn, function() { return zrpc.callKnownAdd(mac); }, function() { toast(L('已准入信任设备 ' + mac, 'Trusted device ' + mac), 'ok'); self.renderGuard(); }, L('准入失败', 'Trust failed'), true);
+				runBtn(btn, function() { return zrpc.callKnownAdd(mac); }, function() { toast(L('已准入信任设备 ' + mac, 'Trusted device ' + mac), 'ok'); self.renderGuard(true); }, L('准入失败', 'Trust failed'), true);
 			});
 		});
 	},
@@ -1457,7 +1536,7 @@ return baseclass.extend({
 			if (self.section !== 'feeds') return;
 			self.feedsList = (res[0] && res[0].feeds) || [];
 			self.feedPresets = (res[1] && res[1].presets) || [];
-			self.paintFeeds();
+			self.paintPreservingScroll(silent, function() { self.paintFeeds(); });
 		});
 	},
 
@@ -1544,7 +1623,7 @@ return baseclass.extend({
 					.then(function(r) { if (!r.ok) throw new Error(L('文件上传失败 (HTTP ' + r.status + ')', 'Upload failed (HTTP ' + r.status + ')')); return r.json(); })
 					.then(function(res) { if (!res || !res.path) throw new Error((res && res.error) || L('文件上传失败', 'Upload failed')); return zrpc.callFeedAdd(name, 'file://' + res.path, '', kind, ''); })
 					.then(function(res) { uploadBtn.textContent = L('导入中…', 'Importing...'); return zrpc.callFeedRefresh(String(res.id)); })
-					.then(function(refRes) { fileInp.value = ''; toast(L('本地文件已导入 ' + (refRes.added || 0) + ' 条规则', 'Imported ' + (refRes.added || 0) + ' entries from file'), 'ok'); self.renderFeeds(); })
+					.then(function(refRes) { fileInp.value = ''; toast(L('本地文件已导入 ' + (refRes.added || 0) + ' 条规则', 'Imported ' + (refRes.added || 0) + ' entries from file'), 'ok'); self.renderFeeds(true); })
 					.catch(function(e) { resetUpload(); toast(e.message || L('上传失败', 'Upload failed'), 'danger'); });
 			});
 		}
@@ -1557,13 +1636,13 @@ return baseclass.extend({
 					if (res && res.success === false) throw new Error(res.error || L('添加失败', 'Add failed'));
 					toast(L('已添加「' + p.name + '」，正在后台拉取…', 'Added "' + p.name + '", refreshing...'), 'ok');
 					return zrpc.callFeedRefresh(String(res.id)).catch(function() {});
-				}).then(function() { self.renderFeeds(); }).catch(function(e) { btn.disabled = false; toast((e && e.message) || L('添加失败', 'Add failed'), 'danger'); });
+				}).then(function() { self.renderFeeds(true); }).catch(function(e) { btn.disabled = false; toast((e && e.message) || L('添加失败', 'Add failed'), 'danger'); });
 			});
 		});
 		onClick('zora-fd-add', function(btn) {
 			var name = gTrim('zora-fd-name'), url = gTrim('zora-fd-url'), kind = gVal('zora-fd-kind') || 'ip';
 			if (!url) { toast(L('请输入订阅 URL', 'Enter feed URL'), 'warn'); return; }
-			runBtn(btn, function() { return zrpc.callFeedAdd(name, url, '', kind, ''); }, function() { toast(L('已添加订阅源', 'Feed added'), 'ok'); self.renderFeeds(); }, L('添加失败', 'Add failed'), true);
+			runBtn(btn, function() { return zrpc.callFeedAdd(name, url, '', kind, ''); }, function() { toast(L('已添加订阅源', 'Feed added'), 'ok'); self.renderFeeds(true); }, L('添加失败', 'Add failed'), true);
 		});
 		this.bodyEl.querySelectorAll('[data-feed-iv]').forEach(function(sel) {
 			sel.addEventListener('change', function() {
@@ -1577,13 +1656,13 @@ return baseclass.extend({
 				zrpc.callFeedRefresh(id).then(function(res) {
 					if (res && res.success === false) throw new Error(res.error || L('刷新失败', 'Refresh failed'));
 					toast(L('同步完成: 新增 ' + (res.added || 0) + '，移除 ' + (res.removed || 0), 'Sync done: +' + (res.added || 0) + ' / -' + (res.removed || 0)), 'ok');
-					self.renderFeeds();
+					self.renderFeeds(true);
 				}).catch(function(e) { btn.disabled = false; btn.textContent = L('立即刷新', 'Refresh'); toast(e.message || L('刷新失败', 'Refresh failed'), 'danger'); });
 			});
 		});
 		this.bodyEl.querySelectorAll('[data-feed-del]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
-				runBtn(btn, function() { return zrpc.callFeedDel(btn.getAttribute('data-feed-del')); }, function() { toast(L('已删除订阅并清理条目', 'Feed deleted and entries cleaned'), 'ok'); self.renderFeeds(); }, L('删除失败', 'Delete failed'), true);
+				runBtn(btn, function() { return zrpc.callFeedDel(btn.getAttribute('data-feed-del')); }, function() { toast(L('已删除订阅并清理条目', 'Feed deleted and entries cleaned'), 'ok'); self.renderFeeds(true); }, L('删除失败', 'Delete failed'), true);
 			});
 		});
 	},
@@ -1597,7 +1676,7 @@ return baseclass.extend({
 		Promise.all([safeCall(zrpc.callGameQosGet()), safeCall(zrpc.callQosList()), safeCall(zrpc.callAppList()), safeCall(zrpc.callList('0'))]).then(function(res) {
 			if (self.section !== 'qos') return;
 			self.qosData = { game: res[0] || {}, rules: (res[1] && res[1].rules) || [], apps: (res[2] && res[2].apps) || [], devices: (res[3] && res[3].devices) || [] };
-			self.paintQos();
+			self.paintPreservingScroll(silent, function() { self.paintQos(); });
 		});
 	},
 
@@ -1825,7 +1904,7 @@ return baseclass.extend({
 					zConfirm(L('确认删除自定义应用「' + nm + '」及其关联的 QoS 规则？', 'Delete custom app "' + nm + '" and its linked QoS rules?'), { title: L('删除自定义应用', 'Delete Custom App'), confirmText: L('确认删除', 'Delete'), danger: true }).then(function(ok) {
 						if (!ok) return;
 						runBtn(btn, function() { return zrpc.callAppDel(id, 'yes'); }, function() {
-							sigState.expanded = null; delete sigState.sigCache[nm]; toast(L('已删除自定义应用「' + nm + '」', 'Deleted "' + nm + '"'), 'ok'); self.renderQos();
+							sigState.expanded = null; delete sigState.sigCache[nm]; toast(L('已删除自定义应用「' + nm + '」', 'Deleted "' + nm + '"'), 'ok'); self.renderQos(true);
 						}, L('删除失败', 'Delete failed'), true);
 					});
 				});
@@ -1981,7 +2060,7 @@ return baseclass.extend({
 		};
 		onClick('zora-q-game-save', function(btn) {
 			var p = collectGameQosPayload(); if (!p) return;
-			runBtn(btn, function() { return zrpc.callGameQosSet(p.enabled, JSON.stringify(p.devices), '', p.interval, ''); }, function() { btn.classList.remove('is-dirty'); self.updateDirtyBar(); toast(L('已保存并更新 QoS 标签链', 'Game QoS saved and nft chain updated'), 'ok'); self.renderQos(); }, L('保存失败', 'Save failed'), true);
+			runBtn(btn, function() { return zrpc.callGameQosSet(p.enabled, JSON.stringify(p.devices), '', p.interval, ''); }, function() { btn.classList.remove('is-dirty'); self.updateDirtyBar(); toast(L('已保存并更新 QoS 标签链', 'Game QoS saved and nft chain updated'), 'ok'); self.renderQos(true); }, L('保存失败', 'Save failed'), true);
 		});
 		onClick('zora-q-game-dry', function(btn) {
 			var p = collectGameQosPayload(); if (!p) return;
@@ -2004,11 +2083,11 @@ return baseclass.extend({
 		onClick('zora-q-add', function(btn) {
 			var ip = gVal('zora-q-dev'), app = gVal('zora-q-app'), dscp = gVal('zora-q-dscp');
 			if (!ip && !app) { toast(L('请至少选择一个设备或应用', 'Select at least a device or an app'), 'warn'); return; }
-			runBtn(btn, function() { return zrpc.callQosAdd(ip, app, dscp); }, function() { toast(L('已添加 DSCP 规则', 'DSCP rule added'), 'ok'); self.renderQos(); }, L('添加失败', 'Add failed'), true);
+			runBtn(btn, function() { return zrpc.callQosAdd(ip, app, dscp); }, function() { toast(L('已添加 DSCP 规则', 'DSCP rule added'), 'ok'); self.renderQos(true); }, L('添加失败', 'Add failed'), true);
 		});
 		this.bodyEl.querySelectorAll('[data-del-qos]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
-				runBtn(btn, function() { return zrpc.callQosDel(btn.getAttribute('data-del-qos')); }, function() { toast(L('已移除 DSCP 规则', 'DSCP rule deleted'), 'ok'); self.renderQos(); }, L('删除失败', 'Delete failed'), true);
+				runBtn(btn, function() { return zrpc.callQosDel(btn.getAttribute('data-del-qos')); }, function() { toast(L('已移除 DSCP 规则', 'DSCP rule deleted'), 'ok'); self.renderQos(true); }, L('删除失败', 'Delete failed'), true);
 			});
 		});
 	},
@@ -2022,7 +2101,7 @@ return baseclass.extend({
 		safeCall(zrpc.callWgGet()).then(function(res) {
 			if (self.section !== 'wg') return;
 			self.wgData = res || {};
-			self.paintWg();
+			self.paintPreservingScroll(silent, function() { self.paintWg(); });
 		});
 	},
 
@@ -2167,10 +2246,10 @@ return baseclass.extend({
 					return zrpc.callWgService(act).then(function(res) {
 						if (res && res.success === false) throw new Error(res.error || L('操作失败', 'Operation failed'));
 						toast('wg-home ' + act + ' ' + L('完成', 'done'), 'ok');
-						self.renderWg();
+						self.renderWg(true);
 					}).catch(function(e) {
 						toast(e.message || L('操作失败', 'Operation failed'), 'danger');
-						self.renderWg();
+						self.renderWg(true);
 					});
 				});
 			});
@@ -2184,10 +2263,10 @@ return baseclass.extend({
 				zrpc.callWgService(act).then(function(res) {
 					if (res && res.success === false) throw new Error(res.error || L('设置失败', 'Update failed'));
 					toast(bootChk.checked ? L('已开启 wg-home 开机自启', 'wg-home autostart enabled') : L('已关闭开机自启', 'wg-home autostart disabled'), 'ok');
-					self.renderWg();
+					self.renderWg(true);
 				}).catch(function(e) {
 					toast(e.message || L('操作失败', 'Operation failed'), 'danger');
-					self.renderWg();
+					self.renderWg(true);
 				});
 			});
 		}
@@ -2211,7 +2290,7 @@ return baseclass.extend({
 					if (res && res.success === false) throw new Error(res.error || L('保存失败', 'Save failed'));
 					saveCfg.classList.remove('is-dirty'); self.updateDirtyBar();
 					toast(L('WireGuard 服务端配置已更新', 'WireGuard server config updated'), 'ok');
-					self.renderWg();
+					self.renderWg(true);
 				}).catch(function(e) {
 					saveCfg.disabled = false;
 					toast(e.message || L('保存失败', 'Save failed'), 'danger');
@@ -2233,7 +2312,7 @@ return baseclass.extend({
 						public_key: res.public_key,
 						tunnel_ip: (res.address || '').replace(/\/\d+$/, '')
 					});
-					self.renderWg();
+					self.renderWg(true);
 				}).catch(function(e) {
 					addBtn.disabled = false;
 					toast(e.message || L('创建失败', 'Create failed'), 'danger');
@@ -2276,7 +2355,7 @@ return baseclass.extend({
 				box.querySelector('.btn-tactile').addEventListener('click', function() {
 					zrpc.callWgRename(pk, inp.value.trim()).then(function() {
 						toast(L('节点已重命名', 'Peer renamed'), 'ok');
-						self.renderWg();
+						self.renderWg(true);
 					}).catch(function(e) { toast(e.message || L('操作失败', 'Operation failed'), 'danger'); });
 				});
 				box.querySelector('.btn-ghost').addEventListener('click', function() { box.hidden = true; });
@@ -2300,7 +2379,7 @@ return baseclass.extend({
 				box.querySelector('.btn-tactile').addEventListener('click', function() {
 					zrpc.callWgPeerIps(pk, inp.value.trim()).then(function() {
 						toast(L('已更新 AllowedIPs', 'AllowedIPs updated'), 'ok');
-						self.renderWg();
+						self.renderWg(true);
 					}).catch(function(e) { toast(e.message || L('更新失败', 'Update failed'), 'danger'); });
 				});
 				box.querySelector('.btn-ghost').addEventListener('click', function() { box.hidden = true; });
@@ -2322,7 +2401,7 @@ return baseclass.extend({
 						if (pk && self.cache && self.cache.wgConfigs)
 							delete self.cache.wgConfigs[pk];
 						toast(L('已删除 WireGuard 节点', 'WireGuard peer deleted'), 'ok');
-						self.renderWg();
+						self.renderWg(true);
 					}).catch(function(e) {
 						btn.disabled = false;
 						toast(e.message || L('删除失败', 'Delete failed'), 'danger');
@@ -2440,15 +2519,13 @@ return baseclass.extend({
 			zrpc.callAutoDirectView().catch(function() { return null; })
 		]).then(function(res) {
 			if (self.section !== 'notify') return;
-			var prevScroll = silent ? (window.scrollY || document.documentElement.scrollTop || 0) : null;
 			self.notifyData = {
 				notify: res[0] || {},
 				alertCfg: (res[1] && res[1].config) || {},
 				lastReportDay: (res[1] && res[1].last_report_day) || '',
 				autodirect: res[2] || null
 			};
-			self.paintNotify();
-			if (prevScroll != null) window.scrollTo(0, prevScroll);
+			self.paintPreservingScroll(silent, function() { self.paintNotify(); });
 		});
 	},
 
@@ -3421,15 +3498,13 @@ return baseclass.extend({
 			safeCall(zrpc.callFeaturesGet ? zrpc.callFeaturesGet() : Promise.resolve({}))
 		]).then(function(res) {
 			if (self.section !== 'system') return;
-			var prevScroll = silent ? (window.scrollY || document.documentElement.scrollTop || 0) : null;
 			self.sysData = {
 				update: (self.sysData && self.sysData.update) || { current: self.currentVersion || '3.9.0' },
 				selfcheck: res[0] || {},
 				storage: res[1] || null,
 				featuresData: res[2] || {}
 			};
-			self.paintSystem();
-			if (prevScroll != null) window.scrollTo(0, prevScroll);
+			self.paintPreservingScroll(silent, function() { self.paintSystem(); });
 			updPromise.then(function(upd) {
 				if (!upd || typeof upd !== 'object') return;
 				if (upd.current) {
@@ -3849,7 +3924,7 @@ return baseclass.extend({
 					} else {
 						toast(L('当前已是最新版本', 'Already up to date'), 'ok');
 					}
-					if (self.section === 'system') self.paintSystem();
+					if (self.section === 'system') self.paintPreservingScroll(true, function() { self.paintSystem(); });
 				}).catch(function(e) {
 					updCheckBtn.disabled = false;
 					updCheckBtn.textContent = L('检查更新', 'Check Updates');
@@ -4183,7 +4258,7 @@ return baseclass.extend({
 					}).then(function(res) {
 						bkFile.value = '';
 						toast(L('配置已恢复 (' + (res.imported || 0) + ' 个模块)', 'Configuration restored (' + (res.imported || 0) + ' modules)'), 'ok');
-						self.renderSystem();
+						self.renderSystem(true);
 					}).catch(function(e) {
 						bkFile.value = '';
 						bkChip.textContent = L('未选择备份文件', 'No backup file selected');
@@ -4210,7 +4285,7 @@ return baseclass.extend({
 					return zrpc.callImport(payload).then(function(res) {
 						if (res && res.success === false) throw new Error(res.error || L('导入失败', 'Import failed'));
 						toast(L('已恢复 ' + (res.imported || 0) + ' 个配置模块', 'Restored ' + (res.imported || 0) + ' modules'), 'ok');
-						self.renderSystem();
+						self.renderSystem(true);
 					}).catch(function(e) {
 						toast(e.message || L('导入失败', 'Import failed'), 'danger');
 					}).finally(function() { bkTxtBtn.disabled = false; });
