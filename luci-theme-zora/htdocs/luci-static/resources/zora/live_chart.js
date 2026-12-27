@@ -288,6 +288,9 @@ function buildMonotonePaths(xs, ys, midY, minY, maxY) {
 }
 
 return baseclass.extend({
+	buildMonotonePaths: buildMonotonePaths,
+	niceCeilRate: niceCeilRate,
+
 	create: function(ov) {
 		var inst = Object.create(this), def = defaultCustomDates();
 		Object.assign(inst, {
