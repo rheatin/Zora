@@ -5264,6 +5264,97 @@ with_tmpdir(function(dir)
 	end
 end)
 
+-- ---------- 31. Honk secret resolution (zora.core honk_secret & zora.proxy read_honk_secret) ----------
+do
+	local hs_s = extract_core_slice(H.core_src, "local function honk_secret()", "\nlocal function honk_get(")
+	check("zora.core honk_secret block located for harness", hs_s ~= nil)
+	if hs_s then
+		local uci_val, files = "", {}
+		local idx_t = { uci_get_path = function() return uci_val end }
+		local hs_ld, hs_err = compile_harness("zora_honk_secret_harness", hs_s .. "\nreturn honk_secret, IDX\n", {
+			IDX = idx_t,
+			STATE_DIR = "/etc/zora",
+			read_all = function(p) return files[p] end,
+		})
+		check("zora.core honk_secret harness compiles under Lua 5.1", hs_ld ~= nil and hs_err == nil)
+		if hs_ld then
+			local hs, hidx = hs_ld()
+			check("zora.core exposes IDX.read_honk_secret", hidx.read_honk_secret == hs)
+
+			-- Missing everywhere (config.dae has no inline secret): returns "" and never poisons cache
+			files = { ["/etc/honk/config.dae"] = "global { log_level: warn }\ninclude { 'inc/auth.dae' }\n" }
+			local s0 = hs()
+			check("zora.core honk_secret returns '' without poisoning IDX.honk_secret when absent",
+				s0 == "" and hidx.honk_secret == nil)
+
+			-- honk_secret.txt appears later -> resolves trimmed secret immediately and caches non-empty value
+			files["/etc/zora/honk_secret.txt"] = "  sec-from-file\r\n"
+			hidx.honk_secret = ""
+			local s1 = hs()
+			check("zora.core honk_secret recovers after empty miss/empty cache and trims honk_secret.txt",
+				s1 == "sec-from-file" and hidx.honk_secret == "sec-from-file")
+
+			-- inc/auth.dae single-quoted & double-quoted when honk_secret.txt & config.dae inline secret absent
+			hidx.honk_secret = nil
+			files["/etc/zora/honk_secret.txt"] = nil
+			files["/etc/honk/inc/auth.dae"] = "native_api {\n  secret: 'sec-auth-sq'\n}\n"
+			local s2 = hs()
+			hidx.honk_secret = nil
+			files["/etc/honk/inc/auth.dae"] = 'native_api {\n  secret: "sec-auth-dq"\n}\n'
+			local s3 = hs()
+			check("zora.core honk_secret resolves single- and double-quoted secret from /etc/honk/inc/auth.dae",
+				s2 == "sec-auth-sq" and s3 == "sec-auth-dq")
+
+			-- Fallback to /etc/honk/config.dae (single- and double-quoted) and UCI priority
+			hidx.honk_secret = nil
+			files["/etc/honk/inc/auth.dae"] = nil
+			files["/etc/honk/config.dae"] = 'native_api { listen: "127.0.0.1:9527"; secret: "sec-cfg-dq" }\n'
+			local s4 = hs()
+			hidx.honk_secret = nil
+			uci_val = "  sec-uci-val \n"
+			local s5 = hs()
+			check("zora.core honk_secret falls back to config.dae and honors trimmed UCI secret first",
+				s4 == "sec-cfg-dq" and s5 == "sec-uci-val")
+		end
+	end
+
+	-- zora.proxy read_honk_secret & detect() empty-secret recovery
+	local p_uci, p_files = "", { ["/etc/honk/config.dae"] = "global { log_level: warn }\ninclude { 'inc/auth.dae' }\n" }
+	local p_cache = nil
+	proxym.setup({
+		mock_exec = true,
+		exec = function() return p_uci end,
+		read_all = function(p) return p_files[p] end,
+		load_json_map = function() return p_cache end,
+		save_json_map = function(_, doc) p_cache = doc; return true end,
+	})
+	local ps0 = proxym.read_honk_secret()
+	p_files["/etc/zora/honk_secret.txt"] = "  proxy-file-sec \n"
+	local ps1 = proxym.read_honk_secret()
+	p_files["/etc/zora/honk_secret.txt"] = nil
+	p_files["/etc/honk/inc/auth.dae"] = "secret: 'proxy-auth-sq'\n"
+	local ps2 = proxym.read_honk_secret()
+	p_files["/etc/honk/inc/auth.dae"] = 'secret: "proxy-auth-dq"\n'
+	local ps3 = proxym.read_honk_secret()
+	p_files["/etc/honk/inc/auth.dae"] = nil
+	p_files["/etc/honk/config.dae"] = 'native_api { secret: "proxy-cfg-dq" }\n'
+	local ps4 = proxym.read_honk_secret()
+	p_uci = " proxy-uci-sec \n"
+	local ps5 = proxym.read_honk_secret()
+	check("proxy.read_honk_secret resolves honk_secret.txt, inc/auth.dae ('/' and '\"'), config.dae, UCI and never poisons empty cache",
+		ps0 == "" and ps1 == "proxy-file-sec" and ps2 == "proxy-auth-sq"
+		and ps3 == "proxy-auth-dq" and ps4 == "proxy-cfg-dq" and ps5 == "proxy-uci-sec")
+
+	-- Cached honk detect entry with empty secret refreshes secret once auth.dae appears
+	p_uci = ""
+	p_files = { ["/etc/honk/inc/auth.dae"] = "secret: 'recovered-sec'\n" }
+	p_cache = { ts = os.time(), info = { engine = "honk", label = "Honk", api = "http://127.0.0.1:9527", clash_api = "", secret = "" } }
+	local det = proxym.detect(false)
+	check("proxy.detect re-reads honk secret when cached honk info has empty secret",
+		det and det.engine == "honk" and det.secret == "recovered-sec")
+	proxym.setup({})
+end
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 if fail > 0 then os.exit(1) end
 os.exit(0)

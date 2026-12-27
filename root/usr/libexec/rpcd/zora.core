@@ -1244,14 +1244,24 @@ local clash_base = function()
 end
 
 local function honk_secret()
-	if IDX.honk_secret ~= nil then return IDX.honk_secret end
-	local s = IDX.uci_get_path("honk.config.secret")
+	if IDX.honk_secret and IDX.honk_secret ~= "" then return IDX.honk_secret end
+	local s = tostring(IDX.uci_get_path("honk.config.secret") or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if s == "" then
+		s = (read_all(STATE_DIR .. "/honk_secret.txt") or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	end
+	if s == "" then
+		local a = read_all("/etc/honk/inc/auth.dae") or ""
+		s = a:match("secret:%s*'([^']+)'") or a:match('secret:%s*"([^"]+)"') or ""
+	end
 	if s == "" then
 		local y = read_all("/etc/honk/config.dae") or ""
-		s = y:match("native_api%s*{[^}]*secret:%s*'([^']+)'") or y:match("secret:%s*'([^']+)'") or ""
+		s = y:match("native_api%s*{[^}]*secret:%s*'([^']+)'") or y:match('native_api%s*{[^}]*secret:%s*"([^"]+)"')
+			or y:match("secret:%s*'([^']+)'") or y:match('secret:%s*"([^"]+)"') or ""
 	end
-	IDX.honk_secret = s; return s
+	if s ~= "" then IDX.honk_secret = s end
+	return s
 end
+IDX.read_honk_secret = honk_secret
 
 local function honk_get(path)
 	local s = honk_secret(); return s ~= "" and IDX.http_get_json("http://" .. HONK_API .. path, s, 3) or nil
