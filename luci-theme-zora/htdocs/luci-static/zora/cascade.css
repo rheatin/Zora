@@ -162,6 +162,8 @@ svg { display: block; flex-shrink: 0; }
 	--direct-up: #6E95E8;
 	--proxy-down: #0B6B63;
 	--proxy-up: #0D9488;
+	--dir-dn: #2563D8;
+	--dir-up: #C46A15;
 	--canvas-bg: #F5F2EB;
 	--ink-primary: #221D18;
 	--ink-secondary: #635A4F;
@@ -252,6 +254,8 @@ html[data-zora-mode="dark"], html[data-darkmode="true"] {
 	--direct-up: #A0BEFF;
 	--proxy-down: #2CC5B3;
 	--proxy-up: #7BE3D6;
+	--dir-dn: #6EA4FF;
+	--dir-up: #F0A658;
 	--canvas-bg: #181614;
 	--ink-primary: #F2ECE3;
 	--ink-secondary: #B3AA9E;
@@ -877,14 +881,16 @@ html[data-zora-mode="dark"] .orb-mini-bar, html[data-darkmode="true"] .orb-mini-
 .zora-app-track { display: flex; align-items: stretch; height: 4px; border-radius: 999px; background: var(--hairline); overflow: hidden; }
 .zora-app-track.is-split { gap: 1px; }
 .zora-app-fill { height: 100%; border-radius: 999px; flex: 0 1 auto; min-width: 0; transition: width 260ms var(--ease-out); }
-.zora-app-fill.is-dn { background: var(--direct-down); }
-.zora-app-fill.is-up { background: var(--proxy-up); }
+.zora-app-fill.is-dn { background: var(--dir-dn); }
+.zora-app-fill.is-up { background: var(--dir-up); }
 .zora-app-track.is-split .zora-app-fill.is-dn { border-radius: 999px 1px 1px 999px; }
 .zora-app-track.is-split .zora-app-fill.is-up { border-radius: 1px 999px 999px 1px; }
 .zora-app-dir { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; font-size: 10.5px; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--ink-muted); }
-.zora-dir-dn { color: var(--direct-down); color: color-mix(in srgb, var(--direct-down) 76%, var(--ink-secondary)); white-space: nowrap; }
-.zora-dir-up { color: var(--proxy-up); color: color-mix(in srgb, var(--proxy-up) 78%, var(--ink-secondary)); white-space: nowrap; }
+.zora-dir-dn { color: var(--dir-dn); white-space: nowrap; }
+.zora-dir-up { color: var(--dir-up); white-space: nowrap; }
 .zora-dir-sep { opacity: 0.55; }
+#zora-insp-dn { color: var(--dir-dn); }
+#zora-insp-up { color: var(--dir-up); }
 .zora-audit-list { display: flex; flex-direction: column; gap: 0; margin-top: 8px; }
 .zora-audit-row { position: relative; display: flex; align-items: center; gap: 8px; padding: 7px 6px; border-radius: 10px; background: transparent; border: none; box-shadow: none; font-size: var(--fs-sm); transition: background-color 140ms var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {
