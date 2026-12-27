@@ -43,28 +43,31 @@
 {% include('header', { blank_page: true }) %}
 
 <main class="zora-login-stage" role="main">
+	<div class="zora-login-aurora" aria-hidden="true"></div>
 	<div class="zora-login-card{{ fuser ? ' is-error' : '' }}" id="zora-login-card">
 		<header class="zora-login-brand">
-			<div class="zora-login-mark" aria-hidden="true">
-				<img src="{{ media }}/logo.svg" width="28" height="28" alt="">
+			<div class="zora-login-crest" aria-hidden="true">
+				<img src="{{ media }}/logo.svg" width="32" height="32" alt="">
 			</div>
 			<h1 class="zora-login-title">{{ entityencode(host_name, true) }}</h1>
-			<p class="zora-login-sub">Zora &middot; v{{ entityencode(zora_ver, true) }}</p>
+			<div class="zora-login-pill"><span class="zora-login-dot" aria-hidden="true"></span><span>Zora &middot; v{{ entityencode(zora_ver, true) }}</span></div>
 		</header>
 
 		<form class="zora-login-form" id="zora-login-form" method="post"{% if (req_uri): %} action="{{ entityencode(req_uri, true) }}"{% endif %} autocomplete="on">
-			<div class="zora-login-well">
-				<div class="zora-login-row">
-					<label class="zora-login-lbl" for="luci_username">{{ _('Username') }}</label>
-					<input id="luci_username" name="luci_username" type="text" autocomplete="username" value="{{ entityencode(duser || 'root', true) }}" placeholder="{{ _('Username') }}" required>
+			<div class="zora-login-inputs zora-login-well">
+				<div class="zora-login-field">
+					<svg class="zora-login-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+					<label class="zora-sr-only" for="luci_username">{{ _('Username') }}</label>
+					<input id="luci_username" name="luci_username" type="text" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" value="{{ entityencode(duser ?? '', true) }}" placeholder="{{ _('Username') }}">
 				</div>
 
-				<div class="zora-login-row zora-login-pw-wrap">
-					<label class="zora-login-lbl" for="luci_password">{{ _('Password') }}</label>
+				<div class="zora-login-field zora-login-pw-wrap">
+					<svg class="zora-login-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg>
+					<label class="zora-sr-only" for="luci_password">{{ _('Password') }}</label>
 					<input id="luci_password" name="luci_password" type="password" autocomplete="current-password" placeholder="{{ _('Password') }}">
 					<button type="button" class="zora-login-eye" id="zora-login-eye" aria-pressed="false" aria-label="{{ _('Password') }}" title="{{ _('Password') }}">
-						<svg class="zora-eye-open" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-						<svg class="zora-eye-closed" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>
+						<svg class="zora-eye-open" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+						<svg class="zora-eye-closed" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>
 					</button>
 				</div>
 
@@ -73,9 +76,10 @@
 				{% if (field.type == 'hidden'): %}
 				<input name="{{ entityencode(field.name || '', true) }}" id="{{ entityencode(field.id || field.name || '', true) }}" type="hidden"{% if (field.value != null): %} value="{{ entityencode(field.value, true) }}"{% endif %}>
 				{% else %}
-				<div class="zora-login-row">
-					{% if (field.label): %}<label class="zora-login-lbl" for="{{ entityencode(field.id || field.name || '', true) }}">{{ entityencode(field.label, true) }}</label>{% endif %}
-					<input name="{{ entityencode(field.name || '', true) }}" id="{{ entityencode(field.id || field.name || '', true) }}" type="{{ entityencode(field.type || 'text', true) }}"{% if (field.autocomplete): %} autocomplete="{{ entityencode(field.autocomplete, true) }}"{% endif %}{% if (field.value != null): %} value="{{ entityencode(field.value, true) }}"{% endif %}{% if (field.placeholder): %} placeholder="{{ entityencode(field.placeholder, true) }}"{% endif %}{% if (field.required): %} required{% endif %}>
+				<div class="zora-login-field">
+					<svg class="zora-login-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 8.65-8.65"/><path d="m18 5 2 2"/><path d="m15 8 2 2"/></svg>
+					{% if (field.label): %}<label class="zora-sr-only" for="{{ entityencode(field.id || field.name || '', true) }}">{{ entityencode(field.label, true) }}</label>{% endif %}
+					<input name="{{ entityencode(field.name || '', true) }}" id="{{ entityencode(field.id || field.name || '', true) }}" type="{{ entityencode(field.type || 'text', true) }}"{% if (field.autocomplete): %} autocomplete="{{ entityencode(field.autocomplete, true) }}"{% endif %}{% if (field.value != null): %} value="{{ entityencode(field.value, true) }}"{% endif %}{% if (field.placeholder || field.label): %} placeholder="{{ entityencode(field.placeholder || field.label, true) }}"{% endif %}{% if (field.required): %} required{% endif %}>
 				</div>
 				{% endif %}
 				{% endfor %}
@@ -96,8 +100,14 @@
 
 			<button type="submit" class="zora-login-submit" id="zora-login-submit">
 				<span class="zora-login-submit-lbl">{{ _('Log in') }}</span>
+				<svg class="zora-login-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
 			</button>
 		</form>
+
+		<footer class="zora-login-foot">
+			<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+			<span>Local Gateway Console</span>
+		</footer>
 
 		{% if (type(auth_assets) == 'array'): %}
 		{% for (let asset in auth_assets): %}
