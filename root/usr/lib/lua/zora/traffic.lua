@@ -629,8 +629,19 @@ function M.poll(now, honk_doc)
 									if is_in then add_d(ip, d2, d1, 0, 0) else add_d(ip, d1, d2, 0, 0) end
 									if ct_app then
 										local cak = ip .. "|" .. (is_in and os_ or od_) .. "|" .. proto .. "|" .. dp1
-										if ct_app[cak] ~= nil then ct_app[cak] = ct_app[cak] + d1 + d2; ct_app_dirty = true
-										elseif ct_app_n < 1200 then ct_app[cak] = d1 + d2; ct_app_n = ct_app_n + 1; ct_app_dirty = true end
+										local du_ct, dd_ct = is_in and d2 or d1, is_in and d1 or d2
+										local prev_e = ct_app[cak]
+										if type(prev_e) == "table" then
+											prev_e.u = (tonumber(prev_e.u) or 0) + du_ct
+											prev_e.d = (tonumber(prev_e.d) or 0) + dd_ct
+											ct_app_dirty = true
+										elseif type(prev_e) == "number" then
+											ct_app[cak] = { u = du_ct, d = prev_e + dd_ct }
+											ct_app_dirty = true
+										elseif ct_app_n < 1200 then
+											ct_app[cak] = { u = du_ct, d = dd_ct }
+											ct_app_n = ct_app_n + 1; ct_app_dirty = true
+										end
 									end
 								end
 							end

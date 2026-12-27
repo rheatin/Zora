@@ -56,6 +56,7 @@ var RPC_DEFS = {
 	callProxyLedger: ['proxyledger', 'range,show_stale'], callProxyLedgerPrune: ['proxyledgerprune', 'mode', 1],
 	callProxyMap: ['proxymap'], callDeviceTimeline: ['devicetimeline'], callDeviceTraffic: ['devicetraffic', 'ip,day'],
 	callAutoDirectView: ['autodirectview'], callLiveFlows: ['liveflows', 'limit,mode,ip'], callWanPulse: ['wanpulse'],
+	callWanPulseSeries: ['wanpulseseries', 'span,start_ts,end_ts,max_points'],
 	callIngressRadar: ['ingressradar'], callDnsRadar: ['dnsradar', 'range'], callGroupList: ['grouplist'],
 	callPortList: ['portlist'], callPortPresets: ['portpresets'], callDomainHits: ['domainhits', 'limit,range'],
 	callSigList: ['siglist', 'name'], callProxyBudgetSet: ['proxybudgetset', 'payload', 1],

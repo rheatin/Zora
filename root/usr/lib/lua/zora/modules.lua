@@ -14,10 +14,13 @@ local PATHS = {
 	CAPS_CACHE = "/tmp/zora-caps-cache.json", DNS_IPS = "/tmp/zora-dns-ips.json",
 	DNS_CLS_CACHE = "/tmp/zora-dns-cls-cache.json", WAN_PULSE = "/tmp/zora-wan-pulse.json",
 	WAN_PULSE_PERSIST = "/etc/zora/wan_pulse.json",
+	WAN_PULSE_MINS_TMP = "/tmp/zora-wan-pulse-mins.json",
+	WAN_PULSE_MINCUR_TMP = "/tmp/zora-wan-pulse-mincur.json",
+	WAN_PULSE_MINS_FILE = "/etc/zora/wan_pulse_mins.json",
 	WAN_TARGET = "/tmp/zora-wan-target.json", LAN_CACHE = "/tmp/zora-lan.json",
 	AUTODIR_DRY = "/tmp/zora-autodirect-dry.log",
 }
-local WAN_PULSE_FLUSH_SEC, WAN_PULSE_MAX_SAMPLES = 900, 60
+local WAN_PULSE_FLUSH_SEC, WAN_PULSE_MAX_SAMPLES = 900, 120
 
 -- Holds optional zora.util handle, internal helpers & per-request snapshot cache
 -- (keeps top-level locals well below Lua 5.1's 200-local limit).
@@ -67,7 +70,7 @@ local function get_proxy()
 	D.proxy = pm; return pm
 end
 
-function M.setup(deps) D = deps or {}; H.snap = nil end
+function M.setup(deps) D = deps or {}; H.snap = nil; H.wp_mcur = nil end
 function H.exec(cmd) return (D.exec or sys.exec)(cmd) end
 function H.is_real_exec()
 	return (not D.mock_exec) and (not D.exec or D.exec == H.orig_sys_exec) and (sys.exec == H.orig_sys_exec)
@@ -1153,6 +1156,22 @@ function H.wanpulse_persist_path()
 	if type(D.STATE_DIR) == "string" and D.STATE_DIR ~= "" then return D.STATE_DIR .. "/wan_pulse.json" end
 	return PATHS.WAN_PULSE_PERSIST
 end
+function H.wanpulse_mins_tmp_path()
+	if type(D.WAN_PULSE_MINS_TMP) == "string" and D.WAN_PULSE_MINS_TMP ~= "" then return D.WAN_PULSE_MINS_TMP end
+	if type(D.TMP_DIR) == "string" and D.TMP_DIR ~= "" then return D.TMP_DIR .. "/zora-wan-pulse-mins.json" end
+	return PATHS.WAN_PULSE_MINS_TMP
+end
+function H.wanpulse_mincur_tmp_path()
+	if type(D.WAN_PULSE_MINCUR_TMP) == "string" and D.WAN_PULSE_MINCUR_TMP ~= "" then return D.WAN_PULSE_MINCUR_TMP end
+	if type(D.TMP_DIR) == "string" and D.TMP_DIR ~= "" then return D.TMP_DIR .. "/zora-wan-pulse-mincur.json" end
+	return PATHS.WAN_PULSE_MINCUR_TMP
+end
+function H.wanpulse_mins_file_path()
+	if type(D.WAN_PULSE_MINS_FILE) == "string" and D.WAN_PULSE_MINS_FILE ~= "" then return D.WAN_PULSE_MINS_FILE end
+	if type(D.STATE_DIR) == "string" and D.STATE_DIR ~= "" then return D.STATE_DIR .. "/wan_pulse_mins.json" end
+	return PATHS.WAN_PULSE_MINS_FILE
+end
+function H.is_daemon() return rawget(_G, "ZORA_DAEMON") == true end
 function H.wanpulse_keep_days(keep_days)
 	local d = tonumber(keep_days)
 	if not d then
@@ -1162,6 +1181,179 @@ function H.wanpulse_keep_days(keep_days)
 	d = math.floor(d + 0.5)
 	if d < 1 then d = 1 elseif d > 90 then d = 90 end
 	return d
+end
+function H.new_wp_mcur(min_ts)
+	return {
+		t = min_ts, n = 0, cn_sum = 0, cn_n = 0, cn_max = -1,
+		dns_sum = 0, dns_n = 0, proxy_sum = 0, proxy_n = 0,
+		loss = 0, drops = 0, dirty = false,
+	}
+end
+function H.load_wp_mcur()
+	if H.is_daemon() and type(H.wp_mcur) == "table" then return H.wp_mcur end
+	local mc = load_json_map(H.wanpulse_mincur_tmp_path(), nil_fn)
+	if type(mc) == "table" and tonumber(mc.t) then
+		if H.is_daemon() then H.wp_mcur = mc end
+		return mc
+	end
+	return nil
+end
+function H.save_wp_mcur(mc)
+	if H.is_daemon() then H.wp_mcur = mc end
+	return save_json_map(H.wanpulse_mincur_tmp_path(), mc)
+end
+function H.wp_mincur_to_tuple(mc)
+	local t = math.floor((tonumber(mc.t) or 0) / 60) * 60
+	local cn_n, dns_n, prx_n = tonumber(mc.cn_n) or 0, tonumber(mc.dns_n) or 0, tonumber(mc.proxy_n) or 0
+	local cn_avg = (cn_n > 0) and H.round1((tonumber(mc.cn_sum) or 0) / cn_n) or -1
+	local cn_max = (cn_n > 0 and (tonumber(mc.cn_max) or -1) >= 0) and H.round1(tonumber(mc.cn_max)) or -1
+	local dns_avg = (dns_n > 0) and H.round1((tonumber(mc.dns_sum) or 0) / dns_n) or -1
+	local prx_avg = (prx_n > 0) and H.round1((tonumber(mc.proxy_sum) or 0) / prx_n) or -1
+	return { t, cn_avg, cn_max, dns_avg, prx_avg, math.max(0, math.floor(tonumber(mc.loss) or 0)), math.max(0, math.floor(tonumber(mc.drops) or 0)) }
+end
+function H.wp_mcur_add(mc, sample, dq_drops)
+	mc.n = (tonumber(mc.n) or 0) + 1
+	local v_cn = tonumber(sample.cn_ms)
+	if v_cn and v_cn >= 0 then
+		mc.cn_sum = math.floor(((tonumber(mc.cn_sum) or 0) + v_cn) * 100 + 0.5) / 100
+		mc.cn_n = (tonumber(mc.cn_n) or 0) + 1
+		local prev_max = tonumber(mc.cn_max)
+		if not prev_max or prev_max < 0 or v_cn > prev_max then mc.cn_max = H.round1(v_cn) end
+	end
+	local v_dns = tonumber(sample.dns_ms)
+	if v_dns and v_dns >= 0 then
+		mc.dns_sum = math.floor(((tonumber(mc.dns_sum) or 0) + v_dns) * 100 + 0.5) / 100
+		mc.dns_n = (tonumber(mc.dns_n) or 0) + 1
+	end
+	local v_prx = tonumber(sample.proxy_ms)
+	if v_prx and v_prx >= 0 then
+		mc.proxy_sum = math.floor(((tonumber(mc.proxy_sum) or 0) + v_prx) * 100 + 0.5) / 100
+		mc.proxy_n = (tonumber(mc.proxy_n) or 0) + 1
+	end
+	if (tonumber(sample.cn_loss) or 0) > 0 then
+		mc.loss = (tonumber(mc.loss) or 0) + (tonumber(sample.cn_loss) or 1)
+	end
+	if (tonumber(dq_drops) or 0) > 0 then
+		mc.drops = (tonumber(mc.drops) or 0) + dq_drops
+	end
+	mc.dirty = true
+end
+function H.load_wp_mins()
+	local function is_valid(d)
+		return type(d) == "table" and type(d.pts) == "table" and (#d.pts > 0 or (tonumber(d.last_flush) or 0) > 0)
+	end
+	local doc = load_json_map(H.wanpulse_mins_tmp_path(), nil_fn)
+	local empty = false
+	if not is_valid(doc) then
+		doc = load_json_map(H.wanpulse_mins_file_path(), nil_fn)
+		if not is_valid(doc) then
+			doc = { v = 1, last_flush = 0, dirty = false, pts = {} }
+			empty = true
+		end
+	end
+	doc.v = 1
+	doc.last_flush = tonumber(doc.last_flush) or 0
+	doc.dirty = (doc.dirty == true)
+	if type(doc.pts) ~= "table" then doc.pts = {} end
+	return doc, empty
+end
+function H.upsert_wp_min(pts, tuple, keep_days)
+	if type(pts) ~= "table" then pts = {} end
+	if type(tuple) ~= "table" or not tonumber(tuple[1]) then return pts end
+	local min_ts = math.floor((tonumber(tuple[1]) or 0) / 60) * 60
+	tuple[1] = min_ts
+	local n = #pts
+	if n == 0 or (tonumber(pts[n][1]) or 0) < min_ts then
+		pts[n + 1] = tuple
+	elseif (tonumber(pts[n][1]) or 0) == min_ts then
+		pts[n] = tuple
+	else
+		local found = false
+		for i = n - 1, 1, -1 do
+			local ti = tonumber(pts[i][1]) or 0
+			if ti == min_ts then pts[i] = tuple; found = true; break
+			elseif ti < min_ts then table.insert(pts, i + 1, tuple); found = true; break end
+		end
+		if not found then table.insert(pts, 1, tuple) end
+	end
+	local max_mins = math.min(H.wanpulse_keep_days(keep_days), 30) * 1440
+	local excess = #pts - max_mins
+	if excess > 0 then
+		local trimmed = {}
+		for i = excess + 1, #pts do trimmed[#trimmed + 1] = pts[i] end
+		return trimmed
+	end
+	return pts
+end
+function H.prune_wp_mins(mdoc, now, keep_days)
+	if type(mdoc) ~= "table" then return false end
+	now = tonumber(now) or (D.now_fn and D.now_fn()) or os.time()
+	local days = math.min(H.wanpulse_keep_days(keep_days), 30)
+	local cutoff, max_mins = now - days * 86400, days * 1440
+	local changed = false
+	if type(mdoc.pts) ~= "table" then mdoc.pts = {}; return false end
+	local kept, prev_t, need_sort = {}, -1, false
+	for _, p in ipairs(mdoc.pts) do
+		local pt = (type(p) == "table") and tonumber(p[1]) or nil
+		if pt and pt >= cutoff then
+			if pt < prev_t then need_sort = true end
+			prev_t = pt
+			kept[#kept + 1] = p
+		else
+			changed = true
+		end
+	end
+	if need_sort then
+		table.sort(kept, function(a, b) return (tonumber(a[1]) or 0) < (tonumber(b[1]) or 0) end)
+		changed = true
+	end
+	if #kept > max_mins then
+		changed = true
+		local trimmed = {}
+		for i = #kept - max_mins + 1, #kept do trimmed[#trimmed + 1] = kept[i] end
+		kept = trimmed
+	end
+	mdoc.pts = kept
+	return changed
+end
+function H.load_wp_mins_merged()
+	local mdoc = H.load_wp_mins()
+	local mcur = H.load_wp_mcur()
+	if type(mcur) == "table" and tonumber(mcur.t) and (tonumber(mcur.n) or 0) > 0 then
+		mdoc.pts = H.upsert_wp_min(mdoc.pts, H.wp_mincur_to_tuple(mcur))
+	end
+	return mdoc
+end
+function H.flush_wp_mins(now, force, keep_days, seed_last_flush)
+	local mdoc, m_empty = H.load_wp_mins()
+	local mcur = H.load_wp_mcur()
+	local mcur_has_new = (type(mcur) == "table" and tonumber(mcur.t) ~= nil and (tonumber(mcur.n) or 0) > 0 and mcur.dirty ~= false)
+	if m_empty and not mcur_has_new then return true, false end
+	if m_empty and (tonumber(seed_last_flush) or 0) > 0 then
+		mdoc.last_flush = tonumber(seed_last_flush)
+	end
+	local is_dirty = (mdoc.dirty == true) or mcur_has_new
+	if not is_dirty then return true, false end
+	if not (force == true or (now - (tonumber(mdoc.last_flush) or 0)) >= WAN_PULSE_FLUSH_SEC) then
+		return true, false
+	end
+	-- Upsert active mcur by min_ts (replaces existing entry, zero double-counting)
+	if mcur_has_new then
+		mdoc.pts = H.upsert_wp_min(mdoc.pts, H.wp_mincur_to_tuple(mcur), keep_days)
+	end
+	H.prune_wp_mins(mdoc, now, keep_days)
+	local prev_flush = tonumber(mdoc.last_flush) or 0
+	mdoc.last_flush = now; mdoc.dirty = false
+	if save_json_map(H.wanpulse_mins_file_path(), mdoc) == false then
+		mdoc.dirty = true; mdoc.last_flush = prev_flush
+		return false, false
+	end
+	save_json_map(H.wanpulse_mins_tmp_path(), mdoc)
+	if mcur_has_new then
+		mcur.dirty = false
+		H.save_wp_mcur(mcur)
+	end
+	return true, true
 end
 local function is_nonempty_wanpulse(doc)
 	if type(doc) ~= "table" then return false end
@@ -1261,6 +1453,7 @@ function M.wanpulse_sample(now)
 	end
 
 	local doc = load_wanpulse_doc()
+	local keep_days = H.wanpulse_keep_days()
 	local function rec_ip(kind, old_ip, new_ip)
 		if new_ip == "" or new_ip == old_ip then return end
 		if old_ip ~= "" or #doc.ip_changes == 0 then
@@ -1279,8 +1472,38 @@ function M.wanpulse_sample(now)
 		ts = now, cn_ms = cn_ms, cn_loss = cn_ms and 0 or 1, dns_ms = dns_ms,
 		proxy_ms = proxy_ms, q11_drops = caps.qosmate and H.read_q11_drops(wan_dev) or nil,
 	}
+	local dq_drops = 0
+	local v_q11 = tonumber(sample.q11_drops)
+	if v_q11 and v_q11 >= 0 then
+		if prev_q11 ~= nil then
+			local dq = (v_q11 >= prev_q11) and (v_q11 - prev_q11) or v_q11
+			if dq > 0 then dq_drops = dq; sample.drops = dq end
+		end
+		doc.last_q11_drops = v_q11
+	end
 	doc.samples[#doc.samples + 1] = sample
 	while #doc.samples > WAN_PULSE_MAX_SAMPLES do table.remove(doc.samples, 1) end
+
+	-- Update compact 1-minute RRD accumulator and roll over on minute boundary
+	local min_ts = math.floor(now / 60) * 60
+	local mcur = H.load_wp_mcur()
+	if type(mcur) == "table" and tonumber(mcur.t) and tonumber(mcur.t) ~= min_ts then
+		if (tonumber(mcur.n) or 0) > 0 then
+			local mdoc, m_empty = H.load_wp_mins()
+			if m_empty and (tonumber(doc.last_flush) or 0) > 0 then
+				mdoc.last_flush = tonumber(doc.last_flush)
+			end
+			mdoc.pts = H.upsert_wp_min(mdoc.pts, H.wp_mincur_to_tuple(mcur), keep_days)
+			H.prune_wp_mins(mdoc, now, keep_days)
+			mdoc.dirty = true
+			save_json_map(H.wanpulse_mins_tmp_path(), mdoc)
+		end
+		mcur = H.new_wp_mcur(min_ts)
+	elseif not (type(mcur) == "table" and tonumber(mcur.t) == min_ts) then
+		mcur = H.new_wp_mcur(min_ts)
+	end
+	H.wp_mcur_add(mcur, sample, dq_drops)
+	H.save_wp_mcur(mcur)
 
 	-- Update compact hourly rollup bucket
 	local hkey, hts = os.date("%Y-%m-%d %H", now), math.floor(now / 3600) * 3600
@@ -1316,16 +1539,11 @@ function M.wanpulse_sample(now)
 	if (tonumber(sample.cn_loss) or 0) > 0 then
 		b.loss = (tonumber(b.loss) or 0) + (tonumber(sample.cn_loss) or 1)
 	end
-	local v_q11 = tonumber(sample.q11_drops)
-	if v_q11 and v_q11 >= 0 then
-		if prev_q11 ~= nil then
-			local dq = (v_q11 >= prev_q11) and (v_q11 - prev_q11) or v_q11
-			if dq > 0 then b.drops = (tonumber(b.drops) or 0) + dq end
-		end
-		doc.last_q11_drops = v_q11
+	if dq_drops > 0 then
+		b.drops = (tonumber(b.drops) or 0) + dq_drops
 	end
 
-	prune_wanpulse_doc(doc, now)
+	prune_wanpulse_doc(doc, now, keep_days)
 
 	-- Clone latest so luci.jsonc.stringify does not treat the shared reference with doc.samples[#] as a cycle (emitting null)
 	local latest = {}
@@ -1334,15 +1552,17 @@ function M.wanpulse_sample(now)
 	doc.ts, doc.wan_dev, doc.wan_up, doc.wan_uptime = now, wan_dev, (wan_st.up == true), tonumber(wan_st.uptime) or 0
 	doc.wan_ip, doc.wan_ip6, doc.wan_target, doc.wan_target_label = wan_ip, wan_ip6, wan_target, wan_target_label
 	doc.dns_target, doc.proxy_target, doc.jitter_ms, doc.loss_pct, doc.latest = isp_dns .. ":53", proxy_target, jitter_ms, loss_pct, latest
+	doc.proxy_active = caps.proxy_active and true or false
 	doc.dirty = true
-	-- 900s dirty-gated flash checkpoint to avoid flash wear
-	if doc.dirty == true and (now - (tonumber(doc.last_flush) or 0)) >= WAN_PULSE_FLUSH_SEC then
-		local prev_flush = tonumber(doc.last_flush) or 0
+	-- 900s dirty-gated flash checkpoint for both hourly doc and 1m RRD
+	local doc_prev_flush = tonumber(doc.last_flush) or 0
+	if doc.dirty == true and (now - doc_prev_flush) >= WAN_PULSE_FLUSH_SEC then
 		doc.last_flush = now; doc.dirty = false
 		if save_json_map(H.wanpulse_persist_path(), doc) == false then
-			doc.dirty = true; doc.last_flush = prev_flush
+			doc.dirty = true; doc.last_flush = doc_prev_flush
 		end
 	end
+	H.flush_wp_mins(now, false, keep_days, doc_prev_flush)
 	save_json_map(H.wanpulse_tmp_path(), doc)
 	return doc
 end
@@ -1350,18 +1570,280 @@ end
 function M.wanpulse_flush(now, force)
 	now = tonumber(now) or (D.now_fn and D.now_fn()) or os.time()
 	local doc, is_empty = load_wanpulse_doc()
-	if is_empty then return { ok = true, flushed = false } end
-	if doc.dirty == true and (force == true or (now - (tonumber(doc.last_flush) or 0)) >= WAN_PULSE_FLUSH_SEC) then
-		local prev_flush = tonumber(doc.last_flush) or 0
+	local keep_days = H.wanpulse_keep_days()
+	local doc_prev_flush = (not is_empty) and (tonumber(doc.last_flush) or 0) or 0
+	local ok_all, flushed_any = true, false
+	if not is_empty and doc.dirty == true and (force == true or (now - doc_prev_flush) >= WAN_PULSE_FLUSH_SEC) then
 		doc.last_flush = now; doc.dirty = false
 		if save_json_map(H.wanpulse_persist_path(), doc) == false then
-			doc.dirty = true; doc.last_flush = prev_flush
-			return { ok = false, flushed = false }
+			doc.dirty = true; doc.last_flush = doc_prev_flush
+			ok_all = false
+		else
+			save_json_map(H.wanpulse_tmp_path(), doc)
+			flushed_any = true
 		end
-		save_json_map(H.wanpulse_tmp_path(), doc)
-		return { ok = true, flushed = true, last_flush = now }
 	end
+	local ok_m, fl_m = H.flush_wp_mins(now, force, keep_days, doc_prev_flush)
+	if not ok_m then ok_all = false end
+	if fl_m then flushed_any = true end
+	if not ok_all then return { ok = false, flushed = flushed_any } end
+	if flushed_any then return { ok = true, flushed = true, last_flush = now } end
 	return { ok = true, flushed = false }
+end
+
+H.WP_SPAN_SECS = {
+	["15m"] = 900, ["1h"] = 3600, ["6h"] = 21600, ["24h"] = 86400,
+	["7d"] = 604800, ["30d"] = 2592000, ["90d"] = 7776000,
+}
+
+function M.wanpulseseries(opts)
+	opts = type(opts) == "table" and opts or {}
+	local now = (D.now_fn and D.now_fn()) or os.time()
+	local max_pts = math.max(30, math.min(360, math.floor(tonumber(opts.max_points) or 160)))
+	local span = trim(tostring(opts.span or "")):lower()
+	local rs, re = tonumber(opts.start_ts), tonumber(opts.end_ts)
+	local has_custom = (rs ~= nil and re ~= nil and re > rs)
+	local s_ts, e_ts
+	if has_custom then
+		s_ts, e_ts = math.floor(rs), math.floor(re)
+		if e_ts > now + 60 then e_ts = now + 60 end
+		if e_ts - s_ts < 120 then s_ts = e_ts - 120 end
+	elseif H.WP_SPAN_SECS[span] then
+		s_ts, e_ts = now - H.WP_SPAN_SECS[span], now
+	elseif span == "all" then
+		s_ts, e_ts = 0, now
+	else
+		span = "15m"; s_ts, e_ts = now - 900, now
+	end
+
+	local doc = load_wanpulse_doc()
+	local live_samples = type(doc.samples) == "table" and doc.samples or {}
+	local mpts = H.load_wp_mins_merged().pts or {}
+	local hourly = type(doc.hourly) == "table" and doc.hourly or {}
+
+	local earliest, day_set = nil, {}
+	local function track_ts(t)
+		t = tonumber(t)
+		if not t or t <= 0 then return end
+		if not earliest or t < earliest then earliest = t end
+		day_set[os.date("%Y-%m-%d", t)] = true
+	end
+	for _, s in ipairs(live_samples) do if type(s) == "table" then track_ts(s.ts) end end
+	for _, p in ipairs(mpts) do if type(p) == "table" then track_ts(p[1]) end end
+	for _, b in ipairs(hourly) do if type(b) == "table" then track_ts(b.ts) end end
+	local available_days = {}
+	for dk in pairs(day_set) do available_days[#available_days + 1] = dk end
+	table.sort(available_days)
+
+	if not has_custom and span == "all" then
+		s_ts = (earliest and earliest > 0 and earliest < e_ts) and earliest or (e_ts - 900)
+		if e_ts - s_ts < 120 then s_ts = e_ts - 120 end
+	end
+
+	local function pos_ms(v)
+		v = tonumber(v)
+		return (v ~= nil and v >= 0) and H.round1(v) or nil
+	end
+
+	-- Extract normalized candidate points for each tier within [s_ts, e_ts]
+	local pts_15s, prev_q = {}, nil
+	for _, s in ipairs(live_samples) do
+		if type(s) == "table" then
+			local t = tonumber(s.ts)
+			local cur_q = tonumber(s.q11_drops)
+			local dp = tonumber(s.drops)
+			if dp == nil then
+				if cur_q and cur_q >= 0 and prev_q ~= nil then
+					dp = (cur_q >= prev_q) and (cur_q - prev_q) or cur_q
+				else
+					dp = 0
+				end
+			end
+			if cur_q and cur_q >= 0 then prev_q = cur_q end
+			if t and t >= s_ts and t <= e_ts then
+				local cn = pos_ms(s.cn_ms)
+				pts_15s[#pts_15s + 1] = {
+					ts = t, cn_ms = cn, cn_max = cn,
+					dns_ms = pos_ms(s.dns_ms), proxy_ms = pos_ms(s.proxy_ms),
+					loss = (tonumber(s.cn_loss) or 0) > 0 and math.floor(tonumber(s.cn_loss) or 1) or 0,
+					drops = math.max(0, math.floor(dp or 0)),
+				}
+			end
+		end
+	end
+	table.sort(pts_15s, function(a, b) return a.ts < b.ts end)
+
+	local m_start, m_end, pts_1m = math.floor(s_ts / 60) * 60, math.floor(e_ts / 60) * 60, {}
+	for _, p in ipairs(mpts) do
+		if type(p) == "table" then
+			local t = tonumber(p[1])
+			if t and t >= m_start and t <= m_end then
+				local cn = pos_ms(p[2])
+				pts_1m[#pts_1m + 1] = {
+					ts = t, cn_ms = cn, cn_max = pos_ms(p[3]) or cn,
+					dns_ms = pos_ms(p[4]), proxy_ms = pos_ms(p[5]),
+					loss = math.max(0, math.floor(tonumber(p[6]) or 0)),
+					drops = math.max(0, math.floor(tonumber(p[7]) or 0)),
+				}
+			end
+		end
+	end
+	table.sort(pts_1m, function(a, b) return a.ts < b.ts end)
+
+	local h_start, h_end, pts_1h, hourly_probes = math.floor(s_ts / 3600) * 3600, math.floor(e_ts / 3600) * 3600, {}, 0
+	for _, b in ipairs(hourly) do
+		if type(b) == "table" then
+			local t = tonumber(b.ts)
+			if t and t >= h_start and t <= h_end then
+				local cn_n, dns_n, prx_n = tonumber(b.cn_n) or 0, tonumber(b.dns_n) or 0, tonumber(b.proxy_n) or 0
+				local cn = (cn_n > 0) and H.round1((tonumber(b.cn_sum) or 0) / cn_n) or nil
+				local cn_mx = (cn_n > 0 and tonumber(b.cn_max)) and H.round1(tonumber(b.cn_max)) or cn
+				pts_1h[#pts_1h + 1] = {
+					ts = t, cn_ms = cn, cn_max = cn_mx,
+					dns_ms = (dns_n > 0) and H.round1((tonumber(b.dns_sum) or 0) / dns_n) or nil,
+					proxy_ms = (prx_n > 0) and H.round1((tonumber(b.proxy_sum) or 0) / prx_n) or nil,
+					loss = math.max(0, math.floor(tonumber(b.loss) or 0)),
+					drops = math.max(0, math.floor(tonumber(b.drops) or 0)),
+				}
+				hourly_probes = hourly_probes + (tonumber(b.n) or 0)
+			end
+		end
+	end
+	table.sort(pts_1h, function(a, b) return a.ts < b.ts end)
+
+	-- Resolution selection with graceful fallback when preferred tier has 0 points in range
+	local has_live, has_mins, has_hourly = (#pts_15s > 0), (#pts_1m > 0), (#pts_1h > 0)
+	local dur, res, base_step, raw_pts = e_ts - s_ts, nil, nil, nil
+	if (not has_custom and span == "15m") or (dur <= 1800 and has_live) then
+		res, base_step, raw_pts = "15s", 15, pts_15s
+	elseif dur <= 72 * 3600 and has_mins then
+		res, base_step, raw_pts = "1m", 60, pts_1m
+	elseif has_hourly then
+		res, base_step, raw_pts = "1h", 3600, pts_1h
+	elseif has_mins then
+		res, base_step, raw_pts = "1m", 60, pts_1m
+	elseif has_live then
+		res, base_step, raw_pts = "15s", 15, pts_15s
+	else
+		if dur <= 1800 then res, base_step = "15s", 15
+		elseif dur <= 72 * 3600 then res, base_step = "1m", 60
+		else res, base_step = "1h", 3600 end
+		raw_pts = {}
+	end
+	if #raw_pts == 0 then
+		if res == "15s" then
+			if has_mins then res, base_step, raw_pts = "1m", 60, pts_1m
+			elseif has_hourly then res, base_step, raw_pts = "1h", 3600, pts_1h end
+		elseif res == "1m" then
+			if has_hourly then res, base_step, raw_pts = "1h", 3600, pts_1h
+			elseif has_live then res, base_step, raw_pts = "15s", 15, pts_15s end
+		else
+			if has_mins then res, base_step, raw_pts = "1m", 60, pts_1m
+			elseif has_live then res, base_step, raw_pts = "15s", 15, pts_15s end
+		end
+	end
+
+	-- Exact window summary over pre-downsample points
+	local cn_vals, cn_sum, cn_min, cn_max = {}, 0, nil, nil
+	local dns_sum, dns_n, prx_sum, prx_n = 0, 0, 0, 0
+	local loss_cnt, drops_sum, m_denom = 0, 0, 0
+	for _, p in ipairs(raw_pts) do
+		if p.cn_ms ~= nil then
+			cn_vals[#cn_vals + 1] = p.cn_ms
+			cn_sum = cn_sum + p.cn_ms
+			if not cn_min or p.cn_ms < cn_min then cn_min = p.cn_ms end
+			if not cn_max or p.cn_ms > cn_max then cn_max = p.cn_ms end
+		end
+		if p.cn_max ~= nil and (not cn_max or p.cn_max > cn_max) then cn_max = p.cn_max end
+		if p.dns_ms ~= nil then dns_sum = dns_sum + p.dns_ms; dns_n = dns_n + 1 end
+		if p.proxy_ms ~= nil then prx_sum = prx_sum + p.proxy_ms; prx_n = prx_n + 1 end
+		loss_cnt = loss_cnt + (p.loss or 0)
+		drops_sum = drops_sum + (p.drops or 0)
+		m_denom = m_denom + math.max(1, (p.cn_ms ~= nil and 1 or 0) + (p.loss or 0))
+	end
+	local cn_p95 = nil
+	if #cn_vals > 0 then
+		table.sort(cn_vals)
+		local p95_i = math.max(1, math.min(#cn_vals, math.ceil(#cn_vals * 0.95)))
+		cn_p95 = H.round1(cn_vals[p95_i])
+	end
+	local loss_pct = 0
+	if #raw_pts > 0 and loss_cnt > 0 then
+		local denom = (res == "1h" and hourly_probes > 0) and hourly_probes
+			or (res == "15s" and #raw_pts)
+			or m_denom
+		if denom > 0 then loss_pct = H.round1(math.min(100, loss_cnt * 100 / denom)) end
+	end
+	local summary = {
+		cn_avg = (#cn_vals > 0) and H.round1(cn_sum / #cn_vals) or nil,
+		cn_p95 = cn_p95,
+		cn_max = cn_max and H.round1(cn_max) or nil,
+		cn_min = cn_min and H.round1(cn_min) or nil,
+		dns_avg = (dns_n > 0) and H.round1(dns_sum / dns_n) or nil,
+		proxy_avg = (prx_n > 0) and H.round1(prx_sum / prx_n) or nil,
+		loss_cnt = loss_cnt,
+		loss_pct = loss_pct,
+		drops = drops_sum,
+		count = #raw_pts,
+	}
+
+	-- Stride downsampling preserving peak cn_max and summing loss & drops
+	local step_sec, pts = base_step, raw_pts
+	if #raw_pts > max_pts then
+		local k = math.ceil(#raw_pts / max_pts)
+		step_sec = base_step * k
+		pts = {}
+		local i = 1
+		while i <= #raw_pts do
+			local j = math.min(#raw_pts, i + k - 1)
+			local c_sum, c_n, c_max = 0, 0, nil
+			local d_sum, d_n, p_sum, p_n, l_sum, dr_sum = 0, 0, 0, 0, 0, 0
+			for idx = i, j do
+				local r = raw_pts[idx]
+				if r.cn_ms ~= nil then
+					c_sum = c_sum + r.cn_ms; c_n = c_n + 1
+					if not c_max or r.cn_ms > c_max then c_max = r.cn_ms end
+				end
+				if r.cn_max ~= nil and (not c_max or r.cn_max > c_max) then c_max = r.cn_max end
+				if r.dns_ms ~= nil then d_sum = d_sum + r.dns_ms; d_n = d_n + 1 end
+				if r.proxy_ms ~= nil then p_sum = p_sum + r.proxy_ms; p_n = p_n + 1 end
+				l_sum = l_sum + (r.loss or 0)
+				dr_sum = dr_sum + (r.drops or 0)
+			end
+			pts[#pts + 1] = {
+				ts = raw_pts[i].ts,
+				cn_ms = (c_n > 0) and H.round1(c_sum / c_n) or nil,
+				cn_max = c_max and H.round1(c_max) or nil,
+				dns_ms = (d_n > 0) and H.round1(d_sum / d_n) or nil,
+				proxy_ms = (p_n > 0) and H.round1(p_sum / p_n) or nil,
+				loss = l_sum,
+				drops = dr_sum,
+			}
+			i = j + 1
+		end
+	end
+
+	local proxy_active = doc.proxy_active
+	if proxy_active == nil then
+		local caps = M.capabilities(false)
+		proxy_active = caps and caps.proxy_active == true or false
+	end
+	return ok({
+		ok = true,
+		resolution = res,
+		step_sec = step_sec,
+		start_ts = s_ts,
+		end_ts = e_ts,
+		min_ts = earliest or s_ts,
+		max_ts = now,
+		available_days = available_days,
+		points = pts,
+		summary = summary,
+		proxy_active = proxy_active == true,
+		wan_target = doc.wan_target or "",
+		dns_target = doc.dns_target or "",
+		proxy_target = doc.proxy_target or "",
+	})
 end
 
 local function build_wanpulse(caps)
@@ -1391,13 +1873,36 @@ local function build_wanpulse(caps)
 			}
 		end
 	end
+	local all_samples = type(doc.samples) == "table" and doc.samples or {}
+	local snap_samples = all_samples
+	if #all_samples > 60 then
+		snap_samples = {}
+		for i = #all_samples - 59, #all_samples do snap_samples[#snap_samples + 1] = all_samples[i] end
+	end
+	local mpts = H.load_wp_mins_merged().pts or {}
+	local min_ts, max_ts = nil, nil
+	local function upd_bounds(t)
+		t = tonumber(t)
+		if not t or t <= 0 then return end
+		if not min_ts or t < min_ts then min_ts = t end
+		if not max_ts or t > max_ts then max_ts = t end
+	end
+	for _, s in ipairs(all_samples) do if type(s) == "table" then upd_bounds(s.ts) end end
+	if #mpts > 0 then upd_bounds(mpts[1][1]); upd_bounds(mpts[#mpts][1]) end
+	for _, b in ipairs(hourly_out) do upd_bounds(b.ts) end
+	local now_ts = (D.now_fn and D.now_fn()) or os.time()
+
 	local out = {}
 	for k, v in pairs(doc) do
 		if k ~= "dirty" and k ~= "last_flush" and k ~= "last_q11_drops" then out[k] = v end
 	end
+	out.samples = snap_samples
 	out.hourly = hourly_out
 	out.retention_days = tonumber(pol and pol.wan_pulse_days) or 7
+	out.persisted_mins = #mpts
 	out.persisted_hours = #hourly_out
+	out.min_ts = min_ts or tonumber(doc.ts) or now_ts
+	out.max_ts = max_ts or tonumber(doc.ts) or now_ts
 	if not out.wan_target or out.wan_target == "" then out.wan_target, out.wan_target_label = "223.5.5.5", out.wan_target_label or "Public" end
 	if not out.dns_target or out.dns_target == "" then out.dns_target = M.discover_upstream_dns() .. ":53" end
 	if out.proxy_target == nil then out.proxy_target = "" end
@@ -1937,7 +2442,8 @@ function H.storage_paths()
 		loginlog_flash = { D.LOGIN_LOG or (sd .. "/login.log"), sd .. "/block-audit.log" },
 		evlog_tmpfs = { D.EVLOG_FILE or (td .. "/zora-events.log") },
 		dnshits_flash = { D.DNSHITS_FILE or (sd .. "/dnshits.json") }, dnshits_tmpfs = { td .. "/zora-dnshits-cursor.json", td .. "/zora-dnshits-cache.json" },
-		wan_pulse_flash = { H.wanpulse_persist_path() }, wan_pulse_tmpfs = { H.wanpulse_tmp_path() },
+		wan_pulse_flash = { H.wanpulse_persist_path(), H.wanpulse_mins_file_path() },
+		wan_pulse_tmpfs = { H.wanpulse_tmp_path(), H.wanpulse_mins_tmp_path(), H.wanpulse_mincur_tmp_path() },
 		legacy_flash = { sd .. "/fakeip.json", sd .. "/ct_seen.json", sd .. "/honk_pending.json", sd .. "/honk_seen.json" },
 	}
 end
@@ -1998,7 +2504,7 @@ function M.storagestatus()
 		{ id = "loginlog", loc = "flash", f = sp.loginlog_flash, ret = string.format("rolling ≤%dKB", pol.log_max_kb) },
 		{ id = "evlog", loc = "tmpfs", t = sp.evlog_tmpfs, ret = string.format("%d–%d lines / %dKB", pol.evlog_max_lines, pol.evlog_max_lines + 200, pol.log_max_kb) },
 		{ id = "dnshits", loc = "flash+tmpfs", f = sp.dnshits_flash, t = sp.dnshits_tmpfs, ret = string.format("%dd hourly + 300 recent", pol.dnshits_days or 30) },
-		{ id = "wan_pulse", loc = "flash+tmpfs", f = sp.wan_pulse_flash, t = sp.wan_pulse_tmpfs, ret = string.format("15m(15s) · %dd(1h)", pol.wan_pulse_days or 7), retention_days = pol.wan_pulse_days or 7 },
+		{ id = "wan_pulse", loc = "flash+tmpfs", f = sp.wan_pulse_flash, t = sp.wan_pulse_tmpfs, ret = string.format("30m(15s) · %dd(1m) · %dd(1h)", math.min(pol.wan_pulse_days or 7, 30), pol.wan_pulse_days or 7), retention_days = pol.wan_pulse_days or 7 },
 		{ id = "legacy", loc = "flash", f = sp.legacy_flash, ret = "obsolete", nonzero = true },
 	}
 	for _, spec in ipairs(specs) do
@@ -2073,9 +2579,9 @@ function M.storagepolicyset(payload)
 	for _, h in ipairs({ { "devapps", D.devapps_apply_policy }, { "presence", D.presence_apply_policy }, { "evlog", D.evlog_apply_policy }, { "dnshits", D.dnshits_apply_policy } }) do
 		run_hook(h[1], h[2])
 	end
+	local wp_now = (D.now_fn and D.now_fn()) or os.time()
 	local wp_doc, wp_empty = load_wanpulse_doc()
 	if not wp_empty then
-		local wp_now = (D.now_fn and D.now_fn()) or os.time()
 		local wp_changed = prune_wanpulse_doc(wp_doc, wp_now, pol.wan_pulse_days)
 		if wp_changed or wp_doc.dirty == true then
 			local prev_flush = tonumber(wp_doc.last_flush) or 0
@@ -2085,6 +2591,19 @@ function M.storagepolicyset(payload)
 				warnings[#warnings + 1] = "wan_pulse"
 			end
 			save_json_map(H.wanpulse_tmp_path(), wp_doc)
+		end
+	end
+	local wp_mdoc, wp_m_empty = H.load_wp_mins()
+	if not wp_m_empty then
+		local wp_m_changed = H.prune_wp_mins(wp_mdoc, wp_now, pol.wan_pulse_days)
+		if wp_m_changed or wp_mdoc.dirty == true then
+			local prev_mflush = tonumber(wp_mdoc.last_flush) or 0
+			wp_mdoc.last_flush = wp_now; wp_mdoc.dirty = false
+			if save_json_map(H.wanpulse_mins_file_path(), wp_mdoc) == false then
+				wp_mdoc.dirty = true; wp_mdoc.last_flush = prev_mflush
+				warnings[#warnings + 1] = "wan_pulse_mins"
+			end
+			save_json_map(H.wanpulse_mins_tmp_path(), wp_mdoc)
 		end
 	end
 	local cap_b = pol.log_max_kb * 1024
@@ -2126,6 +2645,7 @@ function M.storageclean(target, confirm)
 	}
 	local spec = specs[target]
 	if spec then
+		if target == "wan_pulse" then H.wp_mcur = nil end
 		if spec.hook then
 			local b1 = sum_all(spec.lists)
 			if spec.pcall_hook then pcall(spec.hook)
@@ -2144,6 +2664,7 @@ function M.storageclean(target, confirm)
 		local lk = jsonm.lock(sp.appstat, 5); if not lk then return err("busy") end
 		local st = load_json_map(sp.appstat, empty_tbl)
 		st.apps, st.dev, st.low, st.hist = {}, {}, nil, {} -- preserve proxy ledger fields
+		st.apps_up, st.apps_dn, st.dev_up, st.dev_dn = {}, {}, {}, {}
 		local saved = save_json_map(sp.appstat, st); jsonm.unlock(lk)
 		if not saved then return err("cannot save appstats") end
 		save_json_map(sp.appips, {}); if D.invalidate_idx then pcall(D.invalidate_idx) end

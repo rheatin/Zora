@@ -40,6 +40,7 @@
 					"autodirectview",
 					"liveflows",
 					"wanpulse",
+					"wanpulseseries",
 					"ingressradar",
 					"dnsradar",
 					"proxymap",
