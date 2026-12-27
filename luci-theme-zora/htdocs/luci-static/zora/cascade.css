@@ -2955,6 +2955,9 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-ep-refresh-btn.is-spinning svg { animation: zoraSpin 0.7s linear infinite; }
 .zora-ep-sched-box { margin-top: 8px; border-radius: 12px; border: 1px solid var(--hairline); }
 /* Concrete Domains & IPs List */
+.zora-ep-sortbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; padding: 0 2px; }
+.zora-ep-sort-sum { font-size: var(--fs-xs); color: var(--ink-muted); white-space: nowrap; }
+.zora-ep-sortbar .zora-mini-seg .seg-btn { padding: 0 8px; }
 .zora-ep-list { display: flex; flex-direction: column; border-radius: 13px; background: var(--surface-recessed); border: 1px solid var(--hairline); overflow: hidden; }
 .zora-ep-row { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; border: none; transition: background-color 140ms var(--ease-out); }
 .zora-ep-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -3015,11 +3018,38 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 	.zora-ep-acts { justify-content: flex-end; }
 }
 
+/* Device Inspector On-Demand Active Connections */
+.zora-df-wrap { display: flex; flex-direction: column; gap: 8px; padding: 10px 0 2px; border-top: 1px solid var(--hairline); min-width: 0; }
+.zora-df-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.zora-df-head-meta { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.zora-df-cnt { font-size: var(--fs-xs); color: var(--ink-muted); white-space: nowrap; }
+.zora-df-more { height: var(--ctrl-h-xs); min-height: var(--ctrl-h-xs); padding: 0 8px; border: 1px solid var(--hairline); border-radius: var(--radius-pill); background: transparent; color: var(--accent); font-family: inherit; font-size: var(--fs-xs); font-weight: var(--fw-medium); cursor: pointer; white-space: nowrap; transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out); }
+.zora-df-list { display: flex; flex-direction: column; border-radius: 13px; background: var(--surface-recessed); border: 1px solid var(--hairline); overflow: hidden; }
+.zora-df-row { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; min-width: 0; transition: background-color 140ms var(--ease-out); }
+.zora-df-row.is-active-rate { background: color-mix(in srgb, var(--ok) 4%, transparent); }
+.zora-df-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.zora-df-target-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.zora-df-target { font-size: var(--fs-sm); font-weight: 600; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.zora-df-sub { display: flex; align-items: center; gap: 4px; font-size: var(--fs-micro); color: var(--ink-muted); min-width: 0; overflow: hidden; white-space: nowrap; }
+.zora-df-sub > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-df-sep { opacity: 0.4; flex-shrink: 0; }
+.zora-df-route.is-direct { color: var(--direct-down); font-weight: 500; }
+.zora-df-route.is-proxy { color: var(--proxy-down); font-weight: 500; }
+.zora-df-route.is-final { color: var(--warn); font-weight: 500; }
+.zora-df-app { color: var(--ink-secondary); }
+.zora-df-right { display: inline-flex; align-items: center; flex-shrink: 0; }
+.zora-df-idle { font-size: var(--fs-xs); font-weight: 500; color: var(--ink-muted); white-space: nowrap; }
+.zora-df-empty { padding: 10px 12px; text-align: center; color: var(--ink-muted); font-size: var(--fs-xs); border-radius: 11px; background: var(--surface-recessed); border: 1px dashed var(--hairline-strong); }
+@media (hover: hover) and (pointer: fine) {
+	.zora-df-row:hover, .zora-df-row.is-active-rate:hover { background: var(--surface-recessed-hover); }
+	.zora-df-more:hover { background: var(--accent-soft); border-color: rgba(var(--accent-rgb), 0.34); }
+}
+
 /* === UNIVERSAL CALM STATIC LIST ROW HAIRLINES (ZERO HOVER FLASH, ZERO :has()) — Ultra-faint static 0.5px (2x) inset hairlines; soft hover pills glide — over them with zero opacity toggling and zero corner geometry shift. === */
 .zora-ing-row { position: relative; border-radius: 10px; border-bottom: none; }
-.zora-dr-row:not(:last-child)::after, .zora-lf-row:not(:last-child)::after, .zora-ad-row:not(:last-child)::after, .zora-audit-row:not(:last-child)::after, .zora-evlog-row:not(:last-child)::after, .zora-ing-row:not(:last-child)::after, .zora-ir-pend-row:not(:last-child)::after, .zora-ep-row:not(:last-child)::after, .zora-dh-row:not(:last-child)::after, .client-card:not(:last-child)::after, .zora-gc-card:not(:last-child)::after, .zora-pl-row:not(:last-child)::after, .zora-ut-mini-row:not(:last-child)::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 1px; background: linear-gradient(90deg, transparent 0%, var(--hairline) 10px, var(--hairline) calc(100% - 10px), transparent 100%); pointer-events: none; opacity: 0.45; }
+.zora-dr-row:not(:last-child)::after, .zora-lf-row:not(:last-child)::after, .zora-df-row:not(:last-child)::after, .zora-ad-row:not(:last-child)::after, .zora-audit-row:not(:last-child)::after, .zora-evlog-row:not(:last-child)::after, .zora-ing-row:not(:last-child)::after, .zora-ir-pend-row:not(:last-child)::after, .zora-ep-row:not(:last-child)::after, .zora-dh-row:not(:last-child)::after, .client-card:not(:last-child)::after, .zora-gc-card:not(:last-child)::after, .zora-pl-row:not(:last-child)::after, .zora-ut-mini-row:not(:last-child)::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 1px; background: linear-gradient(90deg, transparent 0%, var(--hairline) 10px, var(--hairline) calc(100% - 10px), transparent 100%); pointer-events: none; opacity: 0.45; }
 .client-card:not(:last-child)::after { left: 14px; right: 14px; z-index: 2; }
-.zora-ep-row:not(:last-child)::after { left: 11px; right: 11px; }
+.zora-ep-row:not(:last-child)::after, .zora-df-row:not(:last-child)::after { left: 10px; right: 10px; }
 .zora-dh-row.is-open::after { opacity: 0; }
 
 /* === DESKTOP SINGLE-LINE BENTO CARD HEADERS (ZERO VERTICAL BOUNCE ON LIVE TICKS) === */
