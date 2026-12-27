@@ -300,7 +300,7 @@ return baseclass.extend({
 		var inst = Object.create(this);
 		Object.assign(inst, {
 			ov: ov, data: {}, flowsMode: 'all', flowsFrozen: false, dnsTab: 'samples', dnsRange: '24h', dnsHitsView: 'top', dnsFrozen: false,
-			_dnsLiveTimer: null, _dnsLiveIntervalMs: 0, _dnsInFlight: false, _lfLiveTimer: null, _lfLiveBusy: false, editingGroupId: null, _flowsSeq: 0, _classifyTarget: null,
+			_dnsLiveTimer: null, _dnsLiveIntervalMs: 0, _dnsInFlight: false, _lfLiveBusy: false, editingGroupId: null, _flowsSeq: 0, _classifyTarget: null,
 			_adDryOpen: false, _adDryPending: false, _adDryDismissed: false, _adDryTimers: [],
 			groupDrawerEl: null, classifyModalEl: null, splitDrawerEl: null, _classifyKeepInspector: false,
 			_wpSites: {}, _wpProbeInFlight: false, _wpProbeAutoDone: false, _wpSplitState: null, _wpSplitSeq: 0, _wpAsnCache: {},
@@ -345,7 +345,6 @@ return baseclass.extend({
 		if (this._wpWheelTimer) { clearTimeout(this._wpWheelTimer); this._wpWheelTimer = null; }
 		this._wpBrushing = false;
 		this.closeGroupSchedMenu();
-		this.stopFlowsLiveTimer();
 		if (this._dnsLiveTimer) { clearInterval(this._dnsLiveTimer); this._dnsLiveTimer = null; this._dnsLiveIntervalMs = 0; }
 		if (Array.isArray(this._adDryTimers)) { this._adDryTimers.forEach(clearTimeout); this._adDryTimers = []; }
 	},
@@ -497,8 +496,7 @@ return baseclass.extend({
 		if (id === 'live_flows') {
 			var freezeBtn = mkFreeze('zora-lf-freeze', self.flowsFrozen, '_lfFreezeSig', function() {
 				var isEn = zi18n.isEn(); self.flowsFrozen = !self.flowsFrozen; self.updateLiveFlowsHeader();
-				if (self.flowsFrozen) self.stopFlowsLiveTimer();
-				else { self.startFlowsLiveTimer(); self.refreshLiveFlows(false, true); }
+				if (!self.flowsFrozen) self.refreshLiveFlows(false, true);
 				toast(self.flowsFrozen ? (isEn ? 'Live flows paused' : '实时流已暂停') : (isEn ? 'Live flows resumed' : '实时流已恢复'));
 			});
 			return shell(meta.title || zi18n.t('card.live_flows.title'), [E('span', { 'class': 'badge-pill is-accent', id: 'zora-lf-mode' }, '4-Way')], [
@@ -1862,32 +1860,22 @@ return baseclass.extend({
 		}).finally(function() { finishSpin(btn, startTs); });
 	},
 
-	stopFlowsLiveTimer: function() {
-		if (this._lfLiveTimer) { clearInterval(this._lfLiveTimer); this._lfLiveTimer = null; }
-	},
-
-	startFlowsLiveTimer: function() {
+	tickLiveFlows: function(didSlow) {
 		var self = this;
-		if (this.flowsFrozen) { this.stopFlowsLiveTimer(); return; }
-		if (this._lfLiveTimer) return;
-		this._lfLiveTimer = setInterval(function() {
-			if (document.hidden || self.flowsFrozen || self._lfLiveBusy) return;
-			if (self.ov && (self.ov.surface !== 'dashboard' || !self.ov.isWidgetVisible('live_flows'))) {
-				if (self.ov.surface !== 'dashboard') self.stopFlowsLiveTimer();
-				return;
-			}
-			var box = document.getElementById('zora-lf-body');
-			if (!box) { self.stopFlowsLiveTimer(); return; }
-			var card = box.closest ? box.closest('.bento-card') : null;
-			if ((card && (card.hidden || card.offsetParent === null)) || box.offsetParent === null) return;
-			if (box.querySelector('.zora-lf-row:hover')) return;
-			self._lfLiveBusy = true;
-			Promise.resolve(self.refreshLiveFlows(true, false)).then(function() {
-				self._lfLiveBusy = false;
-			}, function() {
-				self._lfLiveBusy = false;
-			});
-		}, 2000);
+		if (didSlow && this.flowsMode === 'all') return;
+		if (document.hidden || this.flowsFrozen || this._lfLiveBusy) return;
+		if (this.ov && (this.ov.surface !== 'dashboard' || this.ov.livePaused || !this.ov.isWidgetVisible('live_flows'))) return;
+		var box = document.getElementById('zora-lf-body');
+		if (!box || box.offsetParent === null) return;
+		var card = box.closest ? box.closest('.bento-card') : null;
+		if (card && (card.hidden || card.offsetParent === null)) return;
+		if (box.querySelector('.zora-lf-row:hover')) return;
+		this._lfLiveBusy = true;
+		Promise.resolve(this.refreshLiveFlows(true, false)).then(function() {
+			self._lfLiveBusy = false;
+		}).catch(function() {
+			self._lfLiveBusy = false;
+		});
 	},
 
 	updateLiveFlowsHeader: function() {
@@ -1918,8 +1906,6 @@ return baseclass.extend({
 		var ov = this.ov, box = ov.byId('zora-lf-body'); if (!box) return;
 		var lang = zi18n.getLang(), en = (lang === 'en');
 		this.updateLiveFlowsHeader();
-		if (this.flowsFrozen) this.stopFlowsLiveTimer();
-		else if (ov && ov.surface === 'dashboard' && ov.isWidgetVisible('live_flows')) this.startFlowsLiveTimer();
 		var d = this.data.live_flows;
 		if (!d) { safeHtmlPatch(box, '_lfSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))); }); return; }
 		// Preserve hover & clickable action buttons while the user is inspecting a flow row

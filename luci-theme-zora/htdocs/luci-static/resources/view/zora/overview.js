@@ -99,6 +99,28 @@ function fmtDirCompact(up, dn, wide, sep) {
 	return '<span class="zora-dir-dn">&darr;&nbsp;' + esc(fn(dn)) + '</span>' + mid + '<span class="zora-dir-up">&uarr;&nbsp;' + esc(fn(up)) + '</span>';
 }
 
+function buildLiveRatePillHtml(upBps, dnBps) {
+	var ub = Number(upBps) || 0, db = Number(dnBps) || 0;
+	if (ub + db <= 0) return '';
+	return '<span class="zora-lf-rate tabular" data-tip="' + esc(Ltxt('实时速率: ↓ ' + fmtRate(db) + ' · ↑ ' + fmtRate(ub), 'Live: ↓ ' + fmtRate(db) + ' · ↑ ' + fmtRate(ub))) + '">' +
+		(db > 0 ? '<span class="zora-dir-dn">&darr; ' + esc(fmtRate(db)) + '</span>' : '') +
+		(ub > 0 ? '<span class="zora-dir-up">&uarr; ' + esc(fmtRate(ub)) + '</span>' : '') +
+	'</span>';
+}
+
+function setInspMetaWithRate(metaParts, upBps, dnBps) {
+	var metaEl = dom.byId('zora-insp-meta');
+	if (!metaEl) return;
+	var text = metaParts.join(' · '), rateHtml = buildLiveRatePillHtml(upBps, dnBps);
+	if (rateHtml) {
+		var html = '<span>' + esc(text) + '</span> ' + rateHtml;
+		if (metaEl._zoraMetaHtml !== html || metaEl.childNodes.length <= 1) { metaEl.innerHTML = html; metaEl._zoraMetaHtml = html; }
+	} else {
+		metaEl._zoraMetaHtml = null;
+		setTextIf(metaEl, text);
+	}
+}
+
 function calcAppBarPcts(pct, up, dn) {
 	pct = Math.max(0, Math.min(100, Number(pct) || 0));
 	up = Math.max(0, Number(up) || 0);
@@ -378,7 +400,7 @@ return view.extend({
 			trendMode: '4way', trendSelectedIdx: null, _trendState: null, trendDrawerIdx: null, trendDrawerSort: 'total', _trendDrawerData: null,
 			appsRange: 'today', appsViewMode: 'app', _inspStack: [], activeDrawerIp: null, activeDrawerMac: null,
 			_inspTab: 'overview', _inspAppTab: 'devices', _inspDevAppSchedOpen: false, _inspAppsRange: 'today', _inspAppsMetric: 'bytes',
-			_inspAppsToken: 0, _inspEpToken: 0, _tweens: {}, _cardObserver: null, _uptimeBaseSec: null, _uptimeSyncedAt: 0, _uptimeTimer: null,
+			_inspAppsToken: 0, _inspEpToken: 0, _inspEpRefresh: null, _inspEpBusy: false, _tweens: {}, _cardObserver: null, _uptimeBaseSec: null, _uptimeSyncedAt: 0, _uptimeTimer: null,
 			dash: {}, trafficClients: {}, trafficTrend: {}, health: {}, selfcheck: {}, devInv: [], devInvByMac: {}, devInvByIp: {},
 			appStats: {}, qosRules: [], logEntries: [], ingressRadar: {}, eventsTab: null, _eventsTabPicked: false,
 			tagData: {}, flowsData: {}, capabilities: {}, appList: [], updateInfo: null, _updateCheckScheduled: false, _wallpaperLoaded: false,
@@ -720,7 +742,6 @@ return view.extend({
 			if (activeWrap) triggerTransientAnim(activeWrap, 'zora-sec-enter', ['zora-sec-enter'], 260);
 		}
 		if (nextSurf === 'settings') {
-			if (this.zwidgets && typeof this.zwidgets.stopFlowsLiveTimer === 'function') this.zwidgets.stopFlowsLiveTimer();
 			this.setEditMode(false, true);
 			this.settingsCtrl.mount(this.settingsWrapEl, this.settingsSection);
 		} else {
@@ -1423,7 +1444,8 @@ return view.extend({
 			if (this.isWidgetVisible('qos')) this.updateQosCard();
 			if (this.zwidgets) this.zwidgets.updateAll();
 		}
-		if (this.activeDrawerIp || this.activeDrawerMac) this.refreshOpenInspectorValues();
+		if (this.zwidgets && typeof this.zwidgets.tickLiveFlows === 'function') this.zwidgets.tickLiveFlows(didSlow);
+		if (this.activeDrawerIp || this.activeDrawerMac || this._inspEpRefresh) this.refreshOpenInspectorValues();
 	},
 
 	updateWidget: function(id) {
@@ -2772,6 +2794,7 @@ return view.extend({
 		if (!entry) return;
 		this.closeIconPicker();
 		this._inspHistToken = (this._inspHistToken || 0) + 1; this._inspAppsToken = (this._inspAppsToken || 0) + 1; this._inspEpToken = (this._inspEpToken || 0) + 1;
+		this._inspEpRefresh = null; this._inspEpBusy = false;
 		this.syncInspectorBackBtn();
 		if (entry.kind === 'app') this.renderAppInspector(entry);
 		else if (entry.kind === 'devapp') this.renderDevAppInspector(entry);
@@ -3204,9 +3227,14 @@ return view.extend({
 			});
 		});
 
-		var loadData = function() {
+		var loadData = function(silent) {
+			self._inspEpBusy = true;
 			zrpc.callAppEndpoints(appName, '', '').then(function(res) {
-				if (self._inspEpToken !== token || !document.body.contains(body)) return;
+				if (self._inspEpToken !== token) return;
+				self._inspEpBusy = false;
+				if (!document.body.contains(body)) return;
+				if (silent && self.drawerEl && self.drawerEl.querySelector('.zora-ep-row:hover, .zora-app-dev-card:hover')) return;
+				var drawerSc = self.drawerEl ? self.drawerEl.scrollTop : 0, bodySc = body.scrollTop;
 				res = res || {};
 				var resolvedApp = res.app || appName, resolvedCls = res.app_class || appClass || '';
 				entry.appClass = resolvedCls;
@@ -3219,12 +3247,15 @@ return view.extend({
 				var totDn = Number(res.total_dn_bytes != null ? res.total_dn_bytes : (res.dn_bytes || 0)) || 0;
 				if (totUp + totDn <= 0 && devs.length) devs.forEach(function(d) { totUp += Number(d.up_bytes || 0); totDn += Number(d.dn_bytes || 0); });
 				if (totUp + totDn <= 0 && cachedApp) { totUp = Number(cachedApp.up_bytes || 0); totDn = Number(cachedApp.dn_bytes || 0); }
+				var appUpBps = Number(res.up_bps || 0), appDnBps = Number(res.dn_bps || 0);
+				if (appUpBps + appDnBps <= 0 && devs.length) devs.forEach(function(d) { appUpBps += Number(d.up_bps || 0); appDnBps += Number(d.dn_bps || 0); });
+				if (appUpBps + appDnBps <= 0 && eps.length) eps.forEach(function(ep) { appUpBps += Number(ep.up_bps || 0); appDnBps += Number(ep.dn_bps || 0); });
 				if (resolvedCls) metaParts.push(resolvedCls);
 				metaParts.push(fmtBytes(totalBytes));
 				if (totUp + totDn > 0) metaParts.push('↓ ' + fmtBytes(totDn) + ' / ↑ ' + fmtBytes(totUp));
 				if (dirB > 0 || prxB > 0) metaParts.push(T('ep.direct') + ' ' + fmtBytes(dirB) + ' / ' + T('ep.proxy') + ' ' + fmtBytes(prxB));
 				metaParts.push(T('apps.dev_count', { n: devs.length }));
-				setTextIf(dom.byId('zora-insp-meta'), metaParts.join(' · '));
+				setInspMetaWithRate(metaParts, appUpBps, appDnBps);
 				setTextIf(dom.byId('zora-app-tab-devices'), T('ep.tab_devices') + (devs.length ? (' (' + devs.length + ')') : ''));
 				setTextIf(dom.byId('zora-app-tab-endpoints'), T('ep.tab_endpoints') + (eps.length ? (' (' + eps.length + ')') : ''));
 
@@ -3240,19 +3271,24 @@ return view.extend({
 							var pct = Math.max(4, Math.round((Number(d.bytes || 0) * 100) / maxDevB)), share = Math.round((Number(d.bytes || 0) * 100) / denom);
 							var epCnt = Number(d.endpoints_count || 0), lastStr = fmtHHMM(d.last_ts), subParts = [];
 							var dUp = Number(d.up_bytes || 0), dDn = Number(d.dn_bytes || 0), dDirHtml = fmtDirCompact(dUp, dDn, true), dDirTip = fmtDirTip(dUp, dDn);
+							var dLiveHtml = buildLiveRatePillHtml(d.up_bps, d.dn_bps);
 							if (d.ip && dn !== d.ip) subParts.push(d.ip);
 							if (epCnt > 0) subParts.push(T('ep.ep_count', { n: epCnt }));
 							if (lastStr) subParts.push(lastStr);
+							var devSubHtml = (subParts.length || dLiveHtml)
+								? ('<div class="zora-app-dev-sub mono tabular"' + (dLiveHtml ? ' style="display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;white-space:normal;"' : '') + '>' +
+									(subParts.length ? ('<span>' + esc(subParts.join(' · ')) + '</span>') : '') + dLiveHtml + '</div>')
+								: '';
 							return hRow('zora-app-dev-card', hRow('zora-app-dev-row', [
 								zicons.deviceBadgeHTML(info, 30),
 								hRow('zora-app-dev-mid', [
 									hRow('zora-app-dev-top', [
-										d.active ? '<span class="zora-ep-live-dot" title="' + esc(T('ep.live')) + '"></span>' : '',
+										(d.active || dLiveHtml) ? '<span class="zora-ep-live-dot" title="' + esc(T('ep.live')) + '"></span>' : '',
 										'<span class="zora-app-dev-name">' + esc(dn) + '</span>',
 										'<span class="zora-app-dev-bytes mono tabular">' + fmtBytes(d.bytes || 0) + ' · ' + share + '%</span>',
 										'<span class="zora-app-chev">' + SVG_CHEVRON_RIGHT + '</span>'
 									]),
-									subParts.length ? '<div class="zora-app-dev-sub mono tabular">' + esc(subParts.join(' · ')) + '</div>' : '',
+									devSubHtml,
 									buildAppBarHtml(pct, dUp, dDn, 'var(--accent)'),
 									dDirHtml ? ('<div class="zora-app-dir mono tabular"' + (dDirTip ? (' title="' + esc(dDirTip) + '"') : '') + '>' + dDirHtml + '</div>') : ''
 								])
@@ -3269,15 +3305,19 @@ return view.extend({
 						});
 					}
 				}
-				if (paneEp) self.renderEndpointsSection(paneEp, res, { mode: 'app', app: resolvedApp, onRefresh: loadData });
+				if (paneEp) self.renderEndpointsSection(paneEp, res, { mode: 'app', app: resolvedApp, onRefresh: function() { loadData(false); } });
+				if (silent) { body.scrollTop = bodySc; if (self.drawerEl) self.drawerEl.scrollTop = drawerSc; }
 			}).catch(function() {
-				if (self._inspEpToken !== token || !document.body.contains(body)) return;
+				if (self._inspEpToken !== token) return;
+				self._inspEpBusy = false;
+				if (silent || !document.body.contains(body)) return;
 				var errHtml = hEmpty(T('ep.load_failed'), 'zora-dh-empty');
 				if (paneDevs) paneDevs.innerHTML = errHtml;
 				if (paneEp) paneEp.innerHTML = errHtml;
 			});
 		};
-		loadData();
+		this._inspEpRefresh = function() { loadData(true); };
+		loadData(false);
 	},
 
 	renderDevAppInspector: function(entry) {
@@ -3364,10 +3404,19 @@ return view.extend({
 			});
 		};
 
-		loadData = function(doneCb) {
+		loadData = function(doneCb, silent) {
+			self._inspEpBusy = true;
 			zrpc.callAppEndpoints(appName, dev.ip || '', dev.mac || '').then(function(res) {
-				if (self._inspEpToken !== token || !document.body.contains(body)) return;
+				if (self._inspEpToken !== token) return;
+				self._inspEpBusy = false;
+				if (!document.body.contains(body)) return;
+				if (silent && self.drawerEl && self.drawerEl.querySelector('.zora-ep-row:hover, .zora-app-dev-card:hover')) {
+					if (typeof doneCb === 'function') doneCb();
+					return;
+				}
+				var drawerSc = self.drawerEl ? self.drawerEl.scrollTop : 0, bodySc = body.scrollTop;
 				res = res || {};
+				var prevIp = resolvedIp;
 				resolvedApp = res.app || appName;
 				if (res.ip) resolvedIp = res.ip;
 				var resolvedCls = res.app_class || appClass || '';
@@ -3376,11 +3425,13 @@ return view.extend({
 				var totUp = Number(res.total_up_bytes != null ? res.total_up_bytes : (res.up_bytes || 0)) || 0;
 				var totDn = Number(res.total_dn_bytes != null ? res.total_dn_bytes : (res.dn_bytes || 0)) || 0;
 				if (totUp + totDn <= 0 && eps.length) eps.forEach(function(ep) { totUp += Number(ep.up_bytes || 0); totDn += Number(ep.dn_bytes || 0); });
+				var daUpBps = Number(res.up_bps || 0), daDnBps = Number(res.dn_bps || 0);
+				if (daUpBps + daDnBps <= 0 && eps.length) eps.forEach(function(ep) { daUpBps += Number(ep.up_bps || 0); daDnBps += Number(ep.dn_bps || 0); });
 				var mParts = [devTitle];
 				if (resolvedIp) mParts.push(resolvedIp);
 				if (totB > 0) mParts.push(fmtBytes(totB));
 				if (totUp + totDn > 0) mParts.push('↓ ' + fmtBytes(totDn) + ' / ↑ ' + fmtBytes(totUp));
-				setTextIf(dom.byId('zora-insp-meta'), mParts.join(' · '));
+				setInspMetaWithRate(mParts, daUpBps, daDnBps);
 				setTextIf(dom.byId('zora-devapp-tot'), fmtBytes(totB));
 				setTextIf(dom.byId('zora-devapp-dir'), fmtBytes(dirB));
 				setTextIf(dom.byId('zora-devapp-prx'), fmtBytes(prxB));
@@ -3397,22 +3448,26 @@ return view.extend({
 						dirSplitEl.innerHTML = '';
 					}
 				}
-				renderActBar();
-				if (epBox) self.renderEndpointsSection(epBox, res, { mode: 'devapp', app: resolvedApp, onRefresh: loadData });
+				if (!silent || (resolvedIp !== prevIp && !self._inspDevAppSchedOpen)) renderActBar();
+				if (epBox) self.renderEndpointsSection(epBox, res, { mode: 'devapp', app: resolvedApp, onRefresh: function() { loadData(null, false); } });
+				if (silent) { body.scrollTop = bodySc; if (self.drawerEl) self.drawerEl.scrollTop = drawerSc; }
 				if (typeof doneCb === 'function') doneCb();
 			}).catch(function() {
-				if (self._inspEpToken !== token || !document.body.contains(body)) return;
-				if (epBox) epBox.innerHTML = hEmpty(T('ep.load_failed'), 'zora-dh-empty');
+				if (self._inspEpToken !== token) return;
+				self._inspEpBusy = false;
+				if (!silent && document.body.contains(body) && epBox) epBox.innerHTML = hEmpty(T('ep.load_failed'), 'zora-dh-empty');
 				if (typeof doneCb === 'function') doneCb();
 			});
 		};
+		this._inspEpRefresh = function() { loadData(null, true); };
 		renderActBar();
-		loadData();
+		loadData(null, false);
 	},
 
 	renderEndpointsSection: function(container, res, opts) {
 		if (!container) return;
 		var self = this; opts = opts || {};
+		var refWasOpen = !!(container.querySelector('.zora-ep-ref[open]'));
 		var mode = opts.mode || 'devapp', curApp = (res && res.app) || opts.app || '';
 		var endpoints = asArr(res && res.endpoints), sigs = asArr(res && res.sigs), learnedIps = asArr(res && res.learned_ips);
 		var listHtml = !endpoints.length ? hEmpty(T('ep.empty'), 'zora-dh-empty') : hRow('zora-ep-list', endpoints.map(function(ep) {
@@ -3436,10 +3491,12 @@ return view.extend({
 			if (tStr) metaItems.push(tStr);
 			if (mode === 'app' && Number(ep.dev_count || 0) > 1) metaItems.push(T('apps.dev_count', { n: Number(ep.dev_count) }));
 			var epUp = Number(ep.up_bytes || 0), epDn = Number(ep.dn_bytes || 0);
+			var epLiveHtml = buildLiveRatePillHtml(ep.up_bps, ep.dn_bps);
 			var epDirHtml = fmtDirCompact(epUp, epDn), epDirTip = fmtDirTip(epUp, epDn), epSubParts = [];
 			if (epDirHtml) epSubParts.push('<span class="zora-app-dir"' + (epDirTip ? (' title="' + esc(epDirTip) + '"') : '') + '>' + epDirHtml + '</span>');
 			if (metaItems.length) epSubParts.push('<span>' + esc(metaItems.join(' · ')) + '</span>');
-			var epSubHtml = epSubParts.length ? ('<div class="zora-ep-sub mono tabular">' + epSubParts.join('<span class="zora-dir-sep">·</span>') + '</div>') : '';
+			var epSubBody = epLiveHtml + epSubParts.join('<span class="zora-dir-sep">·</span>');
+			var epSubHtml = epSubBody ? ('<div class="zora-ep-sub mono tabular">' + epSubBody + '</div>') : '';
 			var copyTarget = host || rawIps[0] || primary, canDomAct = isDomainHost(host), primaryVal = (primary && primary !== '-') ? primary : '';
 			var epHost = canDomAct ? host : '', epIp = rawIps[0] || (!canDomAct ? primaryVal : ''), canClassify = !!(canDomAct || rawIps.length > 0 || primaryVal);
 			var isUnclassified = !curApp || curApp === '未识别' || curApp === 'Unclassified';
@@ -3451,7 +3508,7 @@ return view.extend({
 			]);
 			return hRow('zora-ep-row', [
 				hRow('zora-ep-top', [
-					ep.active ? '<span class="zora-ep-live-dot" title="' + esc(T('ep.live')) + '"></span>' : '',
+					(ep.active || epLiveHtml) ? '<span class="zora-ep-live-dot" title="' + esc(T('ep.live')) + '"></span>' : '',
 					'<div class="zora-ep-target-wrap" style="display:flex;align-items:center;gap:4px;min-width:0;flex:1;"><span class="zora-ep-target mono" style="flex:0 1 auto;" title="' + esc(primary) + '">' + esc(primary) + '</span>' + hBtn('zora-ep-copy-inline', SVG_COPY, { 'data-ep-copy': copyTarget, title: T('ep.copy'), 'aria-label': T('ep.copy') }) + '</div>',
 					modePill, '<span class="zora-ep-bytes mono tabular">' + fmtBytes(ep.bytes || 0) + '</span>'
 				]),
@@ -3463,7 +3520,7 @@ return view.extend({
 			return arr.length ? hRow('zora-ep-ref-grp', ['<div class="zora-ep-ref-lbl">' + esc(T(lblKey)) + '</div>', hRow('zora-ep-ref-chips', arr.map(function(s) { return hBtn('zora-ep-ref-chip mono', esc(s), { 'data-ep-copy': s, title: T('ep.copy') }); }))]) : '';
 		};
 		var refHtml = (sigs.length || learnedIps.length)
-			? ('<details class="zora-ep-ref"><summary class="zora-ep-ref-sum"><span>' + esc(T('ep.ref_title')) + '</span><span class="zora-ep-ref-cnt mono tabular">(' + esc(sigs.length + ' · ' + learnedIps.length) + ')</span><span class="zora-ep-ref-chev">' + SVG_CHEVRON_RIGHT + '</span></summary>' + hRow('zora-ep-ref-body', [mkRefGrp('ep.ref_sigs', sigs), mkRefGrp('ep.ref_ips', learnedIps)]) + '</details>') : '';
+			? ('<details class="zora-ep-ref"' + (refWasOpen ? ' open' : '') + '><summary class="zora-ep-ref-sum"><span>' + esc(T('ep.ref_title')) + '</span><span class="zora-ep-ref-cnt mono tabular">(' + esc(sigs.length + ' · ' + learnedIps.length) + ')</span><span class="zora-ep-ref-chev">' + SVG_CHEVRON_RIGHT + '</span></summary>' + hRow('zora-ep-ref-body', [mkRefGrp('ep.ref_sigs', sigs), mkRefGrp('ep.ref_ips', learnedIps)]) + '</details>') : '';
 		container.innerHTML = listHtml + refHtml;
 
 		container.querySelectorAll('[data-ep-classify]').forEach(function(btn) {
@@ -3667,17 +3724,27 @@ return view.extend({
 
 	refreshOpenInspectorValues: function() {
 		var top = this._currentInspEntry();
-		if (!top || top.kind !== 'device') return;
-		var dev = this.findDevice(this.activeDrawerIp, this.activeDrawerMac);
-		if (!dev) return;
-		setTextIf(dom.byId('zora-insp-dn'), '↓ ' + fmtRate(dev.dn_bps));
-		setTextIf(dom.byId('zora-insp-up'), '↑ ' + fmtRate(dev.up_bps));
-		setTextIf(dom.byId('zora-insp-conns'), 'CT ' + dev.conns);
+		if (!top) return;
+		if (top.kind === 'device') {
+			var dev = this.findDevice(this.activeDrawerIp, this.activeDrawerMac);
+			if (!dev) return;
+			setTextIf(dom.byId('zora-insp-dn'), '↓ ' + fmtRate(dev.dn_bps));
+			setTextIf(dom.byId('zora-insp-up'), '↑ ' + fmtRate(dev.up_bps));
+			setTextIf(dom.byId('zora-insp-conns'), 'CT ' + dev.conns);
+			return;
+		}
+		if (top.kind === 'app' || top.kind === 'devapp') {
+			if (typeof this._inspEpRefresh !== 'function' || this._inspEpBusy) return;
+			if (this.livePaused || document.hidden || !this.drawerEl || !this.drawerEl.classList.contains('is-open')) return;
+			if (this.drawerEl.querySelector('.zora-ep-row:hover, .zora-app-dev-card:hover')) return;
+			this._inspEpRefresh();
+		}
 	},
 
 	closeInspector: function(alsoCloseScrim) {
 		this.closeIconPicker();
 		this._inspHistToken = (this._inspHistToken || 0) + 1; this._inspAppsToken = (this._inspAppsToken || 0) + 1; this._inspEpToken = (this._inspEpToken || 0) + 1;
+		this._inspEpRefresh = null; this._inspEpBusy = false;
 		this._inspStack = []; this._inspDevAppSchedOpen = false; this.activeDrawerIp = null; this.activeDrawerMac = null; this._activeInspDev = null;
 		this.syncInspectorBackBtn();
 		if (this.drawerEl) this.drawerEl.classList.remove('is-open');
