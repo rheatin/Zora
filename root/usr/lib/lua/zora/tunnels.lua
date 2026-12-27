@@ -289,6 +289,17 @@ function M.ingress_entries(now)
 			end
 		end
 	end
+	local function find_self_ip(ip, ingress)
+		local fallback = ""
+		for i = 1, #subnets do
+			local sub = subnets[i]
+			if type(sub) == "table" and type(sub.self_ip) == "string" and sub.self_ip ~= "" then
+				if sub.cidr and cidr_match(ip, sub.cidr) then return sub.self_ip end
+				if fallback == "" and sub.ingress == ingress then fallback = sub.self_ip end
+			end
+		end
+		return fallback
+	end
 	-- Enrich WireGuard peer names & sing-box CIDR fallback
 	if S.wg and type(S.wg.get) == "function" then
 		local ok_w, wd = pcall(S.wg.get)
@@ -308,16 +319,22 @@ function M.ingress_entries(now)
 					local p = wd.peers[i]
 					if type(p) == "table" then
 						local pname = (type(p.name) == "string" and trim(p.name)) or ""
-						local rec = { ingress = "wg", tag = "WG", name = pname, online = (p.online == true), iface = wg_if }
+						local function mk_peer(pip)
+							return {
+								ingress = "wg", tag = "WG", name = pname,
+								online = (p.online == true), iface = wg_if,
+								self_ip = find_self_ip(pip, "wg"),
+							}
+						end
 						if type(p.tunnel_ip) == "string" and p.tunnel_ip:match("^%d+%.%d+%.%d+%.%d+$") then
-							peers[p.tunnel_ip] = rec
+							peers[p.tunnel_ip] = mk_peer(p.tunnel_ip)
 						end
 						if type(p.allowed_ips) == "table" then
 							for j = 1, #p.allowed_ips do
 								local a = p.allowed_ips[j]
 								if type(a) == "string" then
 									local aip = a:match("^(%d+%.%d+%.%d+%.%d+)/32$") or a:match("^(%d+%.%d+%.%d+%.%d+)$")
-									if aip and not peers[aip] then peers[aip] = rec end
+									if aip and not peers[aip] then peers[aip] = mk_peer(aip) end
 								end
 							end
 						end
@@ -333,10 +350,15 @@ function M.ingress_entries(now)
 				local pname = ""
 				if type(p.HostName) == "string" and trim(p.HostName) ~= "" then pname = trim(p.HostName)
 				elseif type(p.DNSName) == "string" and trim(p.DNSName) ~= "" then pname = trim(p.DNSName):gsub("%.$", "") end
-				local rec = { ingress = "tailscale", tag = "TS", name = pname, online = (p.Online == true), iface = "tailscale0" }
 				for j = 1, #p.TailscaleIPs do
 					local tip = p.TailscaleIPs[j]
-					if type(tip) == "string" and tip:match("^%d+%.%d+%.%d+%.%d+$") then peers[tip] = rec end
+					if type(tip) == "string" and tip:match("^%d+%.%d+%.%d+%.%d+$") then
+						peers[tip] = {
+							ingress = "tailscale", tag = "TS", name = pname,
+							online = (p.Online == true), iface = "tailscale0",
+							self_ip = find_self_ip(tip, "tailscale"),
+						}
+					end
 				end
 			end
 		end
@@ -350,14 +372,34 @@ function M.match_ingress(ip, now)
 	if type(ip) ~= "string" or ip == "" then return nil end
 	local entries = M.ingress_entries(now)
 	if type(entries) ~= "table" then return nil end
-	local p = type(entries.peers) == "table" and entries.peers[ip] or nil
-	if type(p) == "table" then return p end
 	local subs = entries.subnets
+	local p = type(entries.peers) == "table" and entries.peers[ip] or nil
+	if type(p) == "table" then
+		if type(p.self_ip) == "string" and p.self_ip ~= "" then return p end
+		local self_ip = ""
+		if type(subs) == "table" then
+			for i = 1, #subs do
+				local sub = subs[i]
+				if type(sub) == "table" and type(sub.self_ip) == "string" and sub.self_ip ~= "" then
+					if sub.cidr and cidr_match(ip, sub.cidr) then self_ip = sub.self_ip; break end
+					if self_ip == "" and p.ingress and sub.ingress == p.ingress then self_ip = sub.self_ip end
+				end
+			end
+		end
+		if p.self_ip == self_ip then return p end
+		return {
+			ingress = p.ingress or "", tag = p.tag or "", name = p.name or "",
+			online = p.online == true, iface = p.iface or "", self_ip = self_ip,
+		}
+	end
 	if type(subs) == "table" then
 		for i = 1, #subs do
 			local sub = subs[i]
 			if type(sub) == "table" and sub.cidr and ip ~= sub.self_ip and cidr_match(ip, sub.cidr) then
-				return { ingress = sub.ingress or "", tag = sub.tag or "", name = "", online = false, iface = sub.iface or "" }
+				return {
+					ingress = sub.ingress or "", tag = sub.tag or "", name = "",
+					online = false, iface = sub.iface or "", self_ip = sub.self_ip or "",
+				}
 			end
 		end
 	end

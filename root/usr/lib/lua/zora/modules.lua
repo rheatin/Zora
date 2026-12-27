@@ -165,6 +165,14 @@ function H.is_private_or_special(ip)
 	return a == 10 or a == 127 or a == 0 or a >= 224 or (a == 192 and b == 168)
 		or (a == 172 and b >= 16 and b <= 31) or (a == 100 and b >= 64 and b <= 127) or (a == 169 and b == 254)
 end
+function H.valid_ingress_peer(peer_ip, r_ip, self_ip)
+	if type(peer_ip) ~= "string" or peer_ip == "" or peer_ip == r_ip then return false end
+	if self_ip and self_ip ~= "" and peer_ip == self_ip then return false end
+	local a, b = peer_ip:match("^(%d+)%.(%d+)%.")
+	a, b = tonumber(a), tonumber(b)
+	if not a or not b then return false end
+	return a ~= 0 and a ~= 127 and a < 224 and not (a == 169 and b == 254)
+end
 function H.clean_dev(d)
 	if type(d) ~= "string" then return nil end
 	d = trim(d):match("^([^%s]+)")
@@ -1028,11 +1036,13 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 				local lan_ip, rem_ip, is_in, ing
 				if os_ and od_ then
 					local ok_o, ing_o = match_client(os_)
-					if ok_o and not H.is_private_or_special(od_) then
+					if ok_o and ((ing_o and H.valid_ingress_peer(od_, r_ip, type(ing_o) == "table" and ing_o.self_ip or nil))
+						or (not ing_o and not H.is_private_or_special(od_))) then
 						lan_ip, rem_ip, is_in, ing = os_, od_, false, ing_o
-					elseif rs_ and not H.is_private_or_special(os_) then
+					elseif rs_ then
 						local ok_r, ing_r = match_client(rs_)
-						if ok_r then
+						if ok_r and ((ing_r and H.valid_ingress_peer(os_, r_ip, type(ing_r) == "table" and ing_r.self_ip or nil))
+							or (not ing_r and not H.is_private_or_special(os_))) then
 							lan_ip, rem_ip, is_in, ing = rs_, os_, true, ing_r
 						end
 					end

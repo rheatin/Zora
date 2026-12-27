@@ -529,6 +529,15 @@ function S.is_tracked_ip(ip, r_ip, prefix, now)
 	return false
 end
 
+function S.valid_ingress_peer(peer_ip, r_ip, self_ip)
+	if type(peer_ip) ~= "string" or peer_ip == "" or peer_ip == r_ip then return false end
+	if self_ip and self_ip ~= "" and peer_ip == self_ip then return false end
+	local a, b = peer_ip:match("^(%d+)%.(%d+)%.")
+	a, b = tonumber(a), tonumber(b)
+	if not a or not b then return false end
+	return a ~= 0 and a ~= 127 and a < 224 and not (a == 169 and b == 254)
+end
+
 function M.poll(now, honk_doc)
 	return with_lock(function()
 		local daemon = is_daemon()
@@ -637,8 +646,22 @@ function M.poll(now, honk_doc)
 					end
 					if os_ and od_ then
 						local ip, is_in
-						if S.is_tracked_ip(os_, r_ip, prefix, now) and not is_private_or_special(od_) then ip, is_in = os_, false
-						elseif rs_ and S.is_tracked_ip(rs_, r_ip, prefix, now) and not is_private_or_special(os_) then ip, is_in = rs_, true end
+						if os_ ~= r_ip then
+							if os_:sub(1, #prefix) == prefix then
+								if not is_private_or_special(od_) then ip, is_in = os_, false end
+							elseif D.match_ingress then
+								local ing = D.match_ingress(os_, now)
+								if ing and S.valid_ingress_peer(od_, r_ip, type(ing) == "table" and ing.self_ip or nil) then ip, is_in = os_, false end
+							end
+						end
+						if not ip and rs_ and rs_ ~= r_ip then
+							if rs_:sub(1, #prefix) == prefix then
+								if not is_private_or_special(os_) then ip, is_in = rs_, true end
+							elseif D.match_ingress then
+								local ing = D.match_ingress(rs_, now)
+								if ing and S.valid_ingress_peer(os_, r_ip, type(ing) == "table" and ing.self_ip or nil) then ip, is_in = rs_, true end
+							end
+						end
 						if ip then
 							conns[ip] = (conns[ip] or 0) + 1
 							local b1, b2, bi = 0, 0, 0
