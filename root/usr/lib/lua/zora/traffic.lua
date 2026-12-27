@@ -522,6 +522,13 @@ local function retain_recent_ct(prev, cur, now)
 	end
 end
 
+function S.is_tracked_ip(ip, r_ip, prefix, now)
+	if not ip or ip == "" or ip == r_ip then return false end
+	if ip:sub(1, #prefix) == prefix then return true end
+	if D.match_ingress and D.match_ingress(ip, now) ~= nil then return true end
+	return false
+end
+
 function M.poll(now, honk_doc)
 	return with_lock(function()
 		local daemon = is_daemon()
@@ -541,7 +548,7 @@ function M.poll(now, honk_doc)
 
 		local delta, flow_rates, dest_rates = {}, {}, {}
 		local function add_d(ip, du, dd, pu, pd)
-			if not ip or ip == r_ip or ip:sub(1, #prefix) ~= prefix or du + dd + pu + pd <= 0 then return end
+			if not S.is_tracked_ip(ip, r_ip, prefix, now) or du + dd + pu + pd <= 0 then return end
 			local d = delta[ip]; if not d then d = { 0, 0, 0, 0 }; delta[ip] = d end
 			d[1], d[2], d[3], d[4] = d[1] + du, d[2] + dd, d[3] + pu, d[4] + pd
 		end
@@ -630,8 +637,8 @@ function M.poll(now, honk_doc)
 					end
 					if os_ and od_ then
 						local ip, is_in
-						if os_ ~= r_ip and os_:sub(1, #prefix) == prefix and not is_private_or_special(od_) then ip, is_in = os_, false
-						elseif rs_ and rs_ ~= r_ip and rs_:sub(1, #prefix) == prefix and not is_private_or_special(os_) then ip, is_in = rs_, true end
+						if S.is_tracked_ip(os_, r_ip, prefix, now) and not is_private_or_special(od_) then ip, is_in = os_, false
+						elseif rs_ and S.is_tracked_ip(rs_, r_ip, prefix, now) and not is_private_or_special(os_) then ip, is_in = rs_, true end
 						if ip then
 							conns[ip] = (conns[ip] or 0) + 1
 							local b1, b2, bi = 0, 0, 0
@@ -1403,6 +1410,7 @@ function M.trafficlive(range, day_sel, start_at, end_at, start_ts, end_ts)
 	end
 	for ip in pairs(rule_by_ip) do all_ips[ip] = true end
 
+	local _, lan_pfx = get_lan_info(now)
 	local rows, tot_du, tot_dd, tot_pu, tot_pd, tot_du_bps, tot_dd_bps, tot_pu_bps, tot_pd_bps, active_hosts = {}, 0, 0, 0, 0, 0, 0, 0, 0, 0
 	for ip in pairs(all_ips) do
 		local a = agg_dev[ip] or { 0, 0, 0, 0 }
@@ -1413,15 +1421,19 @@ function M.trafficlive(range, day_sel, start_at, end_at, start_ts, end_ts)
 		local up_bps, dn_bps, tot = du_b + pu_b, dd_b + pd_b, a[1] + a[2] + a[3] + a[4]
 		tot_du, tot_dd, tot_pu, tot_pd = tot_du + a[1], tot_dd + a[2], tot_pu + a[3], tot_pd + a[4]
 		tot_du_bps, tot_dd_bps, tot_pu_bps, tot_pd_bps = tot_du_bps + du_b, tot_dd_bps + dd_b, tot_pu_bps + pu_b, tot_pd_bps + pd_b
-		local is_online = (dev and dev.online == true) or ((up_bps + dn_bps) > 0)
-		if is_online then active_hosts = active_hosts + 1 end
 		local raw_mac = (dev and dev.mac and dev.mac ~= "" and dev.mac) or (r and r.mac and r.mac ~= "" and r.mac) or ip_to_mac[ip] or ""
 		local mac = norm_mac(raw_mac) or raw_mac
+		local ing = ((mac == "" or (lan_pfx and ip:sub(1, #lan_pfx) ~= lan_pfx)) and D.match_ingress) and D.match_ingress(ip, now) or nil
+		local is_online = (dev and dev.online == true) or ((up_bps + dn_bps) > 0)
+			or (ing ~= nil and (ing.online == true or c_cnt > 0))
+		if is_online then active_hosts = active_hosts + 1 end
 		local name = (mac ~= "" and names[mac] and names[mac] ~= "" and names[mac])
 			or (dev and ((dev.host and dev.host ~= "" and dev.host) or (dev.vendor and dev.vendor ~= "" and dev.vendor)))
-			or (r and r.note and r.note ~= "" and r.note) or ""
+			or (r and r.note and r.note ~= "" and r.note)
+			or (ing and type(ing.name) == "string" and ing.name ~= "" and ing.name) or ""
 		rows[#rows + 1] = {
 			ip = ip, mac = mac, name = name, online = is_online, blocked = dev and dev.blocked or false,
+			ingress = (ing and ing.ingress) or "", ingress_tag = (ing and ing.tag) or "",
 			direct_up = a[1], direct_dn = a[2], proxy_up = a[3], proxy_dn = a[4],
 			direct = a[1] + a[2], proxy = a[3] + a[4], up = a[1] + a[3], dn = a[2] + a[4], total = tot,
 			up_bps = up_bps, dn_bps = dn_bps, direct_up_bps = du_b, direct_dn_bps = dd_b, proxy_up_bps = pu_b, proxy_dn_bps = pd_b,

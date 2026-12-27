@@ -944,15 +944,27 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 		if dom == "" and dip and dip ~= "" and D.ip_alias then dom = D.ip_alias(ensure_apps(), dip) or "" end
 		return dom
 	end
-	local function push_flow(sip, sp, dip, dp, net, dom, ob, node, up, dn, is_dir, is_fin, up_bps, dn_bps)
+	local function match_client(sip)
+		if not sip or sip == "" or sip == r_ip then return false, nil end
+		if sip:sub(1, #prefix) == prefix then return true, nil end
+		if D.match_ingress then
+			local ing = D.match_ingress(sip, now)
+			if ing then return true, ing end
+		end
+		return false, nil
+	end
+	local function push_flow(sip, sp, dip, dp, net, dom, ob, node, up, dn, is_dir, is_fin, up_bps, dn_bps, ing)
 		local dv = dev_by_ip[sip]
+		local dname = (dv and ((dv.host and dv.host ~= "" and dv.host) or (dv.vendor and dv.vendor ~= "" and dv.vendor))) or (ing and ing.name) or ""
 		all_flows[#all_flows + 1] = {
 			src_ip = sip, src_port = sp, dst_ip = dip, dst_port = dp, network = net, domain = dom,
 			outbound = ob, node = node, up = up, dn = dn, bytes = up + dn,
 			up_bps = tonumber(up_bps) or 0, dn_bps = tonumber(dn_bps) or 0,
 			is_direct = is_dir, is_final = is_fin, kind = is_dir and "direct" or "proxy",
 			app = classify_high(ensure_apps(), net, dp, dip, dom),
-			dev_name = (dv and (dv.host or dv.vendor)) or "",
+			dev_name = dname,
+			ingress = (ing and ing.ingress) or "",
+			ingress_tag = (ing and ing.tag) or "",
 		}
 	end
 
@@ -961,7 +973,8 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 		local honk_seen, hs_dt, hs_loaded = nil, nil, false
 		for _, c in ipairs(pm.fetch_connections(pm.detect(false))) do
 			local sip = c.src_ip or ""
-			if sip ~= "" and sip ~= r_ip and sip:sub(1, #prefix) == prefix then
+			local ok_c, ing = match_client(sip)
+			if ok_c then
 				local net = string.lower(tostring((c.network and c.network ~= "" and c.network) or "tcp"))
 				local sp, dip, dp = c.src_port or 0, c.dst_ip or "", c.dst_port or 0
 				local k4 = net .. "|" .. sip .. ":" .. tostring(sp) .. ">" .. dip .. ":" .. tostring(dp)
@@ -995,7 +1008,7 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 					end
 				end
 				push_flow(sip, sp, dip, dp, net, resolve_dom(c.domain or "", dip), c.outbound or "", c.node or "",
-					c.up or 0, c.dn or 0, c.is_direct and true or false, c.is_final and true or false, ubps, dbps)
+					c.up or 0, c.dn or 0, c.is_direct and true or false, c.is_final and true or false, ubps, dbps, ing)
 			end
 		end
 	end
@@ -1012,12 +1025,16 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 					if idx == 1 then os_ = s elseif idx == 2 then rs_ = s; break end
 				end
 				local od_ = line:match("dst=(%d+%.%d+%.%d+%.%d+)")
-				local lan_ip, rem_ip, is_in
+				local lan_ip, rem_ip, is_in, ing
 				if os_ and od_ then
-					if os_ ~= r_ip and os_:sub(1, #prefix) == prefix and not H.is_private_or_special(od_) then
-						lan_ip, rem_ip, is_in = os_, od_, false
-					elseif rs_ and rs_ ~= r_ip and rs_:sub(1, #prefix) == prefix and not H.is_private_or_special(os_) then
-						lan_ip, rem_ip, is_in = rs_, os_, true
+					local ok_o, ing_o = match_client(os_)
+					if ok_o and not H.is_private_or_special(od_) then
+						lan_ip, rem_ip, is_in, ing = os_, od_, false, ing_o
+					elseif rs_ and not H.is_private_or_special(os_) then
+						local ok_r, ing_r = match_client(rs_)
+						if ok_r then
+							lan_ip, rem_ip, is_in, ing = rs_, os_, true, ing_r
+						end
 					end
 				end
 				if lan_ip and rem_ip then
@@ -1059,7 +1076,7 @@ local function build_liveflows(caps, limit, filter_mode, filter_ip)
 								end
 							end
 							push_flow(lan_ip, lport, rem_ip, rport, proto, resolve_dom("", rem_ip),
-								"direct", "", is_in and b2 or b1, is_in and b1 or b2, true, false, ubps, dbps)
+								"direct", "", is_in and b2 or b1, is_in and b1 or b2, true, false, ubps, dbps, ing)
 						end
 					end
 				end

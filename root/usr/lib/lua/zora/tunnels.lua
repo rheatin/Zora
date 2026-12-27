@@ -1,15 +1,39 @@
 -- zora/tunnels.lua — Extensible multi-tunnel & ingress provider registry (Lua 5.1)
 local M = { providers = {}, order = {} }
-local S = { wg = nil, exec = nil, fs = nil, probes = nil }
+local S = { wg = nil, exec = nil, fs = nil, probes = nil, ing_cache = nil, mock_ingress = nil }
 local ok_fs, nixio_fs = pcall(require, "nixio.fs"); if not ok_fs then nixio_fs = nil end
 local ok_json, jsonc = pcall(require, "luci.jsonc"); if not ok_json then jsonc = nil end
+local ok_net, netm = pcall(require, "zora.net"); if not ok_net then netm = nil end
 local ts_cache = { ts = 0, data = nil }
 
 local trim, exec_cmd, exists, any_exists, read_file, list_dir
-local proc_running, uci_get, parse_json, mk
+local proc_running, uci_get, parse_json, mk, ipv4_to_int, cidr_match
 local probe_wireguard, probe_tailscale, probe_zerotier, probe_socks_http, probe_https_proxy
 
 trim = function(s) return type(s) == "string" and (s:match("^%s*(.-)%s*$") or "") or "" end
+
+ipv4_to_int = function(ip)
+	if type(ip) ~= "string" then return nil end
+	local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+	if not a then return nil end
+	a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+	if a > 255 or b > 255 or c > 255 or d > 255 then return nil end
+	return ((a * 256 + b) * 256 + c) * 256 + d
+end
+
+cidr_match = function(ip, cidr)
+	if netm and type(netm.cidr_match) == "function" then return netm.cidr_match(ip, cidr) end
+	if type(ip) ~= "string" or type(cidr) ~= "string" then return false end
+	local net, bits = cidr:match("^([%d%.]+)/(%d+)$")
+	if not net then net, bits = cidr, 32 end
+	bits = tonumber(bits)
+	local a, b = ipv4_to_int(ip), ipv4_to_int(net)
+	if not a or not b or not bits then return false end
+	if bits <= 0 then return true end
+	if bits > 32 then return false end
+	local size = 2 ^ (32 - bits)
+	return math.floor(a / size) == math.floor(b / size)
+end
 
 exec_cmd = function(cmd)
 	if type(S.exec) == "function" then local o = S.exec(cmd); return type(o) == "string" and o or "" end
@@ -216,8 +240,128 @@ end
 
 function M.setup(opts)
 	opts = opts or {}
-	S = { wg = opts.wg, exec = opts.exec, fs = opts.fs, probes = opts.probes }
+	S = {
+		wg = opts.wg, exec = opts.exec, fs = opts.fs, probes = opts.probes,
+		ing_cache = nil,
+		mock_ingress = opts.ingress_entries or opts.mock_ingress,
+	}
 	ts_cache = { ts = 0, data = nil }
+end
+
+function M.ingress_entries(now)
+	now = tonumber(now) or os.time()
+	if S.mock_ingress ~= nil then
+		if type(S.mock_ingress) == "function" then
+			local r = S.mock_ingress(now)
+			return type(r) == "table" and r or { subnets = {}, peers = {} }
+		end
+		if type(S.mock_ingress) == "table" then return S.mock_ingress end
+	end
+	if S.ing_cache and (now - S.ing_cache.ts) < 15 and now >= S.ing_cache.ts then
+		return S.ing_cache.data
+	end
+	local subnets, peers, seen_sub = {}, {}, {}
+	local function add_sub(ingress, tag, iface, cidr, self_ip)
+		local k = ingress .. "|" .. cidr
+		if seen_sub[k] then return end
+		seen_sub[k] = true
+		subnets[#subnets + 1] = {
+			ingress = ingress, tag = tag, iface = iface or "",
+			cidr = cidr, self_ip = self_ip or "",
+		}
+	end
+	-- Single fast ip -o -4 addr show scan for active L3 tunnel interfaces
+	for line in exec_cmd("ip -o -4 addr show"):gmatch("[^\r\n]+") do
+		local dev, ip, mask = line:match("^%d+:%s+([^%s:@]+)[^%s]*%s+inet%s+(%d+%.%d+%.%d+%.%d+)/(%d+)")
+		if not dev then
+			dev, ip = line:match("^%d+:%s+([^%s:@]+)[^%s]*%s+inet%s+(%d+%.%d+%.%d+%.%d+)")
+			mask = "32"
+		end
+		if dev and ip then
+			if dev:match("^wg%d*$") then
+				add_sub("wg", "WG", dev, ip .. "/" .. mask, ip)
+			elseif dev:match("^tailscale%d*$") then
+				add_sub("tailscale", "TS", dev, ip .. "/" .. mask, ip)
+				-- tailscale0 typically has a /32 host address; cover CGNAT Tailnet peers
+				if tonumber(mask) == 32 then add_sub("tailscale", "TS", dev, "100.64.0.0/10", ip) end
+			elseif dev:match("^zt") then
+				add_sub("zerotier", "ZT", dev, ip .. "/" .. mask, ip)
+			end
+		end
+	end
+	-- Enrich WireGuard peer names & sing-box CIDR fallback
+	if S.wg and type(S.wg.get) == "function" then
+		local ok_w, wd = pcall(S.wg.get)
+		if ok_w and type(wd) == "table" then
+			local wg_if = (type(wd.interface) == "string" and wd.interface ~= "") and wd.interface or "wg0"
+			if type(wd.addresses) == "table" then
+				for i = 1, #wd.addresses do
+					local addr = wd.addresses[i]
+					if type(addr) == "string" then
+						local aip, amask = addr:match("^(%d+%.%d+%.%d+%.%d+)/(%d+)$")
+						if aip and amask then add_sub("wg", "WG", wg_if, aip .. "/" .. amask, aip) end
+					end
+				end
+			end
+			if type(wd.peers) == "table" then
+				for i = 1, #wd.peers do
+					local p = wd.peers[i]
+					if type(p) == "table" then
+						local pname = (type(p.name) == "string" and trim(p.name)) or ""
+						local rec = { ingress = "wg", tag = "WG", name = pname, online = (p.online == true), iface = wg_if }
+						if type(p.tunnel_ip) == "string" and p.tunnel_ip:match("^%d+%.%d+%.%d+%.%d+$") then
+							peers[p.tunnel_ip] = rec
+						end
+						if type(p.allowed_ips) == "table" then
+							for j = 1, #p.allowed_ips do
+								local a = p.allowed_ips[j]
+								if type(a) == "string" then
+									local aip = a:match("^(%d+%.%d+%.%d+%.%d+)/32$") or a:match("^(%d+%.%d+%.%d+%.%d+)$")
+									if aip and not peers[aip] then peers[aip] = rec end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	-- Enrich Tailscale peers from cached tailscale status --json (never blocks hot path)
+	if type(ts_cache.data) == "table" and type(ts_cache.data.Peer) == "table" then
+		for _, p in pairs(ts_cache.data.Peer) do
+			if type(p) == "table" and type(p.TailscaleIPs) == "table" then
+				local pname = ""
+				if type(p.HostName) == "string" and trim(p.HostName) ~= "" then pname = trim(p.HostName)
+				elseif type(p.DNSName) == "string" and trim(p.DNSName) ~= "" then pname = trim(p.DNSName):gsub("%.$", "") end
+				local rec = { ingress = "tailscale", tag = "TS", name = pname, online = (p.Online == true), iface = "tailscale0" }
+				for j = 1, #p.TailscaleIPs do
+					local tip = p.TailscaleIPs[j]
+					if type(tip) == "string" and tip:match("^%d+%.%d+%.%d+%.%d+$") then peers[tip] = rec end
+				end
+			end
+		end
+	end
+	local data = { subnets = subnets, peers = peers }
+	S.ing_cache = { ts = now, data = data }
+	return data
+end
+
+function M.match_ingress(ip, now)
+	if type(ip) ~= "string" or ip == "" then return nil end
+	local entries = M.ingress_entries(now)
+	if type(entries) ~= "table" then return nil end
+	local p = type(entries.peers) == "table" and entries.peers[ip] or nil
+	if type(p) == "table" then return p end
+	local subs = entries.subnets
+	if type(subs) == "table" then
+		for i = 1, #subs do
+			local sub = subs[i]
+			if type(sub) == "table" and sub.cidr and ip ~= sub.self_ip and cidr_match(ip, sub.cidr) then
+				return { ingress = sub.ingress or "", tag = sub.tag or "", name = "", online = false, iface = sub.iface or "" }
+			end
+		end
+	end
+	return nil
 end
 
 function M.register(id, fn)

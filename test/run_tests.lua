@@ -5538,6 +5538,143 @@ do
 		type(lt) == "table" and type(lt.tunnelsget) == "table" and acl_has("read", "tunnelsget"))
 end
 
+-- ---------- 33. Unified Tunnel Ingress discovery, traffic accounting & live-flow tagging ----------
+do
+	local tunnelsm = require "zora.tunnels"
+	local mock_ip_out = table.concat({
+		"2: br-lan    inet 192.168.1.1/24 brd 192.168.1.255 scope global br-lan",
+		"5: wg0    inet 10.66.0.1/24 scope global wg0",
+		"6: tailscale0    inet 100.64.0.1/32 scope global tailscale0",
+		"7: zt0abc123    inet 10.147.20.1/24 brd 10.147.20.255 scope global zt0abc123",
+	}, "\n") .. "\n"
+	tunnelsm.setup({
+		exec = function(cmd)
+			if cmd:find("ip %-o %-4 addr show") then return mock_ip_out end
+			return ""
+		end,
+		wg = {
+			get = function()
+				return {
+					success = true, service_running = true, interface = "wg0",
+					addresses = { "10.66.0.1/24" },
+					peers = {
+						{ name = "iPhone", tunnel_ip = "10.66.0.4", allowed_ips = { "10.66.0.4/32" }, online = true },
+					},
+				}
+			end,
+		},
+	})
+
+	-- 33a. zora.tunnels.match_ingress()
+	local now_t = 1700001000
+	local m_wg = tunnelsm.match_ingress("10.66.0.4", now_t)
+	local m_wg_self = tunnelsm.match_ingress("10.66.0.1", now_t)
+	local m_wg_anon = tunnelsm.match_ingress("10.66.0.99", now_t)
+	local m_ts = tunnelsm.match_ingress("100.64.0.9", now_t)
+	local m_ts_self = tunnelsm.match_ingress("100.64.0.1", now_t)
+	local m_zt = tunnelsm.match_ingress("10.147.20.5", now_t)
+	local m_lan = tunnelsm.match_ingress("192.168.1.50", now_t)
+	local m_pub = tunnelsm.match_ingress("8.8.8.8", now_t)
+	check("zora.tunnels.match_ingress matches WG/TS/ZT peers and excludes router-self, LAN & public IPs",
+		m_wg and m_wg.ingress == "wg" and m_wg.tag == "WG" and m_wg.name == "iPhone" and m_wg.online == true
+		and m_wg_self == nil
+		and m_wg_anon and m_wg_anon.ingress == "wg" and m_wg_anon.tag == "WG" and m_wg_anon.name == ""
+		and m_ts and m_ts.ingress == "tailscale" and m_ts.tag == "TS"
+		and m_ts_self == nil
+		and m_zt and m_zt.ingress == "zerotier" and m_zt.tag == "ZT"
+		and m_lan == nil and m_pub == nil)
+
+	-- 33b. traffic.poll() + trafficlive() accounts WG Honk proxy + direct WAN, ignores WG->LAN & outer UDP
+	with_tmpdir(function(dir)
+		local sdir = dir .. "/ingress_traffic"
+		nfs.mkdirr(sdir)
+		local ct_file = sdir .. "/nf_conntrack"
+		local t0 = mk_ts(2026, 8, 1, 12, 0, 0)
+		jsonm.save(sdir .. "/zora-lan.json", { ts = t0, ip = "192.168.1.1", prefix = "192.168.1." })
+		jsonm.save(sdir .. "/limits.json", { rules = {} })
+
+		local function write_ct(wan_u, wan_d, lan_u, lan_d, out_u, out_d)
+			write_all(ct_file, table.concat({
+				string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=1.1.1.1 sport=51234 dport=443 packets=10 bytes=%d src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51234 packets=20 bytes=%d [ASSURED] mark=0 use=2", wan_u, wan_d),
+				string.format("ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.50 sport=51235 dport=8080 packets=10 bytes=%d src=192.168.1.50 dst=10.66.0.4 sport=8080 dport=51235 packets=20 bytes=%d [ASSURED] mark=0 use=2", lan_u, lan_d),
+				string.format("ipv4     2 udp     17 180 src=203.0.113.1 dst=198.51.100.2 sport=51820 dport=51820 packets=10 bytes=%d src=198.51.100.2 dst=203.0.113.1 sport=51820 dport=51820 packets=10 bytes=%d [ASSURED] mark=0 use=2", out_u, out_d),
+			}, "\n") .. "\n")
+		end
+
+		trm.setup(make_mock_deps(sdir, {
+			lan_prefix = function() return "192.168.1." end,
+			NF_CONNTRACK = ct_file,
+			wan_bytes_fn = function() return 0, 0 end,
+			now_fn = function() return t0 + 10 end,
+			match_ingress = function(ip, now) return tunnelsm.match_ingress(ip, now) end,
+		}))
+
+		write_ct(1000, 4000, 5000, 50000, 1000, 1000)
+		trm.poll(t0, {
+			tcp = { { id = "wg-hk-1", network = "tcp", src = "10.66.0.4:52000", dst = "93.184.216.34:443", domain = "example.com", outbound = "Proxy", upload_bytes = 500, download_bytes = 1500 } },
+			udp = {},
+		})
+		write_ct(3000, 12000, 55000, 140000, 99999, 99999)
+		trm.poll(t0 + 10, {
+			tcp = { { id = "wg-hk-1", network = "tcp", src = "10.66.0.4:52000", dst = "93.184.216.34:443", domain = "example.com", outbound = "Proxy", upload_bytes = 3500, download_bytes = 11500 } },
+			udp = {},
+		})
+
+		local tl = trm.trafficlive("today")
+		local devs = by_key((tl and tl.devices) or {}, "ip")
+		local wg_row = devs["10.66.0.4"]
+		check("traffic.poll + trafficlive accounts WG proxy & direct WAN, ignores WG->LAN & outer UDP, and tags ingress",
+			wg_row ~= nil
+			and wg_row.direct_up == 2000 and wg_row.direct_dn == 8000
+			and wg_row.proxy_up == 3000 and wg_row.proxy_dn == 10000
+			and wg_row.ingress == "wg" and wg_row.ingress_tag == "WG"
+			and wg_row.name == "iPhone" and wg_row.online == true
+			and devs["203.0.113.1"] == nil and devs["198.51.100.2"] == nil and devs["192.168.1.50"] == nil)
+
+		-- 33c. modules.liveflows() includes WG Honk & direct WAN flows with ingress tagging and excludes WG->LAN
+		local mdir = dir .. "/ingress_liveflows"
+		nfs.mkdirr(mdir)
+		local mct = mdir .. "/nf_conntrack"
+		write_all(mct, table.concat({
+			"ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=1.1.1.1 sport=51234 dport=443 packets=10 bytes=2000 src=1.1.1.1 dst=203.0.113.1 sport=443 dport=51234 packets=20 bytes=8000 [ASSURED] mark=0 use=2",
+			"ipv4     2 tcp      6 431999 ESTABLISHED src=10.66.0.4 dst=192.168.1.50 sport=51235 dport=8080 packets=10 bytes=9000 src=192.168.1.50 dst=10.66.0.4 sport=8080 dport=51235 packets=20 bytes=9000 [ASSURED] mark=0 use=2",
+		}, "\n") .. "\n")
+		modm.setup(make_mock_deps(mdir, {
+			now_fn = function() return now_t end,
+			NF_CONNTRACK = mct,
+			HONK_SEEN = mdir .. "/missing-honk-seen.json",
+			NF_CT = mdir .. "/missing-nf-ct.json",
+			match_ingress = function(ip, now) return tunnelsm.match_ingress(ip, now) end,
+			proxy = {
+				detect = function() return { engine = "honk", label = "Honk" } end,
+				fetch_connections = function()
+					return {
+						{ id = "wg-flow-1", src_ip = "10.66.0.4", src_port = 52000, dst_ip = "93.184.216.34", dst_port = 443, network = "tcp", domain = "example.com", outbound = "Proxy", node = "JP-01", up = 3000, dn = 10000, is_direct = false, is_final = false },
+						{ id = "lan-flow-1", src_ip = "192.168.1.10", src_port = 50000, dst_ip = "93.184.216.35", dst_port = 443, network = "tcp", domain = "lan.example", outbound = "Proxy", node = "JP-01", up = 1000, dn = 2000, is_direct = false, is_final = false },
+					}
+				end,
+				probe_proxy_latency = function() return nil end,
+			},
+		}))
+		local lf = modm.liveflows(30, "all", "")
+		local fl = (lf and lf.flows) or {}
+		local f_wg_hk, f_wg_ct, f_wg_lan, f_lan = nil, nil, nil, nil
+		for _, r in ipairs(fl) do
+			if r.src_ip == "10.66.0.4" and r.dst_ip == "93.184.216.34" then f_wg_hk = r
+			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "1.1.1.1" then f_wg_ct = r
+			elseif r.src_ip == "10.66.0.4" and r.dst_ip == "192.168.1.50" then f_wg_lan = r
+			elseif r.src_ip == "192.168.1.10" then f_lan = r end
+		end
+		check("modules.liveflows includes WG Honk & direct WAN flows with dev_name/ingress/ingress_tag and excludes WG->LAN",
+			#fl == 3
+			and f_wg_hk and f_wg_hk.dev_name == "iPhone" and f_wg_hk.ingress == "wg" and f_wg_hk.ingress_tag == "WG"
+			and f_wg_ct and f_wg_ct.dev_name == "iPhone" and f_wg_ct.ingress == "wg" and f_wg_ct.ingress_tag == "WG"
+			and f_wg_lan == nil
+			and f_lan and f_lan.ingress == "" and f_lan.ingress_tag == "")
+	end)
+	tunnelsm.setup({})
+end
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 if fail > 0 then os.exit(1) end
 os.exit(0)

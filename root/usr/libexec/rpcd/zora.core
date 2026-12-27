@@ -360,6 +360,9 @@ do
 		if IDX.tunnelsm.setup then IDX.tunnelsm.setup({ wg = wgm }) end
 	end
 end
+IDX.match_ingress = function(ip, now)
+	return IDX.tunnelsm and IDX.tunnelsm.match_ingress and IDX.tunnelsm.match_ingress(ip, now) or nil
+end
 
 IDX.pid_alive = function(pid)
 	local n = tonumber(pid)
@@ -1523,7 +1526,7 @@ local function collect_app_stats(now)
 		local up_b, dn_b = tonumber(f.up) or 0, tonumber(f.dn) or 0
 		if up_b < 0 then up_b = 0 end; if dn_b < 0 then dn_b = 0 end
 		local delta, dev_ip = up_b + dn_b, f.ip
-		if not dev_ip or dev_ip:sub(1, #prefix) ~= prefix then dev_ip = nil end
+		if not dev_ip or (dev_ip:sub(1, #prefix) ~= prefix and not IDX.match_ingress(dev_ip, now)) then dev_ip = nil end
 		local remote_ip = f.dst and tostring(f.dst):match("^(%d+%.%d+%.%d+%.%d+)") or nil
 		local host = f.domain
 		if (not host or host == "") and remote_ip and type(dns_ips[remote_ip]) == "table" then host = dns_ips[remote_ip].h end
@@ -1588,7 +1591,7 @@ local function collect_app_stats(now)
 		if ub < 0 then ub = 0 end; if db < 0 then db = 0 end
 		if ub + db > 0 then
 			local dev_ip, remote_ip, proto, dport = k:match("^([^|]+)|([^|]+)|([^|]+)|(%d+)$")
-			if dev_ip and dev_ip:sub(1, #prefix) == prefix and remote_ip then
+			if dev_ip and (dev_ip:sub(1, #prefix) == prefix or IDX.match_ingress(dev_ip, now)) and remote_ip then
 				local host = (type(dns_ips[remote_ip]) == "table" and dns_ips[remote_ip].h) or ""
 				if host == "" then host = IDX.ip_alias(apps, remote_ip) end
 				account_flow(dev_ip, remote_ip, proto, tonumber(dport), host, ub, db, "direct", "direct")
@@ -2453,6 +2456,7 @@ appm.setup({
 	KNOWN_FILE = KNOWN_FILE, QOS_FILE = QOS_FILE, QOS_LEVELS = QOS_LEVELS, dedup_sigs = IDX.dedup_sigs,
 	load_names = function() return load_names() end,
 	ip_to_mac = function() return IDX.presence and IDX.presence.ip_to_mac and IDX.presence.ip_to_mac() or {} end,
+	match_ingress = IDX.match_ingress,
 	is_trusted_proxy = function(v) return is_trusted_proxy(v) end,
 	invalidate_appips = function() IDX.invalidate_appips() end, invalidate_idx = function() IDX.invalidate_apps_cache() end,
 	reclassify_dest = function(app_name, host, ip)
@@ -2614,6 +2618,7 @@ do
 			AUTODIRECT_STATE = STATE_DIR .. "/autodirect_state.json", DNSHITS_FILE = STATE_DIR .. "/dnshits.json", DNSHITS_TMP_FILE = "/tmp/zora-dnshits.json",
 			collect_devices = function() return collect_devices() end, collect_devices_lite = function() return IDX.collect_devices_lite() end,
 			load_names = function() return load_names() end, ip_to_mac = function() return IDX.presence and IDX.presence.ip_to_mac and IDX.presence.ip_to_mac() or {} end,
+			match_ingress = IDX.match_ingress,
 			geo_lookup = function(ip) return IDX.geo_lookup and IDX.geo_lookup(ip) or nil end, notify_event = function(...) return notify_event(...) end,
 			read_all = function(p) return read_all(p) end, ok = function(t) return ok(t) end, err = function(m) return err(m) end })
 		IDX.traffic = trm
@@ -4260,6 +4265,7 @@ do
 		group_list = function() return methods.grouplist() end, port_list = function() return methods.portlist() end, port_presets = function() return methods.portpresets() end,
 		trusted_proxies = function() return (methods.proxylist() or {}).proxies or {} end, wg_status = function() return wgm and wgm.get and wgm.get() or nil end,
 		tunnels_status = function() return IDX.tunnelsm and IDX.tunnelsm.snapshot and IDX.tunnelsm.snapshot() or nil end,
+		match_ingress = IDX.match_ingress,
 		presence_view = function() return IDX.presence and IDX.presence.view() or err("presence module missing") end,
 		traffic_reset = function() return IDX.traffic and IDX.traffic.trafficreset and IDX.traffic.trafficreset() or err("traffic module missing") end,
 		traffic_apply_policy = function() return IDX.traffic and IDX.traffic.apply_storage_policy and IDX.traffic.apply_storage_policy() end,
@@ -4349,11 +4355,26 @@ function methods.appendpoints(app_name, ip, mac)
 	if IDX.traffic and IDX.traffic.get_dest_rates then dr, dr_ts = IDX.traffic.get_dest_rates() end
 	local dns_ips = (jsonm and jsonm.load_cached) and jsonm.load_cached("/tmp/zora-dns-ips.json", function() return {} end)
 		or load_json_map("/tmp/zora-dns-ips.json", function() return {} end)
-	return IDX.devapps.endpoints(canon_app, ip, mac, os.time(), {
+	local res = IDX.devapps.endpoints(canon_app, ip, mac, os.time(), {
 		names = names_map, ips_by_mac = ips_by_mac, sigs = sigs_out, learned_ips = learned_out,
 		app_class = (matched_app and matched_app.class) or "", app_display = canon_app,
 		dest_rates = dr, dest_rates_ts = dr_ts, dns_ips = dns_ips,
 	})
+	if type(res) == "table" and type(res.devices) == "table" and IDX.match_ingress then
+		local now_ep = os.time()
+		for _, dv in ipairs(res.devices) do
+			if type(dv) == "table" and type(dv.ip) == "string" and dv.ip ~= "" then
+				local ing = IDX.match_ingress(dv.ip, now_ep)
+				if ing then
+					if not dv.name or dv.name == "" or dv.name == dv.ip then dv.name = (ing.name ~= "" and ing.name) or dv.name end
+					dv.ingress, dv.ingress_tag = ing.ingress or "", ing.tag or ""
+				else
+					dv.ingress, dv.ingress_tag = dv.ingress or "", dv.ingress_tag or ""
+				end
+			end
+		end
+	end
+	return res
 end
 
 -- jsonc renders empty tables as [] and cannot distinguish them from empty objects
