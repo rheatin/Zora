@@ -9,3 +9,9 @@
 
 # honk 配置含订阅源与令牌，禁止入库
 config.dae
+
+# Zora v4 (Rust + CO-RE eBPF)
+zorad/target/
+zorad/out/
+*.bpf.o
+zorad/ebpf/*.o

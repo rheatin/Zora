@@ -1,0 +1,152 @@
+name: Zora v4 Build & Test
+
+on:
+  push:
+    branches:
+      - 'v4/**'
+  pull_request:
+    branches:
+      - 'v4/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v4-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint, CO-RE eBPF & Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Verify LF line endings
+        run: |
+          bad=$(git ls-files -z -- zorad scripts/build-v4-ct102.sh docs/v4-architecture.md .github/workflows/v4-build.yml \
+            | xargs -0 -r grep -Il $'\r' 2>/dev/null || true)
+          if [ -n "$bad" ]; then
+            echo "CRLF line endings found in:"
+            echo "$bad"
+            exit 1
+          fi
+          sh -n scripts/build-v4-ct102.sh
+          echo "LF and shell syntax checks passed"
+
+      - name: Install Clang, LLVM & BPF headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm libbpf-dev linux-libc-dev
+
+      - name: Setup Rust stable & clippy
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Compile CO-RE eBPF object (zora_tcx.bpf.o)
+        run: |
+          clang -O2 -g -target bpf -D__TARGET_ARCH_x86 \
+            -I/usr/include -I/usr/include/x86_64-linux-gnu \
+            -c zorad/ebpf/zora_tcx.bpf.c -o zorad/ebpf/zora_tcx.bpf.o
+          ls -lh zorad/ebpf/zora_tcx.bpf.o
+
+      - name: Run cargo test --workspace
+        working-directory: zorad
+        run: cargo test --workspace
+
+      - name: Run cargo clippy
+        working-directory: zorad
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  build:
+    name: Build static musl (${{ matrix.arch }})
+    needs: test
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            bpf_arch: x86
+            apt_pkgs: musl-tools
+            strip_cmd: strip
+            linker: ""
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            bpf_arch: arm64
+            apt_pkgs: gcc-aarch64-linux-gnu
+            strip_cmd: aarch64-linux-gnu-strip
+            linker: aarch64-linux-gnu-gcc
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Clang, BPF headers & cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm libbpf-dev linux-libc-dev file ${{ matrix.apt_pkgs }}
+
+      - name: Setup Rust target (${{ matrix.target }})
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - name: Compile CO-RE eBPF object (${{ matrix.bpf_arch }})
+        run: |
+          clang -O2 -g -target bpf -D__TARGET_ARCH_${{ matrix.bpf_arch }} \
+            -I/usr/include -I/usr/include/x86_64-linux-gnu \
+            -c zorad/ebpf/zora_tcx.bpf.c -o zorad/ebpf/zora_tcx.bpf.o
+          ls -lh zorad/ebpf/zora_tcx.bpf.o
+
+      - name: Build static musl release binary
+        working-directory: zorad
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.linker }}" ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="${{ matrix.linker }}"
+            export CC_aarch64_unknown_linux_musl="${{ matrix.linker }}"
+            export AR_aarch64_unknown_linux_musl="aarch64-linux-gnu-ar"
+          fi
+          cargo build --release --target ${{ matrix.target }} --bin zorad
+
+      - name: Strip, verify static ELF & generate SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          OUT="out/zorad-${{ matrix.arch }}-musl"
+          cp "zorad/target/${{ matrix.target }}/release/zorad" "$OUT"
+          ${{ matrix.strip_cmd }} "$OUT"
+          chmod 755 "$OUT"
+          FILE_OUT=$(file "$OUT")
+          echo "$FILE_OUT"
+          case "$FILE_OUT" in
+            *"statically linked"*|*"static-pie linked"*) ;;
+            *)
+              echo "ERROR: $OUT is not statically linked!" >&2
+              exit 1
+              ;;
+          esac
+          (cd out && sha256sum "zorad-${{ matrix.arch }}-musl" > "zorad-${{ matrix.arch }}-musl.sha256")
+          ls -lh out/
+          cat "out/zorad-${{ matrix.arch }}-musl.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: zorad-${{ matrix.arch }}-musl
+          path: |
+            out/zorad-${{ matrix.arch }}-musl
+            out/zorad-${{ matrix.arch }}-musl.sha256
+          if-no-files-found: error
