@@ -2480,6 +2480,25 @@ return baseclass.extend({
 		var adTimeout = (adCfg.probe_timeout != null && isFinite(Number(adCfg.probe_timeout))) ? Number(adCfg.probe_timeout) : 12;
 		var adExclArr = Array.isArray(adCfg.exclude) ? adCfg.exclude : (Array.isArray(ad.exclude) ? ad.exclude : []);
 		var adExclText = adExclArr.map(function(x) { return String(x || '').trim(); }).filter(Boolean).join(', ');
+		var adGroups = Array.isArray(ad.groups) ? ad.groups : [];
+		var adSrcGrp = (adCfg.source_group && String(adCfg.source_group).trim()) || 'Final';
+		var adTgtGrp = (adCfg.target_group && String(adCfg.target_group).trim()) || 'AutoDirect';
+		var adGroupOptsHtml = function(groups, cur) {
+			var list = Array.isArray(groups) ? groups : [];
+			var curStr = String(cur || '').trim();
+			var seen = {};
+			var opts = [];
+			for (var gi = 0; gi < list.length; gi++) {
+				var g = String(list[gi] || '').trim();
+				if (!g || seen[g]) continue;
+				seen[g] = true;
+				opts.push(g);
+			}
+			if (curStr && !seen[curStr]) opts.unshift(curStr);
+			return opts.map(function(g) {
+				return '<option value="' + esc(g) + '"' + (g === curStr ? ' selected' : '') + '>' + esc(g) + '</option>';
+			}).join('');
+		};
 		var adModeCls = adWritable ? 'is-ok' : (adAvail ? 'is-warn' : '');
 		var adModeTxt = adWritable ? L('Honk · 可写', 'Honk · Writable') : (adAvail ? L('只读', 'Read-only') : L('未安装', 'Not Installed'));
 		var adHourOpts = '';
@@ -2494,8 +2513,21 @@ return baseclass.extend({
 			var ghLabel = (gh < 10 ? '0' : '') + gh + ':00';
 			dgHourOpts += '<option value="' + gh + '"' + (gh === dgHour ? ' selected' : '') + '>' + ghLabel + '</option>';
 		}
-		var adLastRun = (ad.last_run && typeof ad.last_run === 'object') ? ad.last_run : null;
-		var adHasLastRun = !!(adLastRun && (adLastRun.updated || adLastRun.members_count != null || adLastRun.rejected_count != null));
+		var adLastRun = (ad && ad.last_run && typeof ad.last_run === 'object') ? ad.last_run : {};
+		var buildAdFailInner = function(lr) {
+			if (!lr || lr.status !== 'failed') return '';
+			var consec = Number(lr.consecutive_failures || 0);
+			var errTxt = String(lr.error || '');
+			var head = L('巡逻失败', 'Patrol failed') +
+				(consec > 1 ? L('（连续 ' + consec + ' 晚）', ' (' + consec + ' nights in a row)') : '');
+			return '<strong>' + esc(head) + '</strong>' +
+				(errTxt ? ' <span class="mono">' + esc(errTxt) + '</span>' : '');
+		};
+		var adFailing = adLastRun.status === 'failed';
+		var adFailHtml = '<div class="zora-ad-fail-banner" id="zora-ad-set-fail" role="alert"' + (adFailing ? '' : ' hidden') + '>' +
+			(adFailing ? buildAdFailInner(adLastRun) : '') +
+		'</div>';
+		var adHasLastRun = !!(adLastRun.updated || adLastRun.members_count != null || adLastRun.rejected_count != null);
 		var adLastRunHtml = adHasLastRun
 			? ('<div class="zora-muted-note mono zora-ad-set-summary" id="zora-ad-set-summary">' +
 				esc(L('上次运行', 'Last run')) + ': ' +
@@ -2638,7 +2670,10 @@ return baseclass.extend({
 							'<button type="button" class="zora-switch" id="zora-ad-set-en" role="switch" aria-checked="' + String(adEnabled) + '"></button>' +
 						'</div>' +
 						'<div class="zora-set-stack">' +
+							adFailHtml +
 							'<div class="zora-form-grid-2 zora-ad-set-grid">' +
+								'<label class="zora-field"><span>' + esc(L('来源分组 (待巡逻)', 'Source Group')) + '</span><select class="zora-select" id="zora-ad-set-src">' + adGroupOptsHtml(adGroups, adSrcGrp) + '</select></label>' +
+								'<label class="zora-field"><span>' + esc(L('目标分组 (自动直连)', 'Target Group')) + '</span><select class="zora-select" id="zora-ad-set-tgt">' + adGroupOptsHtml(adGroups, adTgtGrp) + '</select></label>' +
 								'<label class="zora-field"><span>' + esc(L('每日运行时间', 'Daily Patrol Hour')) + '</span><select class="zora-select tabular" id="zora-ad-set-hour">' + adHourOpts + '</select></label>' +
 								'<label class="zora-field"><span>' + esc(L('单次新探上限 (1–200)', 'Max New Probes (1–200)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ad-set-maxnew', min: 1, max: 200, step: 1, value: adMaxNew }) + '</label>' +
 								'<label class="zora-field"><span>' + esc(L('疑似复测上限 (0–100)', 'Max Retests (0–100)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ad-set-retest', min: 0, max: 100, step: 1, value: adRetest }) + '</label>' +
@@ -2776,6 +2811,14 @@ return baseclass.extend({
 				var el = document.getElementById(id);
 				if (el && v != null) el.value = String(v);
 			};
+			var nextGroups = Array.isArray(nextAd.groups) ? nextAd.groups : adGroups;
+			if (Array.isArray(nextAd.groups)) adGroups = nextAd.groups;
+			var srcEl = document.getElementById('zora-ad-set-src');
+			var tgtEl = document.getElementById('zora-ad-set-tgt');
+			var nextSrc = (c.source_group != null && String(c.source_group).trim()) ? String(c.source_group).trim() : (srcEl && srcEl.value ? srcEl.value : adSrcGrp);
+			var nextTgt = (c.target_group != null && String(c.target_group).trim()) ? String(c.target_group).trim() : (tgtEl && tgtEl.value ? tgtEl.value : adTgtGrp);
+			if (srcEl) { srcEl.innerHTML = adGroupOptsHtml(nextGroups, nextSrc); srcEl.value = nextSrc; }
+			if (tgtEl) { tgtEl.innerHTML = adGroupOptsHtml(nextGroups, nextTgt); tgtEl.value = nextTgt; }
 			if (c.run_hour != null) setVal('zora-ad-set-hour', Math.floor(Number(c.run_hour)));
 			else if (nextAd.run_hour != null) setVal('zora-ad-set-hour', Math.floor(Number(nextAd.run_hour)));
 			if (c.max_new != null) setVal('zora-ad-set-maxnew', c.max_new);
@@ -2788,9 +2831,19 @@ return baseclass.extend({
 			if (exclEl && exList) {
 				exclEl.value = exList.map(function(x) { return String(x || '').trim(); }).filter(Boolean).join(', ');
 			}
+			var lr = (nextAd.last_run && typeof nextAd.last_run === 'object') ? nextAd.last_run : {};
+			var failEl = document.getElementById('zora-ad-set-fail');
+			if (failEl) {
+				if (lr.status === 'failed') {
+					failEl.hidden = false;
+					failEl.innerHTML = buildAdFailInner(lr);
+				} else {
+					failEl.hidden = true;
+					failEl.innerHTML = '';
+				}
+			}
 			var sumEl = document.getElementById('zora-ad-set-summary');
-			var lr = (nextAd.last_run && typeof nextAd.last_run === 'object') ? nextAd.last_run : null;
-			if (sumEl && lr && (lr.updated || lr.members_count != null || lr.rejected_count != null)) {
+			if (sumEl && (lr.updated || lr.members_count != null || lr.rejected_count != null)) {
 				sumEl.hidden = false;
 				sumEl.textContent =
 					L('上次运行', 'Last run') + ': ' +
@@ -2835,8 +2888,24 @@ return baseclass.extend({
 					{ id: 'zora-ad-set-tls',     key: 'tls_max',       min: 0.5, max: 30,  intOnly: false, label: L('TLS 耗时阈值', 'TLS Threshold') },
 					{ id: 'zora-ad-set-timeout', key: 'probe_timeout', min: 3,   max: 60,  intOnly: true,  label: L('单次超时 (秒)', 'Probe Timeout') }
 				];
+				var srcEl = document.getElementById('zora-ad-set-src');
+				var tgtEl = document.getElementById('zora-ad-set-tgt');
+				var srcGrp = srcEl ? String(srcEl.value || '').trim() : adSrcGrp;
+				var tgtGrp = tgtEl ? String(tgtEl.value || '').trim() : adTgtGrp;
+				if (!srcGrp || srcGrp.length > 64 || /\s/.test(srcGrp)) {
+					toast(L('来源分组名称无效（非空、不超过 64 字符、不含空白）', 'Invalid source group (non-empty, <= 64 chars, no whitespace)'), 'warn');
+					if (srcEl) { try { srcEl.focus(); } catch (err) {} }
+					return;
+				}
+				if (!tgtGrp || tgtGrp.length > 64 || /\s/.test(tgtGrp)) {
+					toast(L('目标分组名称无效（非空、不超过 64 字符、不含空白）', 'Invalid target group (non-empty, <= 64 chars, no whitespace)'), 'warn');
+					if (tgtEl) { try { tgtEl.focus(); } catch (err) {} }
+					return;
+				}
 				var payload = {
-					enabled: adSw ? (adSw.getAttribute('aria-checked') === 'true') : adEnabled
+					enabled: adSw ? (adSw.getAttribute('aria-checked') === 'true') : adEnabled,
+					source_group: srcGrp,
+					target_group: tgtGrp
 				};
 				for (var ai = 0; ai < adSpecs.length; ai++) {
 					var sp = adSpecs[ai];

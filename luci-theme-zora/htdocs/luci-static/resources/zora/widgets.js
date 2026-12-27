@@ -335,7 +335,10 @@ return baseclass.extend({
 			adSetBtn.innerHTML = SVG_GEAR; adSetBtn._adLang = zi18n.getLang();
 			var adDryBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ad-dryrun', 'data-ad-dry': '1', title: adDryLbl, 'aria-label': adDryLbl, click: function(ev) { self.handleAutoDirectDryRun(ev.currentTarget); } });
 			adDryBtn.innerHTML = SVG_PROBE; adDryBtn._adDrySig = '0|' + zi18n.getLang();
-			return shell(meta.title || zi18n.t('card.autodirect.title'), [E('span', { 'class': 'badge-pill', id: 'zora-ad-mode' }, zi18n.t('common.probing'))], [
+			return shell(meta.title || zi18n.t('card.autodirect.title'), [
+				E('span', { 'class': 'badge-pill', id: 'zora-ad-mode' }, zi18n.t('common.probing')),
+				E('span', { 'class': 'zora-ad-fail-dot', id: 'zora-ad-fail-dot', hidden: true, 'data-tip': '' })
+			], [
 				E('button', { type: 'button', 'class': 'micro-pill', id: 'zora-ad-toggle', 'data-ad-toggle': '1', 'aria-pressed': 'false', click: function(ev) { self.handleAutoDirectToggle(ev.currentTarget); } }, [E('span', { 'class': 'pill-mini-dot', 'aria-hidden': 'true' }), E('span', { id: 'zora-ad-toggle-lbl' }, en ? 'Auto: Off' : '自动巡检: 关')]),
 				adDryBtn, adSetBtn
 			], 'zora-ad-body');
@@ -883,12 +886,31 @@ return baseclass.extend({
 	updateAutoDirect: function() {
 		var ov = this.ov, box = ov.byId('zora-ad-body'); if (!box) return;
 		var lang = zi18n.getLang(), en = (lang === 'en'), d = this.data.autodirect, self = this;
-		var modeEl = ov.byId('zora-ad-mode'), toggleBtn = ov.byId('zora-ad-toggle'), dryBtn = ov.byId('zora-ad-dryrun'), adSetBtn = ov.byId('zora-ad-settings');
+		var modeEl = ov.byId('zora-ad-mode'), failDot = ov.byId('zora-ad-fail-dot'), toggleBtn = ov.byId('zora-ad-toggle'), dryBtn = ov.byId('zora-ad-dryrun'), adSetBtn = ov.byId('zora-ad-settings');
 		if (adSetBtn && adSetBtn._adLang !== lang) {
 			var adSetLbl = en ? 'Auto-Direct Settings' : '自动巡检设置';
 			adSetBtn.title = adSetLbl; adSetBtn.setAttribute('aria-label', adSetLbl); adSetBtn._adLang = lang;
 		}
-		if (!d) { safeHtmlPatch(box, '_adSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))); }); return; }
+		if (!d) {
+			if (failDot) { failDot.hidden = true; failDot.setAttribute('data-tip', ''); failDot.removeAttribute('aria-label'); }
+			safeHtmlPatch(box, '_adSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))); }); return;
+		}
+
+		var lastRun = (d && d.last_run) || {}, failing = (lastRun.status === 'failed'), consec = Number(lastRun.consecutive_failures || 0), errMsg = String(lastRun.error || '');
+		if (failDot) {
+			var showDot = !!(d.available && failing);
+			failDot.hidden = !showDot;
+			if (showDot) {
+				var dotTip = (en ? 'Patrol failed' : '巡逻失败') +
+					(consec > 1 ? (en ? (' (' + consec + ' nights)') : ('（连续 ' + consec + ' 晚）')) : '') +
+					(errMsg ? (': ' + errMsg) : '');
+				if (failDot.getAttribute('data-tip') !== dotTip) failDot.setAttribute('data-tip', dotTip);
+				if (failDot.getAttribute('aria-label') !== dotTip) failDot.setAttribute('aria-label', dotTip);
+			} else if (failDot.getAttribute('data-tip')) {
+				failDot.setAttribute('data-tip', '');
+				failDot.removeAttribute('aria-label');
+			}
+		}
 
 		if (modeEl) {
 			var nextCls = (d.available && d.writable) ? 'badge-pill is-ok' : 'badge-pill is-warn';
@@ -924,11 +946,12 @@ return baseclass.extend({
 		}
 
 		var candidates = Array.isArray(d.candidates) ? d.candidates : [], priorities = Array.isArray(d.priorities) ? d.priorities : [];
-		var lastRun = d.last_run || {}, dryLog = Array.isArray(dryRun.log) ? dryRun.log : [], dryTs = Number(dryRun.ts || 0), writable = !!d.writable;
+		var dryLog = Array.isArray(dryRun.log) ? dryRun.log : [], dryTs = Number(dryRun.ts || 0), writable = !!d.writable;
 		if (!dryBusy) this._adDryDismissed = false;
 
 		var adSig = [
 			lang, d.enabled ? 1 : 0, d.run_hour != null ? d.run_hour : '', writable ? 1 : 0, lastRun.updated || 0, Number(lastRun.members_count || 0),
+			lastRun.status || '', consec, errMsg,
 			dryRun.running ? 1 : 0, dryTs, dryLog.length, dryLog.length ? dryLog[dryLog.length - 1] : '',
 			this._adDryOpen ? 1 : 0, this._adDryPending ? 1 : 0, this._adDryDismissed ? 1 : 0,
 			candidates.length + ':' + candidates.slice(0, 30).map(function(c) { return (c.domain || '') + '~' + (c.bytes || 0) + '~' + (c.hits || 1) + '~' + (c.in_priority ? 1 : 0); }).join(','),
@@ -972,7 +995,15 @@ return baseclass.extend({
 						return '<span class="zora-chip zora-ad-chip mono">' + esc(p) + (writable ? '<button type="button" class="zora-chip-x" data-ad-act="unprioritize" data-ad-target="' + esc(p) + '" title="' + rmLbl + '" aria-label="' + rmLbl + '">' + SVG_CLEAR + '</button>' : '') + '</span>';
 					}).join('') + '</div></div>' : '';
 
-			return (!writable ? '<div class="zora-ad-readonly-note">' + esc(roTitle) + '</div>' : '') + summaryHtml + dryHtml + candHtml + priHtml;
+			var statusBanner = '';
+			if (failing) {
+				var failHead = (en ? 'Patrol failed' : '巡逻失败') + (consec > 1 ? (en ? (' (' + consec + ' nights in a row)') : ('（连续 ' + consec + ' 晚）')) : '');
+				statusBanner = '<div class="zora-ad-fail-banner" role="alert"><strong>' + esc(failHead) + '</strong>' + (errMsg ? (' <span class="mono">' + esc(errMsg) + '</span>') : '') + '</div>';
+			} else if (lastRun.status === 'no_candidates') {
+				statusBanner = '<div class="zora-ad-ok-note">' + esc(en ? 'No new candidates last run; groups unchanged' : '昨晚无新增候选，分组保持不变') + '</div>';
+			}
+			var roBanner = !writable ? '<div class="zora-ad-readonly-note">' + esc(roTitle) + '</div>' : '';
+			return statusBanner + roBanner + summaryHtml + dryHtml + candHtml + priHtml;
 		}, ['.zora-ad-dry-pre', '.zora-ad-pri-wrap']);
 		if (!patched) return;
 

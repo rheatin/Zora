@@ -2047,6 +2047,13 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 .zora-pl-bytes { font-size: var(--fs-sm); font-weight: 500; font-variant-numeric: tabular-nums; color: var(--ink-primary); white-space: nowrap; }
 .zora-pl-row-bot { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--fs-xs); }
 /* 3. AutoDirect */
+.zora-ad-fail-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); flex-shrink: 0; cursor: help; }
+.zora-ad-fail-dot[hidden] { display: none !important; }
+.zora-ad-fail-banner { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 8px 10px; border-radius: 10px; background: var(--danger-soft); border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent); color: var(--danger); font-size: var(--fs-sm); line-height: 1.45; margin-bottom: 8px; }
+.zora-ad-fail-banner[hidden] { display: none !important; }
+.zora-set-stack > .zora-ad-fail-banner { margin-bottom: 0; }
+.zora-ad-fail-banner .mono { font-size: var(--fs-xs); color: var(--ink-primary); word-break: break-word; }
+.zora-ad-ok-note { padding: 7px 10px; border-radius: 10px; background: var(--ok-soft); color: var(--ok); font-size: var(--fs-xs); font-weight: 500; line-height: 1.45; margin-bottom: 8px; }
 .zora-ad-readonly-note { padding: 7px 10px; border-radius: 10px; background: var(--warn-soft); color: var(--warn); font-size: var(--fs-xs); font-weight: 500; margin-bottom: 8px; }
 .zora-ad-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; border-bottom: 1px solid var(--hairline); padding-bottom: 6px; margin-bottom: 6px; }
 @media (max-width: 560px) {
