@@ -23,7 +23,9 @@ var WP_SITES = [
 var WP_SITE_MAP = {};
 WP_SITES.forEach(function(s) { WP_SITE_MAP[s.id] = s; });
 var WP_PROBE_TIMEOUT_MS = 4500;
-var WP_WARM_WINDOW_MS = 30000;
+var WP_WARM_WINDOW_MS = 45000;
+var WP_SITE_HIST_MAX = 16;
+var WP_SITE_HEARTBEAT_MS = 30000;
 
 function wpCopy(text, label) {
 	var v = String(text || '').trim(); if (!v) return;
@@ -31,12 +33,17 @@ function wpCopy(text, label) {
 	dom.copyText(v, function() { toast(en ? ('Copied ' + (label || v)) : ('已复制 ' + (label || v)), 'ok'); }, function() { toast(en ? 'Copy failed' : '复制失败', 'warn'); });
 }
 
-function wpSiteStateCls(site, st) {
+function wpTickGradeCls(ok, ms) {
+	if (!ok || ms == null || !isFinite(Number(ms))) return 'is-bad';
+	var n = Number(ms);
+	if (n < 80) return 'is-ok';
+	if (n <= 200) return 'is-warn';
+	return 'is-bad';
+}
+
+function wpSiteStateCls(st) {
 	if (!st || st.state === 'idle' || st.state === 'probing') return 'is-probing';
-	if (st.state !== 'ok' || st.ms == null) return 'is-danger';
-	var ms = Number(st.ms);
-	if (site && site.group === 'cn') return ms < 150 ? 'is-ok' : (ms < 400 ? 'is-warn' : 'is-danger');
-	return ms < 300 ? 'is-ok' : (ms < 800 ? 'is-warn' : 'is-danger');
+	return wpTickGradeCls(st.state === 'ok', st.ms);
 }
 
 function wpFetchTimeout(url, opts, timeoutMs) {
@@ -95,7 +102,7 @@ var WP_MIN_ZOOM_SEC = 120;
 var WP_MAX_ZOOM_SEC = 365 * 86400;
 var WP_SCRUB_TTL_MS = 5 * 60 * 1000;
 var WP_SCRUB_FAIL_MS = 30000;
-var WP_SVG_W = 540, WP_SVG_H = 120, WP_PLOT_W = 530, WP_SCRUB_W = 540, WP_SCRUB_H = 24;
+var WP_SVG_W = 540, WP_SVG_H = 110, WP_PLOT_W = 530, WP_SCRUB_W = 540, WP_SCRUB_H = 22;
 var WP_SPAN_SEC = { '15m': 900, '1h': 3600, '6h': 21600, '24h': 86400, '7d': 7 * 86400, 'custom': 86400 };
 var WP_SPANS = ['15m', '1h', '6h', '24h', '7d'];
 
@@ -303,7 +310,7 @@ return baseclass.extend({
 			_dnsLiveTimer: null, _dnsLiveIntervalMs: 0, _dnsInFlight: false, _lfLiveBusy: false, editingGroupId: null, _flowsSeq: 0, _classifyTarget: null,
 			_adDryOpen: false, _adDryPending: false, _adDryDismissed: false, _adDryTimers: [],
 			groupDrawerEl: null, classifyModalEl: null, splitDrawerEl: null, _classifyKeepInspector: false,
-			_wpSites: {}, _wpProbeInFlight: false, _wpProbeAutoDone: false, _wpSplitState: null, _wpSplitSeq: 0, _wpAsnCache: {},
+			_wpSites: {}, _wpSiteHist: {}, _wpSiteTimer: null, _wpProbeInFlight: false, _wpProbeAutoDone: false, _wpSplitState: null, _wpSplitSeq: 0, _wpAsnCache: {},
 			_wpSpan: '15m', _wpZoom: null, _wpSeries: null, _wpSeriesLoading: false, _wpSeriesError: '',
 			_wpScrubSeries: null, _wpScrubTs: 0, _wpScrubLoading: false, _wpScrubFailTs: 0,
 			_wpBrushing: false, _wpBrushCleanup: null, _wpScrubCleanup: null, _wpWheelTimer: null,
@@ -343,6 +350,7 @@ return baseclass.extend({
 		if (this._wpBrushCleanup) { this._wpBrushCleanup(); this._wpBrushCleanup = null; }
 		if (this._wpScrubCleanup) { this._wpScrubCleanup(); this._wpScrubCleanup = null; }
 		if (this._wpWheelTimer) { clearTimeout(this._wpWheelTimer); this._wpWheelTimer = null; }
+		if (this._wpSiteTimer) { clearInterval(this._wpSiteTimer); this._wpSiteTimer = null; }
 		this._wpBrushing = false;
 		this.closeGroupSchedMenu();
 		if (this._dnsLiveTimer) { clearInterval(this._dnsLiveTimer); this._dnsLiveTimer = null; this._dnsLiveIntervalMs = 0; }
@@ -422,8 +430,6 @@ return baseclass.extend({
 					}
 					var siteBtn = ev.target && ev.target.closest ? ev.target.closest('[data-wp-site]') : null;
 					if (siteBtn) { self.probeSingleSite(siteBtn.getAttribute('data-wp-site')); return; }
-					var copyEl = ev.target && ev.target.closest ? ev.target.closest('[data-copy-ip]') : null;
-					if (copyEl) wpCopy(copyEl.getAttribute('data-copy-ip'), copyEl.getAttribute('data-copy-lbl') || 'WAN IP');
 				});
 				wpBody.addEventListener('dblclick', function(ev) {
 					var stage = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-stage') : null;
@@ -565,23 +571,47 @@ return baseclass.extend({
 
 	buildSiteTileInner: function(site, en) {
 		var st = (this._wpSites && this._wpSites[site.id]) || { state: 'idle' };
-		var cls = wpSiteStateCls(site, st);
+		var hist = (this._wpSiteHist && Array.isArray(this._wpSiteHist[site.id])) ? this._wpSiteHist[site.id] : [];
+		var cls = wpSiteStateCls(st);
 		var name = en ? site.en : site.zh;
-		var valTxt = st.state === 'ok' ? (Math.round(st.ms) + 'ms') : (st.state === 'err' ? (en ? 'Fail' : '超时') : '···');
-		return '<span class="zora-wp-site-left">' + zicons.appBadgeHTML(site.icon, '', 16, 'zora-wp-site-ico') +
-			'<span class="zora-wp-site-name">' + esc(name) + '</span></span>' +
-			'<span class="zora-wp-site-ms mono tabular ' + cls + '"><span class="zora-wp-site-dot" aria-hidden="true"></span><span>' + esc(valTxt) + '</span></span>';
+		var valTxt = st.state === 'ok' ? (Math.round(st.ms) + 'ms') : (st.state === 'err' ? (en ? 'Fail' : '超时') : '--');
+		var ticksHtml;
+		if (!hist.length) {
+			ticksHtml = '<span class="zora-wp-tick is-pending" aria-hidden="true"></span>';
+		} else {
+			ticksHtml = hist.map(function(h) {
+				var tCls = wpTickGradeCls(h.ok, h.ms);
+				var tVal = (h.ok && h.ms != null) ? (Math.round(h.ms) + 'ms') : (en ? 'Timeout' : '超时');
+				return '<span class="zora-wp-tick ' + tCls + '" data-tip="' + esc(fmtClockHMS(h.ts) + ' · ' + tVal) + '"></span>';
+			}).join('');
+		}
+		return '<span class="zora-wp-site-name">' + esc(name) + '</span>' +
+			'<span class="zora-wp-ticks">' + ticksHtml + '</span>' +
+			'<span class="zora-wp-site-ms mono tabular ' + cls + '">' + esc(valTxt) + '</span>';
 	},
 
 	siteTileTip: function(site, en) {
 		var st = (this._wpSites && this._wpSites[site.id]) || { state: 'idle' };
-		var grp = site.group === 'cn' ? (en ? 'Domestic Direct' : '国内直连') : (en ? 'Global / Proxy' : '海外节点');
+		var hist = (this._wpSiteHist && Array.isArray(this._wpSiteHist[site.id])) ? this._wpSiteHist[site.id] : [];
+		var okVals = [], failCnt = 0;
+		for (var i = 0; i < hist.length; i++) {
+			if (hist[i] && hist[i].ok && hist[i].ms != null && isFinite(Number(hist[i].ms))) okVals.push(Number(hist[i].ms));
+			else failCnt++;
+		}
+		var stats = computeSeriesStats(okVals);
+		var grp = site.group === 'cn' ? (en ? 'Direct' : '国内直连') : (en ? 'Global' : '海外节点');
 		var host = String(site.url || '').replace(/^https?:\/\//, '').split('/')[0];
-		var main = (en ? site.en : site.zh) + ' · ' + grp + ' · ' + (st.state === 'ok'
-			? ((en ? 'RTT ' : '热连接 ') + Math.round(st.ms) + 'ms' + (st.coldMs ? (en ? (' (Cold ' + Math.round(st.coldMs) + 'ms)') : (' (冷 ' + Math.round(st.coldMs) + 'ms)')) : ''))
-			: (st.state === 'err' ? (en ? 'Timeout' : '超时或不可达') : (en ? 'Probing...' : '探测中...')));
-		var at = st.at ? (fmtClockShort(Math.floor(st.at / 1000)) + ' · ') : '';
-		return { main: main, sub: (host ? (host + ' · ') : '') + at + (en ? 'Click to re-probe' : '点击单独重测') };
+		var rttTxt = st.state === 'ok'
+			? (Math.round(st.ms) + 'ms' + (st.coldMs ? (en ? (' (cold ' + Math.round(st.coldMs) + 'ms)') : (' (冷 ' + Math.round(st.coldMs) + 'ms)')) : ''))
+			: (st.state === 'err' ? (en ? 'Timeout' : '超时或不可达') : (en ? 'Probing...' : '探测中...'));
+		var statTxt = stats
+			? (' · ' + (en ? 'Min/Avg/Max ' : '低/均/峰 ') + Math.round(stats.min) + '/' + Math.round(stats.avg) + '/' + Math.round(stats.max) + 'ms')
+			: '';
+		var main = (en ? site.en : site.zh) + ' · ' + grp + ' · ' + rttTxt + statTxt;
+		var cntTxt = hist.length
+			? (hist.length + (en ? ' probes' : ' 次探测') + (failCnt ? (' · ' + failCnt + (en ? ' fail' : ' 超时')) : '') + ' · ')
+			: '';
+		return { main: main, sub: cntTxt + (host ? (host + ' · ') : '') + (en ? 'Click to re-probe' : '点击单独重测') };
 	},
 
 	buildSitesGridHtml: function(en) {
@@ -601,12 +631,36 @@ return baseclass.extend({
 		if (drawerEl) { drawerEl.innerHTML = this.buildSiteTileInner(s, en); drawerEl.setAttribute('data-tip', tip.main); drawerEl.setAttribute('data-tip-sub', tip.sub); drawerEl.setAttribute('aria-label', aria); }
 	},
 
-	probeSingleSite: function(siteId) {
+	_recordWpSiteHist: function(siteId, ok, ms) {
+		if (!this._wpSiteHist) this._wpSiteHist = {};
+		var arr = this._wpSiteHist[siteId];
+		if (!Array.isArray(arr)) { arr = []; this._wpSiteHist[siteId] = arr; }
+		arr.push({ ts: Math.floor(Date.now() / 1000), ms: (ok && ms != null) ? Math.round(Number(ms)) : null, ok: !!ok });
+		if (arr.length > WP_SITE_HIST_MAX) arr.splice(0, arr.length - WP_SITE_HIST_MAX);
+	},
+
+	_ensureWpSiteTimer: function() {
+		if (this._wpSiteTimer) return;
+		var self = this;
+		this._wpSiteTimer = setInterval(function() {
+			if (typeof document === 'undefined' || document.hidden) return;
+			var ov = self.ov;
+			if (!ov || ov.surface !== 'dashboard' || ov.livePaused) return;
+			if (typeof ov.isWidgetVisible === 'function' && !ov.isWidgetVisible('wan_pulse')) return;
+			if (!document.getElementById('zora-wp-sites')) return;
+			if (self._wpProbeInFlight) return;
+			self.probeAllSites(false, null, true);
+		}, WP_SITE_HEARTBEAT_MS);
+	},
+
+	probeSingleSite: function(siteId, silent) {
 		var s = WP_SITE_MAP[siteId]; if (!s) return Promise.resolve();
 		var self = this, prev = this._wpSites[siteId];
 		var isWarm = !!(prev && prev.state === 'ok' && prev.at && (Date.now() - prev.at) < WP_WARM_WINDOW_MS);
-		this._wpSites[siteId] = { state: 'probing', ms: null, coldMs: null, at: 0 };
-		this.patchSiteTileDom(siteId);
+		if (!silent) {
+			this._wpSites[siteId] = { state: 'probing', ms: null, coldMs: prev && prev.coldMs || null, at: prev && prev.at || 0 };
+			this.patchSiteTileDom(siteId);
+		}
 		var nowMs = function() { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(); };
 		var mkUrl = function() {
 			var sep = s.url.indexOf('?') >= 0 ? '&' : '?';
@@ -626,18 +680,21 @@ return baseclass.extend({
 			});
 		return p.then(function(res) {
 			self._wpSites[siteId] = { state: 'ok', ms: res.ms, coldMs: res.coldMs, at: Date.now() };
+			self._recordWpSiteHist(siteId, true, res.ms);
 		}, function() {
 			self._wpSites[siteId] = { state: 'err', ms: null, coldMs: null, at: Date.now() };
+			self._recordWpSiteHist(siteId, false, null);
 		}).then(function() { self.patchSiteTileDom(siteId); });
 	},
 
-	probeAllSites: function(force, btn) {
+	probeAllSites: function(force, btn, silent) {
 		if (this._wpProbeInFlight && !force) return Promise.resolve();
 		var self = this, en = zi18n.isEn();
 		this._wpProbeInFlight = true; this._wpProbeAutoDone = true;
-		var pBtn = btn || document.getElementById('zora-wp-probe-btn');
+		this._ensureWpSiteTimer();
+		var pBtn = !silent ? (btn || document.getElementById('zora-wp-probe-btn')) : null;
 		if (pBtn) { pBtn.disabled = true; pBtn.textContent = en ? 'Probing...' : '测速中'; }
-		return Promise.all(WP_SITES.map(function(s) { return self.probeSingleSite(s.id); })).finally(function() {
+		return Promise.all(WP_SITES.map(function(s) { return self.probeSingleSite(s.id, !!silent); })).finally(function() {
 			self._wpProbeInFlight = false;
 			if (pBtn) { pBtn.disabled = false; pBtn.textContent = zi18n.isEn() ? 'Probe' : '测速'; }
 		});
@@ -1139,7 +1196,7 @@ return baseclass.extend({
 		this._wpLastDoc = d;
 		var statusEl = ov.byId('zora-wp-status'), gradeEl = ov.byId('zora-wp-grade'), latest = d.latest || {}, samples = Array.isArray(d.samples) ? d.samples : [];
 		if (!latest.ts && samples.length) latest = samples[samples.length - 1] || {};
-		var ipChanges = Array.isArray(d.ip_changes) ? d.ip_changes : [], uptimeDisp = fmtUptime(d.wan_uptime || 0);
+		var uptimeDisp = fmtUptime(d.wan_uptime || 0);
 
 		if (statusEl) {
 			var statusSig = (d.wan_up ? '1' : '0') + '|' + uptimeDisp + '|' + lang;
@@ -1168,8 +1225,7 @@ return baseclass.extend({
 		var wanSig = [
 			lang, this._wpSpan, zw ? (zw.start + '-' + zw.end) : '', this._wpSeriesLoading ? 1 : 0, this._wpSeriesError || '', seriesSig, scrubSig,
 			d.wan_up ? 1 : 0, uptimeDisp, d.proxy_active ? 1 : 0, d.proxy_label || '', d.qosmate ? 1 : 0,
-			d.wan_dev || '', d.wan_ip || '', d.wan_ip6 || '', d.wan_target || '', d.wan_target_label || '', d.dns_target || '', d.proxy_target || '',
-			ipChanges.length, ipChanges.length ? (ipChanges[ipChanges.length - 1].ts || 0) : 0,
+			d.wan_target || '', d.wan_target_label || '', d.dns_target || '', d.proxy_target || '',
 			isLive ? [
 				latest.ts || 0, latest.cn_ms != null ? latest.cn_ms : '', latest.cn_loss || 0,
 				latest.dns_ms != null ? latest.dns_ms : '', latest.proxy_ms != null ? latest.proxy_ms : '', latest.q11_drops || 0,
@@ -1184,23 +1240,21 @@ return baseclass.extend({
 			var wanTargetFull = (wanTargetLabel !== wanTarget) ? (wanTargetLabel + ' (' + wanTarget + ')') : wanTarget;
 			var dnsTarget = String(d.dns_target || '').trim() || '127.0.0.1:53', proxyTarget = String(d.proxy_target || '').trim();
 			var proxyActive = (!isLive && sd && sd.proxy_active != null) ? !!sd.proxy_active : !!d.proxy_active;
-
-			var cnLbl, cnVal, jitterSub, cnTitle;
-			var dnsLbl, dnsVal, dnsSub, dnsTitle;
-			var prxLbl, prxVal, prxSub, prxTitle;
-			var lossLbl, lossValStr, lossSub;
 			var liveCnAvg = null;
+			var readoutParts = [];
+			var mkDotMetric = function(col, lbl, val, tip) {
+				return '<span class="zora-wp-leg-item" data-tip="' + esc(tip) + '"><span class="cbd-dot" style="background:' + col + '"></span><span>' + esc(lbl) + '</span><strong>' + esc(val) + '</strong></span>';
+			};
+			var mkStatMetric = function(lbl, val, tip, extraCls) {
+				return '<span class="zora-wp-stat' + (extraCls ? (' ' + extraCls) : '') + '" data-tip="' + esc(tip) + '"><span>' + esc(lbl) + '</span><strong>' + esc(val) + '</strong></span>';
+			};
 
 			if (isLive) {
-				cnLbl = en ? 'WAN Ping' : '宽带延迟';
-				dnsLbl = en ? 'DNS Latency' : 'DNS 耗时';
-				prxLbl = en ? 'Proxy Resolve' : '代理解析';
-				lossLbl = d.qosmate ? (en ? 'Loss & QoS 1:11' : '丢包与 QoS') : (en ? 'Loss & Jitter' : '丢包与峰抖');
-				cnVal = (latest.cn_ms != null) ? (fmtMsNum(latest.cn_ms) + ' ms') : (latest.cn_loss === 1 ? (en ? 'Timeout' : '超时') : '--');
-				dnsVal = (latest.dns_ms != null) ? (fmtMsNum(latest.dns_ms) + ' ms') : '--';
-				prxVal = proxyActive ? ((latest.proxy_ms != null) ? (fmtMsNum(latest.proxy_ms) + ' ms') : (en ? 'Pending' : '待采样')) : (en ? 'Disabled' : '未启用');
+				var cnValStr = (latest.cn_ms != null) ? (fmtMsNum(latest.cn_ms) + 'ms') : (latest.cn_loss === 1 ? (en ? 'Timeout' : '超时') : '--');
+				var dnsValStr = (latest.dns_ms != null) ? (fmtMsNum(latest.dns_ms) + 'ms') : '--';
+				var prxValStr = (latest.proxy_ms != null) ? (fmtMsNum(latest.proxy_ms) + 'ms') : '--';
 				var lossNum = (d.loss_pct != null && isFinite(Number(d.loss_pct))) ? Number(d.loss_pct) : 0;
-				lossValStr = fmtMsNum(lossNum) + '%';
+				var lossValStr = fmtMsNum(lossNum) + '%';
 
 				var cnVals = [], dnsVals = [], proxyVals = [], peakJitter = null, prevCn = null, firstQ11 = null, lastQ11 = null;
 				samples.forEach(function(s) {
@@ -1217,14 +1271,21 @@ return baseclass.extend({
 				if (cnStats) liveCnAvg = cnStats.avg;
 				var deltaDrops = (firstQ11 != null && lastQ11 != null) ? Math.max(0, lastQ11 - firstQ11) : 0;
 				var peakJitterStr = peakJitter != null ? (fmtMsNum(peakJitter) + 'ms') : '--';
-				lossSub = d.qosmate ? (en ? (Number(latest.q11_drops || 0) + ' drops · Peak ' + peakJitterStr) : (Number(latest.q11_drops || 0) + ' 丢包 · 峰 ' + peakJitterStr)) : (en ? ('Peak ' + peakJitterStr) : ('峰抖 ' + peakJitterStr));
 				var jitterNum = (d.jitter_ms != null && isFinite(Number(d.jitter_ms))) ? Number(d.jitter_ms) : null;
-				jitterSub = cnStats ? ((en ? 'Jit ' : '抖动 ') + (jitterNum != null ? (fmtMsNum(jitterNum) + 'ms') : '--') + ' · P95 ' + fmtMsNum(cnStats.p95)) : ((en ? 'Jitter ' : '抖动 ') + (jitterNum != null ? (fmtMsNum(jitterNum) + 'ms') : '--'));
-				cnTitle = wanTargetFull + (cnStats ? (' · ' + zi18n.t('wp.dist_cn_stat') + ': ' + fmtMsNum(cnStats.min) + ' / ' + fmtMsNum(cnStats.avg) + ' / ' + fmtMsNum(cnStats.p95) + ' ms') : '');
-				dnsSub = dnsStats ? ((en ? 'Avg ' : '均 ') + fmtMsNum(dnsStats.avg) + ' / ' + fmtMsNum(dnsStats.max) + 'ms') : dnsTarget;
-				dnsTitle = dnsTarget + (dnsStats ? (' · ' + zi18n.t('wp.dist_dns') + ': ' + fmtMsNum(dnsStats.avg) + ' / ' + fmtMsNum(dnsStats.max) + ' ms') : '');
-				prxSub = proxyActive ? (proxyStats ? ((en ? 'Avg ' : '均 ') + fmtMsNum(proxyStats.avg) + ' / ' + fmtMsNum(proxyStats.max) + 'ms') : (proxyTarget || d.proxy_label || (en ? 'Proxy Engine' : '代理引擎'))) : (en ? 'No proxy engine' : '未检测到代理');
-				prxTitle = (proxyTarget || d.proxy_label || zi18n.t('wp.leg_proxy')) + (proxyStats ? (' · ' + fmtMsNum(proxyStats.avg) + ' / ' + fmtMsNum(proxyStats.max) + ' ms') : '');
+				var jitValStr = jitterNum != null ? (fmtMsNum(jitterNum) + 'ms') : '--';
+
+				var cnTip = wanTargetFull + (cnStats ? (' · ' + (en ? 'Min/Avg/P95/Max ' : '低/均/P95/峰 ') + fmtMsNum(cnStats.min) + '/' + fmtMsNum(cnStats.avg) + '/' + fmtMsNum(cnStats.p95) + '/' + fmtMsNum(cnStats.max) + 'ms') : '');
+				var dnsTip = dnsTarget + (dnsStats ? (' · ' + (en ? 'Min/Avg/Max ' : '低/均/峰 ') + fmtMsNum(dnsStats.min) + '/' + fmtMsNum(dnsStats.avg) + '/' + fmtMsNum(dnsStats.max) + 'ms') : '');
+				var prxTip = (proxyTarget || d.proxy_label || (en ? 'Proxy' : '代理')) + (proxyStats ? (' · ' + (en ? 'Min/Avg/Max ' : '低/均/峰 ') + fmtMsNum(proxyStats.min) + '/' + fmtMsNum(proxyStats.avg) + '/' + fmtMsNum(proxyStats.max) + 'ms') : '');
+				var jitTip = (en ? 'Jitter ' : '抖动 ') + jitValStr + ' · ' + (en ? 'Peak ' : '峰抖 ') + peakJitterStr + (cnStats ? (' · P95 ' + fmtMsNum(cnStats.p95) + 'ms') : '');
+				var lossTip = (en ? 'Packet Loss ' : '丢包率 ') + lossValStr + (d.qosmate ? (' · QoS 1:11 ' + Number(latest.q11_drops || 0) + (en ? ' drops' : ' 次丢包')) : '');
+
+				readoutParts.push(mkDotMetric('var(--direct-down)', en ? 'WAN' : '宽带', cnValStr, cnTip));
+				readoutParts.push(mkDotMetric('var(--ok)', 'DNS', dnsValStr, dnsTip));
+				if (proxyActive) readoutParts.push(mkDotMetric('var(--proxy-down)', en ? 'Proxy' : '代理', prxValStr, prxTip));
+				readoutParts.push('<span class="zora-wp-sep" aria-hidden="true">·</span>');
+				readoutParts.push(mkStatMetric(en ? 'Jit' : '抖动', jitValStr, jitTip));
+				readoutParts.push(mkStatMetric(en ? 'Loss' : '丢包', lossValStr, lossTip, lossNum > 0 ? 'is-loss' : ''));
 
 				var gradeKey = 'wp.grade_stable', gradeCls = 'is-ok';
 				if (!d.wan_up || lossNum >= 5 || (cnStats && cnStats.p95 >= 180) || (jitterNum != null && jitterNum >= 25)) { gradeKey = 'wp.grade_degraded'; gradeCls = 'is-danger'; }
@@ -1257,51 +1318,30 @@ return baseclass.extend({
 				var sDrops = Math.max(0, Number(sum.drops != null ? sum.drops : hDrops) || 0);
 				liveCnAvg = sCnAvg;
 
-				cnLbl = en ? 'WAN Avg' : '宽带均值';
-				dnsLbl = en ? 'DNS Avg' : 'DNS 均值';
-				prxLbl = en ? 'Proxy Avg' : '代理均值';
-				lossLbl = d.qosmate ? (en ? 'Loss & Drops' : '丢包与队列') : (en ? 'Window Loss' : '区间丢包');
-				cnVal = (sCnAvg != null) ? (fmtMsNum(sCnAvg) + ' ms') : '--';
-				jitterSub = 'P95 ' + (sCnP95 != null ? fmtMsNum(sCnP95) : '--') + ' · ' + (en ? 'Max ' : '峰 ') + (sCnMax != null ? (fmtMsNum(sCnMax) + 'ms') : '--');
-				cnTitle = wanTargetFull + (sCnAvg != null ? (' · Min/Avg/P95/Max: ' + fmtMsNum(sCnMin) + ' / ' + fmtMsNum(sCnAvg) + ' / ' + fmtMsNum(sCnP95) + ' / ' + fmtMsNum(sCnMax) + ' ms') : '');
-				dnsVal = (sDnsAvg != null) ? (fmtMsNum(sDnsAvg) + ' ms') : '--';
-				dnsSub = hDnsSt ? ((en ? 'Min ' : '低 ') + fmtMsNum(hDnsSt.min) + ' / ' + (en ? 'Max ' : '峰 ') + fmtMsNum(hDnsSt.max) + 'ms') : (en ? 'Window avg' : '区间均值');
-				dnsTitle = dnsTarget + (sDnsAvg != null ? (' · Avg ' + fmtMsNum(sDnsAvg) + ' ms') : '');
-				prxVal = proxyActive ? ((sPrxAvg != null) ? (fmtMsNum(sPrxAvg) + ' ms') : '--') : (en ? 'Disabled' : '未启用');
-				prxSub = proxyActive ? (hPrxSt ? ((en ? 'Min ' : '低 ') + fmtMsNum(hPrxSt.min) + ' / ' + (en ? 'Max ' : '峰 ') + fmtMsNum(hPrxSt.max) + 'ms') : (en ? 'Window avg' : '区间均值')) : (en ? 'No proxy engine' : '未检测到代理');
-				prxTitle = (proxyTarget || d.proxy_label || zi18n.t('wp.leg_proxy')) + (sPrxAvg != null ? (' · Avg ' + fmtMsNum(sPrxAvg) + ' ms') : '');
-				lossValStr = fmtMsNum(sLossPct) + '%';
-				lossSub = d.qosmate
-					? (en ? (sLossCnt + ' loss · ' + sDrops + ' drops') : (sLossCnt + ' 次丢包 · ' + sDrops + ' 队列丢'))
+				var hCnAvgStr = (sCnAvg != null) ? (fmtMsNum(sCnAvg) + 'ms') : '--';
+				var hCnP95Str = (sCnP95 != null) ? (fmtMsNum(sCnP95) + 'ms') : '--';
+				var hCnMaxStr = (sCnMax != null) ? (fmtMsNum(sCnMax) + 'ms') : '--';
+				var hDnsAvgStr = (sDnsAvg != null) ? (fmtMsNum(sDnsAvg) + 'ms') : '--';
+				var hPrxAvgStr = (sPrxAvg != null) ? (fmtMsNum(sPrxAvg) + 'ms') : '--';
+				var hLossStr = fmtMsNum(sLossPct) + '%';
+
+				var hCnTip = wanTargetFull + (sCnAvg != null ? (' · ' + (en ? 'Min/Avg/P95/Max ' : '低/均/P95/峰 ') + fmtMsNum(sCnMin) + '/' + fmtMsNum(sCnAvg) + '/' + fmtMsNum(sCnP95) + '/' + fmtMsNum(sCnMax) + 'ms') : '');
+				var hDnsTip = dnsTarget + (hDnsSt ? (' · ' + (en ? 'Min/Avg/Max ' : '低/均/峰 ') + fmtMsNum(hDnsSt.min) + '/' + fmtMsNum(sDnsAvg != null ? sDnsAvg : hDnsSt.avg) + '/' + fmtMsNum(hDnsSt.max) + 'ms') : '');
+				var hPrxTip = (proxyTarget || d.proxy_label || (en ? 'Proxy' : '代理')) + (hPrxSt ? (' · ' + (en ? 'Min/Avg/Max ' : '低/均/峰 ') + fmtMsNum(hPrxSt.min) + '/' + fmtMsNum(sPrxAvg != null ? sPrxAvg : hPrxSt.avg) + '/' + fmtMsNum(hPrxSt.max) + 'ms') : '');
+				var hLossTip = d.qosmate
+					? (en ? (sLossCnt + ' loss · ' + sDrops + ' QoS drops · ' + sCount + ' pts') : (sLossCnt + ' 次丢包 · ' + sDrops + ' 队列丢 · ' + sCount + ' 样本'))
 					: (en ? (sLossCnt + ' loss · ' + sCount + ' pts') : (sLossCnt + ' 次丢包 · ' + sCount + ' 样本'));
+
+				readoutParts.push(mkDotMetric('var(--direct-down)', en ? 'Avg' : '均值', hCnAvgStr, hCnTip));
+				readoutParts.push(mkStatMetric('P95', hCnP95Str, hCnTip));
+				readoutParts.push(mkStatMetric(en ? 'Max' : '峰', hCnMaxStr, hCnTip));
+				readoutParts.push(mkDotMetric('var(--ok)', 'DNS', hDnsAvgStr, hDnsTip));
+				if (proxyActive) readoutParts.push(mkDotMetric('var(--proxy-down)', en ? 'Proxy' : '代理', hPrxAvgStr, hPrxTip));
+				readoutParts.push(mkStatMetric(en ? 'Loss' : '丢包', hLossStr, hLossTip, (sLossPct > 0 || sLossCnt > 0) ? 'is-loss' : ''));
 			}
 
-			var wanDev = String(d.wan_dev || '').trim() || 'wan', wanIp = String(d.wan_ip || '').trim(), wanIp6 = String(d.wan_ip6 || '').trim(), chgHtml;
-			if (ipChanges.length > 0) {
-				var lc = ipChanges[ipChanges.length - 1] || {}, chgKind = String(lc.kind || 'ipv4').toLowerCase() === 'ipv6' ? 'IPv6' : 'IPv4';
-				var chgOld = String(lc.old_ip || '').trim(), chgNew = String(lc.new_ip || '').trim();
-				var chgTitle = chgKind + ' ' + (chgOld ? (chgOld + ' -> ' + chgNew) : ('(init) -> ' + chgNew)) + (lc.ts ? (' · ' + fmtTime(lc.ts)) : '');
-				chgHtml = '<span class="zora-wp-chg" title="' + esc(chgTitle) + '"><span class="zora-wp-chg-dot" aria-hidden="true"></span><span class="tabular">' + esc(zi18n.t('wp.ip_rotated', { kind: chgKind, time: fmtClockShort(lc.ts) })) + '</span><span class="zora-wp-chg-cnt tabular">×' + esc(String(ipChanges.length)) + '</span></span>';
-			} else {
-				chgHtml = '<span class="zora-wp-nochg"><span class="zora-wp-ok-dot" aria-hidden="true"></span><span>' + esc(zi18n.t('wp.no_ip_changes')) + '</span></span>';
-			}
-			var ipHtml = wanIp
-				? '<button type="button" class="zora-wp-ip-btn mono tabular" data-copy-ip="' + esc(wanIp) + '" data-copy-lbl="WAN IPv4" title="' + esc((en ? 'Click to copy WAN IPv4: ' : '点击复制 WAN IPv4: ') + wanIp) + '">' + esc(wanIp) + '</button>'
-				: '<span class="zora-wp-ip mono tabular">--</span>';
-			var v6Html = wanIp6
-				? '<button type="button" class="zora-wp-v6-pill" data-copy-ip="' + esc(wanIp6) + '" data-copy-lbl="WAN IPv6" title="' + esc((en ? 'Dual-stack IPv6 (click to copy): ' : '双栈 IPv6（点击复制）: ') + wanIp6) + '">' + (en ? 'Dual IPv6' : '双栈 IPv6') + '</button>'
-				: '';
-			var wanBarHtml = '<div class="zora-wp-wanbar"><div class="zora-wp-wanbar-left"><span class="zora-wp-dev-pill mono">' + esc(wanDev) + '</span>' + ipHtml + v6Html + '</div><div class="zora-wp-wanbar-right">' + chgHtml + '</div></div>';
-
-			var wpKpi = function(lbl, val, vCls, sub, sCls, sTitle, boxTitle) {
-				return kv('zora-wp-kpi', lbl, '<span class="zora-kpi-val' + (vCls || '') + '">' + esc(val) + '</span>', '<span class="zora-kpi-sub' + (sCls || '') + '" title="' + esc(sTitle || sub) + '">' + esc(sub) + '</span>', boxTitle);
-			};
-			return '<div class="zora-wp-kpis tabular">' +
-				wpKpi(cnLbl, cnVal, '', jitterSub, '', cnTitle, cnTitle) +
-				wpKpi(dnsLbl, dnsVal, '', dnsSub, '', dnsTitle, dnsTitle) +
-				wpKpi(prxLbl, prxVal, proxyActive ? '' : ' is-muted', prxSub, '', prxTitle, prxTitle) +
-				wpKpi(lossLbl, lossValStr, '', lossSub, '', lossSub) +
-			'</div>' + self.buildWanSparklineHtml(samples, { proxyActive: proxyActive, cnAvg: liveCnAvg, series: sd, scrubModel: scrubModel }) + self.buildSitesGridHtml(en) + wanBarHtml;
+			var readoutHtml = '<div class="zora-wp-legend">' + readoutParts.join('') + '</div>';
+			return self.buildSitesGridHtml(en) + self.buildWanSparklineHtml(samples, { proxyActive: proxyActive, cnAvg: liveCnAvg, series: sd, scrubModel: scrubModel, readoutHtml: readoutHtml });
 		});
 		if (!this._wpProbeAutoDone && !this._wpProbeInFlight) this.probeAllSites(false);
 	},
@@ -1331,15 +1371,15 @@ return baseclass.extend({
 		if (pt.cn_ms != null) {
 			var showPeak = (!this._isWpLive() && pt.cn_max != null && pt.cn_max > pt.cn_ms + 0.5);
 			var peakHtml = showPeak ? (' <span class="zora-muted-note">(' + (en ? 'max ' : '峰 ') + fmtMsNum(pt.cn_max) + ')</span>') : '';
-			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--accent)"></span>' + esc(zi18n.t('wp.leg_cn')) + ' <strong>' + fmtMsNum(pt.cn_ms) + 'ms</strong>' + peakHtml + '</span>');
+			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--direct-down)"></span><span>' + esc(en ? 'WAN' : '宽带') + '</span><strong>' + fmtMsNum(pt.cn_ms) + 'ms</strong>' + peakHtml + '</span>');
 		} else {
-			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--accent)"></span>' + esc(zi18n.t('wp.leg_cn')) + ' <strong>--</strong></span>');
+			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--direct-down)"></span><span>' + esc(en ? 'WAN' : '宽带') + '</span><strong>--</strong></span>');
 		}
 		if (pt.dns_ms != null) {
-			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--ok)"></span>DNS <strong>' + fmtMsNum(pt.dns_ms) + 'ms</strong></span>');
+			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--ok)"></span><span>DNS</span><strong>' + fmtMsNum(pt.dns_ms) + 'ms</strong></span>');
 		}
 		if (this._wpProxyActive && pt.proxy_ms != null) {
-			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--proxy-down)"></span>' + esc(zi18n.t('wp.leg_proxy')) + ' <strong>' + fmtMsNum(pt.proxy_ms) + 'ms</strong></span>');
+			parts.push('<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:var(--proxy-down)"></span><span>' + esc(en ? 'Proxy' : '代理') + '</span><strong>' + fmtMsNum(pt.proxy_ms) + 'ms</strong></span>');
 		}
 		if (pt.cn_loss === 1 || pt.loss > 0 || pt.loss_cnt > 0) {
 			var lossTxt = (this._isWpLive() && pt.cn_loss === 1)
@@ -1427,8 +1467,8 @@ return baseclass.extend({
 		return '<div class="zora-wp-scrubber" id="zora-wp-scrubber" role="region" aria-label="' + esc(en ? 'Latency history timeline — click to jump or drag to brush a range' : '延迟历史时间轴 — 点击跳转或拖拽框选任意时间段') + '">' +
 			'<div class="zora-wp-scrub-track">' +
 				'<svg class="zora-wp-scrub-svg" viewBox="0 0 ' + WP_SCRUB_W + ' ' + WP_SCRUB_H + '" preserveAspectRatio="none" aria-hidden="true">' +
-					(areaParts.length ? '<path d="' + areaParts.join(' ') + '" fill="var(--accent)" fill-opacity="0.14"/>' : '') +
-					(lineSegs.length ? '<path d="' + lineSegs.join(' ') + '" fill="none" stroke="var(--accent)" stroke-width="1.2" stroke-opacity="0.52" vector-effect="non-scaling-stroke"/>' : '') +
+					(areaParts.length ? '<path d="' + areaParts.join(' ') + '" fill="var(--direct-down)" fill-opacity="0.14"/>' : '') +
+					(lineSegs.length ? '<path d="' + lineSegs.join(' ') + '" fill="none" stroke="var(--direct-down)" stroke-width="1.2" stroke-opacity="0.52" vector-effect="non-scaling-stroke"/>' : '') +
 				'</svg>' +
 				'<div class="zora-wp-scrub-sel' + (isLive ? ' is-live' : '') + '" id="zora-wp-scrub-sel" style="left:' + selL.toFixed(2) + '%;width:' + selW.toFixed(2) + '%;"></div>' +
 				'<div class="zora-wp-scrub-hover" id="zora-wp-scrub-hover"></div>' +
@@ -1493,18 +1533,10 @@ return baseclass.extend({
 		'</div>';
 
 		var leg = function(col, key) { return '<span class="zora-wp-leg-item"><span class="cbd-dot" style="background:' + col + '"></span>' + esc(zi18n.t(key)) + '</span>'; };
-		var modeBadge;
-		if (isLive) {
-			modeBadge = '<span class="zlc-d-badge is-live">' + esc(en ? '15m Live' : '15m 实时') + '</span>';
-		} else {
-			var bLbl = this._wpZoom ? (en ? 'Zoom' : '框选区间') : span;
-			modeBadge = '<span class="zlc-d-badge is-scrub">' + esc(bLbl + ' · ' + resolution) + '</span>' +
-				(rawSeries.length ? ('<span class="zora-muted-note tabular">' + esc(en ? (rawSeries.length + ' pts') : (rawSeries.length + ' 点')) + '</span>') : '');
-		}
-		var defaultLegend = '<div class="zora-wp-legend">' + modeBadge +
-			leg('var(--accent)', 'wp.leg_cn') + leg('var(--ok)', 'wp.leg_dns') +
-			(proxyActive ? '<span class="zora-wp-leg-item"><span class="zora-wp-leg-dash" aria-hidden="true"></span>' + esc(zi18n.t('wp.leg_proxy')) + '</span>' : '') +
-			leg('var(--danger)', 'wp.leg_loss') + '</div>';
+		var defaultLegend = opts.readoutHtml || ('<div class="zora-wp-legend">' +
+			leg('var(--direct-down)', 'wp.leg_cn') + leg('var(--ok)', 'wp.leg_dns') +
+			(proxyActive ? leg('var(--proxy-down)', 'wp.leg_proxy') : '') +
+			leg('var(--danger)', 'wp.leg_loss') + '</div>');
 		this._wpLegendHtml = defaultLegend;
 
 		var bounds = this._getWpViewBounds();
@@ -1619,7 +1651,7 @@ return baseclass.extend({
 		var liveDotHtml = (isLive && lastCnX !== null && lastCnY !== null)
 			? '<span class="zora-wan-live-dot' + ((pts[n - 1] && (pts[n - 1].cn_loss === 1 || pts[n - 1].cn_ms == null)) ? ' is-loss' : '') + '" style="left:' + Math.max(1.5, Math.min(99.5, (lastCnX / W) * 100)).toFixed(2) + '%;top:' + Math.max(4, Math.min(96, (lastCnY / H) * 100)).toFixed(2) + '%;" aria-hidden="true"></span>' : '';
 
-		var hGrid = [34, 60, 86].map(function(gy) {
+		var hGrid = [30, 55, 80].map(function(gy) {
 			return '<line x1="0" y1="' + gy + '" x2="' + W + '" y2="' + gy + '" stroke="var(--hairline)" stroke-width="1" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>';
 		}).join('');
 		var vGrid = [135, 270, 405].map(function(gx) {
@@ -1636,7 +1668,7 @@ return baseclass.extend({
 			'<div class="zora-wp-plot"><div class="zora-wp-yaxis mono tabular"><span>' + yMax + 'ms</span><span>' + yMid + 'ms</span><span>' + yMin + 'ms</span></div>' +
 			'<div class="zora-wp-svg-box"><div class="zora-wp-svg-stage zora-wp-stage" title="' + esc(en ? 'Drag to brush-zoom · Ctrl/Cmd+Wheel zoom · Double-click live' : '拖拽框选放大 · Ctrl/Cmd+滚轮缩放 · 双击返回实时') + '"><svg class="zora-wp-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-hidden="true">' +
 				'<defs>' +
-					'<linearGradient id="zoraWpCnGrad" gradientUnits="userSpaceOnUse" x1="0" y1="' + MIN_Y + '" x2="0" y2="' + MAX_Y + '"><stop offset="0%" stop-color="var(--accent)" stop-opacity="0.22"/><stop offset="100%" stop-color="var(--accent)" stop-opacity="0.01"/></linearGradient>' +
+					'<linearGradient id="zoraWpCnGrad" gradientUnits="userSpaceOnUse" x1="0" y1="' + MIN_Y + '" x2="0" y2="' + MAX_Y + '"><stop offset="0%" stop-color="var(--direct-down)" stop-opacity="0.22"/><stop offset="100%" stop-color="var(--direct-down)" stop-opacity="0.01"/></linearGradient>' +
 					'<linearGradient id="zoraWpDnsGrad" gradientUnits="userSpaceOnUse" x1="0" y1="' + MIN_Y + '" x2="0" y2="' + MAX_Y + '"><stop offset="0%" stop-color="var(--ok)" stop-opacity="0.10"/><stop offset="100%" stop-color="var(--ok)" stop-opacity="0"/></linearGradient>' +
 				'</defs>' +
 				hGrid + vGrid + avgGuideHtml +
@@ -1645,7 +1677,7 @@ return baseclass.extend({
 				lossLines.join('') +
 				(dnsPath.stroke ? '<path d="' + dnsPath.stroke + '" fill="none" stroke="var(--ok)" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
 				(prxPath.stroke ? '<path d="' + prxPath.stroke + '" fill="none" stroke="var(--proxy-down)" stroke-width="1.45" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
-				(cnPath.stroke ? '<path d="' + cnPath.stroke + '" fill="none" stroke="var(--accent)" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
+				(cnPath.stroke ? '<path d="' + cnPath.stroke + '" fill="none" stroke="var(--direct-down)" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>' : '') +
 				'<line class="zora-wp-hover-line" id="zora-wp-hover-line" x1="0" y1="0" x2="0" y2="' + H + '" stroke="var(--ink-secondary)" stroke-width="1.2" stroke-dasharray="3 2" vector-effect="non-scaling-stroke"/>' +
 			'</svg>' + liveDotHtml +
 				'<div class="zora-wp-brush" id="zora-wp-brush" hidden></div>' +
