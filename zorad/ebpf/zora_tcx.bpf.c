@@ -77,13 +77,21 @@ struct ip_counters {
 };
 
 struct dns_event {
-	__u32 ifindex;
-	__u32 src_ip; /* network byte order */
-	__u32 dst_ip; /* network byte order */
-	__u16 len;
-	__u16 pad;
-	__u8 payload[DNS_MAX_PAYLOAD];
+	__u32 ifindex;                  /* offset 0 */
+	__u32 src_ip;                   /* offset 4 (IPv4 network byte order, 0 for v6) */
+	__u32 dst_ip;                   /* offset 8 (IPv4 network byte order, 0 for v6) */
+	__u16 payload_len;              /* offset 12 */
+	__u8  ip_ver;                   /* offset 14 (4 or 6) */
+	__u8  pad;                      /* offset 15 */
+	__u8  src_ip6[16];              /* offset 16 (IPv6 bytes, 0 for v4) */
+	__u8  dst_ip6[16];              /* offset 32 (IPv6 bytes, 0 for v4) */
+	__u8  payload[DNS_MAX_PAYLOAD]; /* offset 48 (512 bytes -> total 560 bytes) */
 };
+
+_Static_assert(sizeof(struct dns_event) == 48 + DNS_MAX_PAYLOAD,
+	       "dns_event size must match Rust DNS_EVENT_HEADER_LEN + DNS_MAX_PAYLOAD");
+_Static_assert(__builtin_offsetof(struct dns_event, payload) == 48,
+	       "dns_event payload offset must be 48");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
@@ -152,8 +160,11 @@ static __always_inline void account_ip(const struct ip_key *key, __u64 bytes, in
 static __always_inline void emit_dns_event(struct __sk_buff *skb,
 					   __u32 dns_off,
 					   __u16 udp_len,
+					   __u8 ip_ver,
 					   __u32 src_ip,
-					   __u32 dst_ip)
+					   __u32 dst_ip,
+					   const void *src_ip6,
+					   const void *dst_ip6)
 {
 	if (udp_len < sizeof(struct udphdr) + DNS_MIN_HEADER)
 		return;
@@ -180,10 +191,20 @@ static __always_inline void emit_dns_event(struct __sk_buff *skb,
 	}
 
 	ev->ifindex = skb->ifindex;
-	ev->src_ip = src_ip;
-	ev->dst_ip = dst_ip;
-	ev->len = (__u16)copy_len;
+	ev->payload_len = (__u16)copy_len;
+	ev->ip_ver = ip_ver;
 	ev->pad = 0;
+	if (ip_ver == 6 && src_ip6 && dst_ip6) {
+		ev->src_ip = 0;
+		ev->dst_ip = 0;
+		__builtin_memcpy(ev->src_ip6, src_ip6, 16);
+		__builtin_memcpy(ev->dst_ip6, dst_ip6, 16);
+	} else {
+		ev->src_ip = src_ip;
+		ev->dst_ip = dst_ip;
+		__builtin_memset(ev->src_ip6, 0, 16);
+		__builtin_memset(ev->dst_ip6, 0, 16);
+	}
 
 	/*
 	 * Use a 64-bit register with an explicit barrier right before
@@ -254,8 +275,11 @@ static __always_inline void handle_l3(struct __sk_buff *skb,
 		emit_dns_event(skb,
 			       l4_off + (__u32)sizeof(struct udphdr),
 			       bpf_ntohs(udph.len),
+			       4,
 			       iph.saddr,
-			       iph.daddr);
+			       iph.daddr,
+			       (const void *)0,
+			       (const void *)0);
 		return;
 	}
 
@@ -297,8 +321,11 @@ static __always_inline void handle_l3(struct __sk_buff *skb,
 		emit_dns_event(skb,
 			       l4_off + (__u32)sizeof(struct udphdr),
 			       bpf_ntohs(udph.len),
+			       6,
 			       0,
-			       0);
+			       0,
+			       &ip6h.saddr,
+			       &ip6h.daddr);
 	}
 }
 

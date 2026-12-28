@@ -10,24 +10,32 @@
 //!   disabled, missing BTF, missing `.bpf.o`, or lacking kernel/permission support.
 //! - Keeps DNS samples strictly in memory in M1 (never writes `/tmp/zora-dns-ips.json`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::dns::DnsParsed;
+use crate::dns::{parse_dns_query_event, parse_dns_response, DnsParsed, DnsQueryEvent};
 
 const ARPHRD_ETHER: u16 = 1;
 const ARPHRD_NONE: u16 = 65534;
 
 const DEFAULT_DNS_CACHE_MAX: usize = 4096;
 const DEFAULT_DNS_TTL_SECS: u64 = 86_400;
+
+/// Byte length of `struct dns_event` header preceding `payload[512]` in `zora_tcx.bpf.c`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DNS_EVENT_HEADER_LEN: usize = 48;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DNS_EVENT_MAX_PAYLOAD: usize = 512;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DNS_QUERY_QUEUE_MAX: usize = 512;
 
 /// Maximum number of dual-stack IP entries in the kernel `IP_STATS` per-CPU hash map.
 pub const IP_MAP_CAPACITY: usize = 4096;
@@ -527,6 +535,7 @@ pub struct EbpfRuntime {
     degraded_reason: Option<String>,
     attached: Vec<AttachedIface>,
     dns_cache: Arc<RwLock<DnsCache>>,
+    dns_query_queue: Arc<Mutex<VecDeque<DnsQueryEvent>>>,
     #[cfg(target_os = "linux")]
     ebpf: Option<Arc<std::sync::Mutex<aya::Ebpf>>>,
     ringbuf_task: Option<tokio::task::JoinHandle<()>>,
@@ -565,6 +574,7 @@ impl EbpfRuntime {
                 cfg.dns_cache_max,
                 cfg.dns_ttl_secs,
             ))),
+            dns_query_queue: Arc::new(Mutex::new(VecDeque::new())),
             #[cfg(target_os = "linux")]
             ebpf: None,
             ringbuf_task: None,
@@ -684,11 +694,84 @@ impl EbpfRuntime {
             cache.insert_sample(sample, now);
         }
     }
+
+    /// Drain all buffered AdGuard-style DNS query-response events captured since the last call.
+    pub fn drain_dns_query_events(&self) -> Vec<DnsQueryEvent> {
+        self.dns_query_queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Extract the LAN/WG client IP (`dst_ip` / `dst_ip6` on a UDP/53 response) from the 48-byte
+/// `struct dns_event` header emitted by `zora_tcx.bpf.c`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn extract_client_ip(buf: &[u8]) -> String {
+    match buf[14] {
+        4 => {
+            let ip = Ipv4Addr::from([buf[8], buf[9], buf[10], buf[11]]);
+            if ip.is_unspecified() {
+                String::new()
+            } else {
+                ip.to_string()
+            }
+        }
+        6 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[32..48]);
+            let ip = Ipv6Addr::from(octets);
+            if ip.is_unspecified() {
+                String::new()
+            } else {
+                ip.to_string()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn handle_dns_ringbuf_item(
+    buf: &[u8],
+    cache: &Arc<RwLock<DnsCache>>,
+    query_queue: &Arc<Mutex<VecDeque<DnsQueryEvent>>>,
+) {
+    if buf.len() < DNS_EVENT_HEADER_LEN {
+        return;
+    }
+    let ifindex = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let len = u16::from_ne_bytes([buf[12], buf[13]]) as usize;
+    let avail = buf.len() - DNS_EVENT_HEADER_LEN;
+    let pay_len = len.min(DNS_EVENT_MAX_PAYLOAD).min(avail);
+    if pay_len < 12 {
+        return;
+    }
+    let payload = &buf[DNS_EVENT_HEADER_LEN..DNS_EVENT_HEADER_LEN + pay_len];
+    let now = now_unix_secs();
+
+    if let Ok(parsed) = parse_dns_response(payload) {
+        if !parsed.ipv4.is_empty() || !parsed.ipv6.is_empty() {
+            if let Ok(mut guard) = cache.write() {
+                guard.insert_parsed(ifindex, &parsed, now);
+            }
+        }
+    }
+
+    let client_ip = extract_client_ip(buf);
+    if let Some(ev) = parse_dns_query_event(payload, client_ip, now, ifindex) {
+        if let Ok(mut q) = query_queue.lock() {
+            while q.len() >= DNS_QUERY_QUEUE_MAX {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
     use std::ffi::CString;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::{Arc, Mutex, RwLock};
@@ -702,13 +785,10 @@ mod linux {
     use tracing::{debug, info, warn};
 
     use super::{
-        discover_interfaces, now_unix_secs, AttachedIface, DnsCache, EbpfConfig, EbpfRuntime,
-        IfaceMode, IpByteCounter,
+        discover_interfaces, handle_dns_ringbuf_item, AttachedIface, DnsCache, EbpfConfig,
+        EbpfRuntime, IfaceMode, IpByteCounter,
     };
-    use crate::dns::parse_dns_response;
-
-    const DNS_EVENT_HDR_LEN: usize = 16;
-    const DNS_EVENT_MAX_PAYLOAD: usize = 512;
+    use crate::dns::DnsQueryEvent;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
@@ -864,6 +944,8 @@ mod linux {
             cfg.dns_cache_max,
             cfg.dns_ttl_secs,
         )));
+        let dns_query_queue: Arc<Mutex<VecDeque<DnsQueryEvent>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
 
         let ringbuf_task = match ebpf.take_map("DNS_EVENTS") {
             Some(map) => match RingBuf::try_from(map) {
@@ -873,6 +955,7 @@ mod linux {
                     match async_fd_res {
                         Ok(mut async_fd) => {
                             let cache_clone = Arc::clone(&dns_cache);
+                            let query_queue_clone = Arc::clone(&dns_query_queue);
                             Some(tokio::spawn(async move {
                                 loop {
                                     tokio::select! {
@@ -891,7 +974,7 @@ mod linux {
                                             };
                                             let rb = guard.get_inner_mut();
                                             while let Some(item) = rb.next() {
-                                                handle_dns_ringbuf_item(&item, &cache_clone);
+                                                handle_dns_ringbuf_item(&item, &cache_clone, &query_queue_clone);
                                             }
                                             guard.clear_ready();
                                         }
@@ -922,30 +1005,9 @@ mod linux {
             degraded_reason: None,
             attached,
             dns_cache,
+            dns_query_queue,
             ebpf: Some(Arc::new(Mutex::new(ebpf))),
             ringbuf_task,
-        }
-    }
-
-    fn handle_dns_ringbuf_item(buf: &[u8], cache: &Arc<RwLock<DnsCache>>) {
-        if buf.len() < DNS_EVENT_HDR_LEN {
-            return;
-        }
-        let ifindex = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        let len = u16::from_ne_bytes([buf[12], buf[13]]) as usize;
-        let avail = buf.len() - DNS_EVENT_HDR_LEN;
-        let pay_len = len.min(DNS_EVENT_MAX_PAYLOAD).min(avail);
-        if pay_len < 12 {
-            return;
-        }
-        let payload = &buf[DNS_EVENT_HDR_LEN..DNS_EVENT_HDR_LEN + pay_len];
-        if let Ok(parsed) = parse_dns_response(payload) {
-            if !parsed.ipv4.is_empty() || !parsed.ipv6.is_empty() {
-                let now = now_unix_secs();
-                if let Ok(mut guard) = cache.write() {
-                    guard.insert_parsed(ifindex, &parsed, now);
-                }
-            }
         }
     }
 
@@ -1301,6 +1363,186 @@ config interface 'wan2'
         assert_eq!(snap.ip_map_entries, 0);
         assert_eq!(snap.ip_map_capacity, 4096);
         assert!(!snap.ip_map_truncated);
+    }
+
+    fn build_dns_response_pkt(
+        domain: &str,
+        qtype: u16,
+        rcode: u8,
+        answer_a: Option<[u8; 4]>,
+        answer_aaaa: Option<[u8; 16]>,
+    ) -> Vec<u8> {
+        let ancount: u16 = u16::from(answer_a.is_some()) + u16::from(answer_aaaa.is_some());
+        let flags: u16 = 0x8180 | u16::from(rcode & 0x0F);
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0x4242u16.to_be_bytes()); // txid
+        pkt.extend_from_slice(&flags.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // qdcount
+        pkt.extend_from_slice(&ancount.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // nscount
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // arcount
+
+        for label in domain.split('.') {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&qtype.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+
+        if let Some(ip4) = answer_a {
+            pkt.extend_from_slice(&0xC00Cu16.to_be_bytes()); // ptr to offset 12
+            pkt.extend_from_slice(&1u16.to_be_bytes()); // TYPE=A
+            pkt.extend_from_slice(&1u16.to_be_bytes()); // CLASS=IN
+            pkt.extend_from_slice(&60u32.to_be_bytes()); // TTL
+            pkt.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH
+            pkt.extend_from_slice(&ip4);
+        }
+        if let Some(ip6) = answer_aaaa {
+            pkt.extend_from_slice(&0xC00Cu16.to_be_bytes()); // ptr to offset 12
+            pkt.extend_from_slice(&28u16.to_be_bytes()); // TYPE=AAAA
+            pkt.extend_from_slice(&1u16.to_be_bytes()); // CLASS=IN
+            pkt.extend_from_slice(&60u32.to_be_bytes()); // TTL
+            pkt.extend_from_slice(&16u16.to_be_bytes()); // RDLENGTH
+            pkt.extend_from_slice(&ip6);
+        }
+        pkt
+    }
+
+    fn build_dns_ringbuf_event_v4(
+        ifindex: u32,
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; DNS_EVENT_HEADER_LEN + payload.len()];
+        buf[0..4].copy_from_slice(&ifindex.to_ne_bytes());
+        buf[4..8].copy_from_slice(&src_ip);
+        buf[8..12].copy_from_slice(&dst_ip);
+        buf[12..14].copy_from_slice(&(payload.len() as u16).to_ne_bytes());
+        buf[14] = 4; // ip_ver
+        buf[15] = 0; // pad
+        buf[DNS_EVENT_HEADER_LEN..].copy_from_slice(payload);
+        buf
+    }
+
+    fn build_dns_ringbuf_event_v6(
+        ifindex: u32,
+        src_ip6: [u8; 16],
+        dst_ip6: [u8; 16],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; DNS_EVENT_HEADER_LEN + payload.len()];
+        buf[0..4].copy_from_slice(&ifindex.to_ne_bytes());
+        buf[12..14].copy_from_slice(&(payload.len() as u16).to_ne_bytes());
+        buf[14] = 6; // ip_ver
+        buf[15] = 0; // pad
+        buf[16..32].copy_from_slice(&src_ip6);
+        buf[32..48].copy_from_slice(&dst_ip6);
+        buf[DNS_EVENT_HEADER_LEN..].copy_from_slice(payload);
+        buf
+    }
+
+    #[tokio::test]
+    async fn dns_ringbuf_item_feeds_cache_and_query_event_queue() {
+        let (_tx, rx) = watch::channel(false);
+        let cfg = EbpfConfig {
+            enabled: false,
+            dns_cache_max: 64,
+            dns_ttl_secs: 300,
+            ..EbpfConfig::default()
+        };
+        let rt = EbpfRuntime::start(cfg, rx).await;
+        assert!(rt.drain_dns_query_events().is_empty());
+
+        // 1. IPv4 normal A response -> populates both DnsCache and query-event queue.
+        let pkt_a = build_dns_response_pkt("example.com", 1, 0, Some([93, 184, 216, 34]), None);
+        let ev_v4 = build_dns_ringbuf_event_v4(3, [192, 168, 1, 1], [192, 168, 1, 50], &pkt_a);
+        handle_dns_ringbuf_item(&ev_v4, &rt.dns_cache, &rt.dns_query_queue);
+
+        let cached_v4 = rt
+            .dns_lookup("93.184.216.34")
+            .expect("IPv4 A record must be cached in DnsCache");
+        assert_eq!(cached_v4.host, "example.com");
+        assert_eq!(cached_v4.ifindex, 3);
+
+        // 2. IPv6 AAAA response -> populates both DnsCache and query-event queue with IPv6 client IP.
+        let v6_ans: Ipv6Addr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        let v6_src: Ipv6Addr = "fd00::1".parse().unwrap();
+        let v6_cli: Ipv6Addr = "fd00::42".parse().unwrap();
+        let pkt_aaaa =
+            build_dns_response_pkt("ipv6.example.com", 28, 0, None, Some(v6_ans.octets()));
+        let ev_v6 = build_dns_ringbuf_event_v6(4, v6_src.octets(), v6_cli.octets(), &pkt_aaaa);
+        handle_dns_ringbuf_item(&ev_v6, &rt.dns_cache, &rt.dns_query_queue);
+
+        let cached_v6 = rt
+            .dns_lookup("2606:2800:220:1:248:1893:25c8:1946")
+            .expect("IPv6 AAAA record must be cached in DnsCache");
+        assert_eq!(cached_v6.host, "ipv6.example.com");
+        assert_eq!(cached_v6.ifindex, 4);
+
+        // 3. NXDOMAIN response -> query-event queue only.
+        let pkt_nx = build_dns_response_pkt("nope.invalid", 1, 3, None, None);
+        let ev_nx = build_dns_ringbuf_event_v4(3, [192, 168, 1, 1], [192, 168, 1, 60], &pkt_nx);
+        handle_dns_ringbuf_item(&ev_nx, &rt.dns_cache, &rt.dns_query_queue);
+
+        // 4. 0.0.0.0 sinkhole response -> status == "blocked".
+        let pkt_sink = build_dns_response_pkt("ads.example.com", 1, 0, Some([0, 0, 0, 0]), None);
+        let ev_sink =
+            build_dns_ringbuf_event_v4(3, [192, 168, 1, 1], [192, 168, 1, 70], &pkt_sink);
+        handle_dns_ringbuf_item(&ev_sink, &rt.dns_cache, &rt.dns_query_queue);
+
+        let drained = rt.drain_dns_query_events();
+        assert_eq!(drained.len(), 4);
+        assert!(rt.drain_dns_query_events().is_empty());
+
+        assert_eq!(drained[0].client_ip, "192.168.1.50");
+        assert_eq!(drained[0].domain, "example.com");
+        assert_eq!(drained[0].qtype, "A");
+        assert_eq!(drained[0].rcode, 0);
+        assert_eq!(drained[0].status, "allowed");
+        assert_eq!(drained[0].answers, vec!["93.184.216.34".to_string()]);
+        assert_eq!(drained[0].ifindex, 3);
+
+        assert_eq!(drained[1].client_ip, "fd00::42");
+        assert_eq!(drained[1].domain, "ipv6.example.com");
+        assert_eq!(drained[1].qtype, "AAAA");
+        assert_eq!(drained[1].rcode, 0);
+        assert_eq!(drained[1].status, "allowed");
+        assert_eq!(
+            drained[1].answers,
+            vec!["2606:2800:220:1:248:1893:25c8:1946".to_string()]
+        );
+        assert_eq!(drained[1].ifindex, 4);
+
+        assert_eq!(drained[2].client_ip, "192.168.1.60");
+        assert_eq!(drained[2].domain, "nope.invalid");
+        assert_eq!(drained[2].qtype, "A");
+        assert_eq!(drained[2].rcode, 3);
+        assert_eq!(drained[2].status, "nxdomain");
+        assert!(drained[2].answers.is_empty());
+
+        assert_eq!(drained[3].client_ip, "192.168.1.70");
+        assert_eq!(drained[3].domain, "ads.example.com");
+        assert_eq!(drained[3].qtype, "A");
+        assert_eq!(drained[3].rcode, 0);
+        assert_eq!(drained[3].status, "blocked");
+        assert_eq!(drained[3].answers, vec!["0.0.0.0".to_string()]);
+
+        // 5. Verify bounded queue drops oldest on overflow (> DNS_QUERY_QUEUE_MAX).
+        for i in 0..(DNS_QUERY_QUEUE_MAX + 8) {
+            let dom = format!("q{i}.example.com");
+            let pkt = build_dns_response_pkt(&dom, 1, 3, None, None);
+            let ev = build_dns_ringbuf_event_v4(3, [192, 168, 1, 1], [192, 168, 1, 80], &pkt);
+            handle_dns_ringbuf_item(&ev, &rt.dns_cache, &rt.dns_query_queue);
+        }
+        let overflow = rt.drain_dns_query_events();
+        assert_eq!(overflow.len(), DNS_QUERY_QUEUE_MAX);
+        assert_eq!(overflow.first().unwrap().domain, "q8.example.com");
+        assert_eq!(
+            overflow.last().unwrap().domain,
+            format!("q{}.example.com", DNS_QUERY_QUEUE_MAX + 7)
+        );
     }
 
     #[cfg(target_os = "linux")]
