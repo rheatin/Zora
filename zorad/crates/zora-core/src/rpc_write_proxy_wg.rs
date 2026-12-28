@@ -626,32 +626,70 @@ impl ZoraDispatcher {
                 if !valid_safe_target(&target) {
                     return err_running("invalid target");
                 }
+                let lower = target.to_ascii_lowercase();
                 let fpath = self.state_path("final_seen.json");
                 let mut fw = read_json_object_fresh(&fpath);
                 ensure_object_field(&mut fw, "seen");
                 ensure_object_field(&mut fw, "pending");
                 fw.entry("hour".to_string()).or_insert_with(|| json!(0));
                 if let Some(seen) = fw.get_mut("seen").and_then(Value::as_object_mut) {
-                    seen.insert(target.clone(), json!(now_unix_secs()));
+                    seen.remove(&target);
+                    seen.remove(&lower);
                 }
                 if let Some(pend) = fw.get_mut("pending").and_then(Value::as_object_mut) {
                     pend.remove(&target);
+                    pend.remove(&lower);
                 }
                 if let Err(e) = write_json_atomic(&fpath, &Value::Object(fw), 0o644) {
                     return err_running(format!("cannot save final_seen: {e}"));
                 }
                 self.invalidate_path(&fpath);
+
+                // Also remove from priority queue (no-op if file missing).
+                let dequeued = match self.remove_autodirect_priority_entry(&lower) {
+                    Ok(v) => v,
+                    Err(e) => return err_running(e),
+                };
+
+                // Persist domain ignores in autodirect.json exclude so nightly runs never re-probe/promote them.
+                let mut excluded_added = false;
+                if valid_domain_token(&lower) {
+                    let cfg_path = self.state_path("autodirect.json");
+                    let mut raw_cfg = read_json_object_fresh(&cfg_path);
+                    let mut excludes: Vec<String> = raw_cfg
+                        .get("exclude")
+                        .and_then(Value::as_array)
+                        .map(|a| normalize_autodirect_exclude(a))
+                        .unwrap_or_default();
+                    if !excludes.iter().any(|d| d == &lower) {
+                        excludes.push(lower.clone());
+                        excludes.sort();
+                        raw_cfg.insert(
+                            "exclude".to_string(),
+                            Value::Array(excludes.into_iter().map(Value::String).collect()),
+                        );
+                        if let Err(e) = write_json_atomic(&cfg_path, &Value::Object(raw_cfg), 0o644)
+                        {
+                            return err_running(format!("cannot save autodirect config: {e}"));
+                        }
+                        self.invalidate_path(&cfg_path);
+                        excluded_added = true;
+                    }
+                }
+
                 append_evlog(
                     &self.cfg.tmp_dir,
                     "info",
                     "autodirectact",
-                    &format!("ignore target={target}"),
+                    &format!("ignore target={target} dequeued={dequeued} excluded={excluded_added}"),
                 );
                 json!({
                     "success": true,
                     "running": true,
                     "action": "ignore",
                     "target": target,
+                    "dequeued": dequeued,
+                    "excluded": excluded_added,
                 })
             }
 
@@ -813,11 +851,14 @@ impl ZoraDispatcher {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     self.invalidate_path(&self.state_path("autodirect_state.json"));
+                    let dequeued = self
+                        .remove_autodirect_priority_entry(&target)
+                        .unwrap_or(false);
                     append_evlog(
                         &self.cfg.tmp_dir,
                         "info",
                         "autodirectact",
-                        &format!("add_member target={target} rule={rule} already_member={already}"),
+                        &format!("add_member target={target} rule={rule} already_member={already} dequeued={dequeued}"),
                     );
                     json!({
                         "success": true,
@@ -825,6 +866,7 @@ impl ZoraDispatcher {
                         "target": parsed.get("target").cloned().unwrap_or_else(|| json!(target)),
                         "rule": rule,
                         "already_member": already,
+                        "dequeued": dequeued,
                     })
                 }
             }
@@ -2473,6 +2515,41 @@ fn normalize_autodirect_exclude(arr: &[Value]) -> Vec<String> {
     out
 }
 
+impl ZoraDispatcher {
+    fn remove_autodirect_priority_entry(&self, target: &str) -> Result<bool, String> {
+        let pri_path = self.state_path("autodirect-priority.txt");
+        if !pri_path.exists() {
+            return Ok(false);
+        }
+        let existing = read_string_bounded(&pri_path, 512 * 1024).unwrap_or_default();
+        let mut lines: Vec<String> = Vec::new();
+        let mut removed = false;
+        for raw_line in existing.lines() {
+            let clean = raw_line.trim_end_matches('\r');
+            let trimmed = clean.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && trimmed.eq_ignore_ascii_case(target)
+            {
+                removed = true;
+            } else {
+                lines.push(clean.to_string());
+            }
+        }
+        if !removed {
+            return Ok(false);
+        }
+        let mut body = lines.join("\n");
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        write_text_atomic(&pri_path, &body, 0o644)
+            .map_err(|e| format!("cannot write priority file: {e}"))?;
+        self.invalidate_path(&pri_path);
+        Ok(true)
+    }
+}
+
 pub(crate) fn normalize_autodirect_cfg(raw: &Map<String, Value>) -> Value {
     let enabled = raw.get("enabled").and_then(Value::as_bool).unwrap_or(false);
     let source_group = raw
@@ -3652,13 +3729,35 @@ mod tests {
         let st_after = read_json_object_fresh(&sd.path().join("autodirect_state.json"));
         assert!(st_after["members"].get("cdn.example.com").is_none());
 
-        // Ignore adds to final_seen.json
+        // Ignore removes from final_seen + priority queue and adds domain to exclude
+        fs::write(
+            sd.path().join("autodirect-priority.txt"),
+            "skip.example.org\nkeep.example.net\n",
+        )
+        .unwrap();
+        fs::write(
+            sd.path().join("final_seen.json"),
+            r#"{"hour":1,"seen":{"skip.example.org":1},"pending":{"skip.example.org":2}}"#,
+        )
+        .unwrap();
         let ig = disp
             .rpc_autodirectact(&json!({"action": "ignore", "target": "skip.example.org"}))
             .await;
         assert_eq!(ig["success"], true);
+        assert_eq!(ig["dequeued"], true);
+        assert_eq!(ig["excluded"], true);
         let fw = read_json_object_fresh(&sd.path().join("final_seen.json"));
-        assert!(fw["seen"].get("skip.example.org").is_some());
+        assert!(fw["seen"].get("skip.example.org").is_none());
+        assert!(fw["pending"].get("skip.example.org").is_none());
+        let pri_ig = fs::read_to_string(sd.path().join("autodirect-priority.txt")).unwrap();
+        assert!(!pri_ig.contains("skip.example.org"));
+        assert!(pri_ig.contains("keep.example.net"));
+        let ad_cfg_ig = read_json_object_fresh(&sd.path().join("autodirect.json"));
+        assert!(ad_cfg_ig["exclude"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("skip.example.org")));
 
         // set_config clamps and persists
         let sc = disp

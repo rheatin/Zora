@@ -1923,7 +1923,7 @@ check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions'
 	for (const label of ['新发现', '待测速', '已直连', '上次检查', '直连测试', '加入直连', '保持代理', '模拟检测结果', '待测速名单', '上次无新发现域名，规则未变动', '暂无待检测的兜底域名']) {
 		assert.ok(widgetsSrc.includes(label), `AutoDirect copy missing: ${label}`);
 	}
-	for (const tip of ['最近掉入兜底代理、尚未处理的域名', '下次巡检优先检测直连可达性', '已同步到 Honk 直连分组的域名', '立即临时直连测试该域名，不修改当前规则', '确认该域名应走代理，不再提示', '仅预览检测结果，不修改规则']) {
+	for (const tip of ['最近掉入兜底代理、尚未处理的域名', '下次巡检优先检测直连可达性', '已同步到 Honk 直连分组的域名', '立即临时直连测试该域名，不修改当前规则', '保持代理，自动移出队列并加入排除名单', '仅预览检测结果，不修改规则']) {
 		assert.ok(widgetsSrc.includes(tip), `AutoDirect tooltip missing: ${tip}`);
 	}
 	assert.ok(widgetsSrc.includes('Preview Result') && widgetsSrc.includes('Direct Test') && widgetsSrc.includes('Add Direct') && widgetsSrc.includes('Keep Proxy') && widgetsSrc.includes('Testing…') && widgetsSrc.includes('runs in a row'), 'AutoDirect English labels missing');
@@ -1942,7 +1942,8 @@ check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions'
 	assert.ok(widgetsSrc.includes("callAutoDirectAct('probe_one'") && widgetsSrc.includes("callAutoDirectAct('add_member'"), 'AutoDirect probe/add RPC actions missing');
 	assert.ok(widgetsSrc.includes('zora-ad-probe-res') && widgetsSrc.includes('data-ad-act="probe_one"') && widgetsSrc.includes('data-ad-act="add_member"') && widgetsSrc.includes('data-ad-act="ignore"'), 'AutoDirect probe/add/ignore row actions missing');
 	assert.ok(widgetsSrc.includes('delete self._adProbeState[tgt]') && widgetsSrc.includes('zora-ad-pri-wrap'), 'AutoDirect probe cleanup or priority section missing');
-	assert.ok(widgetsSrc.includes('zora-ad-pri-list') && widgetsSrc.includes('zora-ad-pri-row') && !widgetsSrc.includes('<details class="zora-ad-pri-box') && !widgetsSrc.includes('zora-ad-chip'), 'AutoDirect priority queue must be expanded structured rows, not collapsed X-chips');
+	assert.ok(widgetsSrc.includes('zora-ad-pri-list') && widgetsSrc.includes('renderAdRow') && widgetsSrc.includes('zora-ad-sec-head') && !widgetsSrc.includes('<details class="zora-ad-pri-box') && !widgetsSrc.includes('zora-ad-chip'), 'AutoDirect priority queue must reuse unified renderAdRow with symmetric section headers');
+	assert.ok(widgetsSrc.includes('priorities.slice(0, 70).map(function(p) { return p + \'~\' + probeSigFor(p); })'), 'adSig must hash priority row probe state');
 	assert.ok(settingsSrc.includes("L('自动直连', 'Auto-Direct')") && settingsSrc.includes('自动检测掉入兜底代理的域名，可直连的切到直连'), 'Settings AutoDirect title/desc must match plain wording');
 	assert.ok(settingsSrc.includes("L('模拟检测', 'Preview')") && settingsSrc.includes('仅预览检测结果，不修改规则'), 'Settings preview button/tooltip missing');
 	assert.ok(settingsSrc.includes("L('上次检查', 'Checked')") && settingsSrc.includes('已直连 '), 'Settings checked/direct summary missing');
@@ -1953,7 +1954,7 @@ check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions'
 	for (const id of ['id="zora-ad-set-en"', 'id="zora-ad-set-dry"', 'id="zora-ad-set-run"', 'id="zora-ad-set-save"']) {
 		assert.ok(settingsSrc.includes(id), `AutoDirect settings id changed/missing: ${id}`);
 	}
-	assert.ok(widgetsSrc.includes('data-ad-act="unprioritize"'), 'legacy priority remove action must stay for backwards compat');
+	assert.ok(widgetsSrc.includes("act === 'unprioritize'"), 'legacy priority remove handler toast kept for backwards compat');
 	for (const act of ["callAutoDirectAct('set_enabled'", "callAutoDirectAct('set_config'", "callAutoDirectAct('dry_run'", "callAutoDirectAct('run'"]) {
 		assert.ok(settingsSrc.includes(act), `AutoDirect RPC action changed/missing: ${act}`);
 	}
@@ -2159,7 +2160,7 @@ check('P6.18 Overview row-level icon buttons: shared .zora-act-ico, flows/domain
 	assert.ok(widgetsSrc.includes("box.querySelector('[data-ad-dry-open]')") && widgetsSrc.includes("box.querySelector('[data-ad-dry-close]')") && widgetsSrc.includes("box.querySelector('[data-ad-dry-refresh]')"), 'AutoDirect dry-run callbacks must remain');
 	// Preserve Curfew text buttons and AutoDirect row text actions (not part of icon conversion).
 	assert.ok(widgetsSrc.includes('zora-gc-perm-btn') && widgetsSrc.includes('zora-gc-rel-btn') && widgetsSrc.includes('zora-gc-sched-btn'), 'Curfew row text buttons must remain');
-	assert.ok(widgetsSrc.includes("(en ? 'Direct Test' : '直连测试')") && widgetsSrc.includes("(en ? 'Add Direct' : '加入直连')") && widgetsSrc.includes("(en ? 'Unqueue' : '移出测速')") && widgetsSrc.includes("(en ? 'Keep Proxy' : '保持代理')"), 'AutoDirect row text buttons must remain');
+	assert.ok(widgetsSrc.includes("(en ? 'Direct Test' : '直连测试')") && widgetsSrc.includes("(en ? 'Add Direct' : '加入直连')") && widgetsSrc.includes("(en ? 'Keep Proxy' : '保持代理')"), 'AutoDirect row text buttons must remain');
 });
 
 check('P6.20 Topology drawer back button: overview parent tracking, fallback inference, highlight clear, light/dark styles', () => {
