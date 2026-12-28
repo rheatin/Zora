@@ -2520,15 +2520,27 @@ return baseclass.extend({
 					actsHtml = '<button type="button" class="micro-pill is-xs is-active" data-ad-act="add_member" data-ad-target="' + esc(domName) + '" title="' + esc(en ? 'Add this domain to the direct group' : '将该域名加入直连分组') + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Add Direct' : '加入直连') + '</button>' +
 						'<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>';
 				} else if (probeState === 'fail' || probeState === 'error') {
-					var failReason = '';
-					if (probeState === 'error') failReason = probe.error || (en ? 'Probe failed' : '测试失败');
-					else if (probe.error) failReason = String(probe.error);
-					else if (probe.code != null && probe.code !== '') failReason = 'code=' + String(probe.code);
-					else if (probe.grade) failReason = String(probe.grade);
-					else failReason = en ? 'Timeout' : '超时';
-					var failText = (en ? 'Not direct' : '不可直连') + ' · ' + failReason;
-					probeHtml = '<span class="zora-ad-probe-res is-fail" title="' + esc(failText) + '">' + esc(failText) + '</span>';
-					actsHtml = '<button type="button" class="btn-ghost is-xs" data-ad-act="ignore" data-ad-target="' + esc(domName) + '" title="' + esc(keepTip) + '">' + esc(en ? 'Keep Proxy' : '保持代理') + '</button>' +
+					var pTls = (probe.tls_s != null && probe.tls_s !== '' && isFinite(Number(probe.tls_s))) ? Number(probe.tls_s) : 0;
+					var pCode = (probe.code != null && probe.code !== '') ? String(probe.code) : '';
+					var failText = '';
+					if (probeState === 'error') {
+						failText = (en ? 'Not direct' : '不可直连') + ' · ' + (probe.error || (en ? 'Probe failed' : '测试失败'));
+					} else if (probe.error) {
+						failText = (en ? 'Not direct' : '不可直连') + ' · ' + String(probe.error);
+					} else if (pTls > 0 && (!pCode || pCode === '000')) {
+						var tlsLbl = (Math.round(pTls * 10) / 10) + 's';
+						failText = en ? ('TLS OK · ' + tlsLbl + ' · No HTTP') : ('TLS 已通 · ' + tlsLbl + ' · 无 HTTP');
+					} else if (pCode && pCode !== '000') {
+						failText = (en ? 'Not direct' : '不可直连') + ' · code=' + pCode;
+					} else if (probe.grade && probe.grade !== 'fail') {
+						failText = (en ? 'Not direct' : '不可直连') + ' · ' + String(probe.grade);
+					} else {
+						failText = (en ? 'Not direct' : '不可直连') + ' · ' + (en ? 'Timeout' : '超时');
+					}
+					var failTitle = failText + (probe.host ? (' · ' + probe.host) : '') + (pTls > 0 ? (' · tls=' + (Math.round(pTls * 100) / 100) + 's') : '') + (pCode ? (' · code=' + pCode) : '');
+					probeHtml = '<span class="zora-ad-probe-res is-fail" title="' + esc(failTitle) + '">' + esc(failText) + '</span>';
+					actsHtml = '<button type="button" class="btn-ghost is-xs" data-ad-act="add_member" data-ad-force="1" data-ad-target="' + esc(domName) + '" title="' + esc(en ? 'Manually add this domain to the direct group even though probe failed' : '尽管探测未通过，仍手动将该域名加入直连分组') + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Add Direct' : '加入直连') + '</button>' +
+						'<button type="button" class="btn-ghost is-xs" data-ad-act="ignore" data-ad-target="' + esc(domName) + '" title="' + esc(keepTip) + '">' + esc(en ? 'Keep Proxy' : '保持代理') + '</button>' +
 						'<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>';
 				} else {
 					actsHtml = '<button type="button" class="micro-pill is-xs' + (isPri ? ' is-active' : '') + '" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(writable ? probeTip : roTitle) + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Direct Test' : '直连测试') + '</button>' +
@@ -2594,15 +2606,17 @@ return baseclass.extend({
 					self.updateAutoDirect();
 					zrpc.callAutoDirectAct('probe_one', tgt).then(function(res) {
 						if (res && res.success === false) throw new Error(res.error || (en ? 'Probe failed' : '测试失败'));
-						var ok = !!(res && res.ok === true);
+						// zorad wraps probe payload under res.probe; fall back to res for direct shapes.
+						var p = (res && res.probe && typeof res.probe === 'object') ? res.probe : res;
+						var ok = !!(p && p.ok === true);
 						self._adProbeState[tgt] = {
 							state: ok ? 'ok' : 'fail',
-							tls_s: res ? res.tls_s : null,
-							code: res ? res.code : '',
-							host: res ? res.host : '',
-							grade: res ? res.grade : '',
-							rule: res ? res.rule : '',
-							error: res ? (res.error || '') : ''
+							tls_s: p ? p.tls_s : null,
+							code: p ? p.code : '',
+							host: p ? p.host : '',
+							grade: p ? p.grade : '',
+							rule: p ? p.rule : '',
+							error: p ? (p.error || '') : ''
 						};
 						self.updateAutoDirect();
 					}).catch(function(err) {
@@ -2612,24 +2626,37 @@ return baseclass.extend({
 					});
 					return;
 				}
-				btn.disabled = true;
-				var adReq = act === 'add_member' ? zrpc.callAutoDirectAct('add_member', tgt) : zrpc.callAutoDirectAct(act, tgt);
-				adReq.then(function(res) {
-					if (res && res.success === false) throw new Error(res.error || (en ? 'Action failed' : '操作失败'));
-					if (act === 'add_member') {
-						toast(en ? ('Added direct: ' + tgt) : ('已加入直连: ' + tgt), 'ok');
-						if (self._adProbeState) delete self._adProbeState[tgt];
-					} else if (act === 'ignore') {
-						toast(en ? ('Kept as proxy: ' + tgt) : ('已设为保持代理: ' + tgt), 'ok');
-						if (self._adProbeState) delete self._adProbeState[tgt];
-					} else {
-						toast(act === 'unprioritize' ? (en ? ('Removed from test queue: ' + tgt) : ('已移出测速: ' + tgt)) : (en ? ('Updated: ' + tgt) : ('已更新: ' + tgt)), 'ok');
-					}
-					return safeCall(zrpc.callAutoDirectView());
-				}).then(function(res) {
-					if (res && res.success !== false) self.data.autodirect = res;
-					self.updateAutoDirect();
-				}).catch(function(err) { btn.disabled = false; toast((en ? 'Action failed: ' : '操作失败: ') + ((err && err.message) || ''), 'danger'); self.updateAutoDirect(); });
+				var runAct = function() {
+					btn.disabled = true;
+					var adReq = act === 'add_member' ? zrpc.callAutoDirectAct('add_member', tgt) : zrpc.callAutoDirectAct(act, tgt);
+					adReq.then(function(res) {
+						if (res && res.success === false) throw new Error(res.error || (en ? 'Action failed' : '操作失败'));
+						if (act === 'add_member') {
+							toast(en ? ('Added direct: ' + tgt) : ('已加入直连: ' + tgt), 'ok');
+							if (self._adProbeState) delete self._adProbeState[tgt];
+						} else if (act === 'ignore') {
+							toast(en ? ('Kept as proxy: ' + tgt) : ('已设为保持代理: ' + tgt), 'ok');
+							if (self._adProbeState) delete self._adProbeState[tgt];
+						} else {
+							toast(act === 'unprioritize' ? (en ? ('Removed from test queue: ' + tgt) : ('已移出测速: ' + tgt)) : (en ? ('Updated: ' + tgt) : ('已更新: ' + tgt)), 'ok');
+						}
+						return safeCall(zrpc.callAutoDirectView());
+					}).then(function(res) {
+						if (res && res.success !== false) self.data.autodirect = res;
+						self.updateAutoDirect();
+					}).catch(function(err) { btn.disabled = false; toast((en ? 'Action failed: ' : '操作失败: ') + ((err && err.message) || ''), 'danger'); self.updateAutoDirect(); });
+				};
+				if (act === 'add_member' && btn.getAttribute('data-ad-force') === '1') {
+					confirmDestructive({
+						title: en ? 'Force Add Direct?' : '确认强制加入直连？',
+						message: en
+							? ('Direct probe did not pass for "' + tgt + '". Add it to AutoDirect anyway?')
+							: ('「' + tgt + '」直连探测未通过，仍要手动加入直连分组吗？'),
+						confirmText: en ? 'Add Direct' : '加入直连'
+					}).then(function(ok) { if (ok) runAct(); });
+					return;
+				}
+				runAct();
 			});
 		});
 	},

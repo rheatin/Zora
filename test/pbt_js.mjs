@@ -1936,7 +1936,8 @@ check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions'
 	assert.ok(widgetsSrc.includes("'（连续 ' + consec + ' 次）'") && widgetsSrc.includes('runs in a row'), 'AutoDirect failure streak copy must use 次/runs');
 	assert.ok(settingsSrc.includes("L('（连续 ' + consec + ' 次）', ' (' + consec + ' runs in a row)')"), 'Settings failure streak copy must use 次/runs');
 	// Probe state machine: per-domain state, explicit Direct Test -> Add Direct / Keep Proxy.
-	assert.ok(widgetsSrc.includes('self._adProbeState') && widgetsSrc.includes("state: 'probing'") && widgetsSrc.includes("var ok = !!(res && res.ok === true);"), 'AutoDirect probe state machine missing');
+	assert.ok(widgetsSrc.includes('self._adProbeState') && widgetsSrc.includes("state: 'probing'") && widgetsSrc.includes('res.probe && typeof res.probe === \'object\'') && widgetsSrc.includes("var ok = !!(p && p.ok === true);"), 'AutoDirect probe state machine must unwrap res.probe');
+	assert.ok(widgetsSrc.includes('TLS 已通 · ') && widgetsSrc.includes('data-ad-force="1"'), 'AutoDirect fail state must distinguish TLS OK without HTTP and allow manual force add');
 	for (const field of ['tls_s:', 'code:', 'host:', 'grade:', 'rule:', 'error:']) {
 		assert.ok(widgetsSrc.includes(field), `AutoDirect probe state field missing: ${field}`);
 	}
