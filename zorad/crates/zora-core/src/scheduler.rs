@@ -40,6 +40,7 @@ use crate::rpc::{
     BlockedDomainsSnapshot, CompactDomainSet, FlowRate2s, HonkPendingFlow, PendingDnsHit,
     TrafficHistHoursSlim, ZoraDispatcher,
 };
+use crate::timeslice::{SliceApp, SliceClient, SliceFlow, TickSnapshot};
 use crate::state::{
     clean_geo_ip, detect_wan_dev, format_local_day, format_local_hour, is_private_or_special_ip,
     local_tm, normalize_mac, now_unix_secs, proc_find_pid_by_name, read_arp_entries,
@@ -1756,6 +1757,7 @@ impl ZoraDispatcher {
                         outbound,
                         node: c.node.clone(),
                         mode: mode.to_string(),
+                        is_final: c.is_final,
                         up: c.up,
                         dn: c.dn,
                     },
@@ -1898,6 +1900,7 @@ impl ZoraDispatcher {
                         outbound: "direct".to_string(),
                         node: String::new(),
                         mode: "direct".to_string(),
+                        is_final: false,
                         up: up_ct,
                         dn: dn_ct,
                     },
@@ -2173,6 +2176,93 @@ impl ZoraDispatcher {
                 fl.extend(closed_flows);
             }
             fl.flush_tmp_if_due(now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
+        }
+
+        // 1g-bis. Record compact in-RAM 2s time-slice frame (zero flash/syscalls/HTTP).
+        if !self.cfg.read_only {
+            let mut clients: Vec<SliceClient> = Vec::with_capacity(delta_by_ip.len().min(64));
+            for (ip, d) in &delta_by_ip {
+                let direct_bps = d[0] / dt;
+                let direct_bps = direct_bps.saturating_add(d[1] / dt);
+                let proxy_bps = d[2] / dt;
+                let proxy_bps = proxy_bps.saturating_add(d[3] / dt);
+                clients.push(SliceClient {
+                    ip: ip.clone(),
+                    name: ip_names.get(ip).cloned().unwrap_or_default(),
+                    total_bps: direct_bps.saturating_add(proxy_bps),
+                    direct_bps,
+                    proxy_bps,
+                });
+            }
+            let (flows, app_bps) = {
+                let rates = self
+                    .flow_rates_2s
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let active = self
+                    .active_flows_meta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut flows: Vec<SliceFlow> = Vec::with_capacity(active.len().min(128));
+                let mut app_bps: HashMap<String, u64> = HashMap::new();
+                for (k4, meta) in active.iter() {
+                    let (dn_bps, up_bps) = rates
+                        .get(k4)
+                        .map(|r| (r.dn_bps, r.up_bps))
+                        .unwrap_or((0, 0));
+                    let target = if !meta.domain.trim().is_empty() {
+                        meta.domain.clone()
+                    } else {
+                        meta.dst_ip.clone()
+                    };
+                    let route = if !meta.outbound.trim().is_empty() {
+                        meta.outbound.clone()
+                    } else if !meta.node.trim().is_empty() {
+                        meta.node.clone()
+                    } else {
+                        meta.mode.clone()
+                    };
+                    if !meta.app.trim().is_empty() {
+                        let acc = app_bps.entry(meta.app.clone()).or_insert(0);
+                        *acc = acc
+                            .saturating_add(dn_bps)
+                            .saturating_add(up_bps);
+                    }
+                    flows.push(SliceFlow {
+                        src_ip: meta.client_ip.clone(),
+                        target,
+                        app: meta.app.clone(),
+                        route,
+                        is_direct: meta.mode.eq_ignore_ascii_case("direct"),
+                        is_final: meta.is_final,
+                        dn_bps,
+                        up_bps,
+                        bytes: meta.up.saturating_add(meta.dn),
+                    });
+                }
+                (flows, app_bps)
+            };
+            let apps: Vec<SliceApp> = app_bps
+                .into_iter()
+                .map(|(app, total_bps)| SliceApp {
+                    class: app_matcher.app_class(&app).to_string(),
+                    app,
+                    total_bps,
+                })
+                .collect();
+            let snapshot = TickSnapshot {
+                ts: now,
+                dn_bps: tot_dd.saturating_add(tot_pd),
+                up_bps: tot_du.saturating_add(tot_pu),
+                clients,
+                apps,
+                flows,
+            };
+            let mut ring = self
+                .snapshot_ring
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::timeslice::record_tick_snapshot(&mut ring, snapshot);
         }
 
         // 1h. Drain passive eBPF DNS query-response events into dns_log ring

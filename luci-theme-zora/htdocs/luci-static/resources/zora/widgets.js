@@ -89,6 +89,12 @@ function confirmDestructive(opts) {
 	}
 	return Promise.resolve(false);
 }
+function isCoarseTouchEvent(ev) {
+	try {
+		if (ev && ev.pointerType === 'touch') return true;
+		return !!(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+	} catch (e) { return false; }
+}
 function pad2(x) { return (x < 10 ? '0' : '') + x; }
 function ingressTagHtml(f) {
 	if (!f || !f.ingress_tag) return '';
@@ -866,6 +872,13 @@ return baseclass.extend({
 					self._hideWpScrubPreview();
 				};
 				wpBody.addEventListener('click', function(ev) {
+					var tsInspect = ev.target && ev.target.closest ? ev.target.closest('[data-wp-ts-inspect]') : null;
+					if (tsInspect) {
+						ev.stopPropagation();
+						var tsVal = Number(tsInspect.getAttribute('data-wp-ts-inspect'));
+						if (isFinite(tsVal) && tsVal > 0) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: tsVal, source: 'latency' } }));
+						return;
+					}
 					var togBtn = ev.target && ev.target.closest ? ev.target.closest('[data-wp-toggle]') : null;
 					if (togBtn) {
 						var tk = togBtn.getAttribute('data-wp-toggle');
@@ -937,7 +950,7 @@ return baseclass.extend({
 					var fromStage = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-stage') : null;
 					if (fromStage) {
 						var toStage = ev.relatedTarget && ev.relatedTarget.closest ? ev.relatedTarget.closest('.zora-wp-stage') : null;
-						if (!toStage && !self._wpBrushing) clearWpHover();
+						if (!toStage && !self._wpBrushing && !isCoarseTouchEvent(ev)) clearWpHover();
 					}
 					var fromScrub = ev.target && ev.target.closest ? ev.target.closest('.zora-wp-scrubber') : null;
 					if (fromScrub) {
@@ -945,7 +958,7 @@ return baseclass.extend({
 						if (!toScrub && !self._wpBrushing) clearWpScrubHover();
 					}
 				});
-				wpBody.addEventListener('pointerleave', function() { if (!self._wpBrushing) { clearWpHover(); clearWpScrubHover(); } });
+				wpBody.addEventListener('pointerleave', function(ev) { if (isCoarseTouchEvent(ev)) return; if (!self._wpBrushing) { clearWpHover(); clearWpScrubHover(); } });
 				wpBody.addEventListener('pointercancel', function() { clearWpHover(); clearWpScrubHover(); });
 			}
 			return wpShell;
@@ -1506,6 +1519,7 @@ return baseclass.extend({
 	_startWpStageBrush: function(stage, ev) {
 		var self = this, rect = stage.getBoundingClientRect();
 		if (!rect || rect.width <= 0) return;
+		var coarsePointer = isCoarseTouchEvent(ev);
 		var plotPx = Math.max(1, rect.width * (WP_PLOT_W / WP_SVG_W));
 		var startX = Math.max(0, Math.min(plotPx, ev.clientX - rect.left)), curX = startX;
 		var bounds = this._getWpViewBounds(), winSec = Math.max(1, bounds.end - bounds.start);
@@ -1556,7 +1570,13 @@ return baseclass.extend({
 			} else {
 				var readoutEl = self.ov.byId('zora-wp-readout');
 				if (readoutEl) readoutEl.innerHTML = self._wpLegendHtml || '';
+				self._wpHoverIdx = -1;
 				self._handleWpPointer(stage, e);
+				var touchLike = coarsePointer || isCoarseTouchEvent(e);
+				if (!wasBrushing && !touchLike && self._wpChartPts && self._wpHoverIdx != null && self._wpHoverIdx >= 0) {
+					var clickPt = self._wpChartPts[self._wpHoverIdx];
+					if (clickPt && clickPt.ts != null) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: Number(clickPt.ts), source: 'latency' } }));
+				}
 				if (self._wpLiveDirty && self._wpHoverIdx < 0) { self._wpLiveDirty = false; self.updateWanPulse(); }
 			}
 		};
@@ -1913,6 +1933,7 @@ return baseclass.extend({
 				: (pt.loss_cnt > 0 ? ((en ? 'Loss ×' : '丢包 ×') + pt.loss_cnt) : ((en ? 'Loss ' : '丢包 ') + fmtMsNum(pt.loss) + '%'));
 			parts.push('<span class="badge-pill is-xs is-danger tabular">' + esc(lossTxt) + '</span>');
 		}
+		if (pt.ts != null) parts.push('<button type="button" class="zora-ts-inspect-btn zora-wp-ts-btn" data-wp-ts-inspect="' + esc(String(pt.ts)) + '" aria-label="' + esc(en ? 'Inspect moment' : '透视此时刻') + '">' + esc(en ? 'Inspect moment →' : '透视此时刻 →') + '</button>');
 		return '<div class="zora-wp-legend">' + parts.join('') + '</div>';
 	},
 
@@ -1990,7 +2011,7 @@ return baseclass.extend({
 		var selL = Math.max(0, Math.min(100 - selW, ((cStart - model.minTs) / domainSec) * 100));
 		var midTs = Math.round((model.minTs + model.maxTs) * 0.5);
 
-		return '<div class="zora-wp-scrubber" id="zora-wp-scrubber" role="region" aria-label="' + esc(en ? 'Latency history timeline — click to jump or drag to brush a range' : '延迟历史时间轴 — 点击跳转或拖拽框选任意时间段') + '">' +
+		return '<div class="zora-wp-scrubber" id="zora-wp-scrubber" role="region" aria-label="' + esc(en ? 'Latency history timeline — click to jump window or drag to brush a range' : '延迟历史时间轴 — 点击跳转时间窗或拖拽框选任意时间段') + '">' +
 			'<div class="zora-wp-scrub-track">' +
 				'<svg class="zora-wp-scrub-svg" viewBox="0 0 ' + WP_SCRUB_W + ' ' + WP_SCRUB_H + '" preserveAspectRatio="none" aria-hidden="true">' +
 					(areaParts.length ? '<path d="' + areaParts.join(' ') + '" fill="var(--direct-down)" fill-opacity="0.14"/>' : '') +
@@ -2218,7 +2239,7 @@ return baseclass.extend({
 			zoombarHtml +
 			'<div class="zora-wp-plot-row">' +
 				'<div class="zora-wp-yaxis mono tabular">' + yaxisHtml + '</div>' +
-				'<div class="zora-wp-stage zora-wp-svg-stage" role="img" aria-label="' + esc(en ? 'WAN latency timeline' : 'WAN 延迟趋势') + '">' +
+				'<div class="zora-wp-stage zora-wp-svg-stage" role="img" aria-label="' + esc(en ? 'WAN latency timeline — Click any point to inspect' : 'WAN 延迟趋势 — 点击任意时刻可透视') + '">' +
 					'<svg class="zora-wp-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-hidden="true">' +
 						defsHtml +
 						hGrid + vGrid +
@@ -2231,6 +2252,7 @@ return baseclass.extend({
 						'<line class="zora-wp-hover-line" id="zora-wp-hover-line" x1="0" y1="0" x2="0" y2="' + H + '" stroke="var(--ink-secondary)" stroke-width="1.2" stroke-dasharray="3 2" vector-effect="non-scaling-stroke"/>' +
 					'</svg>' + liveDotsHtml +
 					'<div class="zora-wp-brush" id="zora-wp-brush" hidden></div>' +
+					'<span class="zora-wp-click-hint" id="zora-wp-click-hint" aria-hidden="true">' + esc(en ? 'Click any point to inspect' : '点击任意时刻可透视') + '</span>' +
 					'<span class="zora-wp-hover-dot is-cn" id="zora-wp-dot-cn" style="left:0;top:0;" aria-hidden="true"></span>' +
 					'<span class="zora-wp-hover-dot is-dns" id="zora-wp-dot-dns" style="left:0;top:0;" aria-hidden="true"></span>' +
 					'<span class="zora-wp-hover-dot is-prx" id="zora-wp-dot-prx" style="left:0;top:0;" aria-hidden="true"></span>' +

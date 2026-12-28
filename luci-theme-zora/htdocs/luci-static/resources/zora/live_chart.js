@@ -805,7 +805,7 @@ return baseclass.extend({
 						'<span id="zora-lc-y-up-max" style="white-space:nowrap;">1.0K</span>' +
 					'</div>' +
 					'<div class="zora-lc-stage-col">' +
-						'<div class="zora-lc-stage" id="zora-lc-stage" style="height:' + stageH + 'px;">' +
+						'<div class="zora-lc-stage" id="zora-lc-stage" role="img" aria-label="' + esc(en ? 'Real-time traffic chart — Click any point to inspect' : '实时流量曲线 — 点击任意时刻可透视') + '" style="height:' + stageH + 'px;">' +
 							'<svg class="zora-lc-svg" id="zora-lc-svg" viewBox="0 0 ' + SVG_W + ' ' + SVG_H + '" preserveAspectRatio="none" aria-hidden="true">' +
 								'<defs>' +
 									gradDef('zora-lc-grad-dn-outer', SVG_PAD_Y, SVG_MID_Y, 'var(--proxy-down)', '0.22', '0.02') +
@@ -833,6 +833,7 @@ return baseclass.extend({
 							'<span class="zora-lc-edge-dot is-up" id="zora-lc-edge-up" style="left:0;top:0;" aria-hidden="true"></span>' +
 							'<span class="zora-lc-hover-dot is-dn" id="zora-lc-hover-dot-dn" style="left:0;top:0;" aria-hidden="true"></span>' +
 							'<span class="zora-lc-hover-dot is-up" id="zora-lc-hover-dot-up" style="left:0;top:0;" aria-hidden="true"></span>' +
+							'<span class="zora-lc-click-hint" id="zora-lc-click-hint" aria-hidden="true">' + esc(en ? 'Click any point to inspect' : '点击任意时刻可透视') + '</span>' +
 						'</div>' +
 						'<div class="zora-lc-xaxis mono tabular" id="zora-lc-xaxis"></div>' +
 					'</div>' +
@@ -859,6 +860,23 @@ return baseclass.extend({
 		var self = this, stage = byId(this.ov, 'zora-lc-stage');
 		if (!stage) return;
 		var isBrushing = false;
+		var isCoarseEvent = function(ev) {
+			try {
+				if (ev && ev.pointerType === 'touch') return true;
+				return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+			} catch (err) { return false; }
+		};
+		var detailEl = byId(this.ov, 'zora-lc-detail');
+		if (detailEl && !detailEl._zoraTsInspectBound) {
+			detailEl._zoraTsInspectBound = true;
+			detailEl.addEventListener('click', function(ev) {
+				var btn = ev.target && ev.target.closest ? ev.target.closest('[data-lc-ts-inspect]') : null;
+				if (!btn) return;
+				ev.stopPropagation();
+				var ts = Number(btn.getAttribute('data-lc-ts-inspect'));
+				if (isFinite(ts) && ts > 0) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: ts, source: 'live' } }));
+			});
+		}
 
 		var pickIndexFromEvent = function(e) {
 			if (isBrushing) return;
@@ -875,12 +893,13 @@ return baseclass.extend({
 			if (self._hoverIdx !== null) { self._hoverIdx = null; self._applyHover(null); }
 		};
 		stage.addEventListener('pointermove', pickIndexFromEvent);
-		stage.addEventListener('pointerleave', function() { clearHover(true); });
+		stage.addEventListener('pointerleave', function(e) { if (isCoarseEvent(e)) return; clearHover(true); });
 		stage.addEventListener('pointercancel', function() { clearHover(false); });
 
 		stage.addEventListener('pointerdown', function(e) {
 			if (e.target && e.target.closest && e.target.closest('.zora-lc-custom-bar')) return;
 			if (e.pointerType === 'mouse' && e.button !== 0) return;
+			var coarsePointer = isCoarseEvent(e);
 			var rect = stage.getBoundingClientRect(); if (!rect || rect.width <= 0) return;
 			var plotPx = Math.max(1, rect.width * (SVG_PLOT_W / SVG_W)), startX = Math.max(0, Math.min(plotPx, e.clientX - rect.left)), curX = startX;
 			var brushEl = byId(self.ov, 'zora-lc-brush'), bounds = self._getViewBounds(), winSec = Math.max(1, bounds.end - bounds.start);
@@ -907,7 +926,16 @@ return baseclass.extend({
 				var wasBrushing = isBrushing; cleanup();
 				if (wasBrushing && Math.abs(curX - startX) >= 12) {
 					self._applyZoomWindow(bounds.start + (Math.min(startX, curX) / plotPx) * winSec, bounds.start + (Math.max(startX, curX) / plotPx) * winSec, { immediate: true });
-				} else { pickIndexFromEvent(ev); if (self._plotState) self._updateZoombar(self._plotState); }
+				} else {
+					pickIndexFromEvent(ev);
+					if (self._plotState) self._updateZoombar(self._plotState);
+					/* short desktop mouse click -> open Time Slice drawer; touch taps show readout + Inspect button instead */
+					var touchLike = coarsePointer || isCoarseEvent(ev);
+					if (!wasBrushing && Math.abs(curX - startX) < 6 && !touchLike) {
+						var clickPt = (self._plotState && self._plotState.pts && self._hoverIdx != null) ? self._plotState.pts[self._hoverIdx] : null;
+						if (clickPt && clickPt.ts != null) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: Number(clickPt.ts), source: 'live' } }));
+					}
+				}
 			};
 			var onAbort = function() { cleanup(); if (self._plotState) self._updateZoombar(self._plotState); };
 			var onKey = function(ev) { if (ev.key === 'Escape') onAbort(); };
@@ -1168,9 +1196,10 @@ return baseclass.extend({
 		var dot = function(c) { return '<span class="cbd-dot" style="background:' + c + '"></span>'; };
 		if (hoverIdx != null && hoverIdx >= 0 && hoverIdx < pts.length) {
 			var p = pts[hoverIdx];
+			var inspectBtn = (p.ts != null) ? ('<button type="button" class="zora-ts-inspect-btn zora-lc-ts-btn" data-lc-ts-inspect="' + esc(String(p.ts)) + '" aria-label="' + esc(en ? 'Inspect moment' : '透视此时刻') + '">' + esc(en ? 'Inspect moment →' : '透视此时刻 →') + '</button>') : '';
 			return '<span class="zlc-d-badge is-scrub">' + esc(fmtHoverTime(p.ts, res, ps.isLive) + ' · ' + res) + '</span>' + sep +
 				'<span class="zlc-d-item">' + dot('var(--direct-down)') + '↓ <strong>' + fmtRate(p.totDn) + '</strong> <span class="zlc-d-sub">(' + directLbl + ' ' + fmtRate(p.dd) + ' / ' + proxyLbl + ' ' + fmtRate(p.pd) + ' · ' + fmtBytes(p.dnB) + ')</span></span>' + sep +
-				'<span class="zlc-d-item">' + dot('var(--dir-up)') + '↑ <strong>' + fmtRate(p.totUp) + '</strong> <span class="zlc-d-sub">(' + directLbl + ' ' + fmtRate(p.du) + ' / ' + proxyLbl + ' ' + fmtRate(p.pu) + ' · ' + fmtBytes(p.upB) + ')</span></span>';
+				'<span class="zlc-d-item">' + dot('var(--dir-up)') + '↑ <strong>' + fmtRate(p.totUp) + '</strong> <span class="zlc-d-sub">(' + directLbl + ' ' + fmtRate(p.du) + ' / ' + proxyLbl + ' ' + fmtRate(p.pu) + ' · ' + fmtBytes(p.upB) + ')</span></span>' + inspectBtn;
 		}
 		if (!ps.isLive) {
 			var tot = ps.totals || { dd: 0, du: 0, pd: 0, pu: 0 };

@@ -33,6 +33,7 @@ var RPC_DEFS = {
 	callQosList: ['qoslist'], callQosAdd: ['qosadd', 'ip,app,dscp,schedule', 1], callQosDel: ['qosdel', 'id', 1],
 	callGameQosGet: ['gameqosget'], callGameQosSet: ['gameqosset', 'enabled,devices,extra_ports,interval,dry_run', 1],
 	callTagView: ['tagview'], callFlows: ['flows'], callLogList: ['loglist', 'limit'], callBlockAudit: ['blockaudit', 'limit'],
+	callSnapshotSlice: ['snapshotslice', 'ts,window_sec'],
 	callAutoGet: ['autoget'], callAutoSet: ['autoset', 'enabled,threshold,window,ttl,ssh_password,ssh_user,web_auth', 1],
 	callScan: ['scan', null, 1], callProxyList: ['proxylist'], callProxyAdd: ['proxyadd', 'ip', 1], callProxyDel: ['proxydel', 'ip', 1],
 	callIpList: ['iplist', 'limit,cat'], callIpAdd: ['ipadd', 'ip,note,source,fast,evidence,minutes', 1],

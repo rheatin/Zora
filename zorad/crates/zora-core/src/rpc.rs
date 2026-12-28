@@ -125,6 +125,7 @@ pub struct ZoraDispatcher {
     pub(crate) dns_log: Mutex<PersistentRingLog<DnsLogEntry>>,
     pub(crate) flow_log: Mutex<PersistentRingLog<FlowLogEntry>>,
     pub(crate) active_flows_meta: Mutex<HashMap<String, ActiveFlowMeta>>,
+    pub snapshot_ring: Mutex<VecDeque<crate::timeslice::TickSnapshot>>,
     pub(crate) blocked_domains_cache: Mutex<BlockedDomainsCache>,
     pub(crate) dnshits_mem: Mutex<DnsHitsMem>,
     pub(crate) honk_pending_mem: Mutex<HashMap<String, HonkPendingFlow>>,
@@ -193,6 +194,7 @@ impl ZoraDispatcher {
             dns_log,
             flow_log,
             active_flows_meta: Mutex::new(HashMap::new()),
+            snapshot_ring: Mutex::new(VecDeque::with_capacity(crate::timeslice::SNAPSHOT_RING_CAP)),
             blocked_domains_cache: Mutex::new(BlockedDomainsCache::default()),
             dnshits_mem: Mutex::new(DnsHitsMem::default()),
             honk_pending_mem: Mutex::new(HashMap::new()),
@@ -427,7 +429,7 @@ impl ZoraDispatcher {
         feat.get(key).and_then(|v| v.as_bool()).unwrap_or(true)
     }
 
-    /// Core dispatch switch for all 66 strictly read-only RPCs (18 M1 + 48 M2).
+    /// Core dispatch switch for all 67 strictly read-only RPCs (18 M1 + 49 M2).
     pub async fn dispatch_read_only(&self, method: &str, params: Value) -> Result<Value, String> {
         debug!(method, "dispatching read-only M1/M2 RPC");
         match method {
@@ -459,6 +461,7 @@ impl ZoraDispatcher {
             "proxyledger" => Ok(self.rpc_proxyledger(&params).await),
             "flows" => Ok(self.rpc_flows().await),
             "flowlog" => Ok(self.rpc_flowlog(&params)),
+            "snapshotslice" => Ok(self.rpc_snapshotslice(&params)),
             // M2 AppID (5) — rpc_appid.rs
             "applist" => Ok(self.rpc_applist()),
             "appstats" => Ok(self.rpc_appstats(&params)),
@@ -529,7 +532,25 @@ impl ZoraDispatcher {
         crate::ringlog::query_flow_log(&guard, &q, &client, &mode, &app, offset, limit)
     }
 
-    /// Full M3 dispatch switch covering all 164 RPCs (66 read-only + 88 write + 10 internal).
+    /// Read-only time-slice query: exact in-RAM 2s snapshot when within ±4s, otherwise
+    /// bounded flow/DNS history window (clearly marked as historical approximation).
+    pub(crate) fn rpc_snapshotslice(&self, params: &Value) -> Value {
+        let now = now_unix_secs();
+        let ts = param_i64(params, "ts")
+            .filter(|&v| v > 0)
+            .map(|v| v as u64)
+            .unwrap_or(now);
+        let window_sec = (param_usize(params, "window_sec", 30).clamp(1, 3600)) as u64;
+        let ring = self
+            .snapshot_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let flow_log = self.flow_log.lock().unwrap_or_else(|e| e.into_inner());
+        let dns_log = self.dns_log.lock().unwrap_or_else(|e| e.into_inner());
+        crate::timeslice::query_snapshot_slice(&ring, &flow_log, &dns_log, ts, window_sec)
+    }
+
+    /// Full M3 dispatch switch covering all 165 RPCs (67 read-only + 88 write + 10 internal).
     pub async fn dispatch_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         if crate::is_read_only_rpc(method) {
             return self.dispatch_read_only(method, params).await;
@@ -5190,6 +5211,7 @@ pub(crate) struct ActiveFlowMeta {
     pub outbound: String,
     pub node: String,
     pub mode: String,
+    pub is_final: bool,
     pub up: u64,
     pub dn: u64,
 }
@@ -6608,7 +6630,7 @@ mod tests {
         }
 
         assert_eq!(M1_READ_ONLY_RPCS.len(), 18);
-        assert_eq!(M2_READ_ONLY_RPCS.len(), 48);
+        assert_eq!(M2_READ_ONLY_RPCS.len(), 49);
         for &ro in M1_READ_ONLY_RPCS.iter().chain(M2_READ_ONLY_RPCS.iter()) {
             assert!(
                 is_allowed_external(ro),
@@ -6634,7 +6656,7 @@ mod tests {
                 "M3 write RPC '{w}' must be classified as write"
             );
         }
-        assert_eq!(ubus_method_specs().len(), 164);
+        assert_eq!(ubus_method_specs().len(), 165);
     }
 
     #[test]
@@ -7366,9 +7388,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
-        // 1. Exact counts and uniqueness: 18 M1 + 48 M2 = 66 unique read-only RPCs.
+        // 1. Exact counts and uniqueness: 18 M1 + 49 M2 = 67 unique read-only RPCs.
         assert_eq!(M1_READ_ONLY_RPCS.len(), 18);
-        assert_eq!(M2_READ_ONLY_RPCS.len(), 48);
+        assert_eq!(M2_READ_ONLY_RPCS.len(), 49);
         let mut unique_ro: HashSet<&str> = HashSet::new();
         for &m in M1_READ_ONLY_RPCS.iter().chain(M2_READ_ONLY_RPCS.iter()) {
             assert!(
@@ -7379,13 +7401,13 @@ mod tests {
             assert!(is_allowed_external(m));
             assert!(!is_write_method(m));
         }
-        assert_eq!(unique_ro.len(), 66);
+        assert_eq!(unique_ro.len(), 67);
 
-        // 2. ubus_method_specs() covers all 164 RPCs; rpc_schema_json() exposes 154 external RPCs.
+        // 2. ubus_method_specs() covers all 165 RPCs; rpc_schema_json() exposes 155 external RPCs.
         let specs = ubus_method_specs();
-        assert_eq!(specs.len(), 164);
+        assert_eq!(specs.len(), 165);
         let spec_names: HashSet<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(spec_names.len(), 164);
+        assert_eq!(spec_names.len(), 165);
         for &m in &unique_ro {
             assert!(spec_names.contains(m), "ubus_method_specs missing '{m}'");
         }
@@ -7395,11 +7417,11 @@ mod tests {
         assert_eq!(schema["engine"], "zorad-v4");
         assert_eq!(schema["milestone"], "M3");
         assert_eq!(schema["read_only"], false);
-        assert_eq!(schema["read_only_count"], 66);
+        assert_eq!(schema["read_only_count"], 67);
         assert_eq!(schema["write_count"], 88);
         assert_eq!(schema["internal_count"], 10);
         let methods = schema["methods"].as_object().unwrap();
-        assert_eq!(methods.len(), 154);
+        assert_eq!(methods.len(), 155);
         for &m in &unique_ro {
             let meta = methods
                 .get(m)
@@ -7440,7 +7462,7 @@ mod tests {
             assert!(spec_names.contains(w));
         }
 
-        // 5. Offline smoke-dispatch of all 46 M2 RPCs with zero writes to state_dir.
+        // 5. Offline smoke-dispatch of all 49 M2 RPCs with zero writes to state_dir.
         let state_td = TestDir::new("m2-smoke-state");
         let tmp_td = TestDir::new("m2-smoke-tmp");
         let sd = state_td.path();
