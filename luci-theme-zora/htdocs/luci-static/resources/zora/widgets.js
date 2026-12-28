@@ -322,7 +322,167 @@ function openOverlayPanel(el) {
 	el.classList.add('is-open');
 }
 
+var GEO_ISO_ZH = {
+	CN: '中国', HK: '香港', TW: '台湾', MO: '澳门', US: '美国', JP: '日本', SG: '新加坡', KR: '韩国',
+	GB: '英国', DE: '德国', FR: '法国', RU: '俄罗斯', NL: '荷兰', CA: '加拿大', AU: '澳大利亚', IN: '印度',
+	BR: '巴西', VN: '越南', TH: '泰国', MY: '马来西亚', ID: '印度尼西亚', PH: '菲律宾', TR: '土耳其', UA: '乌克兰',
+	PL: '波兰', IT: '意大利', ES: '西班牙', SE: '瑞典', CH: '瑞士', FI: '芬兰', NO: '挪威', IE: '爱尔兰',
+	ZA: '南非', MX: '墨西哥', AR: '阿根廷', AE: '阿联酋', IL: '以色列', NZ: '新西兰', BG: '保加利亚', RO: '罗马尼亚',
+	CZ: '捷克', AT: '奥地利', BE: '比利时', DK: '丹麦', PT: '葡萄牙', GR: '希腊', LT: '立陶宛', LV: '拉脱维亚',
+	EE: '爱沙尼亚', SC: '塞舌尔', PA: '巴拿马', CL: '智利', CO: '哥伦比亚', PE: '秘鲁', PK: '巴基斯坦', BD: '孟加拉',
+	KZ: '哈萨克斯坦', KH: '柬埔寨', MM: '缅甸', LA: '老挝', MN: '蒙古', IR: '伊朗', SA: '沙特', EG: '埃及',
+	NG: '尼日利亚', KE: '肯尼亚', HU: '匈牙利', SK: '斯洛伐克', HR: '克罗地亚', RS: '塞尔维亚', SI: '斯洛文尼亚',
+	IS: '冰岛', LU: '卢森堡', CY: '塞浦路斯', MT: '马耳他', QA: '卡塔尔', KW: '科威特', OM: '阿曼', BH: '巴林',
+	JO: '约旦', MA: '摩洛哥', BY: '白俄罗斯', MD: '摩尔多瓦', GE: '格鲁吉亚', AM: '亚美尼亚', AZ: '阿塞拜疆',
+	UZ: '乌兹别克斯坦', NP: '尼泊尔', LK: '斯里兰卡', VE: '委内瑞拉', EC: '厄瓜多尔', UY: '乌拉圭', CR: '哥斯达黎加', PR: '波多黎各'
+};
+var GEO_NAME_TO_ISO = {
+	'中国大陆': 'CN', '中华人民共和国': 'CN', '中国香港': 'HK', '香港特别行政区': 'HK', '中国台湾': 'TW', '台湾省': 'TW',
+	'臺灣': 'TW', '中国澳门': 'MO', '澳门特别行政区': 'MO', '澳門': 'MO', '印尼': 'ID', '澳洲': 'AU', '狮城': 'SG',
+	'獅城': 'SG', '沙特阿拉伯': 'SA', '阿拉伯联合酋长国': 'AE', '孟加拉国': 'BD', '大韩民国': 'KR', '韓國': 'KR',
+	'美國': 'US', '美利坚': 'US', '德國': 'DE', '英國': 'GB', '法國': 'FR', '荷蘭': 'NL', '俄羅斯': 'RU', '俄国': 'RU',
+	'馬來西亞': 'MY', '泰國': 'TH', '菲律賓': 'PH', '阿聯酋': 'AE', '烏克蘭': 'UA', '捷克共和国': 'CZ',
+	'china': 'CN', 'prc': 'CN', 'hong kong': 'HK', 'hongkong': 'HK', 'taiwan': 'TW', 'macao': 'MO', 'macau': 'MO',
+	'united states': 'US', 'united states of america': 'US', 'usa': 'US', 'america': 'US', 'japan': 'JP',
+	'singapore': 'SG', 'south korea': 'KR', 'korea': 'KR', 'republic of korea': 'KR', 'united kingdom': 'GB',
+	'uk': 'GB', 'great britain': 'GB', 'britain': 'GB', 'england': 'GB', 'germany': 'DE', 'france': 'FR',
+	'russia': 'RU', 'russian federation': 'RU', 'netherlands': 'NL', 'holland': 'NL', 'canada': 'CA',
+	'australia': 'AU', 'india': 'IN', 'brazil': 'BR', 'vietnam': 'VN', 'viet nam': 'VN', 'thailand': 'TH',
+	'malaysia': 'MY', 'indonesia': 'ID', 'philippines': 'PH', 'turkey': 'TR', 'turkiye': 'TR', 'türkiye': 'TR',
+	'ukraine': 'UA', 'poland': 'PL', 'italy': 'IT', 'spain': 'ES', 'sweden': 'SE', 'switzerland': 'CH',
+	'finland': 'FI', 'norway': 'NO', 'ireland': 'IE', 'south africa': 'ZA', 'mexico': 'MX', 'argentina': 'AR',
+	'united arab emirates': 'AE', 'uae': 'AE', 'israel': 'IL', 'new zealand': 'NZ', 'bulgaria': 'BG',
+	'romania': 'RO', 'czechia': 'CZ', 'czech republic': 'CZ', 'austria': 'AT', 'belgium': 'BE', 'denmark': 'DK',
+	'portugal': 'PT', 'greece': 'GR', 'lithuania': 'LT', 'latvia': 'LV', 'estonia': 'EE', 'seychelles': 'SC',
+	'panama': 'PA', 'chile': 'CL', 'colombia': 'CO', 'peru': 'PE', 'pakistan': 'PK', 'bangladesh': 'BD',
+	'kazakhstan': 'KZ', 'cambodia': 'KH', 'myanmar': 'MM', 'burma': 'MM', 'laos': 'LA', 'mongolia': 'MN',
+	'iran': 'IR', 'saudi arabia': 'SA', 'egypt': 'EG', 'nigeria': 'NG', 'kenya': 'KE', 'hungary': 'HU',
+	'slovakia': 'SK', 'croatia': 'HR', 'serbia': 'RS', 'slovenia': 'SI', 'iceland': 'IS', 'luxembourg': 'LU',
+	'cyprus': 'CY', 'malta': 'MT', 'qatar': 'QA', 'kuwait': 'KW', 'oman': 'OM', 'bahrain': 'BH', 'jordan': 'JO',
+	'morocco': 'MA', 'belarus': 'BY', 'moldova': 'MD', 'georgia': 'GE', 'armenia': 'AM', 'azerbaijan': 'AZ',
+	'uzbekistan': 'UZ', 'nepal': 'NP', 'sri lanka': 'LK', 'venezuela': 'VE', 'ecuador': 'EC', 'uruguay': 'UY',
+	'costa rica': 'CR', 'puerto rico': 'PR'
+};
+Object.keys(GEO_ISO_ZH).forEach(function(k) { GEO_NAME_TO_ISO[GEO_ISO_ZH[k]] = k; });
+
+var GEO_CN_PROVINCES = [
+	'北京', '天津', '上海', '重庆', '河北', '山西', '辽宁', '吉林', '黑龙江', '江苏', '浙江', '安徽', '福建', '江西',
+	'山东', '河南', '湖北', '湖南', '广东', '海南', '四川', '贵州', '云南', '陕西', '甘肃', '青海', '内蒙古', '广西',
+	'西藏', '宁夏', '新疆'
+];
+var GEO_MULTI_COUNTRY = [
+	'united states of america', 'united arab emirates', 'republic of korea', 'russian federation',
+	'united states', 'united kingdom', 'great britain', 'south korea', 'new zealand', 'south africa',
+	'saudi arabia', 'czech republic', 'hong kong', 'sri lanka', 'costa rica', 'puerto rico', 'viet nam'
+];
+var GEO_FLAG_PREFIX_RE = /^\uD83C[\uDDE6-\uDDFF]\uD83C[\uDDE6-\uDDFF]/;
+var GEO_PRIVATE_RE = /^(局域网|内网|内网\s*ip|保留地址|本地|私网|lan|local|private|reserved|loopback)(\b|$|\s|·|\/)/i;
+var GEO_INVALID_CC = { XX: true, ZZ: true, T1: true };
+
+function ccToFlag(cc) {
+	var s = String(cc == null ? '' : cc).trim().toUpperCase();
+	if (s === 'UK') s = 'GB';
+	if (!/^[A-Z]{2}$/.test(s) || GEO_INVALID_CC[s]) return '';
+	var c1 = s.charCodeAt(0), c2 = s.charCodeAt(1);
+	if (typeof String.fromCodePoint === 'function') return String.fromCodePoint(0x1F1E6 + c1 - 65, 0x1F1E6 + c2 - 65);
+	return String.fromCharCode(0xD83C, 0xDDE6 + c1 - 65, 0xD83C, 0xDDE6 + c2 - 65);
+}
+
+function resolveGeoToken(tok) {
+	var t = String(tok == null ? '' : tok).trim();
+	if (!t) return null;
+	var low = t.toLowerCase();
+	if (GEO_NAME_TO_ISO[low]) return { iso: GEO_NAME_TO_ISO[low], isCountry: true };
+	if (/^[A-Z]{2}$/.test(t) && ccToFlag(t)) return { iso: t === 'UK' ? 'GB' : t, isCountry: true };
+	var slash = t.indexOf('/');
+	var head = slash > 0 ? t.slice(0, slash).trim() : t;
+	var headLow = head.toLowerCase();
+	if (slash > 0 && GEO_NAME_TO_ISO[headLow]) {
+		var isoH = GEO_NAME_TO_ISO[headLow];
+		var tailLow = t.slice(slash + 1).trim().toLowerCase();
+		return { iso: isoH, isCountry: (tailLow === headLow) };
+	}
+	for (var i = 0; i < GEO_CN_PROVINCES.length; i++) {
+		if (head.indexOf(GEO_CN_PROVINCES[i]) === 0) return { iso: 'CN', isCountry: false };
+	}
+	return null;
+}
+
+function parseGeoTokens(s) {
+	if (s.indexOf('·') !== -1) {
+		return s.split(/\s*·\s*/).map(function(x) { return x.trim(); }).filter(Boolean);
+	}
+	var low = s.toLowerCase();
+	if (GEO_NAME_TO_ISO[low]) return [s];
+	for (var i = 0; i < GEO_MULTI_COUNTRY.length; i++) {
+		var m = GEO_MULTI_COUNTRY[i];
+		if (low === m) return [s];
+		if (low.indexOf(m + ' ') === 0) {
+			var rest = s.slice(m.length).trim().split(/\s+/).filter(Boolean);
+			return [s.slice(0, m.length)].concat(rest);
+		}
+	}
+	return s.split(/\s+/).filter(Boolean);
+}
+
+function formatCountryFlag(cc) {
+	var raw = String(cc == null ? '' : cc).trim();
+	if (!raw) return '';
+	if (GEO_FLAG_PREFIX_RE.test(raw)) return raw;
+	var up = raw.toUpperCase();
+	if (up === 'UK') up = 'GB';
+	var iso = (/^[A-Z]{2}$/.test(up) && !GEO_INVALID_CC[up]) ? up : (GEO_NAME_TO_ISO[raw.toLowerCase()] || '');
+	if (!iso) return raw;
+	var flag = ccToFlag(iso);
+	if (!flag) return raw;
+	var label = (zi18n.getLang() === 'zh' && GEO_ISO_ZH[iso]) ? GEO_ISO_ZH[iso] : iso;
+	return flag + ' ' + label;
+}
+
+function formatGeoFlag(raw, cc) {
+	if (raw == null) return '';
+	var s = String(raw).trim();
+	if (!s) return '';
+	if (GEO_FLAG_PREFIX_RE.test(s)) return s;
+	if (GEO_PRIVATE_RE.test(s)) return s;
+	var tokens = parseGeoTokens(s);
+	if (!tokens.length) return s;
+
+	var explicitIso = '';
+	if (cc != null) {
+		var cs = String(cc).trim().toUpperCase();
+		if (cs === 'UK') cs = 'GB';
+		if (/^[A-Z]{2}$/.test(cs) && !GEO_INVALID_CC[cs]) explicitIso = cs;
+		else if (GEO_NAME_TO_ISO[cs.toLowerCase()]) explicitIso = GEO_NAME_TO_ISO[cs.toLowerCase()];
+	}
+
+	var t0 = resolveGeoToken(tokens[0]);
+	var iso = explicitIso || (t0 ? t0.iso : '');
+
+	if (t0 && t0.isCountry && t0.iso === 'CN' && tokens.length > 1) {
+		var t1 = resolveGeoToken(tokens[1]);
+		if (t1 && (t1.iso === 'HK' || t1.iso === 'TW' || t1.iso === 'MO')) {
+			tokens.shift();
+			iso = t1.iso;
+			t0 = t1;
+		}
+	}
+
+	if (!iso) return s;
+	var flag = ccToFlag(iso);
+	if (!flag) return s;
+
+	if (t0 && t0.isCountry && t0.iso === iso && tokens.length > 1) {
+		tokens.shift();
+	}
+	return flag + ' ' + tokens.join(' · ');
+}
+
 return baseclass.extend({
+	ccToFlag: ccToFlag,
+	formatCountryFlag: formatCountryFlag,
+	formatGeoFlag: formatGeoFlag,
+
 	create: function(ov) {
 		var inst = Object.create(this);
 		Object.assign(inst, {
@@ -2045,9 +2205,10 @@ return baseclass.extend({
 			return [f.src_ip || '', f.src_port || 0, f.dev_name || '', f.ingress || '', f.ingress_tag || '', f.dst_ip || '', f.dst_port || 0, f.dst_geo || '', f.domain || '', f.network || '', f.app || '', f.app_class || f.class || '', rk, f.bytes || 0, f.dn || 0, f.up || 0, dnBps, upBps].join('~');
 		}).join('|');
 
+		var self = this;
 		var patched = safeHtmlPatch(box, '_lfSig', lfSig, function() {
 			return '<div class="zora-lf-list">' + flows.map(function(f, idx) {
-				var devLabel = stripEmoji(f.dev_name) || f.src_ip || '-', dom = f.domain || '', dstAddr = (f.dst_ip || '-') + (f.dst_port ? (':' + f.dst_port) : ''), dstGeo = String(f.dst_geo || '').trim();
+				var devLabel = stripEmoji(f.dev_name) || f.src_ip || '-', dom = f.domain || '', dstAddr = (f.dst_ip || '-') + (f.dst_port ? (':' + f.dst_port) : ''), dstGeo = self.formatGeoFlag(f.dst_geo, f.dst_cc || f.cc);
 				var upBps = Number(f.up_bps) || 0, dnBps = Number(f.dn_bps) || 0, liveBps = upBps + dnBps;
 				var routeColor = f.is_final ? 'var(--warn)' : (f.is_direct ? 'var(--direct-down)' : 'var(--proxy-down)');
 				var routeText = f.is_final ? 'Final' : (f.is_direct ? (en ? 'Direct' : '直连') : ([stripEmoji(f.outbound), stripEmoji(f.node)].filter(Boolean).join(' · ') || (en ? 'Proxy' : '代理')));
@@ -2082,7 +2243,6 @@ return baseclass.extend({
 		});
 		if (!patched) return;
 
-		var self = this;
 		box.querySelectorAll('[data-lf-classify]').forEach(function(btn) {
 			btn.addEventListener('click', function() { var f = flows[Number(btn.getAttribute('data-lf-classify'))]; if (f) self.openClassifyModal(f, f.app ? { currentApp: f.app } : null); });
 		});
@@ -2356,7 +2516,8 @@ return baseclass.extend({
 		clearT(); this._dnsLiveIntervalMs = wantMs;
 		this._dnsLiveTimer = setInterval(function() {
 			if (!document.getElementById('zora-dr-body')) { clearT(); return; }
-			if (!document.hidden && !self.dnsFrozen && self.ov && self.ov.isWidgetVisible('dns_radar')) self.refreshDnsRadar(true);
+			var ov = self.ov;
+			if (!document.hidden && !self.dnsFrozen && ov && ov.surface === 'dashboard' && !ov.livePaused && ov.isWidgetVisible('dns_radar')) self.refreshDnsRadar(true);
 		}, wantMs);
 	},
 
@@ -2520,7 +2681,7 @@ return baseclass.extend({
 				bodyHtml = !samples.length
 					? emptyBox(esc(d.dns_learn_active ? (en ? 'No passive DNS samples yet (waiting for domestic CDN lookups)' : '暂无被动 DNS 学习样本（等待国内 CDN 解析）') : (d.dns_learn_reason || (en ? 'Passive DNS learning disabled' : '被动 DNS 学习未启用'))))
 					: '<div class="zora-dr-list">' + samples.map(function(s) {
-						var appLabel = stripEmoji(s.app) || s.app || '', host = String(s.host || '').trim(), geo = String(s.geo || '').trim();
+						var appLabel = stripEmoji(s.app) || s.app || '', host = String(s.host || '').trim(), geo = self2.formatGeoFlag(s.geo, s.cc);
 						return '<div class="zora-dr-row"><span class="mono zora-dr-host" title="' + esc(host) + '">' + esc(host || '-') + '</span><span class="zora-lf-arrow">' + SVG_ARROW_RIGHT + '</span><span class="mono zora-dr-ip"' + (geo ? (' title="' + esc((s.ip || '-') + ' · ' + geo) + '"') : '') + '>' + esc(s.ip || '-') + '</span>' +
 							(geo ? '<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;min-width:0;" title="' + esc(geo) + '">' + esc(geo) + '</span>' : '') +
 							(appLabel ? '<span style="font-size:11px;font-weight:600;color:var(--accent);white-space:nowrap;flex-shrink:0;">' + esc(appLabel) + '</span>' : '') +
