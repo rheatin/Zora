@@ -3829,16 +3829,16 @@ return baseclass.extend({
 							'</div>' +
 							'<div class="zora-divider"></div>' +
 							'<div>' +
-								'<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
-									'<div class="zora-field-label" style="margin:0;">' + esc(L('全局推送事件', 'Global Alert Events')) + '</div>' +
-									'<button type="button" class="btn-tactile is-primary" id="zora-nt-events-save">' + esc(L('保存事件开关', 'Save Events')) + '</button>' +
-								'</div>' +
+								'<div class="zora-field-label" style="margin:0;">' + esc(L('全局推送事件', 'Global Alert Events')) + '</div>' +
 								'<p class="zora-muted-note" style="margin:2px 0 8px;">' + esc(L('全局开关决定哪些事件允许推送；每个渠道可再用「分流」缩小范围。', 'Global switches gate events; use Route on each channel to narrow further.')) + '</p>' +
 								'<div class="zora-day-pills zora-toggle-group" id="zora-nt-events">' +
 									evNames.map(function(ev) {
 										var on = evMap[ev] !== false;
 										return '<button type="button" class="micro-pill zora-toggle-chip' + (on ? ' is-on' : '') + '" data-nt-ev="' + esc(ev) + '" aria-pressed="' + (on ? 'true' : 'false') + '"><span class="zora-toggle-box" aria-hidden="true">' + TOGGLE_CHECK_SVG + '</span><span>' + esc(notifyEventLabels[ev] || ev) + '</span></button>';
 									}).join('') +
+								'</div>' +
+								'<div class="zora-btn-row" style="margin-top:10px;">' +
+									'<button type="button" class="btn-tactile is-primary" id="zora-nt-events-save">' + esc(L('保存事件开关', 'Save Events')) + '</button>' +
 								'</div>' +
 							'</div>' +
 						'</div>' +

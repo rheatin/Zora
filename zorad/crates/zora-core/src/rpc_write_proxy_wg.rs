@@ -854,6 +854,21 @@ impl ZoraDispatcher {
                     let dequeued = self
                         .remove_autodirect_priority_entry(&target)
                         .unwrap_or(false);
+                    let fpath = self.state_path("final_seen.json");
+                    if fpath.exists() {
+                        let mut fw = read_json_object_fresh(&fpath);
+                        let mut changed = false;
+                        if let Some(pend) = fw.get_mut("pending").and_then(Value::as_object_mut) {
+                            changed |= pend.remove(&target).is_some();
+                        }
+                        if let Some(seen) = fw.get_mut("seen").and_then(Value::as_object_mut) {
+                            changed |= seen.remove(&target).is_some();
+                        }
+                        if changed {
+                            let _ = write_json_atomic(&fpath, &Value::Object(fw), 0o644);
+                            self.invalidate_path(&fpath);
+                        }
+                    }
                     append_evlog(
                         &self.cfg.tmp_dir,
                         "info",
