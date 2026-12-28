@@ -2837,7 +2837,7 @@ check('P6.25 Apps custom date calendar + AutoDirect manual policy group route_to
 	assert.ok(overviewSrc.includes('id\': \'zora-apps-cal-btn') && overviewSrc.includes('_openAppsCalPopover') && overviewSrc.includes('zui.mountRangeCalendar') && overviewSrc.includes('avail_days'), 'Apps card must mount custom date calendar with avail_days');
 	assert.ok(overviewSrc.includes("zrpc.callAppStats('custom', res.startDate, res.endDate)"), 'Apps calendar Apply must query custom start/end');
 	assert.ok(widgetsSrc.includes("callAutoDirectAct('route_to', domName, grp)") && widgetsSrc.includes('zora-ad-route-pop') && widgetsSrc.includes("Array.isArray(d.groups)"), 'AutoDirect row must open dynamic policy group routing menu');
-	assert.ok(css.includes('.zora-ad-route-pop') && css.includes('.zora-apps-cal-btn'), 'CSS styles for route menu and apps calendar missing');
+	assert.ok(css.includes('.zora-ad-route-pop') && /zora-ad-route-item\s*\{[^}]*flex-shrink:\s*0[^}]*min-height:\s*32px/.test(css) && css.includes('.zora-apps-cal-btn'), 'CSS styles for route menu (non-shrinking 32px items) and apps calendar missing');
 });
 
 // ============================================================================
