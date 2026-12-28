@@ -2075,7 +2075,7 @@ check('P6.16 Topology drawer triggers: no floating popover, Proxy Egress / Direc
 	assert.ok(proxySrc.includes("if (k === 'egress' && !keyStr) {") && proxySrc.includes("if (k === 'direct' && !keyStr) {"), 'overview branches missing in openRegionDrawer');
 	assert.ok(proxySrc.includes("d.titleEl.textContent = en ? 'Proxy Egress' : '代理出口总览'") && proxySrc.includes("d.titleEl.textContent = en ? 'Direct Egress' : '直连出口总览'"), 'overview drawer titles missing');
 	assert.ok(proxySrc.includes("d.bodyEl.innerHTML = buildEgressDrawerOverviewHtml(model, en);") && proxySrc.includes("d.bodyEl.innerHTML = buildDirectDrawerOverviewHtml(model, en);"), 'overview drawer bodies must use builders');
-	assert.ok(proxySrc.includes("d.bodyEl.querySelectorAll('[data-pm-drill-kind]').forEach(function(btn) {") && proxySrc.includes("self.openRegionDrawer(btn.getAttribute('data-pm-drill-kind'), btn.getAttribute('data-pm-drill-key') || '');"), 'overview item drill binds missing');
+	assert.ok(proxySrc.includes("d.bodyEl.querySelectorAll('[data-pm-drill-kind]').forEach(function(btn) {") && proxySrc.includes("self.openRegionDrawer(btn.getAttribute('data-pm-drill-kind'), btn.getAttribute('data-pm-drill-key') || '', { kind: k, key: '' });"), 'overview item drill binds missing');
 	assert.ok(proxySrc.includes('this.selected = { kind: k, key: keyStr }; this.render();'), 'drill must select + highlight item on map');
 	assert.ok(proxySrc.includes("if (k === 'egress') {") && proxySrc.includes("} else if (k === 'direct') {"), 'specific egress/direct detail branches must remain');
 	// 5) Strip pill hover/focus has zero transform/border/height jitter.
@@ -2137,6 +2137,29 @@ check('P6.18 Overview row-level icon buttons: shared .zora-act-ico, flows/domain
 	// Preserve Curfew text buttons and AutoDirect row text actions (not part of icon conversion).
 	assert.ok(widgetsSrc.includes('zora-gc-perm-btn') && widgetsSrc.includes('zora-gc-rel-btn') && widgetsSrc.includes('zora-gc-sched-btn'), 'Curfew row text buttons must remain');
 	assert.ok(widgetsSrc.includes("(en ? 'Queue Test' : '加入测速')") && widgetsSrc.includes("(en ? 'Unqueue' : '移出测速')") && widgetsSrc.includes("(en ? 'Keep Proxy' : '保持代理')"), 'AutoDirect row text buttons must remain');
+});
+
+check('P6.20 Topology drawer back button: overview parent tracking, fallback inference, highlight clear, light/dark styles', () => {
+	const proxySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const pmod = createLuciSandbox().load('zora.proxy_map', ['inferRegionDrawerParent']);
+	const inf = pmod.locals.inferRegionDrawerParent;
+	assert.equal(typeof inf, 'function', 'inferRegionDrawerParent must be exported for testing');
+	assert.equal(JSON.stringify(inf('egress', 'HK')), JSON.stringify({ kind: 'egress', key: '' }), 'egress region detail must fall back to egress overview');
+	assert.equal(JSON.stringify(inf('direct', 'CN')), JSON.stringify({ kind: 'direct', key: '' }), 'direct region detail must fall back to direct overview');
+	assert.equal(JSON.stringify(inf('ingress', 'proxy')), JSON.stringify({ kind: 'egress', key: '' }), 'Lucky/ingress proxy detail should fall back to egress overview');
+	assert.equal(JSON.stringify(inf('ingress', 'wg')), JSON.stringify({ kind: 'egress', key: '' }), 'WireGuard detail should fall back to egress overview');
+	assert.equal(inf('attack', 'US'), null, 'attack/blocked drawer must not show a back button');
+	assert.equal(inf('ingress', 'attack'), null, 'blocked ingress must not show a back button');
+	assert.equal(inf('egress', ''), null, 'egress overview itself must not show a back button');
+	assert.ok(proxySrc.includes("id: 'zora-pmd-back'") && proxySrc.includes("'class': 'zora-pmd-back'") && proxySrc.includes('hidden: true'), 'back button missing from drawer header');
+	assert.ok(proxySrc.includes("'aria-label': en ? 'Back to overview' : '返回总览'") && proxySrc.includes("btn.setAttribute('aria-label', al)"), 'back button aria-label missing');
+	assert.ok(proxySrc.includes("self.openRegionDrawer(btn.getAttribute('data-pm-drill-kind'), btn.getAttribute('data-pm-drill-key') || '', { kind: k, key: '' });") && proxySrc.includes("this._pmDrawerParent = explicitParent || inferRegionDrawerParent(k, keyStr);"), 'overview parent tracking missing');
+	assert.ok(proxySrc.includes("self.openRegionDrawer(parent.kind, parent.key || '')") && proxySrc.includes("this._pmDrawerParent = null;"), 'back navigation/highlight clear missing');
+	assert.ok(/\.zora-pmd-back\s*\{[^}]*border-radius:\s*999px[^}]*font-weight:\s*var\(--fw-semibold\)/.test(css), 'back button base CSS missing');
+	assert.ok(/\.zora-pmd-back\[hidden\]\s*\{[^}]*display:\s*none\s*!important/.test(css), 'back hidden CSS missing');
+	assert.ok(/\.zora-pmd-back:hover\s*\{[^}]*var\(--accent-soft\)/.test(css) && /\.zora-pmd-back:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\)/.test(css), 'back hover/focus styles missing');
+	assert.ok(/html\[data-zora-mode="dark"\]\s+\.zora-pmd-back/.test(css), 'back dark theme override missing');
 });
 
 // ============================================================================

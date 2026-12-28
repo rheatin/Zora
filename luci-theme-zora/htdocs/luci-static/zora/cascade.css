@@ -2671,6 +2671,17 @@ button.zora-pm-pill:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0
 .zora-pm-drill-name { font-size: var(--fs-sm); font-weight: 500; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .zora-pm-drill-meta { font-size: var(--fs-xs); color: var(--ink-muted); line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .zora-pm-drill-arrow { margin-left: auto; color: var(--ink-muted); font-size: 16px; line-height: 1; flex-shrink: 0; }
+.zora-pmd-back { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 26px; padding: 0 9px; border-radius: 999px; border: 1px solid var(--border-subtle); background: var(--surface-recessed); color: var(--ink-secondary); font-size: var(--fs-xs); font-weight: var(--fw-semibold); line-height: 1; white-space: nowrap; flex-shrink: 0; cursor: pointer; transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 120ms var(--ease-spring); }
+.zora-pmd-back[hidden] { display: none !important; }
+@media (hover: hover) and (pointer: fine) {
+	.zora-pmd-back:hover { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 36%, transparent); color: var(--accent); }
+}
+.zora-pmd-back:active { transform: scale(0.96); transition-duration: 90ms; }
+.zora-pmd-back:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+html[data-zora-mode="dark"] .zora-pmd-back, html[data-darkmode="true"] .zora-pmd-back { background: var(--surface-well); border-color: rgba(255, 255, 255, 0.065); color: var(--ink-secondary); }
+@media (hover: hover) and (pointer: fine) {
+	html[data-zora-mode="dark"] .zora-pmd-back:hover, html[data-darkmode="true"] .zora-pmd-back:hover { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 44%, transparent); color: var(--accent); }
+}
 /* Proxy Map Detail Drawer (#zora-proxymap-drawer) */
 .zora-pm-drawer-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
 .zora-pm-drawer-kpi { padding: 8px 10px; border-radius: 12px; background: var(--surface-recessed); border: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-base); }
