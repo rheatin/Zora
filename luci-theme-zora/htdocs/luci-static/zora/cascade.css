@@ -3606,3 +3606,10 @@ html[data-zora-mode="dark"][data-zora-wallpaper="bing"] .zora-login-aurora, html
 	.zora-skel-av, .zora-skel-line, .zora-skel-pill, .zora-skel-box, .zora-login-card, .zora-login-dot, .zora-wp-tick.is-pending, .zora-anchor-flash { animation: none !important; }
 	.zora-login-submit, .zora-login-arrow { transition: none !important; }
 }
+
+/* 10. Inline SVG Country Flags & Geo Labels */
+.zora-geo-wrap { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; vertical-align: middle; }
+.zora-geo-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-flag-svg { display: inline-block; width: 15px; height: 11px; flex: 0 0 auto; border-radius: 2px; box-shadow: 0 0 0 0.5px rgba(128, 128, 128, .32); overflow: hidden; }
+:where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-flag-svg { box-shadow: 0 0 0 0.5px rgba(255, 255, 255, .20); }
+.zora-flag-code { display: inline-flex; align-items: center; justify-content: center; height: 13px; padding: 0 3px; border-radius: 2px; font-size: 9px; font-weight: 700; line-height: 1; letter-spacing: .02em; font-family: var(--font-mono, ui-monospace, monospace); background: var(--zora-chip-bg, rgba(128, 128, 128, .16)); color: var(--zora-text-2, var(--ink-secondary, inherit)); flex: 0 0 auto; }

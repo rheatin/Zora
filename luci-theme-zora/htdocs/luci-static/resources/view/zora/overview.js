@@ -35,6 +35,17 @@ function fmtCountryFlag(cc) {
 	var c = (cc != null) ? String(cc).trim() : '';
 	return (zwidgets && typeof zwidgets.formatCountryFlag === 'function') ? zwidgets.formatCountryFlag(c) : c;
 }
+function fmtGeoHtml(raw, cc) {
+	var s = (raw != null) ? String(raw).trim() : '';
+	var c = (cc != null) ? String(cc).trim() : '';
+	if (zwidgets && typeof zwidgets.formatGeoHtml === 'function') return zwidgets.formatGeoHtml(s, c);
+	return esc(fmtGeoFlag(s, c));
+}
+function fmtCountryHtml(cc) {
+	var c = (cc != null) ? String(cc).trim() : '';
+	if (zwidgets && typeof zwidgets.formatCountryHtml === 'function') return zwidgets.formatCountryHtml(c);
+	return esc(fmtCountryFlag(c));
+}
 function readSlowPollSec() {
 	var s = (zrpc && typeof zrpc.getSlowPollIntervalSec === 'function') ? Number(zrpc.getSlowPollIntervalSec()) : 10;
 	return (s === 10 || s === 15 || s === 30) ? s : 10;
@@ -2007,7 +2018,10 @@ return view.extend({
 			var locRaw = (gw.wan_loc && typeof gw.wan_loc === 'object') ? ([gw.wan_loc.province, gw.wan_loc.city].filter(function(x) { return x && x !== '0'; }).join('') || gw.wan_loc.cc || '') : (gw.wan_loc ? String(gw.wan_loc) : '');
 			var locCc = (gw.wan_loc && typeof gw.wan_loc === 'object' && gw.wan_loc.cc) ? String(gw.wan_loc.cc) : '';
 			var locTxt = (locRaw || locCc) ? fmtGeoFlag(locRaw, locCc) : '';
-			var ispTxt = [locTxt, gw.wan_isp || (gw.wan_loc && typeof gw.wan_loc === 'object' ? gw.wan_loc.isp : '')].filter(Boolean).join(' · ');
+			var locHtml = (locRaw || locCc) ? fmtGeoHtml(locRaw, locCc) : '';
+			var ispOnly = gw.wan_isp || (gw.wan_loc && typeof gw.wan_loc === 'object' ? gw.wan_loc.isp : '');
+			var ispTxt = [locTxt, ispOnly].filter(Boolean).join(' · ');
+			var ispHtml = [locHtml, ispOnly ? esc(ispOnly) : ''].filter(Boolean).join(' · ');
 			var cnMs = (gw.wan_latency && gw.wan_latency.cn_ms != null) ? gw.wan_latency.cn_ms : gw.wan_latency_ms, hasPing = (cnMs != null && isFinite(Number(cnMs)));
 			var wanMeta = [ispTxt, hasPing ? (Math.round(Number(cnMs)) + 'ms') : ''].filter(Boolean).join(' · '), lanIp = gw.lan_ip || window.location.hostname || '--';
 
@@ -2091,7 +2105,7 @@ return view.extend({
 					ctVal: specsEl.querySelector('#zora-gw-ct-val'), ctSub: qG('ct-sub'), ctFill: qG('ct-fill'),
 					upVal: specsEl.querySelector('#zora-gw-uptime'), upSub: qG('up-sub'), devFill: qG('dev-fill'),
 					wanDot: qG('wan-dot'), wanLbl: qG('wan-lbl'), wanIpSlot: qG('wan-ip-slot'), wanIpSig: null,
-					wanMeta: qG('wan-meta'), wanIsp: qG('wan-isp'), wanSep: qG('wan-sep'), wanPing: specsEl.querySelector('#zora-gw-ping'),
+					wanMeta: qG('wan-meta'), wanIsp: qG('wan-isp'), wanIspSig: null, wanSep: qG('wan-sep'), wanPing: specsEl.querySelector('#zora-gw-ping'),
 					lanLbl: qG('lan-lbl'), lanIpSlot: qG('lan-ip-slot'), lanIpSig: null, svcDots: specsEl.querySelector('#zora-orb-svc-dots'), svcHtmlSig: null,
 					natDot: qG('nat-dot'), natStatus: qG('nat-status'), natHtmlSig: null, stunBtn: qG('stun-btn'),
 					dnsDot: qG('dns-dot'), dnsStatus: qG('dns-status'), dnsHtmlSig: null
@@ -2129,7 +2143,9 @@ return view.extend({
 					: '<span class="orb-net-empty">--</span>';
 			}
 			if (wanMeta) {
-				setStyleIf(gr.wanMeta, 'display', ''); setTitleIf(gr.wanMeta, wanMeta); setTextIf(gr.wanIsp, ispTxt); setStyleIf(gr.wanSep, 'display', (ispTxt && hasPing) ? '' : 'none');
+				setStyleIf(gr.wanMeta, 'display', ''); setTitleIf(gr.wanMeta, wanMeta);
+				if (gr.wanIspSig !== ispHtml) { gr.wanIspSig = ispHtml; gr.wanIsp.innerHTML = ispHtml; }
+				setStyleIf(gr.wanSep, 'display', (ispTxt && hasPing) ? '' : 'none');
 				if (hasPing) { setStyleIf(gr.wanPing, 'display', ''); tweenNum(this._tweens, 'gw-ping', gr.wanPing, Number(cnMs), function(v) { return Math.round(v) + 'ms'; }, 240); }
 				else { cancelTween(this._tweens, 'gw-ping'); setStyleIf(gr.wanPing, 'display', 'none'); }
 			} else { cancelTween(this._tweens, 'gw-ping'); setStyleIf(gr.wanMeta, 'display', 'none'); }
@@ -2588,8 +2604,8 @@ return view.extend({
 			var maxCc = Math.max(1, countries.reduce(function(m, c) { return Math.max(m, Number(c.count || 0)); }, 0));
 			var ccHtml = countries.length ? hRow('zora-ir-cc-list', countries.map(function(c) {
 				var pct = Math.max(6, Math.round((Number(c.count || 0) * 100) / maxCc));
-				var ccLbl = c.cc ? fmtCountryFlag(c.cc) : '--';
-				return '<div class="zora-ir-cc-row">' + hBadge(ccLbl, 'zora-ir-cc-code') + '<div class="zora-app-track" style="flex:1;"><div class="zora-app-fill" style="width:' + pct + '%;background:var(--danger)"></div></div><span class="mono tabular zora-muted-note">' + Number(c.count || 0) + '</span></div>';
+				var ccLblHtml = c.cc ? fmtCountryHtml(c.cc) : '--';
+				return '<div class="zora-ir-cc-row">' + hEl('span', { 'class': 'badge-pill zora-ir-cc-code' }, ccLblHtml) + '<div class="zora-app-track" style="flex:1;"><div class="zora-app-fill" style="width:' + pct + '%;background:var(--danger)"></div></div><span class="mono tabular zora-muted-note">' + Number(c.count || 0) + '</span></div>';
 			})) : '<div class="zora-muted-note">' + Ltxt('近 24h 暂无公网失败登录来源地区记录', 'No failed WAN login sources in last 24h') + '</div>';
 			var nowSec = Math.floor(Date.now() / 1000);
 			var blocksHtml = shownBlocks.length ? hRow('zora-audit-list', shownBlocks.map(function(b) {
@@ -2600,12 +2616,13 @@ return view.extend({
 					expHint = Ltxt('剩余 ' + leftTxt + ' (至 ' + fmtTime(expTs) + ')', leftTxt + ' left (until ' + fmtTime(expTs) + ')');
 				}
 				var bGeo = b.geo ? fmtGeoFlag(b.geo, b.cc || '') : '';
-				var bCcLbl = b.cc ? fmtCountryFlag(b.cc) : (bGeo || '--');
+				var bGeoHtml = b.geo ? fmtGeoHtml(b.geo, b.cc || '') : '';
+				var bCcHtml = b.cc ? fmtCountryHtml(b.cc) : (bGeoHtml || '--');
 				var blockTip = [ipStr, bGeo || (b.cc ? fmtCountryFlag(b.cc) : ''), b.user || '', b.note || '', sourceLabel, expHint].filter(Boolean).join(' · ');
 				return hRow('zora-audit-row', [
-					hBadge(bCcLbl, 'zora-ir-cc-badge'),
+					hEl('span', { 'class': 'badge-pill zora-ir-cc-badge' }, bCcHtml),
 					'<span class="mono zora-audit-ip" title="' + esc(blockTip) + '">' + esc(ipStr || '-') + '</span>',
-					(bGeo && b.cc) ? ('<span class="zora-muted-note zora-audit-geo" title="' + esc(bGeo) + '">' + esc(bGeo) + '</span>') : '',
+					(bGeoHtml && b.cc) ? ('<span class="zora-muted-note zora-audit-geo" title="' + esc(bGeo) + '">' + bGeoHtml + '</span>') : '',
 					'<span class="zora-audit-time mono">' + fmtTime(b.ts) + '</span>',
 					hBadge(sourceLabel, isAuto ? 'is-danger' : ''),
 					ipStr ? hBtn('btn-ghost is-danger-txt is-xs', Ltxt('解禁', 'Unblock'), { 'data-ev-unblock-ip': ipStr }) : ''
@@ -2618,11 +2635,12 @@ return view.extend({
 			tabHtml = '<div class="zora-ev-summary tabular"><span>' + Ltxt('近期成功 <strong class="is-ok">' + okCnt + '</strong> · 失败 <strong class="' + (failCnt > 0 ? 'is-danger' : '') + '">' + failCnt + '</strong>', '<strong class="is-ok">' + okCnt + '</strong> ok · <strong class="' + (failCnt > 0 ? 'is-danger' : '') + '">' + failCnt + '</strong> failed') + '</span></div>' +
 				hRow('zora-audit-list', logs.length ? logs.map(function(e) {
 					var eGeo = (e.geo || e.cc) ? fmtGeoFlag(e.geo || '', e.cc || '') : '';
+					var eGeoHtml = (e.geo || e.cc) ? fmtGeoHtml(e.geo || '', e.cc || '') : '';
 					var auditTip = [e.ip || '', eGeo, e.user || '', e.note || e.detail || e.msg || ''].filter(Boolean).join(' · ') || (e.kind || 'log');
 					return hRow('zora-audit-row', [
 						hBadge(e.kind || 'log', e.result === 'success' ? 'is-ok' : (e.result === 'failure' ? 'is-danger' : '')),
 						'<span class="mono zora-audit-ip" title="' + esc(auditTip) + '">' + esc(e.ip || e.user || '-') + '</span>',
-						eGeo ? ('<span class="zora-muted-note zora-audit-geo" title="' + esc(eGeo) + '">' + esc(eGeo) + '</span>') : '',
+						eGeoHtml ? ('<span class="zora-muted-note zora-audit-geo" title="' + esc(eGeo) + '">' + eGeoHtml + '</span>') : '',
 						'<span class="zora-audit-time mono">' + fmtTime(e.ts) + '</span>'
 					], { title: auditTip });
 				}) : '<div class="white-event-card"><div class="event-title">' + Ltxt('24h 安全防线平稳', '24h Security Nominal') + '</div><div class="event-sub" style="color:var(--ink-muted);opacity:1;">' + Ltxt('在线设备 ', 'Online ') + (d.devices_online || 0) + ' / ' + (d.devices_total || 0) + ' · ' + Ltxt('待审新设备 ', 'Pending ') + pending.length + '</div></div>') + moreLogsHtml;
@@ -2701,11 +2719,12 @@ return view.extend({
 				var fGeoRaw = (f.geo && String(f.geo).trim()) ? String(f.geo).trim() : '';
 				var fCc = (f.cc && String(f.cc).trim()) ? String(f.cc).trim() : '';
 				var fGeo = (fGeoRaw || fCc) ? fmtGeoFlag(fGeoRaw, fCc) : '';
+				var fGeoHtml = (fGeoRaw || fCc) ? fmtGeoHtml(fGeoRaw, fCc) : '';
 				var proto = String(f.proto || f.network || '').toUpperCase(), rowTitle = (proto ? proto + ' ' : '') + String(f.src || '') + ' → ' + dstLabel + (fDom ? (' (' + fDom + ')') : '') + (fGeo ? (' · ' + fGeo) : '');
 				return hRow('zora-audit-row', [
 					hBadge(dscpName, dscpCls(dscpName) + ' mono'),
 					'<span class="mono zora-qos-flow-target">' + esc(target) + '</span>',
-					fGeo ? ('<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;min-width:0;">' + esc(fGeo) + '</span>') : '',
+					fGeoHtml ? ('<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;min-width:0;">' + fGeoHtml + '</span>') : '',
 					'<span class="zora-qos-flow-bytes mono tabular">' + esc(fmtBytesCompact(f.bytes || 0)) + '</span>'
 				], { title: rowTitle });
 			})) : '<div class="zora-muted-note">' + Ltxt('当前无活跃高优标记流', 'No active DSCP-marked flows') + '</div>',
@@ -3979,6 +3998,11 @@ return view.extend({
 			var raw = String(ipGeos[ip] || '').trim();
 			return raw ? fmtGeoFlag(raw, '') : '';
 		};
+		var geoHtmlOf = function(ip) {
+			if (!ip || typeof ip !== 'string' || !Object.prototype.hasOwnProperty.call(ipGeos, ip)) return '';
+			var raw = String(ipGeos[ip] || '').trim();
+			return raw ? fmtGeoHtml(raw, '') : '';
+		};
 		var sortMode = (self._inspEpSort === 'bytes' || self._inspEpSort === 'time') ? self._inspEpSort : 'active';
 		var rateOf = function(x) { return (Number(x && x.up_bps) || 0) + (Number(x && x.dn_bps) || 0); };
 		var sorted = endpoints.slice().sort(function(a, b) {
@@ -4027,8 +4051,8 @@ return view.extend({
 				: ((pB > 0 && dB === 0) ? ('<span class="zora-ep-mode is-proxy"' + (outTip ? (' title="' + esc(outTip) + '"') : '') + '>' + esc(T('ep.proxy')) + '</span>')
 				: ((dB > 0 && pB > 0) ? ('<span class="zora-ep-mode is-mix"' + (outTip ? (' title="' + esc(outTip) + '"') : '') + '>' + esc(T('ep.mix')) + '</span>') : ''));
 			var mkIpChip = function(ip) {
-				var g = geoOf(ip);
-				var body = esc(ip) + (g ? ('<span class="zora-muted-note" style="margin-left:4px;font-family:var(--font-sans);font-size:inherit;">' + esc(g) + '</span>') : '');
+				var g = geoOf(ip), gHtml = geoHtmlOf(ip);
+				var body = esc(ip) + (gHtml ? ('<span class="zora-muted-note" style="margin-left:4px;font-family:var(--font-sans);font-size:inherit;">' + gHtml + '</span>') : '');
 				var tip = g ? (ip + ' · ' + g + ' (' + T('ep.copy') + ')') : T('ep.copy');
 				return hBtn('zora-ep-ip-chip mono', body, { 'data-ep-copy': ip, title: tip });
 			};
@@ -4079,10 +4103,11 @@ return view.extend({
 				? [epLiveHtml, modePill]
 				: [modePill, '<span class="zora-ep-bytes mono tabular"' + epTipAttr + '>' + esc(fmtBytes(ep.bytes || 0)) + '</span>']);
 			var primaryGeo = !isDomainHost(primary) ? (geoOf(primary) || geoOf(epKey)) : '';
+			var primaryGeoHtml = !isDomainHost(primary) ? (geoHtmlOf(primary) || geoHtmlOf(epKey)) : '';
 			return hRow('zora-ep-row', [
 				hRow('zora-ep-top', [
 					(ep.active || epHasLive) ? '<span class="zora-ep-live-dot" title="' + esc(T('ep.live')) + '"></span>' : '',
-					'<div class="zora-ep-target-wrap"><span class="zora-ep-target mono" title="' + esc(primary + (primaryGeo ? (' · ' + primaryGeo) : '')) + '">' + esc(primary) + '</span>' + (primaryGeo ? ('<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:140px;" title="' + esc(primaryGeo) + '">' + esc(primaryGeo) + '</span>') : '') + hBtn('zora-ep-copy-inline', SVG_COPY, { 'data-ep-copy': copyTarget, title: T('ep.copy'), 'aria-label': T('ep.copy') }) + '</div>',
+					'<div class="zora-ep-target-wrap"><span class="zora-ep-target mono" title="' + esc(primary + (primaryGeo ? (' · ' + primaryGeo) : '')) + '">' + esc(primary) + '</span>' + (primaryGeoHtml ? ('<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:140px;" title="' + esc(primaryGeo) + '">' + primaryGeoHtml + '</span>') : '') + hBtn('zora-ep-copy-inline', SVG_COPY, { 'data-ep-copy': copyTarget, title: T('ep.copy'), 'aria-label': T('ep.copy') }) + '</div>',
 					epTopRightHtml
 				]),
 				hRow('zora-ep-bot', [hRow('zora-ep-meta-wrap', [ipsHtml, epSubHtml]), actsHtml])
@@ -4091,8 +4116,8 @@ return view.extend({
 
 		var mkRefGrp = function(lblKey, arr, withGeo) {
 			return arr.length ? hRow('zora-ep-ref-grp', ['<div class="zora-ep-ref-lbl">' + esc(T(lblKey)) + '</div>', hRow('zora-ep-ref-chips', arr.map(function(s) {
-				var g = withGeo ? geoOf(s) : '';
-				var body = esc(s) + (g ? ('<span class="zora-muted-note" style="margin-left:4px;font-family:var(--font-sans);font-size:inherit;">' + esc(g) + '</span>') : '');
+				var g = withGeo ? geoOf(s) : '', gHtml = withGeo ? geoHtmlOf(s) : '';
+				var body = esc(s) + (gHtml ? ('<span class="zora-muted-note" style="margin-left:4px;font-family:var(--font-sans);font-size:inherit;">' + gHtml + '</span>') : '');
 				var tip = g ? (s + ' · ' + g + ' (' + T('ep.copy') + ')') : T('ep.copy');
 				return hBtn('zora-ep-ref-chip mono', body, { 'data-ep-copy': s, title: tip });
 			}))]) : '';
@@ -4242,6 +4267,7 @@ return view.extend({
 				var rawGeo = String(f.dst_geo || f.geo || '').trim();
 				var rawCc = String(f.dst_cc || f.cc || '').trim();
 				var dstGeo = (rawGeo || rawCc) ? fmtGeoFlag(rawGeo, rawCc) : '';
+				var dstGeoHtml = (rawGeo || rawCc) ? fmtGeoHtml(rawGeo, rawCc) : '';
 				var target = domName || dstAddr;
 				var targetTip = ((domName && dstIp) ? (domName + ' (' + dstAddr + ')') : target) + (dstGeo ? (' · ' + dstGeo) : '');
 				var proto = String(f.network || 'tcp').toUpperCase();
@@ -4256,10 +4282,10 @@ return view.extend({
 				if (domName) {
 					var ipSubParts = [];
 					if (dstIp) ipSubParts.push(hBtn('zora-df-ip-copy mono tabular', esc(dstAddr), { 'data-df-copy': dstAddr, title: Ltxt('点击复制 ', 'Click to copy ') + dstAddr }));
-					if (dstGeo) ipSubParts.push('<span class="zora-df-geo" title="' + esc(dstGeo) + '">' + esc(dstGeo) + '</span>');
+					if (dstGeoHtml) ipSubParts.push('<span class="zora-df-geo" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span>');
 					if (ipSubParts.length) ipSubHtml = '<div class="zora-df-ip-sub">' + ipSubParts.join('<span class="zora-df-sep">·</span>') + '</div>';
-				} else if (dstGeo) {
-					ipSubHtml = '<div class="zora-df-ip-sub"><span class="zora-df-geo" title="' + esc(dstGeo) + '">' + esc(dstGeo) + '</span></div>';
+				} else if (dstGeoHtml) {
+					ipSubHtml = '<div class="zora-df-ip-sub"><span class="zora-df-geo" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span></div>';
 				}
 				var subParts = [
 					'<span class="mono">' + esc(proto) + '</span>',

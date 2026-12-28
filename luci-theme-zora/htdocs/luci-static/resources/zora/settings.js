@@ -442,18 +442,25 @@ function normalizeSection(raw) {
 }
 function cleanGeo(raw) {
 	if (!raw) return '';
-	var s = String(raw).trim(), parts = s.indexOf('|') !== -1 ? s.split('|') : s.split(/\s+/), out = [];
+	var s = String(raw).trim();
+	var sep = s.indexOf('|') !== -1 ? '|' : (s.indexOf('·') !== -1 ? '·' : '');
+	var parts = sep ? s.split(sep) : s.split(/\s+/), out = [];
 	for (var i = 0; i < parts.length; i++) {
 		var t = parts[i].trim();
 		if (!t || t === '0' || t === '0.0' || t.toLowerCase() === 'null' || (out.length && out[out.length - 1] === t)) continue;
 		out.push(t);
 	}
-	return out.slice(0, 3).join(' ');
+	return out.slice(0, 3).join(sep === '·' ? ' · ' : ' ');
 }
 function formatGeoText(raw, cc) {
 	var cleaned = cleanGeo(raw);
 	if (!cleaned) return '';
 	return (zwidgets && typeof zwidgets.formatGeoFlag === 'function') ? zwidgets.formatGeoFlag(cleaned, cc) : cleaned;
+}
+function formatGeoHtml(raw, cc) {
+	var cleaned = cleanGeo(raw);
+	if (!cleaned) return '';
+	return (zwidgets && typeof zwidgets.formatGeoHtml === 'function') ? zwidgets.formatGeoHtml(cleaned, cc) : esc(formatGeoText(cleaned, cc));
 }
 function getSlowPollSec() {
 	if (typeof zrpc.getSlowPollIntervalSec === 'function') return zrpc.getSlowPollIntervalSec();
@@ -1354,14 +1361,14 @@ return baseclass.extend({
 		if (!list.length) return emptyBox(L('暂无匹配的封禁 IP', 'No matching blocked IPs'));
 		var nowSec = Math.floor(Date.now() / 1000);
 		return list.map(function(r) {
-			var srcTxt = zrpc.stripEmoji(r.feed_name || r.source || 'manual') || 'manual', geoTxt = formatGeoText(r.geo, r.cc || r.country_code);
+			var srcTxt = zrpc.stripEmoji(r.feed_name || r.source || 'manual') || 'manual', geoHtml = formatGeoHtml(r.geo, r.cc || r.country_code);
 			var noteTxt = String(zrpc.stripEmoji(r.note) || '').trim();
 			if (noteTxt && (String(r.source || '').toLowerCase() === 'auto' || srcTxt.toLowerCase() === 'auto')) noteTxt = noteTxt.replace(/^auto\s*:\s*/i, '').trim();
 			var expTs = Number(r.expires || 0);
 			var expBadge = (expTs > nowSec) ? dom.badge(fmtRemaining(expTs, nowSec), 'mono tabular', { title: L('到期时间: ', 'Expires: ') + fmtTime(expTs) }) : '';
 			return '<div class="zora-compact-row"><div class="zora-compact-main" style="flex-direction:column;align-items:flex-start;gap:3px;">' +
 				'<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;max-width:100%;"><span class="mono" style="font-weight:600;">' + esc(r.ip) + '</span>' +
-				dom.badge(srcTxt) + expBadge + (geoTxt ? '<span class="zora-muted-note">' + esc(geoTxt) + '</span>' : '') + '</div>' +
+				dom.badge(srcTxt) + expBadge + (geoHtml ? '<span class="zora-muted-note">' + geoHtml + '</span>' : '') + '</div>' +
 				(noteTxt ? '<div class="zora-muted-note" style="font-size:11.5px;line-height:1.35;">' + esc(noteTxt) + '</div>' : '') +
 				'</div><div class="zora-compact-actions">' + (r.drop_packets ? '<span class="mono zora-muted-note">' + r.drop_packets + ' pkts</span>' : '') +
 				actBtn(L('解封', 'Unblock'), 'btn-ghost is-danger-txt', { 'data-del-ip': r.ip }) + '</div></div>';
@@ -2407,8 +2414,8 @@ return baseclass.extend({
 								var hsTxt = hsTs > 0 ? (L('握手 ', 'Handshake ') + formatAgo(hsTs)) : L('从未握手', 'Never connected');
 								var liveItems = ['<span class="zora-wg-live-item">' + esc(hsTxt) + '</span>'];
 								if (p.endpoint) {
-									var epGeo = String(p.endpoint_geo || '').trim();
-									liveItems.push('<span class="zora-wg-live-item" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;"><span class="zora-mono-token mono">' + esc(p.endpoint) + '</span>' + (epGeo ? ('<span class="zora-muted-note">' + esc(epGeo) + '</span>') : '') + '</span>');
+									var epGeoHtml = formatGeoHtml(p.endpoint_geo, p.endpoint_cc || p.cc || p.country_code);
+									liveItems.push('<span class="zora-wg-live-item" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;"><span class="zora-mono-token mono">' + esc(p.endpoint) + '</span>' + (epGeoHtml ? ('<span class="zora-muted-note">' + epGeoHtml + '</span>') : '') + '</span>');
 								}
 								if (rxB > 0 || txB > 0) liveItems.push('<span class="zora-wg-live-item zora-mono-token mono tabular">↓ ' + esc(fmtBytes(rxB)) + '  ↑ ' + esc(fmtBytes(txB)) + '</span>');
 								var ipsArr = Array.isArray(p.allowed_ips) ? p.allowed_ips.filter(Boolean) : [];
@@ -5262,11 +5269,11 @@ return baseclass.extend({
 			var lvlTxt = lvl.toUpperCase();
 			var srcTxt = logSourceLabel(row.source || row.src || 'system');
 			var evtTxt = String(row.event || row.evt || row.type || '').trim();
-			var geoTxt = formatGeoText(row.geo, row.cc || row.country_code);
+			var geoInner = formatGeoHtml(row.geo, row.cc || row.country_code);
 			var msgTxt = String(row.msg || row.message || row.detail || '').trim();
 			var hasMeta = hasLogMeta(row.meta);
 			var metaStr = hasMeta ? formatLogMeta(row.meta) : '';
-			var geoHtml = geoTxt ? ('<span class="zora-muted-note" style="margin-right:6px;">' + esc(geoTxt) + '</span>') : '';
+			var geoHtml = geoInner ? ('<span class="zora-muted-note" style="margin-right:6px;">' + geoInner + '</span>') : '';
 			var msgHtml = highlightLogText(msgTxt, q);
 
 			return '<div class="zora-evlog-row' + (hasMeta ? ' is-expandable' : '') + '" data-evlog-lv="' + esc(lvl) + '" data-evlog-idx="' + idx + '"' +

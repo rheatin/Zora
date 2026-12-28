@@ -425,37 +425,134 @@ function parseGeoTokens(s) {
 	return s.split(/\s+/).filter(Boolean);
 }
 
-function formatCountryFlag(cc) {
+function resolveCountryIso(cc) {
 	var raw = String(cc == null ? '' : cc).trim();
 	if (!raw) return '';
-	if (GEO_FLAG_PREFIX_RE.test(raw)) return raw;
 	var up = raw.toUpperCase();
 	if (up === 'UK') up = 'GB';
-	var iso = (/^[A-Z]{2}$/.test(up) && !GEO_INVALID_CC[up]) ? up : (GEO_NAME_TO_ISO[raw.toLowerCase()] || '');
-	if (!iso) return raw;
-	var flag = ccToFlag(iso);
-	if (!flag) return raw;
-	var label = (zi18n.getLang() === 'zh' && GEO_ISO_ZH[iso]) ? GEO_ISO_ZH[iso] : iso;
-	return flag + ' ' + label;
+	if (/^[A-Z]{2}$/.test(up) && !GEO_INVALID_CC[up]) return up;
+	return GEO_NAME_TO_ISO[raw.toLowerCase()] || '';
 }
 
-function formatGeoFlag(raw, cc) {
-	if (raw == null) return '';
-	var s = String(raw).trim();
-	if (!s) return '';
-	if (GEO_FLAG_PREFIX_RE.test(s)) return s;
-	if (GEO_PRIVATE_RE.test(s)) return s;
-	var tokens = parseGeoTokens(s);
-	if (!tokens.length) return s;
-
-	var explicitIso = '';
-	if (cc != null) {
-		var cs = String(cc).trim().toUpperCase();
-		if (cs === 'UK') cs = 'GB';
-		if (/^[A-Z]{2}$/.test(cs) && !GEO_INVALID_CC[cs]) explicitIso = cs;
-		else if (GEO_NAME_TO_ISO[cs.toLowerCase()]) explicitIso = GEO_NAME_TO_ISO[cs.toLowerCase()];
+// Compact offline inline SVG flags (viewBox 0 0 20 14; zero external deps or duplicate IDs)
+function triH(c1, c2, c3) {
+	return '<rect width="20" height="14" fill="' + c2 + '"/><rect width="20" height="4.67" fill="' + c1 + '"/><rect y="9.33" width="20" height="4.67" fill="' + c3 + '"/>';
+}
+function triV(c1, c2, c3) {
+	return '<rect width="20" height="14" fill="' + c2 + '"/><rect width="6.67" height="14" fill="' + c1 + '"/><rect x="13.33" width="6.67" height="14" fill="' + c3 + '"/>';
+}
+function biH(c1, c2) {
+	return '<rect width="20" height="14" fill="' + c2 + '"/><rect width="20" height="7" fill="' + c1 + '"/>';
+}
+function nordic(bg, c1, c2) {
+	var o = '<rect width="20" height="14" fill="' + bg + '"/>';
+	if (c2) {
+		return o + '<rect x="5.5" width="3.5" height="14" fill="' + c1 + '"/><rect y="5.25" width="20" height="3.5" fill="' + c1 + '"/>' +
+			'<rect x="6.25" width="2" height="14" fill="' + c2 + '"/><rect y="6" width="20" height="2" fill="' + c2 + '"/>';
 	}
+	return o + '<rect x="6" width="2.6" height="14" fill="' + c1 + '"/><rect y="5.7" width="20" height="2.6" fill="' + c1 + '"/>';
+}
+var FLAG_UJ = '<rect width="20" height="14" fill="#012169"/><path d="M0 0L20 14M20 0L0 14" stroke="#fff" stroke-width="2.6"/><path d="M0 0L20 14M20 0L0 14" stroke="#c8102e" stroke-width="1.1"/><path d="M10 0V14M0 7H20" stroke="#fff" stroke-width="4.2"/><path d="M10 0V14M0 7H20" stroke="#c8102e" stroke-width="2.4"/>';
+var FLAG_UJ_CANTON = '<svg width="10" height="7" viewBox="0 0 20 14">' + FLAG_UJ + '</svg>';
+var FLAG_SVG_BODY = {
+	// East Asia & Greater China
+	CN: '<rect width="20" height="14" fill="#de2910"/><path fill="#ffde00" d="M4 2.1l.45 1.38h1.45l-1.17.85.45 1.38L4 4.86l-1.18.85.45-1.38-1.17-.85h1.45z"/><g fill="#ffde00"><circle cx="7.3" cy="2" r=".55"/><circle cx="8.5" cy="3.3" r=".55"/><circle cx="8.5" cy="5.2" r=".55"/><circle cx="7.3" cy="6.5" r=".55"/></g>',
+	HK: '<rect width="20" height="14" fill="#de2910"/><g fill="#fff"><circle cx="10" cy="4.7" r="1.15"/><circle cx="12.2" cy="6.3" r="1.15"/><circle cx="11.3" cy="8.9" r="1.15"/><circle cx="8.7" cy="8.9" r="1.15"/><circle cx="7.8" cy="6.3" r="1.15"/></g><circle cx="10" cy="7" r=".65" fill="#de2910"/>',
+	TW: '<rect width="20" height="14" fill="#fe0000"/><rect width="10" height="7" fill="#000095"/><rect x="3.4" y="1.9" width="3.2" height="3.2" fill="#fff"/><path fill="#fff" d="M5 1.2L7.3 3.5 5 5.8 2.7 3.5Z"/><circle cx="5" cy="3.5" r="1.3" fill="#000095"/><circle cx="5" cy="3.5" r="1" fill="#fff"/>',
+	MO: '<rect width="20" height="14" fill="#00785e"/><path fill="#fff" d="M10 5.5c1 1.4 1 3 0 4.2-1-1.2-1-2.8 0-4.2zm-2.4 1.3c1.2.6 2 1.8 2 3-1.4-.2-2.4-1.3-2-3zm4.8 0c.4 1.7-.6 2.8-2 3 0-1.2.8-2.4 2-3z"/><rect x="6.5" y="10.2" width="7" height=".9" rx=".45" fill="#fff"/><g fill="#ffde00"><circle cx="10" cy="3" r=".7"/><circle cx="7.4" cy="3.8" r=".45"/><circle cx="12.6" cy="3.8" r=".45"/><circle cx="5.7" cy="5.4" r=".4"/><circle cx="14.3" cy="5.4" r=".4"/></g>',
+	JP: '<rect width="20" height="14" fill="#fff"/><circle cx="10" cy="7" r="4" fill="#bc002d"/>',
+	KR: '<rect width="20" height="14" fill="#fff"/><circle cx="10" cy="7" r="3.2" fill="#0047a0"/><path fill="#cd2e3a" d="M6.8 7a3.2 3.2 0 0 1 6.4 0 1.6 1.6 0 0 1-3.2 0 1.6 1.6 0 0 0-3.2 0z"/><path stroke="#111" stroke-width="1.2" d="M3.2 4.5l2-2.2M16.8 4.5l-2-2.2M3.2 9.5l2 2.2M16.8 9.5l-2 2.2"/>',
+	MN: triV('#da2032', '#0066b3', '#da2032') + '<circle cx="3.3" cy="5.5" r="1.2" fill="#ffd900"/><rect x="2.4" y="7.2" width="1.8" height="3.2" fill="#ffd900"/>',
+	// Southeast & South Asia
+	SG: biH('#ef3340', '#fff') + '<circle cx="4.8" cy="3.5" r="2.1" fill="#fff"/><circle cx="5.7" cy="3.5" r="1.8" fill="#ef3340"/><g fill="#fff"><circle cx="7.4" cy="2.6" r=".42"/><circle cx="8.3" cy="3.4" r=".42"/><circle cx="7.9" cy="4.4" r=".42"/><circle cx="6.8" cy="4.4" r=".42"/><circle cx="6.5" cy="3.4" r=".42"/></g>',
+	VN: '<rect width="20" height="14" fill="#da251d"/><path fill="#ff0" d="M10 3.2l.95 2.9H14l-2.47 1.8.95 2.9L10 9l-2.48 1.8.95-2.9L6 6.1h3.05z"/>',
+	TH: '<rect width="20" height="14" fill="#a51931"/><rect y="2.33" width="20" height="9.34" fill="#fff"/><rect y="4.67" width="20" height="4.66" fill="#2d2a4a"/>',
+	MY: '<rect width="20" height="14" fill="#fff"/><path stroke="#cc0001" stroke-width="1.4" d="M0 1h20M0 3.8h20M0 6.6h20M0 9.4h20M0 12.2h20"/><rect width="10" height="8" fill="#010066"/><circle cx="4.4" cy="4" r="2.2" fill="#fc0"/><circle cx="5.2" cy="4" r="1.8" fill="#010066"/><circle cx="7.2" cy="4" r="1.1" fill="#fc0"/>',
+	ID: biH('#ce1126', '#fff'),
+	PH: biH('#0038a8', '#ce1126') + '<polygon points="0,0 9,7 0,14" fill="#fff"/><circle cx="3.3" cy="7" r="1.6" fill="#fcd116"/>',
+	IN: triH('#ff9933', '#fff', '#138808') + '<circle cx="10" cy="7" r="1.7" fill="none" stroke="#000080" stroke-width=".7"/><circle cx="10" cy="7" r=".45" fill="#000080"/>',
+	PK: '<rect width="20" height="14" fill="#01411c"/><rect width="5" height="14" fill="#fff"/><circle cx="12.5" cy="7" r="3.2" fill="#fff"/><circle cx="13.7" cy="6.4" r="2.7" fill="#01411c"/><circle cx="14.6" cy="5.6" r=".85" fill="#fff"/>',
+	BD: '<rect width="20" height="14" fill="#006a4e"/><circle cx="9" cy="7" r="3.8" fill="#f42a41"/>',
+	KH: '<rect width="20" height="14" fill="#032ea1"/><rect y="3.5" width="20" height="7" fill="#e00025"/><path fill="#fff" d="M6.5 9.2h7V8h-.8V6.4l-.8-1-.8 1v.4h-.5V5l-.6-1-.6 1v1.8h-.5v-.4l-.8-1-.8 1V8h-.8z"/>',
+	MM: triH('#fecb00', '#34b233', '#ea2839') + '<path fill="#fff" d="M10 3.3l.9 2.7h2.8l-2.3 1.7.9 2.7L10 8.7l-2.3 1.7.9-2.7L6.3 6h2.8z"/>',
+	LA: '<rect width="20" height="14" fill="#ce1126"/><rect y="3.5" width="20" height="7" fill="#002868"/><circle cx="10" cy="7" r="2.5" fill="#fff"/>',
+	KZ: '<rect width="20" height="14" fill="#00afca"/><rect x="1.2" y="1" width="1.2" height="12" fill="#fec50c"/><circle cx="11" cy="6.2" r="2.3" fill="#fec50c"/><path d="M7.6 9.8q3.4 1.6 6.8 0" fill="none" stroke="#fec50c" stroke-width="1"/>',
+	// Americas
+	US: '<rect width="20" height="14" fill="#fff"/><path stroke="#b22234" stroke-width="1.2" d="M0 .7h20M0 3.1h20M0 5.5h20M0 7.9h20M0 10.3h20M0 12.7h20"/><rect width="9" height="7.6" fill="#3c3b6e"/><path fill="#fff" d="M1.8 1.5h1v1h-1zm2.5 0h1v1h-1zm2.5 0h1v1h-1zM3 3.3h1v1H3zm2.5 0h1v1h-1zM1.8 5.1h1v1h-1zm2.5 0h1v1h-1zm2.5 0h1v1h-1z"/>',
+	CA: '<rect width="20" height="14" fill="#fff"/><rect width="5" height="14" fill="#f00"/><rect x="15" width="5" height="14" fill="#f00"/><path fill="#f00" d="M10 3.2l.9 2 1.8-.4-.7 1.8 1.4.8-2.2 1.2.3 1.2-1.1-.2V11h-.8V9.6l-1.1.2.3-1.2-2.2-1.2 1.4-.8-.7-1.8 1.8.4z"/>',
+	BR: '<rect width="20" height="14" fill="#009c3b"/><polygon points="10,1.5 18.2,7 10,12.5 1.8,7" fill="#ffdf00"/><circle cx="10" cy="7" r="3.1" fill="#002776"/><path d="M7.2 6.4q2.8-.8 5.6.9" fill="none" stroke="#fff" stroke-width=".7"/>',
+	MX: triV('#006847', '#fff', '#ce1126') + '<circle cx="10" cy="7" r="1.5" fill="#8b5a2b"/>',
+	AR: triH('#74acdf', '#fff', '#74acdf') + '<circle cx="10" cy="7" r="1.5" fill="#f6b40e"/>',
+	CL: biH('#fff', '#d52b1e') + '<rect width="7" height="7" fill="#0039a6"/><path fill="#fff" d="M3.5 1.7l.45 1.35H5.4l-1.15.85.45 1.35-1.2-.85-1.2.85.45-1.35-1.15-.85h1.45z"/>',
+	CO: '<rect width="20" height="14" fill="#ce1126"/><rect width="20" height="10.5" fill="#003893"/><rect width="20" height="7" fill="#fcd116"/>',
+	PE: triV('#d91023', '#fff', '#d91023'),
+	PA: '<rect width="20" height="14" fill="#fff"/><rect x="10" width="10" height="7" fill="#d21034"/><rect y="7" width="10" height="7" fill="#005293"/><circle cx="5" cy="3.5" r="1.3" fill="#005293"/><circle cx="15" cy="10.5" r="1.3" fill="#d21034"/>',
+	// Europe
+	GB: FLAG_UJ,
+	DE: triH('#111', '#d00', '#ffce00'),
+	FR: triV('#002395', '#fff', '#ed2939'),
+	RU: triH('#fff', '#0039a6', '#d52b1e'),
+	NL: triH('#ae1c28', '#fff', '#21468b'),
+	IT: triV('#009246', '#fff', '#ce2b37'),
+	ES: '<rect width="20" height="14" fill="#aa151b"/><rect y="3.5" width="20" height="7" fill="#f1bf00"/><rect x="4.5" y="5.5" width="2" height="3" rx=".4" fill="#aa151b"/>',
+	SE: nordic('#006aa7', '#fecc00'),
+	CH: '<rect width="20" height="14" fill="#d52b1e"/><rect x="8.4" y="3" width="3.2" height="8" fill="#fff"/><rect x="6" y="5.4" width="8" height="3.2" fill="#fff"/>',
+	FI: nordic('#fff', '#003580'),
+	NO: nordic('#ba0c2f', '#fff', '#00205b'),
+	DK: nordic('#c60c30', '#fff'),
+	IE: triV('#169b62', '#fff', '#ff883e'),
+	PL: biH('#fff', '#dc143c'),
+	UA: biH('#0057b7', '#ffd700'),
+	AT: triH('#ed2939', '#fff', '#ed2939'),
+	BE: triV('#111', '#fae042', '#ed2939'),
+	PT: '<rect width="20" height="14" fill="#f00"/><rect width="8" height="14" fill="#060"/><circle cx="8" cy="7" r="2.6" fill="#ff0"/><circle cx="8" cy="7" r="1.4" fill="#f00"/>',
+	GR: '<rect width="20" height="14" fill="#0d5eaf"/><path stroke="#fff" stroke-width="1.55" d="M0 2.3h20M0 5.4h20M0 8.5h20M0 11.6h20"/><rect width="8" height="7.8" fill="#0d5eaf"/><path stroke="#fff" stroke-width="1.6" d="M4 0v7.8M0 3.9h8"/>',
+	CZ: biH('#fff', '#d7141a') + '<polygon points="0,0 9.5,7 0,14" fill="#11457e"/>',
+	RO: triV('#002b7f', '#fcd116', '#ce1126'),
+	BG: triH('#fff', '#00966e', '#d62612'),
+	LT: triH('#fdb913', '#006a44', '#c1272d'),
+	LV: '<rect width="20" height="14" fill="#9e3039"/><rect y="5.6" width="20" height="2.8" fill="#fff"/>',
+	EE: triH('#0072ce', '#111', '#fff'),
+	TR: '<rect width="20" height="14" fill="#e30a17"/><circle cx="8" cy="7" r="3.5" fill="#fff"/><circle cx="9.2" cy="7" r="2.8" fill="#e30a17"/><path fill="#fff" d="M13.5 5.3l.45 1.25h1.3l-1.05.75.4 1.25-1.1-.78-1.1.78.4-1.25-1.05-.75h1.3z"/>',
+	// Oceania, Middle East & Africa
+	AU: '<rect width="20" height="14" fill="#00008b"/>' + FLAG_UJ_CANTON + '<g fill="#fff"><circle cx="5" cy="10.5" r="1.4"/><circle cx="15" cy="3.2" r=".7"/><circle cx="13" cy="6.2" r=".7"/><circle cx="17" cy="5.6" r=".7"/><circle cx="15" cy="10.8" r=".8"/><circle cx="16.2" cy="8.2" r=".45"/></g>',
+	NZ: '<rect width="20" height="14" fill="#00247d"/>' + FLAG_UJ_CANTON + '<g fill="#cc142b" stroke="#fff" stroke-width=".45"><circle cx="15" cy="3" r=".9"/><circle cx="13" cy="6.2" r=".85"/><circle cx="17.2" cy="5.6" r=".8"/><circle cx="15" cy="10.8" r="1"/></g>',
+	AE: triH('#00732f', '#fff', '#111') + '<rect width="5" height="14" fill="#f00"/>',
+	IL: '<rect width="20" height="14" fill="#fff"/><rect y="1.6" width="20" height="1.8" fill="#0038b8"/><rect y="10.6" width="20" height="1.8" fill="#0038b8"/><path d="M10 4.6l2.1 3.6H7.9zm0 4.8L7.9 5.8h4.2z" fill="none" stroke="#0038b8" stroke-width=".7"/>',
+	SA: '<rect width="20" height="14" fill="#006c35"/><path stroke="#fff" stroke-width="1.2" stroke-linecap="round" d="M5 5.4h10M6.2 7.5h7.6M5.5 10h9"/>',
+	IR: triH('#239f40', '#fff', '#da0000') + '<circle cx="10" cy="7" r="1.4" fill="#da0000"/>',
+	ZA: '<rect width="20" height="7" fill="#e03c31"/><rect y="7" width="20" height="7" fill="#001489"/><path d="M0 0L9 7 0 14M9 7H20" fill="none" stroke="#fff" stroke-width="3.6"/><path d="M0 0L9 7 0 14M9 7H20" fill="none" stroke="#007749" stroke-width="2.2"/><polygon points="0,2 6.2,7 0,12" fill="#ffb81c"/><polygon points="0,3.2 4.6,7 0,10.8" fill="#111"/>',
+	EG: triH('#ce1126', '#fff', '#111') + '<circle cx="10" cy="7" r="1.3" fill="#c09300"/>',
+	NG: triV('#008751', '#fff', '#008751'),
+	KE: '<rect width="20" height="14" fill="#060"/><rect width="20" height="4.2" fill="#111"/><rect y="4.2" width="20" height="5.6" fill="#fff"/><rect y="4.9" width="20" height="4.2" fill="#b00"/><ellipse cx="10" cy="7" rx="1.6" ry="3.2" fill="#b00" stroke="#111" stroke-width=".7"/><line x1="10" y1="4.4" x2="10" y2="9.6" stroke="#fff" stroke-width=".6"/>',
+	SC: '<rect width="20" height="14" fill="#007a3d"/><polygon points="0,14 0,0 7,0" fill="#003f87"/><polygon points="0,14 7,0 14,0" fill="#fcd856"/><polygon points="0,14 14,0 20,0 20,5" fill="#d62828"/><polygon points="0,14 20,5 20,9.5" fill="#fff"/>'
+};
 
+function flagSvgHtml(cc) {
+	var s = String(cc == null ? '' : cc).trim().toUpperCase();
+	if (s === 'UK') s = 'GB';
+	if (!/^[A-Z]{2}$/.test(s) || GEO_INVALID_CC[s]) return '';
+	var body = FLAG_SVG_BODY[s];
+	if (body) return '<svg class="zora-flag-svg" viewBox="0 0 20 14" width="15" height="11" aria-hidden="true">' + body + '</svg>';
+	return '<span class="zora-flag-code" aria-hidden="true">' + esc(s) + '</span>';
+}
+
+function parseGeoParts(raw, cc) {
+	if (raw == null) return { cc: '', text: '', isPrivate: false };
+	var s = String(raw).trim();
+	if (!s) return { cc: '', text: '', isPrivate: false };
+	if (GEO_FLAG_PREFIX_RE.test(s)) {
+		var pIso = String.fromCharCode(s.charCodeAt(1) - 0xDDE6 + 65, s.charCodeAt(3) - 0xDDE6 + 65);
+		if (pIso === 'UK') pIso = 'GB';
+		var rest = s.slice(4).trim();
+		if (/^[A-Z]{2}$/.test(pIso) && !GEO_INVALID_CC[pIso]) return { cc: pIso, text: rest, isPrivate: false };
+		return { cc: '', text: s, isPrivate: false };
+	}
+	if (GEO_PRIVATE_RE.test(s)) return { cc: '', text: s, isPrivate: true };
+	var tokens = parseGeoTokens(s);
+	if (!tokens.length) return { cc: '', text: s, isPrivate: false };
+
+	var explicitIso = resolveCountryIso(cc);
 	var t0 = resolveGeoToken(tokens[0]);
 	var iso = explicitIso || (t0 ? t0.iso : '');
 
@@ -468,20 +565,63 @@ function formatGeoFlag(raw, cc) {
 		}
 	}
 
-	if (!iso) return s;
-	var flag = ccToFlag(iso);
-	if (!flag) return s;
+	if (!iso || !ccToFlag(iso)) return { cc: '', text: s, isPrivate: false };
 
 	if (t0 && t0.isCountry && t0.iso === iso && tokens.length > 1) {
 		tokens.shift();
 	}
-	return flag + ' ' + tokens.join(' · ');
+	return { cc: iso, text: tokens.join(' · '), isPrivate: false };
+}
+
+function formatCountryFlag(cc) {
+	var raw = String(cc == null ? '' : cc).trim();
+	if (!raw) return '';
+	if (GEO_FLAG_PREFIX_RE.test(raw)) return raw;
+	var iso = resolveCountryIso(raw);
+	if (!iso) return raw;
+	var flag = ccToFlag(iso);
+	if (!flag) return raw;
+	var label = (zi18n.getLang() === 'zh' && GEO_ISO_ZH[iso]) ? GEO_ISO_ZH[iso] : iso;
+	return flag + ' ' + label;
+}
+
+function formatCountryHtml(cc) {
+	var raw = String(cc == null ? '' : cc).trim();
+	if (!raw) return '';
+	if (GEO_FLAG_PREFIX_RE.test(raw)) return formatGeoHtml(raw);
+	var iso = resolveCountryIso(raw);
+	if (!iso) return esc(raw);
+	var svg = flagSvgHtml(iso);
+	var label = (zi18n.getLang() === 'zh' && GEO_ISO_ZH[iso]) ? GEO_ISO_ZH[iso] : iso;
+	if (!svg) return esc(label);
+	return '<span class="zora-geo-wrap">' + svg + '<span class="zora-geo-txt">' + esc(label) + '</span></span>';
+}
+
+function formatGeoFlag(raw, cc) {
+	var p = parseGeoParts(raw, cc);
+	if (!p.text && !p.cc) return '';
+	if (p.isPrivate || !p.cc) return p.text;
+	var flag = ccToFlag(p.cc);
+	if (!flag) return p.text;
+	return p.text ? (flag + ' ' + p.text) : flag;
+}
+
+function formatGeoHtml(raw, cc) {
+	var p = parseGeoParts(raw, cc);
+	if (!p.text && !p.cc) return '';
+	if (p.isPrivate || !p.cc) return esc(p.text);
+	var svg = flagSvgHtml(p.cc);
+	if (!svg) return esc(p.text);
+	return '<span class="zora-geo-wrap">' + svg + (p.text ? ('<span class="zora-geo-txt">' + esc(p.text) + '</span>') : '') + '</span>';
 }
 
 return baseclass.extend({
 	ccToFlag: ccToFlag,
+	flagSvgHtml: flagSvgHtml,
 	formatCountryFlag: formatCountryFlag,
+	formatCountryHtml: formatCountryHtml,
 	formatGeoFlag: formatGeoFlag,
+	formatGeoHtml: formatGeoHtml,
 
 	create: function(ov) {
 		var inst = Object.create(this);
@@ -2208,7 +2348,7 @@ return baseclass.extend({
 		var self = this;
 		var patched = safeHtmlPatch(box, '_lfSig', lfSig, function() {
 			return '<div class="zora-lf-list">' + flows.map(function(f, idx) {
-				var devLabel = stripEmoji(f.dev_name) || f.src_ip || '-', dom = f.domain || '', dstAddr = (f.dst_ip || '-') + (f.dst_port ? (':' + f.dst_port) : ''), dstGeo = self.formatGeoFlag(f.dst_geo, f.dst_cc || f.cc);
+				var devLabel = stripEmoji(f.dev_name) || f.src_ip || '-', dom = f.domain || '', dstAddr = (f.dst_ip || '-') + (f.dst_port ? (':' + f.dst_port) : ''), dstGeo = self.formatGeoFlag(f.dst_geo, f.dst_cc || f.cc), dstGeoHtml = self.formatGeoHtml(f.dst_geo, f.dst_cc || f.cc);
 				var upBps = Number(f.up_bps) || 0, dnBps = Number(f.dn_bps) || 0, liveBps = upBps + dnBps;
 				var routeColor = f.is_final ? 'var(--warn)' : (f.is_direct ? 'var(--direct-down)' : 'var(--proxy-down)');
 				var routeText = f.is_final ? 'Final' : (f.is_direct ? (en ? 'Direct' : '直连') : ([stripEmoji(f.outbound), stripEmoji(f.node)].filter(Boolean).join(' · ') || (en ? 'Proxy' : '代理')));
@@ -2232,7 +2372,7 @@ return baseclass.extend({
 						'<div class="zora-lf-meta tabular" style="flex-wrap:nowrap;overflow:hidden;min-width:0;gap:5px;white-space:nowrap;">' +
 							'<span class="mono" style="color:var(--ink-secondary);font-weight:600;flex-shrink:0;">' + esc(String(f.network || 'tcp').toUpperCase()) + '</span><span style="opacity:0.35;flex-shrink:0;">·</span>' +
 							'<span style="display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden;color:' + routeColor + ';font-weight:500;" title="' + esc(routeText) + '"><span class="zora-status-dot"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(routeText) + '</span></span>' +
-							(dstGeo ? ('<span style="opacity:0.35;flex-shrink:0;">·</span><span class="zora-lf-geo zora-muted-note" style="font-size:inherit;" title="' + esc(dstGeo) + '">' + esc(dstGeo) + '</span>') : '') +
+							(dstGeo ? ('<span style="opacity:0.35;flex-shrink:0;">·</span><span class="zora-lf-geo zora-muted-note" style="font-size:inherit;" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span>') : '') +
 							'<span style="opacity:0.35;flex-shrink:0;">·</span><span class="mono zora-muted-note tabular" style="flex-shrink:0;" title="' + esc(bytesTip) + '">' + fmtBytes(f.bytes || 0) + '</span>' + rateEl + '</div>' +
 						'<div class="zora-lf-acts" style="gap:2px;flex-shrink:0;">' +
 							'<button type="button" class="zora-ep-act-btn zora-ep-cls-btn' + (hasFlowApp ? ' is-reassign' : '') + '" data-lf-classify="' + idx + '" title="' + esc(clsTip) + '">' + esc(hasFlowApp ? L('改归类', 'Reassign') : L('归类', 'Classify')) + '</button>' +
@@ -2681,9 +2821,9 @@ return baseclass.extend({
 				bodyHtml = !samples.length
 					? emptyBox(esc(d.dns_learn_active ? (en ? 'No passive DNS samples yet (waiting for domestic CDN lookups)' : '暂无被动 DNS 学习样本（等待国内 CDN 解析）') : (d.dns_learn_reason || (en ? 'Passive DNS learning disabled' : '被动 DNS 学习未启用'))))
 					: '<div class="zora-dr-list">' + samples.map(function(s) {
-						var appLabel = stripEmoji(s.app) || s.app || '', host = String(s.host || '').trim(), geo = self2.formatGeoFlag(s.geo, s.cc);
+						var appLabel = stripEmoji(s.app) || s.app || '', host = String(s.host || '').trim(), geo = self2.formatGeoFlag(s.geo, s.cc), geoHtml = self2.formatGeoHtml(s.geo, s.cc);
 						return '<div class="zora-dr-row"><span class="mono zora-dr-host" title="' + esc(host) + '">' + esc(host || '-') + '</span><span class="zora-lf-arrow">' + SVG_ARROW_RIGHT + '</span><span class="mono zora-dr-ip"' + (geo ? (' title="' + esc((s.ip || '-') + ' · ' + geo) + '"') : '') + '>' + esc(s.ip || '-') + '</span>' +
-							(geo ? '<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;min-width:0;" title="' + esc(geo) + '">' + esc(geo) + '</span>' : '') +
+							(geo ? '<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;min-width:0;" title="' + esc(geo) + '">' + geoHtml + '</span>' : '') +
 							(appLabel ? '<span style="font-size:11px;font-weight:600;color:var(--accent);white-space:nowrap;flex-shrink:0;">' + esc(appLabel) + '</span>' : '') +
 							'<span class="zora-audit-time mono tabular">' + fmtClockShort(s.ts) + '</span>' +
 							(host ? '<button type="button" class="btn-ghost is-xs is-bare is-danger-txt" data-dr-block="' + esc(host) + '" style="flex-shrink:0;" title="' + esc(en ? ('Block ' + host) : ('拦截域名 ' + host)) + '">' + (en ? 'Block' : '拦截') + '</button>' : '') + '</div>';
