@@ -2107,18 +2107,17 @@ return baseclass.extend({
 		var zbHint = this._wpSeriesLoading
 			? (en ? 'Loading…' : '加载中…')
 			: (this._wpSeriesError ? (en ? 'History unavailable' : '暂无历史接口') : '');
-		var zoombarHtml = '<div class="zora-wp-zoombar" id="zora-wp-zoombar"' + (isLive ? ' hidden' : '') + '>' +
-			'<div class="zora-wp-zb-info">' +
-				'<span class="mono tabular" id="zora-wp-zb-range">' + esc(fmtWpWindowRange(winStart, winEnd, resolution)) + '</span>' +
-				'<span class="zora-wp-zb-res">' + esc(resolution) + '</span>' +
+		var zoombarHtml = '<div class="zora-chart-zoombar" id="zora-wp-zoombar"' + (isLive ? ' hidden' : '') + '>' +
+			'<div class="zora-zb-info">' +
+				'<span class="zora-zb-badge mono tabular" id="zora-wp-zb-range">' + esc(fmtWpWindowRange(winStart, winEnd, resolution) + ' · ' + resolution) + '</span>' +
 				(zbHint ? '<span class="zora-wp-hint">' + esc(zbHint) + '</span>' : '') +
 			'</div>' +
-			'<div class="zora-wp-zb-acts">' +
-				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="pan-left"' + (disPanL ? ' disabled' : '') + ' title="' + esc(en ? 'Pan earlier (50%)' : '向前平移 50%') + '" aria-label="' + esc(en ? 'Pan earlier' : '向前平移') + '">' + SVG_WP_LEFT + '</button>' +
-				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="pan-right"' + (disPanR ? ' disabled' : '') + ' title="' + esc(en ? 'Pan later (50%)' : '向后平移 50%') + '" aria-label="' + esc(en ? 'Pan later' : '向后平移') + '">' + SVG_WP_RIGHT + '</button>' +
-				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="zoom-out"' + (disZoomOut ? ' disabled' : '') + ' title="' + esc(en ? 'Zoom out 2×' : '缩小 2×') + '" aria-label="' + esc(en ? 'Zoom out' : '缩小') + '">' + SVG_WP_MINUS + '</button>' +
-				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="zoom-in"' + (disZoomIn ? ' disabled' : '') + ' title="' + esc(en ? 'Zoom in 2×' : '放大 2×') + '" aria-label="' + esc(en ? 'Zoom in' : '放大') + '">' + SVG_WP_PLUS + '</button>' +
-				'<button type="button" class="micro-pill is-xs is-live zora-wp-zb-live" data-wp-zb="live" title="' + esc(en ? 'Back to live 15m stream (or double-click chart)' : '返回 15 分钟实时监控（或双击图表）') + '">' + esc(isLive ? (en ? 'Live' : '● 实时') : (en ? 'Back to Live' : '● 返回实时')) + '</button>' +
+			'<div class="zora-zb-acts">' +
+				'<button type="button" class="btn-ghost zora-zb-btn" data-wp-zb="pan-left"' + (disPanL ? ' disabled' : '') + ' title="' + esc(en ? 'Pan earlier (50%)' : '向前平移 50%') + '" aria-label="' + esc(en ? 'Pan earlier' : '向前平移') + '">' + SVG_WP_LEFT + '</button>' +
+				'<button type="button" class="btn-ghost zora-zb-btn" data-wp-zb="pan-right"' + (disPanR ? ' disabled' : '') + ' title="' + esc(en ? 'Pan later (50%)' : '向后平移 50%') + '" aria-label="' + esc(en ? 'Pan later' : '向后平移') + '">' + SVG_WP_RIGHT + '</button>' +
+				'<button type="button" class="btn-ghost zora-zb-btn" data-wp-zb="zoom-out"' + (disZoomOut ? ' disabled' : '') + ' title="' + esc(en ? 'Zoom out 2×' : '缩小 2×') + '" aria-label="' + esc(en ? 'Zoom out' : '缩小') + '">' + SVG_WP_MINUS + '</button>' +
+				'<button type="button" class="btn-ghost zora-zb-btn" data-wp-zb="zoom-in"' + (disZoomIn ? ' disabled' : '') + ' title="' + esc(en ? 'Zoom in 2×' : '放大 2×') + '" aria-label="' + esc(en ? 'Zoom in' : '放大') + '">' + SVG_WP_PLUS + '</button>' +
+				'<button type="button" class="micro-pill is-xs is-live zora-zb-live" data-wp-zb="live" title="' + esc(en ? 'Back to live 15m stream (or double-click chart)' : '返回 15 分钟实时监控（或双击图表）') + '">' + esc(isLive ? (en ? 'Live' : '● 实时') : (en ? 'Back to Live' : '● 返回实时')) + '</button>' +
 			'</div>' +
 		'</div>';
 

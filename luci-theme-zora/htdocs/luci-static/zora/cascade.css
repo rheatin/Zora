@@ -2113,15 +2113,17 @@ html[data-zora-mode="dark"] .zora-ts-row, html[data-darkmode="true"] .zora-ts-ro
 .zora-wp-range-btn.is-active { color: var(--ink-primary); font-weight: 600; background: var(--pill-raised-bg); box-shadow: var(--pill-raised-shadow); opacity: 1; }
 .zora-wp-cal-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; min-width: 22px; padding: 0; line-height: 0; }
 .zora-wp-cal-btn svg { display: block; width: 12px; height: 12px; flex-shrink: 0; }
-.zora-wp-zoombar { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; padding: 3px 6px; border-radius: 10px; background: var(--surface-recessed); border: 1px solid var(--hairline); font-size: var(--fs-xs); color: var(--ink-secondary); flex-shrink: 0; }
-.zora-wp-zoombar[hidden] { display: none !important; }
-.zora-wp-zb-info { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.zora-wp-zb-res { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--radius-pill); background: var(--pill-flat-bg); border: 1px solid var(--hairline); font-family: var(--font-mono); font-size: 10px; font-weight: 600; line-height: 1.3; color: var(--ink-primary); flex-shrink: 0; }
-.zora-wp-zb-acts { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; }
-.zora-wp-zb-btn, .btn-ghost.zora-wp-zb-btn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; min-width: 24px; min-height: 24px; padding: 0; line-height: 0; border-radius: 999px; flex-shrink: 0; }
-.zora-wp-zb-btn svg { display: block; width: 12px; height: 12px; flex-shrink: 0; }
-.zora-wp-zb-live { display: inline-flex; align-items: center; gap: 5px; height: 24px; min-height: 24px; padding: 0 9px; border-radius: var(--radius-pill); font-size: var(--fs-micro); font-weight: 600; white-space: nowrap; flex-shrink: 0; }
+.zora-chart-zoombar { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; padding: 3px 6px; border-radius: 10px; background: var(--surface-recessed); border: 1px solid var(--hairline); font-size: var(--fs-xs); color: var(--ink-secondary); flex-shrink: 0; }
+.zora-chart-zoombar[hidden] { display: none !important; }
+.zora-zb-info { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; overflow: hidden; white-space: nowrap; }
+.zora-zb-badge { background: var(--accent-soft); color: var(--accent); font-family: var(--font-mono); font-variant-numeric: tabular-nums; padding: 1px 7px; border-radius: 999px; font-size: var(--fs-xs); font-weight: 500; letter-spacing: 0.012em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.zora-zb-acts { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; }
+.zora-zb-btn, .btn-ghost.zora-zb-btn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; min-width: 24px; min-height: 24px; padding: 0; line-height: 0; border-radius: 999px; flex-shrink: 0; }
+.zora-zb-btn svg, .btn-ghost.zora-zb-btn svg { display: block; width: 12px; height: 12px; flex-shrink: 0; }
+.zora-zb-live { display: inline-flex; align-items: center; gap: 5px; height: 24px; min-height: 24px; padding: 0 9px; border-radius: var(--radius-pill); font-size: var(--fs-micro); font-weight: 600; white-space: nowrap; flex-shrink: 0; }
 .zora-wp-hint { font-size: var(--fs-micro); color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html[data-zora-mode="dark"] .zora-chart-zoombar, html[data-darkmode="true"] .zora-chart-zoombar { background: rgba(255, 255, 255, 0.045); border-color: rgba(255, 255, 255, 0.075); color: var(--ink-secondary); }
+html[data-zora-mode="dark"] .zora-zb-badge, html[data-darkmode="true"] .zora-zb-badge { background: rgba(var(--accent-rgb), 0.20); color: var(--accent-bright, var(--accent)); }
 .zora-wp-legend { display: flex; align-items: center; gap: 8px; font-size: var(--fs-xs); color: var(--ink-secondary); white-space: nowrap; }
 .zora-wp-leg-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .zora-wp-leg-item.is-muted { opacity: 0.42; text-decoration: line-through; }
@@ -2591,9 +2593,6 @@ html[data-zora-mode="dark"] .luminous-fill, html[data-darkmode="true"] .luminous
 .zora-lc-stage-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 4px; padding-right: 0; }
 .zora-lc-stage, #zora-lc-stage { position: relative; width: 100%; flex: 1 1 auto; min-height: 92px; padding-right: 6px; border-radius: 10px; background: transparent; border: none; overflow: visible; cursor: crosshair; user-select: none; touch-action: pan-y; }
 .zora-lc-brush { position: absolute; top: 0; bottom: 0; background: rgba(var(--accent-rgb), 0.16); border-left: 1px solid rgba(var(--accent-rgb), 0.65); border-right: 1px solid rgba(var(--accent-rgb), 0.65); pointer-events: none; border-radius: 4px; z-index: 4; }
-.zora-lc-zoombar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; margin-bottom: 6px; border-radius: 10px; background: var(--surface-recessed); font-size: var(--fs-xs); color: var(--ink-secondary); }
-.zora-lc-zoombar button[data-lc-zb="pan-left"], .zora-lc-zoombar button[data-lc-zb="pan-right"], .zora-lc-zoombar button[data-lc-zb="zoom-out"], .zora-lc-zoombar button[data-lc-zb="zoom-in"] { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; min-width: 24px; min-height: 24px; padding: 0; line-height: 0; border-radius: 999px; flex-shrink: 0; }
-.zora-lc-zoombar button[data-lc-zb] svg { display: block; width: 12px; height: 12px; flex-shrink: 0; }
 @media (min-width: 761px) {
 	.bento-card.bento-h-2 .zora-lc-stage, .bento-card.bento-h-3 .zora-lc-stage { height: auto !important; min-height: 108px; }
 	.bento-widget-live_chart.bento-h-1 .zora-lc-kpis, .bento-widget-live_chart.bento-h-1 .zora-lc-detail { display: none; }
@@ -3512,7 +3511,7 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-sig-list.has-scroll-top.has-scroll-bottom { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%); mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%); }
 @media (pointer: coarse) {
 	.btn-tactile:not(.is-sm):not(.is-xs),
-	.btn-ghost:not(.is-sm):not(.is-xs):not(.zora-wp-zb-btn),
+	.btn-ghost:not(.is-sm):not(.is-xs):not(.zora-zb-btn),
 	.zora-btn-row .zora-check-pill { min-height: 38px; }
 	.seg-control:not(.zora-mini-seg) > .seg-btn { min-height: 36px; }
 	.zora-input, .zora-select, .zora-cselect-search-input, .zora-dd-search-input, #maincontent input[type="text"], #maincontent input[type="password"], #maincontent input[type="number"], #maincontent input[type="search"], #maincontent textarea { font-size: 16px; }

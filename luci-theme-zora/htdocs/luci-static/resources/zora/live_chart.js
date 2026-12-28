@@ -777,8 +777,7 @@ return baseclass.extend({
 		this._lastHoverDetailSig = ''; this._scrubSparkSig = ''; this._scrubSelSig = '';
 		cancelAllTweens(this._tweens);
 
-		var zbBtnStyle = 'display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;min-width:24px;padding:0;line-height:0;';
-		var zbBtn = function(act, lbl, svg) { return '<button type="button" class="btn-ghost is-xs" data-lc-zb="' + act + '" title="' + esc(lbl) + '" aria-label="' + esc(lbl) + '" style="' + zbBtnStyle + '">' + svg + '</button>'; };
+		var zbBtn = function(act, lbl, svg) { return '<button type="button" class="btn-ghost is-xs zora-zb-btn" data-lc-zb="' + act + '" title="' + esc(lbl) + '" aria-label="' + esc(lbl) + '">' + svg + '</button>'; };
 		var kpiBox = function(cls, lblId, lblTxt, valId, valCls, valTxt, subId, subTxt) {
 			return '<div class="zora-lc-kpi' + cls + '"><span class="zora-kpi-lbl"' + (lblId ? ' id="' + lblId + '"' : '') + '>' + lblTxt + '</span><strong class="zora-kpi-val' + valCls + ' tabular" id="' + valId + '">' + valTxt + '</strong><span class="zora-lc-kpi-sub tabular" id="' + subId + '">' + subTxt + '</span></div>';
 		};
@@ -796,14 +795,14 @@ return baseclass.extend({
 					kpiBox('', '', en ? 'Split' : '分流', 'zora-lc-kpi-split', '', '-', 'zora-lc-kpi-split-sub', '-') +
 				'</div>' +
 				'<div class="zora-lc-detail tabular" id="zora-lc-detail"></div>' +
-				'<div class="zora-lc-zoombar" id="zora-lc-zoombar" hidden style="display:none;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:2px 2px 5px;border-bottom:1px solid var(--hairline);font-size:var(--fs-xs);color:var(--ink-secondary);flex-shrink:0;">' +
-					'<div style="display:inline-flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto;"><span class="zlc-d-badge is-scrub mono tabular" id="zora-lc-zb-info">-</span><span class="zlc-d-span" id="zora-lc-zb-hint" style="overflow:hidden;text-overflow:ellipsis;"></span></div>' +
-					'<div style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0;">' +
+				'<div class="zora-chart-zoombar" id="zora-lc-zoombar" hidden>' +
+					'<div class="zora-zb-info"><span class="zora-zb-badge mono tabular" id="zora-lc-zb-info">-</span><span class="zlc-d-span" id="zora-lc-zb-hint"></span></div>' +
+					'<div class="zora-zb-acts">' +
 						zbBtn('pan-left', en ? 'Pan earlier (50%)' : '向前平移 50%', SVG_CHEVRON_LEFT) +
 						zbBtn('pan-right', en ? 'Pan later (50%)' : '向后平移 50%', SVG_CHEVRON_RIGHT) +
 						zbBtn('zoom-out', en ? 'Zoom out 2×' : '缩小 2×', SVG_MINUS) +
 						zbBtn('zoom-in', en ? 'Zoom in 2×' : '放大 2×', SVG_PLUS) +
-						'<button type="button" class="micro-pill is-xs is-live zora-wp-zb-live" data-lc-zb="live" title="' + (en ? 'Back to live 3m stream' : '一键返回 3 分钟实时波形') + '">' + esc(en ? 'Back to Live' : '● 返回实时') + '</button>' +
+						'<button type="button" class="micro-pill is-xs is-live zora-zb-live" data-lc-zb="live" title="' + (en ? 'Back to live 3m stream' : '一键返回 3 分钟实时波形') + '">' + esc(en ? 'Back to Live' : '● 返回实时') + '</button>' +
 					'</div>' +
 				'</div>' +
 				'<div class="zora-lc-plot">' +
@@ -1185,7 +1184,7 @@ return baseclass.extend({
 	_updateZoombar: function(ps) {
 		var ov = this.ov, zoombar = byId(ov, 'zora-lc-zoombar'); if (!zoombar) return;
 		var isLive = this._isLiveMode();
-		zoombar.hidden = isLive; setStyleIf(zoombar, 'display', isLive ? 'none' : 'flex');
+		zoombar.hidden = isLive; setStyleIf(zoombar, 'display', isLive ? 'none' : '');
 		if (isLive) return;
 		var en = zi18n.isEn(), res = (ps && ps.resolution) || '1m', bounds = this._getViewBounds();
 		var winStart = (ps && ps.viewStart) || bounds.start, winEnd = (ps && ps.viewEnd) || bounds.end, winSec = Math.max(1, winEnd - winStart);
