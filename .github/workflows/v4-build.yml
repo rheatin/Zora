@@ -20,6 +20,9 @@ jobs:
   test:
     name: Lint, CO-RE eBPF & Unit Tests
     runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -40,7 +43,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            clang llvm libbpf-dev linux-libc-dev
+            clang llvm mold libbpf-dev linux-libc-dev
 
       - name: Setup Rust stable & clippy
         run: |
@@ -48,6 +51,12 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: zorad
+          key: test
 
       - name: Compile CO-RE eBPF object (zora_tcx.bpf.o)
         run: |
@@ -100,6 +109,12 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add ${{ matrix.target }}
+
+      - name: Cache Cargo registry and musl build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: zorad
+          key: musl-${{ matrix.arch }}
 
       - name: Compile CO-RE eBPF object (${{ matrix.bpf_arch }})
         run: |
