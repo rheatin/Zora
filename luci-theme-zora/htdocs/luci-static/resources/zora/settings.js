@@ -1081,17 +1081,51 @@ return baseclass.extend({
 				'<span class="zora-pal-swatches" aria-hidden="true">' + sw.map(function(c) { return '<span class="zora-pal-dot" style="background:' + esc(c) + '"></span>'; }).join('') + '</span>' +
 				'<span class="zora-pal-name">' + esc(L(p.zh, p.en)) + '</span></button>';
 		}).join('');
+		var palQuickColors = [
+			{ hex: '#2563D8', zh: '蓝', en: 'Blue' },
+			{ hex: '#4F46E5', zh: '靛蓝', en: 'Indigo' },
+			{ hex: '#7C3AED', zh: '紫罗兰', en: 'Violet' },
+			{ hex: '#E11D48', zh: '玫红', en: 'Rose' },
+			{ hex: '#F97316', zh: '珊瑚橙', en: 'Coral' },
+			{ hex: '#D97706', zh: '琥珀', en: 'Amber' },
+			{ hex: '#EAB308', zh: '金黄', en: 'Gold' },
+			{ hex: '#10B981', zh: '翡翠绿', en: 'Emerald' },
+			{ hex: '#0D9488', zh: '青绿', en: 'Teal' },
+			{ hex: '#06B6D4', zh: '青色', en: 'Cyan' },
+			{ hex: '#64748B', zh: '石板灰', en: 'Slate' }
+		];
+		var paletteLiveBarHtml = '<div class="zora-pal-live-bar" id="zora-pal-live-bar" role="img" aria-label="' + esc(L('4 通道实时预览', 'Live 4-channel preview')) + '">' +
+			zpalette.CUSTOM_KEYS.map(function(k) {
+				var hex = String(customPalVals[k] || '#000000');
+				if (!zpalette.isHexColor(hex)) hex = '#000000';
+				return '<span class="zora-pal-live-seg" data-pal-live="' + esc(k) + '" style="background:' + esc(hex.toUpperCase()) + ';"></span>';
+			}).join('') + '</div>';
+		var paletteQuickHtml = '<div class="zora-pal-quick-wrap"><div class="zora-pal-quick-hint">' + esc(L('快速取色（作用于当前选中通道）', 'Quick picks (applies to active channel)')) + '</div><div class="zora-pal-quick-row" id="zora-pal-quick-row">' +
+			palQuickColors.map(function(q) {
+				var lbl = L(q.zh, q.en);
+				return '<button type="button" class="zora-pal-quick-dot" data-pal-quick="' + esc(q.hex) + '" style="background:' + esc(q.hex) + ';" title="' + esc(lbl) + '" aria-label="' + esc(lbl) + '"></button>';
+			}).join('') + '</div></div>';
 		var paletteBody =
 			'<div class="zora-pal-grid" id="zora-pal-grid">' + paletteCardsHtml + '</div>' +
 			'<div class="zora-field-hint">' + esc(L('语义配色同步作用于实时曲线、客户端与应用的 4 通道分向、延迟与域名卡片。', 'Semantic colors apply to the Real-Time chart, 4-way client/app splits, latency and domain cards.')) + '</div>' +
 			'<details class="zora-pal-custom-panel' + (curPalette === 'custom' ? ' is-active' : '') + '" id="zora-pal-custom-panel"' + (curPalette === 'custom' ? ' open' : '') + '>' +
 				'<summary class="zora-pal-custom-sum">' + esc(L('自定义 4 通道', 'Custom 4 Channels')) + '</summary>' +
+				paletteLiveBarHtml +
 				'<div class="zora-pal-custom-grid">' +
 					palCustomDefs.map(function(d) {
-						return '<label class="zora-pal-custom-field"><span>' + esc(d.l) + '</span>' +
-							'<input type="color" class="zora-pal-color-inp" data-pal-custom="' + esc(d.k) + '" value="' + esc(String(customPalVals[d.k] || '#000000').toLowerCase()) + '" aria-label="' + esc(d.l) + '"></label>';
+						var hexVal = String(customPalVals[d.k] || '#000000');
+						if (!zpalette.isHexColor(hexVal)) hexVal = '#000000';
+						var hexLow = hexVal.toLowerCase(), hexUp = hexVal.toUpperCase();
+						return '<div class="zora-pal-custom-field' + (d.k === 'direct_down' ? ' is-active' : '') + '" data-pal-field="' + esc(d.k) + '">' +
+							'<label class="zora-pal-swatch-ring" data-pal-swatch="' + esc(d.k) + '" style="--zora-pal-swatch:' + esc(hexUp) + ';" title="' + esc(d.l) + '">' +
+								'<input type="color" class="zora-pal-color-inp" data-pal-custom="' + esc(d.k) + '" value="' + esc(hexLow) + '" aria-label="' + esc(d.l) + '">' +
+							'</label>' +
+							'<div class="zora-pal-custom-meta"><span class="zora-pal-custom-lbl">' + esc(d.l) + '</span>' +
+								'<input type="text" class="zora-pal-hex-inp mono" maxlength="7" data-pal-hex="' + esc(d.k) + '" value="' + esc(hexUp) + '" aria-label="' + esc(d.l + ' HEX') + '" spellcheck="false" autocomplete="off">' +
+							'</div></div>';
 					}).join('') +
 				'</div>' +
+				paletteQuickHtml +
 				'<div class="zora-pal-custom-foot">' +
 					'<button type="button" class="btn-ghost is-sm" id="zora-pal-reset">' + esc(L('恢复默认', 'Reset')) + '</button>' +
 				'</div>' +
@@ -1416,12 +1450,50 @@ return baseclass.extend({
 			});
 			return out;
 		};
-		var writePaletteInputs = function(vals) {
+		var syncPaletteVisuals = function(vals) {
 			if (!vals) return;
 			zpalette.CUSTOM_KEYS.forEach(function(k) {
-				var inp = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
-				if (inp && zpalette.isHexColor(vals[k])) inp.value = String(vals[k]).toLowerCase();
+				var hex = String(vals[k] || '');
+				if (!zpalette.isHexColor(hex)) return;
+				var up = hex.toUpperCase(), low = hex.toLowerCase();
+				var ring = self.bodyEl.querySelector('[data-pal-swatch="' + k + '"]');
+				if (ring && ring.style) ring.style.setProperty('--zora-pal-swatch', up);
+				var seg = self.bodyEl.querySelector('[data-pal-live="' + k + '"]');
+				if (seg && seg.style) seg.style.background = up;
+				var colorInp = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
+				if (colorInp) colorInp.value = low;
+				var hexInp = self.bodyEl.querySelector('[data-pal-hex="' + k + '"]');
+				if (hexInp) { hexInp.value = up; hexInp.removeAttribute('aria-invalid'); }
 			});
+		};
+		var writePaletteInputs = function(vals) {
+			if (!vals) return;
+			syncPaletteVisuals(vals);
+		};
+		var activePalField = 'direct_down';
+		var palFields = this.bodyEl.querySelectorAll('[data-pal-field]');
+		var setActivePalField = function(k) {
+			if (!k) return;
+			activePalField = k;
+			palFields.forEach(function(f) { f.classList.toggle('is-active', f.getAttribute('data-pal-field') === k); });
+		};
+		palFields.forEach(function(field) {
+			var k = field.getAttribute('data-pal-field');
+			field.addEventListener('click', function() { setActivePalField(k); });
+			field.addEventListener('focusin', function() { setActivePalField(k); });
+		});
+		var onPaletteInput = function(persist) {
+			var vals = readPaletteInputs();
+			var norm = zpalette.normalizeCustomPalette(vals);
+			if (!norm) return;
+			syncPaletteVisuals(norm);
+			if (persist) {
+				if (typeof zrpc.setPaletteCustom === 'function') zrpc.setPaletteCustom(norm, false);
+				if (typeof zrpc.setPalette === 'function') zrpc.setPalette('custom', false);
+			} else if (typeof zrpc.applyPalette === 'function') {
+				zrpc.applyPalette('custom', norm, false);
+			}
+			syncPalActive('custom');
 		};
 		this.bodyEl.querySelectorAll('[data-set-palette]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
@@ -1432,20 +1504,57 @@ return baseclass.extend({
 			});
 		});
 		this.bodyEl.querySelectorAll('[data-pal-custom]').forEach(function(inp) {
-			var onPaletteInput = function(persist) {
-				var vals = readPaletteInputs();
-				var norm = zpalette.normalizeCustomPalette(vals);
-				if (!norm) return;
-				if (persist) {
-					if (typeof zrpc.setPaletteCustom === 'function') zrpc.setPaletteCustom(norm, false);
-					if (typeof zrpc.setPalette === 'function') zrpc.setPalette('custom', false);
-				} else if (typeof zrpc.applyPalette === 'function') {
-					zrpc.applyPalette('custom', norm, false);
-				}
-				syncPalActive('custom');
-			};
 			inp.addEventListener('input', function() { onPaletteInput(false); });
 			inp.addEventListener('change', function() { onPaletteInput(true); });
+		});
+		this.bodyEl.querySelectorAll('[data-pal-hex]').forEach(function(hexInp) {
+			var k = hexInp.getAttribute('data-pal-hex');
+			var syncHexToColor = function() {
+				var raw = String(hexInp.value || '').trim();
+				if (!zpalette.isHexColor(raw)) return false;
+				hexInp.removeAttribute('aria-invalid');
+				var colorInp = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
+				if (colorInp) colorInp.value = raw.toLowerCase();
+				return true;
+			};
+			hexInp.addEventListener('input', function() {
+				var raw = String(hexInp.value || '').trim();
+				if (!zpalette.isHexColor(raw)) { hexInp.setAttribute('aria-invalid', 'true'); return; }
+				if (syncHexToColor()) onPaletteInput(false);
+			});
+			hexInp.addEventListener('change', function() {
+				var raw = String(hexInp.value || '').trim();
+				if (!zpalette.isHexColor(raw)) { hexInp.setAttribute('aria-invalid', 'true'); return; }
+				if (syncHexToColor()) onPaletteInput(true);
+			});
+			hexInp.addEventListener('blur', function() {
+				var raw = String(hexInp.value || '').trim();
+				var colorInp = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
+				if (!zpalette.isHexColor(raw)) {
+					hexInp.value = String((colorInp && colorInp.value) || '#000000').toUpperCase();
+					hexInp.removeAttribute('aria-invalid');
+					return;
+				}
+				if (colorInp && String(colorInp.value).toLowerCase() !== raw.toLowerCase()) {
+					colorInp.value = raw.toLowerCase();
+					onPaletteInput(true);
+				} else if (hexInp.value !== raw.toUpperCase()) {
+					hexInp.value = raw.toUpperCase();
+				}
+			});
+		});
+		this.bodyEl.querySelectorAll('[data-pal-quick]').forEach(function(dot) {
+			dot.addEventListener('click', function() {
+				var hex = dot.getAttribute('data-pal-quick');
+				if (!zpalette.isHexColor(hex)) return;
+				var colorInp = self.bodyEl.querySelector('[data-pal-custom="' + activePalField + '"]');
+				if (!colorInp) return;
+				colorInp.value = hex.toLowerCase();
+				var hexInp = self.bodyEl.querySelector('[data-pal-hex="' + activePalField + '"]');
+				if (hexInp) { hexInp.value = hex.toUpperCase(); hexInp.removeAttribute('aria-invalid'); }
+				onPaletteInput(true);
+				setActivePalField(activePalField);
+			});
 		});
 		var palResetBtn = this.bodyEl.querySelector('#zora-pal-reset');
 		if (palResetBtn) palResetBtn.addEventListener('click', function() {
@@ -1470,21 +1579,29 @@ return baseclass.extend({
 			list.innerHTML = all.map(function(name) {
 				var color = zpalette.ifaceColor(name, all, overrides);
 				var role = (groups.wans || []).indexOf(name) !== -1 ? 'WAN' : ((groups.vlans || []).indexOf(name) !== -1 ? 'VLAN' : 'LAN');
-				return '<label class="zora-pal-iface-row">' +
+				return '<div class="zora-pal-iface-row">' +
 					'<span class="zora-pal-iface-name mono">' + esc(name) + '</span>' +
 					'<span class="zora-pal-iface-role">' + esc(role) + '</span>' +
-					'<input type="color" class="zora-pal-iface-color" data-iface-color="' + esc(name) + '" value="' + esc(color.toLowerCase()) + '" aria-label="' + esc(L('接口区分色 ', 'Interface color ') + name) + '">' +
-				'</label>';
+					'<label class="zora-pal-swatch-ring zora-pal-iface-swatch-ring" style="--zora-pal-swatch:' + esc(color.toUpperCase()) + ';" title="' + esc(L('接口区分色 ', 'Interface color ') + name) + '">' +
+						'<input type="color" class="zora-pal-iface-color" data-iface-color="' + esc(name) + '" value="' + esc(color.toLowerCase()) + '" aria-label="' + esc(L('接口区分色 ', 'Interface color ') + name) + '">' +
+					'</label>' +
+				'</div>';
 			}).join('');
 			list.querySelectorAll('[data-iface-color]').forEach(function(inp) {
 				var onIface = function() {
 					var map = {};
 					list.querySelectorAll('[data-iface-color]').forEach(function(x) {
 						map[x.getAttribute('data-iface-color')] = x.value;
+						var ring = x.closest ? x.closest('.zora-pal-swatch-ring') : null;
+						if (ring && ring.style && zpalette.isHexColor(x.value)) ring.style.setProperty('--zora-pal-swatch', x.value.toUpperCase());
 					});
 					if (typeof zrpc.setIfaceColors === 'function') zrpc.setIfaceColors(map, false);
 				};
 				/* Persist only on change; input is reserved for local preview without writes. */
+				inp.addEventListener('input', function() {
+					var ring = inp.closest ? inp.closest('.zora-pal-swatch-ring') : null;
+					if (ring && ring.style && zpalette.isHexColor(inp.value)) ring.style.setProperty('--zora-pal-swatch', inp.value.toUpperCase());
+				});
 				inp.addEventListener('change', onIface);
 			});
 		};

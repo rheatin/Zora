@@ -2557,6 +2557,19 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 	assert.ok(/if \(persist\) \{[\s\S]*?zrpc\.setPaletteCustom\([^\n]*\)[\s\S]*?zrpc\.setPalette\('custom'[\s\S]*?\} else if \(typeof zrpc\.applyPalette === 'function'\)/.test(settingsSrc), 'input preview must only call applyPalette; change must persist');
 	assert.ok(settingsSrc.includes("L('多 WAN / 多 LAN / VLAN 区分色', 'Multi-WAN / Multi-LAN / VLAN Colors')"), 'conditional iface section label missing');
 	assert.ok(/\.zora-pal-card\.is-active\s*\{/.test(css) && /\.zora-pal-color-inp\s*\{/.test(css) && /\.zora-pal-iface-sec\[hidden\]\s*\{[^}]*display:\s*none/.test(css), 'palette card CSS missing active ring/custom inputs/iface hidden rule');
+	// Swatch chip + hex input + live preview bar + quick-pick dots polish.
+	assert.ok(settingsSrc.includes('zora-pal-live-bar') && settingsSrc.includes('data-pal-live=') && settingsSrc.includes('zora-pal-live-seg') && settingsSrc.includes('syncPaletteVisuals'), 'live 4-segment preview bar markup/sync missing');
+	assert.ok(settingsSrc.includes('zora-pal-swatch-ring') && settingsSrc.includes('data-pal-swatch=') && settingsSrc.includes('data-pal-hex=') && settingsSrc.includes('zora-pal-hex-inp') && settingsSrc.includes('maxlength="7"'), 'circular swatch ring + hex input markup missing');
+	assert.ok(settingsSrc.includes('zora-pal-quick-row') && settingsSrc.includes('zora-pal-quick-dot') && settingsSrc.includes('data-pal-quick=') && (settingsSrc.match(/\{ hex: '#[0-9A-Fa-f]{6}', zh:/g) || []).length >= 10, '10-12 curated quick-pick dots missing');
+	assert.ok(settingsSrc.includes('setActivePalField') && settingsSrc.includes('activePalField') && settingsSrc.includes('aria-invalid') && settingsSrc.includes('hexInp.addEventListener(\'blur\''), 'active channel / hex validation / blur revert behavior missing');
+	assert.ok(settingsSrc.includes('syncHexToColor') && settingsSrc.includes("hexInp.addEventListener('input'") && settingsSrc.includes("hexInp.addEventListener('change'"), 'hex input preview/persist listeners missing');
+	assert.ok(settingsSrc.includes('zora-pal-iface-swatch-ring') && settingsSrc.includes('class="zora-pal-swatch-ring zora-pal-iface-swatch-ring"'), 'iface color picker must reuse circular swatch ring');
+	assert.ok(/\.zora-pal-live-bar\s*\{[^}]*display:\s*flex[^}]*height:\s*10px/.test(css) && /\.zora-pal-live-seg\s*\{[^}]*flex:\s*1 1 0/.test(css), 'live preview bar CSS missing');
+	assert.ok(/\.zora-pal-swatch-ring\s*\{[^}]*width:\s*24px[^}]*height:\s*24px[^}]*border-radius:\s*50%/.test(css), '24x24 circular swatch ring CSS missing');
+	assert.ok(/\.zora-pal-color-inp\s*\{[^}]*opacity:\s*0/.test(css) && /\.zora-pal-iface-color\s*\{[^}]*opacity:\s*0/.test(css), 'native color inputs must be clipped/transparent inside swatch rings');
+	assert.ok(/\.zora-pal-hex-inp\s*\{[^}]*font-family:\s*var\(--font-mono\)/.test(css) && /\.zora-pal-hex-inp\[aria-invalid="true"\]\s*\{[^}]*var\(--danger\)/.test(css), 'hex input mono / invalid flag CSS missing');
+	assert.ok(/\.zora-pal-quick-dot\s*\{[^}]*width:\s*20px[^}]*height:\s*20px[^}]*border-radius:\s*50%/.test(css), 'quick-pick circular dot CSS missing');
+	assert.ok(/\.zora-pal-custom-field\.is-active\s*\{[^}]*var\(--accent-soft\)/.test(css) && /@media \(max-width: 760px\)[\s\S]*?\.zora-pal-custom-grid\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(css), 'active channel ring + <=760px 2x2 grid CSS missing');
 
 	// 6) Rust PREF_KEYS + strict validators + tests.
 	assert.ok(rpcRust.includes('"palette",') && rpcRust.includes('"palette_custom",') && rpcRust.includes('"iface_colors",'), 'PREF_KEYS must export palette keys');
