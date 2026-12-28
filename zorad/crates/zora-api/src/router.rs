@@ -1,7 +1,9 @@
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as AxumPath, State};
@@ -11,8 +13,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use tower_http::services::ServeDir;
 
@@ -21,7 +26,7 @@ use crate::auth::{
     DEFAULT_TOKENS_PATH,
 };
 use crate::ws::ws_handler;
-use crate::{ApiError, RpcDispatcher};
+use crate::{ApiError, RpcDispatcher, WsBroadcastTick};
 
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:9530";
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/zora/api_config.json";
@@ -33,6 +38,7 @@ pub const SERVICE_NAME: &str = "zorad";
 pub const SERVICE_VERSION: &str = "4.0.0-m1";
 
 const MAX_RPC_BODY_BYTES: usize = 1024 * 1024;
+const GZIP_MIN_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiConfigFile {
@@ -123,7 +129,8 @@ pub struct ApiState {
     pub tickets: Arc<WsTicketStore>,
     pub rate_limiter: Arc<AuthRateLimiter>,
     pub allowed_origins: Vec<String>,
-    pub ws_tx: broadcast::Sender<String>,
+    pub ws_tx: broadcast::Sender<WsBroadcastTick>,
+    pub latest_ws_tick: Arc<RwLock<Option<WsBroadcastTick>>>,
     pub ws_clients: Arc<AtomicUsize>,
     pub max_ws_clients: usize,
 }
@@ -133,7 +140,7 @@ impl ApiState {
         dispatcher: Arc<dyn RpcDispatcher>,
         tokens: Arc<TokenStore>,
         allowed_origins: Vec<String>,
-        ws_tx: broadcast::Sender<String>,
+        ws_tx: broadcast::Sender<WsBroadcastTick>,
         max_ws_clients: usize,
     ) -> Self {
         Self {
@@ -143,6 +150,7 @@ impl ApiState {
             rate_limiter: Arc::new(AuthRateLimiter::new()),
             allowed_origins: normalize_origins(allowed_origins),
             ws_tx,
+            latest_ws_tick: Arc::new(RwLock::new(None)),
             ws_clients: Arc::new(AtomicUsize::new(0)),
             max_ws_clients: max_ws_clients.max(1),
         }
@@ -236,7 +244,7 @@ async fn schema_handler(
     if let Err(resp) = authenticate_bearer(&state, peer_ip, &headers) {
         return resp;
     }
-    (StatusCode::OK, Json(state.dispatcher.schema())).into_response()
+    json_response(&state.dispatcher.schema(), &headers, true)
 }
 
 async fn rpc_handler(
@@ -258,7 +266,8 @@ async fn rpc_handler(
         );
     }
 
-    if state.dispatcher.is_write_method(&method) && scope == TokenScope::Readonly {
+    let is_write = state.dispatcher.is_write_method(&method);
+    if is_write && scope == TokenScope::Readonly {
         return json_error(
             StatusCode::FORBIDDEN,
             "readonly token cannot invoke write RPC",
@@ -283,7 +292,7 @@ async fn rpc_handler(
     };
 
     match state.dispatcher.dispatch(&method, params).await {
-        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(result) => json_response(&result, &headers, !is_write),
         Err(err) => {
             let status = if (400..600).contains(&err.code) {
                 StatusCode::from_u16(err.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
@@ -306,14 +315,14 @@ async fn ws_ticket_handler(
     };
 
     match state.tickets.issue(scope) {
-        Ok((ticket, expires_in)) => (
-            StatusCode::OK,
-            Json(json!({
+        Ok((ticket, expires_in)) => json_response(
+            &json!({
                 "ticket": ticket,
                 "expires_in": expires_in,
-            })),
-        )
-            .into_response(),
+            }),
+            &headers,
+            false,
+        ),
         Err(AuthError::TicketCapacityExceeded) => json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "too many pending WebSocket tickets",
@@ -323,6 +332,154 @@ async fn ws_ticket_handler(
             "failed to issue WebSocket ticket",
         ),
     }
+}
+
+/// Serializes JSON with optional RFC 9110 weak ETag / `304 Not Modified` and transparent
+/// `gzip` compression for bodies `>= 1024` bytes.
+fn json_response(value: &Value, req_headers: &HeaderMap, enable_etag: bool) -> Response {
+    let Ok(bytes) = serde_json::to_vec(value) else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to serialize JSON response",
+        );
+    };
+
+    let etag = if enable_etag {
+        let tag = compute_weak_etag(&bytes);
+        if if_none_match_matches(req_headers, &tag) {
+            let mut builder = Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            if let Ok(etag_val) = HeaderValue::from_str(&tag) {
+                builder = builder.header(header::ETAG, etag_val);
+            }
+            return builder
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+        }
+        Some(tag)
+    } else {
+        None
+    };
+
+    let (payload, is_gzip) = if bytes.len() >= GZIP_MIN_BYTES && accepts_gzip(req_headers) {
+        match gzip_compress(&bytes) {
+            Ok(compressed) => (compressed, true),
+            Err(_) => (bytes, false),
+        }
+    } else {
+        (bytes, false)
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )
+        .header(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+
+    if is_gzip {
+        builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    if let Ok(len_val) = HeaderValue::from_str(&payload.len().to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, len_val);
+    }
+    if let Some(tag) = etag {
+        if let Ok(etag_val) = HeaderValue::from_str(&tag) {
+            builder = builder.header(header::ETAG, etag_val);
+        }
+    }
+
+    builder
+        .body(Body::from(payload))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(crate) fn compute_weak_etag(uncompressed: &[u8]) -> String {
+    let digest = Sha256::digest(uncompressed);
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("W/\"{hex}\"")
+}
+
+/// RFC 9110 weak comparison for `If-None-Match` supporting `*` and comma-separated entity-tags.
+pub(crate) fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let target_opaque = current_etag.strip_prefix("W/").unwrap_or(current_etag);
+    for raw in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(val) = raw.to_str() else {
+            continue;
+        };
+        for candidate in split_etag_list(val) {
+            let trimmed = candidate.trim();
+            if trimmed == "*" {
+                return true;
+            }
+            let opaque = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+            if opaque == target_opaque {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn split_etag_list(input: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                items.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&input[start..]);
+    items
+}
+
+/// Returns `true` if `Accept-Encoding` advertises `gzip` without disabling it (`;q=0` / `;q=0.0`).
+pub(crate) fn accepts_gzip(headers: &HeaderMap) -> bool {
+    for raw in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(val) = raw.to_str() else {
+            continue;
+        };
+        for item in val.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().map(str::trim).unwrap_or("");
+            if !coding.eq_ignore_ascii_case("gzip") {
+                continue;
+            }
+            let mut disabled = false;
+            for param in parts {
+                if let Some((k, v)) = param.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("q") {
+                        if let Ok(q) = v.trim().parse::<f32>() {
+                            if q <= 0.0 {
+                                disabled = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !disabled {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn gzip_compress(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(data)?;
+    encoder.finish()
 }
 
 async fn api_not_found() -> Response {
@@ -379,7 +536,11 @@ fn apply_cors_headers(headers: &mut HeaderMap, origin: &str, is_preflight: bool)
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("Authorization, Content-Type"),
+            HeaderValue::from_static("Authorization, Content-Type, If-None-Match"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("ETag"),
         );
         if is_preflight {
             headers.insert(
@@ -439,6 +600,23 @@ mod tests {
             method: &str,
             params: Value,
         ) -> Result<Value, RpcDispatchError> {
+            if params.get("large").and_then(Value::as_bool) == Some(true) {
+                let items: Vec<Value> = (0..64)
+                    .map(|i| {
+                        json!({
+                            "id": i,
+                            "host": format!("device-{i:02}.lan"),
+                            "bytes_in": i * 1024,
+                            "bytes_out": i * 512,
+                        })
+                    })
+                    .collect();
+                return Ok(json!({
+                    "success": true,
+                    "method": method,
+                    "items": items,
+                }));
+            }
             Ok(json!({
                 "success": true,
                 "method": method,
@@ -745,5 +923,221 @@ mod tests {
 
         assert_eq!(fx.state.tickets.consume(ticket), Some(TokenScope::Readonly));
         assert_eq!(fx.state.tickets.consume(ticket), None);
+    }
+
+    #[tokio::test]
+    async fn http_gzip_compresses_large_json_and_respects_threshold_and_accept_encoding() {
+        use flate2::read::GzDecoder;
+        use std::io::Read as _;
+
+        let fx = make_fixture(vec!["https://panel.example.com".to_string()]);
+
+        // 1. Large body (>= 1024 B) + Accept-Encoding: gzip -> compressed with gzip + Vary header.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/rpc/selfcheck")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .header(header::ACCEPT_ENCODING, "br, gzip;q=0.9")
+            .header(header::ORIGIN, "https://panel.example.com")
+            .body(Body::from(r#"{"large":true}"#))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let vary = resp
+            .headers()
+            .get(header::VARY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(vary.contains("Accept-Encoding"), "Vary was: {vary}");
+        assert!(vary.contains("Origin"), "Vary was: {vary}");
+        let declared_len: usize = resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .expect("Content-Length header");
+
+        let compressed = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect gzip body")
+            .to_bytes();
+        assert_eq!(compressed.len(), declared_len);
+
+        let mut decoder = GzDecoder::new(compressed.as_ref());
+        let mut decompressed = Vec::new();
+        decoder
+            .read_to_end(&mut decompressed)
+            .expect("valid gzip stream");
+        assert!(decompressed.len() >= GZIP_MIN_BYTES);
+        assert!(compressed.len() < decompressed.len());
+        let parsed: Value = serde_json::from_slice(&decompressed).expect("valid JSON");
+        assert_eq!(parsed["success"], json!(true));
+        assert_eq!(parsed["items"].as_array().map(Vec::len), Some(64));
+
+        // 2. Large body with Accept-Encoding: identity / gzip;q=0 / gzip;q=0.000 -> uncompressed.
+        for ae in ["identity", "gzip;q=0", "gzip;q=0.0", "deflate, gzip; q=0.000"] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/rpc/selfcheck")
+                .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+                .header(header::ACCEPT_ENCODING, ae)
+                .body(Body::from(r#"{"large":true}"#))
+                .unwrap();
+            let resp = fx.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "Accept-Encoding: {ae}");
+            assert!(
+                resp.headers().get(header::CONTENT_ENCODING).is_none(),
+                "must not compress for Accept-Encoding: {ae}"
+            );
+            let body = read_json(resp).await;
+            assert_eq!(body["items"].as_array().map(Vec::len), Some(64));
+        }
+
+        // 3. Small body (< 1024 B) even with Accept-Encoding: gzip -> uncompressed.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/rpc/selfcheck")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
+        let body = read_json(resp).await;
+        assert_eq!(body["method"], json!("selfcheck"));
+    }
+
+    #[tokio::test]
+    async fn http_weak_etag_and_if_none_match_304_on_schema_and_readonly_rpc() {
+        let fx = make_fixture(vec![]);
+
+        // 1. GET /api/v1/schema emits weak ETag W/"<16hex>" and Vary: Accept-Encoding, Origin.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/schema")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let schema_etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("schema ETag")
+            .to_string();
+        assert!(schema_etag.starts_with("W/\"") && schema_etag.ends_with('"'));
+        assert_eq!(schema_etag.len(), 20); // W/" + 16 hex + "
+        assert_eq!(
+            resp.headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding, Origin")
+        );
+
+        // 2. Weak comparison variants (exact weak, strong form, comma list, *) all return 304.
+        let strong_form = schema_etag.strip_prefix("W/").unwrap().to_string();
+        let list_form = format!("W/\"deadbeef00000000\", {schema_etag}");
+        for inm in [schema_etag.as_str(), strong_form.as_str(), list_form.as_str(), "*"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/schema")
+                .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+                .header(header::IF_NONE_MATCH, inm)
+                .body(Body::empty())
+                .unwrap();
+            let resp = fx.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_MODIFIED, "INM={inm}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok()),
+                Some(schema_etag.as_str())
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::VARY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Accept-Encoding, Origin")
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert!(bytes.is_empty(), "304 response must have empty body");
+        }
+
+        // 3. Mismatched If-None-Match returns 200 OK with body.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/schema")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .header(header::IF_NONE_MATCH, "W/\"0000000000000000\"")
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["methods"], json!(["selfcheck", "ipblock"]));
+
+        // 4. Read-only POST /api/v1/rpc/{method} returns ETag (preserved with gzip) and 304 on match.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/rpc/selfcheck")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::from(r#"{"large":true}"#))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let rpc_etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("read-only RPC ETag")
+            .to_string();
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/rpc/selfcheck")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .header(header::IF_NONE_MATCH, &rpc_etag)
+            .body(Body::from(r#"{"large":true}"#))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp.headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(rpc_etag.as_str())
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.is_empty());
+
+        // 5. Write RPC never emits ETag and never short-circuits with 304.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/rpc/ipblock")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .header(header::IF_NONE_MATCH, "*")
+            .body(Body::from(r#"{"ip":"1.2.3.4"}"#))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::ETAG).is_none());
     }
 }

@@ -18,6 +18,7 @@ sha2 = "0.10"
 subtle = "2"
 getrandom = "0.2"
 base64 = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

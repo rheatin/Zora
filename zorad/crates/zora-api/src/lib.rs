@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
 use tokio::sync::{broadcast, watch};
 
 pub use auth::{
@@ -19,6 +18,13 @@ pub use router::{
     build_router, ApiConfig, ApiConfigFile, ApiState, PeerIp, DEFAULT_BIND_ADDR,
     DEFAULT_CONFIG_PATH, DEFAULT_MAX_WS_CLIENTS,
 };
+pub use ws::{compute_json_delta, WS_FULL_CHECKPOINT_INTERVAL};
+
+#[derive(Clone, Debug)]
+pub struct WsBroadcastTick {
+    pub seq: u64,
+    pub snapshot: Arc<serde_json::Value>,
+}
 
 #[derive(Debug, Clone)]
 pub struct RpcDispatchError {
@@ -92,7 +98,7 @@ where
     }
 
     // Drop the initial receiver immediately so `receiver_count()` reflects connected WS clients only.
-    let (ws_tx, _) = broadcast::channel::<String>(cfg.ws_broadcast_capacity.max(1));
+    let (ws_tx, _) = broadcast::channel::<WsBroadcastTick>(cfg.ws_broadcast_capacity.max(1));
 
     let state = Arc::new(ApiState::new(
         Arc::clone(&dispatcher),
@@ -110,11 +116,13 @@ where
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let pub_dispatcher = Arc::clone(&dispatcher);
     let pub_tx = ws_tx;
+    let pub_latest = Arc::clone(&state.latest_ws_tick);
     let interval_ms = cfg.ws_broadcast_interval_ms.max(100);
 
     let publisher = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut seq: u64 = 0;
         loop {
             tokio::select! {
                 changed = stop_rx.changed() => {
@@ -127,14 +135,14 @@ where
                     if pub_tx.receiver_count() == 0 {
                         continue;
                     }
-                    let snap = pub_dispatcher.ws_snapshot().await;
-                    let frame = json!({
-                        "type": "telemetry",
-                        "data": snap,
-                    });
-                    if let Ok(text) = serde_json::to_string(&frame) {
-                        let _ = pub_tx.send(text);
+                    seq += 1;
+                    let snapshot = Arc::new(pub_dispatcher.ws_snapshot().await);
+                    let tick = WsBroadcastTick { seq, snapshot };
+                    {
+                        let mut guard = pub_latest.write().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(tick.clone());
                     }
+                    let _ = pub_tx.send(tick);
                 }
             }
         }
@@ -158,6 +166,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::net::Ipv4Addr;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
