@@ -1810,6 +1810,10 @@ pub fn statvfs_storage(path: &str) -> Option<StorageInfo> {
     })
 }
 
+fn default_ring_log_max_rows() -> u64 {
+    2000
+}
+
 /// Retention and log-size policy matching v3 `zora/json.lua` (`storage_policy.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoragePolicy {
@@ -1823,6 +1827,10 @@ pub struct StoragePolicy {
     pub wan_pulse_days: u64,
     pub log_max_kb: u64,
     pub evlog_max_lines: u64,
+    #[serde(default = "default_ring_log_max_rows")]
+    pub dns_log_max_rows: u64,
+    #[serde(default = "default_ring_log_max_rows")]
+    pub flow_log_max_rows: u64,
 }
 
 impl Default for StoragePolicy {
@@ -1838,6 +1846,8 @@ impl Default for StoragePolicy {
             wan_pulse_days: 7,
             log_max_kb: 256,
             evlog_max_lines: 800,
+            dns_log_max_rows: 2000,
+            flow_log_max_rows: 2000,
         }
     }
 }
@@ -1864,6 +1874,10 @@ struct RawStoragePolicy {
     log_max_kb: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_u64_lenient")]
     evlog_max_lines: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    dns_log_max_rows: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    flow_log_max_rows: Option<u64>,
 }
 
 /// Read `<state_dir>/storage_policy.json` (if present), filling missing fields with v3 defaults
@@ -1888,6 +1902,14 @@ pub fn read_storage_policy(state_dir: &Path) -> StoragePolicy {
             .evlog_max_lines
             .unwrap_or(def.evlog_max_lines)
             .clamp(200, 20000),
+        dns_log_max_rows: raw
+            .dns_log_max_rows
+            .unwrap_or(def.dns_log_max_rows)
+            .clamp(500, 20000),
+        flow_log_max_rows: raw
+            .flow_log_max_rows
+            .unwrap_or(def.flow_log_max_rows)
+            .clamp(500, 20000),
     }
 }
 
@@ -3198,6 +3220,8 @@ config host
         assert_eq!(def.wan_pulse_days, 7);
         assert_eq!(def.log_max_kb, 256);
         assert_eq!(def.evlog_max_lines, 800);
+        assert_eq!(def.dns_log_max_rows, 2000);
+        assert_eq!(def.flow_log_max_rows, 2000);
 
         fs::write(
             dir.join("storage_policy.json"),
@@ -3209,6 +3233,25 @@ config host
         assert_eq!(pol.log_max_kb, 16384);
         assert_eq!(pol.evlog_max_lines, 200);
         assert_eq!(pol.traffic_1h_days, 30);
+        assert_eq!(pol.dns_log_max_rows, 2000);
+        assert_eq!(pol.flow_log_max_rows, 2000);
+
+        // Verify ring log retention clamping (500..=20000) and direct serde fallback.
+        fs::write(
+            dir.join("storage_policy.json"),
+            r#"{"dns_log_max_rows":100,"flow_log_max_rows":999999}"#,
+        )
+        .unwrap();
+        let clamped = read_storage_policy(&dir);
+        assert_eq!(clamped.dns_log_max_rows, 500);
+        assert_eq!(clamped.flow_log_max_rows, 20000);
+
+        let legacy: StoragePolicy = serde_json::from_str(
+            r#"{"traffic_1m_days":7,"traffic_1h_days":30,"traffic_1d_days":90,"ledger_days":35,"app_days":7,"presence_days":7,"dnshits_days":30,"wan_pulse_days":7,"log_max_kb":256,"evlog_max_lines":800}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.dns_log_max_rows, 2000);
+        assert_eq!(legacy.flow_log_max_rows, 2000);
         let _ = fs::remove_dir_all(&dir);
     }
 

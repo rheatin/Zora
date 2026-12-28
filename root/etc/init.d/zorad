@@ -55,27 +55,66 @@ zora_daemon_ready() {
 		&& /usr/bin/ucode -c /usr/sbin/zora-daemon >/dev/null 2>&1
 }
 
-handoff_primary_ubus() {
-	# Stop v3 services first (zora-daemon's service_stopped() may chmod 755 zora.core).
-	if [ -x /etc/init.d/zora-daemon ]; then
-		/etc/init.d/zora-daemon stop 2>/dev/null || true
+zora_daemon_is_running() {
+	if [ -x /etc/init.d/zora-daemon ] && /etc/init.d/zora-daemon running >/dev/null 2>&1; then
+		return 0
 	fi
-	if [ -x /etc/init.d/zora-watch ]; then
+	local _dp _pid _cmd
+	for _dp in /proc/[0-9]*/cmdline; do
+		[ -r "$_dp" ] || continue
+		_pid=${_dp#/proc/}
+		_pid=${_pid%/cmdline}
+		case "$_pid" in
+			''|*[!0-9]*) continue ;;
+		esac
+		[ "$_pid" = "$$" ] && continue
+		[ -n "${PPID:-}" ] && [ "$_pid" = "$PPID" ] && continue
+		_cmd=$({ tr '\0' ' ' < "$_dp"; } 2>/dev/null)
+		case "$_cmd" in
+			"/usr/bin/ucode /usr/sbin/zora-daemon"|"ucode /usr/sbin/zora-daemon"|"/usr/bin/ucode /usr/sbin/zora-daemon "*|"ucode /usr/sbin/zora-daemon "*)
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+
+handoff_primary_ubus() {
+	local _i _stopped_daemon=0
+
+	# Only stop v3 zora-daemon if actually running: calling `zora-daemon stop`
+	# when already stopped still triggers service_stopped(), which chmod 755s
+	# /usr/libexec/rpcd/zora.core and fires an async `rpcd reload` race.
+	if [ -x /etc/init.d/zora-daemon ] && zora_daemon_is_running; then
+		/etc/init.d/zora-daemon stop 2>/dev/null || true
+		_stopped_daemon=1
+		if zora_daemon_is_running; then
+			sleep 1
+		fi
+	fi
+	if [ -x /etc/init.d/zora-watch ] && /etc/init.d/zora-watch running >/dev/null 2>&1; then
 		/etc/init.d/zora-watch stop 2>/dev/null || true
 	fi
 
-	# Prevent rpcd from registering its exec plugin while zorad owns zora.core.
-	if [ -x /usr/libexec/rpcd/zora.core ]; then
+	# Always strip +x on rpcd's exec plugin AFTER stopping zora-daemon so rpcd
+	# cannot re-register zora.core while zorad owns it.
+	if [ -f /usr/libexec/rpcd/zora.core ]; then
 		chmod 644 /usr/libexec/rpcd/zora.core 2>/dev/null || true
-		/etc/init.d/rpcd reload 2>/dev/null || true
 	fi
 
-	# If rpcd still holds zora.core (runtime transition), release it cleanly.
-	if ubus list zora.core >/dev/null 2>&1 && ! find_zorad_pid >/dev/null 2>&1; then
-		/etc/init.d/rpcd reload 2>/dev/null || true
-		if ubus list zora.core >/dev/null 2>&1 && ! find_zorad_pid >/dev/null 2>&1; then
+	# If zora.core is still held on ubus (by rpcd, NOT a running zorad), or if
+	# stopping zora-daemon just fired an async rpcd reload, restart rpcd
+	# synchronously (never touches LAN/fw4/dnsmasq) and wait up to 2s until
+	# zora.core clears so zorad claims it immediately without backoff.
+	if ! find_zorad_pid >/dev/null 2>&1; then
+		if [ "$_stopped_daemon" -eq 1 ] || ubus list zora.core >/dev/null 2>&1; then
 			/etc/init.d/rpcd restart 2>/dev/null || true
-			ubus list zora.core >/dev/null 2>&1 && sleep 1
+			_i=0
+			while [ "$_i" -lt 2 ]; do
+				ubus list zora.core >/dev/null 2>&1 || break
+				sleep 1
+				_i=$((_i + 1))
+			done
 		fi
 	fi
 }

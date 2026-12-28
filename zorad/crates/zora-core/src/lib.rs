@@ -1,10 +1,11 @@
-//! `zora-core`: Complete M3 162-RPC dispatcher (64 read-only + 88 write + 10 internal schedulers),
+//! `zora-core`: Complete M3 164-RPC dispatcher (66 read-only + 88 write + 10 internal schedulers),
 //! parameter compatibility layer, stat-keyed JSON file cache, crash-safe WAL, pure-Rust Netlink,
 //! declarative nftables/dnsmasq reconciliation, and pooled Honk HTTP/1.1 client.
 
 pub mod honk;
 pub mod netlink;
 pub mod params;
+pub mod ringlog;
 pub mod rpc;
 pub mod rpc_appid;
 pub mod rpc_policy;
@@ -23,6 +24,7 @@ pub mod state;
 pub mod wal;
 pub mod write_util;
 
+pub use ringlog::{DnsLogEntry, FlowLogEntry, PersistentRingLog};
 pub use rpc::{ZoraConfig, ZoraDispatcher};
 pub use scheduler::spawn_background_schedulers;
 pub use snapshot::{SnapshotHub, SNAPSHOT_TTL};
@@ -68,9 +70,9 @@ pub const M1_READ_ONLY_RPCS: &[&str] = &[
     "ebpfstats",
 ];
 
-/// All 46 strictly read-only M2 RPCs implemented across the 5 modular M2 files.
+/// All 48 strictly read-only M2 RPCs implemented across the 5 modular M2 files.
 pub const M2_READ_ONLY_RPCS: &[&str] = &[
-    // Telemetry (7) — rpc_telemetry.rs
+    // Telemetry (8) — rpc_telemetry.rs
     "trafficseries",
     "trend",
     "devicetraffic",
@@ -78,14 +80,16 @@ pub const M2_READ_ONLY_RPCS: &[&str] = &[
     "wanpulseseries",
     "proxyledger",
     "flows",
+    "flowlog",
     // AppID (5) — rpc_appid.rs
     "applist",
     "appstats",
     "appendpoints",
     "devapps",
     "siglist",
-    // Security / DNS / Ingress (7) — rpc_security.rs
+    // Security / DNS / Ingress (8) — rpc_security.rs
     "dnsradar",
+    "dnslog",
     "domainhits",
     "domainlist",
     "ingressradar",
@@ -227,19 +231,19 @@ pub fn is_m1_rpc(method: &str) -> bool {
     M1_READ_ONLY_RPCS.contains(&method)
 }
 
-/// Returns `true` if `method` is one of the 46 M2 read-only RPCs.
+/// Returns `true` if `method` is one of the 48 M2 read-only RPCs.
 pub fn is_m2_rpc(method: &str) -> bool {
     M2_READ_ONLY_RPCS.contains(&method)
 }
 
-/// Returns `true` if `method` is one of the 64 read-only RPCs (18 M1 + 46 M2).
+/// Returns `true` if `method` is one of the 66 read-only RPCs (18 M1 + 48 M2).
 pub fn is_read_only_rpc(method: &str) -> bool {
     is_m1_rpc(method) || is_m2_rpc(method)
 }
 
 /// External API allowlist + hard blocklist.
-/// Always returns `false` for all 10 `INTERNAL_ONLY_RPCS`, and `true` for all 152 external
-/// RPCs (64 read-only + 88 admin write). `zora-api` enforces `TokenScope::Admin` whenever
+/// Always returns `false` for all 10 `INTERNAL_ONLY_RPCS`, and `true` for all 154 external
+/// RPCs (66 read-only + 88 admin write). `zora-api` enforces `TokenScope::Admin` whenever
 /// `is_write_method(method)` returns `true`.
 pub fn is_allowed_external(method: &str) -> bool {
     if is_internal_only_rpc(method) {
@@ -249,7 +253,7 @@ pub fn is_allowed_external(method: &str) -> bool {
 }
 
 /// Read/write RPC classification.
-/// All 64 M1+M2 read-only RPCs return `false`; known M3 mutating RPCs return `true`.
+/// All 66 M1+M2 read-only RPCs return `false`; known M3 mutating RPCs return `true`.
 pub fn is_write_method(method: &str) -> bool {
     if is_read_only_rpc(method) {
         return false;
@@ -257,7 +261,7 @@ pub fn is_write_method(method: &str) -> bool {
     KNOWN_WRITE_RPCS.contains(&method)
 }
 
-/// Returns `MethodSpec` definitions for all 162 M3 ubus methods (64 read-only + 88 write +
+/// Returns `MethodSpec` definitions for all 164 M3 ubus methods (66 read-only + 88 write +
 /// 10 internal) with exact v3 `IDX.RPC_SCHEMA` parameter names and types.
 pub fn ubus_method_specs() -> Vec<MethodSpec> {
     let s = |name: &str| (name.to_string(), BlobMsgType::String);
@@ -291,7 +295,7 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("tunnelsget", vec![]),
         MethodSpec::new("list", vec![s("probe")]),
         MethodSpec::new("ebpfstats", vec![]),
-        // M2 Telemetry (7)
+        // M2 Telemetry (8)
         MethodSpec::new(
             "trafficseries",
             vec![s("span"), s("start_ts"), s("end_ts"), s("max_points")],
@@ -305,14 +309,36 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         ),
         MethodSpec::new("proxyledger", vec![s("range"), s("show_stale")]),
         MethodSpec::new("flows", vec![]),
+        MethodSpec::new(
+            "flowlog",
+            vec![
+                s("q"),
+                s("client"),
+                s("mode"),
+                s("app"),
+                s("offset"),
+                s("limit"),
+            ],
+        ),
         // M2 AppID (5)
         MethodSpec::new("applist", vec![]),
         MethodSpec::new("appstats", vec![s("range")]),
         MethodSpec::new("appendpoints", vec![s("app"), s("ip"), s("mac")]),
         MethodSpec::new("devapps", vec![s("ip"), s("mac"), s("range")]),
         MethodSpec::new("siglist", vec![s("name")]),
-        // M2 Security / DNS / Ingress (7)
+        // M2 Security / DNS / Ingress (8)
         MethodSpec::new("dnsradar", vec![s("range")]),
+        MethodSpec::new(
+            "dnslog",
+            vec![
+                s("q"),
+                s("client"),
+                s("status"),
+                s("qtype"),
+                s("offset"),
+                s("limit"),
+            ],
+        ),
         MethodSpec::new("domainhits", vec![s("limit"), s("range")]),
         MethodSpec::new("domainlist", vec![s("q"), s("limit")]),
         MethodSpec::new("ingressradar", vec![]),
@@ -558,7 +584,7 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
     ]
 }
 
-/// Build the JSON schema descriptor returned by `GET /api/v1/schema` (152 external RPCs;
+/// Build the JSON schema descriptor returned by `GET /api/v1/schema` (154 external RPCs;
 /// all 10 internal-only RPCs are strictly omitted), reflecting whether the daemon is running
 /// in `--read-only` mode.
 pub fn rpc_schema_json_with_mode(read_only: bool) -> Value {

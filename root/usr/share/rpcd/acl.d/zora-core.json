@@ -67,7 +67,9 @@
 					"customiconsget",
 					"iconsearch",
 					"geoipstatus",
-					"ebpfstats"
+					"ebpfstats",
+					"dnslog",
+					"flowlog"
 				]
 			}
 		},

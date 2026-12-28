@@ -1862,6 +1862,10 @@ impl ZoraDispatcher {
             td.join("zora-dnshits-cursor.json"),
             td.join("zora-dnshits-cache.json"),
         ];
+        let dns_log_flash = vec![sd.join("dns-log.jsonl")];
+        let dns_log_tmpfs = vec![td.join("zora-dns-log.jsonl")];
+        let flow_log_flash = vec![sd.join("flow-log.jsonl")];
+        let flow_log_tmpfs = vec![td.join("zora-flow-log.jsonl")];
         let wan_pulse_flash = vec![sd.join("wan_pulse.json"), sd.join("wan_pulse_mins.json")];
         let wan_pulse_tmpfs = vec![
             td.join("zora-wan-pulse.json"),
@@ -1877,7 +1881,7 @@ impl ZoraDispatcher {
 
         let mut seen_flash: HashMap<PathBuf, u64> = HashMap::new();
         let mut seen_tmpfs: HashMap<PathBuf, u64> = HashMap::new();
-        let mut items: Vec<Value> = Vec::with_capacity(10);
+        let mut items: Vec<Value> = Vec::with_capacity(12);
 
         let push_item = |items: &mut Vec<Value>,
                          id: &str,
@@ -2059,6 +2063,44 @@ impl ZoraDispatcher {
             &mut seen_flash,
             &mut seen_tmpfs,
         );
+
+        // 8b. dns_log
+        let dns_log_rows = self.dns_log.lock().map(|g| g.len()).unwrap_or(0);
+        push_item(
+            &mut items,
+            "dns_log",
+            "flash+tmpfs",
+            Some(&dns_log_flash),
+            Some(&dns_log_tmpfs),
+            format!("{} / {} rows", dns_log_rows, pol.dns_log_max_rows),
+            None,
+            false,
+            &mut seen_flash,
+            &mut seen_tmpfs,
+        );
+        if let Some(Value::Object(obj)) = items.last_mut() {
+            obj.insert("rows".to_string(), json!(dns_log_rows));
+            obj.insert("max_rows".to_string(), json!(pol.dns_log_max_rows));
+        }
+
+        // 8c. flow_log
+        let flow_log_rows = self.flow_log.lock().map(|g| g.len()).unwrap_or(0);
+        push_item(
+            &mut items,
+            "flow_log",
+            "flash+tmpfs",
+            Some(&flow_log_flash),
+            Some(&flow_log_tmpfs),
+            format!("{} / {} rows", flow_log_rows, pol.flow_log_max_rows),
+            None,
+            false,
+            &mut seen_flash,
+            &mut seen_tmpfs,
+        );
+        if let Some(Value::Object(obj)) = items.last_mut() {
+            obj.insert("rows".to_string(), json!(flow_log_rows));
+            obj.insert("max_rows".to_string(), json!(pol.flow_log_max_rows));
+        }
 
         // 9. wan_pulse
         push_item(
@@ -4504,6 +4546,103 @@ mod tests {
             .unwrap()
             .get("retention_days")
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn test_rpc_storagestatus_ringlog_items_and_policy() {
+        let td = TestDir::new("storage_ringlog");
+        let state_dir = td.path().join("state");
+        let tmp_dir = td.path().join("tmp");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        fs::write(
+            state_dir.join("storage_policy.json"),
+            r#"{"dns_log_max_rows":1200,"flow_log_max_rows":3500}"#,
+        )
+        .unwrap();
+
+        let d = build_dispatcher(&state_dir, &tmp_dir).await;
+        {
+            let mut g = d.dns_log.lock().unwrap();
+            for i in 0..2u64 {
+                g.push(crate::ringlog::DnsLogEntry {
+                    ts: 1_700_000_000 + i,
+                    client_ip: "192.168.1.2".to_string(),
+                    client_name: "phone".to_string(),
+                    domain: format!("q{i}.example.com"),
+                    qtype: "A".to_string(),
+                    status: "allowed".to_string(),
+                    rcode: 0,
+                    answers: vec!["1.1.1.1".to_string()],
+                    source: "ebpf".to_string(),
+                });
+            }
+            assert!(g.flush_tmp_if_due(1_700_000_100, 0, true, false));
+            assert!(g.checkpoint_flash_if_due(1_700_000_100, 0, true, false));
+        }
+        {
+            let mut g = d.flow_log.lock().unwrap();
+            for i in 0..3u64 {
+                g.push(crate::ringlog::FlowLogEntry {
+                    ts: 1_700_000_000 + i,
+                    start_ts: 1_700_000_000 + i,
+                    client_ip: "192.168.1.2".to_string(),
+                    client_name: "phone".to_string(),
+                    domain: format!("f{i}.example.com"),
+                    dst_ip: "8.8.8.8".to_string(),
+                    dst_port: 443,
+                    proto: "tcp".to_string(),
+                    app: "Web".to_string(),
+                    outbound: "DIRECT".to_string(),
+                    node: String::new(),
+                    mode: "direct".to_string(),
+                    up: 10,
+                    dn: 20,
+                    bytes: 30,
+                });
+            }
+            assert!(g.flush_tmp_if_due(1_700_000_100, 0, true, false));
+            assert!(g.checkpoint_flash_if_due(1_700_000_100, 0, true, false));
+        }
+
+        let dns_flash_sz = fs::metadata(state_dir.join("dns-log.jsonl")).unwrap().len();
+        let dns_tmp_sz = fs::metadata(tmp_dir.join("zora-dns-log.jsonl")).unwrap().len();
+        let flow_flash_sz = fs::metadata(state_dir.join("flow-log.jsonl")).unwrap().len();
+        let flow_tmp_sz = fs::metadata(tmp_dir.join("zora-flow-log.jsonl")).unwrap().len();
+        assert!(dns_flash_sz > 0 && dns_tmp_sz > 0 && flow_flash_sz > 0 && flow_tmp_sz > 0);
+
+        let res = d.rpc_storagestatus();
+        assert_eq!(res["success"], true);
+        assert_eq!(res["policy"]["dns_log_max_rows"], 1200);
+        assert_eq!(res["policy"]["flow_log_max_rows"], 3500);
+        assert_eq!(
+            res["flash_total_bytes"].as_u64().unwrap(),
+            dns_flash_sz + flow_flash_sz
+        );
+        assert_eq!(
+            res["tmpfs_total_bytes"].as_u64().unwrap(),
+            dns_tmp_sz + flow_tmp_sz
+        );
+
+        let items = res["items"].as_array().unwrap();
+        let dns_item = items.iter().find(|i| i["id"] == "dns_log").unwrap();
+        assert_eq!(dns_item["location"], "flash+tmpfs");
+        assert_eq!(dns_item["flash_bytes"], dns_flash_sz);
+        assert_eq!(dns_item["tmpfs_bytes"], dns_tmp_sz);
+        assert_eq!(dns_item["bytes"], dns_flash_sz + dns_tmp_sz);
+        assert_eq!(dns_item["rows"], 2);
+        assert_eq!(dns_item["max_rows"], 1200);
+        assert_eq!(dns_item["cleanable"], true);
+
+        let flow_item = items.iter().find(|i| i["id"] == "flow_log").unwrap();
+        assert_eq!(flow_item["location"], "flash+tmpfs");
+        assert_eq!(flow_item["flash_bytes"], flow_flash_sz);
+        assert_eq!(flow_item["tmpfs_bytes"], flow_tmp_sz);
+        assert_eq!(flow_item["bytes"], flow_flash_sz + flow_tmp_sz);
+        assert_eq!(flow_item["rows"], 3);
+        assert_eq!(flow_item["max_rows"], 3500);
+        assert_eq!(flow_item["cleanable"], true);
     }
 
     #[tokio::test]

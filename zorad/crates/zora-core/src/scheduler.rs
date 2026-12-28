@@ -7,11 +7,13 @@
 //! - Stay 100% passive when `dispatcher.cfg.read_only` (`--read-only` shadow mode).
 //! - Keep every tmpfs/flash file and in-memory buffer strictly bounded.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Stdio;
 use std::str::FromStr;
@@ -19,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
@@ -29,8 +32,13 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval_at, timeout, Duration, Instant as TokioInstant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
+use crate::honk::HonkConnection;
 use crate::params::{param_i64, param_str};
-use crate::rpc::{is_non_proxy_ob, val_u64, ZoraDispatcher};
+use crate::ringlog::{DnsLogEntry, FlowLogEntry};
+use crate::rpc::{
+    build_ip_to_mac, flow_4tuple_key, is_non_proxy_ob, resolve_alias_mac, val_u64, ActiveFlowMeta,
+    BlockedDomainsSnapshot, FlowRate2s, PendingDnsHit, TrafficHistHoursSlim, ZoraDispatcher,
+};
 use crate::state::{
     clean_geo_ip, detect_wan_dev, format_local_day, format_local_hour, is_private_or_special_ip,
     local_tm, normalize_mac, now_unix_secs, proc_find_pid_by_name, read_arp_entries,
@@ -45,7 +53,13 @@ use crate::write_util::{
 
 const TRAFFIC_RING_MAX: usize = 180;
 const HONK_SEEN_MAX: usize = 2048;
+const HONK_RETAIN_SEC: u64 = 180;
 const HONK_PENDING_MAX: usize = 2048;
+const CT_SEEN_MAX: usize = 8192;
+const CT_RETAIN_SEC: u64 = 180;
+const MAX_FIRST_SIGHT_FLOW_BYTES: u64 = 50 * 1024 * 1024;
+const FLOW_RATES_2S_TTL_SEC: u64 = 10;
+const FLOW_RATES_2S_MAX: usize = 2048;
 const WAN_PULSE_MAX_SAMPLES: usize = 240;
 const WAN_PULSE_MAX_IP_CHANGES: usize = 50;
 const FLASH_CHECKPOINT_SEC: u64 = 900;
@@ -55,6 +69,11 @@ const PRESENCE_PRUNE_SLOT_AGE: u64 = 900 * 100;
 const PRESENCE_OFFLINE_GRACE_SEC: u64 = 90;
 const PRESENCE_OFFLINE_MISS_LIMIT: u64 = 2;
 const PRESENCE_MAX_EVENTS: usize = 300;
+const PRESENCE_MAX_L2_PROBES: usize = 12;
+const FINAL_WATCH_PENDING_MAX: usize = 500;
+const FINAL_WATCH_SEEN_MAX: usize = 3000;
+const FINAL_WATCH_SEEN_KEEP: usize = 1500;
+const FINAL_WATCH_FLUSH_SEC: u64 = 30;
 const LOGIN_LOG_MAX_LINES: usize = 5000;
 const HIT_BUF_MAX_LINES: usize = 2048;
 const PROBE_SYNTHETIC_IP: &str = "192.0.2.254";
@@ -63,6 +82,17 @@ const FALLBACK_WAN_PROBE_IP: &str = "119.29.29.29";
 const AUTODIRECT_BIN_PATH: &str = "/usr/sbin/zora-autodirect";
 const WALLPAPER_REFRESH_SECS: u64 = 21_600;
 const LOGREAD_RESPAWN_BACKOFF_SECS: u64 = 3;
+const ACTIVE_FLOWS_META_MAX: usize = 4096;
+const FLOW_REAP_IDLE_SEC: u64 = 4;
+const RINGLOG_TMP_FLUSH_SEC: u64 = 10;
+const MAX_BLOCKED_DOMAINS_CACHE: usize = 200_000;
+const MAX_ALLOW_DOMAINS_CACHE: usize = 16_384;
+const MAX_DOMAINS_JSON_STREAM_BYTES: u64 = 32 * 1024 * 1024;
+const DNSHITS_PENDING_MAX: usize = 1024;
+const DNSHITS_TMP_FLUSH_SEC: u64 = 5;
+const DNSHITS_MAX_RECENT: usize = 300;
+const DNSHITS_MAX_HOUR_DOMAINS: usize = 200;
+const DNSHITS_MAX_HOUR_CLIENTS: usize = 100;
 
 /// RAII drop guard that unconditionally clears an `AtomicBool` flag on exit, panic, or task abort.
 struct AtomicFlagReset(Arc<AtomicBool>);
@@ -261,6 +291,364 @@ pub(crate) fn parse_logread_line(line: &str) -> Option<ParsedLogEvent> {
         user,
         detail: detail.to_string(),
     })
+}
+
+/// Structured dnsmasq query line parsed from `logread -f`:
+/// `... dnsmasq[PID]: query[TYPE] DOMAIN from CLIENT_IP`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedDnsmasqQuery {
+    pub qtype: String,
+    pub domain: String,
+    pub client_ip: String,
+}
+
+/// Parse a `dnsmasq` `query[TYPE] DOMAIN from CLIENT_IP` line from `logread -f`.
+pub(crate) fn parse_dnsmasq_query_line(line: &str) -> Option<ParsedDnsmasqQuery> {
+    if !line.contains("dnsmasq") {
+        return None;
+    }
+    let q_pos = line.find("query[")?;
+    let after_q = &line[q_pos + 6..];
+    let close_br = after_q.find(']')?;
+    let qtype_raw = after_q[..close_br].trim();
+    if qtype_raw.is_empty() || qtype_raw.len() > 16 {
+        return None;
+    }
+    let rest = after_q[close_br + 1..].trim_start();
+    let mut parts = rest.split_whitespace();
+    let dom_raw = parts.next()?;
+    let from_kw = parts.next()?;
+    if from_kw != "from" {
+        return None;
+    }
+    let ip_raw = parts.next()?.trim_end_matches([',', ';', ')', '>']);
+    let client_ip = parse_canonical_ip(ip_raw)?.to_string();
+    let domain = dom_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() || domain.len() > 255 {
+        return None;
+    }
+    Some(ParsedDnsmasqQuery {
+        qtype: qtype_raw.to_ascii_uppercase(),
+        domain,
+        client_ip,
+    })
+}
+
+struct DomainKeysSetSeed {
+    max_items: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for DomainKeysSetSeed {
+    type Value = HashSet<String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DomainKeysSetSeed {
+    type Value = HashSet<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a domains.json domain map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let _ = map.next_value::<IgnoredAny>()?;
+            if out.len() < self.max_items {
+                let dom = key.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !dom.is_empty() {
+                    out.insert(dom);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(HashSet::new())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(HashSet::new())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(HashSet::new())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(HashSet::new())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(HashSet::new())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(HashSet::new())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(HashSet::new())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(HashSet::new())
+    }
+}
+
+struct LenientBoolSeed;
+
+impl<'de> DeserializeSeed<'de> for LenientBoolSeed {
+    type Value = Option<bool>;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LenientBoolSeed {
+    type Value = Option<bool>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a lenient optional bool")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Some(v != 0))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Some(v != 0))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(Some(true)),
+            "0" | "false" | "no" | "off" => Ok(Some(false)),
+            _ => Ok(None),
+        }
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct LenientU64Seed;
+
+impl<'de> DeserializeSeed<'de> for LenientU64Seed {
+    type Value = u64;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LenientU64Seed {
+    type Value = u64;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a lenient u64")
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(v)
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(if v >= 0 { v as u64 } else { 0 })
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(if v.is_finite() && v >= 0.0 {
+            v as u64
+        } else {
+            0
+        })
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(v.trim().parse::<u64>().unwrap_or(0))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(0)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(0)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(0)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(0)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(0)
+    }
+}
+
+struct BlockedDomainsRootSeed;
+
+impl<'de> DeserializeSeed<'de> for BlockedDomainsRootSeed {
+    type Value = BlockedDomainsSnapshot;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for BlockedDomainsRootSeed {
+    type Value = BlockedDomainsSnapshot;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a domains.json root object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut snap = BlockedDomainsSnapshot {
+            enabled: true,
+            paused_until: 0,
+            blocked: HashSet::new(),
+            allow: HashSet::new(),
+        };
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "enabled" => {
+                    if let Some(b) = map.next_value_seed(LenientBoolSeed)? {
+                        snap.enabled = b;
+                    }
+                }
+                "paused_until" => {
+                    snap.paused_until = map.next_value_seed(LenientU64Seed)?;
+                }
+                "names" => {
+                    snap.blocked = map.next_value_seed(DomainKeysSetSeed {
+                        max_items: MAX_BLOCKED_DOMAINS_CACHE,
+                    })?;
+                }
+                "allow" => {
+                    snap.allow = map.next_value_seed(DomainKeysSetSeed {
+                        max_items: MAX_ALLOW_DOMAINS_CACHE,
+                    })?;
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(snap)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(BlockedDomainsSnapshot {
+            enabled: true,
+            ..Default::default()
+        })
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(BlockedDomainsSnapshot {
+            enabled: true,
+            ..Default::default()
+        })
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(BlockedDomainsSnapshot {
+            enabled: true,
+            ..Default::default()
+        })
+    }
+}
+
+fn stream_blocked_domains(path: &Path) -> Option<BlockedDomainsSnapshot> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_DOMAINS_JSON_STREAM_BYTES {
+        return None;
+    }
+    let reader = BufReader::with_capacity(16 * 1024, file.take(MAX_DOMAINS_JSON_STREAM_BYTES));
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    BlockedDomainsRootSeed.deserialize(&mut de).ok()
+}
+
+fn match_domain_suffix<'a>(set: &HashSet<String>, domain_lc: &'a str) -> Option<&'a str> {
+    let mut cur = domain_lc.trim_end_matches('.');
+    while !cur.is_empty() {
+        if set.contains(cur) {
+            return Some(cur);
+        }
+        match cur.find('.') {
+            Some(dot) => cur = &cur[dot + 1..],
+            None => break,
+        }
+    }
+    None
+}
+
+fn match_blocked_domain<'a>(
+    snap: &BlockedDomainsSnapshot,
+    now: u64,
+    domain_lc: &'a str,
+) -> Option<&'a str> {
+    if !snap.enabled || (snap.paused_until > 0 && now < snap.paused_until) || snap.blocked.is_empty()
+    {
+        return None;
+    }
+    let dom = domain_lc.trim().trim_end_matches('.');
+    if dom.is_empty() {
+        return None;
+    }
+    if !snap.allow.is_empty() && match_domain_suffix(&snap.allow, dom).is_some() {
+        return None;
+    }
+    match_domain_suffix(&snap.blocked, dom)
+}
+
+fn trim_json_count_map(map: &mut Map<String, Value>, cap: usize) {
+    if map.len() <= cap {
+        return;
+    }
+    let mut pairs: Vec<(u64, String)> = map
+        .iter()
+        .map(|(k, v)| (val_u64(Some(v)), k.clone()))
+        .collect();
+    pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let drop_keys: Vec<String> = pairs.into_iter().skip(cap).map(|(_, k)| k).collect();
+    for k in drop_keys {
+        map.remove(&k);
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -485,14 +873,44 @@ fn compute_pulse_stats(samples: &[Value]) -> (Option<f64>, f64) {
     (jitter_ms, loss_pct)
 }
 
-fn trim_map_to_cap<V>(map: &mut HashMap<String, V>, max_entries: usize) {
-    if map.len() <= max_entries {
+/// Compute a safe incremental flow byte delta.
+/// - Normal monotonic growth (`cur >= prev`): returns `cur - prev`.
+/// - First sight (`None`) or counter reset / port reuse (`cur < prev`):
+///   returns `cur` when `cur <= MAX_FIRST_SIGHT_FLOW_BYTES` (preserves short-lived
+///   burst flows), or `0` when `cur > MAX_FIRST_SIGHT_FLOW_BYTES` (baseline-only so
+///   a pre-existing multi-GB flow can never inject a fake lifetime spike).
+fn safe_flow_delta(cur: u64, prev: Option<u64>) -> u64 {
+    match prev {
+        Some(p) if cur >= p => cur - p,
+        _ if cur <= MAX_FIRST_SIGHT_FLOW_BYTES => cur,
+        _ => 0,
+    }
+}
+
+/// Carry forward recently-seen flow baselines absent from the current poll (e.g.
+/// Linux `/proc/net/nf_conntrack` seq_file bucket-mutation skips) so reappearance
+/// computes an incremental delta instead of dumping lifetime bytes. Prefers newest `t`.
+fn retain_recent_seen_flows(
+    cur: &mut HashMap<String, SeenFlowBytes>,
+    prev: HashMap<String, SeenFlowBytes>,
+    now: u64,
+    retain_sec: u64,
+    max_entries: usize,
+) {
+    if cur.len() >= max_entries {
         return;
     }
-    let excess = map.len() - max_entries;
-    let drop_keys: Vec<String> = map.keys().take(excess).cloned().collect();
-    for k in drop_keys {
-        map.remove(&k);
+    let remaining = max_entries - cur.len();
+    let mut carry: Vec<(String, SeenFlowBytes)> = prev
+        .into_iter()
+        .filter(|(k, v)| !cur.contains_key(k) && now.saturating_sub(v.t) <= retain_sec)
+        .collect();
+    if carry.len() > remaining {
+        carry.sort_unstable_by(|a, b| b.1.t.cmp(&a.1.t).then_with(|| a.0.cmp(&b.0)));
+        carry.truncate(remaining);
+    }
+    for (k, v) in carry {
+        cur.insert(k, v);
     }
 }
 
@@ -633,7 +1051,448 @@ fn sighup_dnsmasq() -> bool {
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP) == 0 }
 }
 
+fn is_valid_ipv4_str(s: &str) -> bool {
+    Ipv4Addr::from_str(s).is_ok()
+}
+
+fn merge_presence_dev_entry(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+    let dst_fs = val_u64(dst.get("first_seen"));
+    let src_fs = val_u64(src.get("first_seen"));
+    let merged_fs = match (dst_fs, src_fs) {
+        (0, s) => s,
+        (d, 0) => d,
+        (d, s) => d.min(s),
+    };
+    dst.insert("first_seen".to_string(), json!(merged_fs));
+
+    let merged_ls = val_u64(dst.get("last_seen")).max(val_u64(src.get("last_seen")));
+    dst.insert("last_seen".to_string(), json!(merged_ls));
+
+    let dst_on = dst.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+    let src_on = src.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+    let merged_on = dst_on || src_on;
+    dst.insert("online".to_string(), json!(merged_on));
+
+    let dst_os = val_u64(dst.get("online_since"));
+    let src_os = val_u64(src.get("online_since"));
+    let merged_os = if merged_on {
+        match (dst_os, src_os) {
+            (0, s) => s,
+            (d, 0) => d,
+            (d, s) => d.min(s),
+        }
+    } else {
+        0
+    };
+    dst.insert("online_since".to_string(), json!(merged_os));
+
+    let merged_off = if merged_on {
+        0
+    } else {
+        val_u64(dst.get("offline_since")).max(val_u64(src.get("offline_since")))
+    };
+    dst.insert("offline_since".to_string(), json!(merged_off));
+
+    let merged_miss = if merged_on {
+        match (dst_on, src_on) {
+            (true, true) => val_u64(dst.get("miss_count")).min(val_u64(src.get("miss_count"))),
+            (true, false) => val_u64(dst.get("miss_count")),
+            (false, true) => val_u64(src.get("miss_count")),
+            (false, false) => 0,
+        }
+    } else {
+        0
+    };
+    dst.insert("miss_count".to_string(), json!(merged_miss));
+
+    for key in ["ip", "name", "vendor"] {
+        let cur = dst.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        if cur.is_empty() {
+            if let Some(sv) = src
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                dst.insert(key.to_string(), json!(sv));
+            }
+        }
+    }
+
+    let dst_hk = dst
+        .get("last_hb_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let src_hk = src
+        .get("last_hb_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !src_hk.is_empty() {
+        if dst_hk.is_empty() || src_hk > dst_hk.as_str() {
+            dst.insert("last_hb_key".to_string(), json!(src_hk));
+            dst.insert(
+                "last_hb_bytes".to_string(),
+                json!(val_u64(src.get("last_hb_bytes"))),
+            );
+        } else if src_hk == dst_hk.as_str() {
+            let max_b =
+                val_u64(dst.get("last_hb_bytes")).max(val_u64(src.get("last_hb_bytes")));
+            dst.insert("last_hb_bytes".to_string(), json!(max_b));
+        }
+    }
+
+    if let Some(src_slots) = src.get("slots").and_then(|v| v.as_object()) {
+        let dst_slots_val = dst
+            .entry("slots".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !dst_slots_val.is_object() {
+            *dst_slots_val = Value::Object(Map::new());
+        }
+        if let Some(dst_slots) = dst_slots_val.as_object_mut() {
+            for (sk, sv) in src_slots {
+                let s_val = val_u64(Some(sv));
+                let d_val = val_u64(dst_slots.get(sk));
+                if s_val > d_val {
+                    dst_slots.insert(sk.clone(), json!(s_val));
+                }
+            }
+        }
+    }
+}
+
+fn apply_final_watch_deltas(
+    pending: &mut Map<String, Value>,
+    seen: &Map<String, Value>,
+    deltas: HashMap<String, (u64, u64)>,
+) -> bool {
+    let mut dirty = false;
+    let mut items: Vec<(String, (u64, u64))> = deltas.into_iter().collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (target, (add_n, add_b)) in items {
+        if add_n == 0 || add_b == 0 || seen.contains_key(&target) {
+            continue;
+        }
+        if !pending.contains_key(&target) && pending.len() >= FINAL_WATCH_PENDING_MAX {
+            continue;
+        }
+        let mut entry = pending
+            .get(&target)
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let n = val_u64(entry.get("n")).saturating_add(add_n);
+        let b = val_u64(entry.get("b")).saturating_add(add_b);
+        entry.insert("n".to_string(), json!(n));
+        entry.insert("b".to_string(), json!(b));
+        pending.insert(target, Value::Object(entry));
+        dirty = true;
+    }
+    dirty
+}
+
+struct PresenceEval {
+    mac: String,
+    ip: String,
+    name: String,
+    vendor: String,
+    has_dv: bool,
+    owns_ip: bool,
+    seen_now: bool,
+    active_traffic: bool,
+    was_online: bool,
+    entry: Map<String, Value>,
+}
+
 impl ZoraDispatcher {
+    // =========================================================================
+    // 0. Lightweight client-name & blocked-domain helpers for DNS / Flow logs
+    // =========================================================================
+    fn build_ip_name_map(&self) -> HashMap<String, String> {
+        let names = self.load_normalized_names();
+        let known = self
+            .cache
+            .load_object_or_empty(&self.state_path("known_devices.json"));
+        let presence = self.load_presence_lite();
+        let ip_to_mac = build_ip_to_mac(&known, presence.as_ref());
+
+        let mut out: HashMap<String, String> = HashMap::with_capacity(ip_to_mac.len().max(16));
+
+        for lease in read_dhcp_leases(&self.cfg.leases_path) {
+            if !lease.ip.is_empty() {
+                if let Some(custom) = names.get(&lease.mac).filter(|s| !s.is_empty()) {
+                    out.insert(lease.ip, custom.clone());
+                } else if !lease.host.is_empty() {
+                    out.entry(lease.ip).or_insert(lease.host);
+                }
+            }
+        }
+
+        if let Some(kmap) = known.as_object() {
+            for (mac, dev) in kmap {
+                let Some(ip) = dev
+                    .get("ip")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if let Some(nm) = normalize_mac(mac) {
+                    if let Some(custom) = names.get(&nm).filter(|s| !s.is_empty()) {
+                        out.insert(ip.to_string(), custom.clone());
+                        continue;
+                    }
+                }
+                let host = dev
+                    .get("name")
+                    .or_else(|| dev.get("host"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !host.is_empty() {
+                    out.entry(ip.to_string())
+                        .or_insert_with(|| host.to_string());
+                }
+            }
+        }
+
+        for (ip, mac) in ip_to_mac {
+            if let Some(custom) = names.get(&mac).filter(|s| !s.is_empty()) {
+                out.insert(ip, custom.clone());
+            }
+        }
+
+        out
+    }
+
+    fn load_blocked_domains_snapshot(&self) -> Arc<BlockedDomainsSnapshot> {
+        let path = self.state_path("domains.json");
+        let meta = match fs::metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                let mut cache = self
+                    .blocked_domains_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.stat_key = None;
+                cache.snapshot = Arc::new(BlockedDomainsSnapshot::default());
+                return Arc::clone(&cache.snapshot);
+            }
+        };
+        let key = (meta.mtime(), meta.mtime_nsec(), meta.size(), meta.ino());
+        {
+            let cache = self
+                .blocked_domains_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.stat_key == Some(key) {
+                return Arc::clone(&cache.snapshot);
+            }
+        }
+
+        let parsed = Arc::new(stream_blocked_domains(&path).unwrap_or_default());
+        let mut cache = self
+            .blocked_domains_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.stat_key = Some(key);
+        cache.snapshot = Arc::clone(&parsed);
+        parsed
+    }
+
+    #[allow(dead_code)]
+    fn load_blocked_domain_set(&self) -> HashSet<String> {
+        let snap = self.load_blocked_domains_snapshot();
+        let now = now_unix_secs();
+        if !snap.enabled || (snap.paused_until > 0 && now < snap.paused_until) {
+            return HashSet::new();
+        }
+        snap.blocked.clone()
+    }
+
+    fn record_dnshit_blocked(&self, now: u64, domain: &str, client_ip: &str, rule: &str) {
+        if self.cfg.read_only {
+            return;
+        }
+        {
+            let mut mem = self.dnshits_mem.lock().unwrap_or_else(|e| e.into_inner());
+            if mem.pending.len() < DNSHITS_PENDING_MAX {
+                mem.pending.push(PendingDnsHit {
+                    ts: now,
+                    domain: domain.to_string(),
+                    client_ip: client_ip.to_string(),
+                    rule: rule.to_string(),
+                });
+            }
+        }
+        self.flush_dnshits_tmp_if_due(now, false);
+    }
+
+    fn flush_dnshits_tmp_if_due(&self, now: u64, force: bool) {
+        if self.cfg.read_only {
+            return;
+        }
+        let drained: Vec<PendingDnsHit> = {
+            let mut mem = self.dnshits_mem.lock().unwrap_or_else(|e| e.into_inner());
+            if mem.pending.is_empty() {
+                return;
+            }
+            let due = force
+                || mem.pending.len() >= 64
+                || mem.last_tmp_flush == 0
+                || now.saturating_sub(mem.last_tmp_flush) >= DNSHITS_TMP_FLUSH_SEC;
+            if !due {
+                return;
+            }
+            mem.last_tmp_flush = now;
+            std::mem::take(&mut mem.pending)
+        };
+        if drained.is_empty() {
+            return;
+        }
+
+        let tmp_p = self.tmp_path("zora-dnshits.json");
+        let mut doc = read_json_object_fresh(&tmp_p);
+        if doc.is_empty() {
+            doc = read_json_object_fresh(&self.state_path("dnshits.json"));
+        }
+
+        let mut hours = doc
+            .remove("hours")
+            .and_then(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let recent = doc
+            .remove("recent")
+            .and_then(|v| match v {
+                Value::Array(a) => Some(a),
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        let mut new_recent: Vec<Value> = Vec::with_capacity(drained.len());
+        for hit in drained {
+            let hkey = (hit.ts / 3600).to_string();
+            let hb = hours
+                .entry(hkey)
+                .or_insert_with(|| json!({ "total": 0, "d": {}, "c": {} }));
+            if !hb.is_object() {
+                *hb = json!({ "total": 0, "d": {}, "c": {} });
+            }
+            if let Some(hb_obj) = hb.as_object_mut() {
+                let tot = val_u64(hb_obj.get("total")).saturating_add(1);
+                hb_obj.insert("total".to_string(), json!(tot));
+
+                let d_val = hb_obj
+                    .entry("d".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !d_val.is_object() {
+                    *d_val = Value::Object(Map::new());
+                }
+                if let Some(d_map) = d_val.as_object_mut() {
+                    let cnt = val_u64(d_map.get(&hit.domain)).saturating_add(1);
+                    d_map.insert(hit.domain.clone(), json!(cnt));
+                }
+
+                let c_val = hb_obj
+                    .entry("c".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !c_val.is_object() {
+                    *c_val = Value::Object(Map::new());
+                }
+                if let Some(c_map) = c_val.as_object_mut() {
+                    let cnt = val_u64(c_map.get(&hit.client_ip)).saturating_add(1);
+                    c_map.insert(hit.client_ip.clone(), json!(cnt));
+                }
+            }
+            new_recent.push(json!({
+                "ts": hit.ts,
+                "domain": hit.domain,
+                "ip": hit.client_ip,
+                "rule": hit.rule,
+                "source": "manual",
+                "feed": "",
+                "feed_name": "",
+                "blocked_by": "manual",
+                "mode": "suffix",
+            }));
+        }
+
+        let pol = read_storage_policy(&self.cfg.state_dir);
+        let cur_hr = now / 3600;
+        let min_hr = cur_hr.saturating_sub(pol.dnshits_days.saturating_mul(24));
+        hours.retain(|hk, _| hk.parse::<u64>().map(|h| h >= min_hr).unwrap_or(false));
+        for hb in hours.values_mut() {
+            if let Some(hb_obj) = hb.as_object_mut() {
+                if let Some(d_map) = hb_obj.get_mut("d").and_then(|v| v.as_object_mut()) {
+                    trim_json_count_map(d_map, DNSHITS_MAX_HOUR_DOMAINS);
+                }
+                if let Some(c_map) = hb_obj.get_mut("c").and_then(|v| v.as_object_mut()) {
+                    trim_json_count_map(c_map, DNSHITS_MAX_HOUR_CLIENTS);
+                }
+            }
+        }
+
+        new_recent.reverse();
+        let mut merged: Vec<Value> = Vec::with_capacity(DNSHITS_MAX_RECENT);
+        for item in new_recent.into_iter().chain(recent) {
+            if merged.len() >= DNSHITS_MAX_RECENT {
+                break;
+            }
+            merged.push(item);
+        }
+
+        doc.insert("hours".to_string(), Value::Object(hours));
+        doc.insert("recent".to_string(), Value::Array(merged));
+        doc.insert("updated_at".to_string(), json!(now));
+        doc.insert("updated".to_string(), json!(now));
+        doc.insert("dirty".to_string(), json!(true));
+        doc.entry("last_flush".to_string()).or_insert(json!(0));
+
+        let _ = write_json_atomic(&tmp_p, &Value::Object(doc), 0o644);
+        self.cache.invalidate(&tmp_p);
+    }
+
+    pub(crate) fn handle_dnsmasq_query(&self, dq: &ParsedDnsmasqQuery) {
+        self.handle_dnsmasq_query_at(now_unix_secs(), dq);
+    }
+
+    fn handle_dnsmasq_query_at(&self, now: u64, dq: &ParsedDnsmasqQuery) {
+        let snap = self.load_blocked_domains_snapshot();
+        let Some(matched_rule) = match_blocked_domain(&snap, now, &dq.domain) else {
+            return;
+        };
+        let rule = matched_rule.to_string();
+        let ip_names = self.build_ip_name_map();
+        let client_name = ip_names.get(&dq.client_ip).cloned().unwrap_or_default();
+
+        {
+            let mut log = self.dns_log.lock().unwrap_or_else(|e| e.into_inner());
+            let dup = log.iter_newest_first().take(8).any(|e| {
+                e.status == "blocked"
+                    && e.client_ip == dq.client_ip
+                    && e.domain.eq_ignore_ascii_case(&dq.domain)
+                    && now.abs_diff(e.ts) <= 2
+            });
+            if !dup {
+                log.push(DnsLogEntry {
+                    ts: now,
+                    client_ip: dq.client_ip.clone(),
+                    client_name,
+                    domain: dq.domain.clone(),
+                    qtype: dq.qtype.clone(),
+                    status: "blocked".to_string(),
+                    rcode: 0,
+                    answers: Vec::new(),
+                    source: "dnsmasq".to_string(),
+                });
+            }
+            log.flush_tmp_if_due(now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
+        }
+
+        self.record_dnshit_blocked(now, &dq.domain, &dq.client_ip, &rule);
+    }
+
     // =========================================================================
     // 1. honkpoll — 2s live traffic ring + Honk delta + eBPF DNS cache sync
     // =========================================================================
@@ -650,6 +1509,10 @@ impl ZoraDispatcher {
             Vec::new()
         };
 
+        self.honkpoll_with_conns(now, &info.engine, &conns_live)
+    }
+
+    fn honkpoll_with_conns(&self, now: u64, engine: &str, conns_live: &[HonkConnection]) -> Value {
         let lan = self.read_lan_info();
         let live_path = self.tmp_path("zora-traffic-live.json");
         let prev_live = read_json_object_fresh(&live_path);
@@ -664,6 +1527,13 @@ impl ZoraDispatcher {
 
         let mut delta_by_ip: HashMap<String, [u64; 4]> = HashMap::new(); // [du, dd, pu, pd]
         let mut conns_by_ip: HashMap<String, u64> = HashMap::new();
+        let mut seen_4t: HashSet<String> = HashSet::with_capacity(conns_live.len());
+        let mut flow_deltas_2s: HashMap<String, (u64, u64)> =
+            HashMap::with_capacity(conns_live.len());
+        let mut flow_sightings: Vec<(String, ActiveFlowMeta)> =
+            Vec::with_capacity(conns_live.len());
+        let ip_names = self.build_ip_name_map();
+        let app_matcher = self.summaries.apps_matcher(&self.state_path("apps.json"));
         let mut added_honk_bytes = 0u64;
 
         // 1a. Honk connection incremental byte accounting -> zora-honk-seen.json + zora-honk-pending.json
@@ -671,11 +1541,13 @@ impl ZoraDispatcher {
         let pend_path = self.tmp_path("zora-honk-pending.json");
         let prev_seen: HashMap<String, SeenFlowBytes> =
             read_json_typed(&seen_path).unwrap_or_default();
+        let honk_cold = cold_start || prev_seen.is_empty();
         let mut pend_map = read_json_object_fresh(&pend_path);
         let mut cur_seen: HashMap<String, SeenFlowBytes> =
             HashMap::with_capacity(conns_live.len().min(HONK_SEEN_MAX));
+        let mut final_conns: Vec<(&HonkConnection, u64)> = Vec::new();
 
-        for c in &conns_live {
+        for c in conns_live {
             if c.id.is_empty() {
                 continue;
             }
@@ -683,16 +1555,12 @@ impl ZoraDispatcher {
             if src_ip.is_empty() {
                 continue;
             }
+            let dst_ip = clean_geo_ip(&c.dst_ip);
+            let k4 = flow_4tuple_key(&src_ip, c.src_port, &dst_ip, c.dst_port);
+            seen_4t.insert(k4.clone());
+
             let old = prev_seen.get(&c.id);
-            let du = match old {
-                Some(o) if c.up >= o.u => c.up - o.u,
-                _ => c.up,
-            };
-            let dd = match old {
-                Some(o) if c.dn >= o.d => c.dn - o.d,
-                _ => c.dn,
-            };
-            if cur_seen.len() < HONK_SEEN_MAX {
+            let recorded = if cur_seen.len() < HONK_SEEN_MAX || cur_seen.contains_key(&c.id) {
                 cur_seen.insert(
                     c.id.clone(),
                     SeenFlowBytes {
@@ -701,16 +1569,76 @@ impl ZoraDispatcher {
                         t: now,
                     },
                 );
-            }
+                true
+            } else {
+                false
+            };
+            let (du, dd) = if old.is_none() && !recorded {
+                (0, 0)
+            } else {
+                (
+                    safe_flow_delta(c.up, old.map(|o| o.u)),
+                    safe_flow_delta(c.dn, old.map(|o| o.d)),
+                )
+            };
             if lan.is_lan_client(&src_ip) {
                 *conns_by_ip.entry(src_ip.clone()).or_insert(0) += 1;
+                let domain = if !c.domain.is_empty() {
+                    c.domain.clone()
+                } else if !dst_ip.is_empty() {
+                    self.ebpf
+                        .dns_lookup(&dst_ip)
+                        .map(|s| s.host)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let is_direct = c.is_direct || is_non_proxy_ob(&c.outbound);
+                let mode = if is_direct { "direct" } else { "proxy" };
+                let outbound = if c.outbound.is_empty() {
+                    mode.to_string()
+                } else {
+                    c.outbound.clone()
+                };
+                let proto = if c.network.is_empty() {
+                    "tcp".to_string()
+                } else {
+                    c.network.to_ascii_lowercase()
+                };
+                let app = app_matcher.match_flow(&domain, &dst_ip).to_string();
+                let client_name = ip_names.get(&src_ip).cloned().unwrap_or_default();
+                flow_sightings.push((
+                    k4.clone(),
+                    ActiveFlowMeta {
+                        start_ts: now,
+                        last_seen: now,
+                        client_ip: src_ip.clone(),
+                        client_name,
+                        domain,
+                        dst_ip: dst_ip.clone(),
+                        dst_port: c.dst_port,
+                        proto,
+                        app,
+                        outbound,
+                        node: c.node.clone(),
+                        mode: mode.to_string(),
+                        up: c.up,
+                        dn: c.dn,
+                    },
+                ));
+                if !honk_cold {
+                    let fr = flow_deltas_2s.entry(k4).or_insert((0, 0));
+                    fr.0 = fr.0.saturating_add(du);
+                    fr.1 = fr.1.saturating_add(dd);
+                }
             }
-            if du + dd == 0 {
+            if du == 0 && dd == 0 {
                 continue;
             }
+            final_conns.push((c, du.saturating_add(dd)));
             added_honk_bytes = added_honk_bytes.saturating_add(du).saturating_add(dd);
 
-            if !cold_start && lan.is_lan_client(&src_ip) {
+            if !honk_cold && lan.is_lan_client(&src_ip) {
                 let is_proxy = !c.is_direct && !is_non_proxy_ob(&c.outbound);
                 let slot = delta_by_ip.entry(src_ip.clone()).or_insert([0; 4]);
                 if is_proxy {
@@ -756,19 +1684,22 @@ impl ZoraDispatcher {
                 pend_map.insert(c.id.clone(), Value::Object(entry));
             }
         }
-        // Retain recently seen flows briefly so short-gap polls don't double-count
-        for (id, prev) in prev_seen {
-            if cur_seen.len() >= HONK_SEEN_MAX {
-                break;
-            }
-            if !cur_seen.contains_key(&id) && now.saturating_sub(prev.t) <= 30 {
-                cur_seen.insert(id, prev);
-            }
+        // Retain recently seen flows so short-gap polls don't double-count.
+        retain_recent_seen_flows(&mut cur_seen, prev_seen, now, HONK_RETAIN_SEC, HONK_SEEN_MAX);
+        if !cur_seen.is_empty() {
+            let _ = write_json_atomic(&seen_path, &json!(cur_seen), 0o644);
         }
         if !conns_live.is_empty() || !pend_map.is_empty() {
-            let _ = write_json_atomic(&seen_path, &json!(cur_seen), 0o644);
             let _ = write_json_atomic(&pend_path, &Value::Object(pend_map.clone()), 0o644);
         }
+
+        // 1a-bis. Final fallback observer (`final_seen.json`, 30s flash-wear throttle + hourly rollover)
+        let final_deltas = if !final_conns.is_empty() {
+            self.collect_final_watch_deltas(&final_conns)
+        } else {
+            Vec::new()
+        };
+        self.update_final_watch(now, &final_deltas, false);
 
         // 1b. Direct traffic via /proc/net/nf_conntrack
         let ct_path = self.tmp_path("zora-traffic-ct.json");
@@ -777,55 +1708,140 @@ impl ZoraDispatcher {
         let ct_cold = cold_start || prev_ct.is_empty();
         let ct_entries = read_conntrack_entries(&self.cfg.conntrack_path);
         let mut cur_ct: HashMap<String, SeenFlowBytes> =
-            HashMap::with_capacity(ct_entries.len().min(4096));
+            HashMap::with_capacity(ct_entries.len().min(CT_SEEN_MAX));
 
         for e in ct_entries {
-            let (client_ip, dir_in) = if lan.is_lan_client(&e.orig_src)
+            let (client_ip, rem_ip, dir_in) = if lan.is_lan_client(&e.orig_src)
                 && !is_private_or_special_ip(&e.orig_dst)
             {
-                (e.orig_src.clone(), false)
+                (e.orig_src.clone(), e.orig_dst.clone(), false)
             } else if lan.is_lan_client(&e.rep_src) && !is_private_or_special_ip(&e.orig_src) {
-                (e.rep_src.clone(), true)
+                (e.rep_src.clone(), e.orig_src.clone(), true)
             } else {
                 continue;
             };
-
-            *conns_by_ip.entry(client_ip.clone()).or_insert(0) += 1;
+            let (lan_port, rem_port) = if dir_in {
+                (e.orig_dport, e.orig_sport)
+            } else {
+                (e.orig_sport, e.orig_dport)
+            };
+            let k4 = flow_4tuple_key(&client_ip, lan_port, &rem_ip, rem_port);
             let key = format!(
                 "{}|{}:{}>{}:{}",
                 e.proto, e.orig_src, e.orig_sport, e.orig_dst, e.orig_dport
             );
-            if !ct_cold {
-                let old = prev_ct.get(&key);
-                let d1 = match old {
-                    Some(o) if e.orig_bytes >= o.u => e.orig_bytes - o.u,
-                    _ => e.orig_bytes,
-                };
-                let d2 = match old {
-                    Some(o) if e.rep_bytes >= o.d => e.rep_bytes - o.d,
-                    _ => e.rep_bytes,
-                };
-                if d1 + d2 > 0 {
-                    let (du_ct, dd_ct) = if dir_in { (d2, d1) } else { (d1, d2) };
-                    let slot = delta_by_ip.entry(client_ip).or_insert([0; 4]);
-                    slot[0] = slot[0].saturating_add(du_ct);
-                    slot[1] = slot[1].saturating_add(dd_ct);
-                }
-            }
-            if cur_ct.len() < 4096 {
+            // Always record conntrack baseline so flows leaving Honk before conntrack expires
+            // do not cause a cumulative spike on the next poll.
+            let recorded = if cur_ct.len() < CT_SEEN_MAX || cur_ct.contains_key(&key) {
                 cur_ct.insert(
-                    key,
+                    key.clone(),
                     SeenFlowBytes {
                         u: e.orig_bytes,
                         d: e.rep_bytes,
                         t: now,
                     },
                 );
+                true
+            } else {
+                false
+            };
+            if seen_4t.contains(&k4) {
+                continue;
+            }
+
+            *conns_by_ip.entry(client_ip.clone()).or_insert(0) += 1;
+            {
+                let (up_ct, dn_ct) = if dir_in {
+                    (e.rep_bytes, e.orig_bytes)
+                } else {
+                    (e.orig_bytes, e.rep_bytes)
+                };
+                let domain = if !rem_ip.is_empty() {
+                    self.ebpf
+                        .dns_lookup(&rem_ip)
+                        .map(|s| s.host)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let app = app_matcher.match_flow(&domain, &rem_ip).to_string();
+                let client_name = ip_names.get(&client_ip).cloned().unwrap_or_default();
+                let proto = if e.proto.is_empty() {
+                    "tcp".to_string()
+                } else {
+                    e.proto.to_ascii_lowercase()
+                };
+                flow_sightings.push((
+                    k4.clone(),
+                    ActiveFlowMeta {
+                        start_ts: now,
+                        last_seen: now,
+                        client_ip: client_ip.clone(),
+                        client_name,
+                        domain,
+                        dst_ip: rem_ip.clone(),
+                        dst_port: rem_port,
+                        proto,
+                        app,
+                        outbound: "direct".to_string(),
+                        node: String::new(),
+                        mode: "direct".to_string(),
+                        up: up_ct,
+                        dn: dn_ct,
+                    },
+                ));
+            }
+            if !ct_cold {
+                let old = prev_ct.get(&key);
+                if old.is_none() && !recorded {
+                    continue;
+                }
+                let d1 = safe_flow_delta(e.orig_bytes, old.map(|o| o.u));
+                let d2 = safe_flow_delta(e.rep_bytes, old.map(|o| o.d));
+                let (du_ct, dd_ct) = if dir_in { (d2, d1) } else { (d1, d2) };
+                let fr = flow_deltas_2s.entry(k4).or_insert((0, 0));
+                fr.0 = fr.0.saturating_add(du_ct);
+                fr.1 = fr.1.saturating_add(dd_ct);
+                if d1 > 0 || d2 > 0 {
+                    let slot = delta_by_ip.entry(client_ip).or_insert([0; 4]);
+                    slot[0] = slot[0].saturating_add(du_ct);
+                    slot[1] = slot[1].saturating_add(dd_ct);
+                }
             }
         }
+        // Carry forward recently-seen conntrack baselines so transient seq_file skips during
+        // concurrent hash-bucket mutations never trigger a lifetime byte dump on the next poll.
+        retain_recent_seen_flows(&mut cur_ct, prev_ct, now, CT_RETAIN_SEC, CT_SEEN_MAX);
         if !cur_ct.is_empty() {
-            trim_map_to_cap(&mut cur_ct, 4096);
             let _ = write_json_atomic(&ct_path, &json!(cur_ct), 0o644);
+        }
+
+        // 1b-bis. Publish unified 2s per-flow rates for liveflows (same dt as delta_by_ip).
+        {
+            let mut rates = self
+                .flow_rates_2s
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (k4, (du, dd)) in flow_deltas_2s {
+                rates.insert(
+                    k4,
+                    FlowRate2s {
+                        up_bps: du / dt,
+                        dn_bps: dd / dt,
+                        ts: now,
+                    },
+                );
+            }
+            rates.retain(|_, r| now.saturating_sub(r.ts) <= FLOW_RATES_2S_TTL_SEC);
+            if rates.len() > FLOW_RATES_2S_MAX {
+                let excess = rates.len() - FLOW_RATES_2S_MAX;
+                let mut oldest: Vec<(u64, String)> =
+                    rates.iter().map(|(k, r)| (r.ts, k.clone())).collect();
+                oldest.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, k) in oldest.into_iter().take(excess) {
+                    rates.remove(&k);
+                }
+            }
         }
 
         // 1c. WAN interface total bytes baseline
@@ -974,12 +1990,132 @@ impl ZoraDispatcher {
             );
         }
 
+        // 1g. Track active flows & reap closed flows (>= 4s idle) into flow_log ring
+        let mut closed_flows: Vec<FlowLogEntry> = Vec::new();
+        {
+            let mut active = self
+                .active_flows_meta
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (k4, sighted) in flow_sightings {
+                if let Some(meta) = active.get_mut(&k4) {
+                    meta.last_seen = now;
+                    meta.up = meta.up.max(sighted.up);
+                    meta.dn = meta.dn.max(sighted.dn);
+                    if meta.domain.is_empty() && !sighted.domain.is_empty() {
+                        meta.domain = sighted.domain;
+                    }
+                    if meta.node.is_empty() && !sighted.node.is_empty() {
+                        meta.node = sighted.node;
+                    }
+                    if meta.app.is_empty() && !sighted.app.is_empty() {
+                        meta.app = sighted.app;
+                    }
+                    if meta.client_name.is_empty() && !sighted.client_name.is_empty() {
+                        meta.client_name = sighted.client_name;
+                    }
+                } else if active.len() < ACTIVE_FLOWS_META_MAX {
+                    active.insert(k4, sighted);
+                }
+            }
+            let stale_keys: Vec<String> = active
+                .iter()
+                .filter(|(_, m)| now.saturating_sub(m.last_seen) >= FLOW_REAP_IDLE_SEC)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale_keys {
+                if let Some(meta) = active.remove(&k) {
+                    let bytes = meta.up.saturating_add(meta.dn);
+                    if bytes > 0 {
+                        closed_flows.push(FlowLogEntry {
+                            ts: meta.last_seen,
+                            start_ts: meta.start_ts,
+                            client_ip: meta.client_ip,
+                            client_name: meta.client_name,
+                            domain: meta.domain,
+                            dst_ip: meta.dst_ip,
+                            dst_port: meta.dst_port,
+                            proto: meta.proto,
+                            app: meta.app,
+                            outbound: meta.outbound,
+                            node: meta.node,
+                            mode: meta.mode,
+                            up: meta.up,
+                            dn: meta.dn,
+                            bytes,
+                        });
+                    }
+                }
+            }
+        }
+        closed_flows.sort_unstable_by(|a, b| {
+            a.ts.cmp(&b.ts)
+                .then_with(|| a.start_ts.cmp(&b.start_ts))
+                .then_with(|| a.client_ip.cmp(&b.client_ip))
+                .then_with(|| a.dst_ip.cmp(&b.dst_ip))
+                .then_with(|| a.dst_port.cmp(&b.dst_port))
+        });
+        {
+            let mut fl = self.flow_log.lock().unwrap_or_else(|e| e.into_inner());
+            if !closed_flows.is_empty() {
+                fl.extend(closed_flows);
+            }
+            fl.flush_tmp_if_due(now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
+        }
+
+        // 1h. Drain passive eBPF DNS query-response events into dns_log ring
+        let dns_evs = self.ebpf.drain_dns_query_events();
+        if !dns_evs.is_empty() {
+            let blocked_snap = self.load_blocked_domains_snapshot();
+            let mut entries: Vec<DnsLogEntry> = Vec::with_capacity(dns_evs.len());
+            for ev in dns_evs {
+                let dom_lc = ev.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+                let mut status = ev.status;
+                if status == "nxdomain"
+                    && match_blocked_domain(&blocked_snap, now, &dom_lc).is_some()
+                {
+                    status = "blocked".to_string();
+                }
+                let client_name = ip_names.get(&ev.client_ip).cloned().unwrap_or_default();
+                let ts = if ev.ts > 0 { ev.ts } else { now };
+                entries.push(DnsLogEntry {
+                    ts,
+                    client_ip: ev.client_ip,
+                    client_name,
+                    domain: if dom_lc.is_empty() { ev.domain } else { dom_lc },
+                    qtype: ev.qtype,
+                    status,
+                    rcode: ev.rcode,
+                    answers: ev.answers,
+                    source: "ebpf".to_string(),
+                });
+            }
+            let mut log = self.dns_log.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in entries {
+                let dup = entry.status == "blocked"
+                    && log.iter_newest_first().take(8).any(|prev| {
+                        prev.status == "blocked"
+                            && prev.source == "dnsmasq"
+                            && prev.client_ip == entry.client_ip
+                            && prev.domain.eq_ignore_ascii_case(&entry.domain)
+                            && entry.ts.abs_diff(prev.ts) <= 2
+                    });
+                if !dup {
+                    log.push(entry);
+                }
+            }
+            log.flush_tmp_if_due(now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
+        } else {
+            let mut log = self.dns_log.lock().unwrap_or_else(|e| e.into_inner());
+            log.flush_tmp_if_due(now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
+        }
+
         json!({
             "success": true,
             "running": true,
             "bytes": added_honk_bytes,
             "flows": pend_map.len(),
-            "engine": info.engine,
+            "engine": engine,
             "ebpf_dns": dns_count,
         })
     }
@@ -1492,9 +2628,270 @@ impl ZoraDispatcher {
     }
 
     // =========================================================================
+    // 1g. Final fallback observer (`final_seen.json`, throttled flash writes)
+    // =========================================================================
+    pub(crate) fn collect_final_watch_deltas(
+        &self,
+        conns_with_delta: &[(&HonkConnection, u64)],
+    ) -> Vec<(String, u64)> {
+        let ad_cfg = self
+            .cache
+            .load_object_or_empty(&self.state_path("autodirect.json"));
+        let source_group = ad_cfg
+            .get("source_group")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Final");
+        let mut out = Vec::new();
+        for &(c, delta) in conns_with_delta {
+            if delta == 0 {
+                continue;
+            }
+            let matched = c.is_final
+                || c.outbound.eq_ignore_ascii_case("final")
+                || c.outbound.eq_ignore_ascii_case("match")
+                || c.outbound.eq_ignore_ascii_case(source_group);
+            if !matched {
+                continue;
+            }
+            let dom = c.domain.trim();
+            if !dom.is_empty() {
+                out.push((dom.to_string(), delta));
+            } else {
+                let dip = clean_geo_ip(&c.dst_ip);
+                if is_valid_ipv4_str(&dip) {
+                    out.push((dip, delta));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn update_final_watch(
+        &self,
+        now: u64,
+        deltas: &[(String, u64)],
+        force_flush: bool,
+    ) {
+        if self.cfg.read_only {
+            return;
+        }
+        let hr = now / 3600;
+        let (prev_hour_buf, cur_buf) = {
+            let mut mem = self
+                .final_watch_mem
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = if mem.buf_hour > 0 && hr > mem.buf_hour && !mem.buf.is_empty() {
+                std::mem::take(&mut mem.buf)
+            } else {
+                HashMap::new()
+            };
+            for (target, delta) in deltas {
+                if target.is_empty() || *delta == 0 {
+                    continue;
+                }
+                if !mem.buf.contains_key(target) && mem.buf.len() >= FINAL_WATCH_PENDING_MAX {
+                    continue;
+                }
+                let entry = mem.buf.entry(target.clone()).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = entry.1.saturating_add(*delta);
+            }
+            if !mem.buf.is_empty() || mem.buf_hour == 0 {
+                mem.buf_hour = hr;
+            }
+
+            let hour_rolled = (mem.last_hour > 0 && hr > mem.last_hour) || !prev.is_empty();
+            let due_flush =
+                !mem.buf.is_empty() && now.saturating_sub(mem.last_flush_ts) >= FINAL_WATCH_FLUSH_SEC;
+            if !force_flush && !hour_rolled && !due_flush {
+                return;
+            }
+
+            let cur = std::mem::take(&mut mem.buf);
+            mem.last_flush_ts = now;
+            mem.last_hour = hr;
+            (prev, cur)
+        };
+
+        let final_path = self.state_path("final_seen.json");
+        let mut fw = read_json_object_fresh(&final_path);
+        let mut seen = fw
+            .remove("seen")
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut pending = fw
+            .remove("pending")
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut fw_hour = val_u64(fw.get("hour"));
+        let mut disk_dirty = false;
+
+        // Fold any buffered deltas from the previous hour before executing hourly rollover.
+        if !prev_hour_buf.is_empty() && apply_final_watch_deltas(&mut pending, &seen, prev_hour_buf)
+        {
+            disk_dirty = true;
+        }
+
+        if fw_hour == 0 {
+            if !cur_buf.is_empty() || !pending.is_empty() || force_flush {
+                fw_hour = hr;
+                disk_dirty = true;
+            }
+        } else if hr > fw_hour {
+            let mut items: Vec<(String, u64)> = pending
+                .iter()
+                .map(|(t, e)| (t.clone(), val_u64(e.get("n")).max(1)))
+                .collect();
+            if !items.is_empty() {
+                items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let mut parts: Vec<String> = items
+                    .iter()
+                    .take(25)
+                    .map(|(t, n)| format!("{t} x{n}"))
+                    .collect();
+                if items.len() > 25 {
+                    parts.push(format!("... and {} more", items.len() - 25));
+                }
+                let msg = format!(
+                    "Final fallback: {} new target(s) in the last hour: {}",
+                    items.len(),
+                    parts.join(", ")
+                );
+                append_evlog(&self.cfg.tmp_dir, "info", "final_fallback", &msg);
+
+                for (t, _) in &items {
+                    seen.insert(t.clone(), json!(now));
+                }
+                pending.clear();
+
+                if seen.len() > FINAL_WATCH_SEEN_MAX {
+                    let mut entries: Vec<(String, u64, Value)> = seen
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let ts = val_u64(Some(&v));
+                            (k, ts, v)
+                        })
+                        .collect();
+                    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    entries.truncate(FINAL_WATCH_SEEN_KEEP);
+                    seen = entries.into_iter().map(|(k, _, v)| (k, v)).collect();
+                }
+            }
+            fw_hour = hr;
+            disk_dirty = true;
+        }
+
+        if !cur_buf.is_empty() && apply_final_watch_deltas(&mut pending, &seen, cur_buf) {
+            disk_dirty = true;
+        }
+
+        if disk_dirty {
+            fw.insert("seen".to_string(), Value::Object(seen));
+            fw.insert("pending".to_string(), Value::Object(pending));
+            fw.insert("hour".to_string(), json!(fw_hour));
+            if write_json_atomic(&final_path, &Value::Object(fw), 0o644).is_ok() {
+                self.cache.invalidate(&final_path);
+            }
+        }
+    }
+
+    // =========================================================================
     // 3b. Transition-only presence sampler (15s cadence, 900s flash checkpoint)
     // =========================================================================
+    #[cfg(test)]
+    fn probe_l2_batch(&self, _ips: &[String]) -> HashSet<String> {
+        HashSet::new()
+    }
+
+    #[cfg(not(test))]
+    fn probe_l2_batch(&self, ips: &[String]) -> HashSet<String> {
+        use std::process::Command as StdCommand;
+        use std::sync::mpsc;
+
+        if ips.is_empty() || self.cfg.arp_path != Path::new("/proc/net/arp") {
+            return HashSet::new();
+        }
+        let lan = self.read_lan_info();
+        let iface = if !lan.primary_dev.is_empty()
+            && lan
+                .primary_dev
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            lan.primary_dev
+        } else {
+            "br-lan".to_string()
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (tx, rx) = mpsc::channel::<(String, bool)>();
+        let mut launched = 0usize;
+
+        for ip in ips.iter().take(PRESENCE_MAX_L2_PROBES) {
+            if !is_valid_ipv4_str(ip) {
+                continue;
+            }
+            let tx_c = tx.clone();
+            let ip_c = ip.clone();
+            let iface_c = iface.clone();
+            if std::thread::Builder::new()
+                .name("zora-l2-probe".to_string())
+                .spawn(move || {
+                    let arp_ok = StdCommand::new("arping")
+                        .args(["-q", "-I", &iface_c, "-f", "-c", "2", "-w", "1", &ip_c])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    let ok = if arp_ok {
+                        true
+                    } else if Instant::now() < deadline {
+                        StdCommand::new("ping")
+                            .args(["-c", "1", "-W", "1", &ip_c])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    let _ = tx_c.send((ip_c, ok));
+                })
+                .is_ok()
+            {
+                launched += 1;
+            }
+        }
+        drop(tx);
+
+        let mut alive = HashSet::new();
+        for _ in 0..launched {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(rem) {
+                Ok((ip, true)) => {
+                    alive.insert(ip);
+                }
+                Ok((_, false)) => {}
+                Err(_) => break,
+            }
+        }
+        alive
+    }
+
     fn sched_sample_presence(&self, force_checkpoint: bool) {
+        self.sched_sample_presence_at(now_unix_secs(), force_checkpoint);
+    }
+
+    pub(crate) fn sched_sample_presence_at(&self, now: u64, force_checkpoint: bool) {
         if self.cfg.read_only {
             return;
         }
@@ -1503,7 +2900,6 @@ impl ZoraDispatcher {
             return;
         }
 
-        let now = now_unix_secs();
         let tmp_path = self.tmp_path("zora-presence.json");
         let persist_path = self.state_path("presence.json");
         let mut doc = read_json_object_fresh(&tmp_path);
@@ -1526,32 +2922,104 @@ impl ZoraDispatcher {
             return;
         }
 
-        let devices = self.collect_devices_readonly();
+        // Pure kernel neighbor liveness (no presence overlay) to break circular self-latch.
+        let raw_devs = self.collect_devices_raw();
+        let alias_map = self.load_alias_map();
         let names = self.load_normalized_names();
         let live_obj = read_json_object_fresh(&self.tmp_path("zora-traffic-live.json"));
         let live_fresh = now.saturating_sub(val_u64(live_obj.get("ts"))) <= 120;
         let live_bps = live_fresh
             .then(|| live_obj.get("bps").and_then(|v| v.as_object()))
             .flatten();
+        let live_dt = live_fresh
+            .then(|| val_u64(live_obj.get("dt")))
+            .filter(|&d| d > 0)
+            .unwrap_or(2);
 
-        let mut dev_by_mac = HashMap::with_capacity(devices.len());
+        let hist: Option<TrafficHistHoursSlim> =
+            read_json_typed::<TrafficHistHoursSlim>(&self.tmp_path("zora-traffic-hist.json"))
+                .filter(|h| h.hours.is_some())
+                .or_else(|| read_json_typed(&self.state_path("traffic_history.json")));
+        let cur_hkey = format_local_hour(now as i64);
+        let cur_hb_dev: Option<&HashMap<String, [u64; 4]>> = hist
+            .as_ref()
+            .and_then(|h| h.hours.as_ref())
+            .and_then(|hours| hours.get(&cur_hkey))
+            .and_then(|hb| hb.0.as_ref())
+            .map(|hb| &hb.dev);
+
+        // Resolve aliases.json on existing devs_map keys first so `live_ip_owner` can
+        // tie-break momentary ARP expiries by `prev_last_seen` in presence.
+        let mut changed = false;
         let mut all_macs: HashSet<String> = HashSet::new();
-        for d in devices {
-            if let Some(nm) = normalize_mac(&d.mac) {
-                all_macs.insert(nm.clone());
-                dev_by_mac.insert(nm, d);
-            }
-        }
-
-        let mut devs_map = doc
+        let raw_devs_map = doc
             .remove("devs")
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
-        for k in devs_map.keys() {
-            if let Some(nm) = normalize_mac(k) {
-                all_macs.insert(nm);
+        let mut raw_entries: Vec<(String, String, Map<String, Value>)> =
+            Vec::with_capacity(raw_devs_map.len());
+        for (raw_k, v) in raw_devs_map {
+            let Some(obj) = v.as_object().cloned() else {
+                continue;
+            };
+            let Some(nm) = normalize_mac(&raw_k) else {
+                continue;
+            };
+            let canon = resolve_alias_mac(&alias_map, &nm);
+            raw_entries.push((raw_k, canon, obj));
+        }
+        raw_entries.sort_by(|a, b| {
+            let a_is_canon = a.0 == a.1;
+            let b_is_canon = b.0 == b.1;
+            b_is_canon.cmp(&a_is_canon).then_with(|| a.0.cmp(&b.0))
+        });
+        let mut devs_map: Map<String, Value> = Map::new();
+        for (raw_k, canon, mut obj) in raw_entries {
+            if raw_k != canon {
+                changed = true;
+            }
+            obj.insert("mac".to_string(), json!(canon));
+            if let Some(existing_obj) = devs_map.get_mut(&canon).and_then(|v| v.as_object_mut()) {
+                merge_presence_dev_entry(existing_obj, &obj);
+                changed = true;
+            } else {
+                devs_map.insert(canon.clone(), Value::Object(obj));
+            }
+            all_macs.insert(canon);
+        }
+
+        // Authoritative IP -> canonical MAC owner map ranked by
+        // (online, neigh_stale, prev_last_seen, Reverse(mac)) so a dead ghost MAC with a
+        // lexicographically smaller MAC never steals IP ownership if ARP momentarily expires.
+        type LiveIpOwnerRank = (bool, bool, u64, Reverse<String>);
+        let mut live_ip_best: HashMap<String, (LiveIpOwnerRank, String)> = HashMap::new();
+        let mut dev_by_mac = HashMap::with_capacity(raw_devs.len());
+        for d in raw_devs {
+            if let Some(nm) = normalize_mac(&d.mac) {
+                let canon = resolve_alias_mac(&alias_map, &nm);
+                if !d.ip.is_empty() {
+                    let prev_ls = devs_map
+                        .get(&canon)
+                        .and_then(|v| v.as_object())
+                        .map(|o| val_u64(o.get("last_seen")))
+                        .unwrap_or(0);
+                    let rank = (d.online, d.neigh_stale, prev_ls, Reverse(canon.clone()));
+                    let replace = live_ip_best
+                        .get(&d.ip)
+                        .is_none_or(|(cur_rank, _)| rank > *cur_rank);
+                    if replace {
+                        live_ip_best.insert(d.ip.clone(), (rank, canon.clone()));
+                    }
+                }
+                all_macs.insert(canon.clone());
+                dev_by_mac.insert(canon, d);
             }
         }
+        let live_ip_owner: HashMap<String, String> = live_ip_best
+            .into_iter()
+            .map(|(ip, (_, mac))| (ip, mac))
+            .collect();
+
         let mut events: Vec<Value> = doc
             .remove("events")
             .and_then(|v| v.as_array().cloned())
@@ -1561,10 +3029,14 @@ impl ZoraDispatcher {
         let prune_dev_age = pol.presence_days.saturating_mul(86400);
         let cur_slot_key = ((now / PRESENCE_SLOT_SEC) * PRESENCE_SLOT_SEC).to_string();
         let slot_cutoff = now.saturating_sub(PRESENCE_PRUNE_SLOT_AGE);
-        let mut changed = false;
 
         let mut mac_list: Vec<String> = all_macs.into_iter().collect();
         mac_list.sort();
+
+        // Pass 1: evaluate liveness, enforce IP-owner guard, and collect bounded L2 probe candidates.
+        let mut evals: Vec<PresenceEval> = Vec::with_capacity(mac_list.len());
+        let mut probe_candidates: Vec<String> = Vec::new();
+        let mut cand_seen: HashSet<String> = HashSet::new();
 
         for mac in mac_list {
             let dv = dev_by_mac.get(&mac);
@@ -1620,33 +3092,138 @@ impl ZoraDispatcher {
             entry.insert("name".to_string(), json!(name));
             entry.insert("vendor".to_string(), json!(vendor));
 
-            let bps_total = if !ip.is_empty() {
+            let owns_ip = if ip.is_empty() {
+                true
+            } else {
+                live_ip_owner
+                    .get(&ip)
+                    .map(|owner| owner == &mac)
+                    .unwrap_or(true)
+            };
+
+            let live_bps_for_ip = if !ip.is_empty() {
                 live_bps
                     .and_then(|m| m.get(&ip))
                     .and_then(|v| v.as_object())
                     .map(|b| {
                         val_u64(b.get("du"))
-                            + val_u64(b.get("dd"))
-                            + val_u64(b.get("pu"))
-                            + val_u64(b.get("pd"))
+                            .saturating_add(val_u64(b.get("dd")))
+                            .saturating_add(val_u64(b.get("pu")))
+                            .saturating_add(val_u64(b.get("pd")))
                     })
                     .unwrap_or(0)
             } else {
                 0
             };
-            let seen_now = dv.map(|x| x.online).unwrap_or(false) || bps_total > 0;
-            let active_traffic = bps_total > 1024;
 
+            let (eff_bps, eff_h_delta) = if owns_ip && !ip.is_empty() {
+                let h_bytes: u64 = cur_hb_dev
+                    .and_then(|m| m.get(&ip))
+                    .map(|arr| {
+                        arr[0]
+                            .saturating_add(arr[1])
+                            .saturating_add(arr[2])
+                            .saturating_add(arr[3])
+                    })
+                    .unwrap_or(0);
+                let same_hb_key = entry
+                    .get("last_hb_key")
+                    .and_then(|v| v.as_str())
+                    == Some(cur_hkey.as_str());
+                let prev_hb_bytes = val_u64(entry.get("last_hb_bytes"));
+                let h_delta = if same_hb_key {
+                    h_bytes.saturating_sub(prev_hb_bytes)
+                } else {
+                    h_bytes
+                };
+                if h_bytes > 0 || !same_hb_key {
+                    entry.insert("last_hb_key".to_string(), json!(cur_hkey));
+                    entry.insert("last_hb_bytes".to_string(), json!(h_bytes));
+                }
+                (live_bps_for_ip, h_delta)
+            } else {
+                (0, 0)
+            };
+
+            let raw_online = dv.map(|x| x.online).unwrap_or(false);
+            let raw_neigh_stale = dv.map(|x| x.neigh_stale).unwrap_or(false);
+            let seen_now = raw_online
+                || (is_cold_init && raw_neigh_stale)
+                || eff_bps > 0
+                || eff_h_delta > 0;
+            let active_traffic = eff_bps.saturating_mul(live_dt) > 1024
+                || eff_bps > 1024
+                || eff_h_delta > 1024;
             let was_online = entry
                 .get("online")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+
+            if !seen_now
+                && was_online
+                && owns_ip
+                && now.saturating_sub(val_u64(entry.get("last_seen"))) >= PRESENCE_OFFLINE_GRACE_SEC
+                && is_valid_ipv4_str(&ip)
+                && !cand_seen.contains(&ip)
+                && probe_candidates.len() < PRESENCE_MAX_L2_PROBES
+            {
+                cand_seen.insert(ip.clone());
+                probe_candidates.push(ip.clone());
+            }
+
+            evals.push(PresenceEval {
+                mac,
+                ip,
+                name,
+                vendor,
+                has_dv: dv.is_some(),
+                owns_ip,
+                seen_now,
+                active_traffic,
+                was_online,
+                entry,
+            });
+        }
+
+        let l2_alive = if !probe_candidates.is_empty() {
+            self.probe_l2_batch(&probe_candidates)
+        } else {
+            HashSet::new()
+        };
+
+        // Pass 2: apply state transitions using live + L2 probe verdicts.
+        for ev in evals {
+            let PresenceEval {
+                mac,
+                ip,
+                name,
+                vendor,
+                has_dv,
+                owns_ip,
+                seen_now,
+                active_traffic,
+                was_online,
+                mut entry,
+            } = ev;
             let mut slots = entry
                 .remove("slots")
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_default();
 
-            if seen_now {
+            if !ip.is_empty() && !owns_ip {
+                // Another MAC is currently the authoritative `live_ip_owner` of `ip`
+                // (e.g., recreated Docker/VM container). Silently demote this superseded
+                // MAC without appending a fake "offline" transition event.
+                if was_online
+                    || val_u64(entry.get("miss_count")) != 0
+                    || val_u64(entry.get("online_since")) != 0
+                {
+                    entry.insert("online".to_string(), json!(false));
+                    entry.insert("miss_count".to_string(), json!(0));
+                    entry.insert("online_since".to_string(), json!(0));
+                    changed = true;
+                }
+            } else if seen_now {
                 entry.insert("miss_count".to_string(), json!(0));
                 if !was_online {
                     let off_ts = val_u64(entry.get("offline_since"));
@@ -1689,35 +3266,47 @@ impl ZoraDispatcher {
             } else if was_online {
                 let ls = val_u64(entry.get("last_seen"));
                 if now.saturating_sub(ls) >= PRESENCE_OFFLINE_GRACE_SEC {
-                    let misses = val_u64(entry.get("miss_count")) + 1;
-                    if misses >= PRESENCE_OFFLINE_MISS_LIMIT {
-                        let ev_ts = if ls > 0 { ls } else { now };
-                        let os_ts = val_u64(entry.get("online_since"));
-                        let dur = if os_ts > 0 && ev_ts > os_ts {
-                            ev_ts - os_ts
-                        } else {
-                            0
-                        };
-                        entry.insert("online".to_string(), json!(false));
-                        entry.insert("online_since".to_string(), json!(0));
-                        entry.insert("offline_since".to_string(), json!(ev_ts));
+                    let can_probe = owns_ip && is_valid_ipv4_str(&ip);
+                    if can_probe && l2_alive.contains(&ip) {
+                        entry.insert("last_seen".to_string(), json!(now));
                         entry.insert("miss_count".to_string(), json!(0));
-                        changed = true;
-                        events.insert(
-                            0,
-                            json!({
-                                "ts": ev_ts,
-                                "kind": "offline",
-                                "mac": mac,
-                                "ip": ip,
-                                "name": name,
-                                "vendor": vendor,
-                                "duration_s": dur,
-                                "inferred": false,
-                            }),
-                        );
-                    } else {
-                        entry.insert("miss_count".to_string(), json!(misses));
+                        entry.insert("online".to_string(), json!(true));
+                        entry.insert("offline_since".to_string(), json!(0));
+                        if val_u64(slots.get(&cur_slot_key)) < 1 {
+                            slots.insert(cur_slot_key.clone(), json!(1));
+                            changed = true;
+                        }
+                    } else if !can_probe || cand_seen.contains(&ip) {
+                        let misses = val_u64(entry.get("miss_count")) + 1;
+                        if misses >= PRESENCE_OFFLINE_MISS_LIMIT {
+                            let ev_ts = if ls > 0 { ls } else { now };
+                            let os_ts = val_u64(entry.get("online_since"));
+                            let dur = if os_ts > 0 && ev_ts > os_ts {
+                                ev_ts - os_ts
+                            } else {
+                                0
+                            };
+                            entry.insert("online".to_string(), json!(false));
+                            entry.insert("online_since".to_string(), json!(0));
+                            entry.insert("offline_since".to_string(), json!(ev_ts));
+                            entry.insert("miss_count".to_string(), json!(0));
+                            changed = true;
+                            events.insert(
+                                0,
+                                json!({
+                                    "ts": ev_ts,
+                                    "kind": "offline",
+                                    "mac": mac,
+                                    "ip": ip,
+                                    "name": name,
+                                    "vendor": vendor,
+                                    "duration_s": dur,
+                                    "inferred": false,
+                                }),
+                            );
+                        } else {
+                            entry.insert("miss_count".to_string(), json!(misses));
+                        }
                     }
                 } else {
                     entry.insert("miss_count".to_string(), json!(0));
@@ -1743,7 +3332,7 @@ impl ZoraDispatcher {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let last_seen = val_u64(entry.get("last_seen"));
-            if dv.is_none()
+            if !has_dv
                 && !is_now_online
                 && slots.is_empty()
                 && now.saturating_sub(last_seen) > prune_dev_age
@@ -1937,19 +3526,22 @@ impl ZoraDispatcher {
     }
 
     /// Flush dirty tmpfs datasets (`traffic_history`, `traffic_mins`, `wan_pulse`,
-    /// `wan_pulse_mins`, `presence`) to flash when `force == true` (shutdown) or
-    /// when `>= 900s` have elapsed since the previous flash checkpoint.
+    /// `wan_pulse_mins`, `presence`, `dnshits`, `dns_log`, `flow_log`) to flash when
+    /// `force == true` (shutdown) or when `>= 900s` have elapsed since the previous
+    /// flash checkpoint.
     pub(crate) fn sched_flush_checkpoints(&self, force: bool) {
         if self.cfg.read_only {
             return;
         }
         let now = now_unix_secs();
+        self.flush_dnshits_tmp_if_due(now, true);
         let pairs = [
             ("zora-traffic-hist.json", "traffic_history.json"),
             ("zora-traffic-mins.json", "traffic_mins.json"),
             ("zora-wan-pulse.json", "wan_pulse.json"),
             ("zora-wan-pulse-mins.json", "wan_pulse_mins.json"),
             ("zora-presence.json", "presence.json"),
+            ("zora-dnshits.json", "dnshits.json"),
         ];
         for (tmp_name, state_name) in pairs {
             let tmp_p = self.tmp_path(tmp_name);
@@ -1969,6 +3561,17 @@ impl ZoraDispatcher {
                 let _ = write_json_atomic(&tmp_p, &Value::Object(doc), 0o644);
                 self.cache.invalidate(&state_p);
             }
+        }
+        {
+            let mut log = self.dns_log.lock().unwrap_or_else(|e| e.into_inner());
+            log.checkpoint_flash_if_due(now, FLASH_CHECKPOINT_SEC, force, self.cfg.read_only);
+        }
+        {
+            let mut log = self.flow_log.lock().unwrap_or_else(|e| e.into_inner());
+            log.checkpoint_flash_if_due(now, FLASH_CHECKPOINT_SEC, force, self.cfg.read_only);
+        }
+        if force {
+            self.update_final_watch(now, &[], true);
         }
     }
 
@@ -2674,6 +4277,8 @@ fn spawn_logread_watcher_with_cmd(
                             Ok(Some(line)) => {
                                 if let Some(ev) = parse_logread_line(&line) {
                                     let _ = dispatcher.handle_logread_event(&ev).await;
+                                } else if let Some(dq) = parse_dnsmasq_query_line(&line) {
+                                    dispatcher.handle_dnsmasq_query(&dq);
                                 }
                             }
                             Ok(None) => {
@@ -3250,6 +4855,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_honkpoll_dedups_seen_4t_and_populates_flow_rates_2s() {
+        let dir = TestDir::new("honkpoll-seen4t-rates");
+        write_json_atomic(
+            &dir.tmp().join("zora-lan.json"),
+            &json!({ "primary_dev": "br-lan", "primary_ip": "192.168.1.1" }),
+            0o644,
+        )
+        .unwrap();
+
+        let mk_honk = |id: &str, sport: u16, dst: &str, up: u64, dn: u64, is_direct: bool| {
+            HonkConnection {
+                id: id.to_string(),
+                src_ip: "192.168.1.42".to_string(),
+                src_port: sport,
+                dst_ip: dst.to_string(),
+                dst_port: 443,
+                network: "tcp".to_string(),
+                domain: String::new(),
+                outbound: if is_direct {
+                    "direct".to_string()
+                } else {
+                    "Proxy".to_string()
+                },
+                node: if is_direct {
+                    String::new()
+                } else {
+                    "HK-01".to_string()
+                },
+                up,
+                dn,
+                is_direct,
+                is_final: false,
+            }
+        };
+
+        // Baseline: Flow 1 appears in BOTH Honk (direct) and nf_conntrack; Flow 2 is conntrack-only.
+        write_text_atomic(
+            &dir.tmp().join("nf_conntrack"),
+            concat!(
+                "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.42 dst=93.184.216.34 sport=51001 dport=443 packets=10 bytes=1000 src=93.184.216.34 dst=192.168.1.42 sport=443 dport=51001 packets=10 bytes=4000 [ASSURED]\n",
+                "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.42 dst=1.1.1.1 sport=51002 dport=443 packets=10 bytes=500 src=1.1.1.1 dst=192.168.1.42 sport=443 dport=51002 packets=10 bytes=2000 [ASSURED]\n",
+            ),
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(&dir, false).await;
+        let t0 = 1_700_000_100u64;
+        // Pre-seed a stale (>10s) entry in flow_rates_2s to verify pruning.
+        {
+            let mut rates = disp.flow_rates_2s.lock().unwrap();
+            rates.insert(
+                flow_4tuple_key("192.168.1.99", 12345, "9.9.9.9", 443),
+                FlowRate2s {
+                    up_bps: 777,
+                    dn_bps: 888,
+                    ts: t0 - 20,
+                },
+            );
+        }
+
+        let r1 = disp.honkpoll_with_conns(
+            t0,
+            "honk",
+            &[mk_honk("h1", 51001, "93.184.216.34", 1000, 4000, true)],
+        );
+        assert_eq!(r1["success"], json!(true));
+
+        // Warm poll at t0 + 2 (dt = 2):
+        // - Flow 1 (in BOTH Honk and conntrack): +2000 up, +8000 dn -> MUST be counted ONCE!
+        // - Flow 2 (conntrack-only):             +1000 up, +4000 dn
+        // - Flow 3 (newly sighted Honk proxy):   +600 up,  +1800 dn
+        write_text_atomic(
+            &dir.tmp().join("nf_conntrack"),
+            concat!(
+                "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.42 dst=93.184.216.34 sport=51001 dport=443 packets=20 bytes=3000 src=93.184.216.34 dst=192.168.1.42 sport=443 dport=51001 packets=20 bytes=12000 [ASSURED]\n",
+                "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.42 dst=1.1.1.1 sport=51002 dport=443 packets=15 bytes=1500 src=1.1.1.1 dst=192.168.1.42 sport=443 dport=51002 packets=15 bytes=6000 [ASSURED]\n",
+            ),
+            0o644,
+        )
+        .unwrap();
+
+        let r2 = disp.honkpoll_with_conns(
+            t0 + 2,
+            "honk",
+            &[
+                mk_honk("h1", 51001, "93.184.216.34", 3000, 12000, true),
+                mk_honk("h3", 51003, "8.8.8.8", 600, 1800, false),
+            ],
+        );
+        assert_eq!(r2["success"], json!(true));
+
+        let live = read_json_object_fresh(&dir.tmp().join("zora-traffic-live.json"));
+        let ring = live.get("ring").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(ring.len(), 1);
+        // Direct total = Flow 1 (2000/8000) + Flow 2 (1000/4000) = 3000/12000 (no double-count!)
+        assert_eq!(ring[0]["bdu"], json!(3000));
+        assert_eq!(ring[0]["bdd"], json!(12000));
+        assert_eq!(ring[0]["bpu"], json!(600));
+        assert_eq!(ring[0]["bpd"], json!(1800));
+        assert_eq!(live["conns"]["192.168.1.42"], json!(3));
+
+        // Unified 2s per-flow rate table must hold exact dt=2 rates for all 3 flows and prune stale entry.
+        let rates = disp.flow_rates_2s.lock().unwrap();
+        assert_eq!(rates.len(), 3);
+        assert_eq!(
+            rates.get(&flow_4tuple_key("192.168.1.42", 51001, "93.184.216.34", 443)),
+            Some(&FlowRate2s {
+                up_bps: 1000,
+                dn_bps: 4000,
+                ts: t0 + 2,
+            })
+        );
+        assert_eq!(
+            rates.get(&flow_4tuple_key("192.168.1.42", 51002, "1.1.1.1", 443)),
+            Some(&FlowRate2s {
+                up_bps: 500,
+                dn_bps: 2000,
+                ts: t0 + 2,
+            })
+        );
+        assert_eq!(
+            rates.get(&flow_4tuple_key("192.168.1.42", 51003, "8.8.8.8", 443)),
+            Some(&FlowRate2s {
+                up_bps: 300,
+                dn_bps: 900,
+                ts: t0 + 2,
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn test_rpc_logevent_rejects_non_ip_and_exempts_cidr_trusted_proxy() {
         let dir = TestDir::new("logevent-cidr-ip-check");
         write_json_atomic(
@@ -3622,5 +5359,701 @@ exec sleep 60
         disp.autodirect_inflight.store(true, Ordering::Release);
         assert!(!disp.sched_maybe_run_autodirect_with_bin(now, &mock_bin));
         disp.autodirect_inflight.store(false, Ordering::Release);
+    }
+
+    #[tokio::test]
+    async fn test_presence_ghost_mac_cannot_steal_owner_ip_traffic_or_flap() {
+        let dir = TestDir::new("pres-ghost-mac");
+        let disp = build_test_dispatcher(&dir, false).await;
+
+        // Align 10m into the current hour so t0, t0+15, t0+30 share one local hour bucket.
+        let t0 = (now_unix_secs() / 3600) * 3600 + 600;
+        let cur_hkey = format_local_hour(t0 as i64);
+        let ghost_mac = "aa:bb:cc:dd:ee:01";
+        let real_mac = "aa:bb:cc:dd:ee:02";
+        let shared_ip = "192.168.1.50";
+
+        // Only the real MAC is a live kernel neighbor for 192.168.1.50.
+        write_text_atomic(
+            &dir.tmp().join("arp"),
+            &format!(
+                "IP address       HW type     Flags       HW address            Mask     Device\n\
+                 {shared_ip}     0x1         0x2         {real_mac}     *        br-lan\n"
+            ),
+            0o644,
+        )
+        .unwrap();
+
+        // Seed presence state where ghost MAC previously had the same IP and is past grace.
+        write_json_atomic(
+            &dir.tmp().join("zora-presence.json"),
+            &json!({
+                "created_ts": t0 - 1000,
+                "last_sample": t0 - 20,
+                "last_flush": t0 - 20,
+                "dirty": false,
+                "devs": {
+                    ghost_mac: {
+                        "mac": ghost_mac,
+                        "ip": shared_ip,
+                        "name": "GhostDevice",
+                        "vendor": "",
+                        "online": true,
+                        "online_since": t0 - 500,
+                        "offline_since": 0,
+                        "last_seen": t0 - 100,
+                        "miss_count": 0,
+                        "first_seen": t0 - 1000,
+                        "slots": {}
+                    },
+                    real_mac: {
+                        "mac": real_mac,
+                        "ip": shared_ip,
+                        "name": "RealDevice",
+                        "vendor": "",
+                        "online": true,
+                        "online_since": t0 - 200,
+                        "offline_since": 0,
+                        "last_seen": t0 - 15,
+                        "miss_count": 0,
+                        "first_seen": t0 - 500,
+                        "slots": {}
+                    }
+                },
+                "events": []
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        // Heavy live traffic + hourly traffic on the shared IP.
+        write_json_atomic(
+            &dir.tmp().join("zora-traffic-live.json"),
+            &json!({
+                "ts": t0,
+                "dt": 2,
+                "bps": {
+                    shared_ip: { "du": 2000, "dd": 4000, "pu": 0, "pd": 0 }
+                }
+            }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &dir.tmp().join("zora-traffic-hist.json"),
+            &json!({
+                "hours": {
+                    cur_hkey.clone(): {
+                        "dev": {
+                            shared_ip: [5000, 10000, 0, 0]
+                        }
+                    }
+                }
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        // Tick 1 (t0): real MAC gets traffic + h_delta; superseded ghost MAC is silently demoted
+        // without emitting a bogus "offline" transition event.
+        disp.sched_sample_presence_at(t0, false);
+        let doc1 = read_json_object_fresh(&dir.tmp().join("zora-presence.json"));
+        let devs1 = doc1["devs"].as_object().unwrap();
+        assert_eq!(devs1[real_mac]["online"], json!(true));
+        assert_eq!(devs1[real_mac]["last_seen"], json!(t0));
+        assert_eq!(devs1[real_mac]["last_hb_key"], json!(cur_hkey));
+        assert_eq!(devs1[real_mac]["last_hb_bytes"], json!(15000));
+        assert_eq!(devs1[ghost_mac]["online"], json!(false));
+        assert_eq!(devs1[ghost_mac]["miss_count"], json!(0));
+        assert_eq!(devs1[ghost_mac]["online_since"], json!(0));
+        assert!(
+            doc1["events"].as_array().unwrap().is_empty(),
+            "superseded ghost MAC demotion must not emit a bogus offline event"
+        );
+        assert!(
+            devs1[ghost_mac].get("last_hb_key").is_none(),
+            "non-owner ghost MAC must never record hourly byte watermarks"
+        );
+
+        // Tick 2 (t0 + 15): more traffic on shared IP -> real MAC advances; ghost stays offline.
+        write_json_atomic(
+            &dir.tmp().join("zora-traffic-live.json"),
+            &json!({
+                "ts": t0 + 15,
+                "dt": 2,
+                "bps": {
+                    shared_ip: { "du": 3000, "dd": 5000, "pu": 0, "pd": 0 }
+                }
+            }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &dir.tmp().join("zora-traffic-hist.json"),
+            &json!({
+                "hours": {
+                    cur_hkey.clone(): {
+                        "dev": {
+                            shared_ip: [12000, 20000, 0, 0]
+                        }
+                    }
+                }
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        disp.sched_sample_presence_at(t0 + 15, false);
+        let doc2 = read_json_object_fresh(&dir.tmp().join("zora-presence.json"));
+        let devs2 = doc2["devs"].as_object().unwrap();
+        assert_eq!(devs2[real_mac]["online"], json!(true));
+        assert_eq!(devs2[real_mac]["last_hb_bytes"], json!(32000));
+        assert_eq!(devs2[ghost_mac]["online"], json!(false));
+        assert_eq!(devs2[ghost_mac]["miss_count"], json!(0));
+
+        // Tick 3 (t0 + 30): continued traffic on shared IP must NOT flap ghost MAC back online.
+        write_json_atomic(
+            &dir.tmp().join("zora-traffic-live.json"),
+            &json!({
+                "ts": t0 + 30,
+                "dt": 2,
+                "bps": {
+                    shared_ip: { "du": 4000, "dd": 8000, "pu": 0, "pd": 0 }
+                }
+            }),
+            0o644,
+        )
+        .unwrap();
+        disp.sched_sample_presence_at(t0 + 30, false);
+        let doc3 = read_json_object_fresh(&dir.tmp().join("zora-presence.json"));
+        let devs3 = doc3["devs"].as_object().unwrap();
+        assert_eq!(devs3[real_mac]["online"], json!(true));
+        assert_eq!(devs3[ghost_mac]["online"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn test_presence_no_circular_self_latch_device_goes_offline_after_grace() {
+        let dir = TestDir::new("pres-no-latch");
+        let disp = build_test_dispatcher(&dir, false).await;
+
+        let t0 = now_unix_secs();
+        let mac = "aa:bb:cc:dd:ee:10";
+        let ip = "192.168.1.60";
+
+        // Device exists in DHCP leases and initially has a live ARP entry.
+        write_text_atomic(
+            &dir.tmp().join("dhcp.leases"),
+            &format!("1999999999 {mac} {ip} phone *\n"),
+            0o644,
+        )
+        .unwrap();
+        write_text_atomic(
+            &dir.tmp().join("arp"),
+            &format!(
+                "IP address       HW type     Flags       HW address            Mask     Device\n\
+                 {ip}     0x1         0x2         {mac}     *        br-lan\n"
+            ),
+            0o644,
+        )
+        .unwrap();
+
+        // Initial sample marks device online at t0.
+        disp.sched_sample_presence_at(t0, false);
+        let doc0 = read_json_object_fresh(&dir.tmp().join("zora-presence.json"));
+        assert_eq!(doc0["devs"][mac]["online"], json!(true));
+        assert_eq!(doc0["devs"][mac]["last_seen"], json!(t0));
+
+        // Device disconnects: ARP entry disappears, DHCP lease still exists.
+        write_text_atomic(
+            &dir.tmp().join("arp"),
+            "IP address       HW type     Flags       HW address            Mask     Device\n",
+            0o644,
+        )
+        .unwrap();
+
+        // UI view (`collect_devices_readonly`) still applies presence overlay -> online=true,
+        // while `collect_devices_raw()` reports pure kernel liveness -> online=false (no self-latch).
+        let ui_rows = disp.collect_devices_readonly();
+        let raw_rows = disp.collect_devices_raw();
+        assert!(
+            ui_rows.iter().any(|r| r.mac == mac && r.online),
+            "readonly view should reflect presence overlay while within grace"
+        );
+        assert!(
+            raw_rows.iter().any(|r| r.mac == mac && !r.online),
+            "raw device view must not self-latch from zora-presence.json"
+        );
+
+        // Within 90s grace (t0 + 30): remains online, last_seen NOT refreshed, miss_count == 0.
+        disp.sched_sample_presence_at(t0 + 30, false);
+        let doc1 = read_json_object_fresh(&dir.tmp().join("zora-presence.json"));
+        assert_eq!(doc1["devs"][mac]["online"], json!(true));
+        assert_eq!(doc1["devs"][mac]["last_seen"], json!(t0));
+        assert_eq!(doc1["devs"][mac]["miss_count"], json!(0));
+
+        // Past grace (t0 + 95): miss_count == 1, still online.
+        disp.sched_sample_presence_at(t0 + 95, false);
+        let doc2 = read_json_object_fresh(&dir.tmp().join("zora-presence.json"));
+        assert_eq!(doc2["devs"][mac]["online"], json!(true));
+        assert_eq!(doc2["devs"][mac]["miss_count"], json!(1));
+
+        // Second miss past grace (t0 + 110): transitions offline cleanly and emits offline event.
+        disp.sched_sample_presence_at(t0 + 110, false);
+        let doc3 = read_json_object_fresh(&dir.tmp().join("zora-presence.json"));
+        assert_eq!(doc3["devs"][mac]["online"], json!(false));
+        assert_eq!(doc3["devs"][mac]["offline_since"], json!(t0));
+        assert_eq!(doc3["devs"][mac]["miss_count"], json!(0));
+        let events = doc3["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "offline" && e["mac"] == mac && e["ts"] == json!(t0)),
+            "expected offline event at last_seen timestamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_final_watch_accumulates_pending_and_respects_seen() {
+        let dir = TestDir::new("final-watch");
+        let disp = build_test_dispatcher(&dir, false).await;
+
+        let t0 = (now_unix_secs() / 3600) * 3600 + 600;
+        let hr0 = t0 / 3600;
+
+        // Configure custom source_group in autodirect.json and pre-seed a user-ignored domain in seen.
+        write_json_atomic(
+            &dir.state().join("autodirect.json"),
+            &json!({ "enabled": true, "source_group": "Fallback" }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &dir.state().join("final_seen.json"),
+            &json!({
+                "seen": { "ignored.example.com": 1000 },
+                "pending": {},
+                "hour": 0
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        let mk_conn = |domain: &str, dst_ip: &str, outbound: &str, is_final: bool| HonkConnection {
+            id: "1".to_string(),
+            src_ip: "192.168.1.50".to_string(),
+            src_port: 50000,
+            dst_ip: dst_ip.to_string(),
+            dst_port: 443,
+            network: "tcp".to_string(),
+            domain: domain.to_string(),
+            outbound: outbound.to_string(),
+            node: "HK-01".to_string(),
+            up: 100,
+            dn: 900,
+            is_direct: false,
+            is_final,
+        };
+
+        let c_final_flag = mk_conn("a.example.com", "93.184.216.34", "Custom", true);
+        let c_src_group_ip = mk_conn("", "1.1.1.1", "Fallback", false);
+        let c_ignored = mk_conn("ignored.example.com", "9.9.9.9", "MATCH", false);
+        let c_non_final = mk_conn("nonfinal.example.com", "8.8.8.8", "Proxy", false);
+        let c_ipv6_only = mk_conn("", "2001:db8::1", "Final", false);
+        let c_zero_delta = mk_conn("zero.example.com", "4.2.2.1", "Final", false);
+
+        let deltas = disp.collect_final_watch_deltas(&[
+            (&c_final_flag, 1000),
+            (&c_src_group_ip, 500),
+            (&c_ignored, 999),
+            (&c_non_final, 2000),
+            (&c_ipv6_only, 300),
+            (&c_zero_delta, 0),
+        ]);
+        assert_eq!(deltas.len(), 3);
+
+        // Initial flush writes pending targets while respecting `seen` (user-ignored domain).
+        disp.update_final_watch(t0, &deltas, false);
+        let fw1 = read_json_object_fresh(&dir.state().join("final_seen.json"));
+        assert_eq!(fw1["hour"], json!(hr0));
+        assert_eq!(fw1["seen"]["ignored.example.com"], json!(1000));
+        assert_eq!(fw1["pending"]["a.example.com"], json!({ "n": 1, "b": 1000 }));
+        assert_eq!(fw1["pending"]["1.1.1.1"], json!({ "n": 1, "b": 500 }));
+        assert!(fw1["pending"].get("ignored.example.com").is_none());
+        assert!(fw1["pending"].get("nonfinal.example.com").is_none());
+
+        // Flash-wear throttle: update 2s later stays in memory and does NOT rewrite disk yet.
+        disp.update_final_watch(t0 + 2, &[("a.example.com".to_string(), 250)], false);
+        let fw_throttled = read_json_object_fresh(&dir.state().join("final_seen.json"));
+        assert_eq!(
+            fw_throttled["pending"]["a.example.com"],
+            json!({ "n": 1, "b": 1000 })
+        );
+
+        // After >= 30s, buffered delta flushes cleanly to disk.
+        disp.update_final_watch(t0 + 35, &[], false);
+        let fw2 = read_json_object_fresh(&dir.state().join("final_seen.json"));
+        assert_eq!(fw2["pending"]["a.example.com"], json!({ "n": 2, "b": 1250 }));
+
+        // Hourly rollover moves prior pending -> seen, logs final_fallback, and records new hour pending.
+        disp.update_final_watch(
+            t0 + 3600,
+            &[("next-hr.example.com".to_string(), 400)],
+            false,
+        );
+        let fw3 = read_json_object_fresh(&dir.state().join("final_seen.json"));
+        assert_eq!(fw3["hour"], json!(hr0 + 1));
+        assert_eq!(fw3["seen"]["ignored.example.com"], json!(1000));
+        assert_eq!(fw3["seen"]["a.example.com"], json!(t0 + 3600));
+        assert_eq!(fw3["seen"]["1.1.1.1"], json!(t0 + 3600));
+        assert_eq!(
+            fw3["pending"],
+            json!({ "next-hr.example.com": { "n": 1, "b": 400 } })
+        );
+        let evlog = fs::read_to_string(dir.tmp().join("zora-events.log")).unwrap_or_default();
+        assert!(
+            evlog.contains("final_fallback"),
+            "hourly rollover should append final_fallback event log"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_honkpoll_records_closed_flow_into_flow_log_and_checkpoints() {
+        let dir = TestDir::new("flow-log-reap");
+        write_json_atomic(
+            &dir.state().join("names.json"),
+            &json!({ "aa:bb:cc:dd:ee:01": "MacBook-Pro" }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &dir.state().join("known_devices.json"),
+            &json!({
+                "aa:bb:cc:dd:ee:01": { "ip": "192.168.1.50", "host": "mbp" }
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(&dir, false).await;
+        let flow = HonkConnection {
+            id: "conn-1".to_string(),
+            src_ip: "192.168.1.50".to_string(),
+            src_port: 54321,
+            dst_ip: "140.82.121.4".to_string(),
+            dst_port: 443,
+            network: "tcp".to_string(),
+            domain: "github.com".to_string(),
+            outbound: "Proxy".to_string(),
+            node: "HK-01".to_string(),
+            up: 1200,
+            dn: 4800,
+            is_direct: false,
+            is_final: false,
+        };
+
+        // First poll at t=1000: flow becomes active in active_flows_meta, not reaped yet.
+        let r1 = disp.honkpoll_with_conns(1000, "honk", &[flow]);
+        assert_eq!(r1["success"], true);
+        assert_eq!(disp.flow_log.lock().unwrap().len(), 0);
+        assert_eq!(disp.active_flows_meta.lock().unwrap().len(), 1);
+
+        // Second poll at t=1006 with empty flows: idle >= 4s -> reaped into flow_log!
+        let r2 = disp.honkpoll_with_conns(1006, "honk", &[]);
+        assert_eq!(r2["success"], true);
+        assert_eq!(disp.active_flows_meta.lock().unwrap().len(), 0);
+
+        {
+            let fl = disp.flow_log.lock().unwrap();
+            assert_eq!(fl.len(), 1);
+            let entry = fl.iter_newest_first().next().unwrap();
+            assert_eq!(entry.start_ts, 1000);
+            assert_eq!(entry.ts, 1000);
+            assert_eq!(entry.client_ip, "192.168.1.50");
+            assert_eq!(entry.client_name, "MacBook-Pro");
+            assert_eq!(entry.domain, "github.com");
+            assert_eq!(entry.dst_ip, "140.82.121.4");
+            assert_eq!(entry.dst_port, 443);
+            assert_eq!(entry.proto, "tcp");
+            assert_eq!(entry.outbound, "Proxy");
+            assert_eq!(entry.node, "HK-01");
+            assert_eq!(entry.mode, "proxy");
+            assert_eq!(entry.up, 1200);
+            assert_eq!(entry.dn, 4800);
+            assert_eq!(entry.bytes, 6000);
+        }
+
+        // Shutdown checkpoint (force=true) persists /etc/zora/flow-log.jsonl.
+        disp.sched_flush_checkpoints(true);
+        let flash_path = dir.state().join("flow-log.jsonl");
+        assert!(flash_path.exists(), "flow-log.jsonl must be written on checkpoint");
+        let raw = fs::read_to_string(&flash_path).unwrap();
+        let line = raw.lines().next().expect("persisted JSONL must have 1 line");
+        let parsed: FlowLogEntry = serde_json::from_str(line).unwrap();
+        assert_eq!(parsed.domain, "github.com");
+        assert_eq!(parsed.bytes, 6000);
+        assert_eq!(parsed.mode, "proxy");
+    }
+
+    #[tokio::test]
+    async fn test_dnsmasq_query_log_and_dnshits_dedup_and_checkpoint() {
+        let dir = TestDir::new("dnsmasq-query-log");
+        write_json_atomic(
+            &dir.state().join("domains.json"),
+            &json!({
+                "enabled": true,
+                "paused_until": 0,
+                "names": {
+                    "tracker.example": { "source": "manual", "since": 1_700_000_000u64 }
+                },
+                "allow": {
+                    "ok.tracker.example": { "since": 1_700_000_000u64 }
+                }
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(&dir, false).await;
+        let blocked_set = disp.load_blocked_domain_set();
+        assert!(blocked_set.contains("tracker.example"));
+
+        let dq_hit = parse_dnsmasq_query_line(
+            "Mon Dec 28 12:00:01 2026 daemon.info dnsmasq[912]: query[A] sub.tracker.example from 192.168.1.50",
+        )
+        .expect("dnsmasq query line must parse");
+        assert_eq!(dq_hit.qtype, "A");
+        assert_eq!(dq_hit.domain, "sub.tracker.example");
+        assert_eq!(dq_hit.client_ip, "192.168.1.50");
+        assert!(parse_dnsmasq_query_line("daemon.info dropbear[10]: query[A] a.b from 1.2.3.4").is_none());
+
+        let now = (now_unix_secs() / 3600) * 3600 + 600;
+        disp.handle_dnsmasq_query_at(now, &dq_hit);
+        // Identical blocked query within 2s must deduplicate in dns_log.
+        disp.handle_dnsmasq_query_at(now + 1, &dq_hit);
+
+        // Allowlisted subdomain must not be logged as blocked.
+        let dq_allow = parse_dnsmasq_query_line(
+            "Mon Dec 28 12:00:02 2026 daemon.info dnsmasq[912]: query[AAAA] ok.tracker.example from 192.168.1.50",
+        )
+        .unwrap();
+        disp.handle_dnsmasq_query_at(now + 2, &dq_allow);
+
+        {
+            let log = disp.dns_log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            let entry = log.iter_newest_first().next().unwrap();
+            assert_eq!(entry.domain, "sub.tracker.example");
+            assert_eq!(entry.status, "blocked");
+            assert_eq!(entry.source, "dnsmasq");
+            assert_eq!(entry.qtype, "A");
+        }
+
+        disp.sched_flush_checkpoints(true);
+        let dns_flash = dir.state().join("dns-log.jsonl");
+        assert!(dns_flash.exists(), "dns-log.jsonl must be written on checkpoint");
+        let dnshits_flash = dir.state().join("dnshits.json");
+        assert!(dnshits_flash.exists(), "dnshits.json must be written on checkpoint");
+        let hits_doc = read_json_object_fresh(&dnshits_flash);
+        let hkey = (now / 3600).to_string();
+        assert_eq!(hits_doc["hours"][&hkey]["total"], json!(2));
+        assert_eq!(hits_doc["hours"][&hkey]["d"]["sub.tracker.example"], json!(2));
+        assert_eq!(hits_doc["hours"][&hkey]["c"]["192.168.1.50"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn test_honkpoll_retains_transiently_missing_ct_flow_no_spike() {
+        let dir = TestDir::new("honkpoll-ct-retain");
+        write_json_atomic(
+            &dir.tmp().join("zora-lan.json"),
+            &json!({ "primary_dev": "br-lan", "primary_ip": "192.168.1.1" }),
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(&dir, false).await;
+        let t0 = 1_700_000_100u64;
+        let ct_file = dir.tmp().join("nf_conntrack");
+        let flow_key = "udp|192.168.1.184:62156>1.1.1.1:443";
+
+        // Poll 1 (t0): baseline a 7 GB UDP/443 QUIC conntrack flow.
+        write_text_atomic(
+            &ct_file,
+            "ipv4 2 udp 17 180 src=192.168.1.184 dst=1.1.1.1 sport=62156 dport=443 packets=100 bytes=50000000 src=1.1.1.1 dst=192.168.1.184 sport=443 dport=62156 packets=5000000 bytes=7000000000 [ASSURED]\n",
+            0o644,
+        )
+        .unwrap();
+        let r1 = disp.honkpoll_with_conns(t0, "honk", &[]);
+        assert_eq!(r1["success"], json!(true));
+
+        // Poll 2 (t0 + 2): simulate Linux seq_file skipping the flow during bucket mutation.
+        write_text_atomic(&ct_file, "", 0o644).unwrap();
+        let r2 = disp.honkpoll_with_conns(t0 + 2, "honk", &[]);
+        assert_eq!(r2["success"], json!(true));
+        let ct_after_skip: HashMap<String, SeenFlowBytes> =
+            read_json_typed(&dir.tmp().join("zora-traffic-ct.json")).unwrap_or_default();
+        assert!(
+            ct_after_skip.contains_key(flow_key),
+            "transiently skipped conntrack flow must remain retained in zora-traffic-ct.json"
+        );
+
+        // Poll 3 (t0 + 4): flow reappears with +50_000 bytes -> MUST credit ONLY 50_000 (not 7 GB).
+        write_text_atomic(
+            &ct_file,
+            "ipv4 2 udp 17 180 src=192.168.1.184 dst=1.1.1.1 sport=62156 dport=443 packets=100 bytes=50000000 src=1.1.1.1 dst=192.168.1.184 sport=443 dport=62156 packets=5000040 bytes=7000050000 [ASSURED]\n",
+            0o644,
+        )
+        .unwrap();
+        let r3 = disp.honkpoll_with_conns(t0 + 4, "honk", &[]);
+        assert_eq!(r3["success"], json!(true));
+
+        let live = read_json_object_fresh(&dir.tmp().join("zora-traffic-live.json"));
+        let ring = live.get("ring").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring[0]["bdu"], json!(0));
+        assert_eq!(ring[0]["bdd"], json!(0));
+        assert_eq!(ring[1]["bdu"], json!(0));
+        assert_eq!(ring[1]["bdd"], json!(50_000));
+
+        let hist = read_json_object_fresh(&dir.tmp().join("zora-traffic-hist.json"));
+        let hkey = format_local_hour((t0 + 4) as i64);
+        assert_eq!(hist["hours"][&hkey]["dd"], json!(50_000));
+        assert_eq!(hist["hours"][&hkey]["dev"]["192.168.1.184"][1], json!(50_000));
+    }
+
+    #[tokio::test]
+    async fn test_honkpoll_large_first_sight_flow_is_baselined_not_dumped() {
+        assert_eq!(safe_flow_delta(7_000_000_000, None), 0);
+        assert_eq!(safe_flow_delta(7_000_012_345, Some(7_000_000_000)), 12_345);
+        assert_eq!(safe_flow_delta(50_000, None), 50_000);
+        assert_eq!(safe_flow_delta(100_000_000, Some(7_000_000_000)), 0);
+
+        let dir = TestDir::new("honkpoll-large-first-sight");
+        write_json_atomic(
+            &dir.tmp().join("zora-lan.json"),
+            &json!({ "primary_dev": "br-lan", "primary_ip": "192.168.1.1" }),
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(&dir, false).await;
+        let t0 = 1_700_000_100u64;
+        let ct_file = dir.tmp().join("nf_conntrack");
+        let existing_small = "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.42 dst=8.8.8.8 sport=51000 dport=443 packets=10 bytes=1000 src=8.8.8.8 dst=192.168.1.42 sport=443 dport=51000 packets=10 bytes=2000 [ASSURED]\n";
+
+        // Poll 1 (t0): seed a non-empty prev_ct so Poll 2 runs with !ct_cold.
+        write_text_atomic(&ct_file, existing_small, 0o644).unwrap();
+        let r1 = disp.honkpoll_with_conns(t0, "honk", &[]);
+        assert_eq!(r1["success"], json!(true));
+
+        // Poll 2 (t0 + 2): first sight of a pre-existing 7 GB flow -> MUST credit 0 (baseline-only).
+        write_text_atomic(
+            &ct_file,
+            &format!(
+                "{existing_small}ipv4 2 udp 17 180 src=192.168.1.184 dst=1.1.1.1 sport=62156 dport=443 packets=100000 bytes=100000000 src=1.1.1.1 dst=192.168.1.184 sport=443 dport=62156 packets=5000000 bytes=7000000000 [ASSURED]\n"
+            ),
+            0o644,
+        )
+        .unwrap();
+        let r2 = disp.honkpoll_with_conns(t0 + 2, "honk", &[]);
+        assert_eq!(r2["success"], json!(true));
+
+        // Poll 3 (t0 + 4): next poll advances the 7 GB flow by +12_345 -> MUST credit exact 12_345.
+        write_text_atomic(
+            &ct_file,
+            &format!(
+                "{existing_small}ipv4 2 udp 17 180 src=192.168.1.184 dst=1.1.1.1 sport=62156 dport=443 packets=100000 bytes=100000000 src=1.1.1.1 dst=192.168.1.184 sport=443 dport=62156 packets=5000010 bytes=7000012345 [ASSURED]\n"
+            ),
+            0o644,
+        )
+        .unwrap();
+        let r3 = disp.honkpoll_with_conns(t0 + 4, "honk", &[]);
+        assert_eq!(r3["success"], json!(true));
+
+        let live = read_json_object_fresh(&dir.tmp().join("zora-traffic-live.json"));
+        let ring = live.get("ring").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring[0]["bdu"], json!(0));
+        assert_eq!(ring[0]["bdd"], json!(0));
+        assert_eq!(ring[1]["bdu"], json!(0));
+        assert_eq!(ring[1]["bdd"], json!(12_345));
+    }
+
+    #[tokio::test]
+    async fn test_presence_superseded_mac_demotes_silently_without_offline_event() {
+        let dir = TestDir::new("pres-superseded-mac");
+        let disp = build_test_dispatcher(&dir, false).await;
+
+        let t0 = (now_unix_secs() / 3600) * 3600 + 600;
+        let old_mac = "02:42:ff:48:dc:ee";
+        let new_mac = "02:42:fc:1e:6f:b7";
+        let shared_ip = "192.168.1.91";
+
+        // Only the recreated container's current MAC is live in kernel ARP.
+        write_text_atomic(
+            &dir.tmp().join("arp"),
+            &format!(
+                "IP address       HW type     Flags       HW address            Mask     Device\n\
+                 {shared_ip}     0x1         0x2         {new_mac}     *        br-lan\n"
+            ),
+            0o644,
+        )
+        .unwrap();
+
+        // Both the superseded old Docker MAC and the active new MAC exist in presence.json.
+        write_json_atomic(
+            &dir.tmp().join("zora-presence.json"),
+            &json!({
+                "created_ts": t0 - 3600,
+                "last_sample": t0 - 15,
+                "last_flush": t0 - 15,
+                "dirty": false,
+                "devs": {
+                    old_mac: {
+                        "mac": old_mac,
+                        "ip": shared_ip,
+                        "name": "Transmission",
+                        "vendor": "",
+                        "online": true,
+                        "online_since": t0 - 1800,
+                        "offline_since": 0,
+                        "last_seen": t0 - 15,
+                        "miss_count": 0,
+                        "first_seen": t0 - 3600,
+                        "slots": {}
+                    },
+                    new_mac: {
+                        "mac": new_mac,
+                        "ip": shared_ip,
+                        "name": "Transmission",
+                        "vendor": "",
+                        "online": true,
+                        "online_since": t0 - 30,
+                        "offline_since": 0,
+                        "last_seen": t0 - 15,
+                        "miss_count": 0,
+                        "first_seen": t0 - 30,
+                        "slots": {}
+                    }
+                },
+                "events": []
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        disp.sched_sample_presence_at(t0, false);
+        let doc = read_json_object_fresh(&dir.tmp().join("zora-presence.json"));
+        let devs = doc["devs"].as_object().unwrap();
+        assert_eq!(devs[new_mac]["online"], json!(true));
+        assert_eq!(devs[old_mac]["online"], json!(false));
+        assert_eq!(devs[old_mac]["miss_count"], json!(0));
+        assert_eq!(devs[old_mac]["online_since"], json!(0));
+
+        let events = doc["events"].as_array().unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e["kind"] == "offline").count(),
+            0,
+            "superseded MAC demotion must emit 0 offline events"
+        );
     }
 }

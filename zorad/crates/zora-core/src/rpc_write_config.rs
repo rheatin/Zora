@@ -51,10 +51,14 @@ const FEATURE_KEYS: [&str; 8] = [
     "wg",
 ];
 
-const PREF_KEYS: [&str; 9] = [
+const PREF_KEYS: [&str; 13] = [
     "bento",
     "poll_sec",
     "slow_poll_sec",
+    "dns_poll_sec",
+    "history_poll_sec",
+    "site_probe_sec",
+    "evlog_poll_sec",
     "sort",
     "trend_mode",
     "theme_mode",
@@ -177,6 +181,16 @@ fn parse_finite_f64(v: &Value) -> Option<f64> {
         }
         _ => None,
     }
+}
+
+fn parse_allowed_u64(v: &Value, allowed: &[u64]) -> Option<u64> {
+    parse_finite_f64(v).and_then(|f| {
+        if !(0.0..=1_000_000.0).contains(&f) || f.fract() != 0.0 {
+            return None;
+        }
+        let u = f as u64;
+        allowed.contains(&u).then_some(u)
+    })
 }
 
 fn parse_payload_object(
@@ -763,12 +777,32 @@ impl ZoraDispatcher {
                     clean.insert(k, json!(n.floor() as u64));
                 }
                 "slow_poll_sec" => {
-                    let parsed = parse_finite_f64(&v).and_then(|f| {
-                        let u = f as u64;
-                        ((u as f64) == f && matches!(u, 10 | 15 | 30)).then_some(u)
-                    });
-                    let Some(n) = parsed else {
+                    let Some(n) = parse_allowed_u64(&v, &[10, 15, 30]) else {
                         return err_resp("invalid slow_poll_sec");
+                    };
+                    clean.insert(k, json!(n));
+                }
+                "dns_poll_sec" => {
+                    let Some(n) = parse_allowed_u64(&v, &[0, 3, 5, 10]) else {
+                        return err_resp("invalid dns_poll_sec");
+                    };
+                    clean.insert(k, json!(n));
+                }
+                "history_poll_sec" => {
+                    let Some(n) = parse_allowed_u64(&v, &[15, 30, 60]) else {
+                        return err_resp("invalid history_poll_sec");
+                    };
+                    clean.insert(k, json!(n));
+                }
+                "site_probe_sec" => {
+                    let Some(n) = parse_allowed_u64(&v, &[0, 30, 60, 120]) else {
+                        return err_resp("invalid site_probe_sec");
+                    };
+                    clean.insert(k, json!(n));
+                }
+                "evlog_poll_sec" => {
+                    let Some(n) = parse_allowed_u64(&v, &[3, 5, 10]) else {
+                        return err_resp("invalid evlog_poll_sec");
                     };
                     clean.insert(k, json!(n));
                 }
@@ -1396,6 +1430,36 @@ impl ZoraDispatcher {
                 td.join("zora-dnshits-cursor.json"),
                 td.join("zora-dnshits-cache.json"),
             ])),
+            "dns_log" | "dnslog" | "dns-log" => {
+                let paths = [td.join("zora-dns-log.jsonl"), sd.join("dns-log.jsonl")];
+                let before: u64 = paths.iter().map(|p| stat_file_bytes(p)).sum();
+                if let Ok(mut g) = self.dns_log.lock() {
+                    g.clear(false);
+                }
+                for p in &paths {
+                    if p.exists() {
+                        let _ = fs::remove_file(p);
+                    }
+                    self.invalidate_path(p);
+                }
+                let after: u64 = paths.iter().map(|p| stat_file_bytes(p)).sum();
+                Ok(before.saturating_sub(after))
+            }
+            "flow_log" | "flowlog" | "flow-log" => {
+                let paths = [td.join("zora-flow-log.jsonl"), sd.join("flow-log.jsonl")];
+                let before: u64 = paths.iter().map(|p| stat_file_bytes(p)).sum();
+                if let Ok(mut g) = self.flow_log.lock() {
+                    g.clear(false);
+                }
+                for p in &paths {
+                    if p.exists() {
+                        let _ = fs::remove_file(p);
+                    }
+                    self.invalidate_path(p);
+                }
+                let after: u64 = paths.iter().map(|p| stat_file_bytes(p)).sum();
+                Ok(before.saturating_sub(after))
+            }
             "wan_pulse" => Ok(self.remove_paths_counting(&[
                 td.join("zora-wan-pulse.json"),
                 td.join("zora-wan-pulse-mins.json"),
@@ -1460,6 +1524,8 @@ impl ZoraDispatcher {
                     "devapps",
                     "logs",
                     "dnshits",
+                    "dns_log",
+                    "flow_log",
                     "wan_pulse",
                     "legacy",
                     "proxyledger",
@@ -1507,6 +1573,8 @@ impl ZoraDispatcher {
                 "wan_pulse_days" => pol.wan_pulse_days = n.clamp(1, 90),
                 "log_max_kb" => pol.log_max_kb = n.clamp(64, 16384),
                 "evlog_max_lines" => pol.evlog_max_lines = n.clamp(200, 20000),
+                "dns_log_max_rows" => pol.dns_log_max_rows = n.clamp(500, 20000),
+                "flow_log_max_rows" => pol.flow_log_max_rows = n.clamp(500, 20000),
                 _ => return err_resp(format!("unknown policy field: {k}")),
             }
         }
@@ -1561,6 +1629,18 @@ impl ZoraDispatcher {
         } else {
             self.invalidate_path(&evlog);
         }
+
+        let now = now_unix_secs();
+        if let Ok(mut g) = self.dns_log.lock() {
+            g.resize(pol.dns_log_max_rows as usize);
+            g.flush_tmp_if_due(now, 0, true, false);
+        }
+        self.invalidate_path(&self.tmp_path("zora-dns-log.jsonl"));
+        if let Ok(mut g) = self.flow_log.lock() {
+            g.resize(pol.flow_log_max_rows as usize);
+            g.flush_tmp_if_due(now, 0, true, false);
+        }
+        self.invalidate_path(&self.tmp_path("zora-flow-log.jsonl"));
 
         append_evlog(
             &self.cfg.tmp_dir,
@@ -2536,6 +2616,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prefsset_cadence_keys_validation() {
+        let td = TestDir::new("prefs-cadence-keys");
+        let disp = build_dispatcher(&td, false).await;
+
+        let cases: [(&str, &[u64], Vec<Value>); 4] = [
+            (
+                "dns_poll_sec",
+                &[0, 3, 5, 10],
+                vec![json!(1), json!(2), json!(15), json!(-3), json!(3.5), json!("abc")],
+            ),
+            (
+                "history_poll_sec",
+                &[15, 30, 60],
+                vec![json!(0), json!(10), json!(45), json!(120), json!(15.5), json!("abc")],
+            ),
+            (
+                "site_probe_sec",
+                &[0, 30, 60, 120],
+                vec![json!(10), json!(45), json!(180), json!(-30), json!(30.5), json!("abc")],
+            ),
+            (
+                "evlog_poll_sec",
+                &[3, 5, 10],
+                vec![json!(0), json!(1), json!(15), json!(-5), json!(5.5), json!("abc")],
+            ),
+        ];
+
+        for (key, valids, invalids) in cases {
+            for &valid in valids {
+                let mut map = Map::new();
+                map.insert(key.to_string(), json!(valid));
+                let res = disp.rpc_prefsset(&json!({"payload": Value::Object(map)}));
+                assert_eq!(res["success"], true, "{key}={valid} should succeed");
+                assert_eq!(res["prefs"][key], valid);
+                let got = disp.rpc_prefsget();
+                assert_eq!(got["prefs"][key], valid);
+            }
+            let expected_err = format!("invalid {key}");
+            for bad in invalids {
+                let bad_dbg = bad.to_string();
+                let mut map = Map::new();
+                map.insert(key.to_string(), bad);
+                let res = disp.rpc_prefsset(&json!({"payload": Value::Object(map)}));
+                assert_eq!(res["success"], false, "{key}={bad_dbg} should fail");
+                assert_eq!(res["error"], expected_err);
+            }
+        }
+
+        let batch = disp.rpc_prefsset(&json!({
+            "payload": {
+                "dns_poll_sec": 0,
+                "history_poll_sec": 30,
+                "site_probe_sec": 60,
+                "evlog_poll_sec": 3
+            }
+        }));
+        assert_eq!(batch["success"], true);
+        let got = disp.rpc_prefsget();
+        assert_eq!(got["prefs"]["dns_poll_sec"], 0);
+        assert_eq!(got["prefs"]["history_poll_sec"], 30);
+        assert_eq!(got["prefs"]["site_probe_sec"], 60);
+        assert_eq!(got["prefs"]["evlog_poll_sec"], 3);
+    }
+
+    #[tokio::test]
     async fn test_featuresset_presets_and_ce17b_override() {
         let td = TestDir::new("feat");
         let disp = build_dispatcher(&td, false).await;
@@ -2792,6 +2937,147 @@ mod tests {
             fs::read_to_string(disp.state_path("login.log")).unwrap(),
             ""
         );
+    }
+
+    #[tokio::test]
+    async fn test_ringlog_storage_policy_resize_and_clean() {
+        let td = TestDir::new("ringlog_storage");
+        let disp = build_dispatcher(&td, false).await;
+
+        let make_dns = |i: u64| crate::ringlog::DnsLogEntry {
+            ts: 1_700_000_000 + i,
+            client_ip: "192.168.1.10".to_string(),
+            client_name: "laptop".to_string(),
+            domain: format!("host{i}.example.com"),
+            qtype: "A".to_string(),
+            status: "allowed".to_string(),
+            rcode: 0,
+            answers: vec!["1.1.1.1".to_string()],
+            source: "ebpf".to_string(),
+        };
+        let make_flow = |i: u64| crate::ringlog::FlowLogEntry {
+            ts: 1_700_000_000 + i,
+            start_ts: 1_700_000_000 + i,
+            client_ip: "192.168.1.10".to_string(),
+            client_name: "laptop".to_string(),
+            domain: format!("flow{i}.example.com"),
+            dst_ip: "1.1.1.1".to_string(),
+            dst_port: 443,
+            proto: "tcp".to_string(),
+            app: "Web".to_string(),
+            outbound: "DIRECT".to_string(),
+            node: String::new(),
+            mode: "direct".to_string(),
+            up: 100,
+            dn: 200,
+            bytes: 300,
+        };
+
+        // Seed 520 entries into both ring logs and persist tmpfs + flash files
+        {
+            let mut g = disp.dns_log.lock().unwrap();
+            for i in 0..520 {
+                g.push(make_dns(i));
+            }
+            assert!(g.flush_tmp_if_due(1_700_000_600, 0, true, false));
+            assert!(g.checkpoint_flash_if_due(1_700_000_600, 0, true, false));
+        }
+        {
+            let mut g = disp.flow_log.lock().unwrap();
+            for i in 0..520 {
+                g.push(make_flow(i));
+            }
+            assert!(g.flush_tmp_if_due(1_700_000_600, 0, true, false));
+            assert!(g.checkpoint_flash_if_due(1_700_000_600, 0, true, false));
+        }
+
+        // storagepolicyset clamps dns_log_max_rows / flow_log_max_rows to 500..=20000 and resizes live rings
+        let pol_res = disp.rpc_storagepolicyset(&json!({
+            "payload": {"dns_log_max_rows": 100, "flow_log_max_rows": 999999}
+        }));
+        assert_eq!(pol_res["success"], true);
+        assert_eq!(pol_res["policy"]["dns_log_max_rows"], 500);
+        assert_eq!(pol_res["policy"]["flow_log_max_rows"], 20000);
+        let persisted = read_storage_policy(&disp.cfg.state_dir);
+        assert_eq!(persisted.dns_log_max_rows, 500);
+        assert_eq!(persisted.flow_log_max_rows, 20000);
+        assert_eq!(disp.dns_log.lock().unwrap().max_rows(), 500);
+        assert_eq!(disp.dns_log.lock().unwrap().len(), 500);
+        assert_eq!(disp.flow_log.lock().unwrap().max_rows(), 20000);
+        assert_eq!(disp.flow_log.lock().unwrap().len(), 520);
+
+        // Shrink flow_log_max_rows to 500 -> trims live flow_log immediately
+        let pol_res2 = disp.rpc_storagepolicyset(&json!({
+            "payload": {"flow_log_max_rows": 500}
+        }));
+        assert_eq!(pol_res2["success"], true);
+        assert_eq!(pol_res2["policy"]["flow_log_max_rows"], 500);
+        assert_eq!(disp.flow_log.lock().unwrap().len(), 500);
+
+        // storageclean target=dns_log frees both tmpfs and flash files and clears memory
+        let dns_expected_bytes = stat_file_bytes(&disp.tmp_path("zora-dns-log.jsonl"))
+            + stat_file_bytes(&disp.state_path("dns-log.jsonl"));
+        assert!(dns_expected_bytes > 0);
+        let cl_dns = disp.rpc_storageclean(&json!({"target": "dns_log", "confirm": "yes"}));
+        assert_eq!(cl_dns["success"], true);
+        assert_eq!(cl_dns["freed_bytes"].as_u64().unwrap(), dns_expected_bytes);
+        assert!(disp.dns_log.lock().unwrap().is_empty());
+        assert!(!disp.tmp_path("zora-dns-log.jsonl").exists());
+        assert!(!disp.state_path("dns-log.jsonl").exists());
+
+        // storageclean target=flowlog (alias) frees both tmpfs and flash files and clears memory
+        let flow_expected_bytes = stat_file_bytes(&disp.tmp_path("zora-flow-log.jsonl"))
+            + stat_file_bytes(&disp.state_path("flow-log.jsonl"));
+        assert!(flow_expected_bytes > 0);
+        let cl_flow = disp.rpc_storageclean(&json!({"target": "flowlog", "confirm": true}));
+        assert_eq!(cl_flow["success"], true);
+        assert_eq!(
+            cl_flow["freed_bytes"].as_u64().unwrap(),
+            flow_expected_bytes
+        );
+        assert!(disp.flow_log.lock().unwrap().is_empty());
+        assert!(!disp.tmp_path("zora-flow-log.jsonl").exists());
+        assert!(!disp.state_path("flow-log.jsonl").exists());
+
+        // Verify hyphenated aliases and "all" clean both ring logs
+        {
+            let mut g = disp.dns_log.lock().unwrap();
+            g.push(make_dns(999));
+            g.flush_tmp_if_due(1_700_000_700, 0, true, false);
+        }
+        assert_eq!(
+            disp.rpc_storageclean(&json!({"target": "dns-log", "confirm": true}))["success"],
+            true
+        );
+        assert!(disp.dns_log.lock().unwrap().is_empty());
+
+        {
+            let mut g = disp.flow_log.lock().unwrap();
+            g.push(make_flow(999));
+            g.flush_tmp_if_due(1_700_000_700, 0, true, false);
+        }
+        assert_eq!(
+            disp.rpc_storageclean(&json!({"target": "flow-log", "confirm": true}))["success"],
+            true
+        );
+        assert!(disp.flow_log.lock().unwrap().is_empty());
+
+        {
+            let mut g = disp.dns_log.lock().unwrap();
+            g.push(make_dns(1000));
+            g.flush_tmp_if_due(1_700_000_800, 0, true, false);
+        }
+        {
+            let mut g = disp.flow_log.lock().unwrap();
+            g.push(make_flow(1000));
+            g.flush_tmp_if_due(1_700_000_800, 0, true, false);
+        }
+        let cl_all = disp.rpc_storageclean(&json!({"target": "all", "confirm": "yes"}));
+        assert_eq!(cl_all["success"], true);
+        assert!(disp.dns_log.lock().unwrap().is_empty());
+        assert!(disp.flow_log.lock().unwrap().is_empty());
+        assert!(!disp.tmp_path("zora-dns-log.jsonl").exists());
+        assert!(!disp.tmp_path("zora-flow-log.jsonl").exists());
     }
 
     #[tokio::test]
