@@ -875,7 +875,7 @@ return baseclass.extend({
 				toast(self._wpPaused ? (isEn ? 'Latency refresh paused' : '延迟监控已暂停') : (isEn ? 'Latency refresh resumed' : '延迟监控已恢复'));
 			} });
 			syncFreezeBtn(wpPauseBtn, self._wpPaused, '_wpPauseSig');
-			var wpShell = shell(meta.title || zi18n.t('card.wan_pulse.title'), [E('span', { 'class': 'zora-wp-grade is-ok', id: 'zora-wp-grade', hidden: 'hidden' }, '')], [
+			var wpShell = shell(meta.title || zi18n.t('card.wan_pulse.title'), [E('span', { 'class': 'zora-card-status', id: 'zora-wp-grade', hidden: 'hidden', style: 'color:var(--ok);' }, [E('span', { 'class': 'zora-status-dot', 'aria-hidden': 'true' }), E('span', { 'class': 'zora-card-status-lbl' }, '')])], [
 				wpModeSeg, wpSplitBtn, wpPauseBtn
 			], 'zora-wp-body');
 			var wpBody = wpShell.querySelector('#zora-wp-body');
@@ -994,7 +994,7 @@ return baseclass.extend({
 			return shell(meta.title || zi18n.t('card.autodirect.title'), [
 				E('span', { 'class': 'badge-pill', id: 'zora-ad-mode' }, zi18n.t('common.probing')),
 				E('span', { 'class': 'zora-ad-fail-dot', id: 'zora-ad-fail-dot', hidden: true, 'data-tip': '' }),
-				E('span', { 'class': 'zora-ad-hint', id: 'zora-ad-hint', title: adHint, 'aria-label': adHint, tabindex: '0', style: 'display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;border:1px solid var(--hairline);color:var(--ink-muted);font-size:10px;font-weight:600;line-height:1;cursor:help;flex-shrink:0;' }, '?')
+				E('span', { 'class': 'zora-ad-hint', id: 'zora-ad-hint', title: adHint, 'aria-label': adHint, tabindex: '0' }, '?')
 			], [
 				E('button', { type: 'button', 'class': 'micro-pill', id: 'zora-ad-toggle', 'data-ad-toggle': '1', 'aria-pressed': 'false', click: function(ev) { self.handleAutoDirectToggle(ev.currentTarget); } }, [E('span', { 'class': 'pill-mini-dot', 'aria-hidden': 'true' }), E('span', { id: 'zora-ad-toggle-lbl' }, en ? 'Auto: Off' : '自动直连: 关')]),
 				adDryBtn, adSetBtn
@@ -1021,7 +1021,7 @@ return baseclass.extend({
 				toast(self.dnsFrozen ? (isEn ? 'Domains live updates paused' : '域名实时刷新已暂停') : (isEn ? 'Domains live updates resumed' : '域名实时刷新已恢复'));
 			});
 			/* space #5: DNSSEC / passive-learn health moves into a header status pill */
-			var drHealthPill = E('span', { 'class': 'zora-dr-health-pill', id: 'zora-dr-health-pill', role: 'status', tabindex: '0', 'aria-label': en ? 'DNS security and learning status' : 'DNS 防护与学习状态' }, [
+			var drHealthPill = E('span', { 'class': 'zora-card-status', id: 'zora-dr-health-pill', role: 'status', tabindex: '0', 'aria-label': en ? 'DNS security and learning status' : 'DNS 防护与学习状态' }, [
 				E('span', { 'class': 'zora-status-dot', 'aria-hidden': 'true' }),
 				E('span', { id: 'zora-dr-health-lbl' }, 'DNSSEC')
 			]);
@@ -1910,8 +1910,15 @@ return baseclass.extend({
 				var gradeKey = 'wp.grade_stable', gradeCls = 'is-ok';
 				if (!d.wan_up || lossNum >= 5 || (cnStats && cnStats.p95 >= 180) || (jitterNum != null && jitterNum >= 25)) { gradeKey = 'wp.grade_degraded'; gradeCls = 'is-danger'; }
 				else if (lossNum > 0 || (jitterNum != null && jitterNum >= 8) || (peakJitter != null && peakJitter >= 20) || deltaDrops > 0) { gradeKey = 'wp.grade_jitter'; gradeCls = 'is-warn'; }
-				if (gradeEl) { gradeEl.hidden = false; gradeEl.className = 'zora-wp-grade ' + gradeCls; gradeEl.textContent = zi18n.t(gradeKey); }
+				if (gradeEl) {
+					gradeEl.hidden = false;
+					gradeEl.className = 'zora-card-status';
+					gradeEl.style.color = gradeCls === 'is-ok' ? 'var(--ok)' : (gradeCls === 'is-warn' ? 'var(--warn)' : 'var(--danger)');
+					var gradeLbl = gradeEl.querySelector('.zora-card-status-lbl');
+					if (gradeLbl) setTextIf(gradeLbl, zi18n.t(gradeKey)); else setTextIf(gradeEl, zi18n.t(gradeKey));
+				}
 			} else {
+				if (gradeEl) gradeEl.hidden = true;
 				var sum = (sd && sd.summary && typeof sd.summary === 'object') ? sd.summary : {};
 				var sPts = (sd && Array.isArray(sd.points)) ? sd.points : [];
 				var hCn = [], hDns = [], hPrx = [], hLoss = 0, hDrops = 0;
@@ -2918,19 +2925,21 @@ return baseclass.extend({
 		var pill = this.ov.byId('zora-dr-health-pill'), pLbl = this.ov.byId('zora-dr-health-lbl'), d = this.data.dns_radar, en = zi18n.isEn();
 		if (pill && pLbl) {
 			if (!d) {
-				pill.className = 'zora-dr-health-pill';
+				pill.className = 'zora-card-status';
+				pill.style.color = 'var(--ink-muted)';
 				if (pLbl.textContent !== 'DNSSEC') pLbl.textContent = 'DNSSEC';
 				var loadTip = en ? 'Loading DNS security & passive learning status' : '正在读取 DNS 防护与被动学习状态';
-				dom.setTitleIf(pill, loadTip); pill.setAttribute('aria-label', loadTip);
+				dom.setTitleIf(pill, loadTip); pill.setAttribute('data-tip', loadTip); pill.setAttribute('aria-label', loadTip);
 			} else {
 				var dnssecOk = !!d.dnssec_proxy, learnOk = !!d.dns_learn_active;
 				var dnssecTxt = dnssecOk ? (en ? 'DNSSEC Passed' : 'DNSSEC 已透传') : (en ? 'DNSSEC Off' : 'DNSSEC 未开启');
 				var learnTxt = learnOk ? (en ? ('DNS Learn ' + Number(d.learned_count || 0) + ' IPs') : ('DNS 学习 ' + Number(d.learned_count || 0) + ' IP')) : (en ? ('DNS Learn ' + (d.dns_learn_reason || 'Off')) : ('DNS 学习 ' + (d.dns_learn_reason || '未启用')));
 				var shortTxt = (dnssecOk ? 'DNSSEC' : (en ? 'DNSSEC Off' : 'DNSSEC 未开')) + ' · ' + (learnOk ? (en ? ('Learn ' + Number(d.learned_count || 0)) : ('学习 ' + Number(d.learned_count || 0))) : (en ? 'Learn Off' : '学习 未开'));
-				pill.className = 'zora-dr-health-pill ' + ((dnssecOk && learnOk) ? 'is-ok' : 'is-warn');
+				pill.className = 'zora-card-status';
+				pill.style.color = (dnssecOk && learnOk) ? 'var(--ok)' : 'var(--warn)';
 				if (pLbl.textContent !== shortTxt) pLbl.textContent = shortTxt;
 				var fullTip = dnssecTxt + ' · ' + learnTxt;
-				dom.setTitleIf(pill, fullTip); pill.setAttribute('aria-label', fullTip);
+				dom.setTitleIf(pill, fullTip); pill.setAttribute('data-tip', fullTip); pill.setAttribute('aria-label', fullTip);
 			}
 		}
 	},

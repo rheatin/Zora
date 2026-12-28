@@ -1768,10 +1768,10 @@ check('P6.9a Space-saving UI: History/Security/Domains/Topology/Real-Time', () =
 	assert.ok(overviewSrc.includes('data-ev-open-logs') && overviewSrc.includes('data-ev-open-ips'), 'Security actions must remain available');
 	assert.ok(/\.zora-heal-banner\.is-compact|#zora-sunburst-heal\.is-compact/.test(css), 'Security compact banner CSS missing');
 	// #5 Domains: health pill in header, body status strip removed, suffix hint tooltip
-	assert.ok(widgetsSrc.includes('zora-dr-health-pill'), 'Domains header health pill missing');
+	assert.ok(widgetsSrc.includes("id: 'zora-dr-health-pill'") && widgetsSrc.includes("'class': 'zora-card-status', id: 'zora-dr-health-pill'"), 'Domains header health status must use .zora-card-status');
 	assert.ok(!widgetsSrc.includes('class="zora-dr-health tabular"'), 'Domains body health strip must be removed');
 	assert.ok(/zora-dr-meta-hint" title=/.test(widgetsSrc), 'Domains suffix hint must move to tooltip');
-	assert.ok(/\.zora-dr-health-pill\s*\{/.test(css), 'Domains health pill CSS missing');
+	assert.ok(!/\.zora-dr-health-pill\s*\{/.test(css) && /#zora-dr-health-pill\s*\{/.test(css), 'Domains health pill box CSS must be replaced by id layout only');
 	// #6 Topology: chips row gone; Proxy Egress / Direct pills open the right-side drawer
 	assert.ok(!proxySrc.includes('zora-pm-chips') && !proxySrc.includes('showChips'), 'Topology layout-shifting chips row must be removed');
 	assert.ok(proxySrc.includes('data-pm-open-kind="egress" data-pm-open-key=""') && proxySrc.includes('data-pm-open-kind="direct" data-pm-open-key=""'), 'Topology egress/direct pills must open drawer');
@@ -2738,6 +2738,36 @@ check('P6.22 Bento layout save never poisoned by legacy cadence + immediate Done
 	assert.equal(sent[0].slow_poll_sec, 15);
 	zrpc.saveBentoLayout(newLayout, false);
 	assert.equal(sent.length, 1, 'debounced save must not flush synchronously');
+});
+
+check('P6.23 Dashboard header-left 3-tier primitives: live status, unified badge-pill, muted meta, Apps/QoS wrappers', () => {
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const proxySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
+	// Live status tier: Latency + Domains use .zora-card-status + .zora-status-dot (no bespoke pill box).
+	assert.ok(widgetsSrc.includes("'class': 'zora-card-status', id: 'zora-wp-grade'") && widgetsSrc.includes("E('span', { 'class': 'zora-status-dot', 'aria-hidden': 'true' })") && widgetsSrc.includes("gradeEl.className = 'zora-card-status'"), 'Latency #zora-wp-grade must use .zora-card-status + dot');
+	assert.ok(!/\.zora-wp-grade\s*\{/.test(css) && !/\.zora-wp-grade\.is-(ok|warn|danger)/.test(css), 'Latency grade bespoke pill CSS must be removed');
+	assert.ok(widgetsSrc.includes('if (gradeEl) gradeEl.hidden = true;'), 'Latency grade must hide cleanly in history mode');
+	assert.ok(widgetsSrc.includes("'class': 'zora-card-status', id: 'zora-dr-health-pill'") && widgetsSrc.includes("pill.className = 'zora-card-status'"), 'Domains #zora-dr-health-pill must use .zora-card-status');
+	assert.ok(!/\.zora-dr-health-pill\s*\{/.test(css), 'Domains bespoke health pill box CSS must be removed');
+	assert.ok(widgetsSrc.includes("role: 'status', tabindex: '0'") && widgetsSrc.includes("pill.setAttribute('data-tip', fullTip)"), 'Domains health status must keep role/tabindex/data-tip');
+	// Mode/engine/granularity tier: unified .badge-pill 20px flat soft tint.
+	assert.ok(overviewSrc.includes("'id': 'zora-wan-mode', 'class': 'badge-pill is-accent'") && overviewSrc.includes("wanModeEl.className = 'badge-pill' + (honkOn ? ' is-accent' : '')") && !/zora-wan-mode[^\n]*zora-card-status/.test(overviewSrc), 'Clients #zora-wan-mode must use .badge-pill.is-accent/neutral, not .zora-card-status');
+	assert.ok(/\.badge-pill,\s*\.status-pill\s*\{[^}]*height:\s*20px[^}]*min-height:\s*20px[^}]*border-radius:\s*999px[^}]*font-size:\s*var\(--fs-xs\)[^}]*line-height:\s*18px[^}]*box-shadow:\s*none/.test(css), 'unified .badge-pill must be 20px height, 999px radius, fs-xs, flat no heavy shadow');
+	assert.ok(/\.badge-pill\.is-accent,\s*\.status-pill\.is-accent\s*\{[^}]*background:\s*var\(--accent-soft\)[^}]*box-shadow:\s*none/.test(css), 'badge-pill semantic variants must use flat soft tint');
+	for (const id of ['zora-pm-engine-badge', 'zora-tr-gran', 'zora-lf-mode', 'zora-ad-mode', 'zora-orb-upd-pill']) {
+		assert.ok((overviewSrc + widgetsSrc + proxySrc).includes(id), `mode/engine badge missing: ${id}`);
+	}
+	// Secondary meta tier: muted plain text + CSS-class AutoDirect help icon.
+	assert.ok(overviewSrc.includes("'class': 'mono wan-iface zora-wan-if zora-muted-note', 'id': 'zora-wan-iface'") && overviewSrc.includes("'class': 'orb-live-tag mono tabular zora-muted-note', 'id': 'zora-orb-live-tag'") && overviewSrc.includes("'class': 'zora-tr-head-summary tabular zora-muted-note', 'id': 'zora-tr-head-summary'") && overviewSrc.includes("'class': 'mono zora-muted-note zora-orb-ver', 'id': 'zora-orb-ver'"), 'secondary meta elements must carry .zora-muted-note');
+	assert.ok(/#zora-orb-ver,\s*#zora-orb-live-tag,\s*#zora-tr-head-summary,\s*#zora-wan-iface\s*\{[^}]*font-size:\s*var\(--fs-xs\)[^}]*color:\s*var\(--ink-muted\)/.test(css), 'secondary meta must stay fs-xs muted');
+	assert.ok(widgetsSrc.includes("'class': 'zora-ad-hint', id: 'zora-ad-hint', title: adHint, 'aria-label': adHint, tabindex: '0'") && !widgetsSrc.includes("id: 'zora-ad-hint', title: adHint, 'aria-label': adHint, tabindex: '0', style:"), 'AutoDirect help icon must use CSS class instead of inline styles');
+	assert.ok(/\.zora-ad-hint\s*\{[^}]*width:\s*15px[^}]*height:\s*15px[^}]*border-radius:\s*50%[^}]*color:\s*var\(--ink-muted\)/.test(css), 'AutoDirect help icon CSS missing');
+	// Header-left structural parity + Apps/QoS wrappers.
+	assert.ok(/\.card-head-left\s*\{[^}]*display:\s*flex[^}]*align-items:\s*center[^}]*gap:\s*6px[^}]*flex-wrap:\s*nowrap[^}]*min-width:\s*0/.test(css), 'card-head-left alignment must be unified flex/center/gap6/nowrap');
+	assert.ok(/E\('div', \{ 'class': 'card-head-left' \}, \[E\('h2', \{ 'class': 'card-title' \}, meta\.title\)\]\)[\s\S]{0,3000}?appsBody/.test(overviewSrc), 'Apps h2.card-title must be wrapped in .card-head-left');
+	assert.ok(/if \(id === 'qos'\) \{[\s\S]*?E\('div', \{ 'class': 'card-head-left' \}, \[E\('h2', \{ 'class': 'card-title' \}, meta\.title\)\]\)[\s\S]*?zora-qos-widget-body/.test(overviewSrc), 'QoS h2.card-title must be wrapped in .card-head-left');
 });
 
 // ============================================================================
