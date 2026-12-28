@@ -1941,7 +1941,8 @@ check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions'
 	}
 	assert.ok(widgetsSrc.includes("callAutoDirectAct('probe_one'") && widgetsSrc.includes("callAutoDirectAct('add_member'"), 'AutoDirect probe/add RPC actions missing');
 	assert.ok(widgetsSrc.includes('zora-ad-probe-res') && widgetsSrc.includes('data-ad-act="probe_one"') && widgetsSrc.includes('data-ad-act="add_member"') && widgetsSrc.includes('data-ad-act="ignore"'), 'AutoDirect probe/add/ignore row actions missing');
-	assert.ok(widgetsSrc.includes('delete self._adProbeState[tgt]') && widgetsSrc.includes('zora-ad-pri-wrap'), 'AutoDirect probe cleanup or collapsible priority box missing');
+	assert.ok(widgetsSrc.includes('delete self._adProbeState[tgt]') && widgetsSrc.includes('zora-ad-pri-wrap'), 'AutoDirect probe cleanup or priority section missing');
+	assert.ok(widgetsSrc.includes('zora-ad-pri-list') && widgetsSrc.includes('zora-ad-pri-row') && !widgetsSrc.includes('<details class="zora-ad-pri-box') && !widgetsSrc.includes('zora-ad-chip'), 'AutoDirect priority queue must be expanded structured rows, not collapsed X-chips');
 	assert.ok(settingsSrc.includes("L('自动直连', 'Auto-Direct')") && settingsSrc.includes('自动检测掉入兜底代理的域名，可直连的切到直连'), 'Settings AutoDirect title/desc must match plain wording');
 	assert.ok(settingsSrc.includes("L('模拟检测', 'Preview')") && settingsSrc.includes('仅预览检测结果，不修改规则'), 'Settings preview button/tooltip missing');
 	assert.ok(settingsSrc.includes("L('上次检查', 'Checked')") && settingsSrc.includes('已直连 '), 'Settings checked/direct summary missing');

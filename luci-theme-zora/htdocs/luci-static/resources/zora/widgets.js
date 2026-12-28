@@ -2543,12 +2543,23 @@ return baseclass.extend({
 				}).join('') + '</div>'
 				: emptyBox(en ? 'No fallback domains waiting for a direct test' : '暂无待检测的兜底域名');
 
+			var priTip = en
+				? 'Tested first when seen in fallback, not already direct/excluded, out of cooldown, and idle — not guaranteed to run tonight'
+				: '仅对已进入兜底记录、未在直连/排除名单、不在冷却期且无活跃连接的域名优先插队测速，并非今晚必测';
 			var priHtml = priorities.length
-				? '<details class="zora-ad-pri-box zora-ad-pri-wrap"><summary class="zora-ad-pri-sum">' + esc(en ? ('Test Queue (' + priorities.length + ')') : ('待测速名单 (' + priorities.length + ')')) + '</summary><div class="zora-chip-list">' +
+				? '<div class="zora-ad-pri-box zora-ad-pri-wrap">' +
+					'<div class="zora-ad-pri-head" title="' + esc(priTip) + '">' +
+						'<span class="zora-ad-pri-sum">' + esc(en ? ('Test Queue (' + priorities.length + ')') : ('待测速名单 (' + priorities.length + ')')) + '</span>' +
+						'<span class="zora-muted-note">' + esc(en ? 'Queue priority' : '优先插队 · 非必测') + '</span>' +
+					'</div>' +
+					'<div class="zora-ad-pri-list">' +
 					priorities.slice(0, 70).map(function(p) {
 						var rmLbl = (en ? 'Unqueue' : '移出测速');
-						return '<span class="zora-chip zora-ad-chip mono">' + esc(p) + (writable ? '<button type="button" class="zora-chip-x" data-ad-act="unprioritize" data-ad-target="' + esc(p) + '" title="' + rmLbl + '" aria-label="' + rmLbl + '">' + SVG_CLEAR + '</button>' : '') + '</span>';
-					}).join('') + '</div></details>' : '';
+						return '<div class="zora-ad-pri-row">' +
+							'<span class="zora-ad-pri-dom mono" title="' + esc(p) + '">' + esc(p) + '</span>' +
+							(writable ? '<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico is-danger-txt" data-ad-act="unprioritize" data-ad-target="' + esc(p) + '" title="' + rmLbl + '" aria-label="' + rmLbl + '">' + ACT_ICO_TRASH + '</button>' : '') +
+						'</div>';
+					}).join('') + '</div></div>' : '';
 
 			var statusBanner = '';
 			if (failing) {
