@@ -2441,7 +2441,13 @@ return baseclass.extend({
 			if (adTogLbl && adTogLbl.textContent !== nextTogTxt) adTogLbl.textContent = nextTogTxt;
 			toggleBtn.title = d.writable ? (en ? ('Daily Auto-Direct check at ' + hrStr + ' (' + (adOn ? 'Enabled' : 'Disabled') + ')') : ('每日 ' + hrStr + ' 自动直连检查 (' + (adOn ? '已开启' : '已关闭') + ')')) : roTitle;
 		}
-		var dryRun = d.dry_run || {}, dryBusy = !!dryRun.running || !!this._adDryPending;
+		var hasActiveProbe = false;
+		if (this._adProbeState) {
+			for (var pk in this._adProbeState) {
+				if (Object.prototype.hasOwnProperty.call(this._adProbeState, pk) && this._adProbeState[pk] && this._adProbeState[pk].state === 'probing') { hasActiveProbe = true; break; }
+			}
+		}
+		var dryRun = d.dry_run || {}, dryBusy = !!this._adDryPending || (!!dryRun.running && !hasActiveProbe);
 		if (dryBtn) {
 			dryBtn.hidden = !d.available; dryBtn.classList.add('zora-icon-pill'); dryBtn.classList.toggle('is-spinning', dryBusy);
 			dryBtn.disabled = !(d.available && d.writable) || dryBusy; dryBtn.setAttribute('aria-busy', dryBusy ? 'true' : 'false');
@@ -2484,7 +2490,7 @@ return baseclass.extend({
 				kv('zora-ad-stat', en ? 'Checked' : '上次检查', '<strong style="white-space:nowrap;font-size:12px;overflow:hidden;text-overflow:ellipsis;" title="' + esc(lastRunStr) + '">' + esc(lastRunStr) + '</strong>') + '</div>';
 
 			var dryHtml = '', dryRuleTip = L('仅预览检测结果，不修改规则', 'Preview results only; no rule changes');
-			if (self._adDryOpen || (dryBusy && !self._adDryDismissed)) {
+			if (self._adDryOpen || (self._adDryPending && !self._adDryDismissed)) {
 				var dryTitle = dryBusy ? (en ? 'Preview Result · Running…' : '模拟检测结果 · 检测中…') : ((en ? 'Preview Result' : '模拟检测结果') + (dryTs ? (' · ' + fmtTime(dryTs)) : ''));
 				dryHtml = '<div class="zora-ad-dry-box"><div class="zora-ad-dry-head"><span class="tabular" title="' + esc(dryRuleTip) + '">' + esc(dryTitle) + '</span><span class="zora-ad-dry-acts">' +
 					'<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-dry-refresh="1" title="' + esc(en ? 'Refresh preview result' : '刷新模拟检测结果') + '" aria-label="' + esc(en ? 'Refresh preview result' : '刷新模拟检测结果') + '">' + ACT_ICO_REFRESH + '</button>' +
@@ -2532,7 +2538,7 @@ return baseclass.extend({
 							'<button type="button" class="btn-ghost is-xs" data-ad-act="ignore" data-ad-target="' + esc(domName) + '" title="' + esc(keepTip) + '">' + esc(en ? 'Keep Proxy' : '保持代理') + '</button>';
 					}
 					return '<div class="zora-ad-row"><div class="zora-ad-main"><span class="mono zora-ad-dom" title="' + esc(domName) + '">' + esc(domName) + '</span>' +
-						'<span class="zora-muted-note tabular">' + metaBits + '</span>' + probeHtml + '</div>' +
+						'<div class="zora-ad-sub"><span class="zora-muted-note tabular zora-ad-meta">' + metaBits + '</span>' + probeHtml + '</div></div>' +
 						'<div class="zora-ad-actions">' + actsHtml + '</div></div>';
 				}).join('') + '</div>'
 				: emptyBox(en ? 'No fallback domains waiting for a direct test' : '暂无待检测的兜底域名');

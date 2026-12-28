@@ -2321,7 +2321,9 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 }
 .zora-ad-main { flex: 1 1 160px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .zora-ad-dom { font-size: var(--fs-base); font-weight: 500; letter-spacing: -0.01em; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.zora-ad-probe-res { display: inline-flex; align-items: center; align-self: flex-start; max-width: 100%; padding: 1px 7px; border-radius: 999px; font-size: var(--fs-xs); font-weight: var(--fw-medium); line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zora-ad-sub { display: flex; align-items: center; gap: 6px; min-width: 0; height: 18px; line-height: 18px; flex-wrap: nowrap; overflow: hidden; }
+.zora-ad-meta { flex-shrink: 0; white-space: nowrap; }
+.zora-ad-probe-res { display: inline-block; flex: 0 1 auto; min-width: 0; max-width: 100%; height: 18px; line-height: 18px; padding: 0 6px; border-radius: 999px; font-size: var(--fs-xs); font-weight: var(--fw-medium); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .zora-ad-probe-res.is-ok { color: var(--ok); background: var(--ok-soft); }
 .zora-ad-probe-res.is-fail { color: var(--danger); background: var(--danger-soft); }
 .zora-ad-probe-res.is-probing { color: var(--ink-muted); background: var(--surface-recessed); }
