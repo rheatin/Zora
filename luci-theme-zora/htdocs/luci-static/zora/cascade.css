@@ -3973,3 +3973,73 @@ html[data-zora-mode="dark"][data-zora-wallpaper="bing"] .zora-login-aurora, html
 @media (max-width: 760px) {
 	.zora-pal-grid, .zora-pal-custom-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* === Time-Slice hierarchical Device -> App -> Flows + By App view === */
+.zora-ts-view-seg { align-self: flex-start; margin-top: -4px; }
+.zora-ts-view-seg .seg-btn { min-height: 30px; padding: 4px 11px; font-size: var(--fs-xs); }
+.zora-ts-hero { gap: 8px; }
+.zora-ts-dev-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.zora-ts-app-cards { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.zora-ts-dev-card { display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; border-radius: 12px; background: var(--surface-recessed); border: 1px solid var(--hairline); min-width: 0; }
+.zora-ts-app-card { display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; border-radius: 12px; background: var(--surface-recessed); border: 1px solid var(--hairline); min-width: 0; }
+.zora-ts-dev-head, .zora-ts-app-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 7px 10px; flex-wrap: wrap; min-width: 0; }
+.zora-ts-dev-id { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 140px; }
+.zora-ts-dev-name { font-size: var(--fs-sm); font-weight: 600; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-ts-dev-ip { font-size: var(--fs-xs); color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-ts-dev-stats { display: inline-flex; align-items: center; justify-content: flex-end; gap: 5px 9px; flex-wrap: wrap; min-width: 0; font-size: var(--fs-xs); }
+.zora-ts-dev-rate { color: var(--ink-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.zora-ts-dev-bytes { color: var(--ink-primary); font-weight: 600; white-space: nowrap; }
+.zora-ts-route-tag { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--hairline); background: var(--surface-pure); color: var(--ink-secondary); font-size: 10px; font-weight: 600; white-space: nowrap; }
+.zora-ts-split-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+.zora-ts-split-dot.is-dir { background: var(--direct-down); }
+.zora-ts-split-dot.is-prx { background: var(--proxy-down); }
+.zora-ts-apps, .zora-ts-app-devs { display: flex; flex-direction: column; gap: 4px; border-top: 1px dashed var(--hairline); padding-top: 6px; min-width: 0; }
+.zora-ts-app { border-radius: 9px; border: 1px solid transparent; background: var(--surface-pure); min-width: 0; }
+.zora-ts-app-dev { border-radius: 9px; border: 1px solid transparent; background: var(--surface-pure); min-width: 0; }
+.zora-ts-app[open], .zora-ts-app-dev[open] { border-color: var(--hairline); background: var(--surface-recessed); }
+.zora-ts-app > summary, .zora-ts-app-dev > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 6px; padding: 5px 7px; min-width: 0; flex-wrap: nowrap; }
+.zora-ts-app > summary::-webkit-details-marker, .zora-ts-app-dev > summary::-webkit-details-marker { display: none; }
+.zora-ts-app > summary:focus-visible, .zora-ts-app-dev > summary:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.72); outline-offset: 1px; border-radius: 8px; }
+.zora-ts-app-chev { font-size: 10px; line-height: 1; color: var(--ink-muted); flex-shrink: 0; transition: transform 140ms var(--ease-out); }
+.zora-ts-app[open] > summary .zora-ts-app-chev, .zora-ts-app-dev[open] > summary .zora-ts-app-chev { transform: rotate(90deg); }
+.zora-ts-app-ico { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.zora-ts-app-name { font-size: var(--fs-sm); font-weight: 500; color: var(--ink-primary); min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-ts-app-rate { font-size: var(--fs-xs); color: var(--ink-secondary); white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.zora-ts-app-bytes { font-size: var(--fs-xs); color: var(--ink-muted); white-space: nowrap; flex-shrink: 0; }
+.zora-ts-route-pill { flex-shrink: 0; font-size: 10px; padding: 1px 6px; line-height: 1.4; border: 1px solid transparent; }
+.zora-ts-route-pill.is-direct { color: var(--direct-down); background: color-mix(in srgb, var(--direct-down) 13%, transparent); border-color: color-mix(in srgb, var(--direct-down) 28%, transparent); }
+.zora-ts-route-pill.is-proxy { color: var(--proxy-down); background: color-mix(in srgb, var(--proxy-down) 13%, transparent); border-color: color-mix(in srgb, var(--proxy-down) 28%, transparent); }
+.zora-ts-route-pill.is-mixed { color: var(--ink-primary); background: var(--surface-recessed); border-color: var(--hairline-strong); }
+.zora-ts-route-pill.is-unknown { color: var(--ink-muted); background: var(--surface-recessed); border-color: var(--hairline); }
+.zora-ts-app-flows { display: flex; flex-direction: column; gap: 3px; padding: 2px 8px 7px 22px; min-width: 0; }
+.zora-ts-subflow { display: flex; align-items: center; gap: 5px 7px; flex-wrap: wrap; padding: 3px 0; min-width: 0; font-size: var(--fs-xs); }
+.zora-ts-subflow-target { font-family: var(--font-mono); color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 110px; }
+.zora-ts-subflow-node { color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }
+.zora-ts-subflow-rate { color: var(--ink-secondary); white-space: nowrap; }
+.zora-ts-subflow-bytes { margin-left: auto; color: var(--ink-secondary); white-space: nowrap; }
+.zora-ts-subempty { padding: 5px 0; text-align: left; }
+.zora-ts-dev-empty { padding: 4px 2px; text-align: left; }
+.zora-ts-app-card-head { align-items: center; }
+.zora-ts-app-dev-id { display: flex; flex-direction: column; gap: 0; min-width: 0; flex: 1 1 120px; }
+.zora-ts-app-dev-name { font-size: var(--fs-xs); font-weight: 600; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-ts-app-dev-ip { font-size: 10px; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-ts-app-devcount { flex-shrink: 0; font-size: 10px; }
+.zora-ts-fold { padding: 0; overflow: hidden; }
+.zora-ts-fold > summary { list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; font-size: var(--fs-sm); font-weight: 600; color: var(--ink-primary); }
+.zora-ts-fold > summary::-webkit-details-marker { display: none; }
+.zora-ts-fold > summary:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.72); outline-offset: -2px; }
+.zora-ts-fold[open] > summary { border-bottom: 1px solid var(--hairline); }
+.zora-ts-fold-sum { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
+.zora-ts-fold-body { padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+:where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-ts-dev-card,
+:where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-ts-app-card { background: rgba(255, 255, 255, 0.048); border-color: rgba(255, 255, 255, 0.065); }
+:where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-ts-route-tag { background: rgba(255, 255, 255, 0.04); border-color: rgba(255, 255, 255, 0.08); }
+@media (max-width: 560px) {
+	.zora-ts-dev-head, .zora-ts-app-card-head { flex-direction: column; align-items: flex-start; }
+	.zora-ts-dev-stats { justify-content: flex-start; width: 100%; }
+	.zora-ts-app > summary, .zora-ts-app-dev > summary { flex-wrap: wrap; row-gap: 2px; }
+	.zora-ts-app-name { flex: 1 1 100%; white-space: normal; overflow: visible; text-overflow: clip; }
+	.zora-ts-app-card-head .zora-ts-app-name { flex: 1 1 120px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.zora-ts-app-flows { padding-left: 12px; }
+	.zora-ts-subflow-bytes { margin-left: 0; }
+}

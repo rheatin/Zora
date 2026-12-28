@@ -14,12 +14,28 @@ use crate::ringlog::{DnsLogEntry, FlowLogEntry, PersistentRingLog};
 pub const SNAPSHOT_RING_CAP: usize = 150;
 pub const TOP_CLIENTS: usize = 12;
 pub const TOP_APPS: usize = 12;
-pub const TOP_FLOWS: usize = 15;
+pub const TOP_CLIENT_APPS: usize = 5;
+pub const TOP_FLOWS: usize = 25;
 
 const SNAPSHOT_MATCH_RADIUS_SEC: u64 = 4;
 const SNAPSHOT_DNS_CAP: usize = 30;
 const HISTORY_FLOW_CAP: usize = 40;
 const HISTORY_DNS_CAP: usize = 40;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SliceClientApp {
+    pub app: String,
+    pub class: String,
+    pub dn_bps: u64,
+    pub up_bps: u64,
+    pub total_bps: u64,
+    pub bytes: u64,
+    pub direct_bps: u64,
+    pub proxy_bps: u64,
+    pub is_direct: bool,
+    pub is_proxy: bool,
+    pub flows: u32,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SliceClient {
@@ -28,6 +44,10 @@ pub struct SliceClient {
     pub total_bps: u64,
     pub direct_bps: u64,
     pub proxy_bps: u64,
+    pub dn_bps: u64,
+    pub up_bps: u64,
+    pub bytes: u64,
+    pub apps: Vec<SliceClientApp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -86,6 +106,15 @@ pub fn record_tick_snapshot(ring: &mut VecDeque<TickSnapshot>, mut snap: TickSna
             .then_with(|| a.ip.cmp(&b.ip))
     });
     snap.clients.truncate(TOP_CLIENTS);
+    for client in &mut snap.clients {
+        client.apps.sort_by(|a, b| {
+            b.total_bps
+                .cmp(&a.total_bps)
+                .then_with(|| b.bytes.cmp(&a.bytes))
+                .then_with(|| a.app.cmp(&b.app))
+        });
+        client.apps.truncate(TOP_CLIENT_APPS);
+    }
     snap.apps.sort_by(|a, b| {
         b.total_bps
             .cmp(&a.total_bps)
@@ -171,32 +200,60 @@ fn flow_to_slice(entry: &FlowLogEntry) -> SliceFlow {
 }
 
 fn aggregate_history_slice(
-    selected: &[&FlowLogEntry],
+    entries: &[&FlowLogEntry],
     window_sec: u64,
 ) -> (Vec<SliceClient>, Vec<SliceApp>, Vec<SliceFlow>, u64, u64) {
+    #[derive(Default)]
+    struct HistAppAcc {
+        bytes: u64,
+        flow_count: u32,
+        is_direct: bool,
+        is_proxy: bool,
+    }
+    #[derive(Default)]
+    struct HistClientAcc {
+        name: String,
+        direct_bytes: u64,
+        proxy_bytes: u64,
+        dn_bps: u64,
+        up_bps: u64,
+        bytes: u64,
+        apps: HashMap<String, HistAppAcc>,
+    }
+
     let divisor = window_sec.max(1);
-    let mut client_map: HashMap<String, (String, u64, u64)> = HashMap::new();
+    let mut client_map: HashMap<String, HistClientAcc> = HashMap::new();
     let mut app_map: HashMap<String, u64> = HashMap::new();
     let mut hist_dn_bps = 0u64;
     let mut hist_up_bps = 0u64;
 
-    for entry in selected {
+    for entry in entries {
         let bytes = flow_bytes(entry);
         let is_direct = entry.mode.eq_ignore_ascii_case("direct");
-        let cinfo = client_map
-            .entry(entry.client_ip.clone())
-            .or_insert_with(|| (entry.client_name.clone(), 0, 0));
-        if cinfo.0.trim().is_empty() && !entry.client_name.trim().is_empty() {
-            cinfo.0 = entry.client_name.clone();
+        let acc = client_map.entry(entry.client_ip.clone()).or_default();
+        if acc.name.trim().is_empty() && !entry.client_name.trim().is_empty() {
+            acc.name = entry.client_name.clone();
         }
+        acc.bytes = acc.bytes.saturating_add(bytes);
+        acc.dn_bps = acc.dn_bps.saturating_add(entry.dn);
+        acc.up_bps = acc.up_bps.saturating_add(entry.up);
         if is_direct {
-            cinfo.1 = cinfo.1.saturating_add(bytes);
+            acc.direct_bytes = acc.direct_bytes.saturating_add(bytes);
         } else {
-            cinfo.2 = cinfo.2.saturating_add(bytes);
+            acc.proxy_bytes = acc.proxy_bytes.saturating_add(bytes);
         }
-        if !entry.app.trim().is_empty() {
-            let acc = app_map.entry(entry.app.clone()).or_insert(0);
-            *acc = acc.saturating_add(bytes);
+        let app_key = entry.app.trim().to_string();
+        let app_acc = acc.apps.entry(app_key.clone()).or_default();
+        app_acc.bytes = app_acc.bytes.saturating_add(bytes);
+        app_acc.flow_count = app_acc.flow_count.saturating_add(1);
+        if is_direct {
+            app_acc.is_direct = true;
+        } else {
+            app_acc.is_proxy = true;
+        }
+        if !app_key.is_empty() {
+            let top_acc = app_map.entry(app_key).or_insert(0);
+            *top_acc = top_acc.saturating_add(bytes);
         }
         hist_dn_bps = hist_dn_bps.saturating_add(entry.dn / divisor);
         hist_up_bps = hist_up_bps.saturating_add(entry.up / divisor);
@@ -204,19 +261,48 @@ fn aggregate_history_slice(
 
     let mut clients: Vec<SliceClient> = client_map
         .into_iter()
-        .map(|(ip, (name, direct_bytes, proxy_bytes))| {
-            let direct_bps = direct_bytes / divisor;
-            let proxy_bps = proxy_bytes / divisor;
+        .map(|(ip, acc)| {
+            let direct_bps = acc.direct_bytes / divisor;
+            let proxy_bps = acc.proxy_bytes / divisor;
+            let dn_bps = acc.dn_bps / divisor;
+            let up_bps = acc.up_bps / divisor;
+            let mut apps: Vec<SliceClientApp> = acc
+                .apps
+                .into_iter()
+                .map(|(app, a)| SliceClientApp {
+                    app,
+                    class: "other".to_string(),
+                    dn_bps: 0,
+                    up_bps: 0,
+                    total_bps: 0,
+                    bytes: a.bytes,
+                    direct_bps: 0,
+                    proxy_bps: 0,
+                    is_direct: a.is_direct,
+                    is_proxy: a.is_proxy,
+                    flows: a.flow_count,
+                })
+                .collect();
+            apps.sort_by(|a, b| {
+                b.bytes
+                    .cmp(&a.bytes)
+                    .then_with(|| a.app.cmp(&b.app))
+            });
+            apps.truncate(TOP_CLIENT_APPS);
             SliceClient {
                 ip,
-                name: if name.trim().is_empty() {
+                name: if acc.name.trim().is_empty() {
                     String::new()
                 } else {
-                    name
+                    acc.name
                 },
                 total_bps: direct_bps.saturating_add(proxy_bps),
                 direct_bps,
                 proxy_bps,
+                dn_bps,
+                up_bps,
+                bytes: acc.bytes,
+                apps,
             }
         })
         .collect();
@@ -242,7 +328,11 @@ fn aggregate_history_slice(
     });
     apps.truncate(TOP_APPS);
 
-    let flows: Vec<SliceFlow> = selected.iter().map(|e| flow_to_slice(e)).collect();
+    let flows: Vec<SliceFlow> = entries
+        .iter()
+        .take(HISTORY_FLOW_CAP)
+        .map(|e| flow_to_slice(e))
+        .collect();
     (clients, apps, flows, hist_dn_bps, hist_up_bps)
 }
 
@@ -292,9 +382,6 @@ pub fn query_snapshot_slice(
             continue;
         }
         selected.push(entry);
-        if selected.len() >= HISTORY_FLOW_CAP {
-            break;
-        }
     }
     let (clients, apps, flows, dn_bps, up_bps) = aggregate_history_slice(&selected, window_sec);
     let dns = dns_window_events(dns_log, ts, window_sec, HISTORY_DNS_CAP);
@@ -346,6 +433,26 @@ mod tests {
             total_bps: total,
             direct_bps: total / 2,
             proxy_bps: total - total / 2,
+            dn_bps: total,
+            up_bps: 0,
+            bytes: 0,
+            apps: Vec::new(),
+        }
+    }
+
+    fn app_entry(app: &str, total_bps: u64, bytes: u64, direct: bool) -> SliceClientApp {
+        SliceClientApp {
+            app: app.to_string(),
+            class: "other".to_string(),
+            dn_bps: total_bps,
+            up_bps: 0,
+            total_bps,
+            bytes,
+            direct_bps: if direct { total_bps } else { 0 },
+            proxy_bps: if direct { 0 } else { total_bps },
+            is_direct: direct,
+            is_proxy: !direct,
+            flows: 1,
         }
     }
 
@@ -584,6 +691,118 @@ mod tests {
         let apps = res["apps"].as_array().unwrap();
         assert!(apps.iter().any(|a| a["app"] == "YouTube" && a["total_bps"].as_u64().unwrap() > 0));
         assert!(apps.iter().any(|a| a["app"] == "WeChat"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_record_tick_snapshot_sorts_and_caps_client_apps() {
+        let mut ring = VecDeque::new();
+        let mut c = client("192.168.1.20", 1000);
+        c.apps = vec![
+            app_entry("LowRate", 50, 9000, true),
+            app_entry("HighRateSmallBytes", 900, 100, false),
+            app_entry("MidRateBigBytes", 900, 5000, false),
+            app_entry("AppA", 10, 10, true),
+            app_entry("AppB", 20, 20, true),
+            app_entry("AppC", 30, 30, true),
+            app_entry("AppD", 40, 40, true),
+        ];
+        c.dn_bps = 800;
+        c.up_bps = 200;
+        c.bytes = 12345;
+        record_tick_snapshot(
+            &mut ring,
+            TickSnapshot {
+                ts: 2000,
+                dn_bps: 800,
+                up_bps: 200,
+                clients: vec![c],
+                ..TickSnapshot::default()
+            },
+        );
+        let snap = ring.back().unwrap();
+        let got = &snap.clients[0];
+        assert_eq!(got.dn_bps, 800);
+        assert_eq!(got.up_bps, 200);
+        assert_eq!(got.bytes, 12345);
+        assert_eq!(got.apps.len(), TOP_CLIENT_APPS);
+        // Sorted by total_bps desc, then bytes desc.
+        assert_eq!(got.apps[0].app, "MidRateBigBytes");
+        assert_eq!(got.apps[1].app, "HighRateSmallBytes");
+        assert_eq!(got.apps[2].app, "LowRate");
+        assert_eq!(got.apps[3].app, "AppD");
+        assert_eq!(got.apps[4].app, "AppC");
+        assert!(got.apps.iter().all(|a| a.app != "AppB"));
+    }
+
+    #[test]
+    fn test_history_window_builds_nested_client_apps_with_routes() {
+        let dir = test_dir("history-nested");
+        let dns_log = PersistentRingLog::open(
+            dir.join("dns-tmp.jsonl"),
+            dir.join("dns-flash.jsonl"),
+            2000,
+        );
+        let mut flow_log = PersistentRingLog::open(
+            dir.join("flow-tmp.jsonl"),
+            dir.join("flow-flash.jsonl"),
+            2000,
+        );
+        let mk_flow = |ts: u64, ip: &str, name: &str, mode: &str, app: &str, bytes: u64| FlowLogEntry {
+            ts,
+            start_ts: ts.saturating_sub(2),
+            client_ip: ip.to_string(),
+            client_name: name.to_string(),
+            domain: format!("{app}-{ts}.example"),
+            dst_ip: "203.0.113.9".to_string(),
+            dst_port: 443,
+            proto: "tcp".to_string(),
+            app: app.to_string(),
+            outbound: mode.to_string(),
+            node: String::new(),
+            mode: mode.to_string(),
+            up: bytes / 4,
+            dn: bytes.saturating_sub(bytes / 4),
+            bytes,
+        };
+        // Client .10: WeChat direct 5000 bytes (one flow), YouTube proxy 2x1000 bytes.
+        flow_log.push(mk_flow(1995, "192.168.1.10", "Mac", "direct", "WeChat", 5000));
+        flow_log.push(mk_flow(1996, "192.168.1.10", "Mac", "proxy", "YouTube", 1000));
+        flow_log.push(mk_flow(1997, "192.168.1.10", "Mac", "proxy", "YouTube", 1000));
+        // Client .11: mixed route same app (direct + proxy) to verify route split flags.
+        flow_log.push(mk_flow(1998, "192.168.1.11", "Phone", "direct", "MixedApp", 300));
+        flow_log.push(mk_flow(1999, "192.168.1.11", "Phone", "proxy", "MixedApp", 700));
+        flow_log.push(mk_flow(2500, "192.168.1.10", "Mac", "proxy", "Outside", 9999));
+
+        let ring = VecDeque::new();
+        let res = query_snapshot_slice(&ring, &flow_log, &dns_log, 2000, 30);
+        assert_eq!(res["source"], "history_window");
+        let clients = res["clients"].as_array().unwrap();
+        let mac = clients.iter().find(|c| c["ip"] == "192.168.1.10").unwrap();
+        assert_eq!(mac["bytes"], 7000);
+        assert!(mac["dn_bps"].as_u64().unwrap() > 0);
+        assert!(mac["up_bps"].as_u64().unwrap() > 0);
+        let mac_apps = mac["apps"].as_array().unwrap();
+        assert_eq!(mac_apps.len(), 2);
+        // History apps sorted by bytes desc; bytes-only rates remain 0.
+        assert_eq!(mac_apps[0]["app"], "WeChat");
+        assert_eq!(mac_apps[0]["bytes"], 5000);
+        assert_eq!(mac_apps[0]["flows"], 1);
+        assert_eq!(mac_apps[0]["is_direct"], true);
+        assert_eq!(mac_apps[0]["is_proxy"], false);
+        assert_eq!(mac_apps[0]["dn_bps"], 0);
+        assert_eq!(mac_apps[1]["app"], "YouTube");
+        assert_eq!(mac_apps[1]["bytes"], 2000);
+        assert_eq!(mac_apps[1]["flows"], 2);
+        assert_eq!(mac_apps[1]["is_direct"], false);
+        assert_eq!(mac_apps[1]["is_proxy"], true);
+        let phone = clients.iter().find(|c| c["ip"] == "192.168.1.11").unwrap();
+        let mixed = &phone["apps"][0];
+        assert_eq!(mixed["app"], "MixedApp");
+        assert_eq!(mixed["bytes"], 1000);
+        assert_eq!(mixed["flows"], 2);
+        assert_eq!(mixed["is_direct"], true);
+        assert_eq!(mixed["is_proxy"], true);
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -2261,9 +2261,23 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(overviewSrc.includes("Ltxt('约前后 ' + winSec + ' 秒', 'Around ±' + winSec + 's')") && overviewSrc.includes("Ltxt('采样时刻 ', 'Sampled at ')") && !overviewSrc.includes("Ltxt('窗口 ±' + winSec + 's'") && !overviewSrc.includes("Ltxt('快照帧 ', 'Frame ')"), 'Time Slice window/frame copy must localize to 约前后 N 秒 · 采样时刻');
 	assert.ok(overviewSrc.includes("status === 'blocked' ? Ltxt('已拦截', 'Blocked')") && overviewSrc.includes("status === 'nxdomain' ? Ltxt('域名不存在', 'NXDOMAIN')") && overviewSrc.includes("status === 'ok' ? Ltxt('正常', 'OK')") && overviewSrc.includes('esc(statusLabel)'), 'DNS status pills must map blocked/nxdomain/ok with safe escaped fallback');
 	assert.ok(overviewSrc.includes("Ltxt('精确 2s 快照', 'Exact 2s Snapshot')") && overviewSrc.includes("Ltxt('历史日志窗口', 'Historical Window')"), 'honest snapshot vs history badges missing');
-	for (const sec of ["Ltxt('活跃终端', 'Active Clients')", "Ltxt('活跃应用', 'Active Apps')", "Ltxt('连接明细', 'Flows')", "Ltxt('DNS 查询', 'DNS')"]) {
-		assert.ok(overviewSrc.includes(sec), `Time Slice section missing: ${sec}`);
-	}
+	// Hierarchical Device -> App -> expandable Flows hero + By App toggle.
+	assert.ok(overviewSrc.includes("_tsView: 'device'") && overviewSrc.includes("self._tsView = next;"), 'Time Slice view mode must persist in _tsView (device default)');
+	assert.ok(overviewSrc.includes('data-ts-view="device"') && overviewSrc.includes('data-ts-view="app"') && overviewSrc.includes("Ltxt('按设备', 'By Device')") && overviewSrc.includes("Ltxt('按应用', 'By App')"), 'By Device / By App segmented toggle missing');
+	assert.ok(overviewSrc.includes("Ltxt('按设备透视', 'By Device')") && overviewSrc.includes("Ltxt('按应用透视', 'By App')"), 'By Device / By App hero headings missing');
+	assert.ok(overviewSrc.includes('data-ts-section="devices"') && overviewSrc.includes('data-ts-section="apps"') && overviewSrc.includes('data-ts-view-panel='), 'hero section view markers missing');
+	assert.ok(overviewSrc.includes('data-ts-device=') && overviewSrc.includes('zora-ts-dev-card') && overviewSrc.includes('zora-ts-dev-head') && overviewSrc.includes('zora-ts-dev-rate') && overviewSrc.includes('zora-ts-dev-bytes'), 'device header card markup missing');
+	assert.ok(overviewSrc.includes('asArr(c.apps)') && overviewSrc.includes('renderAppDetails') && overviewSrc.includes('data-ts-app=') && overviewSrc.includes('data-ts-app-ip=') && overviewSrc.includes('zora-ts-app-row'), 'nested app rows missing');
+	assert.ok(overviewSrc.includes("appBadgeHTML(appRaw, appClass || '', 16, 'is-micro')") && overviewSrc.includes('zora-ts-app-ico') && overviewSrc.includes('zora-ts-app-name'), 'nested app rows need 16px micro app icon + name');
+	assert.ok(overviewSrc.includes('fmtRate(a.dn_bps)') && overviewSrc.includes('fmtRate(a.up_bps)') && overviewSrc.includes('fmtBytes(a.bytes || 0)'), 'nested app rows need ↓/↑ rate + bytes');
+	assert.ok(overviewSrc.includes("'—'") && overviewSrc.includes('zora-ts-route-pill') && overviewSrc.includes('is-mixed') && overviewSrc.includes("Ltxt('直连', 'Direct')") && overviewSrc.includes("Ltxt('代理', 'Proxy')") && overviewSrc.includes("Ltxt('混合', 'Mixed')"), 'app rows need bytes-only dash fallback + route pill 直连/代理/混合');
+	assert.ok(overviewSrc.includes('appFlowsFor') && overviewSrc.includes('f.src_ip') && overviewSrc.includes('f.app') && overviewSrc.includes('<details class="zora-ts-app"') && overviewSrc.includes('data-ts-flow=') && overviewSrc.includes('zora-ts-subflow-node'), 'app rows must expand inline matching flows domains/nodes');
+	// By App view derives purely in JS from clients[].apps + flows.
+	assert.ok(overviewSrc.includes('appGroupMap') && overviewSrc.includes('appGroups.sort') && overviewSrc.includes('renderAppGroupCard'), 'By App grouping derivation missing');
+	assert.ok(overviewSrc.includes('data-ts-app-card=') && overviewSrc.includes('zora-ts-app-card-head') && overviewSrc.includes('zora-ts-app-devcount') && overviewSrc.includes("Ltxt(' 台设备', ' devices')"), 'By App app cards need device count + header');
+	assert.ok(overviewSrc.includes('<details class="zora-ts-app-dev"') && overviewSrc.includes('data-ts-app-dev=') && overviewSrc.includes('zora-ts-app-dev-row') && overviewSrc.includes('zora-ts-app-dev-id'), 'By App nested device rows missing');
+	// Flows + DNS stay available in compact collapsible sections below hero.
+	assert.ok(overviewSrc.includes('data-ts-section="flows"') && overviewSrc.includes('data-ts-section="dns"') && overviewSrc.includes('zora-ts-fold') && overviewSrc.includes("Ltxt('全部连接明细', 'All Flows')") && overviewSrc.includes("Ltxt('DNS 查询', 'DNS')"), 'collapsible all-flows + DNS sections missing');
 	assert.ok(overviewSrc.includes("window.dispatchEvent(new CustomEvent('zora:open-logs', { detail: { subtab: subtab } }))"), 'quick Flow/DNS log button must dispatch zora:open-logs');
 	assert.ok(overviewSrc.includes("Ltxt('时刻透视加载失败', 'Time Slice query failed')") && overviewSrc.includes('zora-ts-retry'), 'error/retry state missing');
 	assert.ok(overviewSrc.includes("zora-ts-loading") && overviewSrc.includes("zora-ts-empty"), 'loading/empty states missing');
@@ -2276,6 +2290,18 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(/\.zora-ts-inspect-btn\s*\{[^}]*height:\s*32px[^}]*min-height:\s*32px[^}]*background:\s*var\(--accent-soft\)[^}]*color:\s*var\(--accent\)/.test(css), 'Inspect moment button must be >=32px tall with accent tint');
 	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-ts-inspect-btn\s*\{/.test(css), 'Inspect moment button needs dark theme tint');
 	assert.ok(/\.zora-lc-click-hint,\s*\.zora-wp-click-hint\s*\{/.test(css), 'desktop click-to-inspect corner hint CSS missing');
+	assert.ok(/\.zora-ts-view-seg\s*\{/.test(css) && /\.zora-ts-dev-card\s*\{/.test(css) && /\.zora-ts-app-card\s*\{/.test(css), 'hierarchical Time-Slice card CSS missing');
+	assert.ok(/\.zora-ts-app\s*\{/.test(css) && /\.zora-ts-app-flows\s*\{/.test(css) && /\.zora-ts-subflow\s*\{/.test(css), 'nested app/flow CSS missing');
+	assert.ok(/\.zora-ts-route-pill\.is-direct\s*\{[^}]*var\(--direct-down\)/.test(css) && /\.zora-ts-route-pill\.is-proxy\s*\{[^}]*var\(--proxy-down\)/.test(css) && /\.zora-ts-route-pill\.is-mixed\s*\{/.test(css), 'route pill semantic CSS missing');
+	assert.ok(/@media \(max-width: 560px\)\s*\{[\s\S]*?\.zora-ts-dev-head[\s\S]*?\.zora-ts-app-flows/.test(css), '<=560px mobile wrapping CSS missing');
+	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-ts-dev-card\s*\{/.test(css), 'hierarchical cards need dark theme styling');
+	// Backend hierarchical schema + history nesting assertions.
+	const timesliceSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/timeslice.rs'), 'utf8');
+	const schedulerSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/scheduler.rs'), 'utf8');
+	assert.ok(timesliceSrc.includes('pub const TOP_CLIENT_APPS: usize = 5;') && timesliceSrc.includes('pub const TOP_FLOWS: usize = 25;'), 'TOP_CLIENT_APPS=5 / TOP_FLOWS=25 missing');
+	assert.ok(timesliceSrc.includes('pub struct SliceClientApp') && timesliceSrc.includes('pub apps: Vec<SliceClientApp>') && timesliceSrc.includes('pub dn_bps: u64') && timesliceSrc.includes('pub up_bps: u64') && timesliceSrc.includes('pub bytes: u64'), 'SliceClientApp / SliceClient nested fields missing');
+	assert.ok(timesliceSrc.includes('test_record_tick_snapshot_sorts_and_caps_client_apps') && timesliceSrc.includes('test_history_window_builds_nested_client_apps_with_routes'), 'Rust nested timeslice tests missing');
+	assert.ok(schedulerSrc.includes('SliceClientApp') && schedulerSrc.includes('TOP_CLIENT_APPS') && schedulerSrc.includes('client_apps'), 'scheduler per-device app aggregation missing');
 });
 
 check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/dark, validation, prepaint, repaint, gating', () => {

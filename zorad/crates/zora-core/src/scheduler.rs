@@ -40,7 +40,7 @@ use crate::rpc::{
     BlockedDomainsSnapshot, CompactDomainSet, FlowRate2s, HonkPendingFlow, PendingDnsHit,
     TrafficHistHoursSlim, ZoraDispatcher,
 };
-use crate::timeslice::{SliceApp, SliceClient, SliceFlow, TickSnapshot};
+use crate::timeslice::{SliceApp, SliceClient, SliceClientApp, SliceFlow, TickSnapshot, TOP_CLIENT_APPS};
 use crate::state::{
     clean_geo_ip, detect_wan_dev, format_local_day, format_local_hour, is_private_or_special_ip,
     local_tm, normalize_mac, now_unix_secs, proc_find_pid_by_name, read_arp_entries,
@@ -2180,21 +2180,7 @@ impl ZoraDispatcher {
 
         // 1g-bis. Record compact in-RAM 2s time-slice frame (zero flash/syscalls/HTTP).
         if !self.cfg.read_only {
-            let mut clients: Vec<SliceClient> = Vec::with_capacity(delta_by_ip.len().min(64));
-            for (ip, d) in &delta_by_ip {
-                let direct_bps = d[0] / dt;
-                let direct_bps = direct_bps.saturating_add(d[1] / dt);
-                let proxy_bps = d[2] / dt;
-                let proxy_bps = proxy_bps.saturating_add(d[3] / dt);
-                clients.push(SliceClient {
-                    ip: ip.clone(),
-                    name: ip_names.get(ip).cloned().unwrap_or_default(),
-                    total_bps: direct_bps.saturating_add(proxy_bps),
-                    direct_bps,
-                    proxy_bps,
-                });
-            }
-            let (flows, app_bps) = {
+            let (flows, app_bps, client_flow_stats, mut client_apps) = {
                 let rates = self
                     .flow_rates_2s
                     .lock()
@@ -2205,11 +2191,17 @@ impl ZoraDispatcher {
                     .unwrap_or_else(|e| e.into_inner());
                 let mut flows: Vec<SliceFlow> = Vec::with_capacity(active.len().min(128));
                 let mut app_bps: HashMap<String, u64> = HashMap::new();
+                let mut client_flow_stats: HashMap<String, (u64, u64, u64)> = HashMap::new();
+                let mut client_apps: HashMap<String, HashMap<String, SliceClientApp>> =
+                    HashMap::new();
                 for (k4, meta) in active.iter() {
                     let (dn_bps, up_bps) = rates
                         .get(k4)
                         .map(|r| (r.dn_bps, r.up_bps))
                         .unwrap_or((0, 0));
+                    let flow_bps = dn_bps.saturating_add(up_bps);
+                    let flow_bytes = meta.up.saturating_add(meta.dn);
+                    let is_direct = meta.mode.eq_ignore_ascii_case("direct");
                     let target = if !meta.domain.trim().is_empty() {
                         meta.domain.clone()
                     } else {
@@ -2228,19 +2220,47 @@ impl ZoraDispatcher {
                             .saturating_add(dn_bps)
                             .saturating_add(up_bps);
                     }
+                    let stats = client_flow_stats
+                        .entry(meta.client_ip.clone())
+                        .or_insert((0, 0, 0));
+                    stats.0 = stats.0.saturating_add(dn_bps);
+                    stats.1 = stats.1.saturating_add(up_bps);
+                    stats.2 = stats.2.saturating_add(flow_bytes);
+                    let app_name = meta.app.trim().to_string();
+                    let app_entry = client_apps
+                        .entry(meta.client_ip.clone())
+                        .or_default()
+                        .entry(app_name.clone())
+                        .or_insert_with(|| SliceClientApp {
+                            app: app_name.clone(),
+                            class: app_matcher.app_class(&app_name).to_string(),
+                            ..SliceClientApp::default()
+                        });
+                    app_entry.dn_bps = app_entry.dn_bps.saturating_add(dn_bps);
+                    app_entry.up_bps = app_entry.up_bps.saturating_add(up_bps);
+                    app_entry.total_bps = app_entry.total_bps.saturating_add(flow_bps);
+                    app_entry.bytes = app_entry.bytes.saturating_add(flow_bytes);
+                    if is_direct {
+                        app_entry.is_direct = true;
+                        app_entry.direct_bps = app_entry.direct_bps.saturating_add(flow_bps);
+                    } else {
+                        app_entry.is_proxy = true;
+                        app_entry.proxy_bps = app_entry.proxy_bps.saturating_add(flow_bps);
+                    }
+                    app_entry.flows = app_entry.flows.saturating_add(1);
                     flows.push(SliceFlow {
                         src_ip: meta.client_ip.clone(),
                         target,
                         app: meta.app.clone(),
                         route,
-                        is_direct: meta.mode.eq_ignore_ascii_case("direct"),
+                        is_direct,
                         is_final: meta.is_final,
                         dn_bps,
                         up_bps,
-                        bytes: meta.up.saturating_add(meta.dn),
+                        bytes: flow_bytes,
                     });
                 }
-                (flows, app_bps)
+                (flows, app_bps, client_flow_stats, client_apps)
             };
             let apps: Vec<SliceApp> = app_bps
                 .into_iter()
@@ -2250,6 +2270,37 @@ impl ZoraDispatcher {
                     total_bps,
                 })
                 .collect();
+            let mut clients: Vec<SliceClient> = Vec::with_capacity(delta_by_ip.len().min(64));
+            for (ip, d) in &delta_by_ip {
+                let direct_bps = d[0] / dt;
+                let direct_bps = direct_bps.saturating_add(d[1] / dt);
+                let proxy_bps = d[2] / dt;
+                let proxy_bps = proxy_bps.saturating_add(d[3] / dt);
+                let (dn_bps, up_bps, bytes) =
+                    client_flow_stats.get(ip).copied().unwrap_or((0, 0, 0));
+                let mut client_app_list: Vec<SliceClientApp> = client_apps
+                    .remove(ip)
+                    .map(|m| m.into_values().collect())
+                    .unwrap_or_default();
+                client_app_list.sort_by(|a, b| {
+                    b.total_bps
+                        .cmp(&a.total_bps)
+                        .then_with(|| b.bytes.cmp(&a.bytes))
+                        .then_with(|| a.app.cmp(&b.app))
+                });
+                client_app_list.truncate(TOP_CLIENT_APPS);
+                clients.push(SliceClient {
+                    ip: ip.clone(),
+                    name: ip_names.get(ip).cloned().unwrap_or_default(),
+                    total_bps: direct_bps.saturating_add(proxy_bps),
+                    direct_bps,
+                    proxy_bps,
+                    dn_bps,
+                    up_bps,
+                    bytes,
+                    apps: client_app_list,
+                });
+            }
             let snapshot = TickSnapshot {
                 ts: now,
                 dn_bps: tot_dd.saturating_add(tot_pd),
