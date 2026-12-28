@@ -1915,7 +1915,7 @@ return baseclass.extend({
 					gradeEl.className = 'zora-card-status';
 					gradeEl.style.color = gradeCls === 'is-ok' ? 'var(--ok)' : (gradeCls === 'is-warn' ? 'var(--warn)' : 'var(--danger)');
 					var gradeLbl = gradeEl.querySelector('.zora-card-status-lbl');
-					if (gradeLbl) setTextIf(gradeLbl, zi18n.t(gradeKey)); else setTextIf(gradeEl, zi18n.t(gradeKey));
+					if (gradeLbl) dom.setTextIf(gradeLbl, zi18n.t(gradeKey)); else dom.setTextIf(gradeEl, zi18n.t(gradeKey));
 				}
 			} else {
 				if (gradeEl) gradeEl.hidden = true;

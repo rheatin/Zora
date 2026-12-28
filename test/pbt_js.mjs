@@ -1814,6 +1814,7 @@ check('P6.10a No undefined Ltxt() helper calls in standalone widget modules', ()
 	}
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	assert.ok(/\bfunction L\(zh, en\)/.test(widgetsSrc), 'widgets.js must define L(zh, en)');
+	assert.ok(!/[^a-zA-Z0-9_$.](?:setTextIf|setTitleIf|setAttrIf|setStyleIf)\s*\(/.test(widgetsSrc), 'widgets.js must call dom.setTextIf/setTitleIf/setAttrIf/setStyleIf, not bare undefined helpers');
 });
 
 check('P6.10d Gateway 4 action buttons use strict 1-row 4-column grid with compact spacing', () => {
