@@ -414,8 +414,9 @@ function pill(cls, txt, extra) { return '<span class="badge-pill' + (cls ? ' ' +
 function kv(cls, lbl, valHtml, subHtml, titleAttr) {
 	return '<div class="' + cls + '"' + (titleAttr ? ' title="' + esc(titleAttr) + '"' : '') + '><span class="zora-kpi-lbl">' + lbl + '</span>' + valHtml + (subHtml || '') + '</div>';
 }
-function switchSec(titleHtml, bodyHtml, gap) {
-	return '<div class="zora-drawer-sec"><div class="zora-drawer-sec-head"><span>' + titleHtml + '</span></div><div class="zora-drawer-card">' + bodyHtml + '</div></div>';
+function switchSec(titleHtml, bodyHtml, gap, opts) {
+	var bodyCls = (opts && opts.well) ? 'zora-drawer-well' : 'zora-drawer-list';
+	return '<div class="zora-drawer-sec is-divided"><div class="zora-drawer-sec-head"><span>' + titleHtml + '</span></div><div class="' + bodyCls + '"' + (gap ? (' style="gap:' + gap + 'px;"') : '') + '>' + bodyHtml + '</div></div>';
 }
 function finishSpin(btn, startTs) {
 	if (!btn) return;
@@ -2484,8 +2485,10 @@ return baseclass.extend({
 		overlays.appendChild(pop);
 		if (anchor) {
 			var r = anchor.getBoundingClientRect(), pw = pop.offsetWidth || 190, ph = pop.offsetHeight || 220;
+			var safeBottom = window.innerWidth <= 760 ? 78 : 10;
 			var left = Math.min(window.innerWidth - pw - 10, Math.max(10, r.right - pw));
-			var top = (r.bottom + ph + 10 <= window.innerHeight) ? (r.bottom + 6) : Math.max(10, r.top - ph - 6);
+			var top = (r.bottom + ph + safeBottom <= window.innerHeight) ? (r.bottom + 6) : Math.max(10, Math.min(window.innerHeight - ph - safeBottom, r.top - ph - 6));
+			pop.style.right = 'auto'; pop.style.bottom = 'auto';
 			pop.style.left = Math.round(left) + 'px'; pop.style.top = Math.round(top) + 'px';
 		}
 		void pop.offsetWidth; pop.classList.add('is-open');
@@ -3844,12 +3847,12 @@ return baseclass.extend({
 
 		var body = document.getElementById('zora-gd-body');
 		body.innerHTML =
-			'<div class="zora-drawer-card"><label class="zora-field"><span>' + (en ? 'Group Name' : '分组名称') + '</span><input type="text" class="zora-input" id="zora-gd-name" value="' + esc(isEdit ? (stripEmoji(grp.name) || grp.name || '') : '') + '" placeholder="' + (en ? 'e.g. Kids / IoT / Living Room' : '例如：儿童设备 / IoT 智能家居') + '"></label></div>' +
+			'<label class="zora-field"><span>' + (en ? 'Group Name' : '分组名称') + '</span><input type="text" class="zora-input" id="zora-gd-name" value="' + esc(isEdit ? (stripEmoji(grp.name) || grp.name || '') : '') + '" placeholder="' + (en ? 'e.g. Kids / IoT / Living Room' : '例如：儿童设备 / IoT 智能家居') + '"></label>' +
 			switchSec(en ? 'Curfew Policy' : '宵禁阻断策略', policyHtml) +
 			switchSec(en ? ('Select Members (' + allDevs.length + ' available)') : ('选择成员终端 (' + allDevs.length + ' 台可选)'),
 				'<div class="zora-gd-dev-list">' + (allDevs.length ? allDevs.map(function(d) {
 					return '<label class="zora-gd-dev-item"><input type="checkbox" class="zora-gd-chk" value="' + esc(d.mac) + '"' + (selectedMap[d.mac] ? ' checked' : '') + '>' + zicons.deviceBadgeHTML(d, 18, 'is-micro') + '<span class="zora-gd-dev-name">' + esc(d.name) + '</span><span class="mono zora-muted-note">' + esc(d.ip || d.mac) + '</span></label>';
-				}).join('') : '<div class="zora-muted-note">' + (en ? 'No clients available' : '暂无可用终端记录') + '</div>') + '</div>') +
+				}).join('') : '<div class="zora-muted-note">' + (en ? 'No clients available' : '暂无可用终端记录') + '</div>') + '</div>', 0, { well: true }) +
 			(presets.length ? switchSec(en ? 'Port Restriction Templates (applied to selected)' : '一键下发端口管控模板（对所选成员生效）',
 				'<div class="zora-day-pills">' + presets.map(function(pr) { return '<button type="button" class="micro-pill" data-gd-preset="' + esc(pr.name) + '" title="' + esc(pr.ports || '') + '">' + esc(pr.name.toUpperCase()) + ' · ' + esc(pr.ports || '') + '</button>'; }).join('') + '</div>') : '') +
 			(groupPorts.length ? switchSec(en ? ('Member Port Rules (' + groupPorts.length + ')') : ('成员已绑定端口封禁 (' + groupPorts.length + ')'),
@@ -3857,8 +3860,8 @@ return baseclass.extend({
 					return '<div class="zora-audit-row">' + pill('mono', esc(String(r.proto || '').toUpperCase() + '/' + r.port)) + '<span class="mono zora-audit-ip">' + esc(r.host || r.mac) + '</span>' +
 						'<button type="button" class="micro-pill is-xs' + (r.enabled ? ' is-live' : '') + '" data-gd-ptoggle="' + esc(String(r.id)) + '" data-gd-pon="' + (r.enabled ? '0' : '1') + '">' + (r.enabled ? zi18n.t('common.enabled') : zi18n.t('common.disabled')) + '</button>' +
 						'<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico is-danger-txt" data-gd-pdel="' + esc(String(r.id)) + '" title="' + esc(zi18n.t('common.delete')) + '" aria-label="' + esc(zi18n.t('common.delete')) + '">' + ACT_ICO_TRASH + '</button></div>';
-				}).join(''), 6) : '') +
-			'<div style="display:flex;justify-content:space-between;gap:8px;margin-top:auto;padding-top:8px;">' +
+				}).join('')) : '') +
+			'<div style="display:flex;justify-content:space-between;gap:8px;margin-top:auto;padding-top:12px;border-top:1px solid var(--hairline);">' +
 				(isEdit ? '<button type="button" class="btn-ghost is-danger-txt" id="zora-gd-del">' + (en ? 'Delete Group' : '删除分组') + '</button>' : '<span></span>') +
 				'<button type="button" class="btn-tactile is-primary" id="zora-gd-save">' + (isEdit ? (en ? 'Save Changes' : '保存变更') : (en ? 'Create Group' : '创建分组')) + '</button></div>';
 

@@ -475,10 +475,10 @@ function cullLabelCandidates(candidates, s) {
 function pmKpi(lbl, val) { return '<div class="zora-pm-drawer-kpi"><span class="zora-muted-note">' + lbl + '</span><strong class="mono tabular">' + val + '</strong></div>'; }
 function pmAuditRow(left, right) { return '<div class="zora-audit-row"><span class="mono zora-audit-ip">' + left + '</span>' + right + '</div>'; }
 function pmSection(headHtml, bodyHtml, gap) {
-	return '<div class="zora-drawer-sec"><div class="zora-drawer-sec-head">' + headHtml + '</div><div class="zora-drawer-card">' + bodyHtml + '</div></div>';
+	return '<div class="zora-drawer-sec is-divided"><div class="zora-drawer-sec-head">' + headHtml + '</div><div class="zora-drawer-list"' + (gap ? (' style="gap:' + gap + 'px;"') : '') + '>' + bodyHtml + '</div></div>';
 }
 function pmHostRows(hosts, emptyTxt) {
-	return hosts.length ? hosts.map(function(h) { return pmAuditRow(esc(h.host || '-'), '<span class="mono tabular zora-muted-note">' + fmtBytes(h.bytes || 0) + '</span>'); }).join('')
+	return hosts.length ? hosts.map(function(h) { return pmAuditRow(esc(h.host || '-'), '<span class="mono tabular zora-muted-note zora-audit-val">' + fmtBytes(h.bytes || 0) + '</span>'); }).join('')
 		: '<div class="zora-muted-note">' + emptyTxt + '</div>';
 }
 function pmPicker(attr, idx, prompt, items, groupFn, nodeFn, labelFn) {
@@ -644,7 +644,7 @@ return baseclass.extend({
 		var drawer = E('aside', { 'class': 'glass-drawer glass-overlay-panel', id: 'zora-proxymap-drawer', 'aria-label': en ? 'Topology Node Details' : '出入口节点详情' }, [
 			E('div', { 'class': 'sheet-grabber', 'aria-hidden': 'true' }),
 			E('div', { style: 'display:flex;justify-content:space-between;align-items:flex-start;gap:12px;' }, [
-				E('div', { style: 'min-width:0;flex:1;display:flex;flex-direction:column;gap:8px;' }, [
+				E('div', { style: 'min-width:0;flex:1;display:flex;flex-direction:column;gap:6px;' }, [
 					E('button', { type: 'button', id: 'zora-pmd-back', 'class': 'zora-pmd-back', hidden: true, 'aria-label': en ? 'Back to overview' : '返回总览', click: function(ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); var parent = self._pmDrawerParent; if (parent && parent.kind) self.openRegionDrawer(parent.kind, parent.key || ''); } }, '← ' + (en ? 'Back' : '返回')),
 					E('div', { style: 'min-width:0;display:flex;flex-direction:column;gap:4px;' }, [
 						E('div', { 'class': 'zora-overlay-title', style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;', id: 'zora-pmd-title' }, '-'),
