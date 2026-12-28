@@ -2092,6 +2092,47 @@ check('P6.16 Topology drawer triggers: no floating popover, Proxy Egress / Direc
 	assert.ok(/if \(self\.selected\) \{ self\.clearSelection\(\); return; \}/.test(proxySrc), 'Escape must clear current selection');
 });
 
+check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, drawer render + listener cleanup', () => {
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const liveSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/live_chart.js'), 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	// RPC registration + exported callable.
+	assert.ok(rpcSrc.includes("callSnapshotSlice: ['snapshotslice', 'ts,window_sec']"), 'callSnapshotSlice RPC def missing');
+	assert.equal(typeof zrpc.callSnapshotSlice, 'function', 'zrpc.callSnapshotSlice must be exposed');
+	assert.ok(zrpc.callSnapshotSlice._spec && zrpc.callSnapshotSlice._spec.method === 'snapshotslice' && zrpc.callSnapshotSlice._spec.params.join(',') === 'ts,window_sec', 'callSnapshotSlice spec must declare ts,window_sec');
+	// Real-Time chart: short click (not drag-brush) dispatches live event.
+	assert.ok(liveSrc.includes("new CustomEvent('zora:time-slice'") && liveSrc.includes("source: 'live'"), 'live_chart must dispatch zora:time-slice');
+	assert.ok(liveSrc.includes('if (wasBrushing && Math.abs(curX - startX) >= 12)') && liveSrc.includes('if (!wasBrushing && Math.abs(curX - startX) < 6)'), 'live_chart must separate drag-brush zoom from short click');
+	assert.ok(/var clickPt = \(self\._plotState && self\._plotState\.pts && self\._hoverIdx != null\)/.test(liveSrc), 'live_chart must dispatch nearest sample timestamp');
+	// Latency chart + scrubber: short click dispatches latency event (both sites).
+	assert.ok((widgetsSrc.match(/new CustomEvent\('zora:time-slice'/g) || []).length >= 2, 'widgets must dispatch from both Latency chart and scrubber');
+	assert.ok((widgetsSrc.match(/source: 'latency'/g) || []).length >= 2, 'widgets dispatch must mark source latency');
+	assert.ok(widgetsSrc.includes('if (!wasBrushing && self._wpChartPts && self._wpHoverIdx != null'), 'Latency chart short click must only fire when not brushing');
+	assert.ok(widgetsSrc.includes('if (wasDrag)') && widgetsSrc.includes('/* short click on scrubber -> inspect Time Slice drawer instead of zooming */'), 'Latency scrubber click must not zoom and must emit slice event');
+	// Overview drawer listener + cleanup.
+	assert.ok(overviewSrc.includes("window.addEventListener('zora:time-slice', this._onTimeSlice)"), 'overview must listen for zora:time-slice');
+	assert.ok(overviewSrc.includes("window.removeEventListener('zora:time-slice', self._onTimeSlice)"), 'overview teardown must remove time-slice listener');
+	assert.ok(overviewSrc.includes('this._teardown = teardown;') && overviewSrc.includes('destroy: function() {'), 'overview destroy must invoke teardown/listener cleanup');
+	assert.ok(overviewSrc.includes('mountTimeSliceDrawer: function()') && overviewSrc.includes('openTimeSliceDrawer: function(ts, source)') && overviewSrc.includes('renderTimeSliceDrawer: function()') && overviewSrc.includes('closeTimeSliceDrawer: function(alsoCloseScrim)'), 'Time Slice drawer lifecycle methods missing');
+	assert.ok(overviewSrc.includes("zora-timeslice-drawer") && /id: 'zora-timeslice-drawer'|'id': 'zora-timeslice-drawer'/.test(overviewSrc), 'right-side drawer shell missing');
+	assert.ok(overviewSrc.includes('zrpc.callSnapshotSlice(String(ts), \'30\')'), 'drawer must call snapshotslice with ts/window');
+	assert.ok(overviewSrc.includes("Ltxt('精确 2s 快照', 'Exact 2s Snapshot')") && overviewSrc.includes("Ltxt('历史日志窗口', 'Historical Window')"), 'honest snapshot vs history badges missing');
+	for (const sec of ["Ltxt('活跃终端', 'Active Clients')", "Ltxt('活跃应用', 'Active Apps')", "Ltxt('连接明细', 'Flows')", "Ltxt('DNS 查询', 'DNS')"]) {
+		assert.ok(overviewSrc.includes(sec), `Time Slice section missing: ${sec}`);
+	}
+	assert.ok(overviewSrc.includes("window.dispatchEvent(new CustomEvent('zora:open-logs', { detail: { subtab: subtab } }))"), 'quick Flow/DNS log button must dispatch zora:open-logs');
+	assert.ok(overviewSrc.includes("Ltxt('时刻透视加载失败', 'Time Slice query failed')") && overviewSrc.includes('zora-ts-retry'), 'error/retry state missing');
+	assert.ok(overviewSrc.includes("zora-ts-loading") && overviewSrc.includes("zora-ts-empty"), 'loading/empty states missing');
+	assert.ok(overviewSrc.includes('self.closeTimeSliceDrawer(false)'), 'other drawers/overlays must close Time Slice drawer');
+	// CSS: fixed right-side drawer sections/render badges with theme tokens.
+	assert.ok(/\.zora-timeslice-drawer\s*\{/.test(css), 'Time Slice drawer CSS missing');
+	assert.ok(/\.zora-ts-section\s*\{[^}]*background:\s*var\(--surface-pure\)/.test(css), 'Time Slice section tokens missing');
+	assert.ok(/\.zora-ts-badge\.is-snapshot\s*\{[^}]*var\(--ok\)/.test(css) && /\.zora-ts-badge\.is-history\s*\{[^}]*var\(--warn\)/.test(css), 'snapshot/history badge tokens missing');
+	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-ts-section\s*\{/.test(css), 'Time Slice dark-theme styling missing');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

@@ -1533,6 +1533,10 @@ return baseclass.extend({
 				var readoutEl = self.ov.byId('zora-wp-readout');
 				if (readoutEl) readoutEl.innerHTML = self._wpLegendHtml || '';
 				self._handleWpPointer(stage, e);
+				if (!wasBrushing && self._wpChartPts && self._wpHoverIdx != null && self._wpHoverIdx >= 0) {
+					var clickPt = self._wpChartPts[self._wpHoverIdx];
+					if (clickPt && clickPt.ts != null) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: Number(clickPt.ts), source: 'latency' } }));
+				}
 				if (self._wpLiveDirty && self._wpHoverIdx < 0) { self._wpLiveDirty = false; self.updateWanPulse(); }
 			}
 		};
@@ -1620,20 +1624,6 @@ return baseclass.extend({
 			}
 			return { start: t0, end: t1 };
 		};
-		var calcClickSlice = function(ratio) {
-			var b = self._getWpViewBounds(), sliceDur;
-			if (!self._isWpLive()) {
-				var curDur = Math.max(WP_MIN_ZOOM_SEC, b.end - b.start);
-				sliceDur = (curDur >= model.domainSec * 0.92) ? Math.min(21600, Math.max(WP_MIN_ZOOM_SEC, Math.round(model.domainSec * 0.2))) : curDur;
-			} else {
-				sliceDur = (model.domainSec <= 86400) ? Math.max(WP_MIN_ZOOM_SEC, Math.min(3600, Math.round(model.domainSec * 0.25))) : Math.min(21600, Math.round(model.domainSec * 0.2));
-			}
-			sliceDur = Math.max(WP_MIN_ZOOM_SEC, Math.min(model.domainSec, sliceDur));
-			var s = Math.round(model.minTs + ratio * model.domainSec - sliceDur * 0.5), e = s + sliceDur;
-			if (s < model.minTs) { s = model.minTs; e = Math.min(model.maxTs, s + sliceDur); }
-			if (e > model.maxTs) { e = model.maxTs; s = Math.max(model.minTs, e - sliceDur); }
-			return { start: s, end: e };
-		};
 		var cleanup = function() {
 			self._wpBrushing = false;
 			window.removeEventListener('pointermove', onMove);
@@ -1657,8 +1647,17 @@ return baseclass.extend({
 			curX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
 			var wasDrag = isDrag || (Math.abs(curX - startX) >= 6);
 			cleanup(); self._hideWpScrubPreview();
-			var target = wasDrag ? calcBrush(startX, curX) : calcClickSlice(Math.max(0, Math.min(1, curX / rect.width)));
-			self._applyWpZoomWindow(target.start, target.end);
+			if (wasDrag) {
+				var target = calcBrush(startX, curX);
+				self._applyWpZoomWindow(target.start, target.end);
+			} else {
+				/* short click on scrubber -> inspect Time Slice drawer instead of zooming */
+				var ratio = Math.max(0, Math.min(1, curX / rect.width));
+				var clickTs = Math.round(model.minTs + ratio * model.domainSec);
+				var near = self._wpScrubNearestPt(model, clickTs);
+				var tsVal = (near && near.ts != null) ? Number(near.ts) : clickTs;
+				window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: tsVal, source: 'latency' } }));
+			}
 		};
 		var onAbort = function() {
 			cleanup(); self._hideWpScrubPreview();
@@ -1966,7 +1965,7 @@ return baseclass.extend({
 		var selL = Math.max(0, Math.min(100 - selW, ((cStart - model.minTs) / domainSec) * 100));
 		var midTs = Math.round((model.minTs + model.maxTs) * 0.5);
 
-		return '<div class="zora-wp-scrubber" id="zora-wp-scrubber" role="region" aria-label="' + esc(en ? 'Latency history timeline — click to jump or drag to brush a range' : '延迟历史时间轴 — 点击跳转或拖拽框选任意时间段') + '">' +
+		return '<div class="zora-wp-scrubber" id="zora-wp-scrubber" role="region" aria-label="' + esc(en ? 'Latency history timeline — click for Time Slice or drag to brush a range' : '延迟历史时间轴 — 点击查看时刻透视或拖拽框选任意时间段') + '">' +
 			'<div class="zora-wp-scrub-track">' +
 				'<svg class="zora-wp-scrub-svg" viewBox="0 0 ' + WP_SCRUB_W + ' ' + WP_SCRUB_H + '" preserveAspectRatio="none" aria-hidden="true">' +
 					(areaParts.length ? '<path d="' + areaParts.join(' ') + '" fill="var(--direct-down)" fill-opacity="0.14"/>' : '') +

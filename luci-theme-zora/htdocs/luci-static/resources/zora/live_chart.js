@@ -907,7 +907,15 @@ return baseclass.extend({
 				var wasBrushing = isBrushing; cleanup();
 				if (wasBrushing && Math.abs(curX - startX) >= 12) {
 					self._applyZoomWindow(bounds.start + (Math.min(startX, curX) / plotPx) * winSec, bounds.start + (Math.max(startX, curX) / plotPx) * winSec, { immediate: true });
-				} else { pickIndexFromEvent(ev); if (self._plotState) self._updateZoombar(self._plotState); }
+				} else {
+					pickIndexFromEvent(ev);
+					if (self._plotState) self._updateZoombar(self._plotState);
+					/* short click (not drag-brush zoom) -> open Time Slice drawer */
+					if (!wasBrushing && Math.abs(curX - startX) < 6) {
+						var clickPt = (self._plotState && self._plotState.pts && self._hoverIdx != null) ? self._plotState.pts[self._hoverIdx] : null;
+						if (clickPt && clickPt.ts != null) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: Number(clickPt.ts), source: 'live' } }));
+					}
+				}
 			};
 			var onAbort = function() { cleanup(); if (self._plotState) self._updateZoombar(self._plotState); };
 			var onKey = function(ev) { if (ev.key === 'Escape') onAbort(); };
