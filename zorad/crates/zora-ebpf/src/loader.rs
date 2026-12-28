@@ -10,8 +10,9 @@
 //!   disabled, missing BTF, missing `.bpf.o`, or lacking kernel/permission support.
 //! - Keeps DNS samples strictly in memory in M1 (never writes `/tmp/zora-dns-ips.json`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,6 +28,9 @@ const ARPHRD_NONE: u16 = 65534;
 
 const DEFAULT_DNS_CACHE_MAX: usize = 4096;
 const DEFAULT_DNS_TTL_SECS: u64 = 86_400;
+
+/// Maximum number of dual-stack IP entries in the kernel `IP_STATS` per-CPU hash map.
+pub const IP_MAP_CAPACITY: usize = 4096;
 
 #[cfg(zora_has_ebpf_obj)]
 mod embedded {
@@ -57,6 +61,18 @@ pub enum IfaceMode {
     L3,
 }
 
+fn default_network_uci_path() -> PathBuf {
+    PathBuf::from("/etc/config/network")
+}
+
+fn default_proc_route_path() -> Option<PathBuf> {
+    Some(PathBuf::from("/proc/net/route"))
+}
+
+fn default_family_v4() -> u8 {
+    4
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EbpfConfig {
     pub enabled: bool,
@@ -68,6 +84,10 @@ pub struct EbpfConfig {
     pub dns_ttl_secs: u64,
     pub sys_net_dir: PathBuf,
     pub btf_path: PathBuf,
+    #[serde(default = "default_network_uci_path")]
+    pub network_uci_path: PathBuf,
+    #[serde(default = "default_proc_route_path")]
+    pub proc_route_path: Option<PathBuf>,
 }
 
 impl Default for EbpfConfig {
@@ -81,6 +101,8 @@ impl Default for EbpfConfig {
             dns_ttl_secs: DEFAULT_DNS_TTL_SECS,
             sys_net_dir: PathBuf::from("/sys/class/net"),
             btf_path: PathBuf::from("/sys/kernel/btf/vmlinux"),
+            network_uci_path: default_network_uci_path(),
+            proc_route_path: default_proc_route_path(),
         }
     }
 }
@@ -96,6 +118,8 @@ pub struct AttachedIface {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpByteCounter {
     pub ip: String,
+    #[serde(default = "default_family_v4")]
+    pub family: u8,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_pkts: u64,
@@ -118,9 +142,14 @@ pub struct EbpfStatsSnapshot {
     pub attached: Vec<AttachedIface>,
     pub l2_packets: u64,
     pub l3_packets: u64,
+    pub v4_packets: u64,
+    pub v6_packets: u64,
     pub dns_events_sent: u64,
     pub dns_events_dropped: u64,
     pub dns_cache_entries: usize,
+    pub ip_map_entries: usize,
+    pub ip_map_capacity: usize,
+    pub ip_map_truncated: bool,
     pub ip_counters: Vec<IpByteCounter>,
 }
 
@@ -165,27 +194,202 @@ pub fn classify_interface(sys_net_dir: &Path, iface: &str) -> Option<IfaceMode> 
     }
 }
 
-pub fn discover_interfaces(cfg: &EbpfConfig) -> Vec<(String, IfaceMode)> {
-    let names: Vec<String> = if cfg.interfaces.is_empty() {
-        let mut discovered = Vec::new();
-        if let Ok(rd) = fs::read_dir(&cfg.sys_net_dir) {
-            for entry in rd.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    discovered.push(name.to_string());
+fn split_uci_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+
+    for ch in line.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '#' => break,
+            '\'' | '"' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
                 }
             }
+            c => {
+                cur.push(c);
+                in_token = true;
+            }
         }
-        discovered.sort();
-        discovered
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Parse OpenWrt `/etc/config/network` UCI text and extract all parent NIC names
+/// (`option device` / `option ifname`) belonging to `config interface` blocks
+/// with `option proto 'pppoe'`.
+pub fn parse_uci_pppoe_devices(content: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut in_interface = false;
+    let mut proto_is_pppoe = false;
+    let mut section_devices: Vec<String> = Vec::new();
+
+    let flush = |is_iface: bool,
+                 is_pppoe: bool,
+                 devs: &mut Vec<String>,
+                 dst: &mut HashSet<String>| {
+        if is_iface && is_pppoe {
+            for dev in devs.drain(..) {
+                if !dev.is_empty() && !dev.starts_with('@') {
+                    dst.insert(dev);
+                }
+            }
+        } else {
+            devs.clear();
+        }
+    };
+
+    for line in content.lines() {
+        let tokens = split_uci_tokens(line);
+        if tokens.is_empty() {
+            continue;
+        }
+        match tokens[0].as_str() {
+            "config" => {
+                flush(in_interface, proto_is_pppoe, &mut section_devices, &mut out);
+                in_interface = tokens.get(1).is_some_and(|t| t == "interface");
+                proto_is_pppoe = false;
+            }
+            "option" | "list" if in_interface && tokens.len() >= 3 => match tokens[1].as_str() {
+                "proto" => {
+                    proto_is_pppoe = tokens[2].eq_ignore_ascii_case("pppoe");
+                }
+                "device" | "ifname" => {
+                    for dev in tokens[2].split_ascii_whitespace() {
+                        if !dev.is_empty() {
+                            section_devices.push(dev.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    flush(in_interface, proto_is_pppoe, &mut section_devices, &mut out);
+    out
+}
+
+/// Inspect Linux `/proc/net/route` text and return `true` if `iface` has at least
+/// one active (`RTF_UP`) non-default route targeting an RFC1918 or RFC6598 CGNAT subnet.
+pub fn has_private_lan_route(route_content: &str, iface: &str) -> bool {
+    for line in route_content.lines().skip(1) {
+        let mut cols = line.split_ascii_whitespace();
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        if name != iface {
+            continue;
+        }
+        let Some(dest_hex) = cols.next() else {
+            continue;
+        };
+        let _gw = cols.next();
+        let Some(flags_hex) = cols.next() else {
+            continue;
+        };
+        let _refcnt = cols.next();
+        let _use_cnt = cols.next();
+        let _metric = cols.next();
+        let Some(mask_hex) = cols.next() else {
+            continue;
+        };
+
+        let Ok(dest) = u32::from_str_radix(dest_hex, 16) else {
+            continue;
+        };
+        let Ok(flags) = u32::from_str_radix(flags_hex, 16) else {
+            continue;
+        };
+        let Ok(mask) = u32::from_str_radix(mask_hex, 16) else {
+            continue;
+        };
+
+        // Ignore inactive routes and default route (0.0.0.0/0).
+        if (flags & 0x0001) == 0 || dest == 0 || mask == 0 {
+            continue;
+        }
+
+        let ip = Ipv4Addr::from(dest.to_ne_bytes());
+        let o = ip.octets();
+        if ip.is_private() || (o[0] == 100 && (64..=127).contains(&o[1])) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn discover_interfaces(cfg: &EbpfConfig) -> Vec<(String, IfaceMode)> {
+    let auto_discover = cfg.interfaces.is_empty();
+    let mut sys_names = Vec::new();
+    if let Ok(rd) = fs::read_dir(&cfg.sys_net_dir) {
+        for entry in rd.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                sys_names.push(name.to_string());
+            }
+        }
+    }
+    let has_pppoe_iface = sys_names.iter().any(|n| n.starts_with("pppoe-"));
+
+    let uci_pppoe_devices: HashSet<String> = fs::read_to_string(&cfg.network_uci_path)
+        .map(|s| parse_uci_pppoe_devices(&s))
+        .unwrap_or_default();
+
+    let route_text: Option<String> = if auto_discover && has_pppoe_iface {
+        cfg.proc_route_path
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+    } else {
+        None
+    };
+
+    let names: Vec<String> = if auto_discover {
+        sys_names.sort();
+        sys_names
     } else {
         cfg.interfaces.clone()
     };
 
     let mut result = Vec::new();
     for name in names {
-        if let Some(mode) = classify_interface(&cfg.sys_net_dir, &name) {
-            result.push((name, mode));
+        // Never attach to a physical/VLAN WAN carrier NIC declared under UCI proto 'pppoe'.
+        if uci_pppoe_devices.contains(&name) {
+            continue;
         }
+        let Some(mode) = classify_interface(&cfg.sys_net_dir, &name) else {
+            continue;
+        };
+        // When a PPPoE interface is present during auto-discovery, skip raw non-bridge
+        // Ethernet NICs that carry no RFC1918/CGNAT LAN subnet route (typical PPPoE parent).
+        if auto_discover
+            && has_pppoe_iface
+            && mode == IfaceMode::L2
+            && !cfg.sys_net_dir.join(&name).join("bridge").exists()
+            && route_text
+                .as_deref()
+                .is_some_and(|rt| !has_private_lan_route(rt, &name))
+        {
+            continue;
+        }
+        result.push((name, mode));
     }
     result
 }
@@ -256,6 +460,36 @@ impl DnsCache {
                 },
             );
         }
+    }
+
+    fn insert_sample(&mut self, sample: DnsSample, now: u64) {
+        if sample.ip.is_empty() || sample.host.is_empty() {
+            return;
+        }
+        if now.saturating_sub(sample.ts) > self.ttl_secs {
+            return;
+        }
+        if self
+            .entries
+            .get(&sample.ip)
+            .is_some_and(|existing| existing.ts > sample.ts)
+        {
+            return;
+        }
+        if !self.entries.contains_key(&sample.ip) && self.entries.len() >= self.max_entries {
+            self.purge_expired(now);
+            if self.entries.len() >= self.max_entries {
+                if let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+        self.entries.insert(sample.ip.clone(), sample);
     }
 
     fn lookup(&self, ip: &str, now: u64) -> Option<DnsSample> {
@@ -380,17 +614,23 @@ impl EbpfRuntime {
         #[cfg(target_os = "linux")]
         if let Some(ref ebpf_lock) = self.ebpf {
             if let Ok(ebpf) = ebpf_lock.lock() {
-                let (l2, l3, sent, dropped, ip_counters) = linux::read_kernel_stats(&ebpf);
+                let ks = linux::read_kernel_stats(&ebpf);
+                let ip_map_truncated = ks.ip_map_entries >= IP_MAP_CAPACITY;
                 return EbpfStatsSnapshot {
                     active: self.active,
                     degraded_reason: self.degraded_reason.clone(),
                     attached: self.attached.clone(),
-                    l2_packets: l2,
-                    l3_packets: l3,
-                    dns_events_sent: sent,
-                    dns_events_dropped: dropped,
+                    l2_packets: ks.l2,
+                    l3_packets: ks.l3,
+                    v4_packets: ks.v4,
+                    v6_packets: ks.v6,
+                    dns_events_sent: ks.sent,
+                    dns_events_dropped: ks.dropped,
                     dns_cache_entries,
-                    ip_counters,
+                    ip_map_entries: ks.ip_map_entries,
+                    ip_map_capacity: IP_MAP_CAPACITY,
+                    ip_map_truncated,
+                    ip_counters: ks.ip_counters,
                 };
             }
         }
@@ -401,9 +641,14 @@ impl EbpfRuntime {
             attached: self.attached.clone(),
             l2_packets: 0,
             l3_packets: 0,
+            v4_packets: 0,
+            v6_packets: 0,
             dns_events_sent: 0,
             dns_events_dropped: 0,
             dns_cache_entries,
+            ip_map_entries: 0,
+            ip_map_capacity: IP_MAP_CAPACITY,
+            ip_map_truncated: false,
             ip_counters: Vec::new(),
         }
     }
@@ -431,16 +676,24 @@ impl EbpfRuntime {
             cache.insert_parsed(ifindex, parsed, now);
         }
     }
+
+    /// Restore a persisted DNS sample (e.g. during WAL startup replay) into the in-memory cache.
+    pub fn restore_dns_sample(&self, sample: DnsSample) {
+        let now = now_unix_secs();
+        if let Ok(mut cache) = self.dns_cache.write() {
+            cache.insert_sample(sample, now);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashSet;
     use std::ffi::CString;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::{Arc, Mutex, RwLock};
 
-    use aya::maps::{Array, HashMap as BpfHashMap, MapData, RingBuf};
+    use aya::maps::{MapData, PerCpuArray, PerCpuHashMap, RingBuf};
     use aya::programs::{LinkOrder, SchedClassifier, TcAttach, TcAttachType};
     use aya::{Ebpf, EbpfLoader, Pod};
     use tokio::io::unix::AsyncFd;
@@ -459,10 +712,12 @@ mod linux {
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
-    struct Ip4Key {
-        addr: u32,
+    struct IpKey {
+        family: u8,
+        _pad: [u8; 3],
+        addr: [u8; 16],
     }
-    unsafe impl Pod for Ip4Key {}
+    unsafe impl Pod for IpKey {}
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
@@ -473,6 +728,17 @@ mod linux {
         tx_pkts: u64,
     }
     unsafe impl Pod for IpCounters {}
+
+    pub struct KernelStats {
+        pub l2: u64,
+        pub l3: u64,
+        pub v4: u64,
+        pub v6: u64,
+        pub sent: u64,
+        pub dropped: u64,
+        pub ip_map_entries: usize,
+        pub ip_counters: Vec<IpByteCounter>,
+    }
 
     fn attach_prog(
         ebpf: &mut Ebpf,
@@ -683,47 +949,84 @@ mod linux {
         }
     }
 
-    pub fn read_kernel_stats(ebpf: &Ebpf) -> (u64, u64, u64, u64, Vec<IpByteCounter>) {
+    fn sum_percpu_u64(arr: &PerCpuArray<&MapData, u64>, idx: u32) -> u64 {
+        arr.get(&idx, 0)
+            .map(|vals| vals.iter().copied().fold(0u64, u64::saturating_add))
+            .unwrap_or(0)
+    }
+
+    pub fn read_kernel_stats(ebpf: &Ebpf) -> KernelStats {
         let mut l2 = 0u64;
         let mut l3 = 0u64;
         let mut sent = 0u64;
         let mut dropped = 0u64;
+        let mut v4 = 0u64;
+        let mut v6 = 0u64;
 
         if let Some(map) = ebpf.map("GLOBAL_STATS") {
-            if let Ok(arr) = Array::<&MapData, u64>::try_from(map) {
-                l2 = arr.get(&0, 0).unwrap_or(0);
-                l3 = arr.get(&1, 0).unwrap_or(0);
-                sent = arr.get(&2, 0).unwrap_or(0);
-                dropped = arr.get(&3, 0).unwrap_or(0);
+            if let Ok(arr) = PerCpuArray::<&MapData, u64>::try_from(map) {
+                l2 = sum_percpu_u64(&arr, 0);
+                l3 = sum_percpu_u64(&arr, 1);
+                sent = sum_percpu_u64(&arr, 2);
+                dropped = sum_percpu_u64(&arr, 3);
+                v4 = sum_percpu_u64(&arr, 4);
+                v6 = sum_percpu_u64(&arr, 5);
             }
         }
 
         let mut counters = Vec::new();
+        let mut ip_map_entries = 0usize;
         if let Some(map) = ebpf.map("IP_STATS") {
-            if let Ok(ip_map) = BpfHashMap::<&MapData, Ip4Key, IpCounters>::try_from(map) {
-                for item in ip_map.iter().flatten() {
-                    let (k, v) = item;
-                    let ip = Ipv4Addr::from(k.addr.to_ne_bytes()).to_string();
+            if let Ok(ip_map) = PerCpuHashMap::<&MapData, IpKey, IpCounters>::try_from(map) {
+                for (k, per_cpu) in ip_map.iter().flatten() {
+                    ip_map_entries += 1;
+                    let (ip, family) = match k.family {
+                        4 => {
+                            let octets = [k.addr[0], k.addr[1], k.addr[2], k.addr[3]];
+                            (Ipv4Addr::from(octets).to_string(), 4u8)
+                        }
+                        6 => (Ipv6Addr::from(k.addr).to_string(), 6u8),
+                        _ => continue,
+                    };
+                    let mut rx_bytes = 0u64;
+                    let mut tx_bytes = 0u64;
+                    let mut rx_pkts = 0u64;
+                    let mut tx_pkts = 0u64;
+                    for cpu in per_cpu.iter() {
+                        rx_bytes = rx_bytes.saturating_add(cpu.rx_bytes);
+                        tx_bytes = tx_bytes.saturating_add(cpu.tx_bytes);
+                        rx_pkts = rx_pkts.saturating_add(cpu.rx_pkts);
+                        tx_pkts = tx_pkts.saturating_add(cpu.tx_pkts);
+                    }
                     counters.push(IpByteCounter {
                         ip,
-                        rx_bytes: v.rx_bytes,
-                        tx_bytes: v.tx_bytes,
-                        rx_pkts: v.rx_pkts,
-                        tx_pkts: v.tx_pkts,
+                        family,
+                        rx_bytes,
+                        tx_bytes,
+                        rx_pkts,
+                        tx_pkts,
                     });
                 }
             }
         }
         counters.sort_by(|a, b| a.ip.cmp(&b.ip));
 
-        (l2, l3, sent, dropped, counters)
+        KernelStats {
+            l2,
+            l3,
+            v4,
+            v6,
+            sent,
+            dropped,
+            ip_map_entries,
+            ip_counters: counters,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     fn make_temp_sys_net(tag: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!(
@@ -743,6 +1046,11 @@ mod tests {
         if has_master {
             fs::create_dir_all(dir.join("master")).unwrap();
         }
+    }
+
+    fn add_fake_bridge(root: &Path, name: &str) {
+        add_fake_iface(root, name, ARPHRD_ETHER, false);
+        fs::create_dir_all(root.join(name).join("bridge")).unwrap();
     }
 
     #[test]
@@ -772,7 +1080,7 @@ mod tests {
         add_fake_iface(&root, "ifb-pppoe-wan", 1, false);
         add_fake_iface(&root, "dae0", 1, false);
         add_fake_iface(&root, "eth0", 1, true); // bridge slave -> must skip!
-        add_fake_iface(&root, "br-lan", 1, false); // ARPHRD_ETHER -> L2
+        add_fake_bridge(&root, "br-lan"); // ARPHRD_ETHER bridge -> L2
         add_fake_iface(&root, "wg0", 65534, false); // ARPHRD_NONE -> L3
         add_fake_iface(&root, "gre0", 778, false); // unsupported type -> skip
 
@@ -787,6 +1095,8 @@ mod tests {
 
         let cfg = EbpfConfig {
             sys_net_dir: root.clone(),
+            network_uci_path: root.join("missing-uci"),
+            proc_route_path: None,
             ..EbpfConfig::default()
         };
         let found = discover_interfaces(&cfg);
@@ -794,6 +1104,108 @@ mod tests {
             found,
             vec![
                 ("br-lan".to_string(), IfaceMode::L2),
+                ("wg0".to_string(), IfaceMode::L3),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_uci_pppoe_devices_skips_pppoe_parent_nic() {
+        let uci = r#"
+config interface 'loopback'
+	option device 'lo'
+	option proto 'static'
+
+config interface 'lan'
+	option device 'br-lan'
+	option proto 'static'
+	option ipaddr '192.168.1.5'
+
+config interface 'wan'
+	option device 'eth1' # physical WAN carrier
+	option proto 'pppoe'
+
+config interface 'wan2'
+	option proto "pppoe"
+	option ifname 'eth1.10'
+"#;
+        let devs = parse_uci_pppoe_devices(uci);
+        assert!(devs.contains("eth1"));
+        assert!(devs.contains("eth1.10"));
+        assert!(!devs.contains("br-lan"));
+        assert!(!devs.contains("lo"));
+
+        let root = make_temp_sys_net("uci-pppoe");
+        let sys_net = root.join("sys_net");
+        fs::create_dir_all(&sys_net).unwrap();
+        let uci_path = root.join("network");
+        fs::write(&uci_path, uci).unwrap();
+
+        add_fake_bridge(&sys_net, "br-lan");
+        add_fake_iface(&sys_net, "eth1", ARPHRD_ETHER, false);
+        add_fake_iface(&sys_net, "eth1.10", ARPHRD_ETHER, false);
+        add_fake_iface(&sys_net, "wg0", ARPHRD_NONE, false);
+
+        let cfg = EbpfConfig {
+            sys_net_dir: sys_net,
+            network_uci_path: uci_path,
+            proc_route_path: None,
+            ..EbpfConfig::default()
+        };
+        let found = discover_interfaces(&cfg);
+        assert_eq!(
+            found,
+            vec![
+                ("br-lan".to_string(), IfaceMode::L2),
+                ("wg0".to_string(), IfaceMode::L3),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pppoe_route_heuristic_skips_parent_nic_keeps_bridge_vlan_and_wg() {
+        let root = make_temp_sys_net("pppoe-route");
+        let sys_net = root.join("sys_net");
+        fs::create_dir_all(&sys_net).unwrap();
+
+        add_fake_iface(&sys_net, "pppoe-wan", 512, false);
+        add_fake_bridge(&sys_net, "br-lan");
+        add_fake_iface(&sys_net, "eth1", ARPHRD_ETHER, false); // PPPoE parent: no route
+        add_fake_iface(&sys_net, "eth0.20", ARPHRD_ETHER, false); // LAN VLAN: has 192.168.20.0/24
+        add_fake_iface(&sys_net, "wg0", ARPHRD_NONE, false); // L3 WireGuard
+
+        let lan_dest = u32::from_ne_bytes([192, 168, 1, 0]);
+        let vlan_dest = u32::from_ne_bytes([192, 168, 20, 0]);
+        let mask24 = u32::from_ne_bytes([255, 255, 255, 0]);
+        let route_table = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             pppoe-wan\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n\
+             br-lan\t{lan_dest:08X}\t00000000\t0001\t0\t0\t0\t{mask24:08X}\t0\t0\t0\n\
+             eth0.20\t{vlan_dest:08X}\t00000000\t0001\t0\t0\t0\t{mask24:08X}\t0\t0\t0\n"
+        );
+        let route_path = root.join("route");
+        fs::write(&route_path, &route_table).unwrap();
+
+        assert!(has_private_lan_route(&route_table, "eth0.20"));
+        assert!(!has_private_lan_route(&route_table, "eth1"));
+        assert!(!has_private_lan_route(&route_table, "pppoe-wan"));
+
+        let cfg = EbpfConfig {
+            sys_net_dir: sys_net,
+            network_uci_path: root.join("missing-uci"),
+            proc_route_path: Some(route_path),
+            ..EbpfConfig::default()
+        };
+        let found = discover_interfaces(&cfg);
+        assert_eq!(
+            found,
+            vec![
+                ("br-lan".to_string(), IfaceMode::L2),
+                ("eth0.20".to_string(), IfaceMode::L2),
                 ("wg0".to_string(), IfaceMode::L3),
             ]
         );
@@ -843,6 +1255,52 @@ mod tests {
         let snap = rt.stats();
         assert!(!snap.active);
         assert_eq!(snap.dns_cache_entries, 2);
+        assert_eq!(snap.ip_map_capacity, IP_MAP_CAPACITY);
+        assert_eq!(snap.ip_map_capacity, 4096);
+        assert!(!snap.ip_map_truncated);
+    }
+
+    #[tokio::test]
+    async fn restore_dns_sample_and_ip_map_capacity() {
+        let (_tx, rx) = watch::channel(false);
+        let cfg = EbpfConfig {
+            enabled: false,
+            dns_cache_max: 4,
+            dns_ttl_secs: 300,
+            ..EbpfConfig::default()
+        };
+        let rt = EbpfRuntime::start(cfg, rx).await;
+        let now = now_unix_secs();
+
+        rt.restore_dns_sample(DnsSample {
+            ip: "2606:4700:4700::1111".to_string(),
+            host: "one.one.one.one".to_string(),
+            cnames: vec![],
+            ts: now,
+            ifindex: 7,
+        });
+        // Expired sample must be ignored.
+        rt.restore_dns_sample(DnsSample {
+            ip: "198.51.100.1".to_string(),
+            host: "stale.example.com".to_string(),
+            cnames: vec![],
+            ts: now.saturating_sub(600),
+            ifindex: 7,
+        });
+
+        let restored = rt
+            .dns_lookup("2606:4700:4700::1111")
+            .expect("restored IPv6 DNS sample must exist");
+        assert_eq!(restored.host, "one.one.one.one");
+        assert_eq!(restored.ifindex, 7);
+        assert!(rt.dns_lookup("198.51.100.1").is_none());
+
+        let snap = rt.stats();
+        assert_eq!(snap.v4_packets, 0);
+        assert_eq!(snap.v6_packets, 0);
+        assert_eq!(snap.ip_map_entries, 0);
+        assert_eq!(snap.ip_map_capacity, 4096);
+        assert!(!snap.ip_map_truncated);
     }
 
     #[cfg(target_os = "linux")]

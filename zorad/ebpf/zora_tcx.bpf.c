@@ -54,6 +54,8 @@ enum global_stat_idx {
 	STAT_L3_PACKETS = 1,
 	STAT_DNS_EVENTS_SENT = 2,
 	STAT_DNS_EVENTS_DROPPED = 3,
+	STAT_V4_PACKETS = 4,
+	STAT_V6_PACKETS = 5,
 };
 
 struct vlan_tag {
@@ -61,8 +63,10 @@ struct vlan_tag {
 	__be16 encap_proto;
 };
 
-struct ip4_key {
-	__u32 addr; /* network byte order */
+struct ip_key {
+	__u8 family;   /* 4 = IPv4, 6 = IPv6 */
+	__u8 pad[3];
+	__u8 addr[16]; /* IPv4 in addr[0..4] (NBO), remaining 12 bytes zeroed; IPv6 in addr[0..16] */
 };
 
 struct ip_counters {
@@ -82,15 +86,15 @@ struct dns_event {
 };
 
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
 	__uint(max_entries, 4096);
-	__type(key, struct ip4_key);
+	__type(key, struct ip_key);
 	__type(value, struct ip_counters);
 } IP_STATS SEC(".maps");
 
 struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 4);
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 6);
 	__type(key, __u32);
 	__type(value, __u64);
 } GLOBAL_STATS SEC(".maps");
@@ -104,26 +108,25 @@ static __always_inline void bump_global(__u32 idx)
 {
 	__u64 *v = bpf_map_lookup_elem(&GLOBAL_STATS, &idx);
 	if (v)
-		__sync_fetch_and_add(v, 1);
+		*v += 1;
 }
 
-static __always_inline void account_ip4(__u32 addr, __u64 bytes, int is_ingress)
+static __always_inline void account_ip(const struct ip_key *key, __u64 bytes, int is_ingress)
 {
-	struct ip4_key key = { .addr = addr };
-	struct ip_counters *c = bpf_map_lookup_elem(&IP_STATS, &key);
+	struct ip_counters *c = bpf_map_lookup_elem(&IP_STATS, key);
 
 	if (c) {
 		if (is_ingress) {
-			__sync_fetch_and_add(&c->tx_bytes, bytes);
-			__sync_fetch_and_add(&c->tx_pkts, 1);
+			c->tx_bytes += bytes;
+			c->tx_pkts += 1;
 		} else {
-			__sync_fetch_and_add(&c->rx_bytes, bytes);
-			__sync_fetch_and_add(&c->rx_pkts, 1);
+			c->rx_bytes += bytes;
+			c->rx_pkts += 1;
 		}
 		return;
 	}
 
-	struct ip_counters init = { 0 };
+	struct ip_counters init = {};
 	if (is_ingress) {
 		init.tx_bytes = bytes;
 		init.tx_pkts = 1;
@@ -132,15 +135,15 @@ static __always_inline void account_ip4(__u32 addr, __u64 bytes, int is_ingress)
 		init.rx_pkts = 1;
 	}
 
-	if (bpf_map_update_elem(&IP_STATS, &key, &init, BPF_NOEXIST) < 0) {
-		c = bpf_map_lookup_elem(&IP_STATS, &key);
+	if (bpf_map_update_elem(&IP_STATS, key, &init, BPF_NOEXIST) < 0) {
+		c = bpf_map_lookup_elem(&IP_STATS, key);
 		if (c) {
 			if (is_ingress) {
-				__sync_fetch_and_add(&c->tx_bytes, bytes);
-				__sync_fetch_and_add(&c->tx_pkts, 1);
+				c->tx_bytes += bytes;
+				c->tx_pkts += 1;
 			} else {
-				__sync_fetch_and_add(&c->rx_bytes, bytes);
-				__sync_fetch_and_add(&c->rx_pkts, 1);
+				c->rx_bytes += bytes;
+				c->rx_pkts += 1;
 			}
 		}
 	}
@@ -210,45 +213,93 @@ static __always_inline void handle_l3(struct __sk_buff *skb,
 				      __u16 proto,
 				      int is_ingress)
 {
-	if (proto != ETH_P_IP)
+	if (proto == ETH_P_IP) {
+		bump_global(STAT_V4_PACKETS);
+
+		struct iphdr iph;
+		if (bpf_skb_load_bytes(skb, l3_off, &iph, sizeof(iph)) < 0)
+			return;
+
+		if (iph.version != 4)
+			return;
+
+		__u32 ihl = (__u32)iph.ihl * 4;
+		if (ihl < sizeof(struct iphdr) || ihl > 60)
+			return;
+
+		/* On ingress, client src_ip uploads (tx); on egress, client dst_ip downloads (rx). */
+		__u32 client_ip = is_ingress ? iph.saddr : iph.daddr;
+		if (client_ip != 0) {
+			struct ip_key key = {};
+			key.family = 4;
+			__builtin_memcpy(key.addr, &client_ip, sizeof(client_ip));
+			account_ip(&key, (__u64)skb->len, is_ingress);
+		}
+
+		if (iph.protocol != IPPROTO_UDP)
+			return;
+
+		/* Skip trailing IPv4 fragments that do not carry a UDP header. */
+		if ((bpf_ntohs(iph.frag_off) & 0x1FFF) != 0)
+			return;
+
+		__u32 l4_off = l3_off + ihl;
+		struct udphdr udph;
+		if (bpf_skb_load_bytes(skb, l4_off, &udph, sizeof(udph)) < 0)
+			return;
+
+		if (bpf_ntohs(udph.source) != DNS_PORT)
+			return;
+
+		emit_dns_event(skb,
+			       l4_off + (__u32)sizeof(struct udphdr),
+			       bpf_ntohs(udph.len),
+			       iph.saddr,
+			       iph.daddr);
 		return;
+	}
 
-	struct iphdr iph;
-	if (bpf_skb_load_bytes(skb, l3_off, &iph, sizeof(iph)) < 0)
-		return;
+	if (proto == ETH_P_IPV6) {
+		bump_global(STAT_V6_PACKETS);
 
-	if (iph.version != 4)
-		return;
+		struct ipv6hdr ip6h;
+		if (bpf_skb_load_bytes(skb, l3_off, &ip6h, sizeof(ip6h)) < 0)
+			return;
 
-	__u32 ihl = (__u32)iph.ihl * 4;
-	if (ihl < sizeof(struct iphdr) || ihl > 60)
-		return;
+		if (ip6h.version != 6)
+			return;
 
-	/* On ingress, client src_ip uploads (tx); on egress, client dst_ip downloads (rx). */
-	__u32 client_ip = is_ingress ? iph.saddr : iph.daddr;
-	if (client_ip != 0)
-		account_ip4(client_ip, (__u64)skb->len, is_ingress);
+		struct ip_key key = {};
+		key.family = 6;
+		if (is_ingress)
+			__builtin_memcpy(key.addr, &ip6h.saddr, sizeof(key.addr));
+		else
+			__builtin_memcpy(key.addr, &ip6h.daddr, sizeof(key.addr));
 
-	if (iph.protocol != IPPROTO_UDP)
-		return;
+		__u8 any = 0;
+#pragma unroll
+		for (int i = 0; i < 16; i++)
+			any |= key.addr[i];
+		if (any != 0)
+			account_ip(&key, (__u64)skb->len, is_ingress);
 
-	/* Skip trailing IPv4 fragments that do not carry a UDP header. */
-	if ((bpf_ntohs(iph.frag_off) & 0x1FFF) != 0)
-		return;
+		if (ip6h.nexthdr != IPPROTO_UDP)
+			return;
 
-	__u32 l4_off = l3_off + ihl;
-	struct udphdr udph;
-	if (bpf_skb_load_bytes(skb, l4_off, &udph, sizeof(udph)) < 0)
-		return;
+		__u32 l4_off = l3_off + (__u32)sizeof(struct ipv6hdr);
+		struct udphdr udph;
+		if (bpf_skb_load_bytes(skb, l4_off, &udph, sizeof(udph)) < 0)
+			return;
 
-	if (bpf_ntohs(udph.source) != DNS_PORT)
-		return;
+		if (bpf_ntohs(udph.source) != DNS_PORT)
+			return;
 
-	emit_dns_event(skb,
-		       l4_off + (__u32)sizeof(struct udphdr),
-		       bpf_ntohs(udph.len),
-		       iph.saddr,
-		       iph.daddr);
+		emit_dns_event(skb,
+			       l4_off + (__u32)sizeof(struct udphdr),
+			       bpf_ntohs(udph.len),
+			       0,
+			       0);
+	}
 }
 
 static __always_inline int run_l2(struct __sk_buff *skb, int is_ingress)
