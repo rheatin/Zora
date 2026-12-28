@@ -2211,6 +2211,44 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 	const tooMany = {};
 	for (let i = 0; i < 33; i++) tooMany['iface' + i] = '#112233';
 	assert.equal(pal.normalizeIfaceColors(tooMany), null, 'more than 32 iface colors must reject');
+	// #12 virtual tunnel/container interfaces must be filtered; br-lan + br-lan.<id> kept.
+	assert.equal(pal.isVirtualInterface('lo'), true);
+	assert.equal(pal.isVirtualInterface('wg0'), true);
+	assert.equal(pal.isVirtualInterface('wg-home'), true);
+	assert.equal(pal.isVirtualInterface('docker0'), true);
+	assert.equal(pal.isVirtualInterface('veth9a8b'), true);
+	assert.equal(pal.isVirtualInterface('tailscale0'), true);
+	assert.equal(pal.isVirtualInterface('utun3'), true);
+	assert.equal(pal.isVirtualInterface('br-0242ac110002'), true, 'Docker br-<hex> bridge must be filtered');
+	assert.equal(pal.isVirtualInterface('br-lan'), false);
+	assert.equal(pal.isVirtualInterface('br-lan.10'), false);
+	const filtered = pal.classifyInterfaces({ interfaces: ['pppoe-wan', 'wg0', 'docker0', 'veth123', 'tailscale0', 'utun3', 'lo', 'br-0242ac110002', 'br-lan', 'br-lan.20'] });
+	assert.equal(JSON.stringify(filtered.wans), JSON.stringify(['pppoe-wan']), 'virtual tunnels must not create extra WANs');
+	assert.equal(JSON.stringify(filtered.lans), JSON.stringify(['br-lan', 'br-lan.20']), 'Docker/tunnel vifs must not create extra LANs; VLAN kept');
+	assert.equal(JSON.stringify(filtered.vlans), JSON.stringify(['br-lan.20']));
+	const singleHousehold = pal.classifyInterfaces({ gateway: { wan_dev: 'pppoe-wan', lan_dev: 'br-lan', lan_devs: ['br-lan', 'wg0', 'docker0', 'veth9a8b', 'br-abcdef123456', 'tailscale0', 'utun2', 'lo'] } });
+	assert.equal(JSON.stringify(singleHousehold.wans), JSON.stringify(['pppoe-wan']));
+	assert.equal(JSON.stringify(singleHousehold.lans), JSON.stringify(['br-lan']));
+	assert.equal(pal.shouldShowIfaceColors(singleHousehold), false, 'single-WAN/LAN with WireGuard/Docker must hide iface colors');
+	assert.equal(pal.shouldShowIfaceColors(['wan', 'wg0'], ['br-lan', 'docker0', 'lo']), false, 'raw virtual interface arrays must not trigger iface colors');
+	// #5 adaptHexForMode helper preserves hue but fixes contrast in Light/Dark.
+	assert.equal(typeof pal.adaptHexForMode, 'function', 'adaptHexForMode must be exported');
+	const lumOf = (h) => {
+		const n = parseInt(h.slice(1), 16), c = [n >> 16 & 255, n >> 8 & 255, n & 255].map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });
+		return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+	};
+	const darkLift = pal.adaptHexForMode('#101010', true);
+	const lightTame = pal.adaptHexForMode('#FFFF00', false);
+	assert.ok(pal.isHexColor(darkLift) && darkLift !== '#101010', 'dark mode must lift overly dark custom hex');
+	assert.ok(lumOf(darkLift) > lumOf('#101010') && lumOf(darkLift) >= 0.17, 'lifted dark color must reach comfortable relative luminance');
+	assert.ok(pal.isHexColor(lightTame) && lightTame !== '#FFFF00', 'light mode must tame overly bright custom hex');
+	assert.ok(lumOf(lightTame) < lumOf('#FFFF00') && lumOf(lightTame) <= 0.39, 'tamed light color must reduce bright luminance');
+	assert.equal(pal.adaptHexForMode('not-a-color', true), 'not-a-color', 'invalid hex must pass through safely');
+	const greenLight = pal.adaptHexForMode('#00FF00', false);
+	const gn = parseInt(greenLight.slice(1), 16);
+	assert.ok((gn >> 8 & 255) > (gn >> 16 & 255) && (gn >> 8 & 255) > (gn & 255), 'adaptHexForMode must preserve green hue while darkening');
+	const adaptedAll = pal.adaptCustomPaletteForMode(validCustom, true);
+	assert.equal(JSON.stringify(Object.keys(adaptedAll)), JSON.stringify(pal.CUSTOM_KEYS), 'adaptCustomPaletteForMode must cover all 4 channels');
 	// Single WAN + single LAN must hide the section.
 	const single = pal.classifyInterfaces({ gateway: { wan_dev: 'wan', lan_dev: 'br-lan', lan_devs: ['br-lan'] } });
 	assert.equal(JSON.stringify(single.wans), JSON.stringify(['wan']));
@@ -2258,6 +2296,17 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 	}
 	assert.ok(rpcSrc.includes('hydrateRemotePrefs') && rpcSrc.includes('p.palette_custom') && rpcSrc.includes('p.iface_colors'), 'hydrateRemotePrefs must sync palette prefs');
 	assert.ok(liveChartSrc.includes("'zora:palette-changed'") && liveChartSrc.includes('_onPaletteChanged') && liveChartSrc.includes("removeEventListener('zora:palette-changed'"), 'live_chart must repaint on palette change and cleanup listener');
+	assert.ok(rpcSrc.includes('zpalette.adaptHexForMode(c[k], isDark)') && rpcSrc.includes('function _paletteIsDarkMode()'), 'applyPalette must adapt custom colors via adaptHexForMode for current Light/Dark mode');
+	assert.ok(rpcSrc.includes("window.addEventListener('zora:theme-changed', function() { _refreshCustomPaletteForTheme(); })") && rpcSrc.includes("function _refreshCustomPaletteForTheme()") && rpcSrc.includes("applyPalette('custom', c, false)"), 'rpc.js must re-apply custom palette on zora:theme-changed');
+	// Initial page load with stored custom palette + dark mode must also apply adapted vars.
+	const sbDark = createLuciSandbox();
+	sbDark.storageMap.set('zora_palette', 'custom');
+	sbDark.storageMap.set('zora_palette_custom', JSON.stringify(validCustom));
+	sbDark.ctx.document.documentElement.setAttribute('data-zora-mode', 'dark');
+	sbDark.ctx.document.documentElement.setAttribute('data-darkmode', 'true');
+	sbDark.load('zora.rpc');
+	const palDark = sbDark.load('zora.palette');
+	assert.equal(sbDark.ctx.document.documentElement.style.getPropertyValue('--direct-down'), palDark.adaptHexForMode(validCustom.direct_down, true), 'stored custom palette must adapt on initial load');
 	// Runtime behavior of rpc palette helpers in sandbox.
 	const zrpc = sb.load('zora.rpc');
 	assert.equal(typeof zrpc.setPalette, 'function');
@@ -2271,8 +2320,21 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 	assert.equal(zrpc.setPaletteCustom(validCustom, true).direct_up, '#AABBCC');
 	assert.equal(JSON.parse(sb.storageMap.get('zora_palette_custom')).direct_down, '#112233');
 	assert.equal(zrpc.setPalette('custom', true), 'custom');
-	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--direct-down'), '#112233');
-	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--proxy-up'), '#ddeeff');
+	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--direct-down'), pal.adaptHexForMode(validCustom.direct_down, false));
+	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--proxy-up'), pal.adaptHexForMode(validCustom.proxy_up, false));
+	// Custom palette adapts per Light/Dark mode and re-applies on theme change hook.
+	sb.ctx.document.documentElement.setAttribute('data-zora-mode', 'dark');
+	sb.ctx.document.documentElement.setAttribute('data-darkmode', 'true');
+	const darkApplied = zrpc.applyPalette('custom', validCustom, true);
+	assert.equal(darkApplied.applied.direct_down, pal.adaptHexForMode(validCustom.direct_down, true), 'dark apply must lift custom color');
+	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--direct-down'), pal.adaptHexForMode(validCustom.direct_down, true));
+	assert.notEqual(darkApplied.applied.direct_down, validCustom.direct_down, 'dark mode must lift overly dark custom color');
+	sb.ctx.document.documentElement.setAttribute('data-zora-mode', 'light');
+	sb.ctx.document.documentElement.setAttribute('data-darkmode', 'false');
+	const lightApplied = zrpc.applyPalette('custom', validCustom, true);
+	assert.equal(lightApplied.applied.proxy_up, pal.adaptHexForMode(validCustom.proxy_up, false), 'light apply must tame overly bright custom color');
+	assert.notEqual(lightApplied.applied.proxy_up, validCustom.proxy_up, 'light mode must darken overly bright custom color');
+	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--proxy-up'), pal.adaptHexForMode(validCustom.proxy_up, false));
 	// Switching back to a preset clears inline custom CSS properties.
 	assert.equal(zrpc.setPalette('soft', true), 'soft');
 	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--direct-down'), '');
@@ -2320,6 +2382,14 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 		'zrpc.applyPalette('
 	]) assert.ok(settingsSrc.includes(needle), `settings.js missing palette UI hook: ${needle}`);
 	assert.ok(settingsSrc.includes("L('直连↓', 'Direct↓')") && settingsSrc.includes("L('代理↓', 'Proxy↓')") && settingsSrc.includes("L('直连↑', 'Direct↑')") && settingsSrc.includes("L('代理↑', 'Proxy↑')"), '4-channel swatch labels missing');
+	// #4 iface color section gated behind explicit false flag + input preview / change persistence.
+	assert.ok(settingsSrc.includes('var ENABLE_IFACE_COLOR_UI = false;'), 'iface color UI must be hidden behind explicit false flag');
+	assert.ok(settingsSrc.includes('wait until Overview/Gateway consumers render iface colors'), 'flag must document why iface UI is hidden');
+	assert.ok(settingsSrc.includes("if (!ENABLE_IFACE_COLOR_UI) { sec.hidden = true; list.innerHTML = ''; return; }"), 'paintIfaceColors must bail out when flag disabled');
+	assert.ok(settingsSrc.includes('if (!ENABLE_IFACE_COLOR_UI) {\n\t\t\t\tpaintIfaceColors(null);'), 'syshealth fetch must be gated by flag');
+	assert.ok(settingsSrc.includes("inp.addEventListener('change', onIface);") && !settingsSrc.includes("inp.addEventListener('input', onIface)"), 'iface colors must persist on change only');
+	assert.ok(settingsSrc.includes("inp.addEventListener('input', function() { onPaletteInput(false); });") && settingsSrc.includes("inp.addEventListener('change', function() { onPaletteInput(true); });"), 'custom 4-channel inputs must preview on input and persist on change');
+	assert.ok(/if \(persist\) \{[\s\S]*?zrpc\.setPaletteCustom\([^\n]*\)[\s\S]*?zrpc\.setPalette\('custom'[\s\S]*?\} else if \(typeof zrpc\.applyPalette === 'function'\)/.test(settingsSrc), 'input preview must only call applyPalette; change must persist');
 	assert.ok(settingsSrc.includes("L('多 WAN / 多 LAN / VLAN 区分色', 'Multi-WAN / Multi-LAN / VLAN Colors')"), 'conditional iface section label missing');
 	assert.ok(/\.zora-pal-card\.is-active\s*\{/.test(css) && /\.zora-pal-color-inp\s*\{/.test(css) && /\.zora-pal-iface-sec\[hidden\]\s*\{[^}]*display:\s*none/.test(css), 'palette card CSS missing active ring/custom inputs/iface hidden rule');
 

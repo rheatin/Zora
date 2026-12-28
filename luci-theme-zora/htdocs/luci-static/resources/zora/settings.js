@@ -14,6 +14,9 @@ var esc = dom.esc, pad2 = dom.pad2, asArr = dom.asArr, copyText = dom.copyText;
 var triggerTransientAnim = dom.triggerTransientAnim;
 var safeCall = zrpc.safeCall, fmtBytes = zrpc.fmtBytes, fmtTime = zrpc.fmtTime, toast = zrpc.toast;
 
+/* wait until Overview/Gateway consumers render iface colors before exposing this UI;
+   palette.js helpers and the backend iface_colors schema stay ready for that wiring. */
+var ENABLE_IFACE_COLOR_UI = false;
 var TOGGLE_CHECK_SVG = '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="2.2 6.3 4.8 8.9 9.8 3.2"/></svg>';
 var CLOSE_SVG = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
 var UPLOAD_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>';
@@ -1458,6 +1461,7 @@ return baseclass.extend({
 			var sec = self.bodyEl.querySelector('#zora-pal-iface-sec');
 			var list = self.bodyEl.querySelector('#zora-pal-iface-list');
 			if (!sec || !list) return;
+			if (!ENABLE_IFACE_COLOR_UI) { sec.hidden = true; list.innerHTML = ''; return; }
 			var show = zpalette.shouldShowIfaceColors(groups && groups.wans, groups && groups.lans);
 			sec.hidden = !show;
 			if (!show) { list.innerHTML = ''; return; }
@@ -1480,12 +1484,14 @@ return baseclass.extend({
 					});
 					if (typeof zrpc.setIfaceColors === 'function') zrpc.setIfaceColors(map, false);
 				};
-				inp.addEventListener('input', onIface);
+				/* Persist only on change; input is reserved for local preview without writes. */
 				inp.addEventListener('change', onIface);
 			});
 		};
 		if (palCard) {
-			if (typeof zrpc.callSysHealth === 'function') {
+			if (!ENABLE_IFACE_COLOR_UI) {
+				paintIfaceColors(null);
+			} else if (typeof zrpc.callSysHealth === 'function') {
 				safeCall(zrpc.callSysHealth()).then(function(health) {
 					if (self.section !== 'appearance' || !self.bodyEl) return;
 					paintIfaceColors(zpalette.classifyInterfaces(health || {}));

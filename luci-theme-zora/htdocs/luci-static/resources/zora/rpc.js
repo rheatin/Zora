@@ -526,22 +526,34 @@ function _dispatchPaletteChanged(palette, custom) {
 		try { window.dispatchEvent(new CustomEvent('zora:palette-changed', { detail: { palette: palette, custom: custom || null } })); } catch (e) {}
 	}
 }
+function _paletteIsDarkMode() {
+	try {
+		if (typeof document === 'undefined' || !document.documentElement || typeof document.documentElement.getAttribute !== 'function') return false;
+		return document.documentElement.getAttribute('data-zora-mode') === 'dark' || document.documentElement.getAttribute('data-darkmode') === 'true';
+	} catch (e) { return false; }
+}
 function applyPalette(palette, custom, skipEvent) {
 	var p = zpalette.normalizePalette(palette);
 	var c = zpalette.normalizeCustomPalette(custom || null);
 	var el = (typeof document !== 'undefined') ? document.documentElement : null;
+	var applied = null;
+	if (p === 'custom' && c) {
+		var isDark = _paletteIsDarkMode();
+		applied = {};
+		zpalette.CUSTOM_KEYS.forEach(function(k) { applied[k] = zpalette.adaptHexForMode(c[k], isDark); });
+	}
 	if (el) {
 		if (typeof el.setAttribute === 'function') {
 			el.setAttribute('data-zora-palette', p);
 			el.setAttribute('data-zora-accent', p);
 		}
 		_paletteCssProps(zpalette.CUSTOM_KEYS);
-		if (p === 'custom' && c && el.style && typeof el.style.setProperty === 'function') {
-			zpalette.CUSTOM_KEYS.forEach(function(k) { el.style.setProperty('--' + k.replace(/_/g, '-'), c[k]); });
+		if (p === 'custom' && applied && el.style && typeof el.style.setProperty === 'function') {
+			zpalette.CUSTOM_KEYS.forEach(function(k) { el.style.setProperty('--' + k.replace(/_/g, '-'), applied[k]); });
 		}
 	}
 	if (!skipEvent) _dispatchPaletteChanged(p, p === 'custom' ? c : null);
-	return { palette: p, custom: p === 'custom' ? c : null };
+	return { palette: p, custom: p === 'custom' ? c : null, applied: applied };
 }
 function getPaletteCustom() {
 	var raw = null;
@@ -601,6 +613,19 @@ function setIfaceColors(colors, skipRemote) {
 	_dispatchPaletteChanged(getPalette(), getPaletteCustom());
 	if (!skipRemote) syncRemotePrefs({ iface_colors: c });
 	return c;
+}
+function _refreshCustomPaletteForTheme() {
+	if (getPalette() !== 'custom') return;
+	var c = getPaletteCustom();
+	if (c) applyPalette('custom', c, false);
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !window._zoraPaletteThemeBound) {
+	window._zoraPaletteThemeBound = true;
+	window.addEventListener('zora:theme-changed', function() { _refreshCustomPaletteForTheme(); });
+}
+if (typeof document !== 'undefined' && getPalette() === 'custom') {
+	var _initPalCustom = getPaletteCustom();
+	if (_initPalCustom) applyPalette('custom', _initPalCustom, true);
 }
 var _luciLangQueue = null, _luciLangPending = null;
 function _runLuciLangSync(p) {
