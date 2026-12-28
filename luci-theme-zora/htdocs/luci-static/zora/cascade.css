@@ -1623,14 +1623,14 @@ html[data-zora-mode="dark"] .zonebadge[style*="--zone-color-rgb"], html[data-dar
 .zonebadge-empty { border-style: dashed; color: var(--ink-muted); font-style: normal; }
 /* Stock OpenWrt .cbi-tooltip-container / .cbi-tooltip hover popovers */
 .cbi-tooltip-container { position: relative; cursor: help; display: inline-flex; align-items: center; }
-.cbi-tooltip { position: absolute; z-index: 1200; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%) translateY(4px); opacity: 0; pointer-events: none; visibility: hidden; white-space: pre-line; min-width: 180px; max-width: 320px; margin: 0; padding: 10px 12px; border-radius: 16px; background: var(--option-bg); border: 1px solid var(--hairline-strong); box-shadow: var(--overlay-shadow); color: var(--ink-primary); font-size: var(--fs-sm); font-weight: 400; text-align: left; line-height: 1.5; transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out), visibility 160ms; }
+.cbi-tooltip { position: absolute; z-index: 1200; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%) translateY(4px); opacity: 0; pointer-events: none; visibility: hidden; white-space: pre-line; min-width: 180px; max-width: 320px; margin: 0; padding: 10px 12px; border-radius: 16px; background: rgba(255, 255, 255, 0.97); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid var(--hairline-strong); box-shadow: var(--overlay-shadow); color: var(--ink-primary); font-size: var(--fs-sm); font-weight: 400; text-align: left; line-height: 1.5; transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out), visibility 160ms; }
 .cbi-tooltip.ifacebadge { align-items: flex-start; gap: 8px; }
 .cbi-tooltip:empty { display: none; }
 .cbi-tooltip-container:focus-within > .cbi-tooltip { opacity: 1; visibility: visible; pointer-events: auto; transform: translateX(-50%) translateY(0); }
 @media (hover: hover) and (pointer: fine) {
 	.cbi-tooltip-container:hover > .cbi-tooltip { opacity: 1; visibility: visible; pointer-events: auto; transform: translateX(-50%) translateY(0); }
 }
-body > .cbi-tooltip { bottom: auto; transform: none; visibility: visible; min-width: 0; max-width: min(360px, calc(100vw - 24px)); white-space: pre-wrap; overflow-wrap: anywhere; padding: 6px 10px; background: var(--popover-bg); backdrop-filter: var(--glass-blur-3); -webkit-backdrop-filter: var(--glass-blur-3); border: 0; }
+body > .cbi-tooltip { bottom: auto; transform: none; visibility: visible; min-width: 0; max-width: min(360px, calc(100vw - 24px)); white-space: pre-wrap; overflow-wrap: anywhere; padding: 6px 10px; background: rgba(255, 255, 255, 0.97); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid var(--hairline-strong); }
 .cbi-tooltip.error { background: var(--danger-soft); border: 1px solid rgba(196, 36, 59, 0.38); color: var(--danger); }
 .cbi-tooltip.warning { background: var(--warn-soft); border: 1px solid rgba(180, 83, 9, 0.38); color: var(--warn); }
 .cbi-tooltip.success { background: var(--ok-soft); border: 1px solid rgba(4, 120, 87, 0.36); color: var(--ok); }
@@ -1752,7 +1752,7 @@ html[data-zora-mode="dark"] #view div[style]:not([id^="zora-"]):not([class*="zor
 }
 
 /* === 7. ZORA OVERLAYS: TOOLTIP, POPOVER, MODAL, COMMAND PALETTE, DRAWERS, TOASTS === */
-.zora-tooltip { position: fixed; z-index: 950; display: flex; flex-direction: column; gap: 2px; max-width: min(300px, calc(100vw - 24px)); padding: 7px 11px; border-radius: 12px; font-size: var(--fs-xs); font-weight: 500; line-height: 1.45; text-align: left; white-space: pre-line; word-break: break-word; color: var(--ink-primary); background: var(--popover-bg); border: 1px solid var(--overlay-border); box-shadow: inset 0 1px 0 var(--rim-top), var(--overlay-shadow); pointer-events: none; opacity: 0; transform: translate(-50%, calc(-100% + 5px)) scale(0.96); transition: opacity 140ms var(--ease-apple), transform 160ms var(--ease-apple); }
+.zora-tooltip { position: fixed; z-index: 950; display: flex; flex-direction: column; gap: 2px; max-width: min(300px, calc(100vw - 24px)); padding: 7px 11px; border-radius: 12px; font-size: var(--fs-xs); font-weight: 500; line-height: 1.45; text-align: left; white-space: pre-line; word-break: break-word; color: var(--ink-primary); background: rgba(255, 255, 255, 0.97); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid var(--hairline-strong); box-shadow: inset 0 1px 0 var(--rim-top), var(--overlay-shadow); pointer-events: none; opacity: 0; transform: translate(-50%, calc(-100% + 5px)) scale(0.96); transition: opacity 140ms var(--ease-apple), transform 160ms var(--ease-apple); }
 .zora-tooltip.is-below { transform: translate(-50%, -5px) scale(0.96); }
 .zora-tooltip.is-instant { transition-duration: 30ms; }
 .zora-tooltip.is-visible { opacity: 1; transform: translate(-50%, -100%) scale(1); }
@@ -2121,7 +2121,6 @@ html[data-zora-mode="dark"] .zora-ts-row, html[data-darkmode="true"] .zora-ts-ro
 .zora-wp-zb-btn, .btn-ghost.zora-wp-zb-btn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; min-width: 24px; min-height: 24px; padding: 0; line-height: 0; border-radius: 999px; flex-shrink: 0; }
 .zora-wp-zb-btn svg { display: block; width: 12px; height: 12px; flex-shrink: 0; }
 .zora-wp-zb-live { display: inline-flex; align-items: center; gap: 5px; height: 24px; min-height: 24px; padding: 0 9px; border-radius: var(--radius-pill); font-size: var(--fs-micro); font-weight: 600; white-space: nowrap; flex-shrink: 0; }
-.zora-wp-zb-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
 .zora-wp-hint { font-size: var(--fs-micro); color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .zora-wp-legend { display: flex; align-items: center; gap: 8px; font-size: var(--fs-xs); color: var(--ink-secondary); white-space: nowrap; }
 .zora-wp-leg-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
@@ -2160,7 +2159,7 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 .zora-wp-xaxis { flex-shrink: 0; display: flex; justify-content: space-between; padding-left: 44px; margin-top: -3px; font-size: 9.5px; line-height: 11px; color: var(--ink-muted); user-select: none; }
 .zora-wp-scrubber { position: relative; margin-top: 0; display: flex; flex-direction: column; gap: 0; flex-shrink: 0; user-select: none; touch-action: none; cursor: crosshair; }
 .bento-h-1 #zora-wp-body:not(.is-wp-history) .zora-wp-scrubber { display: none; }
-.zora-wp-scrub-track { position: relative; height: 22px; border-radius: 6px; background: var(--surface-recessed); border: 1px solid var(--hairline); overflow: hidden; }
+.zora-wp-scrub-track { position: relative; height: 22px; border-radius: 0; background: transparent; border: 0; overflow: hidden; }
 .zora-wp-scrub-svg { width: 100%; height: 100%; display: block; pointer-events: none; }
 .zora-wp-scrub-sel { position: absolute; top: 0; bottom: 0; background: rgba(var(--accent-rgb), 0.24); border-left: 1.5px solid var(--accent); border-right: 1.5px solid var(--accent); border-radius: 3px; pointer-events: none; }
 .zora-wp-scrub-sel.is-live { background: rgba(22, 163, 74, 0.16); border-left-color: var(--ok); border-right-color: var(--ok); }
@@ -2717,7 +2716,7 @@ html:not(.zora-page-hidden) .bento-widget-proxy_map.is-in-view .zora-pm-arc-flow
 .zora-pm-ctrl-btn:active { transform: scale(0.92); }
 .zora-pm-ctrl-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .zora-pm-ctrl-btn.is-active { background: var(--accent-soft); border-color: rgba(var(--accent-rgb), 0.42); color: var(--accent); box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.14); }
-.zora-pm-tooltip { position: absolute; z-index: 10; min-width: 176px; max-width: 232px; padding: 9px 11px; border-radius: 14px; background: rgba(255, 255, 255, 0.96); border: 0; box-shadow: var(--overlay-shadow); pointer-events: none; font-size: var(--fs-xs); color: var(--ink-primary); }
+.zora-pm-tooltip { position: absolute; z-index: 10; min-width: 176px; max-width: 232px; padding: 9px 11px; border-radius: 14px; background: rgba(255, 255, 255, 0.97); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid var(--hairline-strong); box-shadow: var(--overlay-shadow); pointer-events: none; font-size: var(--fs-xs); color: var(--ink-primary); }
 .zora-pm-tt-head { font-size: var(--fs-base); font-weight: 600; color: var(--ink-primary); }
 .zora-pm-tt-sub { font-size: var(--fs-xs); color: var(--ink-muted); margin-bottom: 6px; }
 .zora-pm-tt-rows { display: flex; flex-direction: column; gap: 3px; }
@@ -2796,7 +2795,7 @@ html[data-zora-mode="dark"] .zora-pm-label, html[data-darkmode="true"] .zora-pm-
 html[data-zora-mode="dark"] .zora-pm-label.is-hub, html[data-darkmode="true"] .zora-pm-label.is-hub { fill: var(--accent-bright); }
 html[data-zora-mode="dark"] .zora-pm-hub-core, html[data-darkmode="true"] .zora-pm-hub-core, html[data-zora-mode="dark"] .zora-pm-node .zora-pm-dot, html[data-darkmode="true"] .zora-pm-node .zora-pm-dot { stroke: #131211; }
 html[data-zora-mode="dark"] .zora-pm-node.is-selected .zora-pm-dot, html[data-darkmode="true"] .zora-pm-node.is-selected .zora-pm-dot { stroke: #FFFFFF; }
-html[data-zora-mode="dark"] .zora-pm-tooltip, html[data-darkmode="true"] .zora-pm-tooltip { background: rgba(20, 22, 26, 0.96); border: 0; box-shadow: var(--overlay-shadow); }
+html[data-zora-mode="dark"] .zora-pm-tooltip, html[data-darkmode="true"] .zora-pm-tooltip { background: rgba(24, 24, 22, 0.96); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid rgba(244, 236, 222, 0.18); box-shadow: var(--overlay-shadow); }
 html[data-zora-mode="dark"] .zora-pm-box, html[data-darkmode="true"] .zora-pm-box { border-color: var(--accent-bright); background: rgba(var(--accent-rgb), 0.20); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14) inset; }
 html[data-zora-mode="dark"] .zora-pm-controls, html[data-darkmode="true"] .zora-pm-controls { background: var(--popover-bg); border: 1px solid var(--hairline); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.36), 0 6px 18px rgba(0, 0, 0, 0.42); }
 html[data-zora-mode="dark"] .zora-pm-zoom-badge, html[data-darkmode="true"] .zora-pm-zoom-badge { color: rgba(246, 243, 238, 0.84); }
@@ -3948,7 +3947,6 @@ html[data-zora-mode="dark"][data-zora-wallpaper="bing"] .zora-login-aurora, html
 .zora-ts-inspect-btn:active { transform: scale(0.96); transition-duration: 90ms; }
 .zora-ts-inspect-btn:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.72); outline-offset: 2px; }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-ts-inspect-btn { color: var(--accent-bright, #A8C8FF); background: rgba(104, 158, 255, 0.22); border-color: rgba(104, 158, 255, 0.52); }
-.zora-lc-click-hint, .zora-wp-click-hint { position: absolute; right: 8px; bottom: 4px; z-index: 2; font-size: 10px; line-height: 1.2; color: var(--ink-muted); opacity: 0.72; pointer-events: none; white-space: nowrap; }
 /* === Semantic traffic palette card & interface color mapping (Settings > Appearance) === */
 .zora-pal-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .zora-pal-card { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 10px 8px; border-radius: 14px; border: 1px solid var(--border-subtle); background: var(--surface-recessed); color: var(--ink-primary); cursor: pointer; transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out), transform 120ms var(--ease-spring); }
@@ -4094,3 +4092,8 @@ html[data-zora-mode="dark"][data-zora-wallpaper="bing"] .zora-login-aurora, html
 .zora-cp-preset:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.72); outline-offset: 2px; }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-cp-pop { background: rgba(34, 31, 27, 0.94); border-color: rgba(244, 236, 222, 0.16); }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-cp-hex { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.10); }
+
+/* Opaque high-contrast glass tooltips (Dark theme) */
+html[data-zora-mode="dark"] .zora-tooltip, html[data-darkmode="true"] .zora-tooltip { background: rgba(24, 24, 22, 0.96); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border-color: rgba(244, 236, 222, 0.18); color: var(--ink-primary); box-shadow: var(--overlay-shadow); }
+html[data-zora-mode="dark"] .cbi-tooltip, html[data-darkmode="true"] .cbi-tooltip,
+html[data-zora-mode="dark"] body > .cbi-tooltip, html[data-darkmode="true"] body > .cbi-tooltip { background: rgba(24, 24, 22, 0.96); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid rgba(244, 236, 222, 0.18); color: var(--ink-primary); box-shadow: var(--overlay-shadow); }

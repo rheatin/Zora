@@ -2118,7 +2118,7 @@ return baseclass.extend({
 				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="pan-right"' + (disPanR ? ' disabled' : '') + ' title="' + esc(en ? 'Pan later (50%)' : '向后平移 50%') + '" aria-label="' + esc(en ? 'Pan later' : '向后平移') + '">' + SVG_WP_RIGHT + '</button>' +
 				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="zoom-out"' + (disZoomOut ? ' disabled' : '') + ' title="' + esc(en ? 'Zoom out 2×' : '缩小 2×') + '" aria-label="' + esc(en ? 'Zoom out' : '缩小') + '">' + SVG_WP_MINUS + '</button>' +
 				'<button type="button" class="btn-ghost zora-wp-zb-btn" data-wp-zb="zoom-in"' + (disZoomIn ? ' disabled' : '') + ' title="' + esc(en ? 'Zoom in 2×' : '放大 2×') + '" aria-label="' + esc(en ? 'Zoom in' : '放大') + '">' + SVG_WP_PLUS + '</button>' +
-				'<button type="button" class="micro-pill is-xs is-live zora-wp-zb-live" data-wp-zb="live" title="' + esc(en ? 'Back to live 15m stream (or double-click chart)' : '返回 15 分钟实时监控（或双击图表）') + '"><span class="zora-wp-zb-dot" aria-hidden="true"></span><span>' + esc(en ? 'Live' : '实时') + '</span></button>' +
+				'<button type="button" class="micro-pill is-xs is-live zora-wp-zb-live" data-wp-zb="live" title="' + esc(en ? 'Back to live 15m stream (or double-click chart)' : '返回 15 分钟实时监控（或双击图表）') + '">' + esc(isLive ? (en ? 'Live' : '● 实时') : (en ? 'Back to Live' : '● 返回实时')) + '</button>' +
 			'</div>' +
 		'</div>';
 
@@ -2256,7 +2256,6 @@ return baseclass.extend({
 						'<line class="zora-wp-hover-line" id="zora-wp-hover-line" x1="0" y1="0" x2="0" y2="' + H + '" stroke="var(--ink-secondary)" stroke-width="1.2" stroke-dasharray="3 2" vector-effect="non-scaling-stroke"/>' +
 					'</svg>' + liveDotsHtml +
 					'<div class="zora-wp-brush" id="zora-wp-brush" hidden></div>' +
-					'<span class="zora-wp-click-hint" id="zora-wp-click-hint" aria-hidden="true">' + esc(en ? 'Click any point to inspect' : '点击任意时刻可透视') + '</span>' +
 					'<span class="zora-wp-hover-dot is-cn" id="zora-wp-dot-cn" style="left:0;top:0;" aria-hidden="true"></span>' +
 					'<span class="zora-wp-hover-dot is-dns" id="zora-wp-dot-dns" style="left:0;top:0;" aria-hidden="true"></span>' +
 					'<span class="zora-wp-hover-dot is-prx" id="zora-wp-dot-prx" style="left:0;top:0;" aria-hidden="true"></span>' +

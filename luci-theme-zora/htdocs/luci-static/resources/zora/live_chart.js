@@ -803,7 +803,7 @@ return baseclass.extend({
 						zbBtn('pan-right', en ? 'Pan later (50%)' : '向后平移 50%', SVG_CHEVRON_RIGHT) +
 						zbBtn('zoom-out', en ? 'Zoom out 2×' : '缩小 2×', SVG_MINUS) +
 						zbBtn('zoom-in', en ? 'Zoom in 2×' : '放大 2×', SVG_PLUS) +
-						'<button type="button" class="micro-pill is-xs is-live" data-lc-zb="live" title="' + (en ? 'Back to live 3m stream' : '一键返回 3 分钟实时波形') + '">' + (en ? 'Live' : '返回实时') + '</button>' +
+						'<button type="button" class="micro-pill is-xs is-live zora-wp-zb-live" data-lc-zb="live" title="' + (en ? 'Back to live 3m stream' : '一键返回 3 分钟实时波形') + '">' + esc(en ? 'Back to Live' : '● 返回实时') + '</button>' +
 					'</div>' +
 				'</div>' +
 				'<div class="zora-lc-plot">' +
@@ -843,7 +843,6 @@ return baseclass.extend({
 							'<span class="zora-lc-edge-dot is-up" id="zora-lc-edge-up" style="left:0;top:0;" aria-hidden="true"></span>' +
 							'<span class="zora-lc-hover-dot is-dn" id="zora-lc-hover-dot-dn" style="left:0;top:0;" aria-hidden="true"></span>' +
 							'<span class="zora-lc-hover-dot is-up" id="zora-lc-hover-dot-up" style="left:0;top:0;" aria-hidden="true"></span>' +
-							'<span class="zora-lc-click-hint" id="zora-lc-click-hint" aria-hidden="true">' + esc(en ? 'Click any point to inspect' : '点击任意时刻可透视') + '</span>' +
 						'</div>' +
 						'<div class="zora-lc-xaxis mono tabular" id="zora-lc-xaxis"></div>' +
 					'</div>' +
@@ -1196,7 +1195,7 @@ return baseclass.extend({
 		var setDis = function(act, dis) { var el = zoombar.querySelector('[data-lc-zb="' + act + '"]'); if (el) el.disabled = dis; };
 		setDis('pan-left', winStart <= bounds.minAllowed + 10); setDis('pan-right', winEnd >= bounds.now - 10);
 		setDis('zoom-out', winSec >= maxDur - 10); setDis('zoom-in', winSec <= MIN_ZOOM_SEC + 5);
-		setTextIf(zoombar.querySelector('[data-lc-zb="live"]'), en ? 'Live' : '返回实时');
+		setTextIf(zoombar.querySelector('[data-lc-zb="live"]'), en ? 'Back to Live' : '● 返回实时');
 	},
 
 	_renderDetailHtml: function(hoverIdx) {
