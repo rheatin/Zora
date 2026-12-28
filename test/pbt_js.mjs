@@ -2139,6 +2139,197 @@ check('P6.18 Overview row-level icon buttons: shared .zora-act-ico, flows/domain
 	assert.ok(widgetsSrc.includes("(en ? 'Queue Test' : '加入测速')") && widgetsSrc.includes("(en ? 'Unqueue' : '移出测速')") && widgetsSrc.includes("(en ? 'Keep Proxy' : '保持代理')"), 'AutoDirect row text buttons must remain');
 });
 
+check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/dark, validation, prepaint, repaint, gating', () => {
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const headerSrc = fs.readFileSync('luci-theme-zora/ucode/template/themes/zora/header.ut', 'utf8');
+	const sysauthSrc = fs.readFileSync('luci-theme-zora/ucode/template/themes/zora/sysauth.ut', 'utf8');
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const liveChartSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/live_chart.js'), 'utf8');
+	const paletteSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/palette.js'), 'utf8');
+	const rpcRust = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/rpc_write_config.rs'), 'utf8');
+
+	// 1) CSS preset blocks exist for light + dark-calibrated themes with distinct 4-channel values.
+	const presetExpect = {
+		contrast: {
+			light: ['#1D4ED8', '#6D28D9', '#D97706', '#E11D48'],
+			dark: ['#60A5FA', '#A78BFA', '#FBBF24', '#FB7185']
+		},
+		colorblind: {
+			light: ['#0072B2', '#009E73', '#E69F00', '#CC79A7'],
+			dark: ['#56B4E9', '#34D3A8', '#F6B843', '#E48FB8']
+		},
+		soft: {
+			light: ['#5B6B8C', '#6E8F7E', '#B3986A', '#B07F84'],
+			dark: ['#9FB0C8', '#A8C4B4', '#D6C29A', '#D4A7AB']
+		}
+	};
+	// Default palette values still live on :root and dark root.
+	assert.ok(/--direct-down:\s*#2563D8/.test(css) && /--proxy-down:\s*#0D9488/.test(css) && /--direct-up:\s*#C46A15/.test(css) && /--proxy-up:\s*#C85A78/.test(css), 'default light traffic colors must remain Blue/Teal/Amber/Rose');
+	assert.ok(/--direct-down:\s*#6496FF/.test(css) && /--proxy-down:\s*#2DD4BF/.test(css) && /--direct-up:\s*#F0A658/.test(css) && /--proxy-up:\s*#F28CA6/.test(css), 'default dark traffic colors must remain calibrated');
+	const vars = ['--direct-down', '--proxy-down', '--direct-up', '--proxy-up'];
+	for (const [id, exp] of Object.entries(presetExpect)) {
+		const lightRe = new RegExp(`html\\[data-zora-palette="${id}"\\]\\s*\\{([^}]*)\\}`);
+		const darkRe = new RegExp(`html\\[data-zora-mode="dark"\\]\\[data-zora-palette="${id}"\\][^{]*\\{([^}]*)\\}`);
+		const lm = css.match(lightRe), dm = css.match(darkRe);
+		assert.ok(lm, `missing light palette block for ${id}`);
+		assert.ok(dm, `missing dark-calibrated palette block for ${id}`);
+		vars.forEach((v, i) => {
+			assert.ok(new RegExp(`${v}:\\s*${exp.light[i]}`).test(lm[1]), `${id} light ${v} mismatch`);
+			assert.ok(new RegExp(`${v}:\\s*${exp.dark[i]}`).test(dm[1]), `${id} dark ${v} mismatch`);
+		});
+	}
+	assert.ok(!/html\[data-zora-palette="default"\]\s*\{/.test(css) || /html\[data-zora-palette="default"\]\s*\{[^}]*--direct-down:\s*#2563D8/.test(css), 'default palette should rely on :root values without conflicting overrides');
+
+	// 2) Palette module validation + deterministic interface coloring.
+	const sb = createLuciSandbox();
+	const pal = sb.load('zora.palette');
+	assert.equal(Array.isArray(pal.PRESETS) && pal.PRESETS.length, 4, 'expected 4 preset cards');
+	assert.equal(pal.ALL_PALETTES.length, 5, 'expected 4 presets + custom');
+	for (const [id, exp] of Object.entries(presetExpect)) {
+		assert.equal(JSON.stringify(pal.presetSwatches(id, false)), JSON.stringify(exp.light), `palette metadata light mismatch ${id}`);
+		assert.equal(JSON.stringify(pal.presetSwatches(id, true)), JSON.stringify(exp.dark), `palette metadata dark mismatch ${id}`);
+	}
+	assert.equal(pal.normalizePalette('CONTRAST'), 'contrast');
+	assert.equal(pal.normalizePalette('nope'), 'default');
+	assert.equal(pal.normalizePalette('custom'), 'custom');
+	for (const ok of ['#112233', '#AABBCC', '#ddeeff']) assert.equal(pal.isHexColor(ok), true, `hex should validate: ${ok}`);
+	for (const bad of ['112233', '#12345', '#1234567', '#GGGGGG', 'rgb(0,0,0)', '#11223344', null, 123]) assert.equal(pal.isHexColor(bad), false, `hex must reject: ${bad}`);
+	const validCustom = { direct_down: '#112233', proxy_down: '#445566', direct_up: '#AABBCC', proxy_up: '#ddeeff' };
+	assert.equal(JSON.stringify(pal.normalizeCustomPalette(validCustom)), JSON.stringify(validCustom));
+	assert.equal(pal.normalizeCustomPalette({ direct_down: '#112233', proxy_down: '#445566', direct_up: '#AABBCC' }), null, 'missing channel must reject');
+	assert.equal(pal.normalizeCustomPalette({ ...validCustom, extra: '#000000' }), null, 'extra channel must reject');
+	assert.equal(pal.normalizeCustomPalette({ ...validCustom, direct_up: '#12345' }), null, 'invalid hex channel must reject');
+	assert.equal(pal.normalizeCustomPalette(JSON.stringify(validCustom)).proxy_up, '#ddeeff');
+	assert.equal(pal.normalizeCustomPalette('not json'), null);
+	// Interface normalization bounds + validation.
+	const ifaceMap = { 'pppoe-wan': '#112233', wan2: '#445566', 'br-lan.10': '#AABBCC', wg0: '#ddeeff' };
+	assert.equal(JSON.stringify(pal.normalizeIfaceColors(ifaceMap)), JSON.stringify(ifaceMap));
+	assert.equal(pal.normalizeIfaceColors({ 'bad iface': '#112233' }), null);
+	assert.equal(pal.normalizeIfaceColors({ 'wan0': '#12345' }), null);
+	assert.equal(pal.normalizeIfaceColors('{bad json'), null);
+	const tooMany = {};
+	for (let i = 0; i < 33; i++) tooMany['iface' + i] = '#112233';
+	assert.equal(pal.normalizeIfaceColors(tooMany), null, 'more than 32 iface colors must reject');
+	// Single WAN + single LAN must hide the section.
+	const single = pal.classifyInterfaces({ gateway: { wan_dev: 'wan', lan_dev: 'br-lan', lan_devs: ['br-lan'] } });
+	assert.equal(JSON.stringify(single.wans), JSON.stringify(['wan']));
+	assert.equal(pal.shouldShowIfaceColors(single.wans, single.lans), false, 'single WAN/LAN must hide iface colors');
+	assert.equal(pal.shouldShowIfaceColors({ wans: ['wan'], lans: ['br-lan'] }), false);
+	// Multi-WAN + multi-LAN/VLAN (one virtual VLAN beyond primary LAN) must show.
+	const multi = pal.classifyInterfaces({ interfaces: ['pppoe-wan', 'wan2', 'eth1', 'br-lan', 'br-lan.10', 'wg0'] });
+	assert.equal(JSON.stringify(multi.wans), JSON.stringify(['pppoe-wan', 'wan2']), 'multi-WAN interfaces must classify + sort');
+	assert.ok(multi.vlans.includes('br-lan.10'), 'VLAN interface must be classified');
+	assert.ok(multi.lans.length > 1, 'multi-LAN/VLAN must produce >1 lans');
+	assert.equal(pal.shouldShowIfaceColors(multi.wans, multi.lans), true, 'multi-WAN must show section');
+	assert.equal(pal.shouldShowIfaceColors(multi), true, 'group object overload must show section');
+	const vlanOnly = pal.classifyInterfaces({ gateway: { wan_dev: 'wan', lan_dev: 'br-lan', lan_devs: ['br-lan', 'br-lan.10'] } });
+	assert.equal(pal.shouldShowIfaceColors(vlanOnly), true, 'main LAN + VLAN must show section');
+	// Deterministic colors by sorted interface list; independent of input order; overrides honored.
+	const multi2 = pal.classifyInterfaces({ interfaces: ['wg0', 'br-lan.10', 'wan2', 'eth1', 'br-lan', 'pppoe-wan'] });
+	const colors1 = Array.from(multi.all).map((n) => pal.ifaceColor(n, multi.all));
+	const colors2 = Array.from(multi2.all).map((n) => pal.ifaceColor(n, multi2.all));
+	assert.equal(JSON.stringify(colors1), JSON.stringify(colors2), 'interface colors must be deterministic regardless of input order');
+	assert.equal(new Set(colors1).size, colors1.length, 'first multi-interface colors should be distinct');
+	assert.equal(pal.ifaceColor('pppoe-wan', multi.all, { 'pppoe-wan': '#112233' }), '#112233', 'user override must win');
+	assert.equal(pal.ifaceColor('pppoe-wan', multi.all, { 'pppoe-wan': 'bad' }), colors1[multi.all.indexOf('pppoe-wan')], 'invalid override must fall back to deterministic color');
+	const cmap = pal.ifaceColorMap(multi.all, { wan2: '#ABCDEF' });
+	assert.equal(cmap.wan2, '#ABCDEF');
+
+	// 3) Zero-flash pre-paint in header.ut AND sysauth.ut.
+	for (const [name, src] of [['header.ut', headerSrc], ['sysauth.ut', sysauthSrc]]) {
+		assert.ok(src.includes('zora_palette'), `${name} must read zora_palette`);
+		assert.ok(src.includes('zora_palette_custom'), `${name} must read zora_palette_custom`);
+		assert.ok(src.includes('data-zora-palette'), `${name} must set data-zora-palette`);
+		assert.ok(src.includes('data-zora-accent'), `${name} must set data-zora-accent`);
+		assert.ok(src.includes("setProperty('--direct-down'") && src.includes("setProperty('--proxy-up'"), `${name} must apply custom vars pre-paint`);
+		assert.ok(src.includes('isHex') || src.includes('isPalHex'), `${name} must validate custom hex pre-paint`);
+	}
+	assert.ok(headerSrc.includes('data-zora-palette="default"') && headerSrc.includes('data-zora-accent="default"'), 'header html root must seed default palette attrs');
+	// Verify the prepaint script is inside <head> before cascade.css link (no FOUC).
+	const headEnd = headerSrc.indexOf('</head>');
+	const palPrepaintIdx = headerSrc.indexOf("setProperty('--direct-down'");
+	const cssLinkIdx = headerSrc.indexOf('rel="stylesheet" href="{{ media }}/cascade.css');
+	assert.ok(palPrepaintIdx > 0 && cssLinkIdx > palPrepaintIdx && palPrepaintIdx < headEnd, 'palette pre-paint must run before cascade.css in header');
+
+	// 4) Persistence wiring in rpc.js + live repaint listener.
+	for (const needle of ['PALETTE_STORAGE_KEY', 'PALETTE_CUSTOM_STORAGE_KEY', 'IFACE_COLORS_STORAGE_KEY', 'getPalette', 'setPalette', 'getPaletteCustom', 'setPaletteCustom', 'getIfaceColors', 'setIfaceColors', 'applyPalette', "'zora:palette-changed'", 'syncRemotePrefs({ palette: p })', 'syncRemotePrefs({ palette_custom: c })', 'syncRemotePrefs({ iface_colors: c })']) {
+		assert.ok(rpcSrc.includes(needle), `rpc.js missing palette wiring: ${needle}`);
+	}
+	assert.ok(rpcSrc.includes('hydrateRemotePrefs') && rpcSrc.includes('p.palette_custom') && rpcSrc.includes('p.iface_colors'), 'hydrateRemotePrefs must sync palette prefs');
+	assert.ok(liveChartSrc.includes("'zora:palette-changed'") && liveChartSrc.includes('_onPaletteChanged') && liveChartSrc.includes("removeEventListener('zora:palette-changed'"), 'live_chart must repaint on palette change and cleanup listener');
+	// Runtime behavior of rpc palette helpers in sandbox.
+	const zrpc = sb.load('zora.rpc');
+	assert.equal(typeof zrpc.setPalette, 'function');
+	assert.equal(typeof zrpc.setPaletteCustom, 'function');
+	assert.equal(zrpc.getPalette(), 'default');
+	assert.equal(zrpc.setPalette('contrast', true), 'contrast');
+	assert.equal(sb.storageMap.get('zora_palette'), 'contrast');
+	assert.equal(sb.ctx.document.documentElement.getAttribute('data-zora-palette'), 'contrast');
+	assert.equal(sb.ctx.document.documentElement.getAttribute('data-zora-accent'), 'contrast');
+	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--direct-down'), '');
+	assert.equal(zrpc.setPaletteCustom(validCustom, true).direct_up, '#AABBCC');
+	assert.equal(JSON.parse(sb.storageMap.get('zora_palette_custom')).direct_down, '#112233');
+	assert.equal(zrpc.setPalette('custom', true), 'custom');
+	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--direct-down'), '#112233');
+	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--proxy-up'), '#ddeeff');
+	// Switching back to a preset clears inline custom CSS properties.
+	assert.equal(zrpc.setPalette('soft', true), 'soft');
+	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--direct-down'), '');
+	assert.equal(sb.ctx.document.documentElement.style.getPropertyValue('--proxy-up'), '');
+	assert.equal(sb.ctx.document.documentElement.getAttribute('data-zora-palette'), 'soft');
+	// Invalid custom payload does not overwrite stored custom.
+	assert.equal(zrpc.setPaletteCustom({ ...validCustom, direct_up: 'red' }, true), null);
+	assert.equal(JSON.parse(sb.storageMap.get('zora_palette_custom')).direct_up, '#AABBCC');
+	assert.equal(JSON.stringify(zrpc.setIfaceColors(ifaceMap, true)), JSON.stringify(ifaceMap));
+	assert.equal(JSON.stringify(JSON.parse(sb.storageMap.get('zora_iface_colors'))), JSON.stringify(ifaceMap));
+	assert.equal(JSON.stringify(zrpc.getIfaceColors()), JSON.stringify(ifaceMap));
+	// Expanding to custom with no stored custom falls back to default safely.
+	sb.storageMap.delete('zora_palette_custom');
+	assert.equal(zrpc.setPalette('custom', true), 'default');
+	// Note: load() returns baseclass-derived object; ensure clear reset removes storage.
+	assert.equal(JSON.stringify(zrpc.setIfaceColors(null, true)), '{}');
+	assert.equal(sb.storageMap.has('zora_iface_colors'), false);
+	// Palette change dispatches the window event.
+	const origDispatch = sb.ctx.dispatchEvent;
+	let seenEvt = null;
+	sb.ctx.dispatchEvent = (ev) => { seenEvt = ev; return true; };
+	zrpc.setPalette('contrast', true);
+	assert.ok(seenEvt && seenEvt.type === 'zora:palette-changed' && seenEvt.detail.palette === 'contrast', 'setPalette must dispatch zora:palette-changed');
+	sb.ctx.dispatchEvent = origDispatch;
+
+	// 5) Settings card: 4 preset cards + swatches, expandable custom 4 channels, reset, conditional iface section.
+	for (const needle of [
+		"secCard(L('流量语义配色', 'Traffic Colors')",
+		'data-set-palette=',
+		'zora-pal-swatches', 'zora-pal-dot',
+		'zpalette.PRESETS.map',
+		'zpalette.presetSwatches',
+		"L('自定义 4 通道', 'Custom 4 Channels')",
+		'type="color"',
+		'data-pal-custom=',
+		'id="zora-pal-reset"',
+		"L('恢复默认', 'Reset')",
+		'id="zora-pal-iface-sec"',
+		'id="zora-pal-iface-list"',
+		'zpalette.shouldShowIfaceColors',
+		'zpalette.classifyInterfaces',
+		'zrpc.callSysHealth()',
+		'sec.hidden = !show',
+		'zrpc.setPaletteCustom(', 'zrpc.setPalette(', 'zrpc.setIfaceColors(',
+		'zrpc.applyPalette('
+	]) assert.ok(settingsSrc.includes(needle), `settings.js missing palette UI hook: ${needle}`);
+	assert.ok(settingsSrc.includes("L('直连↓', 'Direct↓')") && settingsSrc.includes("L('代理↓', 'Proxy↓')") && settingsSrc.includes("L('直连↑', 'Direct↑')") && settingsSrc.includes("L('代理↑', 'Proxy↑')"), '4-channel swatch labels missing');
+	assert.ok(settingsSrc.includes("L('多 WAN / 多 LAN / VLAN 区分色', 'Multi-WAN / Multi-LAN / VLAN Colors')"), 'conditional iface section label missing');
+	assert.ok(/\.zora-pal-card\.is-active\s*\{/.test(css) && /\.zora-pal-color-inp\s*\{/.test(css) && /\.zora-pal-iface-sec\[hidden\]\s*\{[^}]*display:\s*none/.test(css), 'palette card CSS missing active ring/custom inputs/iface hidden rule');
+
+	// 6) Rust PREF_KEYS + strict validators + tests.
+	assert.ok(rpcRust.includes('"palette",') && rpcRust.includes('"palette_custom",') && rpcRust.includes('"iface_colors",'), 'PREF_KEYS must export palette keys');
+	assert.ok(rpcRust.includes('const PREF_KEYS: [&str; 16]'), 'PREF_KEYS length must be 16');
+	assert.ok(rpcRust.includes('fn is_hex_rgb(s: &str) -> bool') && rpcRust.includes('obj.len() > 32') && rpcRust.includes('"invalid palette_custom"') && rpcRust.includes('"invalid iface_colors"'), 'Rust validation for palette_custom/iface_colors missing');
+	assert.ok(rpcRust.includes('test_prefsset_palette_custom_and_iface_colors_validation'), 'Rust palette validation test missing');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

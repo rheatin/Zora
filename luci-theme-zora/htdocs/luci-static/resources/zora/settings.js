@@ -8,6 +8,7 @@
 'require zora.rpc as zrpc';
 'require zora.ui_controls as zui';
 'require zora.widgets as zwidgets';
+'require zora.palette as zpalette';
 
 var esc = dom.esc, pad2 = dom.pad2, asArr = dom.asArr, copyText = dom.copyText;
 var triggerTransientAnim = dom.triggerTransientAnim;
@@ -690,6 +691,7 @@ return baseclass.extend({
 			window.addEventListener('zora:poll-changed', onPollChanged);
 			window.addEventListener('zora:slow-poll-changed', syncApp);
 			window.addEventListener('zora:wallpaper-changed', syncApp);
+			window.addEventListener('zora:palette-changed', syncApp);
 			window.addEventListener('zora:settings-anchor', function(ev) {
 				var d = ev && ev.detail;
 				if (d && d.id) window._zoraSettingsAnchor = d;
@@ -1017,6 +1019,19 @@ return baseclass.extend({
 		this.bodyEl.querySelectorAll('[data-set-history-poll]').forEach(function(b) { b.classList.toggle('is-active', Number(b.getAttribute('data-set-history-poll')) === curHistPoll); });
 		this.bodyEl.querySelectorAll('[data-set-site-probe]').forEach(function(b) { b.classList.toggle('is-active', Number(b.getAttribute('data-set-site-probe')) === curSiteProbe); });
 		this.bodyEl.querySelectorAll('[data-set-evlog-poll]').forEach(function(b) { b.classList.toggle('is-active', Number(b.getAttribute('data-set-evlog-poll')) === curEvlogPoll); });
+		var rootEl = document.documentElement;
+		var isDark = !!(rootEl && (rootEl.getAttribute('data-zora-mode') === 'dark' || rootEl.getAttribute('data-darkmode') === 'true'));
+		var curPal = (typeof zrpc.getPalette === 'function') ? zrpc.getPalette() : 'default';
+		this.bodyEl.querySelectorAll('[data-set-palette]').forEach(function(btn) {
+			var id = btn.getAttribute('data-set-palette');
+			var on = id === curPal;
+			btn.classList.toggle('is-active', on);
+			btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+			var sw = zpalette.presetSwatches(id, isDark);
+			btn.querySelectorAll('.zora-pal-dot').forEach(function(dot, i) { if (sw[i]) dot.style.background = sw[i]; });
+		});
+		var palPanel = this.byId('zora-pal-custom-panel');
+		if (palPanel) palPanel.classList.toggle('is-active', curPal === 'custom');
 	},
 
 	renderAppearance: function() {
@@ -1037,6 +1052,52 @@ return baseclass.extend({
 		var curWp = (typeof zrpc.getWallpaperMode === 'function') ? zrpc.getWallpaperMode() : (document.documentElement.getAttribute('data-zora-wallpaper') || 'solid');
 		var wpCaption = this.formatWallpaperMeta(this.wallpaperMeta);
 		var customWpUrl = typeof zrpc.getCustomWallpaperUrl === 'function' ? zrpc.getCustomWallpaperUrl() : '';
+		var isDarkTheme = (function() {
+			var rootEl = document.documentElement;
+			return !!(rootEl && (rootEl.getAttribute('data-zora-mode') === 'dark' || rootEl.getAttribute('data-darkmode') === 'true'));
+		})();
+		var curPalette = (typeof zrpc.getPalette === 'function') ? zrpc.getPalette() : 'default';
+		var curPaletteCustom = (typeof zrpc.getPaletteCustom === 'function') ? zrpc.getPaletteCustom() : null;
+		var palDefaultSw = zpalette.presetSwatches('default', isDarkTheme);
+		var customPalVals = curPaletteCustom || {
+			direct_down: zpalette.presetSwatches(curPalette === 'custom' ? 'default' : curPalette, isDarkTheme)[0] || palDefaultSw[0],
+			proxy_down: zpalette.presetSwatches(curPalette === 'custom' ? 'default' : curPalette, isDarkTheme)[1] || palDefaultSw[1],
+			direct_up: zpalette.presetSwatches(curPalette === 'custom' ? 'default' : curPalette, isDarkTheme)[2] || palDefaultSw[2],
+			proxy_up: zpalette.presetSwatches(curPalette === 'custom' ? 'default' : curPalette, isDarkTheme)[3] || palDefaultSw[3]
+		};
+		var palCustomDefs = [
+			{ k: 'direct_down', l: L('直连↓', 'Direct↓') },
+			{ k: 'proxy_down', l: L('代理↓', 'Proxy↓') },
+			{ k: 'direct_up', l: L('直连↑', 'Direct↑') },
+			{ k: 'proxy_up', l: L('代理↑', 'Proxy↑') }
+		];
+		var paletteCardsHtml = zpalette.PRESETS.map(function(p) {
+			var sw = zpalette.presetSwatches(p.id, isDarkTheme);
+			var active = curPalette === p.id;
+			return '<button type="button" class="zora-pal-card' + (active ? ' is-active' : '') + '" data-set-palette="' + esc(p.id) + '" aria-pressed="' + (active ? 'true' : 'false') + '">' +
+				'<span class="zora-pal-swatches" aria-hidden="true">' + sw.map(function(c) { return '<span class="zora-pal-dot" style="background:' + esc(c) + '"></span>'; }).join('') + '</span>' +
+				'<span class="zora-pal-name">' + esc(L(p.zh, p.en)) + '</span></button>';
+		}).join('');
+		var paletteBody =
+			'<div class="zora-pal-grid" id="zora-pal-grid">' + paletteCardsHtml + '</div>' +
+			'<div class="zora-field-hint">' + esc(L('语义配色同步作用于实时曲线、客户端与应用的 4 通道分向、延迟与域名卡片。', 'Semantic colors apply to the Real-Time chart, 4-way client/app splits, latency and domain cards.')) + '</div>' +
+			'<details class="zora-pal-custom-panel' + (curPalette === 'custom' ? ' is-active' : '') + '" id="zora-pal-custom-panel"' + (curPalette === 'custom' ? ' open' : '') + '>' +
+				'<summary class="zora-pal-custom-sum">' + esc(L('自定义 4 通道', 'Custom 4 Channels')) + '</summary>' +
+				'<div class="zora-pal-custom-grid">' +
+					palCustomDefs.map(function(d) {
+						return '<label class="zora-pal-custom-field"><span>' + esc(d.l) + '</span>' +
+							'<input type="color" class="zora-pal-color-inp" data-pal-custom="' + esc(d.k) + '" value="' + esc(String(customPalVals[d.k] || '#000000').toLowerCase()) + '" aria-label="' + esc(d.l) + '"></label>';
+					}).join('') +
+				'</div>' +
+				'<div class="zora-pal-custom-foot">' +
+					'<button type="button" class="btn-ghost is-sm" id="zora-pal-reset">' + esc(L('恢复默认', 'Reset')) + '</button>' +
+				'</div>' +
+			'</details>' +
+			'<div class="zora-pal-iface-sec" id="zora-pal-iface-sec" hidden>' +
+				'<div class="zora-field-label">' + esc(L('多 WAN / 多 LAN / VLAN 区分色', 'Multi-WAN / Multi-LAN / VLAN Colors')) + '</div>' +
+				'<div class="zora-field-hint">' + esc(L('仅检测到多个 WAN 或 LAN/VLAN 接口时显示；点击色块可自定义各接口的区分颜色。', 'Shown only when multiple WAN or LAN/VLAN interfaces are detected. Click a swatch to customize each interface color.')) + '</div>' +
+				'<div class="zora-pal-iface-list" id="zora-pal-iface-list"></div>' +
+			'</div>';
 
 		var appBody =
 			'<div><div class="zora-field-label">' + esc(L('主题模式', 'Theme Mode')) + '</div><div class="seg-control">' +
@@ -1092,6 +1153,7 @@ return baseclass.extend({
 
 		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' +
 			secCard(L('外观与语言', 'Appearance'), L('界面主题、全局背景壁纸、显示语言与数据轮询频率', 'Theme mode, background wallpaper, display language, and polling interval'), appBody) +
+			secCard(L('流量语义配色', 'Traffic Colors'), L('自定义 4 通道语义色与多 WAN / 多 LAN / VLAN 接口区分色', 'Customize 4-way semantic colors and multi-WAN / multi-LAN / VLAN interface colors'), paletteBody, { id: 'zora-pal-card' }) +
 			secCard(L('布局与回退', 'Layout'), '', layoutBody) +
 		'</div>';
 
@@ -1327,6 +1389,111 @@ return baseclass.extend({
 				.then(function() { return uci.apply(); }).then(function() { window.location.reload(); })
 				.catch(function(err) { escBtn.disabled = false; toast(L('切换失败: ', 'Switch failed: ') + (err && err.message ? err.message : ''), 'danger'); });
 		});
+
+		/* Traffic semantic palette card + conditional multi-WAN / LAN / VLAN colors */
+		var palCard = this.bodyEl.querySelector('#zora-pal-card');
+		var syncPalActive = function(palId) {
+			if (!self.bodyEl) return;
+			self.bodyEl.querySelectorAll('[data-set-palette]').forEach(function(btn) {
+				var on = btn.getAttribute('data-set-palette') === palId;
+				btn.classList.toggle('is-active', on);
+				btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+			});
+			var det = self.bodyEl.querySelector('#zora-pal-custom-panel');
+			if (det) {
+				det.classList.toggle('is-active', palId === 'custom');
+				if (palId === 'custom') det.setAttribute('open', '');
+			}
+		};
+		var readPaletteInputs = function() {
+			var out = {};
+			zpalette.CUSTOM_KEYS.forEach(function(k) {
+				var inp = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
+				out[k] = inp ? inp.value : '';
+			});
+			return out;
+		};
+		var writePaletteInputs = function(vals) {
+			if (!vals) return;
+			zpalette.CUSTOM_KEYS.forEach(function(k) {
+				var inp = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
+				if (inp && zpalette.isHexColor(vals[k])) inp.value = String(vals[k]).toLowerCase();
+			});
+		};
+		this.bodyEl.querySelectorAll('[data-set-palette]').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				var id = btn.getAttribute('data-set-palette');
+				if (typeof zrpc.setPalette === 'function') zrpc.setPalette(id, false);
+				syncPalActive(id);
+				toast(L('已切换流量语义配色', 'Traffic color palette applied'), 'ok');
+			});
+		});
+		this.bodyEl.querySelectorAll('[data-pal-custom]').forEach(function(inp) {
+			var onPaletteInput = function(persist) {
+				var vals = readPaletteInputs();
+				var norm = zpalette.normalizeCustomPalette(vals);
+				if (!norm) return;
+				if (persist) {
+					if (typeof zrpc.setPaletteCustom === 'function') zrpc.setPaletteCustom(norm, false);
+					if (typeof zrpc.setPalette === 'function') zrpc.setPalette('custom', false);
+				} else if (typeof zrpc.applyPalette === 'function') {
+					zrpc.applyPalette('custom', norm, false);
+				}
+				syncPalActive('custom');
+			};
+			inp.addEventListener('input', function() { onPaletteInput(false); });
+			inp.addEventListener('change', function() { onPaletteInput(true); });
+		});
+		var palResetBtn = this.bodyEl.querySelector('#zora-pal-reset');
+		if (palResetBtn) palResetBtn.addEventListener('click', function() {
+			if (typeof zrpc.setPaletteCustom === 'function') zrpc.setPaletteCustom(null, false);
+			if (typeof zrpc.setPalette === 'function') zrpc.setPalette('default', false);
+			var defSw = zpalette.presetSwatches('default', isDarkTheme);
+			writePaletteInputs({ direct_down: defSw[0], proxy_down: defSw[1], direct_up: defSw[2], proxy_up: defSw[3] });
+			syncPalActive('default');
+			toast(L('已恢复默认流量配色', 'Default traffic colors restored'), 'ok');
+		});
+		var paintIfaceColors = function(groups) {
+			if (self.section !== 'appearance' || !self.bodyEl) return;
+			var sec = self.bodyEl.querySelector('#zora-pal-iface-sec');
+			var list = self.bodyEl.querySelector('#zora-pal-iface-list');
+			if (!sec || !list) return;
+			var show = zpalette.shouldShowIfaceColors(groups && groups.wans, groups && groups.lans);
+			sec.hidden = !show;
+			if (!show) { list.innerHTML = ''; return; }
+			var all = (groups && groups.all) || [];
+			var overrides = (typeof zrpc.getIfaceColors === 'function') ? zrpc.getIfaceColors() : {};
+			list.innerHTML = all.map(function(name) {
+				var color = zpalette.ifaceColor(name, all, overrides);
+				var role = (groups.wans || []).indexOf(name) !== -1 ? 'WAN' : ((groups.vlans || []).indexOf(name) !== -1 ? 'VLAN' : 'LAN');
+				return '<label class="zora-pal-iface-row">' +
+					'<span class="zora-pal-iface-name mono">' + esc(name) + '</span>' +
+					'<span class="zora-pal-iface-role">' + esc(role) + '</span>' +
+					'<input type="color" class="zora-pal-iface-color" data-iface-color="' + esc(name) + '" value="' + esc(color.toLowerCase()) + '" aria-label="' + esc(L('接口区分色 ', 'Interface color ') + name) + '">' +
+				'</label>';
+			}).join('');
+			list.querySelectorAll('[data-iface-color]').forEach(function(inp) {
+				var onIface = function() {
+					var map = {};
+					list.querySelectorAll('[data-iface-color]').forEach(function(x) {
+						map[x.getAttribute('data-iface-color')] = x.value;
+					});
+					if (typeof zrpc.setIfaceColors === 'function') zrpc.setIfaceColors(map, false);
+				};
+				inp.addEventListener('input', onIface);
+				inp.addEventListener('change', onIface);
+			});
+		};
+		if (palCard) {
+			if (typeof zrpc.callSysHealth === 'function') {
+				safeCall(zrpc.callSysHealth()).then(function(health) {
+					if (self.section !== 'appearance' || !self.bodyEl) return;
+					paintIfaceColors(zpalette.classifyInterfaces(health || {}));
+				}).catch(function() {});
+			} else {
+				paintIfaceColors(zpalette.classifyInterfaces({}));
+			}
+		}
 		this._consumePendingAnchor();
 	},
 
