@@ -1157,11 +1157,6 @@ return baseclass.extend({
 				if (!zpalette.isHexColor(hex)) hex = '#000000';
 				return '<span class="zora-pal-live-seg" data-pal-live="' + esc(k) + '" style="background:' + esc(hex.toUpperCase()) + ';"></span>';
 			}).join('') + '</div>';
-		var paletteQuickHtml = '<div class="zora-pal-quick-wrap"><div class="zora-pal-quick-hint">' + esc(L('快速取色（作用于当前选中通道）', 'Quick picks (applies to active channel)')) + '</div><div class="zora-pal-quick-row" id="zora-pal-quick-row">' +
-			palQuickColors.map(function(q) {
-				var lbl = L(q.zh, q.en);
-				return '<button type="button" class="zora-pal-quick-dot" data-pal-quick="' + esc(q.hex) + '" style="background:' + esc(q.hex) + ';" title="' + esc(lbl) + '" aria-label="' + esc(lbl) + '"></button>';
-			}).join('') + '</div></div>';
 		var paletteBody =
 			'<div class="zora-pal-grid" id="zora-pal-grid">' + paletteCardsHtml + '</div>' +
 			'<div class="zora-field-hint">' + esc(L('语义配色同步作用于实时曲线、客户端与应用的 4 通道分向、延迟与域名卡片。', 'Semantic colors apply to the Real-Time chart, 4-way client/app splits, latency and domain cards.')) + '</div>' +
@@ -1180,7 +1175,6 @@ return baseclass.extend({
 							'</div></div>';
 					}).join('') +
 				'</div>' +
-				paletteQuickHtml +
 				'<div class="zora-pal-custom-foot">' +
 					'<button type="button" class="btn-ghost is-sm" id="zora-pal-reset">' + esc(L('恢复默认', 'Reset')) + '</button>' +
 				'</div>' +
@@ -1796,19 +1790,6 @@ return baseclass.extend({
 				} else if (hexInp.value !== raw.toUpperCase()) {
 					hexInp.value = raw.toUpperCase();
 				}
-			});
-		});
-		this.bodyEl.querySelectorAll('[data-pal-quick]').forEach(function(dot) {
-			dot.addEventListener('click', function() {
-				var hex = dot.getAttribute('data-pal-quick');
-				if (!zpalette.isHexColor(hex)) return;
-				palCustomState[activePalField] = hex.toLowerCase();
-				var b = self.bodyEl.querySelector('[data-pal-custom="' + activePalField + '"]');
-				if (b) b.setAttribute('data-pal-value', hex.toLowerCase());
-				var hexInp = self.bodyEl.querySelector('[data-pal-hex="' + activePalField + '"]');
-				if (hexInp) { hexInp.value = hex.toUpperCase(); hexInp.removeAttribute('aria-invalid'); }
-				onPaletteInput(true);
-				setActivePalField(activePalField);
 			});
 		});
 		var palResetBtn = this.bodyEl.querySelector('#zora-pal-reset');
