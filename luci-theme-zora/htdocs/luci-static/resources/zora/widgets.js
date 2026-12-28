@@ -3345,7 +3345,7 @@ return baseclass.extend({
 					return '<span class="zora-dr-bar' + (c > 0 ? ' is-hit' : '') + '" title="' + esc(fmtBucketTime(b.ts) + ' · ' + c + (en ? ' hits' : ' 次拦截')) + '" style="height:' + (c > 0 ? Math.max(12, Math.round((c / maxBar) * 100)) : 5) + '%;"></span>';
 				}).join('') + '</div>' + axisHtml + '</div>') : '';
 				var metaHtml = '<div class="zora-dr-meta tabular"><span class="zora-dr-meta-left">' +
-					(self2.dnsFrozen ? '<span class="zora-status-dot" style="background:var(--warn);"></span>' : '<span class="zora-status-dot is-pulse" style="background:var(--ok);"></span>') +
+					(self2.dnsFrozen ? '<span class="zora-status-dot" style="background:var(--warn);"></span>' : '<span class="zora-status-dot" style="background:var(--ok);"></span>') +
 					'<span>' + esc(en ? (Number(d.hit_count || hits.length) + ' hits · ' + (self2.dnsFrozen ? 'paused' : 'live 3s') + ' · saved ' + retDays + 'd') : ('命中 ' + Number(d.hit_count || hits.length) + ' 次 · ' + (self2.dnsFrozen ? '已暂停' : '实时 3s') + ' · 持久化 ' + retDays + ' 天')) + '</span></span>' +
 					/* space #5: suffix explanation moved to a compact tooltip icon */
 					'<span class="zora-dr-meta-hint" title="' + esc(en ? '* suffix rule: wildcard match for subdomains' : '* 泛子域规则：匹配该域名的子域名') + '" aria-label="' + esc(en ? 'suffix rule explanation' : '泛子域规则说明') + '">*</span></div>';
@@ -3408,6 +3408,31 @@ return baseclass.extend({
 			self.data.groups_curfew = { groups: (res[0] && res[0].groups) || [], ports: (res[1] && res[1].rules) || [], presets: (res[2] && res[2].presets) || [], schedules: schedRules };
 			self.updateGroupsCurfew();
 		});
+	},
+
+	runGroupCurfew: function(btn, gid, minsStr) {
+		var self = this, en = zi18n.isEn();
+		var groups = (this.data.groups_curfew && Array.isArray(this.data.groups_curfew.groups)) ? this.data.groups_curfew.groups : [];
+		var grp = groups.find(function(x) { return String(x.id) === String(gid); }) || {};
+		var grpName = stripEmoji(grp.name) || grp.name || L('当前分组', 'this group');
+		var devCnt = Array.isArray(grp.macs) ? grp.macs.length : 0;
+		var runCurfew = function() {
+			if (btn) btn.disabled = true;
+			zrpc.callCurfew(gid, minsStr).then(function(res) {
+				toast(en ? ('Group permanently blocked (' + ((res && res.blocked) || 0) + ' devices)') : ('已对分组永久断网 (' + ((res && res.blocked) || 0) + ' 台)'), 'warn');
+				return self.ov.fetchAllDashboardData(true);
+			}).then(function() { self.ov.updateAllWidgets(true); if (btn) btn.disabled = false; })
+			.catch(function(err) { if (btn) btn.disabled = false; toast((en ? 'Block failed: ' : '断网执行失败: ') + ((err && err.message) || ''), 'danger'); });
+		};
+		if (String(minsStr) === '0') {
+			confirmDestructive({
+				title: L('确认永久断网', 'Confirm Permanent Block'),
+				message: L('确认永久断开「' + grpName + '」组内 ' + devCnt + ' 台设备的外网吗？需要手动解除才会恢复。', 'Permanently disconnect WAN internet for ' + devCnt + ' device(s) in "' + grpName + '"? You must release manually to restore.'),
+				confirmText: L('永久断网', 'Block Forever')
+			}).then(function(ok) { if (ok) runCurfew(); });
+		} else {
+			runCurfew();
+		}
 	},
 
 	updateGroupsCurfew: function() {
@@ -3481,7 +3506,7 @@ return baseclass.extend({
 
 		var patched = safeHtmlPatch(box, '_gcSig', gcSig, function() {
 			return '<div class="zora-gc-list">' + groupStates.map(function(gs) {
-				var g = gs.g, total = gs.total, blockedCnt = gs.blockedCnt, maxRemMin = gs.maxRemMin, gidAttr = esc(String(g.id)), statusBadge;
+				var g = gs.g, total = gs.total, blockedCnt = gs.blockedCnt, maxRemMin = gs.maxRemMin, gidAttr = esc(String(g.id));
 				var gPol = (g.policy && typeof g.policy === 'object') ? g.policy : { scope: 'wan_only', action: 'reject' };
 				var gScope = gPol.scope || 'wan_only';
 				var scopeLbl = gScope === 'full_isolate' ? (en ? 'Isolate' : '完全隔离') : (gScope === 'infra_only' ? (en ? 'Infra Only' : '仅留心跳') : (en ? 'WAN Only' : '仅断外网'));
@@ -3490,29 +3515,26 @@ return baseclass.extend({
 					: (gScope === 'infra_only'
 						? (en ? 'Infra Only: allow DHCP/NDP (+ selected DNS/ports), block WAN & router UI' : '仅留心跳：放行 DHCP/NDP 与勾选端口，阻断外网与路由管理页')
 						: (en ? 'WAN Only: block WAN & proxy TPROXY bypass, keep LAN & router services' : '仅断外网：拦截外网与代理 TPROXY 绕过，保留局域网与路由服务'));
-				var scopeCls = gScope === 'full_isolate' ? 'is-isolate' : (gScope === 'infra_only' ? 'is-infra' : 'is-wan');
-				var scopePill = '<span class="zora-gc-scope ' + scopeCls + '" data-tip="' + esc(scopeTip + ' · ' + ((gPol.action === 'drop') ? 'Drop' : 'Reject')) + '">' + esc(scopeLbl) + '</span>';
+				var blockStateTxt = '';
 				if (gs.allBlocked) {
-					if (maxRemMin > 0) statusBadge = pill('is-danger tabular', gs.permCount > 0 ? (en ? ('Blocked (' + blockedCnt + '/' + total + ') · ' + maxRemMin + 'm') : ('已断网 (' + blockedCnt + '/' + total + ') · 剩余 ' + maxRemMin + ' 分钟')) : (en ? ('Scheduled · ' + maxRemMin + 'm left') : ('定时断网中 · 剩余 ' + maxRemMin + ' 分钟')));
-					else if (gs.activeSchedIds.length > 0 && gs.permCount === 0) statusBadge = pill('is-danger', en ? 'Scheduled' : '定时断网中');
-					else statusBadge = pill('is-danger', en ? 'Blocked' : '已断网');
+					if (maxRemMin > 0) blockStateTxt = en ? ('Blocked · ' + maxRemMin + 'm left') : ('已断网 · 剩余 ' + maxRemMin + ' 分钟');
+					else if (gs.permCount > 0 || gs.timedCount === 0) blockStateTxt = en ? 'Blocked (permanent)' : '已断网（永久）';
+					else blockStateTxt = en ? 'Blocked' : '已断网';
 				} else if (gs.partialBlocked) {
-					statusBadge = pill('is-warn tabular', en ? ('Partial (' + blockedCnt + '/' + total + ')' + (maxRemMin > 0 ? (' · ' + maxRemMin + 'm') : '')) : ('部分断网 (' + blockedCnt + '/' + total + ')' + (maxRemMin > 0 ? (' · ' + maxRemMin + '分') : '')));
+					blockStateTxt = en ? ('Blocked ' + blockedCnt + '/' + total + (maxRemMin > 0 ? ' · ' + maxRemMin + 'm left' : '')) : ('部分已断网 ' + blockedCnt + '/' + total + (maxRemMin > 0 ? ' · 剩余 ' + maxRemMin + ' 分钟' : ''));
 				} else if (gs.activeSchedIds.length > 0) {
-					statusBadge = pill('is-warn', en ? 'Scheduled' : '定时断网中');
-				} else {
-					statusBadge = pill('is-ok', en ? 'Active' : '正常');
+					blockStateTxt = en ? 'Scheduled block active' : '定时断网中';
 				}
-
-				var permBtn = '<button type="button" class="micro-pill is-xs zora-gc-perm-btn" data-gc-curfew="' + gidAttr + '" data-gc-mins="0"' +
-					(!total ? (' disabled title="' + (en ? 'No devices in group' : '分组内暂无终端') + '"') : (' title="' + (en ? 'Permanently block WAN internet for all devices in this group (manual release required)' : '永久断开该组所有终端外网，不会到期自动恢复（需手动解除）') + '"')) + '>' + (en ? 'Forever' : '永久') + '</button>';
-				var relBtn = function(lbl, tip) { return '<button type="button" class="micro-pill is-xs zora-gc-rel-btn" data-gc-release="' + gidAttr + '" title="' + esc(tip) + '">' + lbl + '</button>'; };
-				var actionBtns = gs.allBlocked
+				var hasCurfew = gs.blockedCnt > 0 || gs.activeSchedIds.length > 0;
+				var scopeCls = gScope === 'full_isolate' ? 'is-isolate' : (gScope === 'infra_only' ? 'is-infra' : 'is-wan');
+				var scopeHtml = '<span class="zora-gc-pol ' + scopeCls + '">' + esc(scopeLbl) + '</span>';
+				var subPrefix = esc(total + (en ? ' dev' : ' 台')) + ' · ' + scopeHtml;
+				var relBtn = function(lbl, tip) { return '<button type="button" class="btn-ghost is-xs zora-gc-rel-btn is-ok-txt" data-gc-release="' + gidAttr + '" title="' + esc(tip) + '" aria-label="' + esc(lbl) + '">' + esc(lbl) + '</button>'; };
+				var releaseBtn = gs.blockedCnt > 0 ? (gs.allBlocked
 					? relBtn(en ? 'Release' : '解除', en ? ('Unblock all ' + blockedCnt + ' device(s) in this group (shared members in other groups will also be unblocked)') : ('解除本组全部 ' + blockedCnt + ' 台设备的断网状态（若含跨分组共享设备，也会一并恢复）'))
-					: (permBtn + (gs.partialBlocked ? relBtn(en ? ('Release (' + blockedCnt + ')') : ('解除 (' + blockedCnt + ')'), en ? ('Unblock ' + blockedCnt + ' blocked device(s) in this group (shared members in other groups will also be unblocked)') : ('解除本组内已断网的 ' + blockedCnt + ' 台设备（若该设备同时属于其他分组，也会一并恢复上网）')) : ''));
-				/* space #11: scope+status share one line; edit button moves to title row */
+					: relBtn(en ? ('Release (' + blockedCnt + ')') : ('解除 (' + blockedCnt + ')'), en ? ('Unblock ' + blockedCnt + ' blocked device(s) in this group (shared members in other groups will also be unblocked)') : ('解除本组内已断网的 ' + blockedCnt + ' 台设备（若该设备同时属于其他分组，也会一并恢复上网）'))) : '';
 				var editLbl = en ? 'Edit group' : '编辑分组';
-				var editBtn = '<button type="button" class="micro-pill zora-icon-pill zora-gc-edit-btn" data-gc-edit="' + gidAttr + '" title="' + esc(editLbl) + '" aria-label="' + esc(editLbl) + '">' + SVG_PENCIL + '</button>';
+				var editBtn = '<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico zora-gc-edit-btn" data-gc-edit="' + gidAttr + '" title="' + esc(editLbl) + '" aria-label="' + esc(editLbl) + '">' + SVG_PENCIL + '</button>';
 				var schedCount = gs.boundProfiles.length;
 				var boundScheduleTip = schedCount ? (L('已绑定定时策略: ', 'Bound schedules: ') + gs.boundProfiles.map(function(r) {
 					var nm = stripEmoji(r.name) || formatSchedSummary(r, en);
@@ -3520,41 +3542,23 @@ return baseclass.extend({
 					var st = r.expired === true ? L('（已结束）', ' (expired)') : (r.active ? L('（生效中）', ' (active)') : L('（未生效）', ' (inactive)'));
 					return nm + (nm === sm ? '' : ' · ' + sm) + st;
 				}).join(en ? '; ' : '；')) : L('为本分组多选绑定定时断网策略', 'Bind reusable block schedule profiles to this group');
+				var schedBtn = '<button type="button" class="micro-pill is-xs zora-gc-sched-btn" data-gc-sched-gid="' + gidAttr + '" aria-haspopup="dialog" aria-expanded="false" title="' + esc(boundScheduleTip) + '">' + esc(L('断网 ▾', 'Block ▾')) + '</button>';
+				var controls = releaseBtn || schedBtn;
+				var subTitle = schedCount > 0 ? boundScheduleTip : (scopeTip + ' · ' + ((gPol.action === 'drop') ? 'Drop' : 'Reject'));
+				var schedNote = schedCount > 0 ? '<span class="zora-gc-sched-note"> · ' + esc(schedCount + L(' 条定时', ' sched')) + '</span>' : '';
 
-				return '<div class="zora-gc-card"><div class="zora-gc-top"><div class="zora-gc-title-wrap"><span class="zora-gc-name">' + esc(stripEmoji(g.name) || g.name || (en ? 'Unnamed Group' : '未命名分组')) + '</span><span class="zora-gc-count tabular" data-tip="' + esc(total + (en ? ' devices in this group' : ' 台分组设备')) + '">' + total + (en ? ' dev' : ' 台') + '</span>' + scopePill + statusBadge + '</div>' + editBtn + '</div>' +
-					'<div class="zora-gc-acts">' +
-					actionBtns + '<button type="button" class="micro-pill is-xs zora-gc-sched-btn' + (schedCount ? ' has-sched' : '') + '" data-gc-sched-gid="' + gidAttr + '" aria-haspopup="dialog" aria-expanded="false" title="' + esc(boundScheduleTip) + '">' +
-					esc(schedCount ? L('定时 (' + schedCount + ') ▾', 'Schedule (' + schedCount + ') ▾') : L('定时 ▾', 'Schedule ▾')) + '</button></div></div>';
+				/* space #11: compact info + right-aligned controls on one balanced row; edit icon stays compact */
+				return '<div class="zora-gc-card"><div class="zora-gc-info"><div class="zora-gc-title-wrap">' +
+					(hasCurfew ? '<span class="zora-gc-block-dot" aria-hidden="true"></span>' : '') +
+					'<span class="zora-gc-name">' + esc(stripEmoji(g.name) || g.name || (en ? 'Unnamed Group' : '未命名分组')) + '</span></div>' +
+					'<div class="zora-gc-sub" title="' + esc(subTitle) + '">' + subPrefix +
+					(blockStateTxt ? '<span class="zora-gc-block-state"> · ' + esc(blockStateTxt) + '</span>' : '') + schedNote + '</div></div>' +
+					'<div class="zora-gc-controls">' + controls + editBtn + '</div></div>';
 			}).join('') + '</div>';
 		});
 		if (!patched) return;
 
 		var findGrp = function(gid) { return groups.find(function(x) { return String(x.id) === String(gid); }); };
-		box.querySelectorAll('[data-gc-curfew]').forEach(function(btn) {
-			btn.addEventListener('click', function() {
-				var gid = btn.getAttribute('data-gc-curfew'), minsStr = btn.getAttribute('data-gc-mins') || '0';
-				var grp = findGrp(gid) || {};
-				var grpName = stripEmoji(grp.name) || grp.name || L('当前分组', 'this group');
-				var devCnt = Array.isArray(grp.macs) ? grp.macs.length : 0;
-				var runCurfew = function() {
-					btn.disabled = true;
-					zrpc.callCurfew(gid, minsStr).then(function(res) {
-						toast(en ? ('Group permanently blocked (' + ((res && res.blocked) || 0) + ' devices)') : ('已对分组永久断网 (' + ((res && res.blocked) || 0) + ' 台)'), 'warn');
-						return self.ov.fetchAllDashboardData(true);
-					}).then(function() { self.ov.updateAllWidgets(true); btn.disabled = false; })
-					.catch(function(err) { btn.disabled = false; toast((en ? 'Block failed: ' : '断网执行失败: ') + ((err && err.message) || ''), 'danger'); });
-				};
-				if (String(minsStr) === '0') {
-					confirmDestructive({
-						title: L('确认永久断网', 'Confirm Permanent Block'),
-						message: L('确认永久断开「' + grpName + '」组内 ' + devCnt + ' 台设备的外网吗？需要手动解除才会恢复。', 'Permanently disconnect WAN internet for ' + devCnt + ' device(s) in "' + grpName + '"? You must release manually to restore.'),
-						confirmText: L('永久断网', 'Block Forever')
-					}).then(function(ok) { if (ok) runCurfew(); });
-				} else {
-					runCurfew();
-				}
-			});
-		});
 		box.querySelectorAll('[data-gc-release]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
 				var grp = findGrp(btn.getAttribute('data-gc-release')); if (!grp) return;
@@ -3625,10 +3629,10 @@ return baseclass.extend({
 		var renderMenu = function(isLoading) {
 			var savedScroll = menu.scrollTop || 0, profiles = Array.isArray(self._schedProfiles) ? self._schedProfiles : [];
 			var curIds = Array.isArray(groupObj.schedules) ? groupObj.schedules.map(Number).filter(function(n) { return isFinite(n) && n > 0; }) : [];
-			if (isLoading) { menu.innerHTML = '<div class="zora-gc-sched-empty">' + esc(L('正在加载定时策略…', 'Loading schedules...')) + '</div>'; return; }
-			if (!profiles.length) { menu.innerHTML = '<div class="zora-gc-sched-empty">' + esc(L('暂无定时策略，请在「设置 → 防护 → 定时断网策略」中创建', 'No block schedules yet. Create one in Settings → Guard → Block Schedules')) + '</div>'; return; }
-
-			menu.innerHTML = profiles.map(function(r) {
+			var profilesHtml = '';
+			if (isLoading) profilesHtml = '<div class="zora-gc-sched-empty">' + esc(L('正在加载定时策略…', 'Loading schedules...')) + '</div>';
+			else if (!profiles.length) profilesHtml = '<div class="zora-gc-sched-empty">' + esc(L('暂无定时策略，请在「设置 → 防护 → 定时断网策略」中创建', 'No block schedules yet. Create one in Settings → Guard → Block Schedules')) + '</div>';
+			else profilesHtml = profiles.map(function(r) {
 				var rid = Number(r.id), checked = curIds.indexOf(rid) !== -1;
 				var metaTxt = formatSchedSummary(r, en);
 				var optName = stripEmoji(r.name) || metaTxt;
@@ -3640,7 +3644,33 @@ return baseclass.extend({
 				return '<label class="zora-gc-sched-opt' + (checked ? ' is-checked' : '') + '" title="' + esc(optTip) + '"><input type="checkbox" value="' + esc(String(rid)) + '"' + (checked ? ' checked' : '') + '>' +
 					'<span class="zora-gc-sched-opt-main"><span class="zora-gc-sched-opt-name">' + esc(optName) + '</span><span class="zora-gc-sched-opt-meta mono">' + esc(metaTxt) + '</span></span>' + statusHtml + '</label>';
 			}).join('');
+			var hasDevs = Array.isArray(groupObj.macs) && groupObj.macs.length > 0;
+			var permTitle = hasDevs
+				? L('永久断开该组所有终端外网，不会到期自动恢复（需手动解除）', 'Permanently block WAN internet for all devices in this group (manual release required)')
+				: L('分组内暂无终端', 'No devices in group');
+			var customHtml = '<button type="button" class="zora-gc-sched-opt zora-gc-sched-custom" data-gc-custom-sched="1" title="' + esc(L('前往 设置 → 防护 → 定时断网策略 创建自定义策略', 'Create a custom schedule in Settings → Guard → Block Schedules')) + '">' +
+				'<span class="zora-gc-sched-opt-main"><span class="zora-gc-sched-opt-name">' + esc(L('+ 自定义策略…', '+ Custom Schedule…')) + '</span></span>' +
+				'</button>';
+			var permHtml = '<div class="zora-gc-sched-divider" aria-hidden="true"></div>' +
+				'<button type="button" class="zora-gc-sched-opt zora-gc-sched-perm zora-gc-perm-btn is-danger-txt" data-gc-curfew="' + esc(gidStr) + '" data-gc-mins="0" data-gc-perm-forever="1" title="' + esc(permTitle) + '"' + (!hasDevs ? ' disabled' : '') + '>' +
+					'<span class="zora-gc-sched-opt-main"><span class="zora-gc-sched-opt-name">' + esc(L('永久断网', 'Block Forever')) + '</span><span class="zora-gc-sched-opt-meta mono">' + esc(L('需手动解除', 'Manual release required')) + '</span></span>' +
+				'</button>';
+			menu.innerHTML = profilesHtml + customHtml + permHtml;
 			if (savedScroll > 0) menu.scrollTop = savedScroll;
+
+			var customBtn = menu.querySelector('[data-gc-custom-sched="1"]');
+			if (customBtn) customBtn.addEventListener('click', function(ev) {
+				ev.stopPropagation();
+				self.closeGroupSchedMenu();
+				if (self.ov && typeof self.ov.switchSurface === 'function') self.ov.switchSurface('settings', false, 'guard');
+			});
+			var permBtn = menu.querySelector('[data-gc-perm-forever]');
+			if (permBtn) permBtn.addEventListener('click', function(ev) {
+				ev.stopPropagation();
+				var gid = permBtn.getAttribute('data-gc-curfew') || gidStr, mins = permBtn.getAttribute('data-gc-mins') || '0';
+				self.closeGroupSchedMenu();
+				self.runGroupCurfew(permBtn, gid, mins);
+			});
 
 			menu.querySelectorAll('input[type="checkbox"]').forEach(function(cb) {
 				cb.addEventListener('change', function() {

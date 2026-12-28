@@ -681,7 +681,7 @@ function buildOverlayMarkup(ver, hasCore) {
 	var coreControls = hasCore
 		? (grp('zora-studio-lbl-poll', T('studio.poll_interval'), segBtns('data-zora-set-poll', [['1', '1s'], ['2', '2s'], ['5', '5s']])) +
 			grp('zora-studio-lbl-slow-poll', T('studio.slow_poll_interval'), segBtns('data-zora-set-slow-poll', [['5', '5s'], ['15', '15s'], ['30', '30s']])) +
-			'<div class="switch-row"><div class="switch-info"><span class="switch-title" id="zora-studio-lbl-bento-title">' + escHtml(Ltxt('Bento 布局', 'Bento Layout')) + '</span><span class="switch-desc" id="zora-studio-lbl-bento-desc">' + escHtml(Ltxt('重置所有卡片列宽、行高与显隐状态', 'Reset card widths, heights, and visibility')) + '</span></div>' +
+			'<div class="switch-row"><div class="switch-info"><span class="switch-title" id="zora-studio-lbl-bento-title">' + escHtml(Ltxt('首页布局', 'Home Layout')) + '</span><span class="switch-desc" id="zora-studio-lbl-bento-desc">' + escHtml(Ltxt('重置所有卡片列宽、行高与显隐状态', 'Reset card widths, heights, and visibility')) + '</span></div>' +
 			'<button type="button" class="btn-tactile" id="zora-studio-reset-bento">' + escHtml(T('studio.reset_layout')) + '</button></div>')
 		: '';
 	return '<div class="zora-tooltip" id="zora-tooltip" role="tooltip"></div><div class="glass-scrim" id="zora-scrim"></div>' +
@@ -701,7 +701,7 @@ function buildOverlayMarkup(ver, hasCore) {
 		'<div class="glass-modal glass-overlay-panel" id="zora-studio-modal" role="dialog" aria-modal="true" aria-label="Zora Appearance and Theme Fallback"><div class="sheet-grabber" aria-hidden="true"></div>' +
 		'<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px;"><div>' +
 		'<div id="zora-studio-title" class="zora-overlay-title">' + escHtml(T('studio.appearance_title')) + '</div>' +
-		'<div id="zora-studio-sub" class="zora-overlay-sub">Zora v' + escHtml(ver) + ' · Light / Dark / Auto</div></div>' +
+		'<div id="zora-studio-sub" class="zora-overlay-sub">Zora v' + escHtml(ver) + ' · ' + escHtml(Ltxt('浅色 / 深色 / 自动', 'Light / Dark / Auto')) + '</div></div>' +
 		'<button type="button" class="btn-ghost is-sm" id="zora-studio-close">' + escHtml(T('common.close')) + '</button></div><div style="display:flex;flex-direction:column;gap:14px;">' +
 		grp('zora-studio-lbl-theme', T('studio.theme_mode'), segBtns('data-zora-set-pref', [['light', T('nav.theme_light')], ['dark', T('nav.theme_dark')], ['auto', T('nav.theme_auto')]])) +
 		grp('zora-studio-lbl-wallpaper', T('wallpaper.label'), segBtns('data-zora-set-wallpaper', [['solid', T('wallpaper.solid')], ['bing', T('wallpaper.bing')], ['custom', T('wallpaper.custom')]])) +
@@ -1383,7 +1383,7 @@ return baseclass.extend({
 			try { localStorage.removeItem('zora_bento_v4'); } catch (e) {}
 			if (self.isZoraRoute()) window.dispatchEvent(new CustomEvent('zora:reset-bento'));
 			else if (hasZoraCore()) { try { zrpc.callPrefsSet(JSON.stringify({ bento: [] })).catch(function() {}); } catch (e) {} }
-			self.showToast(Ltxt('已恢复默认 Bento 布局', 'Bento layout reset to default'), 'ok');
+			self.showToast(Ltxt('已恢复默认布局', 'Layout reset to default'), 'ok');
 		});
 		root.querySelectorAll('[data-escape-theme]').forEach(function(b) { b.addEventListener('click', function() { self.switchLuciTheme(b.getAttribute('data-escape-theme'), b); }); });
 		var cmdInput = byId('zora-cmd-input');
@@ -1580,7 +1580,7 @@ return baseclass.extend({
 		if (!btn) return;
 		var pref = (zi18n && typeof zi18n.getLangPref === 'function') ? zi18n.getLangPref() : (isEn() ? 'en' : 'zh');
 		var resolved = (zi18n && typeof zi18n.getLang === 'function') ? zi18n.getLang() : (isEn() ? 'en' : 'zh');
-		var label = (pref === 'zh') ? '中' : (pref === 'en' ? 'EN' : 'Auto');
+		var label = (pref === 'zh') ? '中' : (pref === 'en' ? 'EN' : Ltxt('自动', 'Auto'));
 		var next = (pref === 'zh') ? 'en' : (pref === 'en' ? 'auto' : 'zh');
 		var curDesc = (pref === 'zh') ? Ltxt('中文', 'Chinese')
 			: (pref === 'en' ? 'English'
@@ -1602,7 +1602,7 @@ return baseclass.extend({
 				var fv = byId('zora-footer-ver'), studioSub = byId('zora-studio-sub'), mark = document.querySelector('#zora-dock-root [data-dock-route="mark"]');
 				if (fv) fv.textContent = 'Zora v' + this.zoraVersion;
 				if (mark) mark.setAttribute('data-tip', 'Zora v' + this.zoraVersion + ' · OpenWrt');
-				if (studioSub) studioSub.textContent = 'Zora v' + this.zoraVersion + ' · Light / Dark / Auto';
+				if (studioSub) studioSub.textContent = 'Zora v' + this.zoraVersion + ' · ' + Ltxt('浅色 / 深色 / 自动', 'Light / Dark / Auto');
 			}
 		}
 		var btn = byId('zora-btn-update'), info = this.updateInfo;
@@ -1636,9 +1636,9 @@ return baseclass.extend({
 		this.renderMenuDrawerBody();
 
 		[['zora-menu-drawer-title', T('cmd.menu_title')], ['zora-menu-drawer-sub', T('cmd.menu_sub')], ['zora-menu-close', T('common.close')],
-		 ['zora-studio-title', T('studio.appearance_title')], ['zora-studio-sub', 'Zora v' + ver + ' · Light / Dark / Auto'], ['zora-studio-close', T('common.close')],
+		 ['zora-studio-title', T('studio.appearance_title')], ['zora-studio-sub', 'Zora v' + ver + ' · ' + Ltxt('浅色 / 深色 / 自动', 'Light / Dark / Auto')], ['zora-studio-close', T('common.close')],
 		 ['zora-studio-lbl-theme', T('studio.theme_mode')], ['zora-studio-lbl-wallpaper', T('wallpaper.label')], ['zora-studio-lbl-poll', T('studio.poll_interval')], ['zora-studio-lbl-slow-poll', T('studio.slow_poll_interval')],
-		 ['zora-studio-lbl-bento-title', Ltxt('Bento 布局', 'Bento Layout')], ['zora-studio-lbl-bento-desc', Ltxt('重置所有卡片列宽、行高与显隐状态', 'Reset card widths, heights, and visibility')],
+		 ['zora-studio-lbl-bento-title', Ltxt('首页布局', 'Home Layout')], ['zora-studio-lbl-bento-desc', Ltxt('重置所有卡片列宽、行高与显隐状态', 'Reset card widths, heights, and visibility')],
 		 ['zora-studio-reset-bento', T('studio.reset_layout')], ['zora-studio-lbl-fallback-title', Ltxt('主题回退', 'Theme Fallback')],
 		 ['zora-studio-lbl-fallback-desc', Ltxt('通过 UCI 切回官方默认主题，不触碰 fw4 / dnsmasq', 'Switch back to official theme via UCI without touching fw4 or dnsmasq')],
 		 ['zora-studio-bootstrap-btn', Ltxt('切换回官方默认 Bootstrap', 'Switch to Bootstrap')]
@@ -1985,7 +1985,7 @@ return baseclass.extend({
 				'click': function() { if (item.id) self._recordRecentCommand(item.id); self.closeOverlays(); item.run(); }
 			}, [
 				E('span', { 'class': 'cmd-item-main' }, [icoEl, E('span', { 'class': 'cmd-item-title' }, item.title)]),
-				E('span', { 'class': 'kbd-chip' }, item.kbd || '')
+				E('span', { 'class': 'kbd-chip cmd-item-kbd' }, item.kbd || '')
 			]);
 			box.appendChild(row);
 		});

@@ -1787,11 +1787,12 @@ check('P6.9b Space-saving UI: Curfew/QoS/Flows overflow menu', () => {
 	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
-	// #11 Curfew: edit icon in title row, redundant label removed
+	// #11 Curfew: compact edit icon, quiet status text, no colored pill stack
 	assert.ok(widgetsSrc.includes('/* space #11:'), '#11 marker missing');
-	assert.ok(widgetsSrc.includes('zora-gc-edit-btn') && widgetsSrc.includes('SVG_PENCIL'), 'Curfew title-row edit icon missing');
+	assert.ok(widgetsSrc.includes('zora-gc-edit-btn') && widgetsSrc.includes('SVG_PENCIL'), 'Curfew edit icon missing');
 	assert.ok(!widgetsSrc.includes('zora-gc-curfew-lbl'), 'Curfew redundant Control label must be removed');
-	assert.ok(widgetsSrc.includes('scopePill + statusBadge'), 'Curfew scope/status pills must share one line');
+	assert.ok(!widgetsSrc.includes('scopePill + statusBadge') && !widgetsSrc.includes('zora-gc-scope'), 'Curfew colored scope/status pill stack must be removed');
+	assert.ok(widgetsSrc.includes('zora-gc-block-dot') && widgetsSrc.includes('zora-gc-sub'), 'Curfew quiet blocked dot + muted subline missing');
 	assert.ok(/\.zora-gc-edit-btn/.test(css), 'Curfew edit icon CSS missing');
 	// #12 QoS: DSCP strip removed, direct rules & app blocks collapsible
 	assert.ok(overviewSrc.includes('/* space #12:'), '#12 marker missing');
@@ -1990,7 +1991,7 @@ check('P6.14 Curfew UI polish: fixed-height schedule button, locked popover edge
 	assert.ok(!widgetsSrc.includes('schedTagsHtml'), 'dynamic schedule tags markup must be removed');
 	assert.ok(!css.includes('.zora-gc-sched-tags') && !css.includes('.zora-gc-sched-tag '), 'unused schedule-tags CSS must be removed');
 	assert.ok(/var schedCount = gs\.boundProfiles\.length;/.test(widgetsSrc), 'schedule trigger count must use boundProfiles.length');
-	assert.ok(widgetsSrc.includes("esc(schedCount ? L('定时 (' + schedCount + ') ▾', 'Schedule (' + schedCount + ') ▾') : L('定时 ▾', 'Schedule ▾'))"), 'schedule count must stay inside the trigger label');
+	assert.ok(widgetsSrc.includes("esc(L('断网 ▾', 'Block ▾'))"), 'schedule trigger label must be compact Block ▾');
 	assert.ok(widgetsSrc.includes("L('已绑定定时策略: ', 'Bound schedules: ')") && widgetsSrc.includes('r.active ? L(') && widgetsSrc.includes("'（生效中）'") && widgetsSrc.includes("'（未生效）'"), 'button tooltip must list full bound schedule names with active state');
 	assert.ok(widgetsSrc.includes("esc(boundScheduleTip)"), 'bound schedule tooltip must be escaped into the trigger title');
 	assert.ok(widgetsSrc.includes('var optName = stripEmoji(r.name) || metaTxt;') && widgetsSrc.includes("var optTip = optName + ' · ' + stateTxt"), 'popover items must expose full name + active state in title');
@@ -2006,18 +2007,18 @@ check('P6.14 Curfew UI polish: fixed-height schedule button, locked popover edge
 	assert.ok(widgetsSrc.includes('requestAnimationFrame(function()') && widgetsSrc.includes('cancelAnimationFrame(rafId)'), 'scroll/resize repositioning must coalesce with rAF and cancel on cleanup');
 	assert.ok(/window\.removeEventListener\('scroll', onScroll, true\);\s*window\.removeEventListener\('resize', onResize\);/.test(widgetsSrc), '_schedMenuCleanup must remove scroll and resize listeners');
 	assert.ok(widgetsSrc.includes('var schedulePosition = function()') && widgetsSrc.includes('schedulePosition();'), 'scroll/resize handlers must schedule repositioning');
-	// 3) Distinct permanently-danger vs safe-release action buttons, with theme-aware states.
-	assert.ok(widgetsSrc.includes('class="micro-pill is-xs zora-gc-perm-btn"'), 'Forever button must use zora-gc-perm-btn');
-	assert.ok(widgetsSrc.includes('class="micro-pill is-xs zora-gc-rel-btn"'), 'Release button must use zora-gc-rel-btn');
-	assert.ok(!widgetsSrc.includes("permBtn = '<button type=\"button\" class=\"micro-pill is-xs is-danger-txt\""), 'Forever button must not share old is-danger-txt pill');
-	assert.ok(!widgetsSrc.includes("relBtn = function(lbl, tip) { return '<button type=\"button\" class=\"micro-pill is-xs is-danger-txt\""), 'Release button must not share old is-danger-txt pill');
-	assert.ok(/\.zora-gc-acts \.micro-pill\.zora-gc-perm-btn:not\(\.is-live\):not\(\.is-active\)\s*\{[^}]*color:\s*var\(--danger\)[^}]*background:\s*var\(--danger-soft\)[^}]*font-weight:\s*var\(--fw-semibold\)/.test(css), 'perm button CSS must use danger text/soft background/semibold');
-	assert.ok(/\.zora-gc-acts \.micro-pill\.zora-gc-rel-btn:not\(\.is-live\):not\(\.is-active\)\s*\{[^}]*color:\s*var\(--ok\)[^}]*background:\s*var\(--ok-soft\)[^}]*font-weight:\s*var\(--fw-semibold\)/.test(css), 'release button CSS must use ok text/soft background/semibold');
-	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-gc-acts \.micro-pill\.zora-gc-perm-btn:not\(\.is-live\):not\(\.is-active\)/.test(css), 'perm button needs dark-theme token override');
-	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-gc-acts \.micro-pill\.zora-gc-rel-btn:not\(\.is-live\):not\(\.is-active\)/.test(css), 'release button needs dark-theme token override');
-	assert.ok(/\.zora-gc-acts \.micro-pill\.zora-gc-perm-btn:not\(\.is-live\):not\(\.is-active\):hover\s*\{[^}]*var\(--danger\)/.test(css), 'perm button hover state missing');
-	assert.ok(/\.zora-gc-acts \.micro-pill\.zora-gc-rel-btn:not\(\.is-live\):not\(\.is-active\):hover\s*\{[^}]*var\(--ok\)/.test(css), 'release button hover state missing');
-	assert.ok(/\.zora-gc-acts \.micro-pill\.zora-gc-perm-btn:focus-visible,\s*\.zora-gc-acts \.micro-pill\.zora-gc-rel-btn:focus-visible\s*\{[^}]*outline:/.test(css), 'perm/release focus-visible states missing');
+	// 3) Permanent block lives inside popover; release is standard btn-ghost row button with semantic tints.
+	assert.ok(widgetsSrc.includes('zora-gc-sched-perm zora-gc-perm-btn is-danger-txt') && widgetsSrc.includes('data-gc-mins="0"') && widgetsSrc.includes('data-gc-perm-forever="1"'), 'Forever item must live inside schedule popover with danger tint');
+	assert.ok(widgetsSrc.includes('class="btn-ghost is-xs zora-gc-rel-btn is-ok-txt"'), 'Release button must use standard btn-ghost row button with ok tint');
+	assert.ok(!widgetsSrc.includes('class="btn-ghost is-xs zora-gc-perm-btn is-danger-txt"'), 'Standalone row-level Forever button must be removed');
+	assert.ok(!widgetsSrc.includes('class="micro-pill is-xs zora-gc-perm-btn"') && !widgetsSrc.includes('class="micro-pill is-xs zora-gc-rel-btn"'), 'Curfew perm/release must not use flashy custom micro-pill styling');
+	assert.ok(/\.zora-gc-sched-perm\s*\{[^}]*color:\s*var\(--danger\)/.test(css), 'perm item CSS must use danger text tint');
+	assert.ok(/\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn\.is-ok-txt\s*\{[^}]*color:\s*var\(--ok\)/.test(css), 'release button CSS must use ok text tint');
+	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-gc-sched-perm\s*\{[^}]*color:\s*#FCA5A5/.test(css), 'perm item needs dark-theme token override');
+	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn\.is-ok-txt/.test(css), 'release button needs dark-theme token override');
+	assert.ok(/\.zora-gc-sched-perm:hover:not\(\[disabled\]\)\s*\{[^}]*var\(--danger-soft\)/.test(css), 'perm item hover state missing');
+	assert.ok(/\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn\.is-ok-txt:hover:not\(\[disabled\]\)\s*\{[^}]*var\(--ok-soft\)/.test(css), 'release button hover state missing');
+	assert.ok(/\.zora-gc-sched-perm:focus-visible/.test(css) && /\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn:focus-visible/.test(css), 'perm/release focus-visible states missing');
 });
 
 check('P6.15 Three-mode Block Schedules: weekly/monthly/once backend UI, formatting, expired state', () => {
@@ -2774,7 +2775,7 @@ check('P6.23 Dashboard header-left 3-tier primitives: live status, unified badge
 	assert.ok(overviewSrc.includes("'id': 'zora-wan-mode', 'class': 'badge-pill is-accent'") && overviewSrc.includes("wanModeEl.className = 'badge-pill' + (honkOn ? ' is-accent' : '')") && !/zora-wan-mode[^\n]*zora-card-status/.test(overviewSrc), 'Clients #zora-wan-mode must use .badge-pill.is-accent/neutral, not .zora-card-status');
 	assert.ok(/\.badge-pill,\s*\.status-pill\s*\{[^}]*height:\s*20px[^}]*min-height:\s*20px[^}]*border-radius:\s*999px[^}]*font-size:\s*var\(--fs-xs\)[^}]*line-height:\s*18px[^}]*box-shadow:\s*none/.test(css), 'unified .badge-pill must be 20px height, 999px radius, fs-xs, flat no heavy shadow');
 	assert.ok(/\.badge-pill\.is-accent,\s*\.status-pill\.is-accent\s*\{[^}]*background:\s*var\(--accent-soft\)[^}]*box-shadow:\s*none/.test(css), 'badge-pill semantic variants must use flat soft tint');
-	for (const id of ['zora-pm-engine-badge', 'zora-tr-gran', 'zora-lf-mode', 'zora-ad-mode', 'zora-orb-upd-pill']) {
+	for (const id of ['zora-pm-engine-badge', 'zora-lf-mode', 'zora-ad-mode', 'zora-orb-upd-pill']) {
 		assert.ok((overviewSrc + widgetsSrc + proxySrc).includes(id), `mode/engine badge missing: ${id}`);
 	}
 	// Secondary meta tier: muted plain text + CSS-class AutoDirect help icon.

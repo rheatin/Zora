@@ -26,6 +26,19 @@ var ERR_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" strok
 var COPY_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 
 function L(zh, en) { return zi18n.isEn() ? en : zh; }
+function dscpPillCls(name) {
+	var u = String(name || '').trim().toUpperCase();
+	if (u === 'EF') return 'is-dscp-ef';
+	if (u === 'CS5') return 'is-dscp-cs5';
+	if (u === 'CS4') return 'is-dscp-cs4';
+	if (u === 'AF41') return 'is-dscp-af41';
+	if (u === 'CS0' || !u) return 'is-dscp-cs0';
+	if (u === 'AF11') return 'is-dscp-af11';
+	if (u === 'CS2') return 'is-dscp-cs2';
+	if (u === 'CS1') return 'is-dscp-cs1';
+	if (u === 'BLOCK') return 'is-danger';
+	return 'is-accent';
+}
 function clampColorNum(v, min, max) {
 	var n = Number(v);
 	if (!isFinite(n)) return min;
@@ -2701,7 +2714,7 @@ return baseclass.extend({
 			'</div><div class="zora-list-stack">' + (rules.length ? rules.map(function(r) {
 				return '<div class="zora-compact-row"><div class="zora-compact-main"><span class="mono" style="font-weight:600;">' + esc(r.ip || L('全部设备', 'All Devices')) + '</span><span>·</span>' +
 					'<strong>' + esc(r.app ? (zrpc.stripEmoji(r.app) || r.app) : L('全部应用', 'All Apps')) + '</strong>' +
-					dom.badge((r.action === 'block' ? 'BLOCK' : (r.dscp || 'cs0')).toUpperCase(), 'is-accent mono') +
+					dom.badge((r.action === 'block' ? 'BLOCK' : (r.dscp || 'cs0')).toUpperCase(), dscpPillCls(r.action === 'block' ? 'BLOCK' : (r.dscp || 'cs0')) + ' mono') +
 					'<span class="zora-muted-note tabular">' + (r.ips || 0) + ' IPs</span></div>' +
 					actBtn(L('删除', 'Delete'), 'btn-ghost is-danger-txt', { 'data-del-qos': r.id }) + '</div>';
 			}).join('') : emptyBox(L('暂无 DSCP 规则', 'No DSCP rules'))) + '</div>';
