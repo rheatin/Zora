@@ -2,11 +2,17 @@
 //! stat-keyed JSON file cache, and zero-dependency Honk HTTP/1.1 client.
 
 pub mod honk;
+pub mod netlink;
 pub mod params;
 pub mod rpc;
+pub mod snapshot;
 pub mod state;
+pub mod wal;
 
 pub use rpc::{ZoraConfig, ZoraDispatcher};
+pub use snapshot::{SnapshotHub, SNAPSHOT_TTL};
+pub use state::{MemoryCredibility, HARD_MEMORY_LIMIT_KB, SOFT_MEMORY_LIMIT_KB};
+pub use wal::{WalConfig, WalStatus, WalStore};
 
 use serde_json::{json, Map, Value};
 use zora_ubus::{BlobMsgType, MethodSpec};

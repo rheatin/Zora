@@ -177,6 +177,13 @@ impl JsonFileCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Evict all cached JSON DOM entries (used on soft memory watermark).
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.map.clear();
+        }
+    }
 }
 
 // ---------- Lenient Zero-DOM Serde Helpers ----------
@@ -919,6 +926,385 @@ impl<'de> Deserialize<'de> for BlockedIpsSummary {
     }
 }
 
+const GENERIC_TLDS: &[&str] = &[
+    "cn", "com", "net", "org", "io", "gov", "edu", "top", "wang", "cc", "tv", "me", "co", "uk",
+    "jp", "hk", "tw", "us", "de", "eu", "ru", "kr", "sg", "au", "fr", "info", "biz", "xyz", "vip",
+    "club", "site", "online", "shop", "app", "dev", "ai", "cloud",
+];
+
+#[derive(Debug, Clone)]
+struct WildcardHostRule {
+    pattern: String,
+    manual: bool,
+    literal_len: usize,
+    app_idx: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IpCidrRule {
+    network: u32,
+    mask: u32,
+    prefix_len: u8,
+    manual: bool,
+    app_idx: u16,
+}
+
+/// Compact hostname + IPv4/CIDR application matcher streamed directly from `/etc/zora/apps.json`
+/// without ever allocating a `serde_json::Value` DOM. Port-only signatures are strictly ignored.
+#[derive(Debug, Clone, Default)]
+pub struct AppsMatcherSummary {
+    app_names: Vec<String>,
+    manual_suffix: HashMap<String, u16>,
+    auto_suffix: HashMap<String, (u16, u8)>,
+    manual_brand: HashMap<String, u16>,
+    auto_brand: HashMap<String, (u16, u8)>,
+    wildcards: Vec<WildcardHostRule>,
+    ip_rules: Vec<IpCidrRule>,
+}
+
+impl AppsMatcherSummary {
+    fn insert_host_rule(&mut self, raw: &str, manual: bool, tier: u8, app_idx: u16) {
+        let mut h = raw.trim().to_ascii_lowercase();
+        while h.ends_with('.') {
+            h.pop();
+        }
+        if h.is_empty() {
+            return;
+        }
+
+        // Strip leading wildcard/dot prefixes (`*.foo.com`, `.foo.com` -> `foo.com`).
+        let stripped = h.trim_start_matches("*.").trim_start_matches('.');
+        if stripped.is_empty() {
+            return;
+        }
+
+        if stripped.contains('.') {
+            if !stripped.contains('*') {
+                if manual {
+                    self.manual_suffix
+                        .entry(stripped.to_string())
+                        .or_insert(app_idx);
+                } else {
+                    match self.auto_suffix.get_mut(stripped) {
+                        Some((existing_idx, existing_tier)) => {
+                            if tier < *existing_tier {
+                                *existing_idx = app_idx;
+                                *existing_tier = tier;
+                            }
+                        }
+                        None => {
+                            self.auto_suffix
+                                .insert(stripped.to_string(), (app_idx, tier));
+                        }
+                    }
+                }
+            } else {
+                let literal_len = stripped.bytes().filter(|&b| b != b'*').count();
+                self.wildcards.push(WildcardHostRule {
+                    pattern: stripped.to_string(),
+                    manual,
+                    literal_len,
+                    app_idx,
+                });
+            }
+        } else if !stripped.contains('*')
+            && stripped.len() >= 4
+            && !stripped.starts_with("xn--")
+            && !GENERIC_TLDS.contains(&stripped)
+        {
+            if manual {
+                self.manual_brand
+                    .entry(stripped.to_string())
+                    .or_insert(app_idx);
+            } else {
+                match self.auto_brand.get_mut(stripped) {
+                    Some((existing_idx, existing_tier)) => {
+                        if tier < *existing_tier {
+                            *existing_idx = app_idx;
+                            *existing_tier = tier;
+                        }
+                    }
+                    None => {
+                        self.auto_brand
+                            .insert(stripped.to_string(), (app_idx, tier));
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_ip_rule(&mut self, raw: &str, manual: bool, app_idx: u16) {
+        if let Some((network, mask, prefix_len)) = parse_ipv4_cidr(raw) {
+            self.ip_rules.push(IpCidrRule {
+                network,
+                mask,
+                prefix_len,
+                manual,
+                app_idx,
+            });
+        }
+    }
+
+    fn finalize(&mut self) {
+        // Prefer manual rules first, then longer literal/prefix specificity.
+        self.wildcards.sort_by(|a, b| {
+            b.manual
+                .cmp(&a.manual)
+                .then_with(|| b.literal_len.cmp(&a.literal_len))
+        });
+        self.ip_rules.sort_by(|a, b| {
+            b.manual
+                .cmp(&a.manual)
+                .then_with(|| b.prefix_len.cmp(&a.prefix_len))
+        });
+    }
+
+    /// Match a flow strictly by hostname (exact/suffix/wildcard/brand) or IPv4/CIDR.
+    /// Never matches by port alone. Returns `""` when unmatched.
+    pub fn match_flow(&self, domain: &str, dst_ip: &str) -> &str {
+        let dom_raw = domain.trim();
+        if !dom_raw.is_empty() {
+            let dom = dom_raw.to_ascii_lowercase();
+            let dom = dom.trim_end_matches('.');
+            if !dom.is_empty() {
+                if let Some(idx) = lookup_domain_suffix(&self.manual_suffix, dom) {
+                    return self.app_name(idx);
+                }
+                if let Some(idx) = lookup_domain_brand(&self.manual_brand, dom) {
+                    return self.app_name(idx);
+                }
+                for w in self.wildcards.iter().filter(|w| w.manual) {
+                    if wildcard_match(&w.pattern, dom) {
+                        return self.app_name(w.app_idx);
+                    }
+                }
+                if let Some((idx, _)) = lookup_domain_suffix(&self.auto_suffix, dom) {
+                    return self.app_name(idx);
+                }
+                if let Some((idx, _)) = lookup_domain_brand(&self.auto_brand, dom) {
+                    return self.app_name(idx);
+                }
+                for w in self.wildcards.iter().filter(|w| !w.manual) {
+                    if wildcard_match(&w.pattern, dom) {
+                        return self.app_name(w.app_idx);
+                    }
+                }
+            }
+        }
+
+        if let Ok(v4) = dst_ip.trim().parse::<Ipv4Addr>() {
+            let ip_u32 = u32::from(v4);
+            for r in &self.ip_rules {
+                if (ip_u32 & r.mask) == r.network {
+                    return self.app_name(r.app_idx);
+                }
+            }
+        }
+
+        ""
+    }
+
+    fn app_name(&self, idx: u16) -> &str {
+        self.app_names
+            .get(idx as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+fn lookup_domain_suffix<T: Copy>(table: &HashMap<String, T>, dom: &str) -> Option<T> {
+    if table.is_empty() {
+        return None;
+    }
+    let mut rest = dom;
+    loop {
+        if let Some(&val) = table.get(rest) {
+            return Some(val);
+        }
+        let dot = rest.find('.')?;
+        rest = &rest[dot + 1..];
+    }
+}
+
+fn lookup_domain_brand<T: Copy>(table: &HashMap<String, T>, dom: &str) -> Option<T> {
+    if table.is_empty() {
+        return None;
+    }
+    let mut rest = dom;
+    let mut is_first = true;
+    loop {
+        match rest.find('.') {
+            Some(dot) => {
+                let label = &rest[..dot];
+                if let Some(&val) = table.get(label) {
+                    return Some(val);
+                }
+                rest = &rest[dot + 1..];
+                is_first = false;
+            }
+            None => {
+                if is_first {
+                    return table.get(rest).copied();
+                }
+                return None;
+            }
+        }
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn parse_ipv4_cidr(raw: &str) -> Option<(u32, u32, u8)> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains(':') {
+        return None;
+    }
+    let (ip_part, prefix_len) = match s.split_once('/') {
+        Some((ip_s, plen_s)) => {
+            let p: u8 = plen_s.trim().parse().ok()?;
+            if p == 0 || p > 32 {
+                return None;
+            }
+            (ip_s.trim(), p)
+        }
+        None => (s, 32),
+    };
+    let v4: Ipv4Addr = ip_part.parse().ok()?;
+    let mask = if prefix_len == 32 {
+        u32::MAX
+    } else {
+        !0u32 << (32 - u32::from(prefix_len))
+    };
+    let network = u32::from(v4) & mask;
+    Some((network, mask, prefix_len))
+}
+
+#[derive(Default, Deserialize)]
+struct AppSigMatcherSlim {
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    host: String,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    ip: String,
+    #[serde(default, deserialize_with = "de_bool_or_false")]
+    manual: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct AppEntryMatcherSlim {
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    name: String,
+    #[serde(default, deserialize_with = "de_bool_or_false")]
+    curated: bool,
+    #[serde(default, deserialize_with = "de_bool_or_false")]
+    generic: bool,
+    #[serde(default)]
+    feed: Option<FeedId>,
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
+    sigs: Vec<MaybeObj<AppSigMatcherSlim>>,
+}
+
+struct AppsMatcherSeqVisitor;
+
+impl<'de> Visitor<'de> for AppsMatcherSeqVisitor {
+    type Value = AppsMatcherSummary;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an apps array for matcher summary")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut matcher = AppsMatcherSummary::default();
+        while let Some(item) = seq.next_element::<MaybeObj<AppEntryMatcherSlim>>()? {
+            let Some(app) = item.0 else { continue };
+            let name = app.name.trim();
+            if name.is_empty() || app.sigs.is_empty() {
+                continue;
+            }
+            let has_feed = app
+                .feed
+                .and_then(FeedId::into_non_empty_string)
+                .is_some();
+            let tier: u8 = if app.curated || (!app.generic && !has_feed) {
+                0
+            } else if !app.generic {
+                1
+            } else {
+                2
+            };
+
+            let mut app_idx_opt: Option<u16> = None;
+            for sig_maybe in app.sigs {
+                let Some(sig) = sig_maybe.0 else { continue };
+                let has_host = !sig.host.trim().is_empty();
+                let has_ip = !sig.ip.trim().is_empty();
+                // STRICT GUARDRAIL: never match by port alone!
+                if !has_host && !has_ip {
+                    continue;
+                }
+                let idx = match app_idx_opt {
+                    Some(i) => i,
+                    None => {
+                        let Ok(i) = u16::try_from(matcher.app_names.len()) else {
+                            break;
+                        };
+                        matcher.app_names.push(name.to_string());
+                        app_idx_opt = Some(i);
+                        i
+                    }
+                };
+                if has_host {
+                    matcher.insert_host_rule(&sig.host, sig.manual, tier, idx);
+                }
+                if has_ip {
+                    matcher.insert_ip_rule(&sig.ip, sig.manual, idx);
+                }
+            }
+        }
+        matcher.finalize();
+        Ok(matcher)
+    }
+
+    ignore_json_map!('de, AppsMatcherSummary::default());
+    ignore_json_scalars!('de, AppsMatcherSummary::default());
+}
+
+fn de_apps_matcher_seq<'de, D: Deserializer<'de>>(de: D) -> Result<AppsMatcherSummary, D::Error> {
+    de.deserialize_any(AppsMatcherSeqVisitor)
+}
+
+#[derive(Default, Deserialize)]
+struct AppsMatcherFileSlim {
+    #[serde(default, deserialize_with = "de_apps_matcher_seq")]
+    apps: AppsMatcherSummary,
+}
+
 #[derive(Debug)]
 struct SummaryEntry<T> {
     path: PathBuf,
@@ -929,6 +1315,7 @@ struct SummaryEntry<T> {
 #[derive(Debug, Default)]
 struct SummaryCacheInner {
     apps: Option<SummaryEntry<AppsFeedSummary>>,
+    apps_matcher: Option<SummaryEntry<AppsMatcherSummary>>,
     blocked_ips: Option<SummaryEntry<BlockedIpsSummary>>,
 }
 
@@ -979,6 +1366,41 @@ impl SummaryCache {
         arc
     }
 
+    /// Return cached or freshly streamed `AppsMatcherSummary` for `/etc/zora/apps.json`.
+    pub fn apps_matcher(&self, path: &Path) -> Arc<AppsMatcherSummary> {
+        let Some(key) = stat_key(path) else {
+            if let Ok(mut g) = self.inner.lock() {
+                if matches!(g.apps_matcher.as_ref(), Some(e) if e.path.as_path() == path) {
+                    g.apps_matcher = None;
+                }
+            }
+            return Arc::new(AppsMatcherSummary::default());
+        };
+
+        let cached = self.inner.lock().ok().and_then(|g| {
+            g.apps_matcher
+                .as_ref()
+                .filter(|e| e.path.as_path() == path && e.key == key)
+                .map(|e| Arc::clone(&e.val))
+        });
+        if let Some(val) = cached {
+            return val;
+        }
+
+        let Some(parsed) = read_json_typed::<AppsMatcherFileSlim>(path) else {
+            return Arc::new(AppsMatcherSummary::default());
+        };
+        let arc = Arc::new(parsed.apps);
+        if let Ok(mut g) = self.inner.lock() {
+            g.apps_matcher = Some(SummaryEntry {
+                path: path.to_path_buf(),
+                key,
+                val: Arc::clone(&arc),
+            });
+        }
+        arc
+    }
+
     /// Return cached or freshly streamed `BlockedIpsSummary` for `/etc/zora/blocked_ips.json`.
     pub fn blocked_ips_summary(&self, path: &Path) -> Arc<BlockedIpsSummary> {
         let Some(key) = stat_key(path) else {
@@ -1012,6 +1434,72 @@ impl SummaryCache {
             });
         }
         arc
+    }
+}
+
+// ---------- Memory Credibility Watermarks (24 MiB soft / 48 MiB hard) ----------
+
+/// Soft daemon RSS watermark (24 MiB): triggers WAL flush and non-essential cache eviction.
+pub const SOFT_MEMORY_LIMIT_KB: u64 = 24_576;
+/// Hard daemon RSS watermark (48 MiB): marks memory pressure as `"hard"`.
+pub const HARD_MEMORY_LIMIT_KB: u64 = 49_152;
+
+/// Kernel telemetry truncation indicators exposed in `ebpfstats` and `syshealth`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryTruncation {
+    pub ip_map: bool,
+    pub dns_ringbuf: bool,
+}
+
+/// Memory footprint & telemetry credibility snapshot for `ebpfstats` and `syshealth`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCredibility {
+    pub rss_kb: u64,
+    pub hwm_kb: u64,
+    pub soft_limit_kb: u64,
+    pub hard_limit_kb: u64,
+    pub pressure: String,
+    pub ip_map_entries: usize,
+    pub ip_map_capacity: usize,
+    pub dns_events_dropped: u64,
+    pub wal_pending_deltas: u64,
+    pub wal_last_flush_ts: u64,
+    pub truncated: TelemetryTruncation,
+}
+
+pub fn memory_pressure_label(rss_kb: u64) -> &'static str {
+    if rss_kb > HARD_MEMORY_LIMIT_KB {
+        "hard"
+    } else if rss_kb > SOFT_MEMORY_LIMIT_KB {
+        "soft"
+    } else {
+        "normal"
+    }
+}
+
+pub fn parse_proc_status_memory_kb(raw: &str) -> (u64, u64) {
+    let mut rss_kb = 0u64;
+    let mut hwm_kb = 0u64;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "VmRSS:" => rss_kb = val,
+            "VmHWM:" => hwm_kb = val,
+            _ => {}
+        }
+    }
+    (rss_kb, hwm_kb)
+}
+
+/// Read `(VmRSS, VmHWM)` in KiB from `/proc/self/status` (returns `(0, 0)` on non-Linux).
+pub fn read_proc_self_memory_kb() -> (u64, u64) {
+    match read_string_bounded(Path::new("/proc/self/status"), 16384) {
+        Some(raw) => parse_proc_status_memory_kb(&raw),
+        None => (0, 0),
     }
 }
 

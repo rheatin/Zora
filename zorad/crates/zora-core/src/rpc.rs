@@ -7,43 +7,55 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::Ipv6Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
-use tracing::debug;
+use tracing::{debug, info, warn};
 use zora_api::{RpcDispatchError, RpcDispatcher};
-use zora_ebpf::EbpfRuntime;
+use zora_ebpf::{DnsSample, EbpfRuntime, EbpfStatsSnapshot};
 use zora_geoip::GeoIpManager;
 use zora_ubus::{MethodSpec, UbusHandler, UbusInvokeError};
 
 use crate::honk::{HonkClient, ProxyEngineInfo};
+use crate::netlink;
 use crate::params::{param_bool, param_csv, param_i64, param_str, param_usize};
+use crate::snapshot::SnapshotHub;
 use crate::state::{
     de_bool_map_or_empty, de_bool_or_false, de_dev_4way_map, de_map_or_empty, de_opt_bool,
     de_opt_map, de_opt_number, de_opt_string, de_opt_u64_lenient, de_string_or_default,
     de_u64_lenient, de_u64_map_or_empty, de_vec_or_empty, detect_wan_dev, extract_ep_ip,
-    format_local_day, format_local_hour, is_private_or_special_ip, list_sys_net_devs,
-    local_day_start_ts, local_tm, normalize_mac, now_unix_secs, parse_day_ts, parse_wg_ini,
-    pid_alive, proc_find_pid_by_cmdline, proc_find_pid_by_name, read_arp_entries,
-    read_conntrack_entries, read_conntrack_stat, read_dhcp_leases, read_gateway_static,
-    read_global_ipv6, read_json_typed, read_loadavg, read_meminfo, read_string_bounded,
-    read_sys_br_ports, read_sys_net_attr, read_temp_c, read_trimmed, read_u64_file,
-    read_uci_option, read_uci_section_exists, read_uptime_secs, read_wg_uapi_socket, scan_procs,
-    statvfs_storage, udp_port_listening, JsonFileCache, MaybeObj, ProcEntry, SummaryCache,
+    format_local_day, format_local_hour, is_private_or_special_ip, is_private_or_special_ipv6,
+    list_sys_net_devs, local_day_start_ts, local_tm, memory_pressure_label, normalize_mac,
+    now_unix_secs, parse_day_ts, parse_wg_ini, pid_alive, proc_find_pid_by_cmdline,
+    proc_find_pid_by_name, read_arp_entries, read_conntrack_entries, read_conntrack_stat,
+    read_dhcp_leases, read_gateway_static, read_global_ipv6, read_json_typed, read_loadavg,
+    read_meminfo, read_proc_self_memory_kb, read_string_bounded, read_sys_br_ports,
+    read_sys_net_attr, read_temp_c, read_trimmed, read_u64_file, read_uci_option,
+    read_uci_section_exists, read_uptime_secs, read_wg_uapi_socket, scan_procs, statvfs_storage,
+    udp_port_listening, ArpEntry, JsonFileCache, MaybeObj, MemoryCredibility, ProcEntry,
+    SummaryCache, TelemetryTruncation, HARD_MEMORY_LIMIT_KB, SOFT_MEMORY_LIMIT_KB,
+};
+use crate::wal::{
+    WalConfig, WalDnsSample, WalIpSample, WalStatus, WalStore, WAL_COMPACT_BYTES,
 };
 use crate::{is_allowed_external, is_write_method, rpc_schema_json, ubus_method_specs};
 
-/// Runtime path configuration for [`ZoraDispatcher`]. All paths are strictly read-only in M1.
+/// Runtime path configuration for [`ZoraDispatcher`]. All paths are strictly read-only in M1
+/// except the isolated tmpfs WAL directory (`wal_dir`).
 #[derive(Debug, Clone)]
 pub struct ZoraConfig {
     pub state_dir: PathBuf,
     pub tmp_dir: PathBuf,
+    pub wal_dir: PathBuf,
+    pub wal_flush_secs: u64,
     pub leases_path: PathBuf,
     pub arp_path: PathBuf,
     pub conntrack_path: PathBuf,
@@ -63,6 +75,8 @@ impl Default for ZoraConfig {
         Self {
             state_dir: PathBuf::from("/etc/zora"),
             tmp_dir: PathBuf::from("/tmp"),
+            wal_dir: PathBuf::from("/tmp/zora-v4-wal"),
+            wal_flush_secs: 120,
             leases_path: PathBuf::from("/tmp/dhcp.leases"),
             arp_path: PathBuf::from("/proc/net/arp"),
             conntrack_path: PathBuf::from("/proc/net/nf_conntrack"),
@@ -87,6 +101,9 @@ pub struct ZoraDispatcher {
     honk: HonkClient,
     geoip: Arc<GeoIpManager>,
     ebpf: Arc<EbpfRuntime>,
+    wal: WalStore,
+    snapshots: SnapshotHub,
+    flow_rates: FlowRateTracker,
 }
 
 impl ZoraDispatcher {
@@ -94,6 +111,30 @@ impl ZoraDispatcher {
         let cache = JsonFileCache::new();
         let summaries = SummaryCache::new();
         let honk = HonkClient::new(cfg.state_dir.clone(), cfg.tmp_dir.clone(), cache.clone());
+        let (wal, replay) = WalStore::open(WalConfig {
+            dir: cfg.wal_dir.clone(),
+            flush_secs: cfg.wal_flush_secs,
+            compact_bytes: WAL_COMPACT_BYTES,
+        });
+        let restored_dns = replay.dns_entries.len();
+        for rec in replay.dns_entries {
+            ebpf.restore_dns_sample(DnsSample {
+                ip: rec.ip,
+                host: rec.host,
+                cnames: rec.cnames,
+                ts: rec.ts,
+                ifindex: rec.ifindex,
+            });
+        }
+        if replay.recovered_records > 0 || replay.truncated_tail_bytes > 0 {
+            info!(
+                dir = %cfg.wal_dir.display(),
+                recovered_records = replay.recovered_records,
+                restored_dns,
+                truncated_tail_bytes = replay.truncated_tail_bytes,
+                "replayed crash-safe Delta WAL on startup"
+            );
+        }
         Self {
             cfg,
             cache,
@@ -101,11 +142,117 @@ impl ZoraDispatcher {
             honk,
             geoip,
             ebpf,
+            wal,
+            snapshots: SnapshotHub::new(),
+            flow_rates: FlowRateTracker::default(),
         }
     }
 
     pub fn with_defaults(geoip: Arc<GeoIpManager>, ebpf: Arc<EbpfRuntime>) -> Self {
         Self::new(ZoraConfig::default(), geoip, ebpf)
+    }
+
+    /// Synchronously flush dirty kernel eBPF IP counters and DNS samples to the Delta WAL.
+    pub fn flush_wal_sync(&self, reason: &str) -> usize {
+        let stats = self.ebpf.stats();
+        let (ips, dns) = self.collect_wal_samples_from(&stats);
+        match self.wal.flush_if_dirty(&ips, &dns, reason) {
+            Ok(n) => n,
+            Err(err) => {
+                warn!(reason, error = %err, "WAL flush failed");
+                0
+            }
+        }
+    }
+
+    /// Compute pending dirty deltas and return current WAL operational status.
+    pub fn wal_status(&self) -> WalStatus {
+        let stats = self.ebpf.stats();
+        self.wal_status_with_stats(&stats)
+    }
+
+    /// Evaluate daemon memory watermarks. When VmRSS exceeds the 24 MiB soft watermark,
+    /// flushes dirty WAL deltas and evicts non-essential read caches without ever dropping
+    /// live eBPF telemetry or WAL state.
+    pub fn enforce_memory_watermark(&self) -> MemoryCredibility {
+        let (rss_kb, _) = read_proc_self_memory_kb();
+        if rss_kb > SOFT_MEMORY_LIMIT_KB {
+            let flushed = self.flush_wal_sync("memory_soft_watermark");
+            self.cache.clear();
+            self.snapshots.clear();
+            self.honk.clear_pool();
+            warn!(
+                rss_kb,
+                soft_limit_kb = SOFT_MEMORY_LIMIT_KB,
+                hard_limit_kb = HARD_MEMORY_LIMIT_KB,
+                flushed,
+                "soft memory watermark exceeded; flushed WAL and cleared read caches"
+            );
+        }
+        let stats = self.ebpf.stats();
+        let wal_st = self.wal_status_with_stats(&stats);
+        self.build_memory_credibility(&stats, &wal_st)
+    }
+
+    fn collect_wal_samples_from(
+        &self,
+        stats: &EbpfStatsSnapshot,
+    ) -> (Vec<WalIpSample>, Vec<WalDnsSample>) {
+        let ips = stats
+            .ip_counters
+            .iter()
+            .map(|c| WalIpSample {
+                ip: c.ip.clone(),
+                family: c.family,
+                rx_bytes: c.rx_bytes,
+                tx_bytes: c.tx_bytes,
+                rx_pkts: c.rx_pkts,
+                tx_pkts: c.tx_pkts,
+            })
+            .collect();
+        let dns = self
+            .ebpf
+            .dns_snapshot(0)
+            .into_iter()
+            .map(|d| WalDnsSample {
+                ip: d.ip,
+                host: d.host,
+                cnames: d.cnames,
+                ts: d.ts,
+                ifindex: d.ifindex,
+            })
+            .collect();
+        (ips, dns)
+    }
+
+    fn wal_status_with_stats(&self, stats: &EbpfStatsSnapshot) -> WalStatus {
+        let (ips, dns) = self.collect_wal_samples_from(stats);
+        let _ = self.wal.compute_pending_deltas(&ips, &dns);
+        self.wal.status()
+    }
+
+    fn build_memory_credibility(
+        &self,
+        stats: &EbpfStatsSnapshot,
+        wal_st: &WalStatus,
+    ) -> MemoryCredibility {
+        let (rss_kb, hwm_kb) = read_proc_self_memory_kb();
+        MemoryCredibility {
+            rss_kb,
+            hwm_kb,
+            soft_limit_kb: SOFT_MEMORY_LIMIT_KB,
+            hard_limit_kb: HARD_MEMORY_LIMIT_KB,
+            pressure: memory_pressure_label(rss_kb).to_string(),
+            ip_map_entries: stats.ip_map_entries,
+            ip_map_capacity: stats.ip_map_capacity,
+            dns_events_dropped: stats.dns_events_dropped,
+            wal_pending_deltas: wal_st.pending_deltas,
+            wal_last_flush_ts: wal_st.last_flush_ts,
+            truncated: TelemetryTruncation {
+                ip_map: stats.ip_map_truncated || stats.ip_map_entries >= stats.ip_map_capacity,
+                dns_ringbuf: stats.dns_events_dropped > 0,
+            },
+        }
     }
 
     /// Returns `zora_ubus::MethodSpec` definitions for all 18 M1 ubus methods.
@@ -157,7 +304,7 @@ impl ZoraDispatcher {
             "capabilities" => Ok(self.rpc_capabilities().await),
             "syshealth" => Ok(self.rpc_syshealth().await),
             "ipv6get" => Ok(self.rpc_ipv6get()),
-            "trafficlive" => Ok(self.rpc_trafficlive(&params)),
+            "trafficlive" => Ok(self.rpc_trafficlive(&params).await),
             "liveflows" => Ok(self.rpc_liveflows(&params).await),
             "proxymap" => Ok(self.rpc_proxymap().await),
             "modules_snapshot" => Ok(self.rpc_modules_snapshot(&params).await),
@@ -398,7 +545,7 @@ impl ZoraDispatcher {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
-                read_global_ipv6(Some(&wan_dev))
+                read_global_ipv6_prefer_netlink(Some(&wan_dev))
                     .into_iter()
                     .next()
                     .map(|(_, ip)| ip)
@@ -579,6 +726,59 @@ impl ZoraDispatcher {
         };
 
         let dnssec_proxy = check_dnssec_proxy(Path::new("/etc/dnsmasq.conf"));
+        let ebpf_st = self.ebpf.stats();
+        let wal_st = self.wal_status_with_stats(&ebpf_st);
+        let cred = self.build_memory_credibility(&ebpf_st, &wal_st);
+
+        let memory = json!({
+            "total_kb": mem.total_kb,
+            "avail_kb": mem.avail_kb,
+            "used_kb": mem.used_kb,
+            "pct": mem.pct,
+            "rss_kb": cred.rss_kb,
+            "hwm_kb": cred.hwm_kb,
+            "soft_limit_kb": cred.soft_limit_kb,
+            "hard_limit_kb": cred.hard_limit_kb,
+            "pressure": &cred.pressure,
+        });
+        let wan_latency = latest.as_ref().map(|l| {
+            json!({
+                "cn_ms": l.get("cn_ms"),
+                "proxy_ms": l.get("proxy_ms"),
+                "dns_ms": l.get("dns_ms"),
+            })
+        });
+        let gateway = json!({
+            "hostname": gws.hostname,
+            "model": gws.model,
+            "arch": gws.arch,
+            "cpu_model": gws.cpu_model,
+            "cpu_cores": gws.cpu_cores,
+            "openwrt_ver": gws.openwrt_ver,
+            "kernel": gws.kernel,
+            "temp_c": temp_c,
+            "uptime_s": uptime_s,
+            "storage": &storage,
+            "lan_dev": &lan_dev,
+            "lan_devs": lan_info.devs,
+            "lan_subnets": lan_info.subnets,
+            "lan_phys": lan_phys,
+            "lan_ip": lan_info.primary_ip,
+            "lan_mac": lan_mac,
+            "wan_dev": &wan_dev,
+            "wan_phys": wan_phys,
+            "wan_up": wan_up,
+            "wan_ip": wan_ip,
+            "wan_ip6": wan_ip6,
+            "wan_isp": wan_isp,
+            "wan_loc": wan_loc,
+            "wan_geo": wan_geo,
+            "wan_latency_ms": wan_latency_ms,
+            "wan_loss_pct": wan_loss_pct,
+            "wan_latency": wan_latency,
+            "dnssec_proxy": dnssec_proxy,
+            "stun": stun,
+        });
 
         json!({
             "success": true,
@@ -594,12 +794,8 @@ impl ZoraDispatcher {
                 "early_drop": ct_stat.early_drop,
                 "insert_failed": ct_stat.insert_failed,
             },
-            "memory": {
-                "total_kb": mem.total_kb,
-                "avail_kb": mem.avail_kb,
-                "used_kb": mem.used_kb,
-                "pct": mem.pct,
-            },
+            "memory": memory,
+            "credibility": &cred,
             "system": {
                 "load1": load.load1,
                 "load5": load.load5,
@@ -611,41 +807,7 @@ impl ZoraDispatcher {
                 "oom_last": "",
             },
             "storage": &storage,
-            "gateway": {
-                "hostname": gws.hostname,
-                "model": gws.model,
-                "arch": gws.arch,
-                "cpu_model": gws.cpu_model,
-                "cpu_cores": gws.cpu_cores,
-                "openwrt_ver": gws.openwrt_ver,
-                "kernel": gws.kernel,
-                "temp_c": temp_c,
-                "uptime_s": uptime_s,
-                "storage": &storage,
-                "lan_dev": &lan_dev,
-                "lan_devs": lan_info.devs,
-                "lan_subnets": lan_info.subnets,
-                "lan_phys": lan_phys,
-                "lan_ip": lan_info.primary_ip,
-                "lan_mac": lan_mac,
-                "wan_dev": &wan_dev,
-                "wan_phys": wan_phys,
-                "wan_up": wan_up,
-                "wan_ip": wan_ip,
-                "wan_ip6": wan_ip6,
-                "wan_isp": wan_isp,
-                "wan_loc": wan_loc,
-                "wan_geo": wan_geo,
-                "wan_latency_ms": wan_latency_ms,
-                "wan_loss_pct": wan_loss_pct,
-                "wan_latency": latest.as_ref().map(|l| json!({
-                    "cn_ms": l.get("cn_ms"),
-                    "proxy_ms": l.get("proxy_ms"),
-                    "dns_ms": l.get("dns_ms"),
-                })),
-                "dnssec_proxy": dnssec_proxy,
-                "stun": stun,
-            },
+            "gateway": gateway,
             "services": [
                 honk_svc,
                 qos_svc,
@@ -672,7 +834,7 @@ impl ZoraDispatcher {
         let lan_ra =
             read_uci_option(&self.cfg.uci_dir.join("dhcp"), "lan", "ra").unwrap_or_default();
 
-        let all_v6 = read_global_ipv6(None);
+        let all_v6 = read_global_ipv6_prefer_netlink(None);
         let wan_ip6 = all_v6
             .iter()
             .find(|(d, _)| d == &wan_dev)
@@ -701,7 +863,32 @@ impl ZoraDispatcher {
     // =========================================================================
     // 5. trafficlive
     // =========================================================================
-    fn rpc_trafficlive(&self, params: &Value) -> Value {
+    async fn rpc_trafficlive(&self, params: &Value) -> Value {
+        let range = param_str(params, "range", "today");
+        let day_raw = param_str(params, "day", "");
+        let day_sel = if is_yyyy_mm_dd(&day_raw) {
+            day_raw
+        } else {
+            String::new()
+        };
+        let start_at = param_str(params, "start_at", "");
+        let end_at = param_str(params, "end_at", "");
+        let s_ts = param_i64(params, "start_ts")
+            .or_else(|| (!start_at.is_empty()).then(|| start_at.parse::<i64>().ok()).flatten());
+        let e_ts = param_i64(params, "end_ts")
+            .or_else(|| (!end_at.is_empty()).then(|| end_at.parse::<i64>().ok()).flatten());
+        let cache_key = format!(
+            "{range}|{day_sel}|{start_at}|{end_at}|{}|{}",
+            s_ts.map(|v| v.to_string()).unwrap_or_default(),
+            e_ts.map(|v| v.to_string()).unwrap_or_default(),
+        );
+        self.snapshots
+            .trafficlive
+            .get_or_refresh(&cache_key, || async { self.build_trafficlive(params) })
+            .await
+    }
+
+    fn build_trafficlive(&self, params: &Value) -> Value {
         let now = now_unix_secs() as i64;
         let mut range = param_str(params, "range", "today");
         let day_raw = param_str(params, "day", "");
@@ -909,7 +1096,7 @@ impl ZoraDispatcher {
                     if du + dd + pu + pd > 0 {
                         dev_days_map.entry(ip.clone()).or_default().push(json!({
                             "day": k,
-                            "direct_up": du, "direct_dn": dd, "proxy_up": pu, "proxy_dn": pd,
+                            "du": du, "dd": dd, "pu": pu, "pd": pd,
                             "direct": du + dd, "proxy": pu + pd, "up": du + pu, "dn": dd + pd,
                             "total": du + dd + pu + pd,
                         }));
@@ -1075,8 +1262,22 @@ impl ZoraDispatcher {
     // 6. liveflows
     // =========================================================================
     async fn rpc_liveflows(&self, params: &Value) -> Value {
-        let engine_info = self.honk.detect_engine().await;
-        self.build_liveflows(&engine_info, params).await
+        let limit = param_usize(params, "limit", 30).clamp(5, 60);
+        let mode_raw = param_str(params, "mode", "all");
+        let filter_mode = match mode_raw.as_str() {
+            "proxy" | "direct" | "final" => mode_raw.as_str(),
+            _ => "all",
+        };
+        let filter_ip = param_str(params, "ip", "").trim().to_string();
+        let cache_key = format!("{limit}|{filter_mode}|{filter_ip}");
+
+        self.snapshots
+            .liveflows
+            .get_or_refresh(&cache_key, || async {
+                let engine_info = self.honk.detect_engine().await;
+                self.build_liveflows(&engine_info, params).await
+            })
+            .await
     }
 
     async fn build_liveflows(&self, engine_info: &ProxyEngineInfo, params: &Value) -> Value {
@@ -1089,6 +1290,7 @@ impl ZoraDispatcher {
         let filter_ip = param_str(params, "ip", "").trim().to_string();
 
         let lan_info = self.read_lan_info();
+        let app_matcher = self.summaries.apps_matcher(&self.state_path("apps.json"));
         let dns_ips: HashMap<String, MaybeObj<DnsIpEntrySlim>> =
             read_json_typed(&self.tmp_path("zora-dns-ips.json")).unwrap_or_default();
         let devs = self.collect_devices_readonly();
@@ -1104,11 +1306,17 @@ impl ZoraDispatcher {
             }
         }
 
+        // Priority: honk domain -> live eBPF DNS cache -> /tmp/zora-dns-ips.json
         let resolve_dom = |dom_raw: &str, dip: &str| -> String {
             if !dom_raw.is_empty() {
                 return dom_raw.to_string();
             }
             if !dip.is_empty() {
+                if let Some(sample) = self.ebpf.dns_lookup(dip) {
+                    if !sample.host.is_empty() {
+                        return sample.host;
+                    }
+                }
                 if let Some(h) = dns_ips
                     .get(dip)
                     .and_then(|e| e.0.as_ref())
@@ -1116,11 +1324,6 @@ impl ZoraDispatcher {
                     .filter(|s| !s.is_empty())
                 {
                     return h.to_string();
-                }
-                if let Some(sample) = self.ebpf.dns_lookup(dip) {
-                    if !sample.host.is_empty() {
-                        return sample.host;
-                    }
                 }
             }
             String::new()
@@ -1159,6 +1362,7 @@ impl ZoraDispatcher {
                 );
                 seen_4t.insert(k4);
                 let domain = resolve_dom(&c.domain, &c.dst_ip);
+                let app = app_matcher.match_flow(&domain, &c.dst_ip).to_string();
                 let dev_name = dev_by_ip.get(&c.src_ip).cloned().unwrap_or_default();
                 push_flow(FlowItem {
                     src_ip: c.src_ip,
@@ -1167,6 +1371,7 @@ impl ZoraDispatcher {
                     dst_port: c.dst_port,
                     network: c.network,
                     domain,
+                    app,
                     outbound: c.outbound,
                     node: c.node,
                     up: c.up,
@@ -1206,6 +1411,7 @@ impl ZoraDispatcher {
                 (ct.orig_bytes, ct.rep_bytes)
             };
             let domain = resolve_dom("", &rem_ip);
+            let app = app_matcher.match_flow(&domain, &rem_ip).to_string();
             let dev_name = dev_by_ip.get(&lan_ip).cloned().unwrap_or_default();
             push_flow(FlowItem {
                 src_ip: lan_ip,
@@ -1214,6 +1420,7 @@ impl ZoraDispatcher {
                 dst_port: rport,
                 network: ct.proto,
                 domain,
+                app,
                 outbound: "direct".to_string(),
                 node: String::new(),
                 up,
@@ -1225,6 +1432,9 @@ impl ZoraDispatcher {
                 dev_name,
             });
         }
+
+        // Compute active up_bps / dn_bps deltas across consecutive sightings before sorting.
+        self.flow_rates.update_batch(&mut filtered);
 
         filtered.sort_by(|a, b| {
             let ra = a.up_bps + a.dn_bps;
@@ -1265,7 +1475,7 @@ impl ZoraDispatcher {
                     "is_direct": f.is_direct,
                     "is_final": f.is_final,
                     "kind": if f.is_direct { "direct" } else { "proxy" },
-                    "app": "",
+                    "app": f.app,
                     "dev_name": f.dev_name,
                     "dst_geo": dst_geo,
                     "ingress": "",
@@ -1291,9 +1501,14 @@ impl ZoraDispatcher {
     // 7. proxymap
     // =========================================================================
     async fn rpc_proxymap(&self) -> Value {
-        let engine_info = self.honk.detect_engine().await;
-        let caps = self.build_capabilities(&engine_info).await;
-        self.build_proxymap(&engine_info, &caps).await
+        self.snapshots
+            .proxymap
+            .get_or_refresh(|| async {
+                let engine_info = self.honk.detect_engine().await;
+                let caps = self.build_capabilities(&engine_info).await;
+                self.build_proxymap(&engine_info, &caps).await
+            })
+            .await
     }
 
     async fn build_proxymap(&self, engine_info: &ProxyEngineInfo, caps: &Value) -> Value {
@@ -1618,40 +1833,59 @@ impl ZoraDispatcher {
     // 8. modules_snapshot
     // =========================================================================
     async fn rpc_modules_snapshot(&self, params: &Value) -> Value {
-        let engine_info = self.honk.detect_engine().await;
-        let caps = self.build_capabilities(&engine_info).await;
         let wants = param_csv(params, "wants");
-        let mut modules = Map::new();
-
-        for key in wants {
-            if modules.contains_key(&key) {
-                continue;
-            }
-            let val = match key.as_str() {
-                "live_flows" | "liveflows" => {
-                    Some(self.build_liveflows(&engine_info, &json!({ "limit": 30, "mode": "all" })).await)
-                }
-                "proxy_map" | "proxymap" => Some(self.build_proxymap(&engine_info, &caps).await),
-                "device_timeline" | "devicetimeline" => Some(self.rpc_devicetimeline()),
-                "wan_pulse" => Some(self.build_wanpulse(&caps)),
-                "dns_radar" => Some(self.build_dnsradar(&caps)),
-                "proxy_ledger" => Some(self.build_proxyledger(&caps)),
-                "ingress_radar" => Some(self.build_ingressradar()),
-                "autodirect" => Some(self.build_autodirectview(&caps)),
-                "groups_curfew" => Some(self.build_groups_curfew()),
-                _ => None,
-            };
-            if let Some(v) = val {
-                modules.insert(key, v);
+        let mut dedup_key = Vec::with_capacity(wants.len());
+        for k in &wants {
+            if !dedup_key.contains(k) {
+                dedup_key.push(k.clone());
             }
         }
+        let cache_key = dedup_key.join(",");
 
-        json!({
-            "success": true,
-            "running": true,
-            "capabilities": caps,
-            "modules": Value::Object(modules),
-        })
+        self.snapshots
+            .modules_snapshot
+            .get_or_refresh(&cache_key, || async move {
+                let engine_info = self.honk.detect_engine().await;
+                let caps = self.build_capabilities(&engine_info).await;
+                let mut modules = Map::new();
+
+                for key in wants {
+                    if modules.contains_key(&key) {
+                        continue;
+                    }
+                    let val = match key.as_str() {
+                        "live_flows" | "liveflows" => Some(
+                            Box::pin(self.build_liveflows(
+                                &engine_info,
+                                &json!({ "limit": 30, "mode": "all" }),
+                            ))
+                            .await,
+                        ),
+                        "proxy_map" | "proxymap" => {
+                            Some(Box::pin(self.build_proxymap(&engine_info, &caps)).await)
+                        }
+                        "device_timeline" | "devicetimeline" => Some(self.rpc_devicetimeline()),
+                        "wan_pulse" => Some(self.build_wanpulse(&caps)),
+                        "dns_radar" => Some(self.build_dnsradar(&caps)),
+                        "proxy_ledger" => Some(self.build_proxyledger(&caps)),
+                        "ingress_radar" => Some(self.build_ingressradar()),
+                        "autodirect" => Some(self.build_autodirectview(&caps)),
+                        "groups_curfew" => Some(self.build_groups_curfew()),
+                        _ => None,
+                    };
+                    if let Some(v) = val {
+                        modules.insert(key, v);
+                    }
+                }
+
+                json!({
+                    "success": true,
+                    "running": true,
+                    "capabilities": caps,
+                    "modules": Value::Object(modules),
+                })
+            })
+            .await
     }
 
     // =========================================================================
@@ -2199,55 +2433,134 @@ impl ZoraDispatcher {
         let v4_state = ips_summary.v4;
         let v6_state = ips_summary.v6;
 
-        let zb_out = if self.cfg.run_nft_selfcheck {
-            run_nft_list_zora_block().await
+        let nl_nft = if self.cfg.run_nft_selfcheck {
+            match netlink::query_nft_table_summary(
+                "zora_block",
+                &["blocked_mac", "blocked_ip4", "blocked_ip6"],
+            ) {
+                Ok(summary) => Some(summary),
+                Err(err) => {
+                    debug!(
+                        error = %err,
+                        "netlink nftables summary unavailable; falling back to nft CLI"
+                    );
+                    None
+                }
+            }
         } else {
-            String::new()
+            None
         };
-        let s4_out = extract_nft_block(&zb_out, "set", "blocked_ip4");
-        let s6_out = extract_nft_block(&zb_out, "set", "blocked_ip6");
-        let live4 = count_ipv4_tokens(&s4_out);
-        let live6 = usize::from(s6_out.contains("elements ="));
-        let set_ok = ((v4_state == 0 && live4 == 0)
-            || (v4_state > 0 && s4_out.contains("elements =")))
-            && ((v6_state == 0 && live6 == 0) || (v6_state > 0 && live6 > 0));
-        add(
-            "nftset",
-            set_ok,
-            format!(
-                "{v4_state}/{v6_state} IPv4/v6 in state, kernel v4={live4} v6={}",
-                if live6 > 0 { "present" } else { "empty" }
-            ),
-            if set_ok {
-                ""
-            } else {
-                "run sync to rebuild the nftables set"
-            },
-            None,
-        );
 
-        let hooked = extract_nft_block(&zb_out, "chain", "user_ip_input").contains("zora-ip")
-            || (v4_state + v6_state == 0);
-        let dev_rules = extract_nft_block(&zb_out, "chain", "user_pre_input")
-            .matches("zora:")
-            .count()
-            + extract_nft_block(&zb_out, "chain", "user_pre_forward")
-                .matches("zora:")
-                .count();
-        add(
-            "nfthook",
-            hooked,
-            format!(
-                "ip drop rule: {}, device rules in kernel: {dev_rules}",
-                if hooked { "present" } else { "missing" }
-            ),
-            if hooked {
-                ""
+        if let Some(summary) = nl_nft {
+            let live4 = summary.sets.get("blocked_ip4").copied().unwrap_or(0);
+            let live6 = summary.sets.get("blocked_ip6").copied().unwrap_or(0);
+            let has_mac_set = summary.sets.contains_key("blocked_mac");
+            let live_mac = summary.sets.get("blocked_mac").copied().unwrap_or(0);
+
+            let v4_ok = (v4_state == 0 && live4 == 0) || (v4_state > 0 && live4 > 0);
+            let v6_ok = (v6_state == 0 && live6 == 0) || (v6_state > 0 && live6 > 0);
+            let mac_ok = if has_mac_set {
+                (ns == 0 && live_mac == 0) || (ns > 0 && live_mac > 0)
             } else {
-                "firewall reload did not apply our rules"
-            },
-            None,
-        );
+                true
+            };
+            let table_ok = summary.table_exists || (v4_state == 0 && v6_state == 0 && ns == 0);
+            let set_ok = table_ok && v4_ok && v6_ok && mac_ok;
+            let mac_detail = if has_mac_set {
+                format!(" mac={live_mac}/{ns}")
+            } else {
+                String::new()
+            };
+            add(
+                "nftset",
+                set_ok,
+                format!(
+                    "{v4_state}/{v6_state} IPv4/v6 in state, kernel v4={live4} v6={live6}{mac_detail} (netlink)"
+                ),
+                if set_ok {
+                    ""
+                } else {
+                    "run sync to rebuild the nftables set"
+                },
+                None,
+            );
+
+            let ip_in_rules = summary.chains.get("user_ip_input").copied().unwrap_or(0);
+            let ip_fwd_rules = summary.chains.get("user_ip_forward").copied().unwrap_or(0);
+            let pre_in_rules = summary.chains.get("user_pre_input").copied().unwrap_or(0);
+            let pre_fwd_rules = summary.chains.get("user_pre_forward").copied().unwrap_or(0);
+            let dev_rules = pre_in_rules + pre_fwd_rules;
+
+            let ip_hooked = (summary.table_exists && ip_in_rules > 0 && ip_fwd_rules > 0)
+                || (v4_state + v6_state == 0);
+            let dev_hooked = (summary.table_exists && (dev_rules > 0 || (has_mac_set && live_mac > 0)))
+                || ns == 0;
+            let hooked = ip_hooked && dev_hooked;
+            add(
+                "nfthook",
+                hooked,
+                format!(
+                    "ip drop rule: {}, device rules in kernel: {dev_rules} (netlink)",
+                    if hooked { "present" } else { "missing" }
+                ),
+                if hooked {
+                    ""
+                } else {
+                    "firewall reload did not apply our rules"
+                },
+                None,
+            );
+        } else {
+            let zb_out = if self.cfg.run_nft_selfcheck {
+                run_nft_list_zora_block().await
+            } else {
+                String::new()
+            };
+            let s4_out = extract_nft_block(&zb_out, "set", "blocked_ip4");
+            let s6_out = extract_nft_block(&zb_out, "set", "blocked_ip6");
+            let live4 = count_ipv4_tokens(&s4_out);
+            let live6 = usize::from(s6_out.contains("elements ="));
+            let set_ok = ((v4_state == 0 && live4 == 0)
+                || (v4_state > 0 && s4_out.contains("elements =")))
+                && ((v6_state == 0 && live6 == 0) || (v6_state > 0 && live6 > 0));
+            add(
+                "nftset",
+                set_ok,
+                format!(
+                    "{v4_state}/{v6_state} IPv4/v6 in state, kernel v4={live4} v6={}",
+                    if live6 > 0 { "present" } else { "empty" }
+                ),
+                if set_ok {
+                    ""
+                } else {
+                    "run sync to rebuild the nftables set"
+                },
+                None,
+            );
+
+            let hooked = extract_nft_block(&zb_out, "chain", "user_ip_input").contains("zora-ip")
+                || (v4_state + v6_state == 0);
+            let dev_rules = extract_nft_block(&zb_out, "chain", "user_pre_input")
+                .matches("zora:")
+                .count()
+                + extract_nft_block(&zb_out, "chain", "user_pre_forward")
+                    .matches("zora:")
+                    .count();
+            add(
+                "nfthook",
+                hooked,
+                format!(
+                    "ip drop rule: {}, device rules in kernel: {dev_rules}",
+                    if hooked { "present" } else { "missing" }
+                ),
+                if hooked {
+                    ""
+                } else {
+                    "firewall reload did not apply our rules"
+                },
+                None,
+            );
+        }
 
         let gst = self.geoip.status();
         let mut geo_parts = Vec::new();
@@ -2663,6 +2976,24 @@ impl ZoraDispatcher {
             || proc_find_pid_by_cmdline(&procs, "wireguard-go").is_some()
             || proc_find_pid_by_cmdline(&procs, "wg-home/config.json").is_some();
 
+        // MTU priority: live /sys/class/net/wg0/mtu -> wg0.conf / sing-box -> wg-peers.json -> 1280
+        let sys_mtu = read_sys_net_attr("wg0", "mtu")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&m| (576..=9000).contains(&m));
+        let conf_mtu = conf
+            .mtu
+            .map(u32::from)
+            .filter(|&m| (576..=9000).contains(&m));
+        let meta_mtu = meta
+            .get("mtu")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .and_then(|m| u32::try_from(m).ok())
+            .filter(|&m| (576..=9000).contains(&m));
+        let mtu: u32 = sys_mtu.or(conf_mtu).or(meta_mtu).unwrap_or(1280);
+
         json!({
             "success": true,
             "running": true,
@@ -2670,7 +3001,7 @@ impl ZoraDispatcher {
             "interface": "wg0",
             "listen_port": conf.listen_port,
             "addresses": conf.addresses,
-            "mtu": conf.mtu,
+            "mtu": mtu,
             "server_public_key": server_pub,
             "endpoint_host": "",
             "listening": listening,
@@ -2839,13 +3170,17 @@ impl ZoraDispatcher {
                 json!({
                     "mac": d.mac,
                     "ip": d.ip,
+                    "ipv6": d.ipv6,
                     "host": d.host,
+                    "name": d.name,
                     "online": d.online,
                     "blocked": d.blocked,
                     "vendor": d.vendor,
                     "device_type": d.device_type,
                     "icon": d.icon,
+                    "first_seen": d.first_seen,
                     "is_new": d.is_new,
+                    "aliases": d.aliases,
                     "drop_packets": 0,
                     "drop_bytes": 0,
                 })
@@ -2867,6 +3202,8 @@ impl ZoraDispatcher {
     fn rpc_ebpfstats(&self) -> Value {
         let stats = self.ebpf.stats();
         let samples = self.ebpf.dns_snapshot(30);
+        let wal_st = self.wal_status_with_stats(&stats);
+        let cred = self.build_memory_credibility(&stats, &wal_st);
         json!({
             "success": true,
             "running": true,
@@ -2875,12 +3212,26 @@ impl ZoraDispatcher {
             "attached": &stats.attached,
             "l2_packets": stats.l2_packets,
             "l3_packets": stats.l3_packets,
+            "v4_packets": stats.v4_packets,
+            "v6_packets": stats.v6_packets,
             "dns_events_sent": stats.dns_events_sent,
             "dns_events_dropped": stats.dns_events_dropped,
             "dns_cache_entries": stats.dns_cache_entries,
+            "ip_map_entries": stats.ip_map_entries,
+            "ip_map_capacity": stats.ip_map_capacity,
+            "ip_map_truncated": stats.ip_map_truncated,
             "ip_counters": &stats.ip_counters,
             "stats": &stats,
             "dns_samples": samples,
+            "wal": &wal_st,
+            "memory": {
+                "rss_kb": cred.rss_kb,
+                "hwm_kb": cred.hwm_kb,
+                "soft_limit_kb": cred.soft_limit_kb,
+                "hard_limit_kb": cred.hard_limit_kb,
+                "pressure": &cred.pressure,
+            },
+            "credibility": &cred,
         })
     }
 
@@ -3006,7 +3357,46 @@ impl ZoraDispatcher {
         }
 
         let leases = read_dhcp_leases(&self.cfg.leases_path);
-        let arps = read_arp_entries(&self.cfg.arp_path);
+
+        let mut ipv6_by_mac_raw: HashMap<String, Vec<String>> = HashMap::new();
+        let arps: Vec<ArpEntry> = if self.cfg.arp_path == Path::new("/proc/net/arp") {
+            match netlink::dump_neighbors() {
+                Ok(neighbors) => {
+                    let mut v4_out = Vec::new();
+                    for n in neighbors {
+                        if !n.is_reachable || n.mac.is_empty() {
+                            continue;
+                        }
+                        let Some(mac) = normalize_mac(&n.mac) else {
+                            continue;
+                        };
+                        if n.family == netlink::LINUX_AF_INET {
+                            v4_out.push(ArpEntry {
+                                ip: n.ip,
+                                flags: format!("0x{:x}", n.state),
+                                mac,
+                                dev: ifindex_to_name(n.ifindex.max(0) as u32),
+                            });
+                        } else if n.family == netlink::LINUX_AF_INET6 {
+                            let list = ipv6_by_mac_raw.entry(mac).or_default();
+                            if !list.contains(&n.ip) {
+                                list.push(n.ip);
+                            }
+                        }
+                    }
+                    v4_out
+                }
+                Err(err) => {
+                    debug!(
+                        error = %err,
+                        "rtnetlink neighbor dump unavailable; falling back to /proc/net/arp"
+                    );
+                    read_arp_entries(&self.cfg.arp_path)
+                }
+            }
+        } else {
+            read_arp_entries(&self.cfg.arp_path)
+        };
 
         let mut arp_by_mac: HashMap<String, String> = HashMap::new();
         for a in &arps {
@@ -3018,17 +3408,104 @@ impl ZoraDispatcher {
             lease_by_mac.insert(l.mac.clone(), (l.ip.clone(), l.host.clone()));
         }
 
-        let resolve_alias = |mac: &str| -> String {
-            if let Some(v) = aliases.get(mac) {
+        let mut alias_map: HashMap<String, String> = HashMap::new();
+        if let Some(amap) = aliases.as_object() {
+            for (virt_raw, v) in amap {
+                let Some(virt) = normalize_mac(virt_raw) else {
+                    continue;
+                };
                 let target = v
                     .as_str()
                     .or_else(|| v.get("into").and_then(|x| x.as_str()));
-                if let Some(t) = target.and_then(normalize_mac) {
-                    return t;
+                if let Some(canon) = target.and_then(normalize_mac).filter(|c| c != &virt) {
+                    alias_map.insert(virt, canon);
                 }
             }
-            mac.to_string()
+        }
+
+        let resolve_alias = |mac: &str| -> String {
+            let mut cur = mac.to_string();
+            for _ in 0..4 {
+                if let Some(next) = alias_map.get(&cur) {
+                    if next == &cur {
+                        break;
+                    }
+                    cur = next.clone();
+                } else {
+                    break;
+                }
+            }
+            cur
         };
+
+        let mut reverse_aliases: HashMap<String, Vec<String>> = HashMap::new();
+        for virt in alias_map.keys() {
+            let canon = resolve_alias(virt);
+            if canon != *virt {
+                reverse_aliases.entry(canon).or_default().push(virt.clone());
+            }
+        }
+        for list in reverse_aliases.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+
+        // Normalize IPv6 neighbor list under canonical MACs as well.
+        let mut ipv6_by_canon: HashMap<String, Vec<String>> = HashMap::new();
+        for (raw_mac, ips) in ipv6_by_mac_raw {
+            let canon = resolve_alias(&raw_mac);
+            let dst = ipv6_by_canon.entry(canon).or_default();
+            for ip in ips {
+                if !dst.contains(&ip) {
+                    dst.push(ip);
+                }
+            }
+        }
+
+        // Normalize known_devices.json keys by canonical MAC so lookups work consistently.
+        let mut known_by_canon: HashMap<String, (String, String, u64)> = HashMap::new();
+        if let Some(kmap) = known.as_object() {
+            for (raw_mac, entry) in kmap {
+                let Some(norm) = normalize_mac(raw_mac) else {
+                    continue;
+                };
+                let canon = resolve_alias(&norm);
+                let kip = entry
+                    .get("ip")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        entry
+                            .get("last_ip")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                let khost = entry
+                    .get("host")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let kfirst = val_u64(entry.get("first").or_else(|| entry.get("first_seen")));
+                match known_by_canon.get_mut(&canon) {
+                    Some((cur_ip, cur_host, cur_first)) => {
+                        if cur_ip.is_empty() && !kip.is_empty() {
+                            *cur_ip = kip;
+                        }
+                        if cur_host.is_empty() && !khost.is_empty() {
+                            *cur_host = khost;
+                        }
+                        if kfirst > 0 && (*cur_first == 0 || kfirst < *cur_first) {
+                            *cur_first = kfirst;
+                        }
+                    }
+                    None => {
+                        known_by_canon.insert(canon, (kip, khost, kfirst));
+                    }
+                }
+            }
+        }
 
         let vendor_of = |mac: &str| -> String {
             let prefix = mac.get(0..8).unwrap_or("");
@@ -3045,13 +3522,20 @@ impl ZoraDispatcher {
         let mut order: Vec<String> = Vec::new();
         let mut by_mac: HashMap<String, DeviceRow> = HashMap::new();
 
-        let mut add = |raw_mac: &str, ip: &str, host: &str, online: bool| {
+        let mut add = |raw_mac: &str, ip: &str, host: &str, online: bool, force_offline: bool| {
             let Some(norm) = normalize_mac(raw_mac) else {
                 return;
             };
             let mac = resolve_alias(&norm);
-            let eff_online = pres_online.get(&mac).copied().unwrap_or(online);
+            let eff_online = if force_offline {
+                false
+            } else {
+                pres_online.get(&mac).copied().unwrap_or(online)
+            };
             if let Some(existing) = by_mac.get_mut(&mac) {
+                if force_offline {
+                    return;
+                }
                 if existing.ip.is_empty() && !ip.is_empty() {
                     existing.ip = ip.to_string();
                 }
@@ -3068,11 +3552,12 @@ impl ZoraDispatcher {
 
             let st = blocked.get(&mac);
             let vend = vendor_of(&mac);
+            let name_str = names.get(&mac).cloned().unwrap_or_default();
             let custom_name = st
                 .and_then(|s| s.get("host"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
-                .or_else(|| names.get(&mac).map(|s| s.as_str()));
+                .or_else(|| (!name_str.is_empty()).then_some(name_str.as_str()));
             let lease_host = lease_by_mac
                 .get(&mac)
                 .map(|(_, h)| h.as_str())
@@ -3087,7 +3572,10 @@ impl ZoraDispatcher {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let is_new = known.get(&mac).is_none();
+            let first_seen = known_by_canon.get(&mac).map(|x| x.2).unwrap_or(0);
+            let is_new = !known_by_canon.contains_key(&mac);
+            let dev_aliases = reverse_aliases.get(&mac).cloned().unwrap_or_default();
+            let dev_ipv6 = ipv6_by_canon.get(&mac).cloned().unwrap_or_default();
 
             order.push(mac.clone());
             by_mac.insert(
@@ -3095,28 +3583,41 @@ impl ZoraDispatcher {
                 DeviceRow {
                     mac,
                     ip: ip.to_string(),
+                    ipv6: dev_ipv6,
                     host: final_host,
+                    name: name_str,
                     online: eff_online,
                     blocked: st.is_some(),
                     vendor: vend,
                     device_type: "unknown".to_string(),
                     icon,
+                    first_seen,
                     is_new,
+                    aliases: dev_aliases,
                 },
             );
         };
 
         for l in &leases {
-            add(&l.mac, &l.ip, &l.host, arp_by_mac.contains_key(&l.mac));
+            add(&l.mac, &l.ip, &l.host, arp_by_mac.contains_key(&l.mac), false);
         }
         for a in &arps {
-            add(&a.mac, &a.ip, "", true);
+            add(&a.mac, &a.ip, "", true, false);
         }
         if let Some(m) = blocked.as_object() {
             for (mac, st) in m {
                 let ip = st.get("ip").and_then(|v| v.as_str()).unwrap_or("");
                 let host = st.get("host").and_then(|v| v.as_str()).unwrap_or("");
-                add(mac, ip, host, arp_by_mac.contains_key(mac));
+                add(mac, ip, host, arp_by_mac.contains_key(mac), false);
+            }
+        }
+
+        // Merge offline canonical devices from known_devices.json (aliases already folded).
+        let mut known_keys: Vec<String> = known_by_canon.keys().cloned().collect();
+        known_keys.sort();
+        for canon in known_keys {
+            if let Some((kip, khost, _)) = known_by_canon.get(&canon) {
+                add(&canon, kip, khost, false, true);
             }
         }
 
@@ -3566,7 +4067,7 @@ impl RpcDispatcher for ZoraDispatcher {
     async fn ws_snapshot(&self) -> Value {
         let ts = now_unix_secs();
         let status = self.rpc_status();
-        let trafficlive = self.rpc_trafficlive(&json!({ "range": "today" }));
+        let trafficlive = self.rpc_trafficlive(&json!({ "range": "today" })).await;
         let ebpf = self.rpc_ebpfstats();
         json!({
             "type": "telemetry",
@@ -3799,13 +4300,17 @@ struct PresenceFullSlim {
 struct DeviceRow {
     mac: String,
     ip: String,
+    ipv6: Vec<String>,
     host: String,
+    name: String,
     online: bool,
     blocked: bool,
     vendor: String,
     device_type: String,
     icon: String,
+    first_seen: u64,
     is_new: bool,
+    aliases: Vec<String>,
 }
 
 struct FlowItem {
@@ -3815,6 +4320,7 @@ struct FlowItem {
     dst_port: u16,
     network: String,
     domain: String,
+    app: String,
     outbound: String,
     node: String,
     up: u64,
@@ -3824,6 +4330,101 @@ struct FlowItem {
     is_direct: bool,
     is_final: bool,
     dev_name: String,
+}
+
+const MAX_FLOW_RATE_ENTRIES: usize = 512;
+const FLOW_RATE_TTL: Duration = Duration::from_secs(30);
+
+/// Bounded active-flow byte-rate tracker computing `up_bps` / `dn_bps` from consecutive
+/// `liveflows` sightings. Prunes entries older than 30s and caps capacity at 512 flows.
+#[derive(Default)]
+struct FlowRateTracker {
+    entries: Mutex<HashMap<String, (u64, u64, Instant)>>,
+}
+
+impl FlowRateTracker {
+    fn update_batch(&self, flows: &mut [FlowItem]) {
+        let now = Instant::now();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (_, _, ts)| now.saturating_duration_since(*ts) <= FLOW_RATE_TTL);
+
+        for f in flows.iter_mut() {
+            let key = format!(
+                "{}|{}:{}>{}:{}",
+                f.network, f.src_ip, f.src_port, f.dst_ip, f.dst_port
+            );
+            if let Some(&(prev_up, prev_dn, prev_ts)) = map.get(&key) {
+                let dt = now.saturating_duration_since(prev_ts).as_secs_f64();
+                if dt >= 0.05 {
+                    f.up_bps = if f.up >= prev_up {
+                        ((f.up - prev_up) as f64 / dt).round() as u64
+                    } else {
+                        0
+                    };
+                    f.dn_bps = if f.dn >= prev_dn {
+                        ((f.dn - prev_dn) as f64 / dt).round() as u64
+                    } else {
+                        0
+                    };
+                }
+                map.insert(key, (f.up, f.dn, now));
+            } else {
+                f.up_bps = 0;
+                f.dn_bps = 0;
+                if map.len() >= MAX_FLOW_RATE_ENTRIES {
+                    if let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, (_, _, ts))| *ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest);
+                    }
+                }
+                map.insert(key, (f.up, f.dn, now));
+            }
+        }
+    }
+}
+
+fn ifindex_to_name(ifindex: u32) -> String {
+    if ifindex == 0 {
+        return String::new();
+    }
+    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `buf` is a valid writable `IF_NAMESIZE`-byte buffer for POSIX `if_indextoname`.
+    let ptr = unsafe { libc::if_indextoname(ifindex, buf.as_mut_ptr()) };
+    if ptr.is_null() {
+        return format!("if{ifindex}");
+    }
+    // SAFETY: `if_indextoname` NUL-terminates `buf` on non-null return.
+    unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn read_global_ipv6_prefer_netlink(dev_filter: Option<&str>) -> Vec<(String, String)> {
+    match netlink::dump_global_ipv6_addrs() {
+        Ok(addrs) => {
+            let mut out = Vec::new();
+            for a in addrs {
+                if a.addr
+                    .parse::<Ipv6Addr>()
+                    .is_ok_and(|ip| is_private_or_special_ipv6(&ip))
+                {
+                    continue;
+                }
+                let dev = ifindex_to_name(a.ifindex);
+                if let Some(want) = dev_filter {
+                    if dev != want {
+                        continue;
+                    }
+                }
+                out.push((dev, a.addr));
+            }
+            out
+        }
+        Err(_) => read_global_ipv6(dev_filter),
+    }
 }
 
 struct LanInfo {
@@ -4364,6 +4965,8 @@ mod tests {
         let cfg = ZoraConfig {
             state_dir: state_dir.to_path_buf(),
             tmp_dir: tmp_dir.to_path_buf(),
+            wal_dir: tmp_dir.join(".wal"),
+            wal_flush_secs: 120,
             leases_path: tmp_dir.join("dhcp.leases"),
             arp_path: tmp_dir.join("arp"),
             conntrack_path: tmp_dir.join("nf_conntrack"),
@@ -4808,5 +5411,302 @@ mod tests {
             tmp_before, tmp_after,
             "tmp_dir MUST NOT be modified by any M1 RPC!"
         );
+    }
+
+    #[test]
+    fn test_apps_matcher_summary_host_ip_and_ignores_port_only() {
+        let td = TestDir::new("apps-matcher");
+        let path = td.path().join("apps.json");
+        let summaries = SummaryCache::new();
+
+        fs::write(
+            &path,
+            r#"{
+                "seq": 1,
+                "apps": [
+                    {
+                        "id": 1,
+                        "name": "WeChat",
+                        "class": "social",
+                        "curated": true,
+                        "sigs": [
+                            { "host": "weixin.qq.com" },
+                            { "host": "*.wechat.com" },
+                            { "ip": "101.226.103.0/24" }
+                        ]
+                    },
+                    {
+                        "id": 2,
+                        "name": "CustomWeChatAPI",
+                        "sigs": [
+                            { "host": "api.weixin.qq.com", "manual": true },
+                            { "ip": "101.226.103.42", "manual": true }
+                        ]
+                    },
+                    {
+                        "id": 3,
+                        "name": "Bilibili",
+                        "sigs": [
+                            { "host": "bilibili" },
+                            { "host": "upos-*.bilivideo.com" }
+                        ]
+                    },
+                    {
+                        "id": 4,
+                        "name": "KingOfGlory",
+                        "class": "game",
+                        "sigs": [
+                            { "proto": "tcp", "dport": "6000-9000" },
+                            { "proto": "udp", "dport": "8000" }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let matcher = summaries.apps_matcher(&path);
+
+        // Exact/manual takes priority over parent suffix.
+        assert_eq!(matcher.match_flow("api.weixin.qq.com", ""), "CustomWeChatAPI");
+        // Suffix match (leading dot / subdomain boundary).
+        assert_eq!(matcher.match_flow("sz.weixin.qq.com", ""), "WeChat");
+        assert_eq!(matcher.match_flow("service.wechat.com", ""), "WeChat");
+        assert_eq!(matcher.match_flow("wechat.com", ""), "WeChat");
+        assert_eq!(matcher.match_flow("notwechat.com", ""), "");
+        // Brand label match & mid-string wildcard match.
+        assert_eq!(matcher.match_flow("api.bilibili.tv", ""), "Bilibili");
+        assert_eq!(matcher.match_flow("upos-sz-mirror.bilivideo.com", ""), "Bilibili");
+        // IPv4 / CIDR match preferring manual /32 over /24.
+        assert_eq!(matcher.match_flow("", "101.226.103.42"), "CustomWeChatAPI");
+        assert_eq!(matcher.match_flow("", "101.226.103.99"), "WeChat");
+        // Port-only app MUST NEVER match (no host/ip signatures).
+        assert_eq!(matcher.match_flow("", "198.51.100.7"), "");
+        assert_eq!(matcher.match_flow("homeassistant.local", "198.51.100.7"), "");
+    }
+
+    #[tokio::test]
+    async fn test_rpc_list_merges_offline_known_devices_and_dedups_aliases() {
+        let state_td = TestDir::new("list-state");
+        let tmp_td = TestDir::new("list-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        fs::write(
+            sd.join("known_devices.json"),
+            r#"{
+                "aa:bb:cc:dd:ee:01": { "ip": "192.168.1.10", "first": 1700000001 },
+                "aa:bb:cc:dd:ee:99": { "ip": "192.168.1.10", "first": 1700000002 },
+                "aa:bb:cc:dd:ee:02": { "last_ip": "192.168.1.42", "first": 1700000010 },
+                "aa:bb:cc:dd:ee:88": { "ip": "192.168.1.42", "first": 1700000020 }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            sd.join("aliases.json"),
+            r#"{
+                "aa:bb:cc:dd:ee:99": "aa:bb:cc:dd:ee:01",
+                "aa:bb:cc:dd:ee:88": { "into": "aa:bb:cc:dd:ee:02" }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            sd.join("names.json"),
+            r#"{
+                "aa:bb:cc:dd:ee:01": "Desktop",
+                "aa:bb:cc:dd:ee:02": "Sleeping iPad"
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            sd.join("oui_cache.json"),
+            r#"{ "aa:bb:cc": { "v": "Apple" } }"#,
+        )
+        .unwrap();
+        fs::write(
+            sd.join("device_icons.json"),
+            r#"{ "aa:bb:cc:dd:ee:02": "tablet" }"#,
+        )
+        .unwrap();
+        fs::write(
+            td.join("dhcp.leases"),
+            "1799999999 aa:bb:cc:dd:ee:01 192.168.1.10 desktop *\n",
+        )
+        .unwrap();
+        fs::write(
+            td.join("arp"),
+            "IP address HW type Flags HW address Mask Device\n192.168.1.10 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n",
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(sd, td).await;
+        let res = RpcDispatcher::dispatch(&disp, "list", json!({})).await.unwrap();
+        let devs = res["devices"].as_array().unwrap();
+
+        // Only 2 canonical devices (virtual alias MACs .99 and .88 MUST NOT be emitted separately).
+        assert_eq!(devs.len(), 2);
+
+        let d1 = devs.iter().find(|d| d["mac"] == "aa:bb:cc:dd:ee:01").unwrap();
+        assert_eq!(d1["online"], true);
+        assert_eq!(d1["name"], "Desktop");
+        assert_eq!(d1["first_seen"], 1700000001);
+        assert_eq!(d1["aliases"], json!(["aa:bb:cc:dd:ee:99"]));
+
+        let d2 = devs.iter().find(|d| d["mac"] == "aa:bb:cc:dd:ee:02").unwrap();
+        assert_eq!(d2["online"], false);
+        assert_eq!(d2["ip"], "192.168.1.42");
+        assert_eq!(d2["name"], "Sleeping iPad");
+        assert_eq!(d2["host"], "Sleeping iPad");
+        assert_eq!(d2["vendor"], "Apple");
+        assert_eq!(d2["icon"], "tablet");
+        assert_eq!(d2["first_seen"], 1700000010);
+        assert_eq!(d2["blocked"], false);
+        assert_eq!(d2["is_new"], false);
+        assert_eq!(d2["aliases"], json!(["aa:bb:cc:dd:ee:88"]));
+    }
+
+    #[tokio::test]
+    async fn test_rpc_trafficlive_device_days_uses_v3_short_keys() {
+        let state_td = TestDir::new("tl-state");
+        let tmp_td = TestDir::new("tl-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        let today = format_local_day(now_unix_secs() as i64);
+        fs::write(
+            td.join("zora-traffic-hist.json"),
+            format!(
+                r#"{{"hours":{{}},"days":{{"{today}":{{"du":111,"dd":222,"pu":333,"pd":444,"wrx":666,"wtx":444,"dev":{{"192.168.1.20":[111,222,333,444]}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(sd, td).await;
+        let tl = RpcDispatcher::dispatch(&disp, "trafficlive", json!({ "range": "today" }))
+            .await
+            .unwrap();
+        let devs = tl["devices"].as_array().unwrap();
+        let dev = devs.iter().find(|d| d["ip"] == "192.168.1.20").unwrap();
+        let days = dev["days"].as_array().unwrap();
+        assert_eq!(days.len(), 1);
+        let d0 = &days[0];
+        assert_eq!(d0["day"], today);
+        assert_eq!(d0["du"], 111);
+        assert_eq!(d0["dd"], 222);
+        assert_eq!(d0["pu"], 333);
+        assert_eq!(d0["pd"], 444);
+        assert_eq!(d0["direct"], 333);
+        assert_eq!(d0["proxy"], 777);
+        assert_eq!(d0["up"], 444);
+        assert_eq!(d0["dn"], 666);
+        assert_eq!(d0["total"], 1110);
+        assert!(d0.get("direct_up").is_none());
+        assert!(d0.get("direct_dn").is_none());
+        assert!(d0.get("proxy_up").is_none());
+        assert!(d0.get("proxy_dn").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_rpc_wgget_mtu_priority_and_1280_fallback() {
+        let state_td = TestDir::new("wg-state");
+        let tmp_td = TestDir::new("wg-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        // Case 1: wg0.conf explicit MTU = 1420 overrides wg-peers.json meta.mtu.
+        fs::write(
+            sd.join("wg0.conf"),
+            "[Interface]\nListenPort = 51820\nAddress = 10.66.0.1/24\nMTU = 1420\n",
+        )
+        .unwrap();
+        fs::write(sd.join("wg-peers.json"), r#"{"mtu":1380,"peers":{}}"#).unwrap();
+
+        let disp = build_test_dispatcher(sd, td).await;
+        let wg1 = RpcDispatcher::dispatch(&disp, "wgget", json!({})).await.unwrap();
+        assert_eq!(wg1["success"], true);
+        assert_eq!(wg1["mtu"], 1420);
+
+        // Case 2: wg0.conf omits MTU -> reads meta.mtu from wg-peers.json.
+        fs::write(
+            sd.join("wg0.conf"),
+            "[Interface]\nListenPort = 51820\nAddress = 10.66.0.1/24\n",
+        )
+        .unwrap();
+        let wg2 = RpcDispatcher::dispatch(&disp, "wgget", json!({})).await.unwrap();
+        assert_eq!(wg2["mtu"], 1380);
+
+        // Case 3: neither wg0.conf nor wg-peers.json sets MTU -> fallback 1280 (never null).
+        fs::write(sd.join("wg-peers.json"), r#"{"peers":{}}"#).unwrap();
+        let disp3 = build_test_dispatcher(sd, td).await;
+        let wg3 = RpcDispatcher::dispatch(&disp3, "wgget", json!({})).await.unwrap();
+        assert_eq!(wg3["mtu"], 1280);
+    }
+
+    #[tokio::test]
+    async fn test_ebpfstats_and_syshealth_expose_memory_credibility_and_wal_replay() {
+        let state_td = TestDir::new("cred-state");
+        let tmp_td = TestDir::new("cred-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        // Seed a WAL record in tmp_dir/.wal and verify startup replay restores DNS into EbpfRuntime!
+        let wal_dir = td.join(".wal");
+        {
+            let (store, _) = WalStore::open(WalConfig {
+                dir: wal_dir.clone(),
+                flush_secs: 120,
+                compact_bytes: WAL_COMPACT_BYTES,
+            });
+            let dns = [WalDnsSample {
+                ip: "93.184.216.34".to_string(),
+                host: "example.com".to_string(),
+                cnames: vec![],
+                ts: now_unix_secs(),
+                ifindex: 2,
+            }];
+            assert_eq!(store.flush_if_dirty(&[], &dns, "seed").unwrap(), 1);
+        }
+
+        let disp = build_test_dispatcher(sd, td).await;
+        let es = RpcDispatcher::dispatch(&disp, "ebpfstats", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(es["success"], true);
+        assert_eq!(es["ip_map_capacity"], 4096);
+        assert_eq!(es["ip_map_truncated"], false);
+        assert!(es["v4_packets"].is_u64());
+        assert!(es["v6_packets"].is_u64());
+        assert!(es["wal"].is_object());
+        assert_eq!(es["wal"]["recovered_records"], 1);
+        assert_eq!(es["dns_cache_entries"], 1);
+
+        let sh = RpcDispatcher::dispatch(&disp, "syshealth", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(sh["success"], true);
+
+        for (label, doc) in [("ebpfstats", &es), ("syshealth", &sh)] {
+            let cred = &doc["credibility"];
+            assert!(cred.is_object(), "{label} must include credibility object");
+            assert_eq!(cred["soft_limit_kb"], SOFT_MEMORY_LIMIT_KB);
+            assert_eq!(cred["hard_limit_kb"], HARD_MEMORY_LIMIT_KB);
+            assert_eq!(cred["soft_limit_kb"], 24_576);
+            assert_eq!(cred["hard_limit_kb"], 49_152);
+            assert_eq!(cred["ip_map_capacity"], 4096);
+            assert!(cred["wal_pending_deltas"].is_u64());
+            assert!(cred["wal_last_flush_ts"].is_u64());
+            assert_eq!(cred["truncated"]["ip_map"], false);
+            assert_eq!(cred["truncated"]["dns_ringbuf"], false);
+
+            let mem = &doc["memory"];
+            assert!(mem["rss_kb"].is_u64(), "{label}.memory.rss_kb missing");
+            assert!(mem["hwm_kb"].is_u64(), "{label}.memory.hwm_kb missing");
+            assert_eq!(mem["soft_limit_kb"], 24_576);
+            assert_eq!(mem["hard_limit_kb"], 49_152);
+            assert!(
+                matches!(mem["pressure"].as_str(), Some("normal" | "soft" | "hard")),
+                "{label}.memory.pressure invalid"
+            );
+        }
     }
 }

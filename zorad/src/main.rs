@@ -19,6 +19,8 @@ use zora_ubus::{UbusHandler, UbusServer, DEFAULT_UBUS_SOCK};
 const DEFAULT_UBUS_OBJECT: &str = "zora.v4";
 const DEFAULT_STATE_DIR: &str = "/etc/zora";
 const DEFAULT_TMP_DIR: &str = "/tmp";
+const DEFAULT_WAL_DIR: &str = "/tmp/zora-v4-wal";
+const DEFAULT_WAL_FLUSH_SECS: u64 = 120;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TOKIO_WORKER_THREADS: usize = 2;
 
@@ -30,6 +32,8 @@ struct ServeOptions {
     web_dir: Option<PathBuf>,
     state_dir: PathBuf,
     tmp_dir: PathBuf,
+    wal_dir: PathBuf,
+    wal_flush_secs: u64,
     token_file: PathBuf,
     api_config: PathBuf,
     cors_origins: Vec<String>,
@@ -50,6 +54,8 @@ impl Default for ServeOptions {
             web_dir: None,
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
             tmp_dir: PathBuf::from(DEFAULT_TMP_DIR),
+            wal_dir: PathBuf::from(DEFAULT_WAL_DIR),
+            wal_flush_secs: DEFAULT_WAL_FLUSH_SECS,
             token_file: PathBuf::from(DEFAULT_TOKENS_PATH),
             api_config: PathBuf::from(DEFAULT_CONFIG_PATH),
             cors_origins: Vec::new(),
@@ -81,7 +87,7 @@ enum TokenCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
-    Serve(ServeOptions),
+    Serve(Box<ServeOptions>),
     Token(TokenCommand),
     Version,
     Help,
@@ -103,6 +109,8 @@ fn help_text() -> &'static str {
         "    --web-dir DIR           Optional static SPA directory to serve\n",
         "    --state-dir DIR         Persistent state directory (default: /etc/zora)\n",
         "    --tmp-dir DIR           Runtime tmpfs directory (default: /tmp)\n",
+        "    --wal-dir PATH          Crash-safe Delta WAL directory (default: /tmp/zora-v4-wal)\n",
+        "    --wal-flush-secs N      Periodic WAL flush interval in secs, 0=off (default: 120)\n",
         "    --token-file PATH       API token store path (default: /etc/zora/api_tokens.json)\n",
         "    --api-config PATH       API config path (default: /etc/zora/api_config.json)\n",
         "    --cors-origin ORIGIN    Allowed CORS/WS origin (repeatable)\n",
@@ -184,6 +192,15 @@ fn parse_serve_args(args: &[String]) -> Result<Command, String> {
             "--tmp-dir" => {
                 opts.tmp_dir = PathBuf::from(next_value(flag, inline, &mut iter)?);
             }
+            "--wal-dir" => {
+                opts.wal_dir = PathBuf::from(next_value(flag, inline, &mut iter)?);
+            }
+            "--wal-flush-secs" => {
+                let val = next_value(flag, inline, &mut iter)?;
+                opts.wal_flush_secs = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --wal-flush-secs '{val}': {e}"))?;
+            }
             "--token-file" => {
                 opts.token_file = PathBuf::from(next_value(flag, inline, &mut iter)?);
             }
@@ -222,7 +239,7 @@ fn parse_serve_args(args: &[String]) -> Result<Command, String> {
         }
     }
 
-    Ok(Command::Serve(opts))
+    Ok(Command::Serve(Box::new(opts)))
 }
 
 fn parse_token_args(args: &[String]) -> Result<Command, String> {
@@ -338,7 +355,7 @@ fn parse_token_args(args: &[String]) -> Result<Command, String> {
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let Some(first) = args.first().map(String::as_str) else {
-        return Ok(Command::Serve(ServeOptions::default()));
+        return Ok(Command::Serve(Box::default()));
     };
 
     match first {
@@ -581,6 +598,8 @@ async fn run_serve(opts: ServeOptions) -> Result<(), String> {
     let zora_cfg = ZoraConfig {
         state_dir: opts.state_dir.clone(),
         tmp_dir: opts.tmp_dir.clone(),
+        wal_dir: opts.wal_dir.clone(),
+        wal_flush_secs: opts.wal_flush_secs,
         ..ZoraConfig::default()
     };
     let dispatcher = Arc::new(ZoraDispatcher::new(
@@ -588,6 +607,49 @@ async fn run_serve(opts: ServeOptions) -> Result<(), String> {
         Arc::clone(&geoip),
         Arc::clone(&ebpf),
     ));
+
+    let wal_handle = if opts.wal_flush_secs > 0 {
+        let disp = Arc::clone(&dispatcher);
+        let mut wal_shutdown = shutdown_rx.clone();
+        let interval_secs = opts.wal_flush_secs;
+        info!(
+            wal_dir = %opts.wal_dir.display(),
+            flush_secs = interval_secs,
+            "starting periodic Delta WAL flush and memory watermark task"
+        );
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    changed = wal_shutdown.changed() => {
+                        if changed.is_err() || *wal_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let flushed = disp.flush_wal_sync("periodic");
+                        let cred = disp.enforce_memory_watermark();
+                        if flushed > 0 || cred.pressure != "normal" {
+                            info!(
+                                flushed,
+                                rss_kb = cred.rss_kb,
+                                pressure = %cred.pressure,
+                                "periodic WAL/watermark tick completed"
+                            );
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        info!(
+            wal_dir = %opts.wal_dir.display(),
+            "periodic WAL flush timer disabled (--wal-flush-secs 0); shutdown flush remains active"
+        );
+        None
+    };
 
     let ubus_handle = if opts.no_ubus {
         info!("ubus transport disabled (--no-ubus)");
@@ -647,6 +709,18 @@ async fn run_serve(opts: ServeOptions) -> Result<(), String> {
 
     wait_watch_true(shutdown_rx).await;
     signal_task.abort();
+
+    if let Some(handle) = wal_handle {
+        let _ = handle.await;
+    }
+
+    let wal_t0 = std::time::Instant::now();
+    let wal_flushed = dispatcher.flush_wal_sync("shutdown");
+    info!(
+        flushed = wal_flushed,
+        elapsed_ms = wal_t0.elapsed().as_millis() as u64,
+        "completed synchronous shutdown WAL flush"
+    );
 
     let mut first_err: Option<String> = None;
 
@@ -729,7 +803,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match rt.block_on(run_serve(opts)) {
+            match rt.block_on(run_serve(*opts)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -752,12 +826,16 @@ mod tests {
     fn parse_default_and_explicit_serve_flags() {
         assert_eq!(
             parse_args(&sv(&[])).unwrap(),
-            Command::Serve(ServeOptions::default())
+            Command::Serve(Box::default())
         );
         assert_eq!(
             parse_args(&sv(&["serve"])).unwrap(),
-            Command::Serve(ServeOptions::default())
+            Command::Serve(Box::default())
         );
+
+        let default_opts = ServeOptions::default();
+        assert_eq!(default_opts.wal_dir, PathBuf::from("/tmp/zora-v4-wal"));
+        assert_eq!(default_opts.wal_flush_secs, 120);
 
         let parsed = parse_args(&sv(&[
             "serve",
@@ -771,6 +849,9 @@ mod tests {
             "--state-dir",
             "/tmp/state",
             "--tmp-dir=/tmp/run",
+            "--wal-dir",
+            "/tmp/custom-wal",
+            "--wal-flush-secs=0",
             "--token-file",
             "/tmp/tokens.json",
             "--api-config",
@@ -791,6 +872,8 @@ mod tests {
                 assert_eq!(opts.web_dir, Some(PathBuf::from("/srv/zora")));
                 assert_eq!(opts.state_dir, PathBuf::from("/tmp/state"));
                 assert_eq!(opts.tmp_dir, PathBuf::from("/tmp/run"));
+                assert_eq!(opts.wal_dir, PathBuf::from("/tmp/custom-wal"));
+                assert_eq!(opts.wal_flush_secs, 0);
                 assert_eq!(opts.token_file, PathBuf::from("/tmp/tokens.json"));
                 assert_eq!(opts.api_config, PathBuf::from("/tmp/api.json"));
                 assert!(opts.no_ebpf);
@@ -800,6 +883,8 @@ mod tests {
             }
             other => panic!("expected Serve, got {other:?}"),
         }
+
+        assert!(parse_args(&sv(&["serve", "--wal-flush-secs", "not-a-num"])).is_err());
     }
 
     #[test]

@@ -10,6 +10,7 @@ zora-geoip = { path = "../zora-geoip" }
 zora-ebpf = { path = "../zora-ebpf" }
 zora-api = { path = "../zora-api" }
 
+arc-swap = "1"
 async-trait = "0.1"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
