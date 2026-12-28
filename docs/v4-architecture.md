@@ -2,7 +2,7 @@
 
 > **Branch**: `v4/rust-ebpf-core` (active v4.0 development) · **`main`** remains the stable `v3.10.x` production branch (`625c765`).
 > **Target platform**: OpenWrt 25.12.6+ · Linux kernel `6.12.112` (CO-RE BTF + TCX) · `x86_64` / `aarch64` · 2 GB RAM budget.
-> **Milestone Status**: **M2 COMPLETE** — **`64/162` RPCs** (`18` M1 + `46` M2 = **100%** of all read-only RPCs) are live on both `zora-ubus` (`zora.v4`) and `:9530` External Panel API under `readonly` scope. The `88` M3 write RPCs remain gated `403`/unimplemented; the `10` internal RPCs remain permanently blocked `403` on `:9530`.
+> **Milestone Status**: **M3 CODE-COMPLETE** — **`162/162` RPCs** (`18` M1 read-only + `46` M2 read-only + `88` M3 write RPCs + `10` internal RPCs / `2s`/`10s`/`15s`/`55s` Tokio background schedulers) implemented across both `zora-ubus` and `:9530` External Panel API (`152` external = `64` `readonly` + `88` `admin`; `10` internal permanently blocked `403` on `:9530`). Ready for `--read-only` shadow soak on the live router (`zora.v4`) before live cutover to `zora.core`.
 
 ---
 
@@ -19,8 +19,8 @@ Zora v4.0 replaces the v3 multi-process Lua 5.1 / shell stack (`rpcd/zora.core` 
    - **Reconcile from scratch**: derived artifacts (`nftables` sets, DSCP maps, `honk` bypass includes) are always recomputed declaratively rather than appended.
    - **Flash wear protection**: persistent config remains in `/etc/zora/*.json` (wire- and file-compatible with v3.10.x); high-frequency telemetry samples live exclusively in memory and `/tmp/zora-*` (tmpfs).
 3. **Zero-Downtime Shadow Rollout (M1 -> M2 -> M3)**:
-   - In **M1 & M2 (COMPLETE — `64/162` read-only RPCs live)**, `zorad` registers on ubus as **`zora.v4`** alongside production `zora.core` (strictly read-only), enabling side-by-side parity verification across 100% of read-only RPCs without touching LuCI, `/etc/zora/*`, or firewall tables.
-   - In **M3 (upcoming)**, once all 88 write/kernel RPCs pass parity tests, `zorad` cuts over to **`zora.core`** and retires `zora-watch` / `zora-dnslearn` / `rpcd/zora.core`.
+   - In **M1 & M2 (COMPLETE — `64/162` read-only RPCs)**, `zorad` registers on ubus as **`zora.v4`** alongside production `zora.core` (strictly read-only), enabling side-by-side parity verification across 100% of read-only RPCs without touching LuCI, `/etc/zora/*`, or firewall tables.
+   - In **M3 (CODE-COMPLETE — `162/162` RPCs + 10 Tokio schedulers)**, all `88` write/kernel RPCs and `10` internal RPCs (`2s`/`10s`/`15s`/`55s` Tokio background loops) are implemented. Operators first run a **`--read-only` shadow soak** on `zora.v4` (rejecting write/internal RPCs and keeping schedulers 100% passive with zero disk/kernel mutations), then cut over live to **`zora.core`** and retire `zora-watch` / `zora-dnslearn` / `rpcd/zora.core`.
 
 ---
 
@@ -77,8 +77,8 @@ Both transports feed a **single shared async RPC Dispatcher** (`Arc<AppState>`),
 - **Message Size Bound (`UBUS_MAX_MSGLEN = 1048576`)**:
   - Enforces the 1 MiB `ubusd` wire limit (`1048576` bytes, matching OpenWrt 24.10/25.12 `ubusd`). Oversized list/series responses apply deterministic truncation or pagination before framing so `ubusd` never drops the peer socket.
 - **Parallel Coexistence & Cutover**:
-  - **M1 / M2**: registers `zora.v4` (non-invasive shadow object; legacy `zora.core` continues serving LuCI untouched).
-  - **M3**: switches object name to `zora.core` with full 161+1 RPC parity.
+  - **Shadow Soak (`--read-only`)**: registers `zora.v4` (non-invasive shadow object; legacy `zora.core` continues serving LuCI untouched while write/internal RPCs are rejected and background schedulers stay passive).
+  - **M3 Live Cutover**: removes `--read-only` and switches `--ubus-object` to `zora.core` with full `162/162` RPC parity and active Tokio schedulers.
 
 ### 2.2 Transport B — `axum 0.8` External Panel API (`127.0.0.1:9530`)
 
@@ -106,7 +106,7 @@ Built with `axum 0.8` and `tokio`, listening on loopback **`127.0.0.1:9530`** by
    - Incoming bearer tokens are SHA-256 hashed and compared against stored 32-byte digests using **`subtle::ConstantTimeEq`** to eliminate timing side-channels.
 4. **Scope-Based RBAC (`readonly` vs `admin`)**:
    - `readonly`: permitted to call `GET /api/v1/schema`, all 64 M1+M2 read-only RPCs (100% read-only coverage), and subscribe to read-only WS telemetry channels.
-   - `admin`: permitted to call all externally exposed read and write (M3) RPCs (the 88 M3 write RPCs remain gated `403`/unimplemented until M3 cutover).
+   - `admin`: permitted to call all 152 externally exposed RPCs (`64` read-only + `88` M3 write RPCs). When `--read-only` shadow mode is enabled, all `88` write RPCs (and `10` internal RPCs on ubus) are rejected before handler entry with HTTP `403` / `UBUS_STATUS_PERMISSION_DENIED`.
 5. **WebSocket Authentication (Zero Query-String Secrets)**:
    - **Query-string `?token=...` is strictly banned**: any upgrade request carrying `token` or `access_token` in the URL query string is rejected immediately (`400 Bad Request`) so bearer credentials never enter Lucky access logs, proxy caches, or browser `Referer` headers.
    - **First-Frame Auth**: after upgrade, the client has a **3-second deadline** to send `{"type":"auth","token":"zora_tok_..."}` (or `{"type":"auth","ticket":"..."}` using a 30s single-use ticket from `POST /api/v1/ws-ticket`). Missing, invalid, or expired auth closes the socket immediately with WebSocket close code **`4001`**.
@@ -143,18 +143,26 @@ After `auth_ok`, the server streams 1-second telemetry ticks using a sequence-tr
 | Client -> Server | `resync` | `{"type":"resync"}` | Immediately replies with a `mode: "full"` frame carrying the latest cached broadcast snapshot (resets checkpoint counter) |
 | Client -> Server | `subscribe` | `{"type":"subscribe","delta":false}` | Opts out of RFC 7396 patches (`delta: false` forces `mode: "full"` on every tick; `delta: true` re-enables delta mode starting from a fresh full frame) |
 
-### 2.4 Modular `zora-core` RPC Layout (`64/162` Read-Only RPCs)
+### 2.4 Modular `zora-core` RPC Layout (`162/162` RPCs + Background Schedulers)
 
-To keep the shared async dispatcher clean and maintainable as coverage scales from 18 to 64+ RPCs, `zora-core` splits the 46 M2 read-only RPCs across 5 domain-scoped modules alongside the M1 core dispatcher (`rpc.rs`):
+To keep the shared async dispatcher clean and maintainable across all `162/162` RPCs, `zora-core` organizes read-only handlers (`64`), shared write/security primitives (`write_util.rs`), domain-scoped M3 write modules (`88`), and internal RPCs / background Tokio schedulers (`10`) into dedicated modules:
 
-| Module (`zorad/crates/zora-core/src/`) | Count | Scope | Implemented RPC Methods |
+| Module (`zorad/crates/zora-core/src/`) | Count | Scope | Implemented RPC Methods & Responsibilities |
 |---|---:|---|---|
-| `rpc.rs` | **18** | M1 Core (`readonly`) | Dispatcher core, relaxed param layer, `arc-swap` hub & 18 M1 read-only RPCs (`status`, `capabilities`, `syshealth`, `ipv6get`, `trafficlive`, `liveflows`, `proxymap`, `modules_snapshot`, `devicetimeline`, `dashboard`, `selfcheck`, `feedlist`, `feedpresets`, `geoipstatus`, `wgget`, `tunnelsget`, `list`, `ebpfstats`) |
+| `rpc.rs` | **18** | M1 Core (`readonly`) | Dispatcher core, relaxed param layer, `--read-only` pre-dispatch gate, `arc-swap` hub & 18 M1 read-only RPCs (`status`, `capabilities`, `syshealth`, `ipv6get`, `trafficlive`, `liveflows`, `proxymap`, `modules_snapshot`, `devicetimeline`, `dashboard`, `selfcheck`, `feedlist`, `feedpresets`, `geoipstatus`, `wgget`, `tunnelsget`, `list`, `ebpfstats`) |
 | `rpc_telemetry.rs` | **7** | M2 Telemetry (`readonly`) | `trafficseries`, `trend`, `devicetraffic`, `wanpulse`, `wanpulseseries`, `proxyledger`, `flows` |
 | `rpc_appid.rs` | **5** | M2 AppID (`readonly`) | `applist`, `appstats`, `appendpoints`, `devapps`, `siglist` |
 | `rpc_security.rs` | **7** | M2 Security / DNS / Ingress (`readonly`) | `dnsradar`, `domainhits`, `domainlist`, `ingressradar`, `iplist`, `blockaudit`, `loglist` |
 | `rpc_policy.rs` | **12** | M2 Policy & Rules (`readonly`) | `grouplist`, `schedlist`, `portlist`, `portpresets`, `qoslist`, `gameqosget`, `tagview`, `wllist`, `knownlist`, `proxylist`, `autoget`, `autodirectview` |
 | `rpc_system.rs` | **15** | M2 System & Config (`readonly`) | `storagestatus`, `evloglist`, `prefsget`, `featuresget`, `customiconsget`, `iconsearch`, `notifyget`, `alertcfgget`, `dailyreportpreview`, `exportconfig`, `adguardstatus`, `stuncheck`, `updatecheck`, `updatestatus`, `wallpaperget` |
+| `write_util.rs` | — | M3 Shared Write Primitives | Atomic `0644`/`0600` pre-write persistence, unified `ParsedCidr::overlaps` trusted-proxy engine, hardened SSRF guard (manual redirect re-validation + DNS IP pinning + streaming cap), symlink-safe canonicalization |
+| `rpc_write_config.rs` | **16** | M3 Config / Storage / Update (`admin`) | 16 config, storage, logs, wallpaper & hot-update write RPCs (`prefsset`, `featuresset`, `customiconset`, `deviceiconset`, `rename`, `knownadd`, `storageclean`, `storagepolicyset`, `evlogclear`, `evlogdebug`, `importconfig`, `importfile`, `trafficreset`, `wallpaperrefresh`, `wallpaperupload`, `updateapply`) |
+| `rpc_write_notify.rs` | **11** | M3 Notify / Alert / Auto (`admin`) | 11 notification, alert, auto-ban & trusted-proxy write RPCs (`notifyadd`, `notifydel`, `notifytoggle`, `notifyevents`, `notifychannelset`, `notifytest`, `alertcfgset`, `dailyreporttest`, `autoset`, `proxyadd`, `proxydel`) |
+| `rpc_write_proxy_wg.rs` | **14** | M3 Proxy / WG / GeoIP / Scan (`admin`) | 14 proxy, WireGuard, GeoIP & LAN scan write RPCs (`proxyselect`, `proxybudgetset`, `proxyledgerprune`, `autodirectact`, `wgset`, `wgadd`, `wgdel`, `wgrename`, `wgpeerips`, `wgservice`, `geoipset`, `geoipdownload`, `geoipdel`, `scan`) |
+| `rpc_write_apps_feeds.rs` | **10** | M3 AppID / Feeds / Fix (`admin`) | 10 AppID, external feed & selfcheck-fix write RPCs (`appseed`, `appdel`, `sigadd`, `sigdel`, `sigrestore`, `feedadd`, `feeddel`, `feedset`, `feedrefresh`, `fix`) |
+| `rpc_write_firewall.rs` | **24** | M3 Firewall (`admin`) | 24 MAC/IP/group/schedule/port/panic firewall write RPCs (`block`, `unblock`, `unblock_all`, `ipadd`, `ipdel`, `ipflush`, `wladd`, `wldel`, `groupadd`, `groupset`, `groupdel`, `curfew`, `schedadd`, `schedset`, `scheddel`, `schedtoggle`, `schedeval`, `portadd`, `portdel`, `porttoggle`, `porttemplate`, `panic`, `expire`, `sync`); standalone `inet zora_block` w/ `nft -c -f` temp dry-run before rule-file write |
+| `rpc_write_qos_domains.rs` | **13** | M3 QoS / Limit / Domains (`admin`) | 13 QoS, rate-limit, IPv6 & domain-blocking write RPCs (`qosadd`, `qosdel`, `gameqosset`, `limitset`, `limitdel`, `ipv6set`, `domainadd`, `domaindel`, `domainallow`, `domainallowdel`, `domaintoggle`, `domaintogglelog`, `domainpause`); standalone `inet zora_limit`/`inet zora_tag`, dnsmasq `0644` + `SIGHUP` only |
+| `scheduler.rs` | **10** | M3 Internal / Tokio Loops *(local ubus only)* | 10 internal RPCs (`ensure_dnsmasq`, `exportfile`, `feedrefreshdue`, `honkpoll`, `logevent`, `ouienrich`, `probe`, `qosrefresh`, `tick`, `wanpulsesample`) + `2s`/`10s`/`15s`/`55s` Tokio background loops (100% passive under `--read-only`; permanently blocked `403` on `:9530`) |
 
 ---
 
@@ -315,15 +323,15 @@ Designed for long-running 24/7 operation on 2 GB OpenWrt routers:
 ## 5. Complete 161-RPC M1 / M2 / M3 Migration Map (+ `ebpfstats`)
 
 Baseline: **`main` commit `625c765`** (`root/usr/libexec/rpcd/zora.core`, `IDX.RPC_SCHEMA` = **161** RPCs; `root/usr/share/rpcd/acl.d/zora-core.json` = 63 `read` + 88 `write` = 151 external + 10 internal).
-Zora v4 adds **1** new read-only RPC (**`ebpfstats`**), bringing the complete v4 catalog to **162** RPCs. **Current status: M2 COMPLETE (`64/162` = 100% of all read-only RPCs implemented).**
+Zora v4 adds **1** new read-only RPC (**`ebpfstats`**), bringing the complete v4 catalog to **162** RPCs. **Current status: M3 CODE-COMPLETE (`162/162` RPCs + 10 Tokio background schedulers; ready for `--read-only` shadow soak before `zora.core` live cutover).**
 
 | Phase | Count | Status | ubus Object | External `:9530` Scope | Summary |
 |---|---:|---|---|---|---|
-| **M1 (Read-Only Core)** | **18** *(17 existing + `ebpfstats`)* | **Implemented (M1, Read-Only)** | `zora.v4` | `readonly` | Core status, capabilities, health, IPv6, clients, live 4-way traffic, flows, proxy topology, batched `modules_snapshot`, timeline, dashboard, selfcheck, feeds/presets (`urlpack`), GeoIP status, WireGuard/tunnels, eBPF stats |
-| **M2 (Read / Telemetry)** | **46** | **Implemented (M2, Read-Only)** | `zora.v4` | `readonly` | Remaining read/inspection RPCs (`rpc_telemetry.rs`, `rpc_appid.rs`, `rpc_security.rs`, `rpc_policy.rs`, `rpc_system.rs`): AppID stats/endpoints, DNS/ingress radar, `trafficseries` RRD, `wanpulse`, `iplist`, `evloglist`, `storagestatus`, `prefsget`/`featuresget`, icons, logs, config views |
-| **M3 (Write / Kernel)** | **88** | Gated `403` / Unimplemented | `zora.core` *(cutover)* | `admin` | All mutations & kernel reconciliation: nftables block/limit/QoS, feeds (`urlpack`), GeoIP download/del, WG, curfews, notifications, updates |
-| **Internal-Only** | **10** | Permanently Blocked `403` on `:9530` | Local ubus / internal tasks only | **NEVER EXPOSED** | Scheduler ticks, background pollers, DNS/OUI/feed workers, local log hook |
-| **Total** | **162** *(161 baseline + 1 new)* | **`64/162` Live (100% Read-Only)** | — | **152 external / 10 internal** | 100% coverage of `main@625c765` |
+| **M1 (Read-Only Core)** | **18** *(17 existing + `ebpfstats`)* | **Implemented (M1, Read-Only)** | `zora.v4` / `zora.core` | `readonly` | Core status, capabilities, health, IPv6, clients, live 4-way traffic, flows, proxy topology, batched `modules_snapshot`, timeline, dashboard, selfcheck, feeds/presets (`urlpack`), GeoIP status, WireGuard/tunnels, eBPF stats |
+| **M2 (Read / Telemetry)** | **46** | **Implemented (M2, Read-Only)** | `zora.v4` / `zora.core` | `readonly` | Remaining read/inspection RPCs (`rpc_telemetry.rs`, `rpc_appid.rs`, `rpc_security.rs`, `rpc_policy.rs`, `rpc_system.rs`): AppID stats/endpoints, DNS/ingress radar, `trafficseries` RRD, `wanpulse`, `iplist`, `evloglist`, `storagestatus`, `prefsget`/`featuresget`, icons, logs, config views |
+| **M3 (Write / Kernel)** | **88** | **Implemented (M3)** *(rejected `403` under `--read-only`)* | `zora.core` *(cutover)* | `admin` | All mutations & kernel reconciliation across 6 domain write modules + `write_util.rs`: standalone `inet zora_block`/`zora_limit`/`zora_tag`, dnsmasq `0644` + `SIGHUP`, feeds (`urlpack`), GeoIP, WG, curfews, notifications, updates |
+| **Internal-Only** | **10** | **Implemented (M3, Tokio Schedulers)** *(permanently blocked `403` on `:9530`)* | Local ubus / in-process Tokio tasks | **NEVER EXPOSED** | `scheduler.rs`: `2s`/`10s`/`15s`/`55s` Tokio background loops & internal workers (100% passive under `--read-only`) |
+| **Total** | **162** *(161 baseline + 1 new)* | **`162/162` Code-Complete (`--read-only` shadow soak ready)** | — | **152 external (`64` `readonly` + `88` `admin`) / 10 internal** | 100% coverage of `main@625c765` |
 
 ### 5.1 M1 — Read-Only Core (18 RPCs: 17 from `main` + `ebpfstats`)
 
@@ -405,115 +413,115 @@ Zora v4 adds **1** new read-only RPC (**`ebpfstats`**), bringing the complete v4
 
 ### 5.3 M3 — Write / Policy / Kernel Reconciliation (88 RPCs)
 
-Mutating RPCs (`admin` scope on `:9530`), cut over to `zora.core` in M3:
+**Status: Implemented (M3)** — all 88 mutating RPCs are implemented across `rpc_write_config.rs`, `rpc_write_notify.rs`, `rpc_write_proxy_wg.rs`, `rpc_write_apps_feeds.rs`, `rpc_write_firewall.rs`, and `rpc_write_qos_domains.rs` (`admin` scope on `:9530`; rejected with `403` / `UBUS_STATUS_PERMISSION_DENIED` under `--read-only` shadow mode; ready for live cutover to `zora.core`):
 
-| # | RPC Method | Parameters | Category / Kernel Effect |
-|---:|---|---|---|
-| 65 | `alertcfgset` | `{ report_hour, report_top, ct_pct, mem_avail_mb, oom_enabled, sys_cooldown_min, qos_check_down, qos_rt_drop_min, qos_cooldown_min, report_opts }` | Alerts & daily digest config |
-| 66 | `appdel` | `{ id, confirm }` | Delete custom/learned AppID definition |
-| 67 | `appseed` | `{}` | Re-seed built-in 101 AppID presets |
-| 68 | `autodirectact` | `{ action, target }` | Promote/ignore `honk` auto-direct candidate & reconcile include |
-| 69 | `autoset` | `{ enabled, threshold, window, ttl, ssh_password, ssh_user, web_auth }` | Configure brute-force auto-ban thresholds |
-| 70 | `block` | `{ mac, host, ip, source, minutes }` | Block MAC in `inet zora_block` (permanent or timed) |
-| 71 | `curfew` | `{ id, minutes }` | Trigger timed curfew on a device group |
-| 72 | `customiconset` | `{ key, label, bg, stroke, body, vb }` | Create/update/delete custom SVG icon in `custom_icons.json` |
-| 73 | `dailyreporttest` | `{}` | Dispatch immediate test daily digest |
-| 74 | `deviceiconset` | `{ mac, icon }` | Assign brand/custom icon to a client MAC |
-| 75 | `domainadd` | `{ name, note }` | Add blocked domain & `SIGHUP` dnsmasq |
-| 76 | `domainallow` | `{ name, note }` | Add persistent domain allowlist override |
-| 77 | `domainallowdel` | `{ name }` | Remove domain allowlist override |
-| 78 | `domaindel` | `{ name }` | Remove blocked domain & `SIGHUP` dnsmasq |
-| 79 | `domainpause` | `{ seconds }` | Temporarily pause domain blocking |
-| 80 | `domaintoggle` | `{ on_ }` | Enable/disable domain blocking engine |
-| 81 | `domaintogglelog` | `{ on_ }` | Toggle dnsmasq query logging |
-| 82 | `evlogclear` | `{}` | Clear tmpfs runtime event log |
-| 83 | `evlogdebug` | `{ enabled }` | Toggle verbose debug logging |
-| 84 | `expire` | `{}` | Reconcile & lift expired timed bans/curfews |
-| 85 | `featuresset` | `{ payload }` | Save feature toggle matrix |
-| 86 | `feedadd` | `{ name, url, interval, kind, cls }` | Add external feed (`kind`: `ip`, `domain`, `app`, `geosite`, **`urlpack`**) |
-| 87 | `feeddel` | `{ id }` | Delete feed & reconcile derived sets/AppID rules |
-| 88 | `feedrefresh` | `{ id }` | Fetch & incrementally reconcile feed (no `fw4 reload`) |
-| 89 | `feedset` | `{ id, interval }` | Update feed refresh cadence |
-| 90 | `fix` | `{ id }` | Execute one-click remediation for a `selfcheck` finding |
-| 91 | `gameqosset` | `{ enabled, devices, extra_ports, interval, dry_run }` | Update game UDP low-latency DSCP rules |
-| 92 | `geoipdel` | `{ target }` | Delete downloaded IPv4/IPv6 `.xdb` GeoIP database |
-| 93 | `geoipdownload` | `{ id, url }` | Download & verify `.xdb` GeoIP database to configured dir |
-| 94 | `geoipset` | `{ payload }` | Update GeoIP enabled flags, custom URLs & lookup options |
-| 95 | `groupadd` | `{ name, macs, schedules, policy }` | Create device group & apply policy |
-| 96 | `groupdel` | `{ id }` | Delete device group & reconcile `inet zora_block` |
-| 97 | `groupset` | `{ id, name, macs, schedules, policy }` | Edit device group members/schedules |
-| 98 | `importconfig` | `{ payload }` | Restore JSON configuration bundle |
-| 99 | `importfile` | `{ name }` | Import uploaded rules/config file from staging dir |
-| 100 | `ipadd` | `{ ip, note, source, fast, evidence, minutes }` | Add IP/CIDR to `inet zora_block` (exempting trusted proxies) |
-| 101 | `ipdel` | `{ ip }` | Remove IP/CIDR from `inet zora_block` |
-| 102 | `ipflush` | `{ confirm }` | Flush manual blocked IP set |
-| 103 | `ipv6set` | `{ on_ }` | Toggle IPv6 enforcement |
-| 104 | `knownadd` | `{ mac }` | Approve unknown LAN device into `known_devices.json` |
-| 105 | `limitdel` | `{ ip }` | Remove per-device bandwidth/CT limit from `inet zora_limit` |
-| 106 | `limitset` | `{ ip, mac, up_mbps, down_mbps, ct_limit, days, start, stop, enabled, note }` | Apply per-device rate limit + hysteresis soft CT cap |
-| 107 | `notifyadd` | `{ type_, name, url, token, chat }` | Add Bark / Telegram / Webhook notification target |
-| 108 | `notifychannelset` | `{ id, events }` | Set per-channel event subscription mask |
-| 109 | `notifydel` | `{ id }` | Delete notification channel |
-| 110 | `notifyevents` | `{ events }` | Update global notification event filters |
-| 111 | `notifytest` | `{ id }` | Send test alert to channel |
-| 112 | `notifytoggle` | `{ id, enabled }` | Enable/disable notification channel |
-| 113 | `panic` | `{ on_ }` | Toggle emergency LAN panic isolation |
-| 114 | `portadd` | `{ mac, proto, port, note }` | Add per-device L4 port block rule |
-| 115 | `portdel` | `{ id }` | Delete port block rule |
-| 116 | `porttemplate` | `{ macs, preset }` | Bulk-apply port block preset to MAC list |
-| 117 | `porttoggle` | `{ id, enabled }` | Toggle port block rule |
-| 118 | `prefsset` | `{ payload }` | Persist UI layout/theme/language preferences |
-| 119 | `proxyadd` | `{ ip }` | Add trusted reverse proxy IP to `trusted_proxies.json` |
-| 120 | `proxybudgetset` | `{ payload }` | Set proxy node multiplier & monthly data quota |
-| 121 | `proxydel` | `{ ip }` | Remove trusted reverse proxy IP |
-| 122 | `proxyledgerprune` | `{ mode }` | Prune stale/orphaned entries from proxy traffic ledger |
-| 123 | `proxyselect` | `{ group, node }` | Switch active outbound node in `honk` / Clash selector group |
-| 124 | `qosadd` | `{ ip, app, dscp, schedule }` | Add per-app/per-device DSCP rule (`inet zora_tag`) or timed app block |
-| 125 | `qosdel` | `{ id }` | Delete QoS/DSCP rule & recompute `inet zora_tag` |
-| 126 | `rename` | `{ mac, name }` | Set human-readable alias for a client MAC |
-| 127 | `scan` | `{}` | Trigger active ARP/neighbor LAN discovery sweep |
-| 128 | `schedadd` | `{ mac, days, start, stop, name }` | Add timed curfew schedule |
-| 129 | `scheddel` | `{ id }` | Delete timed curfew schedule |
-| 130 | `schedeval` | `{}` | Evaluate active schedules & reconcile `inet zora_block` |
-| 131 | `schedset` | `{ id, days, start, stop, name }` | Update timed curfew schedule |
-| 132 | `schedtoggle` | `{ id, enabled }` | Enable/disable timed curfew schedule |
-| 133 | `sigadd` | `{ name, proto, dport, host, ip }` | Add AppID domain/IP/port signature |
-| 134 | `sigdel` | `{ name, idx }` | Remove AppID signature by index |
-| 135 | `sigrestore` | `{ name }` | Restore default preset signatures for an app |
-| 136 | `storageclean` | `{ target, confirm }` | Selectively prune flash/tmpfs telemetry caches |
-| 137 | `storagepolicyset` | `{ payload }` | Configure retention policy for RRD/log/history files |
-| 138 | `sync` | `{}` | Full declarative reconciliation of `inet zora_block`, `zora_limit`, `zora_tag` |
-| 139 | `trafficreset` | `{}` | Reset accumulated traffic counters |
-| 140 | `unblock` | `{ mac }` | Unblock client MAC in `inet zora_block` |
-| 141 | `unblock_all` | `{ confirm }` | Clear all manual MAC blocks |
-| 142 | `updateapply` | `{ version }` | Trigger detached SHA-256 verified hot update |
-| 143 | `wallpaperrefresh` | `{ force }` | Fetch fresh Bing daily login wallpaper |
-| 144 | `wallpaperupload` | `{ action, data, seq }` | Chunked upload/clear of custom login wallpaper |
-| 145 | `wgadd` | `{ name }` | Provision new `wg-home` WireGuard peer + keypair |
-| 146 | `wgdel` | `{ pubkey }` | Revoke WireGuard peer |
-| 147 | `wgpeerips` | `{ pubkey, allowed_ips }` | Update peer `AllowedIPs` |
-| 148 | `wgrename` | `{ pubkey, name }` | Rename WireGuard peer |
-| 149 | `wgservice` | `{ action }` | Start/stop/restart `wg-home` service safely |
-| 150 | `wgset` | `{ listen_port, address, mtu }` | Update `wg-home` endpoint listen port/subnet/MTU |
-| 151 | `wladd` | `{ mac }` | Add MAC to permanent bypass whitelist |
-| 152 | `wldel` | `{ mac }` | Remove MAC from bypass whitelist |
+| # | RPC Method | Parameters | Status | Category / Kernel Effect |
+|---:|---|---|---|---|
+| 65 | `alertcfgset` | `{ report_hour, report_top, ct_pct, mem_avail_mb, oom_enabled, sys_cooldown_min, qos_check_down, qos_rt_drop_min, qos_cooldown_min, report_opts }` | Implemented (M3) | Alerts & daily digest config |
+| 66 | `appdel` | `{ id, confirm }` | Implemented (M3) | Delete custom/learned AppID definition |
+| 67 | `appseed` | `{}` | Implemented (M3) | Re-seed built-in 101 AppID presets |
+| 68 | `autodirectact` | `{ action, target }` | Implemented (M3) | Promote/ignore `honk` auto-direct candidate & reconcile include |
+| 69 | `autoset` | `{ enabled, threshold, window, ttl, ssh_password, ssh_user, web_auth }` | Implemented (M3) | Configure brute-force auto-ban thresholds |
+| 70 | `block` | `{ mac, host, ip, source, minutes }` | Implemented (M3) | Block MAC in `inet zora_block` (permanent or timed) |
+| 71 | `curfew` | `{ id, minutes }` | Implemented (M3) | Trigger timed curfew on a device group |
+| 72 | `customiconset` | `{ key, label, bg, stroke, body, vb }` | Implemented (M3) | Create/update/delete custom SVG icon in `custom_icons.json` |
+| 73 | `dailyreporttest` | `{}` | Implemented (M3) | Dispatch immediate test daily digest |
+| 74 | `deviceiconset` | `{ mac, icon }` | Implemented (M3) | Assign brand/custom icon to a client MAC |
+| 75 | `domainadd` | `{ name, note }` | Implemented (M3) | Add blocked domain & `SIGHUP` dnsmasq |
+| 76 | `domainallow` | `{ name, note }` | Implemented (M3) | Add persistent domain allowlist override |
+| 77 | `domainallowdel` | `{ name }` | Implemented (M3) | Remove domain allowlist override |
+| 78 | `domaindel` | `{ name }` | Implemented (M3) | Remove blocked domain & `SIGHUP` dnsmasq |
+| 79 | `domainpause` | `{ seconds }` | Implemented (M3) | Temporarily pause domain blocking |
+| 80 | `domaintoggle` | `{ on_ }` | Implemented (M3) | Enable/disable domain blocking engine |
+| 81 | `domaintogglelog` | `{ on_ }` | Implemented (M3) | Toggle dnsmasq query logging |
+| 82 | `evlogclear` | `{}` | Implemented (M3) | Clear tmpfs runtime event log |
+| 83 | `evlogdebug` | `{ enabled }` | Implemented (M3) | Toggle verbose debug logging |
+| 84 | `expire` | `{}` | Implemented (M3) | Reconcile & lift expired timed bans/curfews |
+| 85 | `featuresset` | `{ payload }` | Implemented (M3) | Save feature toggle matrix |
+| 86 | `feedadd` | `{ name, url, interval, kind, cls }` | Implemented (M3) | Add external feed (`kind`: `ip`, `domain`, `app`, `geosite`, **`urlpack`**) |
+| 87 | `feeddel` | `{ id }` | Implemented (M3) | Delete feed & reconcile derived sets/AppID rules |
+| 88 | `feedrefresh` | `{ id }` | Implemented (M3) | Fetch & incrementally reconcile feed (no `fw4 reload`) |
+| 89 | `feedset` | `{ id, interval }` | Implemented (M3) | Update feed refresh cadence |
+| 90 | `fix` | `{ id }` | Implemented (M3) | Execute one-click remediation for a `selfcheck` finding |
+| 91 | `gameqosset` | `{ enabled, devices, extra_ports, interval, dry_run }` | Implemented (M3) | Update game UDP low-latency DSCP rules |
+| 92 | `geoipdel` | `{ target }` | Implemented (M3) | Delete downloaded IPv4/IPv6 `.xdb` GeoIP database |
+| 93 | `geoipdownload` | `{ id, url }` | Implemented (M3) | Download & verify `.xdb` GeoIP database to configured dir |
+| 94 | `geoipset` | `{ payload }` | Implemented (M3) | Update GeoIP enabled flags, custom URLs & lookup options |
+| 95 | `groupadd` | `{ name, macs, schedules, policy }` | Implemented (M3) | Create device group & apply policy |
+| 96 | `groupdel` | `{ id }` | Implemented (M3) | Delete device group & reconcile `inet zora_block` |
+| 97 | `groupset` | `{ id, name, macs, schedules, policy }` | Implemented (M3) | Edit device group members/schedules |
+| 98 | `importconfig` | `{ payload }` | Implemented (M3) | Restore JSON configuration bundle |
+| 99 | `importfile` | `{ name }` | Implemented (M3) | Import uploaded rules/config file from staging dir |
+| 100 | `ipadd` | `{ ip, note, source, fast, evidence, minutes }` | Implemented (M3) | Add IP/CIDR to `inet zora_block` (exempting trusted proxies) |
+| 101 | `ipdel` | `{ ip }` | Implemented (M3) | Remove IP/CIDR from `inet zora_block` |
+| 102 | `ipflush` | `{ confirm }` | Implemented (M3) | Flush manual blocked IP set |
+| 103 | `ipv6set` | `{ on_ }` | Implemented (M3) | Toggle IPv6 enforcement |
+| 104 | `knownadd` | `{ mac }` | Implemented (M3) | Approve unknown LAN device into `known_devices.json` |
+| 105 | `limitdel` | `{ ip }` | Implemented (M3) | Remove per-device bandwidth/CT limit from `inet zora_limit` |
+| 106 | `limitset` | `{ ip, mac, up_mbps, down_mbps, ct_limit, days, start, stop, enabled, note }` | Implemented (M3) | Apply per-device rate limit + hysteresis soft CT cap |
+| 107 | `notifyadd` | `{ type_, name, url, token, chat }` | Implemented (M3) | Add Bark / Telegram / Webhook notification target |
+| 108 | `notifychannelset` | `{ id, events }` | Implemented (M3) | Set per-channel event subscription mask |
+| 109 | `notifydel` | `{ id }` | Implemented (M3) | Delete notification channel |
+| 110 | `notifyevents` | `{ events }` | Implemented (M3) | Update global notification event filters |
+| 111 | `notifytest` | `{ id }` | Implemented (M3) | Send test alert to channel |
+| 112 | `notifytoggle` | `{ id, enabled }` | Implemented (M3) | Enable/disable notification channel |
+| 113 | `panic` | `{ on_ }` | Implemented (M3) | Toggle emergency LAN panic isolation |
+| 114 | `portadd` | `{ mac, proto, port, note }` | Implemented (M3) | Add per-device L4 port block rule |
+| 115 | `portdel` | `{ id }` | Implemented (M3) | Delete port block rule |
+| 116 | `porttemplate` | `{ macs, preset }` | Implemented (M3) | Bulk-apply port block preset to MAC list |
+| 117 | `porttoggle` | `{ id, enabled }` | Implemented (M3) | Toggle port block rule |
+| 118 | `prefsset` | `{ payload }` | Implemented (M3) | Persist UI layout/theme/language preferences |
+| 119 | `proxyadd` | `{ ip }` | Implemented (M3) | Add trusted reverse proxy IP to `trusted_proxies.json` |
+| 120 | `proxybudgetset` | `{ payload }` | Implemented (M3) | Set proxy node multiplier & monthly data quota |
+| 121 | `proxydel` | `{ ip }` | Implemented (M3) | Remove trusted reverse proxy IP |
+| 122 | `proxyledgerprune` | `{ mode }` | Implemented (M3) | Prune stale/orphaned entries from proxy traffic ledger |
+| 123 | `proxyselect` | `{ group, node }` | Implemented (M3) | Switch active outbound node in `honk` / Clash selector group |
+| 124 | `qosadd` | `{ ip, app, dscp, schedule }` | Implemented (M3) | Add per-app/per-device DSCP rule (`inet zora_tag`) or timed app block |
+| 125 | `qosdel` | `{ id }` | Implemented (M3) | Delete QoS/DSCP rule & recompute `inet zora_tag` |
+| 126 | `rename` | `{ mac, name }` | Implemented (M3) | Set human-readable alias for a client MAC |
+| 127 | `scan` | `{}` | Implemented (M3) | Trigger active ARP/neighbor LAN discovery sweep |
+| 128 | `schedadd` | `{ mac, days, start, stop, name }` | Implemented (M3) | Add timed curfew schedule |
+| 129 | `scheddel` | `{ id }` | Implemented (M3) | Delete timed curfew schedule |
+| 130 | `schedeval` | `{}` | Implemented (M3) | Evaluate active schedules & reconcile `inet zora_block` |
+| 131 | `schedset` | `{ id, days, start, stop, name }` | Implemented (M3) | Update timed curfew schedule |
+| 132 | `schedtoggle` | `{ id, enabled }` | Implemented (M3) | Enable/disable timed curfew schedule |
+| 133 | `sigadd` | `{ name, proto, dport, host, ip }` | Implemented (M3) | Add AppID domain/IP/port signature |
+| 134 | `sigdel` | `{ name, idx }` | Implemented (M3) | Remove AppID signature by index |
+| 135 | `sigrestore` | `{ name }` | Implemented (M3) | Restore default preset signatures for an app |
+| 136 | `storageclean` | `{ target, confirm }` | Implemented (M3) | Selectively prune flash/tmpfs telemetry caches |
+| 137 | `storagepolicyset` | `{ payload }` | Implemented (M3) | Configure retention policy for RRD/log/history files |
+| 138 | `sync` | `{}` | Implemented (M3) | Full declarative reconciliation of `inet zora_block`, `zora_limit`, `zora_tag` |
+| 139 | `trafficreset` | `{}` | Implemented (M3) | Reset accumulated traffic counters |
+| 140 | `unblock` | `{ mac }` | Implemented (M3) | Unblock client MAC in `inet zora_block` |
+| 141 | `unblock_all` | `{ confirm }` | Implemented (M3) | Clear all manual MAC blocks |
+| 142 | `updateapply` | `{ version }` | Implemented (M3) | Trigger detached SHA-256 verified hot update |
+| 143 | `wallpaperrefresh` | `{ force }` | Implemented (M3) | Fetch fresh Bing daily login wallpaper |
+| 144 | `wallpaperupload` | `{ action, data, seq }` | Implemented (M3) | Chunked upload/clear of custom login wallpaper |
+| 145 | `wgadd` | `{ name }` | Implemented (M3) | Provision new `wg-home` WireGuard peer + keypair |
+| 146 | `wgdel` | `{ pubkey }` | Implemented (M3) | Revoke WireGuard peer |
+| 147 | `wgpeerips` | `{ pubkey, allowed_ips }` | Implemented (M3) | Update peer `AllowedIPs` |
+| 148 | `wgrename` | `{ pubkey, name }` | Implemented (M3) | Rename WireGuard peer |
+| 149 | `wgservice` | `{ action }` | Implemented (M3) | Start/stop/restart `wg-home` service safely |
+| 150 | `wgset` | `{ listen_port, address, mtu }` | Implemented (M3) | Update `wg-home` endpoint listen port/subnet/MTU |
+| 151 | `wladd` | `{ mac }` | Implemented (M3) | Add MAC to permanent bypass whitelist |
+| 152 | `wldel` | `{ mac }` | Implemented (M3) | Remove MAC from bypass whitelist |
 
 ### 5.4 Internal-Only RPCs (10 RPCs — NEVER Exposed on `:9530`)
 
-These 10 methods are omitted from `zora-core.json` ACLs in v3 and are **strictly excluded from HTTP/WS routes in v4** (even for `admin` tokens). In v4 M3, most become in-process Tokio timers inside `zorad`:
+**Status: Implemented (M3)** — implemented in `scheduler.rs` alongside the `2s`/`10s`/`15s`/`55s` in-process Tokio background loops (100% passive under `--read-only`). These 10 methods are omitted from `zora-core.json` ACLs in v3 and are **permanently blocked with `403` on `:9530`** (even for `admin` tokens):
 
-| # | RPC Method | Parameters | Role & v4 Disposition |
-|---:|---|---|---|
-| 153 | `ensure_dnsmasq` | `{}` | Local boot/init hook verifying dnsmasq blocklist include & `0644` permissions |
-| 154 | `exportfile` | `{}` | Local staging file writer for authenticated LuCI download path |
-| 155 | `feedrefreshdue` | `{}` | Background timer checking due external feeds (`ip`/`domain`/`app`/`geosite`/`urlpack`) |
-| 156 | `honkpoll` | `{}` | High-frequency (1–2s) `honk` native + Clash 4-tuple poller -> in-process Tokio task |
-| 157 | `logevent` | `{ epoch, kind, result, ip, user, detail }` | Local `logread` brute-force ingestion hook -> in-process log watcher |
-| 158 | `ouienrich` | `{}` | Background MAC OUI vendor lookup enrichment worker |
-| 159 | `probe` | `{}` | Internal service/interface readiness probe |
-| 160 | `qosrefresh` | `{}` | 10s QoS/AppID IP-set flush & `inet zora_tag` reconciliation -> in-process Tokio task |
-| 161 | `tick` | `{}` | 55s periodic maintenance (expiry, RRD checkpoint, presence flush, alerts) -> in-process Tokio task |
-| 162 | `wanpulsesample` | `{}` | 15s WAN RTT/DNS/proxy active probe sampler -> in-process Tokio task |
+| # | RPC Method | Parameters | Status | Role & v4 Disposition |
+|---:|---|---|---|---|
+| 153 | `ensure_dnsmasq` | `{}` | Implemented (M3) | Local boot/init hook verifying dnsmasq blocklist include & `0644` permissions |
+| 154 | `exportfile` | `{}` | Implemented (M3) | Local staging file writer for authenticated LuCI download path |
+| 155 | `feedrefreshdue` | `{}` | Implemented (M3) | Background timer checking due external feeds (`ip`/`domain`/`app`/`geosite`/`urlpack`) |
+| 156 | `honkpoll` | `{}` | Implemented (M3) | High-frequency (2s) `honk` native + Clash 4-tuple poller -> in-process Tokio task |
+| 157 | `logevent` | `{ epoch, kind, result, ip, user, detail }` | Implemented (M3) | Local `logread` brute-force ingestion hook -> in-process log watcher |
+| 158 | `ouienrich` | `{}` | Implemented (M3) | Background MAC OUI vendor lookup enrichment worker |
+| 159 | `probe` | `{}` | Implemented (M3) | Internal service/interface readiness probe |
+| 160 | `qosrefresh` | `{}` | Implemented (M3) | 10s QoS/AppID IP-set flush & `inet zora_tag` reconciliation -> in-process Tokio task |
+| 161 | `tick` | `{}` | Implemented (M3) | 55s periodic maintenance (expiry, RRD checkpoint, presence flush, alerts) -> in-process Tokio task |
+| 162 | `wanpulsesample` | `{}` | Implemented (M3) | 15s WAN RTT/DNS/proxy active probe sampler -> in-process Tokio task |
 
 ---
 
@@ -632,17 +640,17 @@ ws.addEventListener("close", (ev) => {
 
 ## 7. `zorad serve` CLI Reference
 
-Usage: `zorad [serve] [OPTIONS]` (and `zorad token <create|list|revoke>` for API token management).
+Usage: `zorad [serve] [OPTIONS]` (and `zorad token <create|list|revoke>` for API token management) — **16 flags**:
 
 | Flag | Value | Default | Description |
 |---|---|---|---|
 | `--ubus-sock` | `PATH` | `/var/run/ubus/ubus.sock` | `ubusd` Unix domain socket path |
-| `--ubus-object` | `NAME` | `zora.v4` | Registered `ubus` object name (`zora.v4` in M1/M2; `zora.core` at M3 cutover) |
+| `--ubus-object` | `NAME` | `zora.v4` | Registered `ubus` object name (`zora.v4` for `--read-only` shadow soak; `zora.core` at M3 live cutover) |
 | `--http-bind` | `IP:PORT` | `127.0.0.1:9530` | HTTP/1.1 + WebSocket API listen address (keep loopback behind Lucky) |
 | `--web-dir` | `DIR` | *(disabled)* | Optional static SPA directory served at `/` with path-traversal protection |
-| `--state-dir` | `DIR` | `/etc/zora` | Persistent v3-compatible JSON config directory (strictly read-only in M1/M2) |
+| `--state-dir` | `DIR` | `/etc/zora` | Persistent v3-compatible JSON config directory (never mutated under `--read-only`) |
 | `--tmp-dir` | `DIR` | `/tmp` | Runtime tmpfs directory for high-frequency telemetry inputs |
-| `--wal-dir` | `DIR` | `/tmp/zora-v4-wal` | Append-only Delta WAL directory (`snapshot.bin` + `delta.wal`; isolated from `/etc/zora` in M1/M2) |
+| `--wal-dir` | `DIR` | `/tmp/zora-v4-wal` | Append-only Delta WAL directory (`snapshot.bin` + `delta.wal`; isolated from `/etc/zora`) |
 | `--wal-flush-secs` | `SECONDS` | `120` | Dirty-only WAL periodic flush interval in seconds (zero writes when `0` dirty deltas) |
 | `--token-file` | `PATH` | `/etc/zora/api_tokens.json` | SHA-256 bearer token digest store (`0600`) |
 | `--api-config` | `PATH` | `/etc/zora/api_config.json` | Optional API config file (`allowed_origins`, `bind_addr`, `max_ws_clients`) |
@@ -651,6 +659,7 @@ Usage: `zorad [serve] [OPTIONS]` (and `zorad token <create|list|revoke>` for API
 | `--ebpf-ifaces` | `CSV` | *(auto-discover)* | Explicit comma-separated interfaces for TCX attachment (still enforces safety filters) |
 | `--no-ubus` | *(flag)* | `false` | Disable `zora-ubus` transport |
 | `--no-http` | *(flag)* | `false` | Disable `axum 0.8` HTTP/WS `:9530` transport |
+| `--read-only` | *(flag)* | `false` | Shadow-soak mode: rejects all `88` write RPCs and `10` internal RPCs with HTTP `403` / `UBUS_STATUS_PERMISSION_DENIED` before handler entry, and keeps Tokio background schedulers 100% passive with zero disk/kernel mutations |
 
 ---
 

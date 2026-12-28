@@ -591,7 +591,7 @@ node test/pbt_js.mjs
 - **核心架构演进**：
   - **双传输层**：纯 Rust `zora-ubus`（直连 `/var/run/ubus/ubus.sock`，M1/M2 先以 `zora.v4` 旁路并行验证，M3 完整接管 `zora.core`）+ `axum 0.8` 外部面板 API（默认仅监听 `127.0.0.1:9530` 供 Lucky 反代，支持 SHA-256 Bearer Token、`readonly/admin` 权限隔离、首帧 WS 鉴权与严格 Origin/CORS 防护）。
   - **CO-RE eBPF (`aya`) 与 `honk` 共存**：按 `ARPHRD_ETHER`（`br-lan`/VLAN）与 `ARPHRD_NONE`（`wg0` 裸 L3）分轨挂载 TCX 钩子，强制 `BPF_F_BEFORE` + 无条件 `TCX_NEXT (-1)` 被动观测，跳过网桥从属口与 `pppoe-wan`，缺失 BTF 时自动降级回 conntrack。
-  - **三阶段迁移**：`M1`（18 个只读 RPC + `ebpfstats`）→ `M2`（46 个全量遥测只读 RPC）→ `M3`（88 个写操作与内核对账 RPC，10 个内部调度 RPC 永不对外暴露）。详见 [`docs/v4-architecture.md`](docs/v4-architecture.md)。
+  - **三阶段迁移（M3 代码完成）**：`M1`（18 个只读 RPC + `ebpfstats`）→ `M2`（46 个全量遥测只读 RPC）→ `M3`（88 个写操作与内核对账 RPC + 10 个内部 RPC / Tokio 后台调度器，**`162/162` RPC 已全部实现**；10 个内部 RPC 在 `:9530` 永不对外暴露，支持 `--read-only` 影子烤机模式后再切换至 `zora.core`）。详见 [`docs/v4-architecture.md`](docs/v4-architecture.md)。
 
 ## 📚 相关文档
 
