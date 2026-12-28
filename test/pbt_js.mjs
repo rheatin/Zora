@@ -1763,10 +1763,10 @@ check('P6.9a Space-saving UI: History/Security/Domains/Topology/Real-Time', () =
 	assert.ok(!widgetsSrc.includes('class="zora-dr-health tabular"'), 'Domains body health strip must be removed');
 	assert.ok(/zora-dr-meta-hint" title=/.test(widgetsSrc), 'Domains suffix hint must move to tooltip');
 	assert.ok(/\.zora-dr-health-pill\s*\{/.test(css), 'Domains health pill CSS missing');
-	// #6 Topology: zero-shift popovers replace bottom chips row
+	// #6 Topology: chips row gone; Proxy Egress / Direct pills open the right-side drawer
 	assert.ok(!proxySrc.includes('zora-pm-chips') && !proxySrc.includes('showChips'), 'Topology layout-shifting chips row must be removed');
-	assert.ok(proxySrc.includes('data-pm-pop="egress"') && proxySrc.includes('data-pm-pop="direct"'), 'Topology summary pills must be popover triggers');
-	assert.ok(/\.zora-pm-popover\s*\{[^}]*position:\s*absolute/.test(css), 'Topology popover must float without shifting layout');
+	assert.ok(proxySrc.includes('data-pm-open-kind="egress" data-pm-open-key=""') && proxySrc.includes('data-pm-open-kind="direct" data-pm-open-key=""'), 'Topology egress/direct pills must open drawer');
+	assert.ok(!proxySrc.includes('zora-pm-popover') && !/\.zora-pm-popover/.test(css), 'Topology floating popover must be removed');
 	// #8 Real-Time: custom range capsule overlays chart stage
 	assert.ok(liveSrc.includes("E('div', { 'class': 'bento-body', id: 'zora-live-chart-body' }, [customBar])"), 'Real-Time custom bar must mount inside chart body/stage');
 	assert.ok(liveSrc.includes('newStage.appendChild(keepCustomBar)'), 'Real-Time custom bar must survive skeleton rebuilds');
@@ -2040,56 +2040,56 @@ check('P6.15 Three-mode Block Schedules: weekly/monthly/once backend UI, formatt
 	assert.ok(/\.badge-pill\.zora-sched-expired|\.zora-sched-expired/.test(css), 'expired pill CSS missing');
 });
 
-check('P6.16 Topology zero-shift floating popovers, pill triggers, selection + cleanup', () => {
+check('P6.16 Topology drawer triggers: no floating popover, Proxy Egress / Direct overview drill, hover jitter + selection clear', () => {
 	const proxySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
-	// 1) No layout-shifting chips row; summary pills become accessible triggers with caret.
-	assert.ok(!proxySrc.includes('zora-pm-chips') && !proxySrc.includes('showChips'), 'layout-shifting chips row must be gone');
-	assert.ok(!/\.zora-pm-chips/.test(css), 'old chips CSS must be gone');
-	assert.ok(proxySrc.includes("pillHtml('button', 'is-egress is-trigger', ' type=\"button\" data-pm-pop=\"egress\" aria-haspopup=\"menu\" aria-expanded=\"false\""), 'Proxy Egress pill must be a menu trigger');
-	assert.ok(proxySrc.includes("pillHtml('button', 'is-direct is-trigger', ' type=\"button\" data-pm-pop=\"direct\" aria-haspopup=\"menu\" aria-expanded=\"false\""), 'Direct pill must be a menu trigger');
-	assert.ok(proxySrc.includes('zora-pm-pill-caret') && proxySrc.includes('▾'), 'pill triggers need subtle ▾ caret cue');
-	assert.ok(proxySrc.includes("pillHtml('div', 'is-hub'"), 'Gateway pill must remain an info card');
+	// 1) Floating popover fully removed from JS and CSS.
+	for (const gone of ['zora-pm-popover', 'zora-pm-pop-', 'zora-pm-pill-caret', 'buildPillPopoverHtml', 'openPillPopover', 'closePillPopover', 'togglePillPopover', '_pmPopEl', 'data-pm-pop']) {
+		assert.ok(!proxySrc.includes(gone), `floating popover remnant in proxy_map.js: ${gone}`);
+	}
+	assert.ok(!/\.zora-pm-(popover|pop-|pill-caret)/.test(css), 'floating popover CSS must be removed');
+	// 2) Pills are clean <button type="button"> triggers matching Blocked pattern.
+	assert.ok(proxySrc.includes("pillHtml('button', 'is-egress', ' type=\"button\" data-pm-open-kind=\"egress\" data-pm-open-key=\"\"'"), 'Proxy Egress pill must be a clean drawer button trigger');
+	assert.ok(proxySrc.includes("pillHtml('button', 'is-direct', ' type=\"button\" data-pm-open-kind=\"direct\" data-pm-open-key=\"\"'"), 'Direct pill must be a clean drawer button trigger');
 	assert.ok(proxySrc.includes("pillHtml('button', 'is-attack', ' type=\"button\" data-pm-open-kind=\"ingress\" data-pm-open-key=\"attack\"'"), 'Blocked pill must stay a direct drawer button');
+	assert.ok(proxySrc.includes("body.querySelectorAll('[data-pm-open-kind]').forEach(function(btn) {") && proxySrc.includes("self.openRegionDrawer(btn.getAttribute('data-pm-open-kind'), btn.getAttribute('data-pm-open-key') || '')"), 'all three pills must share direct openRegionDrawer binding');
 	assert.ok(proxySrc.includes('/* space #6:'), '#6 marker missing');
-	// 2) Floating popover content for both categories.
-	assert.ok(proxySrc.includes('function buildPillPopoverHtml(model, kind, en, selected)'), 'popover HTML builder missing');
-	assert.ok(proxySrc.includes("model.lucky") && proxySrc.includes('Lucky Proxy') && proxySrc.includes('Lucky 反代'), 'Proxy Egress popover must list Lucky Proxy');
-	assert.ok(proxySrc.includes('model.wg && model.wg.available') && proxySrc.includes("'WireGuard'"), 'Proxy Egress popover must list WireGuard when available');
-	assert.ok(proxySrc.includes('model.egress_regions') && proxySrc.includes('node_count') && proxySrc.includes('min_latency_ms'), 'Proxy Egress popover must list region cc/node_count/min_latency_ms');
-	assert.ok(proxySrc.includes('model.direct_egress') && proxySrc.includes('active_flows'), 'Direct popover must list direct egress cc/active_flows');
-	assert.ok(proxySrc.includes("setAttribute('role', 'menu')") && proxySrc.includes('role="menuitem"'), 'popover ARIA menu roles missing');
-	const pmod = createLuciSandbox().load('zora.proxy_map', ['buildPillPopoverHtml']);
-	const buildPop = pmod.locals.buildPillPopoverHtml;
-	assert.equal(typeof buildPop, 'function');
+	// 3) Overview builders render all expected items; actual output checked.
+	assert.ok(proxySrc.includes('function buildEgressDrawerOverviewHtml(model, en)') && proxySrc.includes('function buildDirectDrawerOverviewHtml(model, en)'), 'drawer overview builders missing');
+	assert.ok(proxySrc.includes('function pmDrillItemHtml(') && proxySrc.includes('data-pm-drill-kind=') && proxySrc.includes('data-pm-drill-key='), 'drill item markup missing');
+	const pmod = createLuciSandbox().load('zora.proxy_map', ['buildEgressDrawerOverviewHtml', 'buildDirectDrawerOverviewHtml']);
+	const buildE = pmod.locals.buildEgressDrawerOverviewHtml, buildD = pmod.locals.buildDirectDrawerOverviewHtml;
+	assert.equal(typeof buildE, 'function'); assert.equal(typeof buildD, 'function');
 	const sample = {
-		lucky: true, wg: { available: true, running: true, online_peers: 1, peer_count: 2, listen_port: 51820 },
+		lucky: true, active_proxy_flows: 3,
+		wg: { available: true, running: true, online_peers: 1, peer_count: 2, listen_port: 51820 },
+		egress_nodes: [{ cc: 'JP' }, { cc: 'US' }],
 		egress_regions: [{ cc: 'JP', node_count: 2, active_flows: 3, min_latency_ms: 42 }],
-		direct_egress: { regions: [{ cc: 'US', active_flows: 4, sample_hosts: [] }] }
+		active_direct_flows: 7,
+		direct_egress: { cn_ms: 25, regions: [{ cc: 'US', active_flows: 4 }] }
 	};
-	const ep = buildPop(sample, 'egress', false, { kind: 'egress', key: 'JP' });
-	for (const needle of ['Lucky 反代', 'WireGuard', 'JP', '2 节点', '42ms', 'is-selected', 'role="menuitem"']) assert.ok(ep.includes(needle), `egress popover missing ${needle}`);
-	const dp = buildPop(sample, 'direct', false, null);
-	for (const needle of ['US', '4 活跃', 'data-pm-pop-kind="direct"', 'role="menuitem"']) assert.ok(dp.includes(needle), `direct popover missing ${needle}`);
-	// 3) Floating positioning + zero layout shift + theme/motion CSS.
-	assert.ok(/\.zora-pm-wrap\s*\{[^}]*position:\s*relative/.test(css), '.zora-pm-wrap must anchor absolute popover');
-	assert.ok(/\.zora-pm-popover\s*\{[^}]*position:\s*absolute/.test(css) && /\.zora-pm-popover\s*\{[^}]*opacity:\s*0/.test(css), 'popover must be an invisible absolute overlay until open');
-	assert.ok(/\.zora-pm-popover\.is-open\s*\{[^}]*opacity:\s*1/.test(css), 'popover open fade state missing');
-	assert.ok(/\.zora-pm-popover\s*\{[^}]*transition:\s*opacity\s+140ms/.test(css), 'popover needs 140ms fade');
-	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-pm-popover\s*\{/.test(css), 'popover needs dark-theme tokens');
-	assert.ok(/@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.zora-pm-popover[\s\S]*?transition:\s*none/.test(css), 'popover must be reduced-motion safe');
-	assert.ok(proxySrc.includes('openPillPopover') && proxySrc.includes('closePillPopover') && proxySrc.includes('togglePillPopover'), 'popover lifecycle methods missing');
-	assert.ok(proxySrc.includes("document.addEventListener('click', onDocClick, true)") && proxySrc.includes("document.removeEventListener('click', onDocClick, true)"), 'outside-click listener must be added and cleaned up');
-	assert.ok(proxySrc.includes("document.addEventListener('keydown', onDocKey, true)") && proxySrc.includes("document.removeEventListener('keydown', onDocKey, true)"), 'Escape listener must be added and cleaned up');
-	assert.ok(proxySrc.includes('this.closePillPopover(true);') && /destroy: function\(\) \{[\s\S]*?closePillPopover\(true\)/.test(proxySrc), 'destroy must clean up popover/listeners');
-	assert.ok(/body\.innerHTML = '<div class="zora-pm-wrap">/.test(proxySrc) && proxySrc.includes('this.closePillPopover(true);\n\t\tbody.innerHTML'), 'rerender must clean up old popover listeners before replacing DOM');
-	assert.ok(proxySrc.includes('self.closePillPopover(true);\n\t\t\t\tself.openRegionDrawer(k, key);'), 'clicking popover item must close popover and open drawer');
-	assert.ok(proxySrc.indexOf('this.closePillPopover(true);') !== -1 && /openRegionDrawer: function\(kind, key\) \{[\s\S]*?closePillPopover\(true\)/.test(proxySrc), 'opening drawer must close popover');
-	// 4) Canvas background click / Esc clears selection.
+	const eh = buildE(sample, false);
+	for (const needle of ['Lucky 反代', 'WireGuard', 'JP', '2 节点', '42ms', 'data-pm-drill-kind="ingress"', 'data-pm-drill-key="proxy"', 'data-pm-drill-kind="egress"', 'data-pm-drill-key="JP"']) assert.ok(eh.includes(needle), `egress overview missing ${needle}`);
+	const dh = buildD(sample, false);
+	for (const needle of ['US', '4 活跃直连', 'data-pm-drill-kind="direct"', 'data-pm-drill-key="US"']) assert.ok(dh.includes(needle), `direct overview missing ${needle}`);
+	// 4) openRegionDrawer overview branches + item drill into specific drawer + map highlight.
+	assert.ok(proxySrc.includes("if (k === 'egress' && !keyStr) {") && proxySrc.includes("if (k === 'direct' && !keyStr) {"), 'overview branches missing in openRegionDrawer');
+	assert.ok(proxySrc.includes("d.titleEl.textContent = en ? 'Proxy Egress' : '代理出口总览'") && proxySrc.includes("d.titleEl.textContent = en ? 'Direct Egress' : '直连出口总览'"), 'overview drawer titles missing');
+	assert.ok(proxySrc.includes("d.bodyEl.innerHTML = buildEgressDrawerOverviewHtml(model, en);") && proxySrc.includes("d.bodyEl.innerHTML = buildDirectDrawerOverviewHtml(model, en);"), 'overview drawer bodies must use builders');
+	assert.ok(proxySrc.includes("d.bodyEl.querySelectorAll('[data-pm-drill-kind]').forEach(function(btn) {") && proxySrc.includes("self.openRegionDrawer(btn.getAttribute('data-pm-drill-kind'), btn.getAttribute('data-pm-drill-key') || '');"), 'overview item drill binds missing');
+	assert.ok(proxySrc.includes('this.selected = { kind: k, key: keyStr }; this.render();'), 'drill must select + highlight item on map');
+	assert.ok(proxySrc.includes("if (k === 'egress') {") && proxySrc.includes("} else if (k === 'direct') {"), 'specific egress/direct detail branches must remain');
+	// 5) Strip pill hover/focus has zero transform/border/height jitter.
+	assert.ok(/button\.zora-pm-pill\s*\{[^}]*border-radius:\s*0[^}]*transform:\s*none/.test(css), 'strip pill buttons must not animate border-radius/transform');
+	assert.ok(/button\.zora-pm-pill\s*\{[^}]*transition:\s*background-color\s+140ms[^}]*color\s+140ms/.test(css), 'strip pill transition must stay color/background only');
+	assert.ok(/button\.zora-pm-pill:hover\s*\{[^}]*border-radius:\s*0[^}]*transform:\s*none/.test(css), 'strip pill hover must not change radius/transform');
+	assert.ok(!/button\.zora-pm-pill:hover[^}]*border-radius:\s*10px/.test(css), 'old hover radius jitter must be removed');
+	// 6) Drawer drill list CSS + selection clear behavior.
+	assert.ok(/\.zora-pm-drill-list\s*\{/.test(css) && /\.zora-pm-drill-item\s*\{/.test(css), 'drawer drill list CSS missing');
+	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-pm-drill-item\s*\{/.test(css), 'drawer drill list needs dark theme styling');
 	assert.ok(/stage\.addEventListener\('click', function\(ev\) \{[\s\S]*?self\.clearSelection\(\);/.test(proxySrc), 'empty canvas click must clear selection');
 	assert.ok(proxySrc.includes('clearSelection: function()') && proxySrc.includes('this.selected = null;'), 'clearSelection helper missing');
-	assert.ok(/if \(self\.selected\) self\.clearSelection\(\);/.test(proxySrc), 'Escape must clear current selection');
-	assert.ok(proxySrc.includes('if (self._pmPopEl) { self.closePillPopover(); return; }'), 'Escape must close open popover');
+	assert.ok(/if \(self\.selected\) \{ self\.clearSelection\(\); return; \}/.test(proxySrc), 'Escape must clear current selection');
 });
 
 // ============================================================================

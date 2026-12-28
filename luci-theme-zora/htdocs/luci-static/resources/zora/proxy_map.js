@@ -368,46 +368,52 @@ function normalizeProxyModel(raw) {
 	};
 }
 
-function buildPillPopoverHtml(model, kind, en, selected) {
+function pmDrillItemHtml(kind, key, tone, cc, name, meta) {
+	return '<button type="button" class="zora-pm-drill-item" data-pm-drill-kind="' + esc(kind) + '" data-pm-drill-key="' + esc(key) + '" aria-label="' + esc(name + ' · ' + meta) + '">' +
+		'<span class="zora-pm-drill-dot is-' + esc(tone) + '"></span>' +
+		(cc ? '<span class="zora-pm-drill-cc mono">' + esc(cc) + '</span>' : '') +
+		'<span class="zora-pm-drill-main"><span class="zora-pm-drill-name">' + esc(name) + '</span><span class="zora-pm-drill-meta mono tabular">' + esc(meta) + '</span></span>' +
+		'<span class="zora-pm-drill-arrow" aria-hidden="true">›</span></button>';
+}
+
+function buildEgressDrawerOverviewHtml(model, en) {
 	model = model || {};
-	var items = [], isSel = function(k, key) { return !!(selected && selected.kind === k && String(selected.key) === String(key)); };
-	if (kind === 'egress') {
-		if (model.lucky) items.push({ kind: 'ingress', key: 'proxy', tone: 'proxy', cc: '', name: en ? 'Lucky Proxy' : 'Lucky 反代', meta: ':1443' });
-		if (model.wg && model.wg.available) {
-			var wgMeta = model.wg.running
-				? ((Number(model.wg.online_peers) || 0) + '/' + (Number(model.wg.peer_count) || 0) + (en ? ' peers' : ' 节点'))
-				: (en ? 'Stopped' : '已停止');
-			if (model.wg.listen_port) wgMeta += ' · :' + model.wg.listen_port;
-			items.push({ kind: 'ingress', key: 'wg', tone: 'wg', cc: '', name: 'WireGuard', meta: wgMeta });
-		}
-		(model.egress_regions || []).forEach(function(r) {
-			var info = getCCInfo(r.cc), lat = r.min_latency_ms != null ? (r.min_latency_ms + 'ms') : '--';
-			items.push({
-				kind: 'egress', key: r.cc, tone: 'egress', cc: r.cc, name: info.label,
-				meta: (Number(r.node_count) || 0) + (en ? ' nodes · ' : ' 节点 · ') + lat,
-				live: (Number(r.active_flows) || 0) > 0
-			});
-		});
-	} else {
-		(model.direct_egress && model.direct_egress.regions || []).forEach(function(dr) {
-			items.push({
-				kind: 'direct', key: dr.cc, tone: 'direct', cc: dr.cc, name: getCCInfo(dr.cc).label,
-				meta: (Number(dr.active_flows) || 0) + (en ? ' active' : ' 活跃'),
-				live: (Number(dr.active_flows) || 0) > 0
-			});
-		});
+	var items = [];
+	if (model.lucky) items.push(pmDrillItemHtml('ingress', 'proxy', 'proxy', '', en ? 'Lucky Proxy' : 'Lucky 反代', ':1443'));
+	if (model.wg && model.wg.available) {
+		var wgMeta = model.wg.running
+			? ((Number(model.wg.online_peers) || 0) + '/' + (Number(model.wg.peer_count) || 0) + (en ? ' peers' : ' 节点'))
+			: (en ? 'Stopped' : '已停止');
+		if (model.wg.listen_port) wgMeta += ' · :' + model.wg.listen_port;
+		items.push(pmDrillItemHtml('ingress', 'wg', 'wg', '', 'WireGuard', wgMeta));
 	}
-	var title = kind === 'direct' ? (en ? 'Direct Egress' : '直连出口') : (en ? 'Proxy Egress' : '代理出口');
-	var head = '<div class="zora-pm-pop-head"><span>' + esc(title) + '</span><span class="zora-pm-pop-count tabular">' + items.length + '</span></div>';
-	if (!items.length) return head + '<div class="zora-pm-pop-empty">' + esc(kind === 'direct' ? (en ? 'No direct egress yet' : '暂无直连出口') : (en ? 'No proxy egress yet' : '暂无代理出口')) + '</div>';
-	return head + items.map(function(it) {
-		var sel = isSel(it.kind, it.key);
-		return '<button type="button" class="zora-pm-pop-item' + (sel ? ' is-selected' : '') + (it.live ? ' is-live' : '') + '" data-pm-pop-pick="1" data-pm-pop-kind="' + esc(it.kind) + '" data-pm-pop-key="' + esc(it.key) + '" role="menuitem" aria-label="' + esc(it.name + ' · ' + it.meta) + '">' +
-			'<span class="zora-pm-pop-dot is-' + it.tone + '"></span>' +
-			(it.cc ? '<span class="zora-pm-pop-cc mono">' + esc(it.cc) + '</span>' : '') +
-			'<span class="zora-pm-pop-main"><span class="zora-pm-pop-name">' + esc(it.name) + '</span><span class="zora-pm-pop-meta mono tabular">' + esc(it.meta) + '</span></span>' +
-			(sel ? '<span class="zora-pm-pop-check" aria-hidden="true">✓</span>' : '') + '</button>';
-	}).join('');
+	(model.egress_regions || []).forEach(function(r) {
+		var cc = String(r.cc || 'UN').toUpperCase(), info = getCCInfo(cc);
+		var meta = (Number(r.node_count) || 0) + (en ? ' nodes · ' : ' 节点 · ') + (r.min_latency_ms != null ? (r.min_latency_ms + 'ms') : '--');
+		if ((Number(r.active_flows) || 0) > 0) meta += ' · ' + (Number(r.active_flows) || 0) + (en ? ' active' : ' 活跃');
+		items.push(pmDrillItemHtml('egress', cc, 'egress', cc, info.label, meta));
+	});
+	return '<div class="zora-pm-drawer-kpis">' +
+		pmKpi(en ? 'Active Flows' : '活跃连接', Number(model.active_proxy_flows) || 0) +
+		pmKpi(en ? 'Egress Regions' : '出口地区', (model.egress_regions || []).length) +
+		pmKpi(en ? 'Proxy Nodes' : '代理节点', (model.egress_nodes || []).length) + '</div>' +
+		(items.length ? '<div class="zora-pm-drill-list">' + items.join('') + '</div>' : '<div class="zora-muted-note">' + (en ? 'No proxy egress yet' : '暂无代理出口') + '</div>');
+}
+
+function buildDirectDrawerOverviewHtml(model, en) {
+	model = model || {};
+	var regs = (model.direct_egress && model.direct_egress.regions) || [];
+	var items = regs.map(function(dr) {
+		var cc = String(dr.cc || 'UN').toUpperCase(), info = getCCInfo(cc);
+		var meta = (Number(dr.active_flows) || 0) + (en ? ' active flows' : ' 活跃直连');
+		return pmDrillItemHtml('direct', cc, 'direct', cc, info.label, meta);
+	});
+	var cnTxt = (model.direct_egress && model.direct_egress.cn_ms != null) ? (model.direct_egress.cn_ms + ' ms') : '--';
+	return '<div class="zora-pm-drawer-kpis">' +
+		pmKpi(en ? 'Active Direct' : '活跃直连', Number(model.active_direct_flows) || 0) +
+		pmKpi(en ? 'Direct Regions' : '直连地区', regs.length) +
+		pmKpi(en ? 'Domestic RTT' : '国内延迟', cnTxt) + '</div>' +
+		(items.length ? '<div class="zora-pm-drill-list">' + items.join('') + '</div>' : '<div class="zora-muted-note">' + (en ? 'No direct egress records' : '暂无直连出口记录') + '</div>');
 }
 
 function latTone(ms) { return (ms == null || isNaN(Number(ms))) ? '' : (Number(ms) <= 80 ? 'is-ok' : (Number(ms) <= 180 ? 'is-warn' : 'is-danger')); }
@@ -474,7 +480,8 @@ function disconnectObs(inst) {
    4. MODULE CONTROLLER
    ========================================================================== */
 return baseclass.extend({
-	buildPillPopoverHtml: buildPillPopoverHtml,
+	buildEgressDrawerOverviewHtml: buildEgressDrawerOverviewHtml,
+	buildDirectDrawerOverviewHtml: buildDirectDrawerOverviewHtml,
 	create: function(ov) {
 		var inst = Object.create(this);
 		Object.assign(inst, {
@@ -486,14 +493,12 @@ return baseclass.extend({
 			_lastRenderSig: '', _lastStructSig: '', _lastLedgerSig: '', _lastLedgerTab: '', _lastLedgerRange: '',
 			_ledgerReqSeq: 0, _ledgerLoading: false, _ledgerPruning: false,
 			_pinMeta: {}, _model: null, _selfObserver: null, _observedCard: null,
-			_pmPopEl: null, _pmPopTrigger: null, _pmPopKind: '', _pmPopCleanup: null, _pmPopCloseTimer: 0, _pmPopClosingEl: null,
 			_keyHandler: null
 		});
 		return inst;
 	},
 
 	destroy: function() {
-		this.closePillPopover(true);
 		if (this._boundKeyEvt && this._keyHandler) { window.removeEventListener('keydown', this._keyHandler); this._keyHandler = null; this._boundKeyEvt = false; }
 		this.stopCameraAnim(); disconnectObs(this);
 	},
@@ -631,7 +636,6 @@ return baseclass.extend({
 	},
 
 	closeOverlays: function(alsoScrim) {
-		this.closePillPopover(true);
 		var el = this.drawerEl || document.getElementById('zora-proxymap-drawer'); if (el) el.classList.remove('is-open');
 		if (alsoScrim) {
 			var scrim = document.getElementById('zora-scrim'); if (scrim) scrim.classList.remove('is-open');
@@ -641,102 +645,9 @@ return baseclass.extend({
 
 	clearSelection: function() {
 		var hadSel = !!this.selected;
-		this.closePillPopover();
 		if (this.drawerEl && this.drawerEl.classList && this.drawerEl.classList.contains('is-open')) this.closeOverlays(true);
 		this.selected = null;
 		if (hadSel) this.render();
-	},
-
-	togglePillPopover: function(kind, trigger) {
-		if (!kind || !trigger) return;
-		if (this._pmPopEl && this._pmPopKind === kind && this._pmPopTrigger === trigger) { this.closePillPopover(); return; }
-		this.openPillPopover(kind, trigger);
-	},
-
-	openPillPopover: function(kind, trigger) {
-		if (!kind || !trigger || (kind !== 'egress' && kind !== 'direct')) return;
-		this.closePillPopover(true);
-		var self = this, en = zi18n.isEn(), model = this._model || normalizeProxyModel(this.data || {});
-		var wrap = trigger.closest ? trigger.closest('.zora-pm-wrap') : null;
-		if (!wrap && this.ov && typeof this.ov.byId === 'function') {
-			var bodyEl = this.ov.byId('zora-proxy-map-body');
-			if (bodyEl) wrap = bodyEl.querySelector('.zora-pm-wrap');
-		}
-		if (!wrap) return;
-		var el = document.createElement('div');
-		el.className = 'zora-pm-popover';
-		el.id = 'zora-pm-popover';
-		el.setAttribute('role', 'menu');
-		el.setAttribute('aria-label', kind === 'direct' ? (en ? 'Direct egress regions' : '直连出口地区') : (en ? 'Proxy egress routes' : '代理出口线路'));
-		el.setAttribute('data-pm-pop-kind', kind);
-		el.innerHTML = buildPillPopoverHtml(model, kind, en, this.selected);
-		wrap.appendChild(el);
-		this._pmPopEl = el; this._pmPopTrigger = trigger; this._pmPopKind = kind;
-		trigger.setAttribute('aria-expanded', 'true');
-		trigger.classList.add('is-open');
-
-		var wr = wrap.getBoundingClientRect ? wrap.getBoundingClientRect() : { left: 0, top: 0, width: 320, height: 200 };
-		var br = trigger.getBoundingClientRect ? trigger.getBoundingClientRect() : { left: 0, top: 0, width: 120, height: 40 };
-		var pad = 8, maxH = Math.max(120, Math.min(260, (Number(wr.height) || 200) - pad * 2));
-		el.style.maxHeight = Math.round(maxH) + 'px';
-		var ew = Number(el.offsetWidth) || 236, eh = Math.min(Number(el.offsetHeight) || 160, maxH);
-		var left = Math.max(pad, Math.min(Math.max(pad, (Number(wr.width) || 320) - ew - pad), (Number(br.left) || 0) - (Number(wr.left) || 0)));
-		var top = (Number(br.top) || 0) - (Number(wr.top) || 0) - eh - pad;
-		top = Math.max(pad, Math.min(Math.max(pad, (Number(wr.height) || 200) - eh - pad), top));
-		el.style.left = Math.round(left) + 'px';
-		el.style.top = Math.round(top) + 'px';
-
-		el.querySelectorAll('[data-pm-pop-pick]').forEach(function(btn) {
-			btn.addEventListener('click', function(ev) {
-				ev.stopPropagation();
-				var k = btn.getAttribute('data-pm-pop-kind') || '', key = btn.getAttribute('data-pm-pop-key') || '';
-				if (!k) return;
-				self.closePillPopover(true);
-				self.openRegionDrawer(k, key);
-			});
-		});
-		var onDocClick = function(ev) {
-			if (!self._pmPopEl) return;
-			var t = ev.target;
-			if (self._pmPopEl.contains && self._pmPopEl.contains(t)) return;
-			if (self._pmPopTrigger && self._pmPopTrigger.contains && self._pmPopTrigger.contains(t)) return;
-			if (t && t.closest && t.closest('[data-pm-pop]')) return;
-			self.closePillPopover();
-		};
-		var onDocKey = function(ev) {
-			if (ev.key !== 'Escape') return;
-			ev.preventDefault();
-			if (ev.stopPropagation) ev.stopPropagation();
-			self.closePillPopover();
-		};
-		document.addEventListener('click', onDocClick, true);
-		document.addEventListener('keydown', onDocKey, true);
-		this._pmPopCleanup = function() {
-			document.removeEventListener('click', onDocClick, true);
-			document.removeEventListener('keydown', onDocKey, true);
-		};
-		try { void el.offsetWidth; } catch (e) {}
-		el.classList.add('is-open');
-	},
-
-	closePillPopover: function(immediate) {
-		if (this._pmPopCloseTimer) { clearTimeout(this._pmPopCloseTimer); this._pmPopCloseTimer = 0; }
-		if (this._pmPopClosingEl && this._pmPopClosingEl.parentNode) this._pmPopClosingEl.parentNode.removeChild(this._pmPopClosingEl);
-		this._pmPopClosingEl = null;
-		if (this._pmPopCleanup) { try { this._pmPopCleanup(); } catch (e) {} this._pmPopCleanup = null; }
-		var el = this._pmPopEl, trigger = this._pmPopTrigger, self = this;
-		this._pmPopEl = null; this._pmPopTrigger = null; this._pmPopKind = '';
-		if (trigger) { trigger.setAttribute('aria-expanded', 'false'); trigger.classList.remove('is-open'); }
-		if (!el) return;
-		var remove = function() { if (el.parentNode) el.parentNode.removeChild(el); };
-		if (immediate || prefersReducedMotion()) { remove(); return; }
-		el.classList.remove('is-open');
-		this._pmPopClosingEl = el;
-		this._pmPopCloseTimer = setTimeout(function() {
-			if (self._pmPopCloseTimer) self._pmPopCloseTimer = 0;
-			if (self._pmPopClosingEl === el) self._pmPopClosingEl = null;
-			remove();
-		}, 140);
 	},
 
 	ingest: function(mapData) { if (mapData && typeof mapData === 'object') this.data = mapData; },
@@ -804,7 +715,6 @@ return baseclass.extend({
 		var lang = zi18n.getLang(), en = (lang === 'en');
 
 		if (this.mode === 'ledger') {
-			this.closePillPopover(true);
 			this.stopCameraAnim(); this._lastRenderSig = ''; this._lastStructSig = '';
 			var lModel = this.data ? normalizeProxyModel(this.data) : null;
 			this.syncHeader(lModel); this.renderLedger(body, lModel); return;
@@ -812,7 +722,6 @@ return baseclass.extend({
 		// Never tear down the SVG mid-pan or mid-box-select; defer until pointerup
 		if (this._gestureActive) { this._pendingRender = true; return; }
 		if (!this.data) {
-			this.closePillPopover(true);
 			var loadSig = 'loading:' + lang + ':' + this.mode + ':' + this.zoom;
 			this._lastStructSig = ''; this._lastLedgerSig = '';
 			if (this._lastRenderSig === loadSig && body.childNodes.length > 0) return;
@@ -1084,15 +993,13 @@ return baseclass.extend({
 		var pillHtml = function(tag, cls, attrs, lbl, topExtra, valCls, val, subCls, sub) {
 			return '<' + tag + ' class="zora-pm-pill ' + cls + '"' + attrs + '><div class="zora-pm-pill-top"><span class="zora-pm-pill-label">' + lbl + '</span>' + topExtra + '</div><div class="zora-pm-pill-val ' + valCls + '">' + esc(val) + '</div><div class="zora-pm-pill-sub' + subCls + '">' + esc(sub) + '</div></' + tag + '>';
 		};
-		/* space #6: zero-shift floating popovers replace the old bottom chips row */
-		var pillCaret = '<span class="zora-pm-pill-caret" aria-hidden="true">▾</span>';
+		/* space #6: zero-shift summary pills open the right-side drawer (same as Blocked) */
 		var stripHtml = '<div class="zora-pm-strip">' +
 			pillHtml('div', 'is-hub', '', en ? 'Gateway' : '网关', hubActs, 'mono', wanShow, '', hubSubTxt) +
-			pillHtml('button', 'is-egress is-trigger', ' type="button" data-pm-pop="egress" aria-haspopup="menu" aria-expanded="false" title="' + esc(en ? 'Open proxy egress list' : '展开代理出口列表') + '"', en ? 'Proxy Egress' : '代理出口', pillCaret, 'tabular', egressValTxt, ' tabular', egressSubTxt) +
-			pillHtml('button', 'is-direct is-trigger', ' type="button" data-pm-pop="direct" aria-haspopup="menu" aria-expanded="false" title="' + esc(en ? 'Open direct egress list' : '展开直连出口列表') + '"', en ? 'Direct' : '直连', pillCaret, 'tabular', directValTxt, ' tabular', directSubTxt) +
+			pillHtml('button', 'is-egress', ' type="button" data-pm-open-kind="egress" data-pm-open-key=""', en ? 'Proxy Egress' : '代理出口', '', 'tabular', egressValTxt, ' tabular', egressSubTxt) +
+			pillHtml('button', 'is-direct', ' type="button" data-pm-open-kind="direct" data-pm-open-key=""', en ? 'Direct' : '直连', '', 'tabular', directValTxt, ' tabular', directSubTxt) +
 			pillHtml('button', 'is-attack', ' type="button" data-pm-open-kind="ingress" data-pm-open-key="attack"', en ? 'Blocked' : '拦截', '', 'tabular', atkValTxt, '', atkSubTxt) + '</div>';
 
-		this.closePillPopover(true);
 		body.innerHTML = '<div class="zora-pm-wrap"><div class="zora-pm-stage' + (this.boxZoomMode ? ' is-boxzoom' : (this.vp.w < 799 ? ' is-pannable' : '')) + '" id="zora-pm-stage">' +
 			svgHtml + '<div class="zora-pm-box" id="zora-pm-box" hidden></div>' + controlsHtml + '<div class="zora-pm-tooltip" id="zora-pm-tooltip" hidden></div></div>' +
 			stripHtml + '</div>';
@@ -1154,13 +1061,7 @@ return baseclass.extend({
 			}
 		});
 		body.querySelectorAll('[data-pm-open-kind]').forEach(function(btn) {
-			btn.addEventListener('click', function() { self.closePillPopover(true); self.openRegionDrawer(btn.getAttribute('data-pm-open-kind'), btn.getAttribute('data-pm-open-key') || ''); });
-		});
-		body.querySelectorAll('[data-pm-pop]').forEach(function(btn) {
-			btn.addEventListener('click', function(ev) {
-				ev.stopPropagation();
-				self.togglePillPopover(btn.getAttribute('data-pm-pop'), btn);
-			});
+			btn.addEventListener('click', function() { self.openRegionDrawer(btn.getAttribute('data-pm-open-kind'), btn.getAttribute('data-pm-open-key') || ''); });
 		});
 
 		if (!stage) return;
@@ -1255,7 +1156,6 @@ return baseclass.extend({
 			if (!svg || self._didDrag) return;
 			var t = ev.target;
 			if (t && t.closest && (t.closest('.zora-pm-controls') || t.closest('[data-pm-kind]') || t.closest('.zora-pm-tooltip'))) return;
-			if (self._pmPopEl && self._pmPopEl.contains && self._pmPopEl.contains(t)) return;
 			self.clearSelection();
 		});
 
@@ -1264,8 +1164,8 @@ return baseclass.extend({
 			this._keyHandler = function(ev) {
 				if (ev.key !== 'Escape') return;
 				if (self.boxZoomMode) { self.boxZoomMode = false; self.applyLiveViewport(); return; }
-				if (self._pmPopEl) { self.closePillPopover(); return; }
-				if (self.selected) self.clearSelection();
+				if (self.selected) { self.clearSelection(); return; }
+				if (self.drawerEl && self.drawerEl.classList && self.drawerEl.classList.contains('is-open')) self.closeOverlays(true);
 			};
 			window.addEventListener('keydown', this._keyHandler);
 		}
@@ -1558,13 +1458,45 @@ return baseclass.extend({
 
 	openRegionDrawer: function(kind, key) {
 		if (!this.data) return;
-		this.closePillPopover(true);
 		var d = this._prepDrawer(); if (!d) return;
 		var self = this, en = zi18n.isEn(), model = normalizeProxyModel(this.data);
-		this.selected = { kind: kind, key: key }; this.render();
+		var k = String(kind || '').trim(), keyStr = (key == null) ? '' : String(key).trim();
 
-		if (kind === 'egress') {
-			var cc = String(key || 'UN').toUpperCase(), info = getCCInfo(cc);
+		if (k === 'egress' && !keyStr) {
+			this.selected = null; this.render();
+			d.titleEl.textContent = en ? 'Proxy Egress' : '代理出口总览';
+			d.subEl.textContent = en
+				? (model.egress_regions.length + ' regions · ' + model.egress_nodes.length + ' nodes · ' + model.engine_label)
+				: (model.egress_regions.length + ' 个地区 · ' + model.egress_nodes.length + ' 个节点 · ' + model.engine_label);
+			d.bodyEl.innerHTML = buildEgressDrawerOverviewHtml(model, en);
+			d.bodyEl.querySelectorAll('[data-pm-drill-kind]').forEach(function(btn) {
+				btn.addEventListener('click', function() {
+					self.openRegionDrawer(btn.getAttribute('data-pm-drill-kind'), btn.getAttribute('data-pm-drill-key') || '');
+				});
+			});
+			this._showDrawer();
+			return;
+		}
+		if (k === 'direct' && !keyStr) {
+			this.selected = null; this.render();
+			d.titleEl.textContent = en ? 'Direct Egress' : '直连出口总览';
+			d.subEl.textContent = en
+				? (model.direct_egress.regions.length + ' regions · ' + model.direct_egress.active_flows + ' active · CN ' + (model.direct_egress.cn_ms != null ? model.direct_egress.cn_ms + 'ms' : '--'))
+				: (model.direct_egress.regions.length + ' 个目的地区 · ' + model.direct_egress.active_flows + ' 活跃直连 · CN ' + (model.direct_egress.cn_ms != null ? model.direct_egress.cn_ms + 'ms' : '--'));
+			d.bodyEl.innerHTML = buildDirectDrawerOverviewHtml(model, en);
+			d.bodyEl.querySelectorAll('[data-pm-drill-kind]').forEach(function(btn) {
+				btn.addEventListener('click', function() {
+					self.openRegionDrawer(btn.getAttribute('data-pm-drill-kind'), btn.getAttribute('data-pm-drill-key') || '');
+				});
+			});
+			this._showDrawer();
+			return;
+		}
+
+		this.selected = { kind: k, key: keyStr }; this.render();
+
+		if (k === 'egress') {
+			var cc = String(keyStr || 'UN').toUpperCase(), info = getCCInfo(cc);
 			var reg = model.egress_regions.filter(function(r) { return r.cc === cc; })[0] || null;
 			var regNodes = model.egress_nodes.filter(function(n) { return n.cc === cc; }), topHosts = reg ? asArr(reg.top_hosts) : [], ledgerNodeByName = {};
 			if (this.ledgerData && Array.isArray(this.ledgerData.nodes)) this.ledgerData.nodes.forEach(function(ln) { if (ln && ln.name) ledgerNodeByName[ln.name] = ln; });
@@ -1608,8 +1540,8 @@ return baseclass.extend({
 					});
 				});
 			});
-		} else if (kind === 'direct') {
-			var dcc = String(key || 'UN').toUpperCase(), dReg = model.direct_egress.regions.filter(function(r) { return r.cc === dcc; })[0] || null, samples = dReg ? asArr(dReg.sample_hosts) : [];
+		} else if (k === 'direct') {
+			var dcc = String(keyStr || 'UN').toUpperCase(), dReg = model.direct_egress.regions.filter(function(r) { return r.cc === dcc; })[0] || null, samples = dReg ? asArr(dReg.sample_hosts) : [];
 			d.titleEl.innerHTML = '<span class="zora-pm-cc-badge">' + esc(dcc) + '</span><span>' + esc(getCCInfo(dcc).label) + (en ? ' · Direct' : ' · 直连分流') + '</span>';
 			d.subEl.textContent = en ? 'Direct Egress · Bypassing proxy' : 'Direct Egress · 绕过代理直接出站';
 			d.bodyEl.innerHTML = '<div class="zora-pm-drawer-kpis">' +
@@ -1621,8 +1553,8 @@ return baseclass.extend({
 		} else {
 			var hub = model.hub || {}, hubGeo = resolveHubGeo(hub), maxAtk = 1;
 			model.attack_countries.forEach(function(a) { if ((Number(a.count) || 0) > maxAtk) maxAtk = Number(a.count) || 1; });
-			d.titleEl.textContent = (kind === 'attack' || key === 'attack') ? (en ? 'Blocked Origins & Edge Guard' : '边缘防护与攻击来源')
-				: (key === 'wg' ? (en ? 'WireGuard Home & Ingress' : 'WireGuard Home 隧道入口') : (key === 'proxy' ? (en ? 'Trusted Reverse Proxy' : '反向代理与受信任入口') : (en ? 'Gateway & Ingress Overview' : '家庭路由网关与入口')));
+			d.titleEl.textContent = (k === 'attack' || keyStr === 'attack') ? (en ? 'Blocked Origins & Edge Guard' : '边缘防护与攻击来源')
+				: (keyStr === 'wg' ? (en ? 'WireGuard Home & Ingress' : 'WireGuard Home 隧道入口') : (keyStr === 'proxy' ? (en ? 'Trusted Reverse Proxy' : '反向代理与受信任入口') : (en ? 'Gateway & Ingress Overview' : '家庭路由网关与入口')));
 			d.subEl.textContent = hubGeo.place + (hub.isp ? (' · ' + hub.isp) : '') + ' · ' + (hub.wan_dev || 'WAN');
 
 			var tpRows = model.trusted_proxies.map(function(tp) {
@@ -1673,7 +1605,7 @@ return baseclass.extend({
 			) : '';
 			var atkRows = model.attack_countries.map(function(ac) {
 				var cnt = Number(ac.count) || 0, pct = Math.max(6, Math.round((cnt / maxAtk) * 100));
-				return '<div class="zora-pm-atk-row' + ((kind === 'attack' && String(key).toUpperCase() === String(ac.cc).toUpperCase()) ? ' is-focused' : '') + '"><span class="zora-pm-atk-lbl" style="display:inline-flex;align-items:center;gap:6px;"><span class="zora-pm-cc-badge">' + esc(ac.cc) + '</span><span>' + esc(getCCInfo(ac.cc).label) + '</span></span>' +
+				return '<div class="zora-pm-atk-row' + ((k === 'attack' && String(keyStr).toUpperCase() === String(ac.cc).toUpperCase()) ? ' is-focused' : '') + '"><span class="zora-pm-atk-lbl" style="display:inline-flex;align-items:center;gap:6px;"><span class="zora-pm-cc-badge">' + esc(ac.cc) + '</span><span>' + esc(getCCInfo(ac.cc).label) + '</span></span>' +
 					'<div class="zora-pm-atk-bar-wrap"><div class="zora-pm-atk-bar" style="width:' + pct + '%;"></div></div><span class="mono tabular">' + cnt + '</span></div>';
 			}).join('');
 
@@ -1691,7 +1623,7 @@ return baseclass.extend({
 			var atkSection = pmSection('<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;"><span class="switch-title">' + (en ? '24h Blocked Origins' : '24h 拦截与攻击源') + '</span><span class="badge-pill ' + (model.auto_24h > 0 ? 'is-danger' : 'is-ok') + '">' + (en ? ('Ban ' + model.auto_24h + ' · Fail ' + model.fail_24h) : ('自动封禁 ' + model.auto_24h + ' · 失败 ' + model.fail_24h)) + '</span></div>',
 				atkRows || '<div class="zora-muted-note">' + (en ? 'No external attack blocks in 24h' : '过去 24 小时无境外攻击失败记录') + '</div>');
 
-			d.bodyEl.innerHTML = (kind === 'ingress' && key === 'wg')
+			d.bodyEl.innerHTML = (k === 'ingress' && keyStr === 'wg')
 				? (wgSection + wanSection + rpSection + atkSection + otherIngSection)
 				: (wanSection + rpSection + wgSection + atkSection + otherIngSection);
 
