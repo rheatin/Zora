@@ -635,15 +635,15 @@ return baseclass.extend({
 		var self = this, en = zi18n.isEn();
 		var drawer = E('aside', { 'class': 'glass-drawer glass-overlay-panel', id: 'zora-proxymap-drawer', 'aria-label': en ? 'Topology Node Details' : '出入口节点详情' }, [
 			E('div', { 'class': 'sheet-grabber', 'aria-hidden': 'true' }),
-			E('div', { style: 'display:flex;justify-content:space-between;align-items:flex-start;gap:10px;' }, [
-				E('div', { style: 'min-width:0;' }, [
-					E('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;' }, [
-						E('button', { type: 'button', id: 'zora-pmd-back', 'class': 'zora-pmd-back', hidden: true, 'aria-label': en ? 'Back to overview' : '返回总览', click: function(ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); var parent = self._pmDrawerParent; if (parent && parent.kind) self.openRegionDrawer(parent.kind, parent.key || ''); } }, '← ' + (en ? 'Back' : '返回')),
-						E('div', { 'class': 'zora-overlay-title', style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;', id: 'zora-pmd-title' }, '-')
-					]),
-					E('div', { 'class': 'zora-overlay-sub mono', id: 'zora-pmd-sub' }, '-')
+			E('div', { style: 'display:flex;justify-content:space-between;align-items:flex-start;gap:12px;' }, [
+				E('div', { style: 'min-width:0;flex:1;display:flex;flex-direction:column;gap:8px;' }, [
+					E('button', { type: 'button', id: 'zora-pmd-back', 'class': 'zora-pmd-back', hidden: true, 'aria-label': en ? 'Back to overview' : '返回总览', click: function(ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); var parent = self._pmDrawerParent; if (parent && parent.kind) self.openRegionDrawer(parent.kind, parent.key || ''); } }, '← ' + (en ? 'Back' : '返回')),
+					E('div', { style: 'min-width:0;display:flex;flex-direction:column;gap:4px;' }, [
+						E('div', { 'class': 'zora-overlay-title', style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;', id: 'zora-pmd-title' }, '-'),
+						E('div', { 'class': 'zora-overlay-sub mono', style: 'line-height:1.45;margin-top:0;', id: 'zora-pmd-sub' }, '-')
+					])
 				]),
-				E('button', { type: 'button', 'class': 'btn-ghost is-sm', id: 'zora-pmd-close', click: function() { self.closeOverlays(true); } }, zi18n.t('common.close'))
+				E('button', { type: 'button', 'class': 'btn-ghost is-sm', id: 'zora-pmd-close', style: 'flex-shrink:0;', click: function() { self.closeOverlays(true); } }, zi18n.t('common.close'))
 			]),
 			E('div', { id: 'zora-pmd-body', style: 'display:flex;flex-direction:column;gap:12px;flex:1;' })
 		]);
