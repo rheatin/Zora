@@ -150,59 +150,14 @@ function syncSpans(el, labels, clsFn) {
 	}
 }
 
-/* Shared rAF tween scheduler (30fps throttle, auto-snaps offscreen/hidden elements) */
-var activeTweens = new Map(), tweenRafId = 0, tweenLastTick = 0;
-function stopTweenLoopIfEmpty() {
-	if (activeTweens.size === 0 && tweenRafId) { cancelAnimationFrame(tweenRafId); tweenRafId = 0; tweenLastTick = 0; }
-}
-function runTweenFrame(now) {
-	tweenRafId = 0;
-	if (activeTweens.size === 0) { tweenLastTick = 0; return; }
-	if (tweenLastTick && (now - tweenLastTick) < 32) { tweenRafId = requestAnimationFrame(runTweenFrame); return; }
-	tweenLastTick = now;
-	var hidden = !!document.hidden;
-	activeTweens.forEach(function(item, el) {
-		if (!item.store || item.store[item.key] !== item.state) { activeTweens.delete(el); return; }
-		if (hidden || !el.isConnected || !isElInView(el)) {
-			item.state.cur = item.to; activeTweens.delete(el);
-			if (el.isConnected) { var snapStr = String(item.fmt(item.to)); if (snapStr !== item.lastText) { setTextIf(el, snapStr); item.lastText = snapStr; } }
-			return;
-		}
-		if (!item.start) item.start = now;
-		var t = Math.min(1, Math.max(0, (now - item.start) / item.dur));
-		var val = (t >= 1) ? item.to : (item.from + (item.to - item.from) * (1 - Math.pow(1 - t, 3)));
-		item.state.cur = val;
-		var str = String(item.fmt(val));
-		if (str !== item.lastText) { setTextIf(el, str); item.lastText = str; }
-		if (t >= 1) { item.state.cur = item.to; activeTweens.delete(el); }
-	});
-	if (activeTweens.size > 0) tweenRafId = requestAnimationFrame(runTweenFrame);
-	else tweenLastTick = 0;
-}
-function cancelTween(store, key) {
-	if (!store || !store[key]) return;
-	var prev = store[key];
-	if (prev.el) { var act = activeTweens.get(prev.el); if (act && act.store === store && act.key === key) activeTweens.delete(prev.el); }
-	delete store[key]; stopTweenLoopIfEmpty();
-}
+function cancelTween(store, key) { if (store) delete store[key]; }
 function cancelTweens(store, keys) { for (var i = 0; i < keys.length; i++) cancelTween(store, keys[i]); }
 function cancelAllTweens(store) { if (store) cancelTweens(store, Object.keys(store)); }
-function tweenNum(store, key, el, targetVal, fmtFn, durMs) {
+function tweenNum(store, key, el, targetVal, fmtFn) {
 	if (!el || !store) return;
 	var target = Number(targetVal); if (!isFinite(target)) target = 0;
-	var prev = store[key];
-	if (prev && prev.el && prev.el !== el) { var oldAct = activeTweens.get(prev.el); if (oldAct && oldAct.store === store && oldAct.key === key) activeTweens.delete(prev.el); }
-	var startVal = (prev && typeof prev.cur === 'number' && prev.el === el) ? prev.cur : NaN;
-	var finalStr = String(fmtFn(target)), curText = readFastText(el);
-	if (!prev || !isFinite(startVal) || prefersReducedMotion() || document.hidden || !el.isConnected || !isElInView(el) || Math.abs(target - startVal) < 0.01 || curText === finalStr) {
-		activeTweens.delete(el); stopTweenLoopIfEmpty(); store[key] = { cur: target, el: el };
-		if (curText !== finalStr) setTextIf(el, finalStr);
-		return;
-	}
-	var dur = (typeof durMs === 'number' && durMs > 0) ? Math.min(durMs, 240) : 240;
-	var state = { cur: startVal, el: el }; store[key] = state;
-	activeTweens.set(el, { store: store, key: key, state: state, from: startVal, to: target, start: (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0, dur: dur, fmt: fmtFn, lastText: curText });
-	if (!tweenRafId) tweenRafId = requestAnimationFrame(runTweenFrame);
+	store[key] = { cur: target, el: el };
+	setTextIf(el, fmtFn(target));
 }
 
 function normalizeSample(raw) {
