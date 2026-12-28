@@ -2539,10 +2539,8 @@ html[data-zora-mode="dark"] .zora-cls-combo-list, html[data-darkmode="true"] .zo
 .widget-drawer-title-line { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; min-width: 0; }
 .widget-drawer-title-line .switch-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .widget-drawer-meta-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 3px; margin-bottom: 2px; }
-/* AutoDirect Priority Chips Scrollable Container */
-.zora-ad-pri-wrap { max-height: 152px; overflow-y: auto; }
 /* Dynamic Top + Bottom Scroll Fade Feathering on Scrollable Lists & Widget Bodies */
-#zora-lf-body, .zora-pm-ledger-wrap, #zora-dr-body, #zora-ad-body, #zora-gc-body, #zora-apps-body, #zora-events-stack, .bento-widget-clients .bento-body, .ztd-dev-list, .zora-scroll-table, .zora-flow-list, .zora-ad-pri-wrap, .zora-ing-scroll { padding-bottom: 14px; }
+#zora-lf-body, .zora-pm-ledger-wrap, #zora-dr-body, #zora-ad-body, #zora-gc-body, #zora-apps-body, #zora-events-stack, .bento-widget-clients .bento-body, .ztd-dev-list, .zora-scroll-table, .zora-flow-list, .zora-ing-scroll { padding-bottom: 14px; }
 @media (max-width: 760px) {
 	.bento-card.bento-h-1 .bento-body, .bento-card.bento-h-2 .bento-body, .bento-card.bento-h-3 .bento-body { padding-bottom: 0; }
 	.bento-card.bento-h-2 .active-clients-list, .bento-card.bento-h-3 .active-clients-list { padding-bottom: 14px; }
