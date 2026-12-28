@@ -2557,7 +2557,7 @@ return baseclass.extend({
 						'<span class="zora-ad-pri-sum">' + esc(en ? ('Test Queue (' + priorities.length + ')') : ('待测速名单 (' + priorities.length + ')')) + '</span>' +
 						'<span class="zora-muted-note">' + esc(en ? 'Queue priority' : '优先插队 · 非必测') + '</span>' +
 					'</div>' +
-					'<div class="zora-ad-list zora-ad-pri-list">' +
+					'<div class="zora-ad-list">' +
 					priorities.slice(0, 70).map(function(p) {
 						return renderAdRow(p, en ? 'Priority queue' : '优先插队', true);
 					}).join('') + '</div></div>' : '';
@@ -2571,7 +2571,7 @@ return baseclass.extend({
 			}
 			var roBanner = !writable ? '<div class="zora-ad-readonly-note">' + esc(roTitle) + '</div>' : '';
 			return statusBanner + roBanner + summaryHtml + dryHtml + candHtml + priHtml;
-		}, ['.zora-ad-dry-pre', '.zora-ad-pri-list']);
+		}, ['.zora-ad-dry-pre']);
 		if (!patched) return;
 
 		var bOpen = box.querySelector('[data-ad-dry-open]'), bClose = box.querySelector('[data-ad-dry-close]'), bRef = box.querySelector('[data-ad-dry-refresh]');

@@ -2338,7 +2338,6 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 .zora-ad-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 4px 4px; }
 .zora-ad-pri-box { margin-top: 10px; padding: 8px 0 0; border-radius: 0; background: transparent; border: none; border-top: 1px solid var(--hairline); }
 .zora-ad-pri-sum { font-size: var(--fs-xs); font-weight: 500; color: var(--ink-secondary); }
-.zora-ad-pri-list { max-height: 260px; overflow-y: auto; }
 .zora-ad-dry-box { margin: 6px 0 8px; padding: 8px 10px; border-radius: 10px; background: var(--surface-recessed); border: 1px solid var(--hairline); }
 .zora-ad-dry-box.is-collapsed { padding: 5px 10px; }
 .zora-ad-dry-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); font-weight: 500; color: var(--ink-secondary); }
