@@ -1,10 +1,15 @@
-//! `zora-core`: Strictly read-only M1 RPC dispatcher, parameter compatibility layer,
-//! stat-keyed JSON file cache, and zero-dependency Honk HTTP/1.1 client.
+//! `zora-core`: Strictly read-only M1+M2 RPC dispatcher (64 read-only RPCs),
+//! parameter compatibility layer, stat-keyed JSON file cache, and zero-dependency Honk HTTP/1.1 client.
 
 pub mod honk;
 pub mod netlink;
 pub mod params;
 pub mod rpc;
+pub mod rpc_appid;
+pub mod rpc_policy;
+pub mod rpc_security;
+pub mod rpc_system;
+pub mod rpc_telemetry;
 pub mod snapshot;
 pub mod state;
 pub mod wal;
@@ -53,8 +58,63 @@ pub const M1_READ_ONLY_RPCS: &[&str] = &[
     "ebpfstats",
 ];
 
+/// All 46 strictly read-only M2 RPCs implemented across the 5 modular M2 files.
+pub const M2_READ_ONLY_RPCS: &[&str] = &[
+    // Telemetry (7) — rpc_telemetry.rs
+    "trafficseries",
+    "trend",
+    "devicetraffic",
+    "wanpulse",
+    "wanpulseseries",
+    "proxyledger",
+    "flows",
+    // AppID (5) — rpc_appid.rs
+    "applist",
+    "appstats",
+    "appendpoints",
+    "devapps",
+    "siglist",
+    // Security / DNS / Ingress (7) — rpc_security.rs
+    "dnsradar",
+    "domainhits",
+    "domainlist",
+    "ingressradar",
+    "iplist",
+    "blockaudit",
+    "loglist",
+    // Policy / QoS / Access (12) — rpc_policy.rs
+    "grouplist",
+    "schedlist",
+    "portlist",
+    "portpresets",
+    "qoslist",
+    "gameqosget",
+    "tagview",
+    "wllist",
+    "knownlist",
+    "proxylist",
+    "autoget",
+    "autodirectview",
+    // System / Storage / STUN / Update (15) — rpc_system.rs
+    "storagestatus",
+    "evloglist",
+    "prefsget",
+    "featuresget",
+    "customiconsget",
+    "iconsearch",
+    "notifyget",
+    "alertcfgget",
+    "dailyreportpreview",
+    "exportconfig",
+    "adguardstatus",
+    "stuncheck",
+    "updatecheck",
+    "updatestatus",
+    "wallpaperget",
+];
+
 /// Known write/mutating RPCs (matching `root/usr/share/rpcd/acl.d/zora-core.json`).
-/// In M1 these are classified as write methods (`is_write_method == true`) and are not
+/// In M1/M2 these are classified as write methods (`is_write_method == true`) and are not
 /// implemented or allowed yet (reserved for M3).
 pub const KNOWN_WRITE_RPCS: &[&str] = &[
     "block",
@@ -157,28 +217,41 @@ pub fn is_m1_rpc(method: &str) -> bool {
     M1_READ_ONLY_RPCS.contains(&method)
 }
 
+/// Returns `true` if `method` is one of the 46 M2 read-only RPCs.
+pub fn is_m2_rpc(method: &str) -> bool {
+    M2_READ_ONLY_RPCS.contains(&method)
+}
+
+/// Returns `true` if `method` is one of the 64 read-only RPCs (18 M1 + 46 M2).
+pub fn is_read_only_rpc(method: &str) -> bool {
+    is_m1_rpc(method) || is_m2_rpc(method)
+}
+
 /// External API allowlist + hard blocklist.
-/// Always returns `false` for all 10 `INTERNAL_ONLY_RPCS`, and `true` for the 18 M1 RPCs.
+/// Always returns `false` for all 10 `INTERNAL_ONLY_RPCS` and all 88 `KNOWN_WRITE_RPCS`,
+/// and `true` for all 64 M1+M2 read-only RPCs.
 pub fn is_allowed_external(method: &str) -> bool {
     if is_internal_only_rpc(method) {
         return false;
     }
-    is_m1_rpc(method)
+    is_read_only_rpc(method)
 }
 
 /// Read/write RPC classification.
-/// All 18 M1 RPCs return `false`; known M3 mutating RPCs return `true`.
+/// All 64 M1+M2 read-only RPCs return `false`; known M3 mutating RPCs return `true`.
 pub fn is_write_method(method: &str) -> bool {
-    if is_m1_rpc(method) {
+    if is_read_only_rpc(method) {
         return false;
     }
     KNOWN_WRITE_RPCS.contains(&method)
 }
 
-/// Returns `MethodSpec` definitions for all 18 M1 ubus methods with accurate parameter types.
+/// Returns `MethodSpec` definitions for all 64 M1+M2 read-only ubus methods with exact v3
+/// `IDX.RPC_SCHEMA` parameter names.
 pub fn ubus_method_specs() -> Vec<MethodSpec> {
     let s = |name: &str| (name.to_string(), BlobMsgType::String);
     vec![
+        // M1 Read-Only Core (18)
         MethodSpec::new("status", vec![]),
         MethodSpec::new("capabilities", vec![]),
         MethodSpec::new("syshealth", vec![]),
@@ -207,6 +280,63 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("tunnelsget", vec![]),
         MethodSpec::new("list", vec![s("probe")]),
         MethodSpec::new("ebpfstats", vec![]),
+        // M2 Telemetry (7)
+        MethodSpec::new(
+            "trafficseries",
+            vec![s("span"), s("start_ts"), s("end_ts"), s("max_points")],
+        ),
+        MethodSpec::new("trend", vec![]),
+        MethodSpec::new("devicetraffic", vec![s("ip"), s("day")]),
+        MethodSpec::new("wanpulse", vec![]),
+        MethodSpec::new(
+            "wanpulseseries",
+            vec![s("span"), s("start_ts"), s("end_ts"), s("max_points")],
+        ),
+        MethodSpec::new("proxyledger", vec![s("range"), s("show_stale")]),
+        MethodSpec::new("flows", vec![]),
+        // M2 AppID (5)
+        MethodSpec::new("applist", vec![]),
+        MethodSpec::new("appstats", vec![s("range")]),
+        MethodSpec::new("appendpoints", vec![s("app"), s("ip"), s("mac")]),
+        MethodSpec::new("devapps", vec![s("ip"), s("mac"), s("range")]),
+        MethodSpec::new("siglist", vec![s("name")]),
+        // M2 Security / DNS / Ingress (7)
+        MethodSpec::new("dnsradar", vec![s("range")]),
+        MethodSpec::new("domainhits", vec![s("limit"), s("range")]),
+        MethodSpec::new("domainlist", vec![s("q"), s("limit")]),
+        MethodSpec::new("ingressradar", vec![]),
+        MethodSpec::new("iplist", vec![s("limit"), s("cat")]),
+        MethodSpec::new("blockaudit", vec![s("limit")]),
+        MethodSpec::new("loglist", vec![s("limit")]),
+        // M2 Policy / QoS / Access (12)
+        MethodSpec::new("grouplist", vec![]),
+        MethodSpec::new("schedlist", vec![]),
+        MethodSpec::new("portlist", vec![]),
+        MethodSpec::new("portpresets", vec![]),
+        MethodSpec::new("qoslist", vec![]),
+        MethodSpec::new("gameqosget", vec![]),
+        MethodSpec::new("tagview", vec![]),
+        MethodSpec::new("wllist", vec![]),
+        MethodSpec::new("knownlist", vec![]),
+        MethodSpec::new("proxylist", vec![]),
+        MethodSpec::new("autoget", vec![]),
+        MethodSpec::new("autodirectview", vec![]),
+        // M2 System / Storage / STUN / Update (15)
+        MethodSpec::new("storagestatus", vec![]),
+        MethodSpec::new("evloglist", vec![s("level"), s("source"), s("q"), s("limit")]),
+        MethodSpec::new("prefsget", vec![]),
+        MethodSpec::new("featuresget", vec![]),
+        MethodSpec::new("customiconsget", vec![]),
+        MethodSpec::new("iconsearch", vec![s("q"), s("limit")]),
+        MethodSpec::new("notifyget", vec![]),
+        MethodSpec::new("alertcfgget", vec![]),
+        MethodSpec::new("dailyreportpreview", vec![s("report_opts")]),
+        MethodSpec::new("exportconfig", vec![]),
+        MethodSpec::new("adguardstatus", vec![]),
+        MethodSpec::new("stuncheck", vec![]),
+        MethodSpec::new("updatecheck", vec![s("force")]),
+        MethodSpec::new("updatestatus", vec![]),
+        MethodSpec::new("wallpaperget", vec![]),
     ]
 }
 
@@ -237,8 +367,10 @@ pub fn rpc_schema_json() -> Value {
     }
     json!({
         "success": true,
-        "engine": "zorad-v4-m1",
+        "engine": "zorad-v4-m2",
+        "milestone": "M2",
         "read_only": true,
+        "read_only_count": 64,
         "methods": Value::Object(methods),
     })
 }
