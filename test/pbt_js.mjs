@@ -1937,7 +1937,7 @@ check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions'
 	assert.ok(settingsSrc.includes("L('（连续 ' + consec + ' 次）', ' (' + consec + ' runs in a row)')"), 'Settings failure streak copy must use 次/runs');
 	// Probe state machine: per-domain state, explicit Direct Test -> Add Direct / Keep Proxy.
 	assert.ok(widgetsSrc.includes('self._adProbeState') && widgetsSrc.includes("state: 'probing'") && widgetsSrc.includes('res.probe && typeof res.probe === \'object\'') && widgetsSrc.includes("var ok = !!(p && p.ok === true);"), 'AutoDirect probe state machine must unwrap res.probe');
-	assert.ok(widgetsSrc.includes('TLS 已通 · ') && widgetsSrc.includes('data-ad-force="1"'), 'AutoDirect fail state must distinguish TLS OK without HTTP and allow manual force add');
+	assert.ok(widgetsSrc.includes('TLS 已通 · ') && widgetsSrc.includes('data-ad-route-menu="1"') && widgetsSrc.includes("_openAdRouteMenu") && widgetsSrc.includes("callAutoDirectAct('route_to'"), 'AutoDirect fail state must distinguish TLS OK without HTTP and provide policy group routing menu');
 	for (const field of ['tls_s:', 'code:', 'host:', 'grade:', 'rule:', 'error:']) {
 		assert.ok(widgetsSrc.includes(field), `AutoDirect probe state field missing: ${field}`);
 	}
@@ -2825,6 +2825,19 @@ check('P6.24 AutoDirect excluded domains searchable table: no textarea, search, 
 	assert.ok(widgetsSrc.includes('!hasActiveProbe') && widgetsSrc.includes('self._adDryOpen || (self._adDryPending && !self._adDryDismissed)'), 'probe_one must not auto-expand dry-run preview box or spin dry-run button');
 	assert.ok(widgetsSrc.includes('<div class="zora-ad-sub"><span class="zora-muted-note tabular zora-ad-meta">') && /\.zora-ad-sub\s*\{[^}]*height:\s*18px[^}]*flex-wrap:\s*nowrap/.test(css) && /\.zora-ad-probe-res\s*\{[^}]*display:\s*inline-block[^}]*height:\s*18px[^}]*text-overflow:\s*ellipsis/.test(css), 'probe result pill must stay inline on row 2 without growing row height');
 	assert.ok(/@media \(max-width:\s*560px\)\s*\{[\s\S]{0,220}\.zora-ad-excl-search\s*\{[^}]*flex-basis:\s*100%/.test(css), 'exclude table needs <=560px responsive rule');
+});
+
+check('P6.25 Apps custom date calendar + AutoDirect manual policy group route_to', () => {
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	assert.ok(rpcSrc.includes("callAppStats: ['appstats', 'range,start,end']"), 'callAppStats must accept start/end');
+	assert.ok(rpcSrc.includes("callAutoDirectAct: ['autodirectact', 'action,target,group', 1]"), 'callAutoDirectAct must accept group');
+	assert.ok(overviewSrc.includes('id\': \'zora-apps-cal-btn') && overviewSrc.includes('_openAppsCalPopover') && overviewSrc.includes('zui.mountRangeCalendar') && overviewSrc.includes('avail_days'), 'Apps card must mount custom date calendar with avail_days');
+	assert.ok(overviewSrc.includes("zrpc.callAppStats('custom', res.startDate, res.endDate)"), 'Apps calendar Apply must query custom start/end');
+	assert.ok(widgetsSrc.includes("callAutoDirectAct('route_to', domName, grp)") && widgetsSrc.includes('zora-ad-route-pop') && widgetsSrc.includes("Array.isArray(d.groups)"), 'AutoDirect row must open dynamic policy group routing menu');
+	assert.ok(css.includes('.zora-ad-route-pop') && css.includes('.zora-apps-cal-btn'), 'CSS styles for route menu and apps calendar missing');
 });
 
 // ============================================================================

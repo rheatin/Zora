@@ -2328,6 +2328,17 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 .zora-ad-probe-res.is-fail { color: var(--danger); background: var(--danger-soft); }
 .zora-ad-probe-res.is-probing { color: var(--ink-muted); background: var(--surface-recessed); }
 .zora-ad-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.zora-ad-split { display: inline-flex; align-items: center; gap: 1px; }
+.zora-ad-split-chev { padding: 0 5px !important; min-width: 22px; }
+.zora-ad-split-chev svg { width: 12px; height: 12px; pointer-events: none; }
+.zora-ad-route-pop { position: fixed; z-index: 9600; min-width: 176px; max-width: 240px; max-height: 300px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; border-radius: 12px; }
+.zora-ad-route-head { padding: 4px 8px 6px; font-size: var(--fs-xs); color: var(--ink-muted); border-bottom: 1px solid var(--hairline); margin-bottom: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-ad-route-item { appearance: none; border: 0; background: transparent; color: var(--ink-primary); font-size: var(--fs-sm); text-align: left; padding: 6px 8px; border-radius: 8px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zora-ad-route-item:hover, .zora-ad-route-item:focus-visible { background: var(--surface-recessed-hover); outline: none; }
+.zora-ad-route-item.is-muted { color: var(--ink-secondary); }
+.zora-ad-route-sep { height: 1px; background: var(--hairline); margin: 3px 4px; }
+.zora-apps-cal-btn { display: inline-flex; align-items: center; justify-content: center; padding: 0 7px !important; }
+.zora-apps-cal-btn svg { display: block; pointer-events: none; }
 .zora-ad-actions .micro-pill, .zora-ad-actions .btn-ghost { min-height: var(--ctrl-h-xs); height: var(--ctrl-h-xs); padding: 0 9px; font-size: var(--fs-sm); font-weight: var(--fw-regular); background: transparent; border-color: transparent; color: var(--btn-ink); box-shadow: none; }
 .zora-ad-actions .micro-pill.is-active { color: var(--accent-bright); background-color: rgba(var(--accent-rgb), 0.14); background-image: none; border-color: rgba(var(--accent-rgb), 0.30); box-shadow: none; font-weight: var(--fw-medium); }
 @media (hover: hover) and (pointer: fine) {

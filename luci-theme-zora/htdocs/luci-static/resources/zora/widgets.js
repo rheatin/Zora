@@ -2368,6 +2368,132 @@ return baseclass.extend({
 		.finally(function() { if (btn) btn.disabled = false; });
 	},
 
+	_openAdRouteMenu: function(anchor, domName, isFailState) {
+		var self = this, en = zi18n.isEn();
+		var old = document.getElementById('zora-ad-route-pop');
+		var same = old && old._adDom === domName && old._adAnchor === anchor;
+		if (old) {
+			if (typeof old._zoraClosePop === 'function') old._zoraClosePop();
+			else if (old.parentNode) old.parentNode.removeChild(old);
+		}
+		if (same) return;
+		var d = this.data.autodirect || {};
+		var targetGrp = (d.config && d.config.target_group) ? String(d.config.target_group) : 'AutoDirect';
+		var rawGroups = Array.isArray(d.groups) ? d.groups : [];
+		var skipSet = { 'final': 1, 'match': 1, 'block': 1, 'reject': 1 };
+		var seenGrp = {}, ordered = [];
+		var pushGrp = function(g) {
+			var s = String(g || '').trim();
+			if (!s || skipSet[s.toLowerCase()] || seenGrp[s]) return;
+			seenGrp[s] = 1; ordered.push(s);
+		};
+		pushGrp(targetGrp);
+		pushGrp('direct');
+		rawGroups.forEach(pushGrp);
+
+		var overlays = document.getElementById('zora-overlays-root') || document.body;
+		var pop = document.createElement('div');
+		pop.id = 'zora-ad-route-pop';
+		pop.className = 'glass-popover glass-overlay-panel zora-ad-route-pop';
+		pop.setAttribute('role', 'menu');
+		pop._adDom = domName; pop._adAnchor = anchor;
+
+		var head = document.createElement('div');
+		head.className = 'zora-ad-route-head mono';
+		head.textContent = domName;
+		pop.appendChild(head);
+
+		var closed = false;
+		var closePop = function() {
+			if (closed) return;
+			closed = true;
+			pop.removeAttribute('id');
+			document.removeEventListener('click', onOut, true);
+			document.removeEventListener('keydown', onEsc, true);
+			window.removeEventListener('zora:overlays-close', closePop);
+			pop.classList.remove('is-open');
+			setTimeout(function() { if (pop.parentNode) pop.parentNode.removeChild(pop); }, 160);
+		};
+		pop._zoraClosePop = closePop;
+		var onOut = function(ev) { if (!pop.contains(ev.target) && (!anchor || !anchor.contains(ev.target))) closePop(); };
+		var onEsc = function(ev) { if (ev.key === 'Escape') { ev.stopPropagation(); closePop(); } };
+
+		var runRoute = function(grp) {
+			closePop();
+			var doSend = function() {
+				zrpc.callAutoDirectAct('route_to', domName, grp).then(function(res) {
+					if (res && res.success === false) throw new Error(res.error || (en ? 'Route failed' : '归组失败'));
+					toast(en ? ('Routed to ' + grp + ': ' + domName) : ('已归至 ' + grp + ': ' + domName), 'ok');
+					if (self._adProbeState) delete self._adProbeState[domName];
+					return safeCall(zrpc.callAutoDirectView());
+				}).then(function(res) {
+					if (res && res.success !== false) self.data.autodirect = res;
+					self.updateAutoDirect();
+				}).catch(function(err) {
+					toast((en ? 'Route failed: ' : '归组失败: ') + ((err && err.message) || ''), 'danger');
+				});
+			};
+			if (isFailState && grp === targetGrp) {
+				confirmDestructive({
+					title: en ? 'Force Add Direct?' : '确认强制加入直连？',
+					message: en ? ('Direct probe did not pass for "' + domName + '". Add it to ' + targetGrp + ' anyway?') : ('「' + domName + '」直连探测未通过，仍要加入 ' + targetGrp + ' 吗？'),
+					confirmText: en ? 'Add Direct' : '加入直连'
+				}).then(function(ok) { if (ok) doSend(); });
+			} else {
+				doSend();
+			}
+		};
+
+		ordered.forEach(function(grp) {
+			var b = document.createElement('button');
+			b.type = 'button';
+			b.className = 'zora-ad-route-item';
+			b.setAttribute('role', 'menuitem');
+			b.setAttribute('data-ad-route-grp', grp);
+			var lbl = grp === 'direct' ? (en ? 'direct (Bypass)' : 'direct（直连）') : (grp === targetGrp ? (targetGrp + (en ? ' (Direct)' : '（自动直连）')) : grp);
+			b.textContent = lbl;
+			b.addEventListener('click', function() { runRoute(grp); });
+			pop.appendChild(b);
+		});
+
+		var div = document.createElement('div');
+		div.className = 'zora-ad-route-sep';
+		pop.appendChild(div);
+
+		var exclBtn = document.createElement('button');
+		exclBtn.type = 'button';
+		exclBtn.className = 'zora-ad-route-item is-muted';
+		exclBtn.setAttribute('role', 'menuitem');
+		exclBtn.textContent = en ? 'Keep Proxy (Exclude)' : '保持代理（加入排除）';
+		exclBtn.addEventListener('click', function() {
+			closePop();
+			zrpc.callAutoDirectAct('ignore', domName).then(function(res) {
+				if (res && res.success === false) throw new Error(res.error || (en ? 'Action failed' : '操作失败'));
+				toast(en ? ('Kept as proxy: ' + domName) : ('已设为保持代理: ' + domName), 'ok');
+				if (self._adProbeState) delete self._adProbeState[domName];
+				return safeCall(zrpc.callAutoDirectView());
+			}).then(function(res) {
+				if (res && res.success !== false) self.data.autodirect = res;
+				self.updateAutoDirect();
+			}).catch(function(err) {
+				toast((en ? 'Action failed: ' : '操作失败: ') + ((err && err.message) || ''), 'danger');
+			});
+		});
+		pop.appendChild(exclBtn);
+
+		overlays.appendChild(pop);
+		if (anchor) {
+			var r = anchor.getBoundingClientRect(), pw = pop.offsetWidth || 190, ph = pop.offsetHeight || 220;
+			var left = Math.min(window.innerWidth - pw - 10, Math.max(10, r.right - pw));
+			var top = (r.bottom + ph + 10 <= window.innerHeight) ? (r.bottom + 6) : Math.max(10, r.top - ph - 6);
+			pop.style.left = Math.round(left) + 'px'; pop.style.top = Math.round(top) + 'px';
+		}
+		void pop.offsetWidth; pop.classList.add('is-open');
+		document.addEventListener('click', onOut, true);
+		document.addEventListener('keydown', onEsc, true);
+		window.addEventListener('zora:overlays-close', closePop);
+	},
+
 	handleAutoDirectDryRun: function(btn) {
 		var self = this, en = zi18n.isEn();
 		if (Array.isArray(this._adDryTimers)) this._adDryTimers.forEach(clearTimeout);
@@ -2509,6 +2635,7 @@ return baseclass.extend({
 				var probeTip = en ? 'Test direct reachability now without changing active rules' : '立即临时直连测试该域名，不修改当前规则';
 				var retestTip = en ? 'Retest direct reachability' : '重新直连测试';
 				var probeHtml = '', actsHtml = '';
+				var routeTip = en ? 'Choose a policy group or keep proxied' : '手动选择策略组或保持代理';
 				if (probeState === 'probing') {
 					actsHtml = '<button type="button" class="micro-pill is-xs" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" disabled>' + esc(en ? 'Testing…' : '测试中…') + '</button>';
 				} else if (probeState === 'ok') {
@@ -2517,7 +2644,10 @@ return baseclass.extend({
 					if (probe.code != null && probe.code !== '') okBits.push(String(probe.code));
 					var okTitle = okBits.join(' · ') + (probe.host ? (' · ' + probe.host) : '') + (probe.grade ? (' · ' + probe.grade) : '') + (probe.rule ? (' · ' + probe.rule) : '');
 					probeHtml = '<span class="zora-ad-probe-res is-ok" title="' + esc(okTitle) + '">' + esc(okBits.join(' · ')) + '</span>';
-					actsHtml = '<button type="button" class="micro-pill is-xs is-active" data-ad-act="add_member" data-ad-target="' + esc(domName) + '" title="' + esc(en ? 'Add this domain to the direct group' : '将该域名加入直连分组') + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Add Direct' : '加入直连') + '</button>' +
+					actsHtml = '<span class="zora-ad-split">' +
+						'<button type="button" class="micro-pill is-xs is-active" data-ad-act="add_member" data-ad-target="' + esc(domName) + '" title="' + esc(en ? 'Add this domain to the direct group' : '将该域名加入直连分组') + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Add Direct' : '加入直连') + '</button>' +
+						'<button type="button" class="micro-pill is-xs is-active zora-ad-split-chev" data-ad-route-menu="1" data-ad-target="' + esc(domName) + '" data-ad-route-fail="0" title="' + esc(routeTip) + '" aria-label="' + esc(routeTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_CHEV_DOWN + '</button>' +
+						'</span>' +
 						'<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>';
 				} else if (probeState === 'fail' || probeState === 'error') {
 					var pTls = (probe.tls_s != null && probe.tls_s !== '' && isFinite(Number(probe.tls_s))) ? Number(probe.tls_s) : 0;
@@ -2539,12 +2669,14 @@ return baseclass.extend({
 					}
 					var failTitle = failText + (probe.host ? (' · ' + probe.host) : '') + (pTls > 0 ? (' · tls=' + (Math.round(pTls * 100) / 100) + 's') : '') + (pCode ? (' · code=' + pCode) : '');
 					probeHtml = '<span class="zora-ad-probe-res is-fail" title="' + esc(failTitle) + '">' + esc(failText) + '</span>';
-					actsHtml = '<button type="button" class="btn-ghost is-xs" data-ad-act="add_member" data-ad-force="1" data-ad-target="' + esc(domName) + '" title="' + esc(en ? 'Manually add this domain to the direct group even though probe failed' : '尽管探测未通过，仍手动将该域名加入直连分组') + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Add Direct' : '加入直连') + '</button>' +
+					actsHtml = '<span class="zora-ad-split">' +
 						'<button type="button" class="btn-ghost is-xs" data-ad-act="ignore" data-ad-target="' + esc(domName) + '" title="' + esc(keepTip) + '">' + esc(en ? 'Keep Proxy' : '保持代理') + '</button>' +
+						'<button type="button" class="btn-ghost is-xs zora-ad-split-chev" data-ad-route-menu="1" data-ad-target="' + esc(domName) + '" data-ad-route-fail="1" title="' + esc(routeTip) + '" aria-label="' + esc(routeTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_CHEV_DOWN + '</button>' +
+						'</span>' +
 						'<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>';
 				} else {
 					actsHtml = '<button type="button" class="micro-pill is-xs' + (isPri ? ' is-active' : '') + '" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(writable ? probeTip : roTitle) + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Direct Test' : '直连测试') + '</button>' +
-						'<button type="button" class="btn-ghost is-xs" data-ad-act="ignore" data-ad-target="' + esc(domName) + '" title="' + esc(keepTip) + '">' + esc(en ? 'Keep Proxy' : '保持代理') + '</button>';
+						'<button type="button" class="btn-ghost is-xs" data-ad-route-menu="1" data-ad-target="' + esc(domName) + '" data-ad-route-fail="0" title="' + esc(routeTip) + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Group ▾' : '归组 ▾') + '</button>';
 				}
 				return '<div class="zora-ad-row"><div class="zora-ad-main"><span class="mono zora-ad-dom" title="' + esc(domName) + '">' + esc(domName) + '</span>' +
 					'<div class="zora-ad-sub"><span class="zora-muted-note tabular zora-ad-meta">' + esc(metaBits) + '</span>' + probeHtml + '</div></div>' +
@@ -2594,6 +2726,15 @@ return baseclass.extend({
 			safeCall(zrpc.callAutoDirectView()).then(function(res) {
 				if (res && res.success !== false) { self.data.autodirect = res; if (!(res.dry_run && res.dry_run.running)) self._adDryPending = false; self.updateAutoDirect(); }
 			}).finally(function() { bRef.disabled = false; });
+		});
+		box.querySelectorAll('[data-ad-route-menu]').forEach(function(btn) {
+			btn.addEventListener('click', function(ev) {
+				ev.stopPropagation();
+				if (btn.disabled) return;
+				var tgt = btn.getAttribute('data-ad-target');
+				var isFail = btn.getAttribute('data-ad-route-fail') === '1';
+				if (tgt) self._openAdRouteMenu(btn, tgt, isFail);
+			});
 		});
 		box.querySelectorAll('[data-ad-act]').forEach(function(btn) {
 			btn.addEventListener('click', function() {

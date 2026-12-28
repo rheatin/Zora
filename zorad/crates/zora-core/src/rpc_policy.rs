@@ -734,6 +734,7 @@ impl ZoraDispatcher {
                 "groups": [],
                 "candidates": [],
                 "priorities": [],
+                "manual_routes": {},
                 "last_run": {},
             });
         }
@@ -751,6 +752,18 @@ impl ZoraDispatcher {
         let ad_st = self
             .cache
             .load_object_or_empty(&self.state_path("autodirect_state.json"));
+        let manual_routes = self
+            .cache
+            .load_object_or_empty(&self.state_path("manual_routes.json"));
+        let manual_route_set: HashSet<String> = manual_routes
+            .as_object()
+            .map(|m| {
+                m.keys()
+                    .map(|k| k.trim().to_ascii_lowercase())
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let is_seen = |k: &str| {
             fw_seen
@@ -807,6 +820,7 @@ impl ZoraDispatcher {
         let is_handled = |host: &str| {
             let h = host.trim().to_ascii_lowercase();
             is_seen(host)
+                || manual_route_set.contains(&h)
                 || member_fulls.contains(&h)
                 || host_in_suffix_list(&h, &member_suffixes)
                 || host_in_suffix_list(&h, &exclude_suffixes)
@@ -982,6 +996,7 @@ impl ZoraDispatcher {
             "groups": groups,
             "candidates": candidates,
             "priorities": pri_list,
+            "manual_routes": *manual_routes,
             "last_run": {
                 "updated": updated,
                 "members_count": members_count,
@@ -2863,12 +2878,18 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            state.join("manual_routes.json"),
+            json!({ "Routed-By-Hand.Test": "Dev" }).to_string(),
+        )
+        .unwrap();
+        fs::write(
             state.join("appstats.json"),
             json!({
                 "ph": {
                     "title.mgt.xboxlive.com": { "g": "Final", "b": 99999 },
                     "exact-direct.test": { "g": "Final", "b": 88888 },
                     "sub.skip-me.test": { "g": "Final", "b": 77777 },
+                    "routed-by-hand.test": { "g": "Final", "b": 66666 },
                     "still-found.test": { "g": "Final", "b": 1234 }
                 }
             })
@@ -2877,6 +2898,7 @@ mod tests {
         .unwrap();
         disp.invalidate_path(&state.join("autodirect_state.json"));
         disp.invalidate_path(&state.join("autodirect.json"));
+        disp.invalidate_path(&state.join("manual_routes.json"));
         disp.invalidate_path(&state.join("appstats.json"));
         let v_filtered = disp.rpc_autodirectview().await;
         let filtered_doms: Vec<&str> = v_filtered["candidates"]
@@ -2888,6 +2910,7 @@ mod tests {
         assert!(!filtered_doms.contains(&"title.mgt.xboxlive.com"));
         assert!(!filtered_doms.contains(&"exact-direct.test"));
         assert!(!filtered_doms.contains(&"sub.skip-me.test"));
+        assert!(!filtered_doms.contains(&"routed-by-hand.test"));
         assert!(filtered_doms.contains(&"still-found.test"));
 
         srv.await.unwrap();

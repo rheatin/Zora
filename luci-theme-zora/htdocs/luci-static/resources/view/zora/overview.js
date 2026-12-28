@@ -282,7 +282,8 @@ var SVG_SHIELD_OK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none"
 var SVG_CLOCK = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>';
 var SVG_GATEWAY_HOST = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="13" width="20" height="7" rx="2"/><path d="M6 13V7a2 2 0 0 1 2-2M18 13V7a2 2 0 0 0-2-2M12 13V4"/><circle cx="6.5" cy="16.5" r="0.8" fill="currentColor"/><circle cx="10.5" cy="16.5" r="0.8" fill="currentColor"/><path d="M15 16.5h3.5"/></svg>';
 var SVG_EDIT_PEN = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
-var SVG_SETTINGS_SM = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.78 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+var SVG_SETTINGS_SM = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.78 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+var SVG_APPS_CAL = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>';
 var ACT_SVG_ATTRS = 'width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
 var ACT_ICO_SHIELD_CHECK = '<svg ' + ACT_SVG_ATTRS + '><path d="M12 3 4.5 6v5.2c0 4.7 3.2 7.8 7.5 9.8 4.3-2 7.5-5.1 7.5-9.8V6L12 3Z"/><polyline points="8.5 12 11 14.5 15.5 9.5"/></svg>';
 var ACT_ICO_BAN = '<svg ' + ACT_SVG_ATTRS + '><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>';
@@ -511,7 +512,7 @@ return view.extend({
 			_fastInFlight: false, _fastPromise: null, _slowInFlight: false, _slowPromise: null, _queuedSlowRefresh: false, _queuedSlowPromise: null,
 			clientsFilter: 'all', clientsSort: 'total_desc', clientsQuery: '', clientsSearchOpen: false,
 			trendMode: '4way', trendSelectedIdx: null, _trendState: null, trendDrawerIdx: null, trendDrawerSort: 'total', _trendDrawerData: null,
-			appsRange: 'today', appsViewMode: 'app', _inspStack: [], activeDrawerIp: null, activeDrawerMac: null,
+			appsRange: 'today', appsCustomStart: '', appsCustomEnd: '', appsViewMode: 'app', _inspStack: [], activeDrawerIp: null, activeDrawerMac: null,
 			_inspTab: 'overview', _inspAppTab: 'devices', _inspDevAppSchedOpen: false, _inspAppsRange: 'today', _inspAppsMetric: 'bytes',
 			_inspAppsToken: 0, _inspEpToken: 0, _inspEpRefresh: null, _inspEpBusy: false, _inspEpSort: savedEpSort, _inspEpExpanded: {},
 			_inspDevFlowsToken: 0, _inspDevFlowsRefresh: null, _inspDevFlowsBusy: false, _inspDevFlowsExpanded: false, _inspDevFlowsPaused: false,
@@ -689,7 +690,7 @@ return view.extend({
 		if (this.isWidgetVisible('proxy_map')) snapWants.push('proxy_ledger');
 		if (this.isWidgetVisible('events')) { snapWants.push('ingress_radar'); logsIdx = pushJob(zrpc.callLogList('25')); }
 		var snapIdx = pushJob(snapWants.length > 0 ? zrpc.callModulesSnapshot(snapWants.join(',')) : zrpc.callCapabilities());
-		if (this.isWidgetVisible('apps')) { appsIdx = pushJob(zrpc.callAppStats(this.appsRange)); qosListIdx = pushJob(zrpc.callQosList()); }
+		if (this.isWidgetVisible('apps')) { appsIdx = pushJob(this.appsRange === 'custom' && this.appsCustomStart && this.appsCustomEnd ? zrpc.callAppStats('custom', this.appsCustomStart, this.appsCustomEnd) : zrpc.callAppStats(this.appsRange)); qosListIdx = pushJob(zrpc.callQosList()); }
 		if (this.isWidgetVisible('qos')) tagIdx = pushJob(zrpc.callTagView());
 
 		this._slowPromise = Promise.all(jobs).then(function(res) {
@@ -1497,7 +1498,17 @@ return view.extend({
 									});
 								}
 							}, o.l);
-						})),
+						}).concat([
+							(function() {
+								var cBtn = E('button', {
+									'type': 'button', 'class': 'seg-btn zora-apps-cal-btn' + (self.appsRange === 'custom' ? ' is-active' : ''), 'id': 'zora-apps-cal-btn',
+									'title': Ltxt('自定义日期范围', 'Custom date range'), 'aria-label': Ltxt('自定义日期范围', 'Custom date range'),
+									'click': function(ev) { self._openAppsCalPopover(ev.currentTarget); }
+								});
+								cBtn.innerHTML = SVG_APPS_CAL;
+								return cBtn;
+							})()
+						])),
 						makeIconBtn(SVG_SETTINGS_SM, 'micro-pill zora-icon-pill', Ltxt('QoS 设置', 'QoS Settings'), function() { self.switchSurface('settings', false, 'qos'); })
 					])
 				]),
@@ -2387,10 +2398,85 @@ return view.extend({
 		if (detailEl && item) { var initDetHtml = this.buildTrendDetailHtml(item, isDirectOnly); detailEl.innerHTML = initDetHtml; detailEl._lastHtml = initDetHtml; }
 	},
 
+	_openAppsCalPopover: function(anchor) {
+		var self = this, en = zi18n.isEn();
+		var old = document.getElementById('zora-apps-cal-pop');
+		if (old) {
+			if (typeof old._zoraClosePop === 'function') old._zoraClosePop();
+			else if (old.parentNode) old.parentNode.removeChild(old);
+			return;
+		}
+		var overlays = document.getElementById('zora-overlays-root') || document.body;
+		var pop = E('div', { 'id': 'zora-apps-cal-pop', 'class': 'glass-popover zora-range-popover glass-overlay-panel', 'role': 'dialog', 'aria-modal': 'true', 'aria-label': en ? 'Custom apps date range' : '自定义应用日期范围' });
+		var host = E('div', {});
+		pop.appendChild(host);
+		var closed = false;
+		var closePop = function() {
+			if (closed) return;
+			closed = true;
+			pop.removeAttribute('id');
+			document.removeEventListener('click', onOut, true);
+			document.removeEventListener('keydown', onEsc, true);
+			window.removeEventListener('zora:overlays-close', closePop);
+			pop.classList.remove('is-open');
+			setTimeout(function() { if (pop.parentNode) pop.parentNode.removeChild(pop); }, 180);
+		};
+		pop._zoraClosePop = closePop;
+		var onOut = function(ev) { if (!pop.contains(ev.target) && (!anchor || !anchor.contains(ev.target))) closePop(); };
+		var onEsc = function(ev) { if (ev.key === 'Escape') { ev.stopPropagation(); closePop(); } };
+		if (window.ZoraShell && typeof window.ZoraShell.closeOverlays === 'function') window.ZoraShell.closeOverlays();
+		var activeDays = {};
+		asArr(this.appStats && this.appStats.avail_days).forEach(function(d) {
+			if (d) activeDays[String(d).slice(0, 10)] = true;
+		});
+		var pad = function(n) { return (n < 10 ? '0' : '') + n; };
+		var nowD = new Date();
+		var defDay = nowD.getFullYear() + '-' + pad(nowD.getMonth() + 1) + '-' + pad(nowD.getDate());
+		var startDate = this.appsCustomStart || defDay;
+		var endDate = this.appsCustomEnd || defDay;
+		overlays.appendChild(pop);
+		zui.mountRangeCalendar(host, {
+			presets: [],
+			startDate: startDate,
+			endDate: endDate,
+			activeDays: activeDays,
+			showHours: false,
+			applyLabel: en ? 'Apply' : '查看',
+			onCancel: closePop,
+			onApply: function(res) {
+				self.appsCustomStart = res.startDate; self.appsCustomEnd = res.endDate;
+				self.appsRange = 'custom'; closePop(); self.updateAppsHeader();
+				var aSeq = ++self._appsReqSeq;
+				Promise.all([safeCall(zrpc.callAppStats('custom', res.startDate, res.endDate)), safeCall(zrpc.callQosList())]).then(function(r) {
+					if (aSeq !== self._appsReqSeq) return;
+					self.appStats = r[0] || {}; self.qosRules = (r[1] && r[1].rules) || []; self.updateAppsCard();
+				});
+			}
+		});
+		if (anchor && window.innerWidth > 760) {
+			var r = anchor.getBoundingClientRect(), pw = pop.offsetWidth || 340, ph = pop.offsetHeight || 320;
+			var left = Math.min(window.innerWidth - pw - 12, Math.max(12, r.right - pw));
+			var top = (r.bottom + ph + 12 <= window.innerHeight) ? (r.bottom + 8) : Math.max(12, r.top - ph - 8);
+			pop.style.left = Math.round(left) + 'px'; pop.style.top = Math.round(top) + 'px';
+			pop.style.setProperty('--zora-pop-origin', (top < r.top ? 'bottom' : 'top') + ' right');
+		}
+		void pop.offsetWidth; pop.classList.add('is-open');
+		document.addEventListener('click', onOut, true);
+		document.addEventListener('keydown', onEsc, true);
+		window.addEventListener('zora:overlays-close', closePop);
+	},
+
 	updateAppsHeader: function() {
 		if (!this.cardEls.apps) return;
 		this.cardEls.apps.querySelectorAll('[data-app-rng]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-app-rng') === this.appsRange); }, this);
 		this.cardEls.apps.querySelectorAll('[data-app-mode]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-app-mode') === this.appsViewMode); }, this);
+		var calBtn = this.cardEls.apps.querySelector('#zora-apps-cal-btn');
+		if (calBtn) {
+			var isCustom = (this.appsRange === 'custom' && this.appsCustomStart && this.appsCustomEnd);
+			calBtn.classList.toggle('is-active', !!isCustom);
+			var calTip = isCustom ? (this.appsCustomStart + ' ~ ' + this.appsCustomEnd) : Ltxt('自定义日期范围', 'Custom date range');
+			calBtn.title = calTip; calBtn.setAttribute('aria-label', calTip);
+		}
 	},
 
 	updateAppsCard: function() {
