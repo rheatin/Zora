@@ -103,7 +103,7 @@ function callTrafficLive(range, a, b) {
 
 var BENTO_STORAGE_KEY = 'zora_bento_v5', BENTO_PREV_STORAGE_KEY = 'zora_bento_v4';
 var RETIRED_WIDGET_IDS = { caps: true, ingress_radar: true, proxy_ledger: true, wg: true };
-var POLL_STORAGE_KEY = 'zora_poll_sec', WALLPAPER_STORAGE_KEY = 'zora_wallpaper', WALLPAPER_URL_STORAGE_KEY = 'zora_wallpaper_url';
+var POLL_STORAGE_KEY = 'zora_poll_sec', SLOW_POLL_STORAGE_KEY = 'zora_slow_poll_sec', WALLPAPER_STORAGE_KEY = 'zora_wallpaper', WALLPAPER_URL_STORAGE_KEY = 'zora_wallpaper_url';
 var VALID_WIDTHS = [4, 6, 8, 12], VALID_HEIGHTS = [1, 2, 3];
 var AVATAR_PALETTE = ['#4B6B8A', '#3F7A77', '#5A6577', '#4D748E', '#7B6B5A', '#4A7562', '#645E78', '#475569'];
 
@@ -324,6 +324,10 @@ function hydrateRemotePrefs() {
 		Object.keys(newer ? _remotePrefsCache : p).forEach(function(k) { merged[k] = (newer ? _remotePrefsCache : p)[k]; });
 		Object.keys(newer ? p : _remotePrefsCache).forEach(function(k) { merged[k] = (newer ? p : _remotePrefsCache)[k]; });
 		_remotePrefsCache = merged;
+		if (newer) {
+			var sp = Number(p.slow_poll_sec);
+			if ((sp === 10 || sp === 15 || sp === 30) && sp !== getSlowPollIntervalSec()) setSlowPollIntervalSec(sp, true);
+		}
 		return p;
 	});
 }
@@ -367,6 +371,19 @@ function setPollIntervalSec(sec, skipRemote) {
 	var v = (sec === 1 || sec === 2 || sec === 5) ? sec : 2;
 	try { localStorage.setItem(POLL_STORAGE_KEY, String(v)); } catch (e) {}
 	if (!skipRemote) syncRemotePrefs({ poll_sec: v });
+	return v;
+}
+function getSlowPollIntervalSec() {
+	try { var v = Number(localStorage.getItem(SLOW_POLL_STORAGE_KEY) || '10'); if (v === 10 || v === 15 || v === 30) return v; } catch (e) {}
+	return 10;
+}
+function setSlowPollIntervalSec(sec, skipRemote) {
+	var n = Number(sec), v = (n === 10 || n === 15 || n === 30) ? n : 10;
+	try { localStorage.setItem(SLOW_POLL_STORAGE_KEY, String(v)); } catch (e) {}
+	if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+		try { window.dispatchEvent(new CustomEvent('zora:slow-poll-changed', { detail: { sec: v } })); } catch (e) {}
+	}
+	if (!skipRemote) syncRemotePrefs({ slow_poll_sec: v });
 	return v;
 }
 function isSafeWallpaperUrl(u) {
@@ -458,6 +475,7 @@ var extras = {
 	hydrateRemotePrefs: hydrateRemotePrefs, syncRemotePrefs: syncRemotePrefs,
 	loadBentoLayout: loadBentoLayout, saveBentoLayout: saveBentoLayout, resetBentoLayout: resetBentoLayout,
 	getPollIntervalSec: getPollIntervalSec, setPollIntervalSec: setPollIntervalSec,
+	getSlowPollIntervalSec: getSlowPollIntervalSec, setSlowPollIntervalSec: setSlowPollIntervalSec,
 	getWallpaperMode: getWallpaperMode, setWallpaperMode: setWallpaperMode,
 	getCustomWallpaperUrl: getCustomWallpaperUrl, setCustomWallpaperUrl: setCustomWallpaperUrl,
 	isSafeWallpaperUrl: isSafeWallpaperUrl

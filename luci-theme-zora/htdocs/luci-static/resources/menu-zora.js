@@ -97,7 +97,7 @@ function getZoraTabs() {
 		{ id: 'edit', label: T('nav.layout_title'), kbd: 'Layout', search: 'edit layout bento 编排 布局 模块' },
 		{ id: 'settings:appearance', label: T('nav.settings') + ' · ' + T('settings.appearance_full'), kbd: 'Theme', search: 'settings appearance theme poll 刷新 外观 主题 回退' },
 		{ id: 'settings:guard', label: T('nav.settings') + ' · ' + T('settings.guard_full'), kbd: 'Guard', search: 'settings guard auto ban proxy ip domain whitelist schedule 防爆破 反代 黑名单 域名 白名单 定时' },
-		{ id: 'settings:feeds', label: T('nav.settings') + ' · ' + T('settings.feeds_full'), kbd: 'Feeds', search: 'settings feeds upload 订阅 黑名单 上传' },
+		{ id: 'settings:feeds', label: T('nav.settings') + ' · ' + T('settings.feeds_full'), kbd: 'Feeds', search: 'settings feeds upload geoip ipdb 归属地 ip2region appid 订阅 黑名单 上传' },
 		{ id: 'settings:qos', label: T('nav.settings') + ' · ' + T('settings.qos_full'), kbd: 'QoS', search: 'settings qos dscp game udp qosmate 分流 优先级' },
 		{ id: 'settings:wg', label: T('nav.settings') + ' · ' + T('settings.wg_full'), kbd: 'Tunnel', search: 'settings tunnel wireguard wg-home vpn ingress 隧道 组网 入站 二维码' },
 		{ id: 'settings:notify', label: T('nav.settings') + ' · ' + T('settings.notify_full'), kbd: 'Alerts', search: 'settings notify alert digest bark telegram webhook autodirect patrol 通知 告警 日报 自动巡检' },
@@ -680,6 +680,7 @@ function buildOverlayMarkup(ver, hasCore) {
 	var grp = function(id, lbl, body) { return '<div><div id="' + id + '" class="zora-sec-label" style="margin-bottom:6px;">' + escHtml(lbl) + '</div>' + body + '</div>'; };
 	var coreControls = hasCore
 		? (grp('zora-studio-lbl-poll', T('studio.poll_interval'), segBtns('data-zora-set-poll', [['1', '1s'], ['2', '2s'], ['5', '5s']])) +
+			grp('zora-studio-lbl-slow-poll', T('studio.slow_poll_interval'), segBtns('data-zora-set-slow-poll', [['10', '10s'], ['15', '15s'], ['30', '30s']])) +
 			'<div class="switch-row"><div class="switch-info"><span class="switch-title" id="zora-studio-lbl-bento-title">' + escHtml(Ltxt('Bento 布局', 'Bento Layout')) + '</span><span class="switch-desc" id="zora-studio-lbl-bento-desc">' + escHtml(Ltxt('重置所有卡片列宽、行高与显隐状态', 'Reset card widths, heights, and visibility')) + '</span></div>' +
 			'<button type="button" class="btn-tactile" id="zora-studio-reset-bento">' + escHtml(T('studio.reset_layout')) + '</button></div>')
 		: '';
@@ -1059,6 +1060,8 @@ return baseclass.extend({
 		initFrostedWallpaper();
 		window.addEventListener('zora:lang-changed', function() { self.syncShellLocale(); });
 		window.addEventListener('zora:wallpaper-changed', function() { self.syncStudioUI(); });
+		window.addEventListener('zora:poll-changed', function() { self.syncStudioUI(); });
+		window.addEventListener('zora:slow-poll-changed', function() { self.syncStudioUI(); });
 
 		if (window.matchMedia) {
 			var mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -1356,6 +1359,21 @@ return baseclass.extend({
 				self.showToast(Ltxt('已将实时刷新频率设为 ' + sec + ' 秒', 'Poll interval set to ' + sec + 's'), 'ok');
 			});
 		});
+		root.querySelectorAll('[data-zora-set-slow-poll]').forEach(function(b) {
+			b.addEventListener('click', function() {
+				var raw = Number(b.getAttribute('data-zora-set-slow-poll'));
+				var sec = (raw === 10 || raw === 15 || raw === 30) ? raw : 10;
+				if (typeof zrpc.setSlowPollIntervalSec === 'function') {
+					sec = zrpc.setSlowPollIntervalSec(sec);
+				} else {
+					try { localStorage.setItem('zora_slow_poll_sec', String(sec)); } catch (e) {}
+					if (hasZoraCore()) { try { zrpc.callPrefsSet(JSON.stringify({ slow_poll_sec: sec })).catch(function() {}); } catch (e) {} }
+					window.dispatchEvent(new CustomEvent('zora:slow-poll-changed', { detail: { sec: sec } }));
+				}
+				self.syncStudioUI();
+				self.showToast(Ltxt('已将概览卡片刷新设为 ' + sec + ' 秒', 'Slow refresh set to ' + sec + 's'), 'ok');
+			});
+		});
 		var resetBentoBtn = byId('zora-studio-reset-bento');
 		if (resetBentoBtn) resetBentoBtn.addEventListener('click', function() {
 			try { localStorage.removeItem('zora_bento_v4'); } catch (e) {}
@@ -1570,7 +1588,7 @@ return baseclass.extend({
 
 		[['zora-menu-drawer-title', T('cmd.menu_title')], ['zora-menu-drawer-sub', T('cmd.menu_sub')], ['zora-menu-close', T('common.close')],
 		 ['zora-studio-title', T('studio.appearance_title')], ['zora-studio-sub', 'Zora v' + ver + ' · Light / Dark / Auto'], ['zora-studio-close', T('common.close')],
-		 ['zora-studio-lbl-theme', T('studio.theme_mode')], ['zora-studio-lbl-wallpaper', T('wallpaper.label')], ['zora-studio-lbl-poll', T('studio.poll_interval')],
+		 ['zora-studio-lbl-theme', T('studio.theme_mode')], ['zora-studio-lbl-wallpaper', T('wallpaper.label')], ['zora-studio-lbl-poll', T('studio.poll_interval')], ['zora-studio-lbl-slow-poll', T('studio.slow_poll_interval')],
 		 ['zora-studio-lbl-bento-title', Ltxt('Bento 布局', 'Bento Layout')], ['zora-studio-lbl-bento-desc', Ltxt('重置所有卡片列宽、行高与显隐状态', 'Reset card widths, heights, and visibility')],
 		 ['zora-studio-reset-bento', T('studio.reset_layout')], ['zora-studio-lbl-fallback-title', Ltxt('主题回退', 'Theme Fallback')],
 		 ['zora-studio-lbl-fallback-desc', Ltxt('通过 UCI 切回官方默认主题，不触碰 fw4 / dnsmasq', 'Switch back to official theme via UCI without touching fw4 or dnsmasq')],
@@ -1624,11 +1642,14 @@ return baseclass.extend({
 	},
 
 	syncStudioUI: function() {
-		var pref = this.getThemePref(), wp = this.getWallpaperPref(), pollSec = 2;
+		var pref = this.getThemePref(), wp = this.getWallpaperPref(), pollSec = 2, slowPollSec = 10;
 		try { var pv = Number(localStorage.getItem('zora_poll_sec') || '2'); if (pv === 1 || pv === 2 || pv === 5) pollSec = pv; } catch (e) {}
+		if (typeof zrpc.getSlowPollIntervalSec === 'function') slowPollSec = zrpc.getSlowPollIntervalSec();
+		else { try { var sv = Number(localStorage.getItem('zora_slow_poll_sec') || '10'); if (sv === 10 || sv === 15 || sv === 30) slowPollSec = sv; } catch (e) {} }
 		document.querySelectorAll('[data-zora-set-pref]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-zora-set-pref') === pref); });
 		document.querySelectorAll('[data-zora-set-wallpaper]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-zora-set-wallpaper') === wp); });
 		document.querySelectorAll('[data-zora-set-poll]').forEach(function(b) { b.classList.toggle('is-active', Number(b.getAttribute('data-zora-set-poll')) === pollSec); });
+		document.querySelectorAll('[data-zora-set-slow-poll]').forEach(function(b) { b.classList.toggle('is-active', Number(b.getAttribute('data-zora-set-slow-poll')) === slowPollSec); });
 	},
 
 	stopUpdatePoll: function() { if (this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = 0; } },
