@@ -1789,14 +1789,13 @@ check('P6.9b Space-saving UI: Curfew/QoS/Flows overflow menu', () => {
 	assert.ok(!overviewSrc.includes('zora-qos-dscp-strip'), 'QoS DSCP strip must be removed');
 	assert.ok(overviewSrc.includes('<details class="zora-qos-fold"') && overviewSrc.includes('data-qos-fold="rules"') && overviewSrc.includes('data-qos-fold="blocks"'), 'QoS collapsible sections missing');
 	assert.ok(/\.zora-qos-fold\s*\{/.test(css), 'QoS fold CSS missing');
-	// #13 Flows: overflow menu, accessibility, refresh pause, callbacks preserved
+	// #13 Flows: overflow menu removed -> compact native icon row actions + callbacks preserved
 	assert.ok(widgetsSrc.includes('/* space #13:'), '#13 marker missing');
-	assert.ok(widgetsSrc.includes('data-lf-menu-btn') && widgetsSrc.includes('zora-lf-menu'), 'Flows overflow menu missing');
-	assert.ok(widgetsSrc.includes('aria-haspopup="menu"') && widgetsSrc.includes('role="menu"') && widgetsSrc.includes('role="menuitem"'), 'Flows menu ARIA roles missing');
-	assert.ok(widgetsSrc.includes('openFlowMenu') && widgetsSrc.includes('closeFlowMenu') && widgetsSrc.includes('_lfMenuOpen'), 'Flows menu open/close state missing');
-	assert.ok(widgetsSrc.includes('_lfMenuOpen) return'), 'Flows auto refresh must pause while menu is open');
+	assert.ok(!widgetsSrc.includes('zora-lf-more-btn') && !widgetsSrc.includes('zora-lf-menu'), 'Flows overflow menu markup must be removed');
+	assert.ok(!widgetsSrc.includes('openFlowMenu') && !widgetsSrc.includes('closeFlowMenu') && !widgetsSrc.includes('_lfMenuOpen'), 'Flows overflow menu state/methods must be removed');
 	assert.ok(widgetsSrc.includes('data-lf-blockdom') && widgetsSrc.includes('data-lf-blockip'), 'Flows block callbacks must remain');
-	assert.ok(/\.zora-lf-menu\s*\{/.test(css), 'Flows overflow menu CSS missing');
+	assert.ok(widgetsSrc.includes('data-lf-classify'), 'Flows app-badge classify trigger must remain');
+	assert.ok(!/\.zora-lf-menu\s*\{/.test(css) && !/\.zora-lf-more-btn/.test(css), 'Flows overflow menu CSS must be removed');
 });
 
 check('P6.10a No undefined Ltxt() helper calls in standalone widget modules', () => {
@@ -2090,6 +2089,54 @@ check('P6.16 Topology drawer triggers: no floating popover, Proxy Egress / Direc
 	assert.ok(/stage\.addEventListener\('click', function\(ev\) \{[\s\S]*?self\.clearSelection\(\);/.test(proxySrc), 'empty canvas click must clear selection');
 	assert.ok(proxySrc.includes('clearSelection: function()') && proxySrc.includes('this.selected = null;'), 'clearSelection helper missing');
 	assert.ok(/if \(self\.selected\) \{ self\.clearSelection\(\); return; \}/.test(proxySrc), 'Escape must clear current selection');
+});
+
+check('P6.18 Overview row-level icon buttons: shared .zora-act-ico, flows/domains/security/groups/autodirect icons', () => {
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	// Shared crisp icon button system + SVG contract.
+	assert.ok(/\.btn-ghost\.is-ico,\s*\.btn-ghost\.is-ico\.zora-act-ico,\s*\.zora-act-ico\s*\{/.test(css), 'shared .btn-ghost.is-ico/.zora-act-ico rule missing');
+	assert.ok(/\.zora-act-ico\s*\{[^}]*width:\s*24px[^}]*height:\s*24px[^}]*padding:\s*0/.test(css), 'icon button must be 24x24 zero-padding tap target');
+	assert.ok(/\.zora-act-ico svg[^{]*\{[^}]*width:\s*14px[^}]*height:\s*14px[^}]*pointer-events:\s*none/.test(css), 'icon SVG must be 14px and non-intercepting');
+	assert.ok(widgetsSrc.includes("stroke-width=\"1.8\"") && widgetsSrc.includes("aria-hidden=\"true\"") && widgetsSrc.includes("stroke=\"currentColor\""), 'widgets icon SVGs must use currentColor, stroke-width 1.8, aria-hidden');
+	assert.ok(overviewSrc.includes("stroke-width=\"1.8\"") && overviewSrc.includes("aria-hidden=\"true\"") && overviewSrc.includes("stroke=\"currentColor\""), 'overview icon SVGs must use currentColor, stroke-width 1.8, aria-hidden');
+	assert.ok(/\.zora-act-ico\.is-ok-txt\s*\{[^}]*color:\s*var\(--ok\)/.test(css) && /\.zora-act-ico\.is-danger-txt\s*\{[^}]*color:\s*var\(--danger\)/.test(css), 'ok/danger semantic icon tints missing');
+	assert.ok(/\.zora-act-ico:focus-visible[^{]*\{[^}]*outline:/.test(css), 'icon button focus-visible ring missing');
+	assert.ok(/\.zora-act-ico\.is-ok-txt:hover:not\(\[disabled\]\)\s*\{[^}]*var\(--ok-soft\)/.test(css) && /\.zora-act-ico\.is-danger-txt:hover:not\(\[disabled\]\)\s*\{[^}]*var\(--danger-soft\)/.test(css), 'semantic icon hover tints missing');
+	assert.ok(/\.btn-ghost\.is-ico\[disabled\],[\s\S]*?\{[^}]*opacity:\s*0\.42/.test(css), 'disabled icon state missing');
+	// 1) Flows: two native icon buttons side by side, no overflow menu, preserved callbacks/disabled.
+	assert.ok(widgetsSrc.includes('var ACT_ICO_BLOCK_HOST =') && widgetsSrc.includes('var ACT_ICO_BLOCK_IP ='), 'Flows block host/IP icons missing');
+	assert.ok(widgetsSrc.includes("data-lf-blockdom=\"' + idx + '\"'") && widgetsSrc.includes("data-lf-blockip=\"' + idx + '\"'"), 'Flows block data attributes changed');
+	assert.ok(widgetsSrc.includes("!dom ? (' disabled aria-label=") && widgetsSrc.includes("!f.dst_ip ? (' disabled aria-label="), 'Flows disabled states must remain clean');
+	assert.ok(widgetsSrc.includes("class=\"btn-ghost is-xs is-bare is-ico zora-act-ico\" data-lf-blockdom=") && widgetsSrc.includes("class=\"btn-ghost is-xs is-bare is-ico zora-act-ico is-danger-txt\" data-lf-blockip="), 'Flows icon buttons missing shared classes');
+	assert.ok(widgetsSrc.includes('zrpc.callDomainAdd(domName)') && widgetsSrc.includes('zrpc.callDomainDel(domName)') && widgetsSrc.includes('zrpc.callIpAdd(dstIp') && widgetsSrc.includes('zrpc.callIpDel(dstIp)'), 'Flows block/undo callbacks must remain');
+	assert.ok(widgetsSrc.includes("zora-lf-app-btn") && widgetsSrc.includes('data-lf-classify='), 'Flows app badge classify/reclassify trigger must stay intact');
+	assert.ok(!widgetsSrc.includes('zora-lf-more-wrap') && !widgetsSrc.includes('openFlowMenu') && !widgetsSrc.includes('closeFlowMenu'), 'Flows menu remnants must be gone');
+	// 2) Domains hit/sample icon actions.
+	assert.ok(widgetsSrc.includes("data-dr-allow=\"' + esc(dom) + '\"") && widgetsSrc.includes('ACT_ICO_CHECK'), 'Domain allow check icon button missing');
+	assert.ok(/allowBtn = function\(dom\)[^\n]*title="' \+ esc\(lbl\) \+ '" aria-label="' \+ esc\(lbl\) \+ '"/.test(widgetsSrc), 'Domain allow icon needs title + aria-label');
+	assert.ok(widgetsSrc.includes('ACT_ICO_BAN') && widgetsSrc.includes("data-dr-block=\"' + esc(host) + '\""), 'Domain sample block ban icon missing');
+	assert.ok(/data-dr-block="' \+ esc\(host\)[^\n]*title="' \+ esc\(lbl\) \+ '" aria-label="' \+ esc\(lbl\) \+ '"/.test(widgetsSrc), 'Domain sample block icon needs title + aria-label');
+	// 3) Security pending trust/block + attacks unblock icons.
+	assert.ok(overviewSrc.includes('function actIcoBtn(icon, toneCls, label, attrs)') && overviewSrc.includes('var ACT_ICO_SHIELD_CHECK =') && overviewSrc.includes('var ACT_ICO_BAN =') && overviewSrc.includes('var ACT_ICO_UNLOCK ='), 'overview action icon helpers/missing');
+	assert.ok(overviewSrc.includes("actIcoBtn(ACT_ICO_SHIELD_CHECK, 'is-ok-txt', Ltxt('信任终端', 'Trust device'), { 'data-ev-trust': idx })"), 'Pending trust shield-check icon missing');
+	assert.ok(overviewSrc.includes("actIcoBtn(ACT_ICO_BAN, 'is-danger-txt', Ltxt('封禁终端', 'Block device'), { 'data-ev-ban': idx })"), 'Pending block ban icon missing');
+	assert.ok(overviewSrc.includes("actIcoBtn(ACT_ICO_UNLOCK, 'is-ok-txt', Ltxt('解禁 IP ', 'Unblock IP ') + ipStr, { 'data-ev-unblock-ip': ipStr })"), 'Attack unblock unlock icon missing');
+	assert.ok(overviewSrc.includes("var a = Object.assign({ 'type': 'button', 'class': 'btn-ghost is-xs is-bare is-ico zora-act-ico'") && overviewSrc.includes("'title': label, 'aria-label': label"), 'overview icon helper must set title + aria-label');
+	// 4) Groups port delete trash icon (toggle pill preserved).
+	assert.ok(widgetsSrc.includes('var ACT_ICO_TRASH =') && widgetsSrc.includes('data-gd-pdel=') && widgetsSrc.includes("title=\"' + esc(zi18n.t('common.delete')) + '\" aria-label=\"' + esc(zi18n.t('common.delete')) + '\">' + ACT_ICO_TRASH"), 'Groups port delete trash icon missing title/aria');
+	assert.ok(widgetsSrc.includes("data-gd-ptoggle=\"' + esc(String(r.id)) + '\"") && widgetsSrc.includes("micro-pill is-xs' + (r.enabled ? ' is-live' : '')"), 'Groups port enable/disable toggle pill must stay intact');
+	assert.ok(widgetsSrc.includes('ACT_ICO_TRASH +') && widgetsSrc.includes('data-gd-pdel='), 'Groups port delete icon must replace text button');
+	// 5) AutoDirect dry-run toolbar refresh/chevron icons + preserved handlers.
+	assert.ok(widgetsSrc.includes('var ACT_ICO_REFRESH =') && widgetsSrc.includes('var ACT_ICO_CHEV_UP =') && widgetsSrc.includes('var ACT_ICO_CHEV_DOWN ='), 'AutoDirect dry-run icons missing');
+	assert.ok(widgetsSrc.includes("data-ad-dry-refresh=\"1\" title=\"' + esc(en ? 'Refresh preview result' : '刷新模拟检测结果') + '\" aria-label=\"' + esc(en ? 'Refresh preview result' : '刷新模拟检测结果') + '\">' + ACT_ICO_REFRESH"), 'AutoDirect refresh icon/title/aria missing');
+	assert.ok(widgetsSrc.includes("data-ad-dry-close=\"1\" title=\"' + esc(en ? 'Hide preview result' : '收起模拟检测结果') + '\" aria-label=\"' + esc(en ? 'Hide preview result' : '收起模拟检测结果') + '\">' + ACT_ICO_CHEV_UP"), 'AutoDirect hide chevron-up icon missing');
+	assert.ok(widgetsSrc.includes("data-ad-dry-open=\"1\" title=\"' + esc(en ? 'Show preview result' : '展开模拟检测结果') + '\" aria-label=\"' + esc(en ? 'Show preview result' : '展开模拟检测结果') + '\">' + ACT_ICO_CHEV_DOWN"), 'AutoDirect show chevron-down icon missing');
+	assert.ok(widgetsSrc.includes("box.querySelector('[data-ad-dry-open]')") && widgetsSrc.includes("box.querySelector('[data-ad-dry-close]')") && widgetsSrc.includes("box.querySelector('[data-ad-dry-refresh]')"), 'AutoDirect dry-run callbacks must remain');
+	// Preserve Curfew text buttons and AutoDirect row text actions (not part of icon conversion).
+	assert.ok(widgetsSrc.includes('zora-gc-perm-btn') && widgetsSrc.includes('zora-gc-rel-btn') && widgetsSrc.includes('zora-gc-sched-btn'), 'Curfew row text buttons must remain');
+	assert.ok(widgetsSrc.includes("(en ? 'Queue Test' : '加入测速')") && widgetsSrc.includes("(en ? 'Unqueue' : '移出测速')") && widgetsSrc.includes("(en ? 'Keep Proxy' : '保持代理')"), 'AutoDirect row text buttons must remain');
 });
 
 // ============================================================================

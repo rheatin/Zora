@@ -73,6 +73,10 @@ function makeIconBtn(svg, cls, label, onClick, extra) {
 	btn.innerHTML = svg;
 	return btn;
 }
+function actIcoBtn(icon, toneCls, label, attrs) {
+	var a = Object.assign({ 'type': 'button', 'class': 'btn-ghost is-xs is-bare is-ico zora-act-ico' + (toneCls ? (' ' + toneCls) : ''), 'title': label, 'aria-label': label }, attrs || {});
+	return hEl('button', a, icon);
+}
 function bindActivate(el, fn) {
 	el.addEventListener('click', fn);
 	if (el.tagName !== 'BUTTON') {
@@ -274,6 +278,10 @@ var SVG_CLOCK = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" str
 var SVG_GATEWAY_HOST = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="13" width="20" height="7" rx="2"/><path d="M6 13V7a2 2 0 0 1 2-2M18 13V7a2 2 0 0 0-2-2M12 13V4"/><circle cx="6.5" cy="16.5" r="0.8" fill="currentColor"/><circle cx="10.5" cy="16.5" r="0.8" fill="currentColor"/><path d="M15 16.5h3.5"/></svg>';
 var SVG_EDIT_PEN = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>';
 var SVG_SETTINGS_SM = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.78 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+var ACT_SVG_ATTRS = 'width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+var ACT_ICO_SHIELD_CHECK = '<svg ' + ACT_SVG_ATTRS + '><path d="M12 3 4.5 6v5.2c0 4.7 3.2 7.8 7.5 9.8 4.3-2 7.5-5.1 7.5-9.8V6L12 3Z"/><polyline points="8.5 12 11 14.5 15.5 9.5"/></svg>';
+var ACT_ICO_BAN = '<svg ' + ACT_SVG_ATTRS + '><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>';
+var ACT_ICO_UNLOCK = '<svg ' + ACT_SVG_ATTRS + '><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/></svg>';
 
 function parseSchedule(sched, schedStr) {
 	if (sched && typeof sched === 'object' && sched.start && (sched.stop || sched.end)) {
@@ -2649,7 +2657,7 @@ return view.extend({
 					var title = zrpc.stripEmoji(p.host) || zrpc.stripEmoji(p.vendor) || Ltxt('未知厂商终端', 'Unknown Device');
 					return hRow('zora-ir-pend-row zora-ing-row', [
 						'<div class="zora-ir-pend-info"><span class="zora-ir-pend-name">' + esc(title) + '</span><span class="mono zora-muted-note">' + esc((p.ip || Ltxt('无 IP', 'No IP')) + ' · ' + (p.mac || '')) + '</span></div>',
-						'<div class="zora-ir-pend-acts">' + hBtn('micro-pill is-live is-xs', Ltxt('信任', 'Trust'), { 'data-ev-trust': idx }) + hBtn('btn-ghost is-danger-txt is-xs', Ltxt('封禁', 'Block'), { 'data-ev-ban': idx }) + '</div>'
+						'<div class="zora-ir-pend-acts">' + actIcoBtn(ACT_ICO_SHIELD_CHECK, 'is-ok-txt', Ltxt('信任终端', 'Trust device'), { 'data-ev-trust': idx }) + actIcoBtn(ACT_ICO_BAN, 'is-danger-txt', Ltxt('封禁终端', 'Block device'), { 'data-ev-ban': idx }) + '</div>'
 					]);
 				}))
 			]) : ('<div class="zora-ir-clean"><span class="zora-ir-clean-ico">' + SVG_SHIELD_OK + '</span><span>' + Ltxt('当前无陌生待审终端 · ', 'No pending unknown devices · ') + (realipOk ? Ltxt('反代 Real-IP 透传正常', 'Proxy Real-IP OK') : Ltxt('反代 Real-IP 透传待修复', 'Proxy Real-IP needs check')) + '</span></div>');
@@ -2678,7 +2686,7 @@ return view.extend({
 					(bGeoHtml && b.cc) ? ('<span class="zora-muted-note zora-audit-geo" title="' + esc(bGeo) + '">' + bGeoHtml + '</span>') : '',
 					'<span class="zora-audit-time mono">' + fmtTime(b.ts) + '</span>',
 					hBadge(sourceLabel, isAuto ? 'is-danger' : ''),
-					ipStr ? hBtn('btn-ghost is-danger-txt is-xs', Ltxt('解禁', 'Unblock'), { 'data-ev-unblock-ip': ipStr }) : ''
+					ipStr ? actIcoBtn(ACT_ICO_UNLOCK, 'is-ok-txt', Ltxt('解禁 IP ', 'Unblock IP ') + ipStr, { 'data-ev-unblock-ip': ipStr }) : ''
 				], { title: blockTip });
 			})) : '<div class="zora-muted-note">' + Ltxt('暂无近期封禁公网 IP', 'No recent WAN IP blocks') + '</div>';
 			/* space #2: active/feed counts moved into the heal banner tooltip */
