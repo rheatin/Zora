@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
@@ -24,15 +25,17 @@ use zora_ubus::{MethodSpec, UbusHandler, UbusInvokeError};
 use crate::honk::{HonkClient, ProxyEngineInfo};
 use crate::params::{param_bool, param_csv, param_i64, param_str, param_usize};
 use crate::state::{
-    read_uptime_secs,
-    detect_wan_dev, extract_ep_ip, format_local_day, format_local_hour,
-    is_private_or_special_ip, list_sys_net_devs, local_day_start_ts, local_tm, normalize_mac,
-    now_unix_secs, parse_day_ts, parse_wg_ini, pid_alive, proc_find_pid_by_cmdline,
-    proc_find_pid_by_name, read_arp_entries, read_conntrack_entries, read_conntrack_stat,
-    read_dhcp_leases, read_gateway_static, read_global_ipv6, read_loadavg, read_meminfo,
-    read_string_bounded, read_sys_br_ports, read_sys_net_attr, read_temp_c, read_trimmed,
-    read_u64_file, read_uci_option, read_uci_section_exists, read_wg_uapi_socket, scan_procs,
-    statvfs_storage, udp_port_listening, JsonFileCache, ProcEntry,
+    de_bool_map_or_empty, de_bool_or_false, de_dev_4way_map, de_map_or_empty, de_opt_bool,
+    de_opt_map, de_opt_number, de_opt_string, de_opt_u64_lenient, de_string_or_default,
+    de_u64_lenient, de_u64_map_or_empty, de_vec_or_empty, detect_wan_dev, extract_ep_ip,
+    format_local_day, format_local_hour, is_private_or_special_ip, list_sys_net_devs,
+    local_day_start_ts, local_tm, normalize_mac, now_unix_secs, parse_day_ts, parse_wg_ini,
+    pid_alive, proc_find_pid_by_cmdline, proc_find_pid_by_name, read_arp_entries,
+    read_conntrack_entries, read_conntrack_stat, read_dhcp_leases, read_gateway_static,
+    read_global_ipv6, read_json_typed, read_loadavg, read_meminfo, read_string_bounded,
+    read_sys_br_ports, read_sys_net_attr, read_temp_c, read_trimmed, read_u64_file,
+    read_uci_option, read_uci_section_exists, read_uptime_secs, read_wg_uapi_socket, scan_procs,
+    statvfs_storage, udp_port_listening, JsonFileCache, MaybeObj, ProcEntry, SummaryCache,
 };
 use crate::{is_allowed_external, is_write_method, rpc_schema_json, ubus_method_specs};
 
@@ -80,6 +83,7 @@ impl Default for ZoraConfig {
 pub struct ZoraDispatcher {
     cfg: ZoraConfig,
     cache: JsonFileCache,
+    summaries: SummaryCache,
     honk: HonkClient,
     geoip: Arc<GeoIpManager>,
     ebpf: Arc<EbpfRuntime>,
@@ -88,10 +92,12 @@ pub struct ZoraDispatcher {
 impl ZoraDispatcher {
     pub fn new(cfg: ZoraConfig, geoip: Arc<GeoIpManager>, ebpf: Arc<EbpfRuntime>) -> Self {
         let cache = JsonFileCache::new();
+        let summaries = SummaryCache::new();
         let honk = HonkClient::new(cfg.state_dir.clone(), cfg.tmp_dir.clone(), cache.clone());
         Self {
             cfg,
             cache,
+            summaries,
             honk,
             geoip,
             ebpf,
@@ -711,18 +717,17 @@ impl ZoraDispatcher {
         let e_ts = param_i64(params, "end_ts")
             .or_else(|| (!end_at.is_empty()).then(|| end_at.parse::<i64>().ok()).flatten());
 
-        let live = self.cache.load_object_or_empty(&self.tmp_path("zora-traffic-live.json"));
-        let hist = self
-            .cache
-            .load(&self.tmp_path("zora-traffic-hist.json"))
-            .filter(|v| v.get("hours").is_some() || v.get("days").is_some())
-            .or_else(|| self.cache.load(&self.state_path("traffic_history.json")))
-            .unwrap_or_else(|| Arc::new(json!({ "hours": {}, "days": {} })));
-        let _mins = self.cache.load(&self.tmp_path("zora-traffic-mins.json"));
+        let live: TrafficLiveSlim =
+            read_json_typed(&self.tmp_path("zora-traffic-live.json")).unwrap_or_default();
+        let hist: TrafficHistSlim =
+            read_json_typed::<TrafficHistSlim>(&self.tmp_path("zora-traffic-hist.json"))
+                .filter(|h| h.hours.is_some() || h.days.is_some())
+                .or_else(|| read_json_typed(&self.state_path("traffic_history.json")))
+                .unwrap_or_default();
         let limits = self.cache.load_object_or_empty(&self.state_path("limits.json"));
         let names = self.load_normalized_names();
         let known = self.cache.load_object_or_empty(&self.state_path("known_devices.json"));
-        let presence = self.load_presence_doc();
+        let presence = self.load_presence_lite();
 
         let mut rule_by_ip: HashMap<String, Value> = HashMap::new();
         if let Some(rules) = limits.get("rules").and_then(|v| v.as_array()) {
@@ -735,7 +740,7 @@ impl ZoraDispatcher {
             }
         }
 
-        let ip_to_mac = build_ip_to_mac(&known, presence.as_deref());
+        let ip_to_mac = build_ip_to_mac(&known, presence.as_ref());
         let devs_list = self.collect_devices_readonly();
         let mut by_ip_dev: HashMap<String, &DeviceRow> = HashMap::new();
         for d in &devs_list {
@@ -744,8 +749,8 @@ impl ZoraDispatcher {
             }
         }
 
-        let hours_map = hist.get("hours").and_then(|v| v.as_object());
-        let days_map = hist.get("days").and_then(|v| v.as_object());
+        let hours_map = hist.hours.as_ref();
+        let days_map = hist.days.as_ref();
 
         let mut dkeys: Vec<String> = days_map
             .map(|m| m.keys().cloned().collect())
@@ -754,15 +759,15 @@ impl ZoraDispatcher {
 
         let mut daily_rows = Vec::with_capacity(dkeys.len());
         for k in &dkeys {
-            if let Some(b) = days_map.and_then(|m| m.get(k)) {
-                let (du, dd, pu, pd) = bucket_4way(b);
+            if let Some(b) = bucket_at(days_map, k) {
+                let (du, dd, pu, pd) = (b.du, b.dd, b.pu, b.pd);
                 daily_rows.push(json!({
                     "day": k,
                     "direct_up": du, "direct_dn": dd, "proxy_up": pu, "proxy_dn": pd,
                     "direct": du + dd, "proxy": pu + pd, "up": du + pu, "dn": dd + pd,
                     "total": du + dd + pu + pd,
-                    "wan_rx": val_u64(b.get("wrx")),
-                    "wan_tx": val_u64(b.get("wtx")),
+                    "wan_rx": b.wrx,
+                    "wan_tx": b.wtx,
                 }));
             }
         }
@@ -772,24 +777,24 @@ impl ZoraDispatcher {
         let mut sum_wtx = 0u64;
         let mut series: Vec<Value> = Vec::new();
 
-        let mut merge_bucket = |b: Option<&Value>| {
+        let mut merge_bucket = |b: Option<&TrafficBucketSlim>| {
             let Some(b) = b else { return };
-            sum_wrx = sum_wrx.saturating_add(val_u64(b.get("wrx")));
-            sum_wtx = sum_wtx.saturating_add(val_u64(b.get("wtx")));
-            if let Some(dev_map) = b.get("dev").and_then(|v| v.as_object()) {
-                for (ip, arr_v) in dev_map {
-                    if let Some(arr) = arr_v.as_array() {
-                        let e = agg_dev.entry(ip.clone()).or_insert([0; 4]);
-                        for (slot, item) in e.iter_mut().zip(arr.iter()) {
-                            *slot = slot.saturating_add(val_u64(Some(item)));
-                        }
-                    }
+            sum_wrx = sum_wrx.saturating_add(b.wrx);
+            sum_wtx = sum_wtx.saturating_add(b.wtx);
+            for (ip, arr) in &b.dev {
+                let e = agg_dev.entry(ip.clone()).or_insert([0; 4]);
+                for (slot, &val) in e.iter_mut().zip(arr.iter()) {
+                    *slot = slot.saturating_add(val);
                 }
             }
         };
 
-        let push_pt = |series: &mut Vec<Value>, label: String, key: String, b: Option<&Value>, ts: Option<i64>| {
-            let (du, dd, pu, pd) = b.map(bucket_4way).unwrap_or((0, 0, 0, 0));
+        let push_pt = |series: &mut Vec<Value>,
+                       label: String,
+                       key: String,
+                       b: Option<&TrafficBucketSlim>,
+                       ts: Option<i64>| {
+            let (du, dd, pu, pd) = b.map(|x| (x.du, x.dd, x.pu, x.pd)).unwrap_or((0, 0, 0, 0));
             series.push(json!({
                 "label": label,
                 "key": key,
@@ -803,10 +808,10 @@ impl ZoraDispatcher {
 
         if !day_sel.is_empty() {
             range = "day".to_string();
-            merge_bucket(days_map.and_then(|m| m.get(&day_sel)));
+            merge_bucket(bucket_at(days_map, &day_sel));
             for h in 0..24 {
                 let k = format!("{day_sel} {h:02}");
-                push_pt(&mut series, format!("{h:02}"), k.clone(), hours_map.and_then(|m| m.get(&k)), None);
+                push_pt(&mut series, format!("{h:02}"), k.clone(), bucket_at(hours_map, &k), None);
             }
         } else if range == "custom" && (s_ts.is_some() || e_ts.is_some()) {
             let mut st = s_ts.unwrap_or_else(|| e_ts.unwrap_or(now) - 86400);
@@ -820,7 +825,7 @@ impl ZoraDispatcher {
                 let dt = format_local_day(et);
                 while t <= et {
                     let k = format_local_hour(t);
-                    let b = hours_map.and_then(|m| m.get(&k));
+                    let b = bucket_at(hours_map, &k);
                     merge_bucket(b);
                     let lbl = if df == dt {
                         k.get(11..13).unwrap_or(&k).to_string()
@@ -835,7 +840,7 @@ impl ZoraDispatcher {
                 let end_day = local_day_start_ts(et);
                 while t <= end_day {
                     let k = format_local_day(t);
-                    let b = days_map.and_then(|m| m.get(&k));
+                    let b = bucket_at(days_map, &k);
                     merge_bucket(b);
                     push_pt(&mut series, k.get(5..10).unwrap_or(&k).to_string(), k, b, Some(t));
                     t += 86400;
@@ -843,16 +848,16 @@ impl ZoraDispatcher {
             }
         } else if range == "yesterday" {
             let day = format_local_day(now - 86400);
-            merge_bucket(days_map.and_then(|m| m.get(&day)));
+            merge_bucket(bucket_at(days_map, &day));
             for h in 0..24 {
                 let k = format!("{day} {h:02}");
-                push_pt(&mut series, format!("{h:02}"), k.clone(), hours_map.and_then(|m| m.get(&k)), None);
+                push_pt(&mut series, format!("{h:02}"), k.clone(), bucket_at(hours_map, &k), None);
             }
         } else if range == "24h" {
             for i in (0..24).rev() {
                 let t = now - i * 3600;
                 let k = format_local_hour(t);
-                let b = hours_map.and_then(|m| m.get(&k));
+                let b = bucket_at(hours_map, &k);
                 merge_bucket(b);
                 push_pt(&mut series, k.get(11..13).unwrap_or(&k).to_string(), k, b, Some(t));
             }
@@ -881,7 +886,7 @@ impl ZoraDispatcher {
             let mut t = start_day;
             while t <= today_start {
                 let k = format_local_day(t);
-                let b = days_map.and_then(|m| m.get(&k));
+                let b = bucket_at(days_map, &k);
                 merge_bucket(b);
                 push_pt(&mut series, k.get(5..10).unwrap_or(&k).to_string(), k, b, Some(t));
                 t += 86400;
@@ -889,51 +894,34 @@ impl ZoraDispatcher {
         } else {
             // Default: "today"
             let day = format_local_day(now);
-            merge_bucket(days_map.and_then(|m| m.get(&day)));
+            merge_bucket(bucket_at(days_map, &day));
             for h in 0..24 {
                 let k = format!("{day} {h:02}");
-                push_pt(&mut series, format!("{h:02}"), k.clone(), hours_map.and_then(|m| m.get(&k)), None);
+                push_pt(&mut series, format!("{h:02}"), k.clone(), bucket_at(hours_map, &k), None);
             }
         }
 
         let mut dev_days_map: HashMap<String, Vec<Value>> = HashMap::new();
         for k in &dkeys {
-            if let Some(dev_m) = days_map
-                .and_then(|m| m.get(k))
-                .and_then(|b| b.get("dev"))
-                .and_then(|v| v.as_object())
-            {
-                for (ip, arr_v) in dev_m {
-                    if let Some(arr) = arr_v.as_array() {
-                        let du = val_u64(arr.first());
-                        let dd = val_u64(arr.get(1));
-                        let pu = val_u64(arr.get(2));
-                        let pd = val_u64(arr.get(3));
-                        if du + dd + pu + pd > 0 {
-                            dev_days_map.entry(ip.clone()).or_default().push(json!({
-                                "day": k,
-                                "direct_up": du, "direct_dn": dd, "proxy_up": pu, "proxy_dn": pd,
-                                "direct": du + dd, "proxy": pu + pd, "up": du + pu, "dn": dd + pd,
-                                "total": du + dd + pu + pd,
-                            }));
-                        }
+            if let Some(b) = bucket_at(days_map, k) {
+                for (ip, arr) in &b.dev {
+                    let [du, dd, pu, pd] = *arr;
+                    if du + dd + pu + pd > 0 {
+                        dev_days_map.entry(ip.clone()).or_default().push(json!({
+                            "day": k,
+                            "direct_up": du, "direct_dn": dd, "proxy_up": pu, "proxy_dn": pd,
+                            "direct": du + dd, "proxy": pu + pd, "up": du + pu, "dn": dd + pd,
+                            "total": du + dd + pu + pd,
+                        }));
                     }
                 }
             }
         }
 
-        let live_bps = live.get("bps").and_then(|v| v.as_object());
-        let live_conns = live.get("conns").and_then(|v| v.as_object());
-        let live_capped = live.get("capped").and_then(|v| v.as_object());
-
         let mut all_ips: HashSet<String> = agg_dev.keys().cloned().collect();
         if !is_hist {
-            if let Some(m) = live_bps {
-                all_ips.extend(m.keys().cloned());
-            }
-            if let Some(m) = live_conns {
-                all_ips.extend(m.keys().cloned());
-            }
+            all_ips.extend(live.bps.keys().cloned());
+            all_ips.extend(live.conns.keys().cloned());
         }
         all_ips.extend(rule_by_ip.keys().cloned());
 
@@ -945,14 +933,13 @@ impl ZoraDispatcher {
         for ip in all_ips {
             let a = agg_dev.get(&ip).copied().unwrap_or([0; 4]);
             let bp = if !is_hist {
-                live_bps.and_then(|m| m.get(&ip))
+                live.bps.get(&ip).and_then(|m| m.0.as_ref())
             } else {
                 None
             };
-            let du_b = val_u64(bp.and_then(|v| v.get("du")));
-            let dd_b = val_u64(bp.and_then(|v| v.get("dd")));
-            let pu_b = val_u64(bp.and_then(|v| v.get("pu")));
-            let pd_b = val_u64(bp.and_then(|v| v.get("pd")));
+            let (du_b, dd_b, pu_b, pd_b) = bp
+                .map(|b| (b.du, b.dd, b.pu, b.pd))
+                .unwrap_or((0, 0, 0, 0));
             let up_bps = du_b + pu_b;
             let dn_bps = dd_b + pd_b;
             let total = a[0] + a[1] + a[2] + a[3];
@@ -969,7 +956,7 @@ impl ZoraDispatcher {
             let dev = by_ip_dev.get(&ip).copied();
             let rule = rule_by_ip.get(&ip);
             let conns = if !is_hist {
-                val_u64(live_conns.and_then(|m| m.get(&ip)))
+                live.conns.get(&ip).copied().unwrap_or(0)
             } else {
                 0
             };
@@ -1025,7 +1012,7 @@ impl ZoraDispatcher {
                 "proxy_up_bps": pu_b, "proxy_dn_bps": pd_b,
                 "conns": conns,
                 "ct_limit": val_u64(rule.and_then(|r| r.get("ct_limit"))),
-                "ct_capped": live_capped.and_then(|m| m.get(&ip)).and_then(|v| v.as_bool()).unwrap_or(false),
+                "ct_capped": live.capped.get(&ip).copied().unwrap_or(false),
                 "days": dev_days_map.remove(&ip).unwrap_or_default(),
                 "rule": rule.cloned(),
             });
@@ -1059,14 +1046,7 @@ impl ZoraDispatcher {
             "ct_max": read_u64_file(Path::new("/proc/sys/net/netfilter/nf_conntrack_max")).unwrap_or(262144),
         });
 
-        let live_ring = if !is_hist {
-            live.get("ring")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let live_ring: Vec<TrafficRingSampleSlim> = if !is_hist { live.ring } else { Vec::new() };
 
         json!({
             "success": true,
@@ -1078,7 +1058,7 @@ impl ZoraDispatcher {
             "start_ts": s_ts,
             "end_ts": e_ts,
             "ts": now,
-            "sample_ts": val_u64(live.get("ts")),
+            "sample_ts": live.ts,
             "wan_dev": detect_wan_dev(),
             "lan_dev": lan_info.primary_dev,
             "lan_devs": lan_info.devs,
@@ -1109,7 +1089,8 @@ impl ZoraDispatcher {
         let filter_ip = param_str(params, "ip", "").trim().to_string();
 
         let lan_info = self.read_lan_info();
-        let dns_ips = self.cache.load_object_or_empty(&self.tmp_path("zora-dns-ips.json"));
+        let dns_ips: HashMap<String, MaybeObj<DnsIpEntrySlim>> =
+            read_json_typed(&self.tmp_path("zora-dns-ips.json")).unwrap_or_default();
         let devs = self.collect_devices_readonly();
         let mut dev_by_ip: HashMap<String, String> = HashMap::new();
         for d in &devs {
@@ -1130,8 +1111,8 @@ impl ZoraDispatcher {
             if !dip.is_empty() {
                 if let Some(h) = dns_ips
                     .get(dip)
-                    .and_then(|e| e.get("h"))
-                    .and_then(|v| v.as_str())
+                    .and_then(|e| e.0.as_ref())
+                    .map(|e| e.h.as_str())
                     .filter(|s| !s.is_empty())
                 {
                     return h.to_string();
@@ -1681,9 +1662,7 @@ impl ZoraDispatcher {
         const NUM_SLOTS: usize = 96;
 
         let now = now_unix_secs();
-        let doc = self
-            .load_presence_doc()
-            .unwrap_or_else(|| Arc::new(json!({ "devs": {}, "events": [] })));
+        let doc = self.load_presence_full().unwrap_or_default();
         let names = self.load_normalized_names();
         let devs_list = self.collect_devices_readonly();
         let mut dev_by_mac: HashMap<String, &DeviceRow> = HashMap::new();
@@ -1691,48 +1670,37 @@ impl ZoraDispatcher {
             dev_by_mac.insert(dv.mac.clone(), dv);
         }
 
-        let live = self.cache.load(&self.tmp_path("zora-traffic-live.json"));
+        let live: Option<TrafficLiveNoRingSlim> =
+            read_json_typed(&self.tmp_path("zora-traffic-live.json"));
         let live_fresh = live
             .as_ref()
-            .and_then(|l| l.get("ts"))
-            .and_then(|v| v.as_u64())
-            .map(|ts| now.saturating_sub(ts) <= 120)
+            .map(|l| l.ts > 0 && now.saturating_sub(l.ts) <= 120)
             .unwrap_or(false);
         let live_bps = if live_fresh {
-            live.as_ref().and_then(|l| l.get("bps")).and_then(|v| v.as_object())
+            live.as_ref().map(|l| &l.bps)
         } else {
             None
         };
         let live_conns = if live_fresh {
-            live.as_ref().and_then(|l| l.get("conns")).and_then(|v| v.as_object())
+            live.as_ref().map(|l| &l.conns)
         } else {
             None
         };
 
-        let hist = self
-            .cache
-            .load(&self.tmp_path("zora-traffic-hist.json"))
-            .or_else(|| self.cache.load(&self.state_path("traffic_history.json")));
+        let hist: Option<TrafficHistHoursSlim> =
+            read_json_typed::<TrafficHistHoursSlim>(&self.tmp_path("zora-traffic-hist.json"))
+                .filter(|h| h.hours.is_some())
+                .or_else(|| read_json_typed(&self.state_path("traffic_history.json")));
         let mut bytes_by_ip: HashMap<String, u64> = HashMap::new();
-        if let Some(hours) = hist
-            .as_ref()
-            .and_then(|h| h.get("hours"))
-            .and_then(|v| v.as_object())
-        {
+        if let Some(hours) = hist.as_ref().and_then(|h| h.hours.as_ref()) {
             let mut seen_h = HashSet::new();
             for h in 0..=24 {
                 let hkey = format_local_hour(now as i64 - h * 3600);
                 if seen_h.insert(hkey.clone()) {
-                    if let Some(dev_m) = hours
-                        .get(&hkey)
-                        .and_then(|hb| hb.get("dev"))
-                        .and_then(|v| v.as_object())
-                    {
-                        for (ip, arr_v) in dev_m {
-                            if let Some(arr) = arr_v.as_array() {
-                                let s: u64 = arr.iter().map(|x| val_u64(Some(x))).sum();
-                                *bytes_by_ip.entry(ip.clone()).or_insert(0) += s;
-                            }
+                    if let Some(hb) = hours.get(&hkey).and_then(|m| m.0.as_ref()) {
+                        for (ip, arr) in &hb.dev {
+                            let s: u64 = arr.iter().copied().sum();
+                            *bytes_by_ip.entry(ip.clone()).or_insert(0) += s;
                         }
                     }
                 }
@@ -1740,48 +1708,46 @@ impl ZoraDispatcher {
         }
 
         let ev_cutoff = now.saturating_sub(86400);
-        let devs_obj = doc.get("devs").and_then(|v| v.as_object());
+        let devs_obj = doc.devs.as_ref();
         let mut events_out: Vec<Value> = Vec::new();
         let mut ev_count_by_mac: HashMap<String, usize> = HashMap::new();
-        if let Some(events) = doc.get("events").and_then(|v| v.as_array()) {
-            for ev in events {
-                let ts = val_u64(ev.get("ts"));
-                if ts < ev_cutoff {
-                    continue;
-                }
-                let raw_mac = ev.get("mac").and_then(|v| v.as_str()).unwrap_or("");
-                let emac = normalize_mac(raw_mac).unwrap_or_else(|| raw_mac.to_string());
-                let dv = dev_by_mac.get(&emac).copied();
-                let dev_d = devs_obj.and_then(|m| m.get(&emac));
-                let ip = first_non_empty(&[
-                    ev.get("ip").and_then(|v| v.as_str()),
-                    dv.map(|x| x.ip.as_str()),
-                    dev_d.and_then(|x| x.get("ip")).and_then(|v| v.as_str()),
-                ]);
-                let name = first_non_empty(&[
-                    names.get(&emac).map(|s| s.as_str()),
-                    dv.map(|x| x.host.as_str()),
-                    dev_d.and_then(|x| x.get("name")).and_then(|v| v.as_str()),
-                    ev.get("name").and_then(|v| v.as_str()),
-                ]);
-                let vendor = first_non_empty(&[
-                    dv.map(|x| x.vendor.as_str()),
-                    dev_d.and_then(|x| x.get("vendor")).and_then(|v| v.as_str()),
-                    ev.get("vendor").and_then(|v| v.as_str()),
-                ]);
-                events_out.push(json!({
-                    "ts": ts,
-                    "kind": ev.get("kind").and_then(|v| v.as_str()).unwrap_or("online"),
-                    "mac": &emac,
-                    "ip": ip,
-                    "name": name,
-                    "vendor": vendor,
-                    "duration_s": val_u64(ev.get("duration_s")),
-                    "inferred": ev.get("inferred").and_then(|v| v.as_bool()).unwrap_or(false),
-                }));
-                if !emac.is_empty() {
-                    *ev_count_by_mac.entry(emac).or_insert(0) += 1;
-                }
+        for ev in &doc.events {
+            if ev.ts < ev_cutoff {
+                continue;
+            }
+            let emac = normalize_mac(&ev.mac).unwrap_or_else(|| ev.mac.clone());
+            let dv = dev_by_mac.get(&emac).copied();
+            let dev_d = devs_obj
+                .and_then(|m| m.get(&emac))
+                .and_then(|m| m.0.as_ref());
+            let ip = first_non_empty(&[
+                Some(ev.ip.as_str()),
+                dv.map(|x| x.ip.as_str()),
+                dev_d.map(|x| x.ip.as_str()),
+            ]);
+            let name = first_non_empty(&[
+                names.get(&emac).map(|s| s.as_str()),
+                dv.map(|x| x.host.as_str()),
+                dev_d.map(|x| x.name.as_str()),
+                Some(ev.name.as_str()),
+            ]);
+            let vendor = first_non_empty(&[
+                dv.map(|x| x.vendor.as_str()),
+                dev_d.map(|x| x.vendor.as_str()),
+                Some(ev.vendor.as_str()),
+            ]);
+            events_out.push(json!({
+                "ts": ev.ts,
+                "kind": ev.kind.as_deref().unwrap_or("online"),
+                "mac": &emac,
+                "ip": ip,
+                "name": name,
+                "vendor": vendor,
+                "duration_s": ev.duration_s,
+                "inferred": ev.inferred,
+            }));
+            if !emac.is_empty() {
+                *ev_count_by_mac.entry(emac).or_insert(0) += 1;
             }
         }
         events_out.sort_by_key(|a| Reverse(val_u64(a.get("ts"))));
@@ -1793,26 +1759,23 @@ impl ZoraDispatcher {
         let (mut online_now, mut active_now) = (0usize, 0usize);
 
         if let Some(dmap) = devs_obj {
-            for (mac, d) in dmap {
+            for (mac, d_maybe) in dmap {
                 let Some(nm) = normalize_mac(mac) else {
                     continue;
                 };
-                if !d.is_object() {
+                let Some(d) = d_maybe.0.as_ref() else {
                     continue;
-                }
+                };
                 let dv = dev_by_mac.get(&nm).copied();
-                let ip = first_non_empty(&[
-                    dv.map(|x| x.ip.as_str()),
-                    d.get("ip").and_then(|v| v.as_str()),
-                ]);
-                let smap = d.get("slots").and_then(|v| v.as_object());
+                let ip = first_non_empty(&[dv.map(|x| x.ip.as_str()), Some(d.ip.as_str())]);
                 let mut slots = Vec::with_capacity(NUM_SLOTS);
                 let (mut online_slots, mut active_slots) = (0usize, 0usize);
                 for (i, seen_flag) in any_slot_seen.iter_mut().enumerate() {
                     let st = start_ts + (i as u64) * SLOT_SEC;
-                    let v = smap
-                        .and_then(|m| m.get(&st.to_string()))
-                        .and_then(|x| x.as_u64())
+                    let v = d
+                        .slots
+                        .get(&st.to_string())
+                        .copied()
                         .filter(|&x| x == 1 || x == 2)
                         .unwrap_or(0);
                     slots.push(v);
@@ -1825,20 +1788,18 @@ impl ZoraDispatcher {
                     }
                 }
                 let conns = if !ip.is_empty() {
-                    val_u64(live_conns.and_then(|m| m.get(&ip)))
+                    live_conns.and_then(|m| m.get(&ip)).copied().unwrap_or(0)
                 } else {
                     0
                 };
                 let bp = if !ip.is_empty() {
-                    live_bps.and_then(|m| m.get(&ip))
+                    live_bps.and_then(|m| m.get(&ip)).and_then(|m| m.0.as_ref())
                 } else {
                     None
                 };
-                let dn_bps = val_u64(bp.and_then(|b| b.get("dd")))
-                    + val_u64(bp.and_then(|b| b.get("pd")));
-                let up_bps = val_u64(bp.and_then(|b| b.get("du")))
-                    + val_u64(bp.and_then(|b| b.get("pu")));
-                let is_online = d.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+                let dn_bps = bp.map(|b| b.dd + b.pd).unwrap_or(0);
+                let up_bps = bp.map(|b| b.du + b.pu).unwrap_or(0);
+                let is_online = d.online;
                 let is_active = is_online
                     && (dn_bps + up_bps > 0
                         || conns > 0
@@ -1856,20 +1817,20 @@ impl ZoraDispatcher {
                     "name": first_non_empty(&[
                         names.get(&nm).map(|s| s.as_str()),
                         dv.map(|x| x.host.as_str()),
-                        d.get("name").and_then(|v| v.as_str()),
+                        Some(d.name.as_str()),
                     ]),
                     "vendor": first_non_empty(&[
                         dv.map(|x| x.vendor.as_str()),
-                        d.get("vendor").and_then(|v| v.as_str()),
+                        Some(d.vendor.as_str()),
                     ]),
                     "online": is_online,
                     "active": is_active,
                     "blocked": dv.map(|x| x.blocked).unwrap_or(false),
                     "always_online": false,
-                    "online_since": val_u64(d.get("online_since")),
-                    "offline_since": val_u64(d.get("offline_since")),
-                    "last_seen": val_u64(d.get("last_seen")),
-                    "first_seen": val_u64(d.get("first_seen")),
+                    "online_since": d.online_since,
+                    "offline_since": d.offline_since,
+                    "last_seen": d.last_seen,
+                    "first_seen": d.first_seen,
                     "online_slots": online_slots,
                     "active_slots": active_slots,
                     "uptime_24h_pct": uptime_24h_pct,
@@ -1962,18 +1923,11 @@ impl ZoraDispatcher {
         let online = devs.iter().filter(|d| d.online).count();
         let blocked_dev = devs.iter().filter(|d| d.blocked).count();
 
-        let ipstate = self
-            .cache
-            .load_object_or_empty(&self.state_path("blocked_ips.json"));
-        let (mut ip_total, mut ip_auto) = (0usize, 0usize);
-        if let Some(m) = ipstate.as_object() {
-            ip_total = m.len();
-            for v in m.values() {
-                if v.get("source").and_then(|s| s.as_str()) == Some("auto") {
-                    ip_auto += 1;
-                }
-            }
-        }
+        let ips_summary = self
+            .summaries
+            .blocked_ips_summary(&self.state_path("blocked_ips.json"));
+        let ip_total = ips_summary.total;
+        let ip_auto = ips_summary.auto_total;
 
         let (mut ok_today, mut fail_today, mut fail_24h) = (0usize, 0usize, 0usize);
         let mut all_logins: Vec<Value> = Vec::new();
@@ -2239,19 +2193,11 @@ impl ZoraDispatcher {
             None,
         );
 
-        let ips = self
-            .cache
-            .load_object_or_empty(&self.state_path("blocked_ips.json"));
-        let (mut v4_state, mut v6_state) = (0usize, 0usize);
-        if let Some(m) = ips.as_object() {
-            for ip in m.keys() {
-                if ip.contains(':') {
-                    v6_state += 1;
-                } else {
-                    v4_state += 1;
-                }
-            }
-        }
+        let ips_summary = self
+            .summaries
+            .blocked_ips_summary(&self.state_path("blocked_ips.json"));
+        let v4_state = ips_summary.v4;
+        let v6_state = ips_summary.v6;
 
         let zb_out = if self.cfg.run_nft_selfcheck {
             run_nft_list_zora_block().await
@@ -2421,30 +2367,23 @@ impl ZoraDispatcher {
     }
 
     // =========================================================================
-    // 12. feedlist (uses domains.meta.json feed_counts — ZERO domains.json parse!)
+    // 12. feedlist (uses SummaryCache + domains.meta.json — ZERO multi-MB DOMs!)
     // =========================================================================
     fn rpc_feedlist(&self) -> Value {
         let fdoc = self
             .cache
             .load_object_or_empty(&self.state_path("feeds.json"));
-        let ips = self
-            .cache
-            .load_object_or_empty(&self.state_path("blocked_ips.json"));
+        let ips_summary = self
+            .summaries
+            .blocked_ips_summary(&self.state_path("blocked_ips.json"));
         let dmeta = self
             .cache
             .load_object_or_empty(&self.state_path("domains.meta.json"));
-        let apps = self
-            .cache
-            .load_object_or_empty(&self.state_path("apps.json"));
+        let apps_summary = self
+            .summaries
+            .apps_feed_summary(&self.state_path("apps.json"));
 
-        let mut ip_counts: HashMap<String, u64> = HashMap::new();
-        if let Some(m) = ips.as_object() {
-            for meta in m.values() {
-                if let Some(fid) = json_id_opt(meta.get("feed")) {
-                    *ip_counts.entry(fid).or_insert(0) += 1;
-                }
-            }
-        }
+        let ip_counts = &ips_summary.feed_counts;
 
         let mut dom_counts: HashMap<String, u64> = HashMap::new();
         if let Some(fc) = dmeta.get("feed_counts").and_then(|v| v.as_object()) {
@@ -2455,16 +2394,8 @@ impl ZoraDispatcher {
             }
         }
 
-        let mut app_counts: HashMap<String, u64> = HashMap::new();
-        let mut apps_total = 0usize;
-        if let Some(arr) = apps.get("apps").and_then(|v| v.as_array()) {
-            apps_total = arr.len();
-            for a in arr {
-                if let Some(fid) = json_id_opt(a.get("feed")) {
-                    *app_counts.entry(fid).or_insert(0) += 1;
-                }
-            }
-        }
+        let app_counts = &apps_summary.feed_counts;
+        let apps_total = apps_summary.total_apps;
 
         let mut out = Vec::new();
         if let Some(feeds) = fdoc.get("feeds").and_then(|v| v.as_array()) {
@@ -2971,14 +2902,21 @@ impl ZoraDispatcher {
         out
     }
 
-    fn load_presence_doc(&self) -> Option<Arc<Value>> {
-        self.cache
-            .load(&self.tmp_path("zora-presence.json"))
-            .filter(|v| v.get("devs").and_then(|d| d.as_object()).is_some())
+    fn load_presence_lite(&self) -> Option<PresenceLiteSlim> {
+        read_json_typed::<PresenceLiteSlim>(&self.tmp_path("zora-presence.json"))
+            .filter(|v| v.devs.is_some())
             .or_else(|| {
-                self.cache
-                    .load(&self.state_path("presence.json"))
-                    .filter(|v| v.get("devs").and_then(|d| d.as_object()).is_some())
+                read_json_typed::<PresenceLiteSlim>(&self.state_path("presence.json"))
+                    .filter(|v| v.devs.is_some())
+            })
+    }
+
+    fn load_presence_full(&self) -> Option<PresenceFullSlim> {
+        read_json_typed::<PresenceFullSlim>(&self.tmp_path("zora-presence.json"))
+            .filter(|v| v.devs.is_some())
+            .or_else(|| {
+                read_json_typed::<PresenceFullSlim>(&self.state_path("presence.json"))
+                    .filter(|v| v.devs.is_some())
             })
     }
 
@@ -3052,13 +2990,13 @@ impl ZoraDispatcher {
             .load_object_or_empty(&self.state_path("oui_cache.json"));
 
         let mut pres_online: HashMap<String, bool> = HashMap::new();
-        if let Some(pdoc) = self.load_presence_doc() {
-            let last_s = val_u64(pdoc.get("last_sample"));
+        if let Some(pdoc) = self.load_presence_lite() {
+            let last_s = pdoc.last_sample;
             if last_s > 0 && now.saturating_sub(last_s) <= 120 {
-                if let Some(dmap) = pdoc.get("devs").and_then(|v| v.as_object()) {
-                    for (mac, d) in dmap {
-                        if let Some(nm) = normalize_mac(mac) {
-                            if let Some(on) = d.get("online").and_then(|v| v.as_bool()) {
+                if let Some(dmap) = pdoc.devs {
+                    for (mac, d_maybe) in dmap {
+                        if let Some(d) = d_maybe.0 {
+                            if let (Some(nm), Some(on)) = (normalize_mac(&mac), d.online) {
                                 pres_online.insert(nm, on);
                             }
                         }
@@ -3258,43 +3196,45 @@ impl ZoraDispatcher {
                 "budgets": {},
             });
         }
-        let st = self
-            .cache
-            .load_object_or_empty(&self.state_path("appstats.json"));
+        let st: AppStatsProxySlim =
+            read_json_typed(&self.state_path("appstats.json")).unwrap_or_default();
         let budgets = self
             .cache
             .load_object_or_empty(&self.state_path("proxy_budget.json"));
         let b_groups = budgets.get("groups").and_then(|v| v.as_object());
         let b_nodes = budgets.get("nodes").and_then(|v| v.as_object());
 
-        let build_rows = |src: Option<&Map<String, Value>>, bmap: Option<&Map<String, Value>>| -> Vec<Value> {
+        let build_rows = |src: &HashMap<String, u64>, bmap: Option<&Map<String, Value>>| -> Vec<Value> {
             let mut rows = Vec::new();
-            if let Some(m) = src {
-                for (name, raw_b) in m {
-                    if is_non_proxy_ob(name) {
-                        continue;
-                    }
-                    let bytes = val_u64(Some(raw_b));
-                    let cfg = bmap.and_then(|bm| bm.get(name));
-                    let mult = cfg.and_then(|c| c.get("mult")).and_then(|v| v.as_f64()).unwrap_or(1.0);
-                    let limit_gb = cfg.and_then(|c| c.get("limit_gb")).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    rows.push(json!({
-                        "name": name,
-                        "bytes": bytes,
-                        "mult": mult,
-                        "effective_bytes": (bytes as f64 * mult).floor() as u64,
-                        "limit_gb": limit_gb,
-                        "active": true,
-                        "top_hosts": [],
-                    }));
+            for (name, &bytes) in src {
+                if is_non_proxy_ob(name) {
+                    continue;
                 }
+                let cfg = bmap.and_then(|bm| bm.get(name));
+                let mult = cfg
+                    .and_then(|c| c.get("mult"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0);
+                let limit_gb = cfg
+                    .and_then(|c| c.get("limit_gb"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                rows.push(json!({
+                    "name": name,
+                    "bytes": bytes,
+                    "mult": mult,
+                    "effective_bytes": (bytes as f64 * mult).floor() as u64,
+                    "limit_gb": limit_gb,
+                    "active": true,
+                    "top_hosts": [],
+                }));
             }
             rows.sort_by_key(|a| Reverse(val_u64(a.get("effective_bytes"))));
             rows
         };
 
-        let groups = build_rows(st.get("proxy").and_then(|v| v.as_object()), b_groups);
-        let nodes = build_rows(st.get("node").and_then(|v| v.as_object()), b_nodes);
+        let groups = build_rows(&st.proxy, b_groups);
+        let nodes = build_rows(&st.node, b_nodes);
         json!({
             "success": true,
             "running": true,
@@ -3380,41 +3320,29 @@ impl ZoraDispatcher {
             .map(|(cc, count)| json!({ "cc": cc, "count": count }))
             .collect();
 
-        let ipstate = self
-            .cache
-            .load_object_or_empty(&self.state_path("blocked_ips.json"));
-        let mut auto_24h = 0usize;
-        let mut block_arr: Vec<Value> = Vec::new();
-        if let Some(m) = ipstate.as_object() {
-            for (ip, meta) in m {
-                if !meta.is_object() {
-                    continue;
-                }
-                let ts = val_u64(meta.get("since"));
-                let src = meta.get("source").and_then(|v| v.as_str()).unwrap_or("manual");
-                if src == "auto" && ts >= cutoff {
-                    auto_24h += 1;
-                }
-                if src != "feed" {
-                    block_arr.push(json!({
-                        "ip": ip,
-                        "note": meta.get("note").and_then(|v| v.as_str()).unwrap_or(""),
-                        "source": src,
-                        "ts": ts,
-                        "expires": meta.get("expires"),
-                    }));
-                }
-            }
-        }
-        block_arr.sort_by_key(|a| Reverse(val_u64(a.get("ts"))));
-        block_arr.truncate(50);
-        for b in &mut block_arr {
-            let ip = b.get("ip").and_then(|v| v.as_str()).unwrap_or("");
-            let cc = self.geoip.fields(ip).map(|f| f.cc).unwrap_or_default();
-            if let Some(obj) = b.as_object_mut() {
-                obj.insert("cc".to_string(), json!(cc));
-            }
-        }
+        let ips_summary = self
+            .summaries
+            .blocked_ips_summary(&self.state_path("blocked_ips.json"));
+        let auto_24h = ips_summary
+            .auto_timestamps
+            .iter()
+            .filter(|&&ts| ts >= cutoff)
+            .count();
+        let block_arr: Vec<Value> = ips_summary
+            .recent_non_feed
+            .iter()
+            .map(|b| {
+                let cc = self.geoip.fields(&b.ip).map(|f| f.cc).unwrap_or_default();
+                json!({
+                    "ip": &b.ip,
+                    "note": &b.note,
+                    "source": &b.source,
+                    "ts": b.ts,
+                    "expires": b.expires,
+                    "cc": cc,
+                })
+            })
+            .collect();
 
         let patched = read_string_bounded(&self.cfg.dispatcher_uc_path, 256 * 1024)
             .map(|s| s.contains("zora-realip"))
@@ -3472,17 +3400,15 @@ impl ZoraDispatcher {
             .cloned()
             .unwrap_or_default();
 
-        let dns_ips = self
-            .cache
-            .load_object_or_empty(&self.tmp_path("zora-dns-ips.json"));
-        let mut learned: Vec<(u64, String, String, String)> = Vec::new();
-        if let Some(m) = dns_ips.as_object() {
-            for (ip, e) in m {
-                let ts = val_u64(e.get("t"));
-                let host = e.get("h").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let app = e.get("a").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                learned.push((ts, ip.clone(), host, app));
-            }
+        let dns_ips: HashMap<String, MaybeObj<DnsIpEntrySlim>> =
+            read_json_typed(&self.tmp_path("zora-dns-ips.json")).unwrap_or_default();
+        let mut learned: Vec<(u64, String, String, String)> = Vec::with_capacity(dns_ips.len() + 30);
+        for (ip, e_maybe) in dns_ips {
+            let (ts, host, app) = match e_maybe.0 {
+                Some(e) => (e.t, e.h, e.a),
+                None => (0, String::new(), String::new()),
+            };
+            learned.push((ts, ip, host, app));
         }
         // Merge in-memory eBPF DNS samples too
         for s in self.ebpf.dns_snapshot(30) {
@@ -3656,6 +3582,220 @@ impl RpcDispatcher for ZoraDispatcher {
 // Internal Data Structures & Pure Helpers
 // =============================================================================
 
+#[derive(Debug, Default, Deserialize)]
+struct DnsIpEntrySlim {
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    h: String,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    t: u64,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    a: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AppStatsProxySlim {
+    #[serde(default, deserialize_with = "de_u64_map_or_empty")]
+    proxy: HashMap<String, u64>,
+    #[serde(default, deserialize_with = "de_u64_map_or_empty")]
+    node: HashMap<String, u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TrafficBpsSlim {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    du: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    dd: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pu: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pd: u64,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct TrafficRingSampleSlim {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    ts: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_number"
+    )]
+    dt: Option<serde_json::Number>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_lenient"
+    )]
+    dn: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_lenient"
+    )]
+    up: Option<u64>,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    dd: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    du: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pd: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pu: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_lenient"
+    )]
+    bdd: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_lenient"
+    )]
+    bdu: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_lenient"
+    )]
+    bpd: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_u64_lenient"
+    )]
+    bpu: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TrafficLiveSlim {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    ts: u64,
+    #[serde(default, deserialize_with = "de_map_or_empty")]
+    bps: HashMap<String, MaybeObj<TrafficBpsSlim>>,
+    #[serde(default, deserialize_with = "de_u64_map_or_empty")]
+    conns: HashMap<String, u64>,
+    #[serde(default, deserialize_with = "de_bool_map_or_empty")]
+    capped: HashMap<String, bool>,
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
+    ring: Vec<TrafficRingSampleSlim>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TrafficLiveNoRingSlim {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    ts: u64,
+    #[serde(default, deserialize_with = "de_map_or_empty")]
+    bps: HashMap<String, MaybeObj<TrafficBpsSlim>>,
+    #[serde(default, deserialize_with = "de_u64_map_or_empty")]
+    conns: HashMap<String, u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TrafficBucketSlim {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    du: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    dd: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pu: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pd: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    wrx: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    wtx: u64,
+    #[serde(default, deserialize_with = "de_dev_4way_map")]
+    dev: HashMap<String, [u64; 4]>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TrafficHistSlim {
+    #[serde(default, deserialize_with = "de_opt_map")]
+    hours: Option<HashMap<String, MaybeObj<TrafficBucketSlim>>>,
+    #[serde(default, deserialize_with = "de_opt_map")]
+    days: Option<HashMap<String, MaybeObj<TrafficBucketSlim>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TrafficBucketDevOnly {
+    #[serde(default, deserialize_with = "de_dev_4way_map")]
+    dev: HashMap<String, [u64; 4]>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TrafficHistHoursSlim {
+    #[serde(default, deserialize_with = "de_opt_map")]
+    hours: Option<HashMap<String, MaybeObj<TrafficBucketDevOnly>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PresenceDevLite {
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    ip: String,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    online: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PresenceLiteSlim {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    last_sample: u64,
+    #[serde(default, deserialize_with = "de_opt_map")]
+    devs: Option<HashMap<String, MaybeObj<PresenceDevLite>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PresenceDevFull {
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    ip: String,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    name: String,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    vendor: String,
+    #[serde(default, deserialize_with = "de_bool_or_false")]
+    online: bool,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    online_since: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    offline_since: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    last_seen: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    first_seen: u64,
+    #[serde(default, deserialize_with = "de_u64_map_or_empty")]
+    slots: HashMap<String, u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PresenceEventSlim {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    ts: u64,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    mac: String,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    ip: String,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    name: String,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    vendor: String,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    duration_s: u64,
+    #[serde(default, deserialize_with = "de_bool_or_false")]
+    inferred: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PresenceFullSlim {
+    #[serde(default, deserialize_with = "de_opt_map")]
+    devs: Option<HashMap<String, MaybeObj<PresenceDevFull>>>,
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
+    events: Vec<PresenceEventSlim>,
+}
+
 struct DeviceRow {
     mac: String,
     ip: String,
@@ -3766,13 +3906,11 @@ fn json_id_opt(v: Option<&Value>) -> Option<String> {
     }
 }
 
-fn bucket_4way(b: &Value) -> (u64, u64, u64, u64) {
-    (
-        val_u64(b.get("du")),
-        val_u64(b.get("dd")),
-        val_u64(b.get("pu")),
-        val_u64(b.get("pd")),
-    )
+fn bucket_at<'a>(
+    map: Option<&'a HashMap<String, MaybeObj<TrafficBucketSlim>>>,
+    key: &str,
+) -> Option<&'a TrafficBucketSlim> {
+    map.and_then(|m| m.get(key)).and_then(|v| v.0.as_ref())
 }
 
 fn is_yyyy_mm_dd(s: &str) -> bool {
@@ -3794,14 +3932,15 @@ fn first_non_empty(candidates: &[Option<&str>]) -> String {
     String::new()
 }
 
-fn build_ip_to_mac(known: &Value, presence: Option<&Value>) -> HashMap<String, String> {
+fn build_ip_to_mac(known: &Value, presence: Option<&PresenceLiteSlim>) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    if let Some(dmap) = presence.and_then(|p| p.get("devs")).and_then(|v| v.as_object()) {
-        for (mac, d) in dmap {
-            if let (Some(nm), Some(ip)) = (normalize_mac(mac), d.get("ip").and_then(|v| v.as_str()))
-            {
-                if !ip.is_empty() {
-                    out.insert(ip.to_string(), nm);
+    if let Some(dmap) = presence.and_then(|p| p.devs.as_ref()) {
+        for (mac, d_maybe) in dmap {
+            if let Some(d) = d_maybe.0.as_ref() {
+                if let Some(nm) = normalize_mac(mac) {
+                    if !d.ip.is_empty() {
+                        out.insert(d.ip.clone(), nm);
+                    }
                 }
             }
         }
@@ -4336,7 +4475,10 @@ mod tests {
     }
 
     #[test]
-    fn test_json_file_cache_stat_key_and_512kb_cap() {
+    fn test_json_file_cache_stat_key_and_128kb_cap() {
+        assert_eq!(crate::state::MAX_CACHE_BYTES, 128 * 1024);
+        assert_eq!(crate::state::MAX_CACHE_ENTRIES, 16);
+
         let td = TestDir::new("cache");
         let cache = JsonFileCache::new();
         let small = td.path().join("small.json");
@@ -4349,13 +4491,115 @@ mod tests {
         let v1b = cache.load(&small).unwrap();
         assert!(Arc::ptr_eq(&v1, &v1b));
 
-        // File > 512 KB bypasses cache (never pinned in RAM)
+        // File > 128 KB bypasses cache (never pinned in RAM)
         let big = td.path().join("big.json");
-        let pad = "a".repeat(600 * 1024);
+        let pad = "a".repeat(160 * 1024);
         fs::write(&big, format!(r#"{{"pad":"{pad}"}}"#)).unwrap();
         let vb = cache.load(&big).unwrap();
         assert!(vb.get("pad").is_some());
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn test_apps_feed_summary_streaming_and_cache_invalidation() {
+        let td = TestDir::new("apps-summary");
+        let apps_path = td.path().join("apps.json");
+        let summaries = SummaryCache::new();
+
+        // Build a large synthetic apps.json (>300 KB) with huge sigs arrays skipped by streaming parser.
+        let mut sig_items = Vec::with_capacity(200);
+        for i in 0..200 {
+            sig_items.push(format!(r#"{{"host":"sub{i}.example-service.com","port":[443,8443]}}"#));
+        }
+        let huge_sigs = sig_items.join(",");
+
+        let mut app_items = Vec::new();
+        for i in 0..25 {
+            let feed_field = match i % 3 {
+                0 => r#","feed":"urlpack-cn""#,
+                1 => r#","feed":7"#,
+                _ => "",
+            };
+            app_items.push(format!(
+                r#"{{"id":{i},"name":"App{i}","class":"social"{feed_field},"sigs":[{huge_sigs}]}}"#
+            ));
+        }
+        let payload = format!(r#"{{"seq":1,"apps":[{}]}}"#, app_items.join(","));
+        assert!(payload.len() > 256 * 1024);
+        fs::write(&apps_path, &payload).unwrap();
+
+        let s1 = summaries.apps_feed_summary(&apps_path);
+        assert_eq!(s1.total_apps, 25);
+        assert_eq!(s1.feed_counts.get("urlpack-cn").copied(), Some(9));
+        assert_eq!(s1.feed_counts.get("7").copied(), Some(8));
+
+        // Unchanged StatKey -> identical Arc cache hit
+        let s2 = summaries.apps_feed_summary(&apps_path);
+        assert!(Arc::ptr_eq(&s1, &s2));
+
+        // Updating file invalidates StatKey and re-parses
+        app_items.push(format!(
+            r#"{{"id":25,"name":"App25","class":"video","feed":"urlpack-cn","sigs":[{huge_sigs}]}}"#
+        ));
+        let payload2 = format!(r#"{{"seq":2,"apps":[{}]}}"#, app_items.join(","));
+        fs::write(&apps_path, &payload2).unwrap();
+
+        let s3 = summaries.apps_feed_summary(&apps_path);
+        assert!(!Arc::ptr_eq(&s1, &s3));
+        assert_eq!(s3.total_apps, 26);
+        assert_eq!(s3.feed_counts.get("urlpack-cn").copied(), Some(10));
+        assert_eq!(s3.feed_counts.get("7").copied(), Some(8));
+    }
+
+    #[test]
+    fn test_blocked_ips_summary_streaming_and_recent_cap() {
+        let td = TestDir::new("blocked-ips-summary");
+        let path = td.path().join("blocked_ips.json");
+        let summaries = SummaryCache::new();
+
+        let mut entries = Vec::new();
+        // 100 feed IPv4 entries (feed=1 and feed="geo")
+        for i in 0..100 {
+            let fid = if i < 60 { r#"1"# } else { r#""geo""# };
+            entries.push(format!(
+                r#""198.51.100.{i}":{{"source":"feed","feed":{fid},"since":1700000000}}"#
+            ));
+        }
+        // 2 feed IPv6 entries
+        entries.push(
+            r#""2001:db8::1":{"source":"feed","feed":1,"since":1700000001}"#.to_string(),
+        );
+        entries.push(
+            r#""2001:db8::2":{"source":"manual","note":"v6-manual","since":1700005000,"expires":1700099999}"#.to_string(),
+        );
+        // 60 non-feed IPv4 entries (40 auto, 20 manual) to verify recent_non_feed cap = 50 + sort order
+        for i in 0..60u64 {
+            let src = if i < 40 { "auto" } else { "manual" };
+            let ts = 1700001000 + i;
+            entries.push(format!(
+                r#""203.0.113.{i}":{{"source":"{src}","note":"n{i}","since":{ts}}}"#
+            ));
+        }
+        fs::write(&path, format!("{{{}}}", entries.join(","))).unwrap();
+
+        let b1 = summaries.blocked_ips_summary(&path);
+        assert_eq!(b1.total, 162);
+        assert_eq!(b1.v4, 160);
+        assert_eq!(b1.v6, 2);
+        assert_eq!(b1.auto_total, 40);
+        assert_eq!(b1.auto_timestamps.len(), 40);
+        assert_eq!(b1.feed_counts.get("1").copied(), Some(61));
+        assert_eq!(b1.feed_counts.get("geo").copied(), Some(40));
+        assert_eq!(b1.recent_non_feed.len(), 50);
+        assert_eq!(b1.recent_non_feed[0].ip, "2001:db8::2");
+        assert_eq!(b1.recent_non_feed[0].ts, 1700005000);
+        assert_eq!(b1.recent_non_feed[0].expires, Some(1700099999));
+        assert_eq!(b1.recent_non_feed[1].ip, "203.0.113.59");
+        assert!(b1.recent_non_feed.iter().all(|e| e.source != "feed"));
+
+        // Cache hit on unchanged StatKey
+        let b2 = summaries.blocked_ips_summary(&path);
+        assert!(Arc::ptr_eq(&b1, &b2));
     }
 
     #[tokio::test]

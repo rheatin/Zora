@@ -12,7 +12,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros"] }
 tracing = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-aya = "0.13"
+aya = "0.16"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-aya-obj = "0.2"
+aya-obj = "0.6"

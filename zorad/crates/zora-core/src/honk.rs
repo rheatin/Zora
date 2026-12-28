@@ -1,9 +1,16 @@
 //! Zero-dependency local HTTP/1.1 GET client for Honk (`127.0.0.1:9527`) and
 //! optional Clash API (`127.0.0.1:9090`), strictly read-only with a 1.5s timeout.
 
-use crate::state::{read_string_bounded, read_trimmed, JsonFileCache};
+use crate::state::{
+    de_id_or_empty, de_id_vec_or_empty, de_opt_f64, de_opt_id, de_opt_string, de_str_vec_or_empty,
+    de_string_or_default, de_u16_lenient, de_u64_lenient, de_vec_or_empty, read_string_bounded,
+    read_trimmed, JsonFileCache, MaybeObj,
+};
+use serde::de::{self, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -163,7 +170,7 @@ impl HonkClient {
         }
 
         // Fast local TCP/HTTP probe on 127.0.0.1:9527 if cache absent or says "none"
-        if http_get_json(DEFAULT_HONK_ADDR, "/api/v1/groups", &secret)
+        if http_get_typed::<IgnoredAny>(DEFAULT_HONK_ADDR, "/api/v1/groups", &secret)
             .await
             .is_ok()
         {
@@ -179,20 +186,20 @@ impl HonkClient {
         ProxyEngineInfo::default()
     }
 
-    pub async fn fetch_nodes_raw(&self, info: &ProxyEngineInfo) -> Option<Value> {
+    async fn fetch_nodes_typed(&self, info: &ProxyEngineInfo) -> Option<HonkNodesResp> {
         if info.engine != "honk" || info.api_addr.is_empty() {
             return None;
         }
-        http_get_json(&info.api_addr, "/api/v1/nodes", &info.secret)
+        http_get_typed(&info.api_addr, "/api/v1/nodes", &info.secret)
             .await
             .ok()
     }
 
-    pub async fn fetch_groups_raw(&self, info: &ProxyEngineInfo) -> Option<Value> {
+    async fn fetch_groups_typed(&self, info: &ProxyEngineInfo) -> Option<HonkGroupsResp> {
         if info.engine != "honk" || info.api_addr.is_empty() {
             return None;
         }
-        http_get_json(&info.api_addr, "/api/v1/groups", &info.secret)
+        http_get_typed(&info.api_addr, "/api/v1/groups", &info.secret)
             .await
             .ok()
     }
@@ -214,67 +221,56 @@ impl HonkClient {
             return (by_name, list, group_now);
         }
 
-        let (ndoc, gdoc) = tokio::join!(self.fetch_nodes_raw(info), self.fetch_groups_raw(info));
+        let (ndoc, gdoc) = tokio::join!(self.fetch_nodes_typed(info), self.fetch_groups_typed(info));
 
         let mut node_by_id: HashMap<String, String> = HashMap::new();
-        if let Some(nodes) = ndoc
-            .as_ref()
-            .and_then(|d| d.get("nodes"))
-            .and_then(|v| v.as_array())
-        {
-            for n in nodes {
-                let name = n.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let proto = n.get("protocol").and_then(|v| v.as_str()).map(str::to_string);
-                if name.is_empty() || is_builtin_node(name, proto.as_deref().unwrap_or("")) {
+        if let Some(resp) = ndoc {
+            for n in resp.nodes.into_iter().filter_map(|m| m.0) {
+                let name = n.name.trim().to_string();
+                if name.is_empty() || is_builtin_node(&name, n.protocol.as_deref().unwrap_or("")) {
                     continue;
                 }
-                let id = value_to_id(n.get("id"));
-                if !id.is_empty() {
-                    node_by_id.insert(id.clone(), name.to_string());
+                if !n.id.is_empty() {
+                    node_by_id.insert(n.id.clone(), name.clone());
                 }
-                let (latency_ms, state) = parse_honk_health(n);
-                let rec = HonkNodeHealth {
-                    id,
-                    name: name.to_string(),
-                    protocol: proto,
-                    latency_ms,
-                    state,
-                };
-                if !by_name.contains_key(name) {
-                    by_name.insert(name.to_string(), rec.clone());
+                let (latency_ms, state) = parse_honk_health(&n);
+                if let std::collections::hash_map::Entry::Vacant(e) = by_name.entry(name) {
+                    let rec = HonkNodeHealth {
+                        id: n.id,
+                        name: e.key().clone(),
+                        protocol: n.protocol,
+                        latency_ms,
+                        state,
+                    };
+                    e.insert(rec.clone());
                     list.push(rec);
                 }
             }
         }
 
-        let groups_arr = gdoc.as_ref().and_then(|d| {
-            d.get("groups")
-                .and_then(|v| v.as_array())
-                .or_else(|| d.as_array())
-        });
-        if let Some(groups) = groups_arr {
-            let mut group_by_id: HashMap<String, &Value> = HashMap::new();
-            for g in groups {
-                let gid = value_to_id(g.get("id"));
-                if !gid.is_empty() {
-                    group_by_id.insert(gid, g);
+        if let Some(HonkGroupsResp(groups)) = gdoc {
+            let mut group_by_id: HashMap<String, &HonkGroupRaw> = HashMap::new();
+            for g in &groups {
+                if !g.id.is_empty() {
+                    group_by_id.insert(g.id.clone(), g);
                 }
             }
-            for g in groups {
-                let gname = g.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            for g in &groups {
+                let gname = g.name.trim();
                 if gname.is_empty() {
                     continue;
                 }
                 let sel_id = g
-                    .get("selection")
-                    .and_then(|s| s.get("tcp_member_id").or_else(|| s.get("udp_member_id")))
-                    .map(|v| value_to_id(Some(v)))
-                    .unwrap_or_default();
+                    .selection
+                    .0
+                    .as_ref()
+                    .and_then(|s| s.tcp_member_id.as_deref().or(s.udp_member_id.as_deref()))
+                    .unwrap_or("");
                 if !sel_id.is_empty() {
                     let leaf = resolve_honk_member(
                         &node_by_id,
                         &group_by_id,
-                        &sel_id,
+                        sel_id,
                         "tcp",
                         0,
                         &mut HashSet::new(),
@@ -296,7 +292,7 @@ impl HonkClient {
             return Vec::new();
         }
         if info.engine == "honk" && !info.api_addr.is_empty() {
-            let conn_fut = http_get_json(
+            let conn_fut = http_get_typed::<HonkConnsResp>(
                 &info.api_addr,
                 "/api/v1/connections?limit=500&detail=full",
                 &info.secret,
@@ -305,7 +301,7 @@ impl HonkClient {
                 if info.clash_addr.is_empty() {
                     None
                 } else {
-                    http_get_json(&info.clash_addr, "/connections", &info.secret)
+                    http_get_typed::<ClashConnsResp>(&info.clash_addr, "/connections", &info.secret)
                         .await
                         .ok()
                 }
@@ -313,168 +309,133 @@ impl HonkClient {
             let (conn_res, clash_doc, ndoc, gdoc) = tokio::join!(
                 conn_fut,
                 clash_fut,
-                self.fetch_nodes_raw(info),
-                self.fetch_groups_raw(info),
+                self.fetch_nodes_typed(info),
+                self.fetch_groups_typed(info),
             );
             let Ok(doc) = conn_res else {
                 return Vec::new();
             };
 
             let mut node_by_id = HashMap::new();
-            if let Some(nodes) = ndoc
-                .as_ref()
-                .and_then(|d| d.get("nodes"))
-                .and_then(|v| v.as_array())
-            {
-                for n in nodes {
-                    let id = value_to_id(n.get("id"));
-                    let name = n.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    if !id.is_empty() && !name.is_empty() {
-                        node_by_id.insert(id, name.to_string());
+            if let Some(resp) = ndoc {
+                for n in resp.nodes.into_iter().filter_map(|m| m.0) {
+                    if !n.id.is_empty() && !n.name.is_empty() {
+                        node_by_id.insert(n.id, n.name);
                     }
                 }
             }
 
-            let mut group_by_id: HashMap<String, &Value> = HashMap::new();
-            let mut group_by_lower: HashMap<String, &Value> = HashMap::new();
-            let groups_arr = gdoc.as_ref().and_then(|d| {
-                d.get("groups")
-                    .and_then(|v| v.as_array())
-                    .or_else(|| d.as_array())
-            });
-            if let Some(groups) = groups_arr {
-                for g in groups {
-                    let id = value_to_id(g.get("id"));
-                    let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    if !id.is_empty() {
-                        group_by_id.insert(id, g);
-                    }
-                    if !name.is_empty() {
-                        group_by_lower.insert(name.to_ascii_lowercase(), g);
-                    }
+            let groups = gdoc.map(|g| g.0).unwrap_or_default();
+            let mut group_by_id: HashMap<String, &HonkGroupRaw> = HashMap::new();
+            let mut group_by_lower: HashMap<String, &HonkGroupRaw> = HashMap::new();
+            for g in &groups {
+                if !g.id.is_empty() {
+                    group_by_id.insert(g.id.clone(), g);
+                }
+                if !g.name.is_empty() {
+                    group_by_lower.insert(g.name.to_ascii_lowercase(), g);
                 }
             }
 
-            let clash_map = build_clash_4tuple_map(clash_doc.as_ref());
-            let mut out = Vec::new();
+            let clash_map = build_clash_4tuple_map(clash_doc);
+            let mut out = Vec::with_capacity(doc.tcp.len() + doc.udp.len());
 
-            for (key, default_net) in [("tcp", "tcp"), ("udp", "udp")] {
-                if let Some(arr) = doc.get(key).and_then(|v| v.as_array()) {
-                    for c in arr {
-                        let (src_ip, src_port) =
-                            split_host_port(c.get("src").and_then(|v| v.as_str()).unwrap_or(""));
-                        let (dst_ip, dst_port) =
-                            split_host_port(c.get("dst").and_then(|v| v.as_str()).unwrap_or(""));
-                        let net = c
-                            .get("network")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(default_net)
-                            .to_ascii_lowercase();
-                        let tuple_key = format!("{src_ip}:{src_port}|{dst_ip}:{dst_port}");
-                        let cm = clash_map.get(&tuple_key);
+            for (arr, default_net) in [(doc.tcp, "tcp"), (doc.udp, "udp")] {
+                for c in arr.into_iter().filter_map(|m| m.0) {
+                    let (src_ip, src_port) = split_host_port(&c.src);
+                    let (dst_ip, dst_port) = split_host_port(&c.dst);
+                    let net = c
+                        .network
+                        .as_deref()
+                        .unwrap_or(default_net)
+                        .to_ascii_lowercase();
+                    let tuple_key = format!("{src_ip}:{src_port}|{dst_ip}:{dst_port}");
+                    let cm = clash_map.get(&tuple_key);
 
-                        let mut outbound = c
-                            .get("outbound")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
+                    let mut outbound = c.outbound;
+                    if outbound.is_empty() {
+                        if let Some(m) = cm {
+                            outbound = m.group.clone();
+                        }
+                    }
+                    let mut node = cm.map(|m| m.leaf.clone()).unwrap_or_default();
+
+                    if !c.chain.is_empty() {
                         if outbound.is_empty() {
-                            if let Some(m) = cm {
-                                outbound = m.group.clone();
+                            if let Some(g) = c.chain.first().and_then(|fid| group_by_id.get(fid)) {
+                                if !g.name.is_empty() {
+                                    outbound = g.name.clone();
+                                }
                             }
                         }
-                        let mut node = cm.map(|m| m.leaf.clone()).unwrap_or_default();
-
-                        if let Some(chain) = c.get("chain").and_then(|v| v.as_array()) {
-                            if outbound.is_empty() {
-                                if let Some(first) = chain.first() {
-                                    let fid = value_to_id(Some(first));
-                                    if let Some(g) = group_by_id.get(&fid) {
-                                        if let Some(gn) = g.get("name").and_then(|v| v.as_str()) {
-                                            outbound = gn.to_string();
-                                        }
-                                    }
+                        if node.is_empty() {
+                            for eid in c.chain.iter().rev() {
+                                if let Some(nn) = node_by_id.get(eid) {
+                                    node = nn.clone();
+                                    break;
                                 }
                             }
                             if node.is_empty() {
-                                for elem in chain.iter().rev() {
-                                    let eid = value_to_id(Some(elem));
-                                    if let Some(nn) = node_by_id.get(&eid) {
-                                        node = nn.clone();
-                                        break;
-                                    }
-                                }
-                                if node.is_empty() {
-                                    if let Some(last) = chain.last() {
-                                        let lid = value_to_id(Some(last));
-                                        node = resolve_honk_member(
-                                            &node_by_id,
-                                            &group_by_id,
-                                            &lid,
-                                            &net,
-                                            0,
-                                            &mut HashSet::new(),
-                                        );
-                                    }
+                                if let Some(lid) = c.chain.last() {
+                                    node = resolve_honk_member(
+                                        &node_by_id,
+                                        &group_by_id,
+                                        lid,
+                                        &net,
+                                        0,
+                                        &mut HashSet::new(),
+                                    );
                                 }
                             }
                         }
-                        if node.is_empty() && !outbound.is_empty() {
-                            if let Some(g) = group_by_lower.get(&outbound.to_ascii_lowercase()) {
-                                let gid = value_to_id(g.get("id"));
-                                node = resolve_honk_member(
-                                    &node_by_id,
-                                    &group_by_id,
-                                    &gid,
-                                    &net,
-                                    0,
-                                    &mut HashSet::new(),
-                                );
-                            }
-                        }
-                        if node.eq_ignore_ascii_case("block") {
-                            node.clear();
-                        }
-
-                        let domain = c
-                            .get("domain")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .or_else(|| cm.map(|m| m.host.clone()))
-                            .unwrap_or_default();
-                        let rule = c
-                            .get("rule")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .or_else(|| cm.map(|m| m.rule.clone()))
-                            .unwrap_or_default();
-
-                        let is_direct = check_is_direct(&outbound, &node);
-                        if is_direct && node.eq_ignore_ascii_case("direct") {
-                            node.clear();
-                        }
-                        let is_final = check_is_final(&outbound, &rule);
-
-                        out.push(HonkConnection {
-                            id: value_to_id(c.get("id")),
-                            src_ip,
-                            src_port,
-                            dst_ip,
-                            dst_port,
-                            network: net,
-                            domain,
-                            outbound,
-                            node,
-                            up: c.get("upload_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
-                            dn: c
-                                .get("download_bytes")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0),
-                            is_direct,
-                            is_final,
-                        });
                     }
+                    if node.is_empty() && !outbound.is_empty() {
+                        if let Some(g) = group_by_lower.get(&outbound.to_ascii_lowercase()) {
+                            node = resolve_honk_member(
+                                &node_by_id,
+                                &group_by_id,
+                                &g.id,
+                                &net,
+                                0,
+                                &mut HashSet::new(),
+                            );
+                        }
+                    }
+                    if node.eq_ignore_ascii_case("block") {
+                        node.clear();
+                    }
+
+                    let domain = if !c.domain.is_empty() {
+                        c.domain
+                    } else {
+                        cm.map(|m| m.host.clone()).unwrap_or_default()
+                    };
+                    let rule = c
+                        .rule
+                        .or_else(|| cm.map(|m| m.rule.clone()))
+                        .unwrap_or_default();
+
+                    let is_direct = check_is_direct(&outbound, &node);
+                    if is_direct && node.eq_ignore_ascii_case("direct") {
+                        node.clear();
+                    }
+                    let is_final = check_is_final(&outbound, &rule);
+
+                    out.push(HonkConnection {
+                        id: c.id,
+                        src_ip,
+                        src_port,
+                        dst_ip,
+                        dst_port,
+                        network: net,
+                        domain,
+                        outbound,
+                        node,
+                        up: c.upload_bytes,
+                        dn: c.download_bytes,
+                        is_direct,
+                        is_final,
+                    });
                 }
             }
             return out;
@@ -482,69 +443,56 @@ impl HonkClient {
 
         // Clash-compatible fallback (OpenClash / sing-box)
         if !info.clash_addr.is_empty() {
-            if let Ok(doc) = http_get_json(&info.clash_addr, "/connections", &info.secret).await {
-                if let Some(arr) = doc.get("connections").and_then(|v| v.as_array()) {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for c in arr {
-                        let m = c.get("metadata");
-                        let chains = c
-                            .get("chains")
-                            .and_then(|v| v.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        let node = chains
-                            .first()
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let outbound = chains
-                            .last()
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(&node)
-                            .to_string();
-                        let domain = m
-                            .and_then(|x| x.get("host").and_then(|v| v.as_str()))
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                m.and_then(|x| x.get("sniffHost").and_then(|v| v.as_str()))
-                                    .filter(|s| !s.is_empty())
-                            })
-                            .unwrap_or("")
-                            .to_string();
-                        let rule = c.get("rule").and_then(|v| v.as_str()).unwrap_or("");
-                        out.push(HonkConnection {
-                            id: value_to_id(c.get("id")),
-                            src_ip: m
-                                .and_then(|x| x.get("sourceIP").and_then(|v| v.as_str()))
-                                .unwrap_or("")
-                                .to_string(),
-                            src_port: m
-                                .and_then(|x| x.get("sourcePort"))
-                                .and_then(val_to_u16)
-                                .unwrap_or(0),
-                            dst_ip: m
-                                .and_then(|x| x.get("destinationIP").and_then(|v| v.as_str()))
-                                .unwrap_or("")
-                                .to_string(),
-                            dst_port: m
-                                .and_then(|x| x.get("destinationPort"))
-                                .and_then(val_to_u16)
-                                .unwrap_or(0),
-                            network: m
-                                .and_then(|x| x.get("network").and_then(|v| v.as_str()))
-                                .unwrap_or("tcp")
-                                .to_ascii_lowercase(),
-                            domain,
-                            is_direct: check_is_direct(&outbound, &node),
-                            is_final: check_is_final(&outbound, rule),
-                            outbound,
-                            node,
-                            up: c.get("upload").and_then(|v| v.as_u64()).unwrap_or(0),
-                            dn: c.get("download").and_then(|v| v.as_u64()).unwrap_or(0),
-                        });
-                    }
-                    return out;
+            if let Ok(doc) =
+                http_get_typed::<ClashConnsResp>(&info.clash_addr, "/connections", &info.secret)
+                    .await
+            {
+                let mut out = Vec::with_capacity(doc.connections.len());
+                for c in doc.connections.into_iter().filter_map(|m| m.0) {
+                    let node = c.chains.first().cloned().unwrap_or_default();
+                    let outbound = c.chains.last().cloned().unwrap_or_else(|| node.clone());
+                    let (src_ip, src_port, dst_ip, dst_port, network, domain) = match c.metadata.0 {
+                        Some(m) => {
+                            let dom = if !m.host.is_empty() {
+                                m.host
+                            } else {
+                                m.sniff_host
+                            };
+                            (
+                                m.source_ip.unwrap_or_default(),
+                                m.source_port,
+                                m.destination_ip.unwrap_or_default(),
+                                m.destination_port,
+                                m.network.as_deref().unwrap_or("tcp").to_ascii_lowercase(),
+                                dom,
+                            )
+                        }
+                        None => (
+                            String::new(),
+                            0,
+                            String::new(),
+                            0,
+                            "tcp".to_string(),
+                            String::new(),
+                        ),
+                    };
+                    out.push(HonkConnection {
+                        id: c.id,
+                        src_ip,
+                        src_port,
+                        dst_ip,
+                        dst_port,
+                        network,
+                        domain,
+                        is_direct: check_is_direct(&outbound, &node),
+                        is_final: check_is_final(&outbound, &c.rule),
+                        outbound,
+                        node,
+                        up: c.upload,
+                        dn: c.download,
+                    });
                 }
+                return out;
             }
         }
 
@@ -552,11 +500,21 @@ impl HonkClient {
     }
 }
 
+/// Minimal pure-tokio HTTP/1.1 GET deserializing directly into a typed struct `T`
+/// without building an intermediate `serde_json::Value` DOM.
+pub async fn http_get_typed<T: DeserializeOwned>(
+    addr: &str,
+    path: &str,
+    secret: &str,
+) -> Result<T, HonkError> {
+    let body = http_get_bytes(addr, path, secret, HTTP_TIMEOUT).await?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
 /// Minimal pure-tokio HTTP/1.1 GET returning parsed JSON (`1.5s` timeout, supports
 /// `Content-Length`, `Transfer-Encoding: chunked`, and `Connection: close` EOF).
 pub async fn http_get_json(addr: &str, path: &str, secret: &str) -> Result<Value, HonkError> {
-    let body = http_get_bytes(addr, path, secret, HTTP_TIMEOUT).await?;
-    Ok(serde_json::from_slice(&body)?)
+    http_get_typed(addr, path, secret).await
 }
 
 pub async fn http_get_bytes(
@@ -673,6 +631,207 @@ pub fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, HonkError> {
     Ok(out)
 }
 
+// ---------- Lean Typed Honk / Clash Response Structs (Zero Value DOM) ----------
+
+#[derive(Default, Deserialize)]
+struct HonkNodeHealthRaw {
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    moving_avg_ms: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    avg10_ms: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    latency_ms: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    state: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct HonkNodeRaw {
+    #[serde(default, deserialize_with = "de_id_or_empty")]
+    id: String,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    name: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    protocol: Option<String>,
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
+    health: Vec<MaybeObj<HonkNodeHealthRaw>>,
+}
+
+#[derive(Default, Deserialize)]
+struct HonkNodesResp {
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
+    nodes: Vec<MaybeObj<HonkNodeRaw>>,
+}
+
+#[derive(Default, Deserialize)]
+struct HonkGroupSelectionRaw {
+    #[serde(default, deserialize_with = "de_opt_id")]
+    tcp_member_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_id")]
+    udp_member_id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct HonkGroupRaw {
+    #[serde(default, deserialize_with = "de_id_or_empty")]
+    id: String,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    name: String,
+    #[serde(default)]
+    selection: MaybeObj<HonkGroupSelectionRaw>,
+}
+
+struct GroupVec(Vec<MaybeObj<HonkGroupRaw>>);
+
+impl<'de> Deserialize<'de> for GroupVec {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de_vec_or_empty(de).map(Self)
+    }
+}
+
+/// Supports both `{ "groups": [...] }` and bare `[...]` from `/api/v1/groups`.
+struct HonkGroupsResp(Vec<HonkGroupRaw>);
+
+struct HonkGroupsRespVisitor;
+
+impl<'de> Visitor<'de> for HonkGroupsRespVisitor {
+    type Value = HonkGroupsResp;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Honk groups object or array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(item) = seq.next_element::<MaybeObj<HonkGroupRaw>>()? {
+            if let Some(g) = item.0 {
+                out.push(g);
+            }
+        }
+        Ok(HonkGroupsResp(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "groups" {
+                let parsed: GroupVec = map.next_value()?;
+                out = parsed.0.into_iter().filter_map(|m| m.0).collect();
+            } else {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(HonkGroupsResp(out))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(HonkGroupsResp(Vec::new()))
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(HonkGroupsResp(Vec::new()))
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(HonkGroupsResp(Vec::new()))
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(HonkGroupsResp(Vec::new()))
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(HonkGroupsResp(Vec::new()))
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(HonkGroupsResp(Vec::new()))
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(HonkGroupsResp(Vec::new()))
+    }
+    fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for HonkGroupsResp {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de.deserialize_any(HonkGroupsRespVisitor)
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct HonkConnRaw {
+    #[serde(default, deserialize_with = "de_id_or_empty")]
+    id: String,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    src: String,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    dst: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    network: Option<String>,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    outbound: String,
+    #[serde(default, deserialize_with = "de_id_vec_or_empty")]
+    chain: Vec<String>,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    domain: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    rule: Option<String>,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    upload_bytes: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    download_bytes: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct HonkConnsResp {
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
+    tcp: Vec<MaybeObj<HonkConnRaw>>,
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
+    udp: Vec<MaybeObj<HonkConnRaw>>,
+}
+
+#[derive(Default, Deserialize)]
+struct ClashMetadataRaw {
+    #[serde(default, rename = "sourceIP", deserialize_with = "de_opt_string")]
+    source_ip: Option<String>,
+    #[serde(default, rename = "destinationIP", deserialize_with = "de_opt_string")]
+    destination_ip: Option<String>,
+    #[serde(default, rename = "sourcePort", deserialize_with = "de_u16_lenient")]
+    source_port: u16,
+    #[serde(
+        default,
+        rename = "destinationPort",
+        deserialize_with = "de_u16_lenient"
+    )]
+    destination_port: u16,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    host: String,
+    #[serde(default, rename = "sniffHost", deserialize_with = "de_string_or_default")]
+    sniff_host: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    network: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct ClashConnRaw {
+    #[serde(default, deserialize_with = "de_id_or_empty")]
+    id: String,
+    #[serde(default, deserialize_with = "de_str_vec_or_empty")]
+    chains: Vec<String>,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    rule: String,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    upload: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    download: u64,
+    #[serde(default)]
+    metadata: MaybeObj<ClashMetadataRaw>,
+}
+
+#[derive(Default, Deserialize)]
+struct ClashConnsResp {
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
+    connections: Vec<MaybeObj<ClashConnRaw>>,
+}
+
 // ---------- Internal Parsing Helpers ----------
 
 struct ClashMeta {
@@ -682,58 +841,35 @@ struct ClashMeta {
     rule: String,
 }
 
-fn build_clash_4tuple_map(doc: Option<&Value>) -> HashMap<String, ClashMeta> {
+fn build_clash_4tuple_map(doc: Option<ClashConnsResp>) -> HashMap<String, ClashMeta> {
     let mut map = HashMap::new();
-    let Some(arr) = doc
-        .and_then(|d| d.get("connections"))
-        .and_then(|v| v.as_array())
-    else {
+    let Some(resp) = doc else {
         return map;
     };
-    for c in arr {
-        let chains = c.get("chains").and_then(|v| v.as_array());
-        let Some(m) = c.get("metadata") else { continue };
-        let Some(sip) = m.get("sourceIP").and_then(|v| v.as_str()) else {
+    for c in resp.connections.into_iter().filter_map(|m| m.0) {
+        let Some(m) = c.metadata.0 else { continue };
+        let Some(sip) = m.source_ip else {
             continue;
         };
-        let Some(dip) = m.get("destinationIP").and_then(|v| v.as_str()) else {
+        let Some(dip) = m.destination_ip else {
             continue;
         };
-        let sp = m.get("sourcePort").and_then(val_to_u16).unwrap_or(0);
-        let dp = m.get("destinationPort").and_then(val_to_u16).unwrap_or(0);
-        let host = m
-            .get("host")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                m.get("sniffHost")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("")
-            .to_string();
-        let leaf = chains
-            .and_then(|ch| ch.first())
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let group = chains
-            .and_then(|ch| ch.last())
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let rule = c
-            .get("rule")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let sp = m.source_port;
+        let dp = m.destination_port;
+        let host = if !m.host.is_empty() {
+            m.host
+        } else {
+            m.sniff_host
+        };
+        let leaf = c.chains.first().cloned().unwrap_or_default();
+        let group = c.chains.last().cloned().unwrap_or_default();
         map.insert(
             format!("{sip}:{sp}|{dip}:{dp}"),
             ClashMeta {
                 leaf,
                 group,
                 host,
-                rule,
+                rule: c.rule,
             },
         );
     }
@@ -742,7 +878,7 @@ fn build_clash_4tuple_map(doc: Option<&Value>) -> HashMap<String, ClashMeta> {
 
 fn resolve_honk_member(
     node_by_id: &HashMap<String, String>,
-    group_by_id: &HashMap<String, &Value>,
+    group_by_id: &HashMap<String, &HonkGroupRaw>,
     id: &str,
     net: &str,
     depth: usize,
@@ -754,21 +890,22 @@ fn resolve_honk_member(
     if let Some(name) = node_by_id.get(id) {
         return name.clone();
     }
-    if let Some(g) = group_by_id.get(id) {
-        if let Some(sel) = g.get("selection") {
-            let next_v = if net == "udp" {
-                sel.get("udp_member_id")
-                    .or_else(|| sel.get("tcp_member_id"))
-            } else {
-                sel.get("tcp_member_id")
-                    .or_else(|| sel.get("udp_member_id"))
-            };
-            let next_id = value_to_id(next_v);
-            if !next_id.is_empty() {
+    if let Some(sel) = group_by_id.get(id).and_then(|g| g.selection.0.as_ref()) {
+        let next_id = if net == "udp" {
+            sel.udp_member_id
+                .as_deref()
+                .or(sel.tcp_member_id.as_deref())
+        } else {
+            sel.tcp_member_id
+                .as_deref()
+                .or(sel.udp_member_id.as_deref())
+        };
+        if let Some(nid) = next_id {
+            if !nid.is_empty() {
                 return resolve_honk_member(
                     node_by_id,
                     group_by_id,
-                    &next_id,
+                    nid,
                     net,
                     depth + 1,
                     visited,
@@ -779,24 +916,19 @@ fn resolve_honk_member(
     String::new()
 }
 
-fn parse_honk_health(n: &Value) -> (Option<f64>, Option<String>) {
-    let Some(h1) = n
-        .get("health")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-    else {
+fn parse_honk_health(n: &HonkNodeRaw) -> (Option<f64>, Option<String>) {
+    let Some(h1) = n.health.first().and_then(|m| m.0.as_ref()) else {
         return (None, None);
     };
     let raw_ms = h1
-        .get("moving_avg_ms")
-        .or_else(|| h1.get("avg10_ms"))
-        .or_else(|| h1.get("latency_ms"))
-        .and_then(|v| v.as_f64())
+        .moving_avg_ms
+        .or(h1.avg10_ms)
+        .or(h1.latency_ms)
         .filter(|ms| ms.is_finite() && *ms > 0.0)
         .map(|ms| (ms * 10.0).round() / 10.0);
     let state = h1
-        .get("state")
-        .and_then(|v| v.as_str())
+        .state
+        .as_deref()
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     (raw_ms, state)
@@ -880,18 +1012,4 @@ fn extract_dae_secret(raw: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn value_to_id(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => String::new(),
-    }
-}
-
-fn val_to_u16(v: &Value) -> Option<u16> {
-    v.as_u64()
-        .and_then(|u| u16::try_from(u).ok())
-        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }

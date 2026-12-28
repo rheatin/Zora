@@ -338,7 +338,7 @@ impl EbpfRuntime {
     }
 
     /// Start the eBPF TCX runtime. Never panics or crashes the daemon: any missing
-    /// capability, BTF file, embedded object, or attach error degrades gracefully.
+    /// capability, embedded object, or load/attach error degrades gracefully.
     pub async fn start(cfg: EbpfConfig, shutdown: watch::Receiver<bool>) -> Self {
         if !cfg.enabled {
             return Self::degraded(&cfg, "disabled by configuration (--no-ebpf)");
@@ -347,13 +347,6 @@ impl EbpfRuntime {
         let obj_bytes = embedded::bytes();
         if obj_bytes.is_empty() {
             return Self::degraded(&cfg, "no eBPF object embedded in binary");
-        }
-
-        if !cfg.btf_path.exists() {
-            return Self::degraded(
-                &cfg,
-                format!("kernel BTF not found at {}", cfg.btf_path.display()),
-            );
         }
 
         #[cfg(target_os = "linux")]
@@ -443,13 +436,13 @@ impl EbpfRuntime {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashSet;
+    use std::ffi::CString;
     use std::net::Ipv4Addr;
     use std::sync::{Arc, Mutex, RwLock};
 
     use aya::maps::{Array, HashMap as BpfHashMap, MapData, RingBuf};
-    use aya::programs::tc::TcAttachOptions;
-    use aya::programs::{LinkOrder, SchedClassifier, TcAttachType};
-    use aya::{Ebpf, Pod};
+    use aya::programs::{LinkOrder, SchedClassifier, TcAttach, TcAttachType};
+    use aya::{Ebpf, EbpfLoader, Pod};
     use tokio::io::unix::AsyncFd;
     use tokio::io::Interest;
     use tokio::sync::watch;
@@ -500,11 +493,16 @@ mod linux {
                 .map_err(|e| format!("failed to load '{prog_name}': {e}"))?;
         }
 
+        let iface_cstr = CString::new(iface)
+            .map_err(|e| format!("invalid interface name '{iface}': {e}"))?;
+
         // Attach via TCX BPF_F_BEFORE so Zora observes before honk without clsact.
-        prog.attach_with_options(
-            iface,
-            attach_type,
-            TcAttachOptions::TcxOrder(LinkOrder::first()),
+        prog.attach(
+            iface_cstr.as_c_str(),
+            TcAttach::Tcx {
+                attach_type,
+                order: LinkOrder::first(),
+            },
         )
         .map_err(|e| format!("TCX attach '{prog_name}' on '{iface}' failed: {e}"))?;
         Ok(())
@@ -520,9 +518,13 @@ mod linux {
             return EbpfRuntime::degraded(&cfg, "no safe L2/L3 network interfaces found");
         }
 
-        let mut ebpf = match Ebpf::load(obj_bytes) {
+        // aya 0.16 EbpfLoader::new() uses TargetBtf::System lazily and only opens
+        // /sys/kernel/btf/vmlinux if the ELF has CO-RE relocations or typed ksyms.
+        let mut ebpf = match EbpfLoader::new().load(obj_bytes) {
             Ok(e) => e,
-            Err(e) => return EbpfRuntime::degraded(&cfg, format!("Ebpf::load failed: {e}")),
+            Err(e) => {
+                return EbpfRuntime::degraded(&cfg, format!("EbpfLoader::load failed: {e}"))
+            }
         };
 
         let mut loaded_progs: HashSet<&'static str> = HashSet::new();
@@ -878,5 +880,16 @@ mod tests {
                 "missing BPF map '{map_name}' in ELF"
             );
         }
+
+        // Guard Optimization #2: aya 0.16 lazily skips /sys/kernel/btf/vmlinux
+        // only when the ELF contains neither CO-RE relocations nor typed ksyms.
+        assert!(
+            !obj.has_btf_relocations(),
+            "zora_tcx.bpf.o must have zero CO-RE relocations to avoid vmlinux BTF VmHWM spike"
+        );
+        assert!(
+            !obj.has_typed_ksyms(),
+            "zora_tcx.bpf.o must have zero typed ksyms to avoid vmlinux BTF VmHWM spike"
+        );
     }
 }

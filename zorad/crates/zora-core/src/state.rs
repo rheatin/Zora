@@ -1,24 +1,33 @@
-//! Strictly read-only JSON file cache (keyed by `(mtime, size, ino)` with 512 KB cap)
-//! and pure `/proc`, `/sys`, `/etc`, and `statvfs` readers (zero shell forks).
+//! Strictly read-only JSON file cache (keyed by `(mtime, size, ino)` with 128 KB cap),
+//! zero-DOM streaming typed loaders + tiny `SummaryCache`, and pure `/proc`, `/sys`, `/etc`,
+//! and `statvfs` readers (zero shell forks).
 
-use serde::Serialize;
+use serde::de::{self, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{BufReader, Read};
+use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Maximum JSON file size eligible for in-memory caching (matches `json.lua`'s 512 KB cap).
-pub const MAX_CACHE_BYTES: u64 = 512 * 1024;
-/// Maximum number of cached JSON documents (bounded LRU, matches `json.lua`).
-pub const MAX_CACHE_ENTRIES: usize = 64;
+/// Maximum JSON file size eligible for in-memory DOM caching (128 KiB to keep VmRSS tiny).
+pub const MAX_CACHE_BYTES: u64 = 128 * 1024;
+/// Maximum number of cached JSON DOM documents (bounded 16-entry LRU).
+pub const MAX_CACHE_ENTRIES: usize = 16;
 /// Safety cap for uncached JSON reads so corrupt/huge files cannot OOM a 2 GB router.
 pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+/// Buffer size for streaming typed JSON reads (never loads multi-MB files into a single `String`).
+const STREAM_BUF_BYTES: usize = 16 * 1024;
+/// Cap on non-feed recent entries retained inside `BlockedIpsSummary` (for `ingressradar`).
+const MAX_RECENT_NON_FEED: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StatKey {
@@ -26,6 +35,35 @@ struct StatKey {
     mtime_nsec: i64,
     size: u64,
     ino: u64,
+}
+
+fn stat_key(path: &Path) -> Option<StatKey> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size = meta.size();
+    if size > MAX_READ_BYTES {
+        return None;
+    }
+    Some(StatKey {
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        size,
+        ino: meta.ino(),
+    })
+}
+
+/// Stream-parse a JSON file directly into a typed struct `T` via a 16 KiB `BufReader`.
+/// Never allocates a full-file `String` buffer and never builds a `serde_json::Value` DOM.
+pub fn read_json_typed<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_READ_BYTES {
+        return None;
+    }
+    let reader = BufReader::with_capacity(STREAM_BUF_BYTES, file);
+    serde_json::from_reader(reader).ok()
 }
 
 #[derive(Debug)]
@@ -41,7 +79,7 @@ struct CacheInner {
     seq: u64,
 }
 
-/// Read-only stat-keyed JSON file cache with a 512 KB per-file cap and 64-entry LRU.
+/// Read-only stat-keyed JSON file cache with a 128 KB per-file cap and 16-entry LRU.
 #[derive(Debug, Clone)]
 pub struct JsonFileCache {
     inner: Arc<Mutex<CacheInner>>,
@@ -64,40 +102,20 @@ impl JsonFileCache {
     }
 
     /// Load and parse a JSON file using `(mtime, size, ino)` validation.
-    /// Files larger than `MAX_CACHE_BYTES` bypass the cache so multi-MB files are never pinned.
+    /// Files larger than `MAX_CACHE_BYTES` bypass the cache so large files are never pinned.
     pub fn load(&self, path: &Path) -> Option<Arc<Value>> {
-        let meta = match fs::metadata(path) {
-            Ok(m) if m.is_file() => m,
-            _ => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.map.remove(path);
-                }
-                return None;
-            }
-        };
-
-        let size = meta.size();
-        if size > MAX_READ_BYTES {
+        let Some(key) = stat_key(path) else {
             if let Ok(mut g) = self.inner.lock() {
                 g.map.remove(path);
             }
             return None;
-        }
-
-        let key = StatKey {
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            size,
-            ino: meta.ino(),
         };
 
-        if size > MAX_CACHE_BYTES {
+        if key.size > MAX_CACHE_BYTES {
             if let Ok(mut g) = self.inner.lock() {
                 g.map.remove(path);
             }
-            let raw = read_string_bounded(path, MAX_READ_BYTES as usize)?;
-            let parsed: Value = serde_json::from_str(&raw).ok()?;
-            return Some(Arc::new(parsed));
+            return read_json_typed::<Value>(path).map(Arc::new);
         }
 
         if let Ok(mut g) = self.inner.lock() {
@@ -158,6 +176,842 @@ impl JsonFileCache {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+// ---------- Lenient Zero-DOM Serde Helpers ----------
+
+macro_rules! ignore_json_null_some {
+    ($de:lifetime, $default:expr) => {
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_some<D: Deserializer<$de>>(self, de: D) -> Result<Self::Value, D::Error> {
+            de.deserialize_any(self)
+        }
+    };
+}
+
+macro_rules! ignore_json_scalars {
+    ($de:lifetime, $default:expr) => {
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok($default)
+        }
+        ignore_json_null_some!($de, $default);
+    };
+}
+
+macro_rules! ignore_json_seq {
+    ($de:lifetime, $default:expr) => {
+        fn visit_seq<A: SeqAccess<$de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok($default)
+        }
+    };
+}
+
+macro_rules! ignore_json_map {
+    ($de:lifetime, $default:expr) => {
+        fn visit_map<A: MapAccess<$de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok($default)
+        }
+    };
+}
+
+/// Wrapper that deserializes a JSON object into `Some(T)` and skips any non-object value
+/// (`null`, bool, number, string, array) with zero heap allocation into `None`.
+#[derive(Debug)]
+pub struct MaybeObj<T>(pub Option<T>);
+
+impl<T> Default for MaybeObj<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+struct MaybeObjVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for MaybeObjVisitor<T> {
+    type Value = MaybeObj<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object or ignored non-object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        let val = T::deserialize(de::value::MapAccessDeserializer::new(map))?;
+        Ok(MaybeObj(Some(val)))
+    }
+
+    ignore_json_seq!('de, MaybeObj(None));
+    ignore_json_scalars!('de, MaybeObj(None));
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MaybeObj<T> {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de.deserialize_any(MaybeObjVisitor(PhantomData))
+    }
+}
+
+struct LenientOptU64Visitor;
+
+impl<'de> Visitor<'de> for LenientOptU64Visitor {
+    type Value = Option<u64>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a lenient optional u64")
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok((v >= 0).then_some(v as u64))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok((v.is_finite() && v >= 0.0).then_some(v as u64))
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(v.trim().parse::<u64>().ok())
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    ignore_json_null_some!('de, None);
+    ignore_json_seq!('de, None);
+    ignore_json_map!('de, None);
+}
+
+pub fn de_opt_u64_lenient<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
+    de.deserialize_any(LenientOptU64Visitor)
+}
+
+pub fn de_u64_lenient<'de, D: Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
+    Ok(de_opt_u64_lenient(de)?.unwrap_or(0))
+}
+
+pub fn de_u16_lenient<'de, D: Deserializer<'de>>(de: D) -> Result<u16, D::Error> {
+    Ok(de_opt_u64_lenient(de)?
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(0))
+}
+
+struct LenientOptF64Visitor;
+
+impl<'de> Visitor<'de> for LenientOptF64Visitor {
+    type Value = Option<f64>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an optional f64")
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Some(v as f64))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Some(v as f64))
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    ignore_json_null_some!('de, None);
+    ignore_json_seq!('de, None);
+    ignore_json_map!('de, None);
+}
+
+pub fn de_opt_f64<'de, D: Deserializer<'de>>(de: D) -> Result<Option<f64>, D::Error> {
+    de.deserialize_any(LenientOptF64Visitor)
+}
+
+struct LenientOptNumberVisitor;
+
+impl<'de> Visitor<'de> for LenientOptNumberVisitor {
+    type Value = Option<serde_json::Number>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an optional JSON number")
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Some(serde_json::Number::from(v)))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Some(serde_json::Number::from(v)))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(v))
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    ignore_json_null_some!('de, None);
+    ignore_json_seq!('de, None);
+    ignore_json_map!('de, None);
+}
+
+pub fn de_opt_number<'de, D: Deserializer<'de>>(
+    de: D,
+) -> Result<Option<serde_json::Number>, D::Error> {
+    de.deserialize_any(LenientOptNumberVisitor)
+}
+
+struct LenientOptStringVisitor;
+
+impl<'de> Visitor<'de> for LenientOptStringVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an optional string")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Some(v.to_owned()))
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    ignore_json_null_some!('de, None);
+    ignore_json_seq!('de, None);
+    ignore_json_map!('de, None);
+}
+
+pub fn de_opt_string<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    de.deserialize_any(LenientOptStringVisitor)
+}
+
+pub fn de_string_or_default<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    Ok(de_opt_string(de)?.unwrap_or_default())
+}
+
+struct LenientOptBoolVisitor;
+
+impl<'de> Visitor<'de> for LenientOptBoolVisitor {
+    type Value = Option<bool>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an optional bool")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    ignore_json_null_some!('de, None);
+    ignore_json_seq!('de, None);
+    ignore_json_map!('de, None);
+}
+
+pub fn de_opt_bool<'de, D: Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
+    de.deserialize_any(LenientOptBoolVisitor)
+}
+
+pub fn de_bool_or_false<'de, D: Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    Ok(de_opt_bool(de)?.unwrap_or(false))
+}
+
+struct LenientOptIdVisitor;
+
+impl<'de> Visitor<'de> for LenientOptIdVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string or numeric identifier")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok((!v.is_empty()).then(|| v.to_owned()))
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok((!v.is_empty()).then_some(v))
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Some(v.to_string()))
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Some(v.to_string()))
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(v.is_finite().then(|| v.to_string()))
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    ignore_json_null_some!('de, None);
+    ignore_json_seq!('de, None);
+    ignore_json_map!('de, None);
+}
+
+pub fn de_opt_id<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    de.deserialize_any(LenientOptIdVisitor)
+}
+
+pub fn de_id_or_empty<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    Ok(de_opt_id(de)?.unwrap_or_default())
+}
+
+struct VecOrEmptyVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for VecOrEmptyVisitor<T> {
+    type Value = Vec<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON array or empty fallback")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element()? {
+            out.push(elem);
+        }
+        Ok(out)
+    }
+
+    ignore_json_map!('de, Vec::new());
+    ignore_json_scalars!('de, Vec::new());
+}
+
+pub fn de_vec_or_empty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Vec<T>, D::Error> {
+    de.deserialize_any(VecOrEmptyVisitor(PhantomData))
+}
+
+struct LenientIdElem(String);
+impl<'de> Deserialize<'de> for LenientIdElem {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de_id_or_empty(de).map(Self)
+    }
+}
+
+struct IdVecVisitor;
+
+impl<'de> Visitor<'de> for IdVecVisitor {
+    type Value = Vec<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array of string or numeric ids")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element::<LenientIdElem>()? {
+            out.push(elem.0);
+        }
+        Ok(out)
+    }
+
+    ignore_json_map!('de, Vec::new());
+    ignore_json_scalars!('de, Vec::new());
+}
+
+pub fn de_id_vec_or_empty<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+    de.deserialize_any(IdVecVisitor)
+}
+
+struct LenientStrElem(String);
+impl<'de> Deserialize<'de> for LenientStrElem {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de_string_or_default(de).map(Self)
+    }
+}
+
+struct StrVecVisitor;
+
+impl<'de> Visitor<'de> for StrVecVisitor {
+    type Value = Vec<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array of strings")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element::<LenientStrElem>()? {
+            out.push(elem.0);
+        }
+        Ok(out)
+    }
+
+    ignore_json_map!('de, Vec::new());
+    ignore_json_scalars!('de, Vec::new());
+}
+
+pub fn de_str_vec_or_empty<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+    de.deserialize_any(StrVecVisitor)
+}
+
+struct OptMapVisitor<V>(PhantomData<V>);
+
+impl<'de, V: Deserialize<'de>> Visitor<'de> for OptMapVisitor<V> {
+    type Value = Option<HashMap<String, V>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = HashMap::new();
+        while let Some((k, v)) = map.next_entry::<String, V>()? {
+            out.insert(k, v);
+        }
+        Ok(Some(out))
+    }
+
+    ignore_json_seq!('de, None);
+    ignore_json_scalars!('de, None);
+}
+
+pub fn de_opt_map<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    de: D,
+) -> Result<Option<HashMap<String, V>>, D::Error> {
+    de.deserialize_any(OptMapVisitor(PhantomData))
+}
+
+pub fn de_map_or_empty<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    de: D,
+) -> Result<HashMap<String, V>, D::Error> {
+    Ok(de_opt_map(de)?.unwrap_or_default())
+}
+
+struct LenientU64Elem(u64);
+impl<'de> Deserialize<'de> for LenientU64Elem {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de_u64_lenient(de).map(Self)
+    }
+}
+
+struct U64MapVisitor;
+
+impl<'de> Visitor<'de> for U64MapVisitor {
+    type Value = HashMap<String, u64>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a map of string to lenient u64")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = HashMap::new();
+        while let Some((k, v)) = map.next_entry::<String, LenientU64Elem>()? {
+            out.insert(k, v.0);
+        }
+        Ok(out)
+    }
+
+    ignore_json_seq!('de, HashMap::new());
+    ignore_json_scalars!('de, HashMap::new());
+}
+
+pub fn de_u64_map_or_empty<'de, D: Deserializer<'de>>(
+    de: D,
+) -> Result<HashMap<String, u64>, D::Error> {
+    de.deserialize_any(U64MapVisitor)
+}
+
+struct LenientBoolElem(bool);
+impl<'de> Deserialize<'de> for LenientBoolElem {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de_bool_or_false(de).map(Self)
+    }
+}
+
+struct BoolMapVisitor;
+
+impl<'de> Visitor<'de> for BoolMapVisitor {
+    type Value = HashMap<String, bool>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a map of string to bool")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = HashMap::new();
+        while let Some((k, v)) = map.next_entry::<String, LenientBoolElem>()? {
+            out.insert(k, v.0);
+        }
+        Ok(out)
+    }
+
+    ignore_json_seq!('de, HashMap::new());
+    ignore_json_scalars!('de, HashMap::new());
+}
+
+pub fn de_bool_map_or_empty<'de, D: Deserializer<'de>>(
+    de: D,
+) -> Result<HashMap<String, bool>, D::Error> {
+    de.deserialize_any(BoolMapVisitor)
+}
+
+struct Maybe4Way(Option<[u64; 4]>);
+
+struct Maybe4WayVisitor;
+
+impl<'de> Visitor<'de> for Maybe4WayVisitor {
+    type Value = Maybe4Way;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a 4-element u64 array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut arr = [0u64; 4];
+        let mut i = 0usize;
+        while let Some(v) = seq.next_element::<LenientU64Elem>()? {
+            if i < 4 {
+                arr[i] = v.0;
+            }
+            i += 1;
+        }
+        Ok(Maybe4Way(Some(arr)))
+    }
+
+    ignore_json_map!('de, Maybe4Way(None));
+    ignore_json_scalars!('de, Maybe4Way(None));
+}
+
+impl<'de> Deserialize<'de> for Maybe4Way {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de.deserialize_any(Maybe4WayVisitor)
+    }
+}
+
+struct Dev4WayMapVisitor;
+
+impl<'de> Visitor<'de> for Dev4WayMapVisitor {
+    type Value = HashMap<String, [u64; 4]>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a map of ip to 4-way byte array")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = HashMap::new();
+        while let Some((k, v)) = map.next_entry::<String, Maybe4Way>()? {
+            if let Some(arr) = v.0 {
+                out.insert(k, arr);
+            }
+        }
+        Ok(out)
+    }
+
+    ignore_json_seq!('de, HashMap::new());
+    ignore_json_scalars!('de, HashMap::new());
+}
+
+pub fn de_dev_4way_map<'de, D: Deserializer<'de>>(
+    de: D,
+) -> Result<HashMap<String, [u64; 4]>, D::Error> {
+    de.deserialize_any(Dev4WayMapVisitor)
+}
+
+// ---------- Typed Summary Cache (Zero Multi-MB DOMs) ----------
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FeedId {
+    Str(String),
+    Num(i64),
+    Unum(u64),
+    Other(IgnoredAny),
+}
+
+impl FeedId {
+    fn into_non_empty_string(self) -> Option<String> {
+        match self {
+            Self::Str(s) if !s.is_empty() => Some(s),
+            Self::Str(_) | Self::Other(_) => None,
+            Self::Num(n) => Some(n.to_string()),
+            Self::Unum(n) => Some(n.to_string()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AppFeedSlim {
+    #[serde(default)]
+    feed: Option<FeedId>,
+}
+
+/// Tiny extracted summary of `/etc/zora/apps.json` (1.9 MB on disk -> ~200 B in RAM).
+#[derive(Debug, Clone, Default)]
+pub struct AppsFeedSummary {
+    pub total_apps: usize,
+    pub feed_counts: HashMap<String, u64>,
+}
+
+struct AppsSeqVisitor;
+
+impl<'de> Visitor<'de> for AppsSeqVisitor {
+    type Value = AppsFeedSummary;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an apps array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut summary = AppsFeedSummary::default();
+        while let Some(item) = seq.next_element::<MaybeObj<AppFeedSlim>>()? {
+            summary.total_apps += 1;
+            if let Some(fid) = item
+                .0
+                .and_then(|app| app.feed)
+                .and_then(FeedId::into_non_empty_string)
+            {
+                *summary.feed_counts.entry(fid).or_insert(0) += 1;
+            }
+        }
+        Ok(summary)
+    }
+
+    ignore_json_map!('de, AppsFeedSummary::default());
+    ignore_json_scalars!('de, AppsFeedSummary::default());
+}
+
+fn de_apps_seq<'de, D: Deserializer<'de>>(de: D) -> Result<AppsFeedSummary, D::Error> {
+    de.deserialize_any(AppsSeqVisitor)
+}
+
+#[derive(Default, Deserialize)]
+struct AppsFileSlim {
+    #[serde(default, deserialize_with = "de_apps_seq")]
+    apps: AppsFeedSummary,
+}
+
+/// Lean non-feed blocked IP record retained for `ingressradar` (capped at 50 most recent).
+#[derive(Debug, Clone)]
+pub struct BlockedIpSlim {
+    pub ip: String,
+    pub note: String,
+    pub source: String,
+    pub ts: u64,
+    pub expires: Option<u64>,
+}
+
+/// Tiny extracted summary of `/etc/zora/blocked_ips.json` (~500 KB on disk -> few KB in RAM).
+#[derive(Debug, Clone, Default)]
+pub struct BlockedIpsSummary {
+    pub total: usize,
+    pub v4: usize,
+    pub v6: usize,
+    pub auto_total: usize,
+    pub auto_timestamps: Vec<u64>,
+    pub feed_counts: HashMap<String, u64>,
+    pub recent_non_feed: Vec<BlockedIpSlim>,
+}
+
+#[derive(Deserialize)]
+struct BlockedIpMetaSlim {
+    #[serde(default, deserialize_with = "de_opt_id")]
+    feed: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    source: Option<String>,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    since: u64,
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    note: String,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    expires: Option<u64>,
+}
+
+struct BlockedIpsSummaryVisitor;
+
+impl<'de> Visitor<'de> for BlockedIpsSummaryVisitor {
+    type Value = BlockedIpsSummary;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a blocked_ips JSON map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = BlockedIpsSummary::default();
+        while let Some((ip, maybe_meta)) = map.next_entry::<String, MaybeObj<BlockedIpMetaSlim>>()?
+        {
+            out.total += 1;
+            if ip.contains(':') {
+                out.v6 += 1;
+            } else {
+                out.v4 += 1;
+            }
+            let Some(meta) = maybe_meta.0 else {
+                continue;
+            };
+            if let Some(fid) = meta.feed {
+                *out.feed_counts.entry(fid).or_insert(0) += 1;
+            }
+            let src = meta.source.as_deref().unwrap_or("manual");
+            if src == "auto" {
+                out.auto_total += 1;
+                out.auto_timestamps.push(meta.since);
+            }
+            if src != "feed" {
+                out.recent_non_feed.push(BlockedIpSlim {
+                    ip,
+                    note: meta.note,
+                    source: src.to_string(),
+                    ts: meta.since,
+                    expires: meta.expires,
+                });
+                if out.recent_non_feed.len() >= 128 {
+                    out.recent_non_feed.sort_by_key(|b| Reverse(b.ts));
+                    out.recent_non_feed.truncate(MAX_RECENT_NON_FEED);
+                }
+            }
+        }
+        out.recent_non_feed.sort_by_key(|b| Reverse(b.ts));
+        out.recent_non_feed.truncate(MAX_RECENT_NON_FEED);
+        Ok(out)
+    }
+
+    ignore_json_seq!('de, BlockedIpsSummary::default());
+    ignore_json_scalars!('de, BlockedIpsSummary::default());
+}
+
+impl<'de> Deserialize<'de> for BlockedIpsSummary {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de.deserialize_any(BlockedIpsSummaryVisitor)
+    }
+}
+
+#[derive(Debug)]
+struct SummaryEntry<T> {
+    path: PathBuf,
+    key: StatKey,
+    val: Arc<T>,
+}
+
+#[derive(Debug, Default)]
+struct SummaryCacheInner {
+    apps: Option<SummaryEntry<AppsFeedSummary>>,
+    blocked_ips: Option<SummaryEntry<BlockedIpsSummary>>,
+}
+
+/// Stat-keyed cache holding ONLY tiny extracted summaries for large multi-hundred-KB/MB files
+/// (`apps.json`, `blocked_ips.json`), never retaining full `serde_json::Value` DOMs.
+#[derive(Debug, Clone, Default)]
+pub struct SummaryCache {
+    inner: Arc<Mutex<SummaryCacheInner>>,
+}
+
+impl SummaryCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return cached or freshly streamed `AppsFeedSummary` for `/etc/zora/apps.json`.
+    pub fn apps_feed_summary(&self, path: &Path) -> Arc<AppsFeedSummary> {
+        let Some(key) = stat_key(path) else {
+            if let Ok(mut g) = self.inner.lock() {
+                if matches!(g.apps.as_ref(), Some(e) if e.path.as_path() == path) {
+                    g.apps = None;
+                }
+            }
+            return Arc::new(AppsFeedSummary::default());
+        };
+
+        let cached = self.inner.lock().ok().and_then(|g| {
+            g.apps
+                .as_ref()
+                .filter(|e| e.path.as_path() == path && e.key == key)
+                .map(|e| Arc::clone(&e.val))
+        });
+        if let Some(val) = cached {
+            return val;
+        }
+
+        let Some(parsed) = read_json_typed::<AppsFileSlim>(path) else {
+            return Arc::new(AppsFeedSummary::default());
+        };
+        let arc = Arc::new(parsed.apps);
+        if let Ok(mut g) = self.inner.lock() {
+            g.apps = Some(SummaryEntry {
+                path: path.to_path_buf(),
+                key,
+                val: Arc::clone(&arc),
+            });
+        }
+        arc
+    }
+
+    /// Return cached or freshly streamed `BlockedIpsSummary` for `/etc/zora/blocked_ips.json`.
+    pub fn blocked_ips_summary(&self, path: &Path) -> Arc<BlockedIpsSummary> {
+        let Some(key) = stat_key(path) else {
+            if let Ok(mut g) = self.inner.lock() {
+                if matches!(g.blocked_ips.as_ref(), Some(e) if e.path.as_path() == path) {
+                    g.blocked_ips = None;
+                }
+            }
+            return Arc::new(BlockedIpsSummary::default());
+        };
+
+        let cached = self.inner.lock().ok().and_then(|g| {
+            g.blocked_ips
+                .as_ref()
+                .filter(|e| e.path.as_path() == path && e.key == key)
+                .map(|e| Arc::clone(&e.val))
+        });
+        if let Some(val) = cached {
+            return val;
+        }
+
+        let Some(parsed) = read_json_typed::<BlockedIpsSummary>(path) else {
+            return Arc::new(BlockedIpsSummary::default());
+        };
+        let arc = Arc::new(parsed);
+        if let Ok(mut g) = self.inner.lock() {
+            g.blocked_ips = Some(SummaryEntry {
+                path: path.to_path_buf(),
+                key,
+                val: Arc::clone(&arc),
+            });
+        }
+        arc
     }
 }
 

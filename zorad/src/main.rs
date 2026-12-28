@@ -20,6 +20,7 @@ const DEFAULT_UBUS_OBJECT: &str = "zora.v4";
 const DEFAULT_STATE_DIR: &str = "/etc/zora";
 const DEFAULT_TMP_DIR: &str = "/tmp";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const TOKIO_WORKER_THREADS: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ServeOptions {
@@ -685,6 +686,14 @@ async fn run_serve(opts: ServeOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn build_serve_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    // Cap worker threads to keep RSS and thread-stack footprint small on 2 GB OpenWrt routers.
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(TOKIO_WORKER_THREADS)
+        .enable_all()
+        .build()
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match parse_args(&args) {
@@ -713,10 +722,7 @@ fn main() -> ExitCode {
             }
         },
         Command::Serve(opts) => {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
+            let rt = match build_serve_runtime() {
                 Ok(rt) => rt,
                 Err(e) => {
                     eprintln!("error: failed to build tokio runtime: {e}");
@@ -882,5 +888,11 @@ mod tests {
         .is_err());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn serve_runtime_caps_worker_threads() {
+        let rt = build_serve_runtime().expect("build serve runtime");
+        assert_eq!(rt.metrics().num_workers(), TOKIO_WORKER_THREADS);
     }
 }
