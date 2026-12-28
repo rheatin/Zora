@@ -856,8 +856,48 @@ pub struct BlockedIpsSummary {
     pub v6: usize,
     pub auto_total: usize,
     pub auto_timestamps: Vec<u64>,
+    /// `(since, positive expires)` pairs for `source == "auto"` entries so `ingressradar` skips expired bans.
+    pub auto_since_expires: Vec<(u64, Option<u64>)>,
+    /// Non-expiring (`expires` is `None` or `0`) `source == "feed"` entries.
+    pub feed_permanent: usize,
+    /// Positive `expires` timestamps for `source == "feed"` entries (evaluated against `now_ts`).
+    pub feed_expiring: Vec<u64>,
+    /// Non-expiring (`expires` is `None` or `0`) non-feed object entries.
+    pub non_feed_permanent: usize,
+    /// Positive `expires` timestamps for non-feed object entries (evaluated against `now_ts`).
+    pub non_feed_expiring: Vec<u64>,
     pub feed_counts: HashMap<String, u64>,
     pub recent_non_feed: Vec<BlockedIpSlim>,
+}
+
+impl BlockedIpsSummary {
+    /// Count active (non-expired) `source == "feed"` entries at `now_ts`.
+    pub fn active_feed_rules(&self, now_ts: u64) -> usize {
+        self.feed_permanent
+            + self
+                .feed_expiring
+                .iter()
+                .filter(|&&exp| exp > now_ts)
+                .count()
+    }
+
+    /// Count active (non-expired) non-feed entries at `now_ts`.
+    pub fn active_non_feed_blocks(&self, now_ts: u64) -> usize {
+        self.non_feed_permanent
+            + self
+                .non_feed_expiring
+                .iter()
+                .filter(|&&exp| exp > now_ts)
+                .count()
+    }
+
+    /// Count active (non-expired) `source == "auto"` entries with `since >= cutoff` at `now_ts`.
+    pub fn active_auto_since(&self, now_ts: u64, cutoff: u64) -> usize {
+        self.auto_since_expires
+            .iter()
+            .filter(|&&(ts, exp)| ts >= cutoff && !matches!(exp, Some(e) if e <= now_ts))
+            .count()
+    }
 }
 
 #[derive(Deserialize)]
@@ -900,11 +940,24 @@ impl<'de> Visitor<'de> for BlockedIpsSummaryVisitor {
                 *out.feed_counts.entry(fid).or_insert(0) += 1;
             }
             let src = meta.source.as_deref().unwrap_or("manual");
+            let pos_exp = meta.expires.filter(|&e| e > 0);
             if src == "auto" {
                 out.auto_total += 1;
                 out.auto_timestamps.push(meta.since);
+                out.auto_since_expires.push((meta.since, pos_exp));
             }
-            if src != "feed" {
+            if src == "feed" {
+                if let Some(exp) = pos_exp {
+                    out.feed_expiring.push(exp);
+                } else {
+                    out.feed_permanent += 1;
+                }
+            } else {
+                if let Some(exp) = pos_exp {
+                    out.non_feed_expiring.push(exp);
+                } else {
+                    out.non_feed_permanent += 1;
+                }
                 out.recent_non_feed.push(BlockedIpSlim {
                     ip,
                     note: meta.note,

@@ -51,9 +51,10 @@ const FEATURE_KEYS: [&str; 8] = [
     "wg",
 ];
 
-const PREF_KEYS: [&str; 8] = [
+const PREF_KEYS: [&str; 9] = [
     "bento",
     "poll_sec",
+    "slow_poll_sec",
     "sort",
     "trend_mode",
     "theme_mode",
@@ -760,6 +761,16 @@ impl ZoraDispatcher {
                         return err_resp("invalid poll_sec");
                     };
                     clean.insert(k, json!(n.floor() as u64));
+                }
+                "slow_poll_sec" => {
+                    let parsed = parse_finite_f64(&v).and_then(|f| {
+                        let u = f as u64;
+                        ((u as f64) == f && matches!(u, 10 | 15 | 30)).then_some(u)
+                    });
+                    let Some(n) = parsed else {
+                        return err_resp("invalid slow_poll_sec");
+                    };
+                    clean.insert(k, json!(n));
                 }
                 "bento" => {
                     let valid = match &v {
@@ -2502,6 +2513,26 @@ mod tests {
         let got = disp.rpc_prefsget();
         assert_eq!(got["prefs"]["theme_mode"], "dark");
         assert!(got["prefs"]["updated_at"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[tokio::test]
+    async fn test_prefsset_slow_poll_sec_validation() {
+        let td = TestDir::new("prefs-slow-poll");
+        let disp = build_dispatcher(&td, false).await;
+
+        for valid in [10u64, 15, 30] {
+            let res = disp.rpc_prefsset(&json!({"payload": {"slow_poll_sec": valid}}));
+            assert_eq!(res["success"], true);
+            assert_eq!(res["prefs"]["slow_poll_sec"], valid);
+            let got = disp.rpc_prefsget();
+            assert_eq!(got["prefs"]["slow_poll_sec"], valid);
+        }
+
+        for bad in [json!(5), json!(20), json!("abc"), json!(10.5)] {
+            let res = disp.rpc_prefsset(&json!({"payload": {"slow_poll_sec": bad}}));
+            assert_eq!(res["success"], false);
+            assert_eq!(res["error"], "invalid slow_poll_sec");
+        }
     }
 
     #[tokio::test]

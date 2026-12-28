@@ -4094,14 +4094,13 @@ impl ZoraDispatcher {
         let ips_summary = self
             .summaries
             .blocked_ips_summary(&self.state_path("blocked_ips.json"));
-        let auto_24h = ips_summary
-            .auto_timestamps
-            .iter()
-            .filter(|&&ts| ts >= cutoff)
-            .count();
+        let auto_24h = ips_summary.active_auto_since(now, cutoff);
+        let active_blocks = ips_summary.active_non_feed_blocks(now);
+        let feed_rules = ips_summary.active_feed_rules(now);
         let block_arr: Vec<Value> = ips_summary
             .recent_non_feed
             .iter()
+            .filter(|b| !matches!(b.expires, Some(exp) if exp > 0 && exp <= now))
             .map(|b| {
                 let cc = self.geoip.fields(&b.ip).map(|f| f.cc).unwrap_or_default();
                 json!({
@@ -4131,6 +4130,8 @@ impl ZoraDispatcher {
             "countries": countries,
             "recent_blocks": block_arr,
             "pending": pending,
+            "active_blocks": active_blocks,
+            "feed_rules": feed_rules,
             "fail_24h": fail_24h,
             "auto_24h": auto_24h,
             "realip_ok": patched || !has_proxy,
@@ -5508,6 +5509,9 @@ mod tests {
         assert_eq!(b1.recent_non_feed[0].expires, Some(1700099999));
         assert_eq!(b1.recent_non_feed[1].ip, "203.0.113.59");
         assert!(b1.recent_non_feed.iter().all(|e| e.source != "feed"));
+        assert_eq!(b1.active_feed_rules(1700050000), 101);
+        assert_eq!(b1.active_non_feed_blocks(1700050000), 61);
+        assert_eq!(b1.active_non_feed_blocks(1700099999), 60);
 
         // Cache hit on unchanged StatKey
         let b2 = summaries.blocked_ips_summary(&path);

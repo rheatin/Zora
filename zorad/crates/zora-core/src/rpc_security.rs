@@ -2304,6 +2304,48 @@ mod tests {
         assert_eq!(res["success"], true);
         assert_eq!(res["running"], true);
         assert_eq!(res["fail_24h"], 1);
+        assert_eq!(res["active_blocks"], 0);
+        assert_eq!(res["feed_rules"], 0);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_ingressradar_active_blocks_feed_rules_and_expiry() {
+        let dir = TestDir::new("ingressradar-counts");
+        let state = dir.path().join("state");
+        let tmp = dir.path().join("tmp");
+        let disp = build_test_dispatcher(&state, &tmp).await;
+
+        let now = now_unix_secs();
+        let blocked = json!({
+            "198.51.100.1": { "source": "feed", "feed": 1, "since": now - 120 },
+            "198.51.100.2": { "source": "feed", "feed": 1, "since": now - 100, "expires": 0 },
+            "198.51.100.3": { "source": "feed", "feed": 1, "since": now - 90, "expires": now + 3600 },
+            "198.51.100.4": { "source": "feed", "feed": 1, "since": now - 80, "expires": now - 5 },
+            "203.0.113.1": { "source": "manual", "note": "perm", "since": now - 70 },
+            "203.0.113.2": { "note": "implicit-manual", "since": now - 60, "expires": 0 },
+            "203.0.113.3": { "source": "auto", "note": "active-auto", "since": now - 50, "expires": now + 3600 },
+            "203.0.113.4": { "source": "manual", "note": "expired-manual", "since": now - 40, "expires": now - 1 },
+            "203.0.113.5": { "source": "auto", "note": "expired-auto", "since": now - 30, "expires": now },
+        });
+        fs::write(
+            state.join("blocked_ips.json"),
+            serde_json::to_string(&blocked).unwrap(),
+        )
+        .unwrap();
+
+        let res = disp.rpc_ingressradar();
+        assert_eq!(res["success"], true);
+        assert_eq!(res["feed_rules"], 3);
+        assert_eq!(res["active_blocks"], 3);
+        assert_eq!(res["auto_24h"], 1);
+
+        let recent = res["recent_blocks"].as_array().unwrap();
+        assert_eq!(recent.len(), 3);
+        let ips: Vec<&str> = recent
+            .iter()
+            .filter_map(|e| e["ip"].as_str())
+            .collect();
+        assert_eq!(ips, vec!["203.0.113.3", "203.0.113.2", "203.0.113.1"]);
     }
 
     #[tokio::test]
