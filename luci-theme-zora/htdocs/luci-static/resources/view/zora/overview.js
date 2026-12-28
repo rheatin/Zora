@@ -4895,10 +4895,10 @@ return view.extend({
 		var badgeHtml = '';
 		if (data.loading) badgeHtml = '<span class="badge-pill zora-ts-badge is-loading">' + esc(Ltxt('查询中…', 'Querying…')) + '</span>';
 		else if (!data.error) badgeHtml = '<span class="badge-pill zora-ts-badge ' + (isSnap ? 'is-snapshot' : 'is-history') + '">' + esc(isSnap ? Ltxt('精确 2s 快照', 'Exact 2s Snapshot') : Ltxt('历史日志窗口', 'Historical Window')) + '</span>';
-		var subParts = [Ltxt('窗口 ±' + winSec + 's', 'Window ±' + winSec + 's')];
-		if (isSnap && res.frame_ts != null) subParts.push(Ltxt('快照帧 ', 'Frame ') + fmtSliceTs(res.frame_ts));
+		var subParts = [Ltxt('约前后 ' + winSec + ' 秒', 'Around ±' + winSec + 's')];
+		if (isSnap && res.frame_ts != null) subParts.push(Ltxt('采样时刻 ', 'Sampled at ') + fmtSliceTs(res.frame_ts));
 		var header = '<div class="zora-ts-head"><div class="zora-ts-head-info"><div class="zora-ts-kicker">' + esc(Ltxt('时刻透视', 'Time Slice')) + '</div><div class="zora-ts-title-row"><div class="zora-ts-title mono tabular">' + esc(fmtSliceTs(ts)) + '</div>' + badgeHtml + '</div><div class="zora-ts-sub">' + esc(subParts.join(' · ')) + '</div></div><div class="zora-ts-actions">' +
-			hBtn('btn-ghost is-xs', esc(Ltxt('Flows 日志', 'Flow Logs')), { 'data-ts-open-logs': 'flows' }) +
+			hBtn('btn-ghost is-xs', esc(Ltxt('连接日志', 'Flow Logs')), { 'data-ts-open-logs': 'flows' }) +
 			hBtn('btn-ghost is-xs', esc(Ltxt('DNS 日志', 'DNS Logs')), { 'data-ts-open-logs': 'dns' }) +
 			hBtn('btn-ghost is-sm', esc(T('common.close')), { id: 'zora-ts-close' }) +
 			'</div></div>';
@@ -4940,9 +4940,13 @@ return view.extend({
 		var dnsHtml = dns.length ? '<div class="zora-ts-list">' + dns.map(function(d) {
 			var status = String(d.status || '').toLowerCase();
 			var stCls = (status === 'blocked' || status === 'error') ? 'is-danger' : (status === 'nxdomain' ? 'is-warn' : 'is-ok');
+			var statusLabel = status === 'blocked' ? Ltxt('已拦截', 'Blocked')
+				: (status === 'nxdomain' ? Ltxt('域名不存在', 'NXDOMAIN')
+				: (status === 'ok' ? Ltxt('正常', 'OK')
+				: (String(d.status || '').trim() || '-')));
 			var client = zrpc.stripEmoji(d.client_name) || d.client_ip || '';
 			var meta = [d.qtype || '', client, d.ts ? fmtTime(d.ts) : ''].filter(Boolean).join(' · ');
-			return '<div class="zora-ts-row"><div class="zora-ts-row-main"><div class="zora-ts-line"><span class="zora-ts-name mono">' + esc(d.domain || '-') + '</span><span class="badge-pill ' + stCls + '">' + esc(status || '-') + '</span></div><span class="zora-ts-meta mono">' + esc(meta) + '</span></div></div>';
+			return '<div class="zora-ts-row"><div class="zora-ts-row-main"><div class="zora-ts-line"><span class="zora-ts-name mono">' + esc(d.domain || '-') + '</span><span class="badge-pill ' + stCls + '">' + esc(statusLabel) + '</span></div><span class="zora-ts-meta mono">' + esc(meta) + '</span></div></div>';
 		}).join('') + '</div>' : emptyHtml(Ltxt('该窗口无 DNS 查询记录', 'No DNS queries in this window'));
 		box.innerHTML = header + note +
 			'<section class="zora-ts-section" data-ts-section="clients">' + secHead(Ltxt('活跃终端', 'Active Clients'), clients.length) + clientsHtml + '</section>' +

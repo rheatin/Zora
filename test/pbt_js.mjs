@@ -2102,15 +2102,23 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(rpcSrc.includes("callSnapshotSlice: ['snapshotslice', 'ts,window_sec']"), 'callSnapshotSlice RPC def missing');
 	assert.equal(typeof zrpc.callSnapshotSlice, 'function', 'zrpc.callSnapshotSlice must be exposed');
 	assert.ok(zrpc.callSnapshotSlice._spec && zrpc.callSnapshotSlice._spec.method === 'snapshotslice' && zrpc.callSnapshotSlice._spec.params.join(',') === 'ts,window_sec', 'callSnapshotSlice spec must declare ts,window_sec');
-	// Real-Time chart: short click (not drag-brush) dispatches live event.
+	// Real-Time chart: desktop fine short click dispatches live event; touch tap does not hijack.
 	assert.ok(liveSrc.includes("new CustomEvent('zora:time-slice'") && liveSrc.includes("source: 'live'"), 'live_chart must dispatch zora:time-slice');
-	assert.ok(liveSrc.includes('if (wasBrushing && Math.abs(curX - startX) >= 12)') && liveSrc.includes('if (!wasBrushing && Math.abs(curX - startX) < 6)'), 'live_chart must separate drag-brush zoom from short click');
+	assert.ok(liveSrc.includes('if (wasBrushing && Math.abs(curX - startX) >= 12)') && liveSrc.includes('if (!wasBrushing && Math.abs(curX - startX) < 6 && !touchLike)'), 'live_chart must separate drag-brush zoom from short desktop click and suppress touch taps');
 	assert.ok(/var clickPt = \(self\._plotState && self\._plotState\.pts && self\._hoverIdx != null\)/.test(liveSrc), 'live_chart must dispatch nearest sample timestamp');
-	// Latency chart + scrubber: short click dispatches latency event (both sites).
-	assert.ok((widgetsSrc.match(/new CustomEvent\('zora:time-slice'/g) || []).length >= 2, 'widgets must dispatch from both Latency chart and scrubber');
+	assert.ok(liveSrc.includes("ev.pointerType === 'touch'") && liveSrc.includes("window.matchMedia('(pointer: coarse)').matches"), 'live_chart coarse/touch detection missing');
+	assert.ok(liveSrc.includes('data-lc-ts-inspect=') && liveSrc.includes('zora-ts-inspect-btn') && liveSrc.includes("'Inspect moment →'") && liveSrc.includes("'透视此时刻 →'"), 'Real-Time tooltip readout needs Inspect moment button');
+	assert.ok(liveSrc.includes('zora-lc-click-hint') && liveSrc.includes('Click any point to inspect') && liveSrc.includes('点击任意时刻可透视'), 'Real-Time desktop discoverability hint missing');
+	// Latency chart: touch tap shows readout + inspect button; desktop short click dispatches; scrubber jumps window.
+	assert.ok((widgetsSrc.match(/new CustomEvent\('zora:time-slice'/g) || []).length >= 2, 'widgets must dispatch from Latency chart + Inspect moment button');
 	assert.ok((widgetsSrc.match(/source: 'latency'/g) || []).length >= 2, 'widgets dispatch must mark source latency');
-	assert.ok(widgetsSrc.includes('if (!wasBrushing && self._wpChartPts && self._wpHoverIdx != null'), 'Latency chart short click must only fire when not brushing');
-	assert.ok(widgetsSrc.includes('if (wasDrag)') && widgetsSrc.includes('/* short click on scrubber -> inspect Time Slice drawer instead of zooming */'), 'Latency scrubber click must not zoom and must emit slice event');
+	assert.ok(widgetsSrc.includes("ev.pointerType === 'touch'") && widgetsSrc.includes("window.matchMedia('(pointer: coarse)').matches"), 'Latency coarse/touch detection missing');
+	assert.ok(widgetsSrc.includes('var touchLike = coarsePointer || isCoarseTouchEvent(e);') && widgetsSrc.includes('if (!wasBrushing && !touchLike && self._wpChartPts'), 'Latency chart must suppress touch tap dispatch while keeping desktop click');
+	assert.ok(widgetsSrc.includes('data-wp-ts-inspect=') && widgetsSrc.includes('zora-ts-inspect-btn') && widgetsSrc.includes("'Inspect moment →'") && widgetsSrc.includes("'透视此时刻 →'"), 'Latency readout needs Inspect moment button');
+	assert.ok(widgetsSrc.includes('zora-wp-click-hint') && widgetsSrc.includes('Click any point to inspect') && widgetsSrc.includes('点击任意时刻可透视'), 'Latency desktop discoverability hint missing');
+	assert.ok(widgetsSrc.includes('var calcClickSlice = function(ratio)') && widgetsSrc.includes('var target = wasDrag ? calcBrush(startX, curX) : calcClickSlice(Math.max(0, Math.min(1, curX / rect.width)));'), 'Latency scrubber short click must restore calcClickSlice window jump');
+	assert.ok(!widgetsSrc.includes('/* short click on scrubber -> inspect Time Slice drawer instead of zooming */'), 'Latency scrubber must not open Time Slice drawer');
+	assert.ok(widgetsSrc.includes("点击跳转时间窗或拖拽框选任意时间段") && widgetsSrc.includes("click to jump window or drag to brush a range"), 'Latency scrubber aria-label must describe window jump not time-slice');
 	// Overview drawer listener + cleanup.
 	assert.ok(overviewSrc.includes("window.addEventListener('zora:time-slice', this._onTimeSlice)"), 'overview must listen for zora:time-slice');
 	assert.ok(overviewSrc.includes("window.removeEventListener('zora:time-slice', self._onTimeSlice)"), 'overview teardown must remove time-slice listener');
@@ -2118,6 +2126,9 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(overviewSrc.includes('mountTimeSliceDrawer: function()') && overviewSrc.includes('openTimeSliceDrawer: function(ts, source)') && overviewSrc.includes('renderTimeSliceDrawer: function()') && overviewSrc.includes('closeTimeSliceDrawer: function(alsoCloseScrim)'), 'Time Slice drawer lifecycle methods missing');
 	assert.ok(overviewSrc.includes("zora-timeslice-drawer") && /id: 'zora-timeslice-drawer'|'id': 'zora-timeslice-drawer'/.test(overviewSrc), 'right-side drawer shell missing');
 	assert.ok(overviewSrc.includes('zrpc.callSnapshotSlice(String(ts), \'30\')'), 'drawer must call snapshotslice with ts/window');
+	assert.ok(overviewSrc.includes("Ltxt('连接日志', 'Flow Logs')") && !overviewSrc.includes("Ltxt('Flows 日志'"), 'Time Slice log button must localize Flows 日志 to 连接日志');
+	assert.ok(overviewSrc.includes("Ltxt('约前后 ' + winSec + ' 秒', 'Around ±' + winSec + 's')") && overviewSrc.includes("Ltxt('采样时刻 ', 'Sampled at ')") && !overviewSrc.includes("Ltxt('窗口 ±' + winSec + 's'") && !overviewSrc.includes("Ltxt('快照帧 ', 'Frame ')"), 'Time Slice window/frame copy must localize to 约前后 N 秒 · 采样时刻');
+	assert.ok(overviewSrc.includes("status === 'blocked' ? Ltxt('已拦截', 'Blocked')") && overviewSrc.includes("status === 'nxdomain' ? Ltxt('域名不存在', 'NXDOMAIN')") && overviewSrc.includes("status === 'ok' ? Ltxt('正常', 'OK')") && overviewSrc.includes('esc(statusLabel)'), 'DNS status pills must map blocked/nxdomain/ok with safe escaped fallback');
 	assert.ok(overviewSrc.includes("Ltxt('精确 2s 快照', 'Exact 2s Snapshot')") && overviewSrc.includes("Ltxt('历史日志窗口', 'Historical Window')"), 'honest snapshot vs history badges missing');
 	for (const sec of ["Ltxt('活跃终端', 'Active Clients')", "Ltxt('活跃应用', 'Active Apps')", "Ltxt('连接明细', 'Flows')", "Ltxt('DNS 查询', 'DNS')"]) {
 		assert.ok(overviewSrc.includes(sec), `Time Slice section missing: ${sec}`);
@@ -2131,6 +2142,9 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(/\.zora-ts-section\s*\{[^}]*background:\s*var\(--surface-pure\)/.test(css), 'Time Slice section tokens missing');
 	assert.ok(/\.zora-ts-badge\.is-snapshot\s*\{[^}]*var\(--ok\)/.test(css) && /\.zora-ts-badge\.is-history\s*\{[^}]*var\(--warn\)/.test(css), 'snapshot/history badge tokens missing');
 	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-ts-section\s*\{/.test(css), 'Time Slice dark-theme styling missing');
+	assert.ok(/\.zora-ts-inspect-btn\s*\{[^}]*height:\s*32px[^}]*min-height:\s*32px[^}]*background:\s*var\(--accent-soft\)[^}]*color:\s*var\(--accent\)/.test(css), 'Inspect moment button must be >=32px tall with accent tint');
+	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-ts-inspect-btn\s*\{/.test(css), 'Inspect moment button needs dark theme tint');
+	assert.ok(/\.zora-lc-click-hint,\s*\.zora-wp-click-hint\s*\{/.test(css), 'desktop click-to-inspect corner hint CSS missing');
 });
 
 // ============================================================================
