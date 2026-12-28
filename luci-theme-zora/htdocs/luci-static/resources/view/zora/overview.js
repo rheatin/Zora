@@ -929,7 +929,7 @@ return view.extend({
 			toast(Ltxt('已恢复默认 12 列平衡布局', 'Default layout restored'), 'ok');
 		});
 		this.editToolbarEl.querySelector('#zora-bento-done-btn').addEventListener('click', function() {
-			zrpc.saveBentoLayout(self.layout); self.setEditMode(false);
+			zrpc.saveBentoLayout(self.layout, false, true); self.setEditMode(false);
 			toast(Ltxt('Bento 布局已保存', 'Bento layout saved'), 'ok');
 		});
 	},

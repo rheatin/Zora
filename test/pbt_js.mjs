@@ -250,7 +250,7 @@ function makeFakeElement(tag = 'div') {
 	};
 }
 
-function createLuciSandbox() {
+function createLuciSandbox(opts = {}) {
 	const storageMap = new Map();
 	const docEl = makeFakeElement('html');
 	const bodyEl = makeFakeElement('body');
@@ -340,7 +340,16 @@ function createLuciSandbox() {
 		},
 		rpc: {
 			declare(spec) {
-				const fn = function() { return Promise.resolve({}); };
+				const fn = function(...args) {
+					if (opts.rpcHandlers && typeof opts.rpcHandlers[spec.method] === 'function') {
+						const r = opts.rpcHandlers[spec.method](...args);
+						if (r && r.__syncThenable) {
+							return { then(cb) { cb(r.value); return Promise.resolve(r.value); } };
+						}
+						return Promise.resolve(r);
+					}
+					return Promise.resolve({});
+				};
 				fn._spec = spec;
 				return fn;
 			}
@@ -2256,6 +2265,21 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(liveSrc.includes("zoombar.hidden = isLive; setStyleIf(zoombar, 'display', isLive ? 'none' : '');"), 'Real-Time zoombar show/hide must toggle hidden + style.display cleanly');
 	assert.ok(liveSrc.includes("'Back to Live'") && liveSrc.includes("'● 返回实时'"), 'Real-Time live button must keep Back to Live label');
 	assert.ok(widgetsSrc.includes('zora-chart-zoombar') && widgetsSrc.includes('zora-zb-info') && widgetsSrc.includes('zora-zb-badge') && widgetsSrc.includes('zora-zb-acts') && widgetsSrc.includes('zora-zb-btn') && widgetsSrc.includes('zora-zb-live'), 'Latency zoombar must use shared .zora-chart-zoombar/.zora-zb-* classes');
+	// Latency header symmetry: no uptime status, icon buttons, 3-way mode toggle + site dimming.
+	assert.ok(!widgetsSrc.includes('zora-wp-status') && !css.includes('#zora-wp-status'), 'wan_pulse online uptime badge must be removed from header/CSS');
+	assert.ok(widgetsSrc.includes('var SVG_WP_SPLIT = mkSvg(13,') && widgetsSrc.includes('var SVG_WP_PROBE = mkSvg(13,') && widgetsSrc.includes('stroke-width="1.8"') && widgetsSrc.includes("'class': 'micro-pill zora-icon-pill', id: 'zora-wp-split-btn'") && widgetsSrc.includes("'class': 'micro-pill zora-icon-pill', id: 'zora-wp-probe-btn'"), 'Latency split/probe must be compact zora-icon-pill 13px SVG buttons');
+	assert.ok(widgetsSrc.includes('出口分流自检（国内 / 海外 / ASN）') && widgetsSrc.includes("'Split-Routing IP Check'") && widgetsSrc.includes("'Re-probe all 8 sites'") && widgetsSrc.includes('重新测速全部 8 个站点'), 'Latency icon button title/aria copy missing');
+	assert.ok(!widgetsSrc.includes('pBtn.textContent') && widgetsSrc.includes("pBtn.classList.add('is-spinning')") && widgetsSrc.includes("pBtn.classList.remove('is-spinning')") && widgetsSrc.includes("'Probing…'") && widgetsSrc.includes("'测速中…'"), 'probe must use spinning/disabled state without clobbering SVG');
+	assert.ok(widgetsSrc.includes("id: 'zora-wp-modes'") && widgetsSrc.includes("'data-wp-mode': o.k") && widgetsSrc.includes("_wpMode: 'all'") && widgetsSrc.includes('_setWpMode') && widgetsSrc.includes('_syncWpModeVisibility'), 'Latency 3-way mode toggle/state missing');
+	assert.ok(widgetsSrc.includes("data-wp-grp=\"' + (s.group === 'cn' ? 'direct' : 'proxy')") && widgetsSrc.includes('_syncWpModeSiteDim') && widgetsSrc.includes('is-mode-proxy') && widgetsSrc.includes('is-mode-direct'), 'Latency site card data-wp-grp/dimming sync missing');
+	// Real-Time header symmetry: no span select, segmented range row + calendar presets.
+	assert.ok(!liveSrc.includes('zora-lc-span-sel'), 'Real-Time span <select> must be removed');
+	assert.ok(liveSrc.includes("E('div', { 'class': 'card-head-right' }, [pauseBtn, scaleBtn, modeSeg])"), 'Real-Time header must order pause/scale/mode controls');
+	assert.ok(liveSrc.includes('zora-lc-chart-head') && liveSrc.includes('zora-wp-ranges zora-lc-ranges') && liveSrc.includes('data-lc-range="') && liveSrc.includes("['3m', '1h', '24h', '7d'].map") && liveSrc.includes('SVG_CALENDAR'), 'Real-Time segmented range toggle + calendar icon missing');
+	assert.ok(liveSrc.includes("if (act === 'cal') self._openCustomCalPopover(btn);") && liveSrc.includes('else self._setSpan(act);'), 'Real-Time range button handlers missing');
+	assert.ok(liveSrc.includes('zora-lc-cal-presets') && liveSrc.includes("'30d'") && liveSrc.includes("'90d'") && liveSrc.includes("'180d'") && liveSrc.includes("'all'") && liveSrc.includes("zh: '半年'") && liveSrc.includes("zh: '全部'"), 'Real-Time calendar popover quick presets missing');
+	assert.ok(liveSrc.includes('activeKey = (!this.zoomWindow && quickKeys.indexOf(this.span) !== -1) ? this.span : \'\''), 'Real-Time range active sync missing');
+	assert.ok(!liveSrc.includes("最近 ' + spanMins + ' 分钟") && !liveSrc.includes("Last ' + spanMins + 'm"), 'Real-Time live detail compact span must be removed');
 	assert.ok(widgetsSrc.includes("fmtWpWindowRange(winStart, winEnd, resolution) + ' · ' + resolution") && widgetsSrc.includes('id="zora-wp-zb-range"') && !widgetsSrc.includes('zora-wp-zb-res'), 'Latency zoombar must combine range + resolution into one .zora-zb-badge pill');
 	assert.ok(widgetsSrc.includes("'Back to Live'") && widgetsSrc.includes("'● 返回实时'") && widgetsSrc.includes("'● 实时'"), 'Latency live button must keep Back to Live / Live labels');
 	assert.ok(widgetsSrc.includes('var calcClickSlice = function(ratio)') && widgetsSrc.includes('var target = wasDrag ? calcBrush(startX, curX) : calcClickSlice(Math.max(0, Math.min(1, curX / rect.width)));'), 'Latency scrubber short click must restore calcClickSlice window jump');
@@ -2321,7 +2345,14 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(/html\[data-zora-mode="dark"\]\s+\.zora-tooltip[^{]*\{[^}]*background:\s*rgba\(24,\s*24,\s*22,\s*0\.96\)[^}]*backdrop-filter:\s*blur\(20px\)/.test(css), 'global tooltip needs opaque dark glass surface + blur(20px)');
 	assert.ok(/\.zora-pm-tooltip\s*\{[^}]*background:\s*rgba\(255,\s*255,\s*255,\s*0\.97\)[^}]*backdrop-filter:\s*blur\(20px\)/.test(css) && /html\[data-zora-mode="dark"\]\s+\.zora-pm-tooltip[^{]*\{[^}]*background:\s*rgba\(24,\s*24,\s*22,\s*0\.96\)[^}]*backdrop-filter:\s*blur\(20px\)/.test(css), 'topology tooltip needs opaque light/dark glass surface + blur');
 	assert.ok(/\.cbi-tooltip\s*\{[^}]*background:\s*rgba\(255,\s*255,\s*255,\s*0\.97\)[^}]*backdrop-filter:\s*blur\(20px\)/.test(css), 'stock OpenWrt tooltip needs opaque light glass surface + blur');
-	assert.ok(/\.zora-wp-scrub-track\s*\{[^}]*background:\s*transparent[^}]*border:\s*0/.test(css), 'Latency scrubber must drop dark frame/border to match Real-Time');
+	assert.ok(/\.zora-wp-scrub-track,\s*\.zora-lc-scrub-track\s*\{[^}]*height:\s*22px[^}]*background:\s*transparent[^}]*border:\s*0/.test(css), 'both scrubber tracks must share 22px transparent borderless style');
+	assert.ok(/\.zora-lc-scrub-sel\.is-live\s*\{[^}]*rgba\(22,\s*163,\s*74,\s*0\.16\)[^}]*var\(--ok\)/.test(css) && /\.zora-wp-scrub-sel\.is-live\s*\{[^}]*rgba\(22,\s*163,\s*74,\s*0\.16\)[^}]*var\(--ok\)/.test(css), 'both scrubbers must use green live selection tint');
+	assert.ok(!/\.zora-lc-scrubber\s*\{[^}]*height:\s*28px/.test(css) && /\.zora-wp-scrubber\s*\{[^}]*gap:\s*2px/.test(css) && /\.zora-lc-scrubber\s*\{[^}]*gap:\s*2px/.test(css), 'scrubbers must align with gap 2px and no fixed 28px height');
+	assert.ok(/\.zora-wp-scrub-ticks,\s*\.zora-lc-scrub-ticks\s*\{[^}]*font-size:\s*9\.5px[^}]*line-height:\s*11px/.test(css), 'both scrubbers must share 3-tick mono row typography');
+	assert.ok(liveSrc.includes('zora-lc-scrub-track') && liveSrc.includes('zora-lc-scrub-ticks') && liveSrc.includes('fmtScrubTick') && widgetsSrc.includes('zora-wp-scrub-ticks') && widgetsSrc.includes('fmtWpScrubTick'), 'both charts must render 3-tick scrubber rows');
+	assert.ok(/\.zora-lc-chart-head\s*\{[^}]*display:\s*flex[^}]*justify-content:\s*space-between[^}]*height:\s*28px/.test(css) && /\.zora-lc-chart-head,\s*\.zora-lc-detail\s*\{[^}]*height:\s*36px/.test(css), 'Real-Time detail+ranges row must match Latency layout and keep fixed height');
+	assert.ok(/\.zora-wp-sites\.is-mode-proxy\s+\.zora-wp-site\[data-wp-grp="direct"\][^{]*\{[^}]*opacity:\s*0\.32[^}]*filter:\s*saturate\(0\.25\)/.test(css) && /\.zora-wp-sites\.is-mode-direct\s+\.zora-wp-site\[data-wp-grp="proxy"\]/.test(css), 'Latency site dimming CSS missing');
+	assert.ok(/\.zora-icon-pill\.is-spinning svg\s*\{[^}]*animation:/.test(css) && /@keyframes zoraWpSpin/.test(css) && /prefers-reduced-motion[\s\S]*?zoraWpSpin/.test(css), 'probe spinning animation + reduced-motion guard missing');
 	assert.ok(/\.zora-ts-view-seg\s*\{/.test(css) && /\.zora-ts-dev-card\s*\{/.test(css) && /\.zora-ts-app-card\s*\{/.test(css), 'hierarchical Time-Slice card CSS missing');
 	assert.ok(/\.zora-ts-app\s*\{/.test(css) && /\.zora-ts-app-flows\s*\{/.test(css) && /\.zora-ts-subflow\s*\{/.test(css), 'nested app/flow CSS missing');
 	assert.ok(/\.zora-ts-route-pill\.is-direct\s*\{[^}]*var\(--direct-down\)/.test(css) && /\.zora-ts-route-pill\.is-proxy\s*\{[^}]*var\(--proxy-down\)/.test(css) && /\.zora-ts-route-pill\.is-mixed\s*\{/.test(css), 'route pill semantic CSS missing');
@@ -2653,6 +2684,53 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 	assert.ok(rpcRust.includes('const PREF_KEYS: [&str; 16]'), 'PREF_KEYS length must be 16');
 	assert.ok(rpcRust.includes('fn is_hex_rgb(s: &str) -> bool') && rpcRust.includes('obj.len() > 32') && rpcRust.includes('"invalid palette_custom"') && rpcRust.includes('"invalid iface_colors"'), 'Rust validation for palette_custom/iface_colors missing');
 	assert.ok(rpcRust.includes('test_prefsset_palette_custom_and_iface_colors_validation'), 'Rust palette validation test missing');
+});
+
+check('P6.22 Bento layout save never poisoned by legacy cadence + immediate Done flush', () => {
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	// Hydrate normalizes cadence values back into _remotePrefsCache.
+	for (const pair of [
+		['poll_sec', 'ppNorm'], ['slow_poll_sec', 'spNorm'], ['dns_poll_sec', 'dpNorm'],
+		['history_poll_sec', 'hpNorm'], ['site_probe_sec', 'wpNorm'], ['evlog_poll_sec', 'epNorm']
+	]) {
+		assert.ok(rpcSrc.includes(`_remotePrefsCache.${pair[0]} = ${pair[1]};`), `hydrateRemotePrefs must write normalized ${pair[0]} back to cache`);
+	}
+	// Outgoing prefsset sanitizes cadence keys and surfaces backend rejections.
+	assert.ok(rpcSrc.includes('var REMOTE_CADENCE_SPEC =') && rpcSrc.includes('function sanitizeRemoteCadence(key, value)'), 'cadence sanitizer missing');
+	assert.ok(rpcSrc.includes('res && res.success === false') && rpcSrc.includes("console.warn('[zora] prefsset rejected:'") && rpcSrc.includes("console.warn('[zora] prefsset failed:'"), 'prefsset failures must warn instead of silently swallowing');
+	assert.ok(rpcSrc.includes('function saveBentoLayout(layout, skipRemote, immediate)') && rpcSrc.includes('syncRemotePrefs({ bento: layout }, immediate)'), 'saveBentoLayout must support immediate flush');
+	assert.ok(overviewSrc.includes('zrpc.saveBentoLayout(self.layout, false, true);'), 'Done editing must flush bento layout immediately');
+
+	// Runtime: legacy remote slow_poll_sec=10 gets normalized; bento save sends valid payload.
+	const sent = [];
+	const sb = createLuciSandbox({
+		rpcHandlers: {
+			prefsget: () => ({ __syncThenable: true, value: { prefs: { slow_poll_sec: 10, bento: [{ id: 'clients', w: 4, h: 2, visible: true }], updated_at: 100 } } }),
+			prefsset: (payload) => { sent.push(JSON.parse(payload)); return { success: true, prefs: { updated_at: 101 } }; }
+		}
+	});
+	const zrpc = sb.load('zora.rpc');
+	zrpc.hydrateRemotePrefs();
+	const layout = [{ id: 'clients', w: 4, h: 2, visible: true }];
+	zrpc.syncRemotePrefs({ bento: layout }, true);
+	assert.equal(sent.length, 1, 'immediate prefsset must fire synchronously');
+	assert.equal(sent[0].slow_poll_sec, 15, 'legacy slow_poll_sec=10 must be coerced to 15 before sending');
+	assert.equal(sent[0].bento[0].id, 'clients', 'bento payload must survive');
+	// Invalid cadence patch is sanitized on cache write and in outgoing payload.
+	zrpc.syncRemotePrefs({ bento: layout, slow_poll_sec: 10, dns_poll_sec: 999 }, true);
+	assert.equal(sent.length, 2);
+	assert.equal(sent[1].slow_poll_sec, 15);
+	assert.equal(sent[1].dns_poll_sec, 3);
+	// saveBentoLayout(..., true) flushes immediately without waiting for debounce timer.
+	sent.length = 0;
+	const newLayout = [{ id: 'gateway', w: 4, h: 2, visible: true }];
+	zrpc.saveBentoLayout(newLayout, false, true);
+	assert.equal(sent.length, 1, 'saveBentoLayout immediate=true must flush now');
+	assert.equal(sent[0].bento[0].id, 'gateway');
+	assert.equal(sent[0].slow_poll_sec, 15);
+	zrpc.saveBentoLayout(newLayout, false);
+	assert.equal(sent.length, 1, 'debounced save must not flush synchronously');
 });
 
 // ============================================================================
