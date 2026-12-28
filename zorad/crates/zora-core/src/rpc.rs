@@ -47,6 +47,7 @@ use crate::state::{
     JsonFileCache, MaybeObj, MemoryCredibility, ProcEntry, SummaryCache, TelemetryTruncation,
     HARD_MEMORY_LIMIT_KB, SOFT_MEMORY_LIMIT_KB,
 };
+use crate::write_util::read_json_object_fresh;
 use crate::wal::{
     WalConfig, WalDnsSample, WalIpSample, WalStatus, WalStore, WAL_COMPACT_BYTES,
 };
@@ -2796,7 +2797,7 @@ impl ZoraDispatcher {
             .and_then(|v| v.as_array())
             .map(|a| {
                 a.iter()
-                    .filter(|r| sched_is_active_now(r, now as i64))
+                    .filter(|r| crate::schedule::sched_rule_active(r, now as i64))
                     .count()
             })
             .unwrap_or(0);
@@ -4719,10 +4720,18 @@ impl ZoraDispatcher {
     pub(crate) fn build_groups_curfew(&self) -> Value {
         let g = self.cache.load_object_or_empty(&self.state_path("groups.json"));
         let p = self.cache.load_object_or_empty(&self.state_path("ports.json"));
+        let s = read_json_object_fresh(&self.state_path("schedule.json"));
+        let rules = s
+            .get("rules")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let schedules = self.build_sched_public_rules(&rules, now_unix_secs() as i64);
         json!({
             "groups": g.get("groups").cloned().unwrap_or_else(|| json!([])),
             "ports": p.get("rules").cloned().unwrap_or_else(|| json!([])),
             "presets": [],
+            "schedules": schedules,
         })
     }
 
@@ -6078,61 +6087,6 @@ fn ipv4_network_cidr(ip: &str, plen: u32) -> String {
         format!("{net}/{p}")
     } else {
         format!("{ip}/{p}")
-    }
-}
-
-fn parse_hhmm_minutes(s: &str) -> Option<u32> {
-    let (h_s, m_s) = s.trim().split_once(':')?;
-    let h: u32 = h_s.parse().ok()?;
-    let m: u32 = m_s.parse().ok()?;
-    if h < 24 && m < 60 {
-        Some(h * 60 + m)
-    } else {
-        None
-    }
-}
-
-/// Evaluate v3 `schedule.json` active window using local time (`0=Sun..6=Sat`),
-/// supporting overnight windows where `start > stop`.
-#[allow(deprecated)]
-fn sched_is_active_now(rule: &Value, now_ts: i64) -> bool {
-    if !rule.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
-        return false;
-    }
-    let start = rule.get("start").and_then(Value::as_str).unwrap_or("");
-    let stop = rule.get("stop").and_then(Value::as_str).unwrap_or("");
-    let (Some(s), Some(e)) = (parse_hhmm_minutes(start), parse_hhmm_minutes(stop)) else {
-        return false;
-    };
-    if s == e {
-        return false;
-    }
-    let mut days = Vec::new();
-    if let Some(arr) = rule.get("days").and_then(Value::as_array) {
-        for v in arr {
-            if let Some(d) = v
-                .as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-                .and_then(|d| u32::try_from(d).ok())
-            {
-                if d <= 6 {
-                    days.push(d);
-                }
-            }
-        }
-    }
-    let t = now_ts as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&t, &mut tm);
-    }
-    let wday = tm.tm_wday.clamp(0, 6) as u32;
-    let cur = (tm.tm_hour.clamp(0, 23) as u32) * 60 + (tm.tm_min.clamp(0, 59) as u32);
-    if s < e {
-        days.contains(&wday) && (s..e).contains(&cur)
-    } else {
-        let prev = (wday + 6) % 7;
-        (days.contains(&wday) && cur >= s) || (days.contains(&prev) && cur < e)
     }
 }
 

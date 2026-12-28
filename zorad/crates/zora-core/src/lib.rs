@@ -18,6 +18,7 @@ pub mod rpc_write_firewall;
 pub mod rpc_write_notify;
 pub mod rpc_write_proxy_wg;
 pub mod rpc_write_qos_domains;
+pub mod schedule;
 pub mod scheduler;
 pub mod snapshot;
 pub mod state;
@@ -509,12 +510,32 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("ipflush", vec![s("confirm")]),
         MethodSpec::new(
             "schedadd",
-            vec![s("mac"), s("days"), s("start"), s("stop"), s("name")],
+            vec![
+                s("mac"),
+                s("days"),
+                s("start"),
+                s("stop"),
+                s("name"),
+                s("mode"),
+                s("month_days"),
+                s("start_at"),
+                s("end_at"),
+            ],
         ),
         MethodSpec::new("scheddel", vec![s("id")]),
         MethodSpec::new(
             "schedset",
-            vec![s("id"), s("days"), s("start"), s("stop"), s("name")],
+            vec![
+                s("id"),
+                s("days"),
+                s("start"),
+                s("stop"),
+                s("name"),
+                s("mode"),
+                s("month_days"),
+                s("start_at"),
+                s("end_at"),
+            ],
         ),
         MethodSpec::new("schedtoggle", vec![s("id"), s("enabled")]),
         MethodSpec::new("schedeval", vec![]),

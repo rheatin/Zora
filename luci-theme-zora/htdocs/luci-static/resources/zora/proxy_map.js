@@ -368,6 +368,48 @@ function normalizeProxyModel(raw) {
 	};
 }
 
+function buildPillPopoverHtml(model, kind, en, selected) {
+	model = model || {};
+	var items = [], isSel = function(k, key) { return !!(selected && selected.kind === k && String(selected.key) === String(key)); };
+	if (kind === 'egress') {
+		if (model.lucky) items.push({ kind: 'ingress', key: 'proxy', tone: 'proxy', cc: '', name: en ? 'Lucky Proxy' : 'Lucky 反代', meta: ':1443' });
+		if (model.wg && model.wg.available) {
+			var wgMeta = model.wg.running
+				? ((Number(model.wg.online_peers) || 0) + '/' + (Number(model.wg.peer_count) || 0) + (en ? ' peers' : ' 节点'))
+				: (en ? 'Stopped' : '已停止');
+			if (model.wg.listen_port) wgMeta += ' · :' + model.wg.listen_port;
+			items.push({ kind: 'ingress', key: 'wg', tone: 'wg', cc: '', name: 'WireGuard', meta: wgMeta });
+		}
+		(model.egress_regions || []).forEach(function(r) {
+			var info = getCCInfo(r.cc), lat = r.min_latency_ms != null ? (r.min_latency_ms + 'ms') : '--';
+			items.push({
+				kind: 'egress', key: r.cc, tone: 'egress', cc: r.cc, name: info.label,
+				meta: (Number(r.node_count) || 0) + (en ? ' nodes · ' : ' 节点 · ') + lat,
+				live: (Number(r.active_flows) || 0) > 0
+			});
+		});
+	} else {
+		(model.direct_egress && model.direct_egress.regions || []).forEach(function(dr) {
+			items.push({
+				kind: 'direct', key: dr.cc, tone: 'direct', cc: dr.cc, name: getCCInfo(dr.cc).label,
+				meta: (Number(dr.active_flows) || 0) + (en ? ' active' : ' 活跃'),
+				live: (Number(dr.active_flows) || 0) > 0
+			});
+		});
+	}
+	var title = kind === 'direct' ? (en ? 'Direct Egress' : '直连出口') : (en ? 'Proxy Egress' : '代理出口');
+	var head = '<div class="zora-pm-pop-head"><span>' + esc(title) + '</span><span class="zora-pm-pop-count tabular">' + items.length + '</span></div>';
+	if (!items.length) return head + '<div class="zora-pm-pop-empty">' + esc(kind === 'direct' ? (en ? 'No direct egress yet' : '暂无直连出口') : (en ? 'No proxy egress yet' : '暂无代理出口')) + '</div>';
+	return head + items.map(function(it) {
+		var sel = isSel(it.kind, it.key);
+		return '<button type="button" class="zora-pm-pop-item' + (sel ? ' is-selected' : '') + (it.live ? ' is-live' : '') + '" data-pm-pop-pick="1" data-pm-pop-kind="' + esc(it.kind) + '" data-pm-pop-key="' + esc(it.key) + '" role="menuitem" aria-label="' + esc(it.name + ' · ' + it.meta) + '">' +
+			'<span class="zora-pm-pop-dot is-' + it.tone + '"></span>' +
+			(it.cc ? '<span class="zora-pm-pop-cc mono">' + esc(it.cc) + '</span>' : '') +
+			'<span class="zora-pm-pop-main"><span class="zora-pm-pop-name">' + esc(it.name) + '</span><span class="zora-pm-pop-meta mono tabular">' + esc(it.meta) + '</span></span>' +
+			(sel ? '<span class="zora-pm-pop-check" aria-hidden="true">✓</span>' : '') + '</button>';
+	}).join('');
+}
+
 function latTone(ms) { return (ms == null || isNaN(Number(ms))) ? '' : (Number(ms) <= 80 ? 'is-ok' : (Number(ms) <= 180 ? 'is-warn' : 'is-danger')); }
 function fmtAgo(ts, en) {
 	var n = Number(ts) || 0;
@@ -432,6 +474,7 @@ function disconnectObs(inst) {
    4. MODULE CONTROLLER
    ========================================================================== */
 return baseclass.extend({
+	buildPillPopoverHtml: buildPillPopoverHtml,
 	create: function(ov) {
 		var inst = Object.create(this);
 		Object.assign(inst, {
@@ -442,12 +485,18 @@ return baseclass.extend({
 			maskWanIp: false, selected: null, drawerEl: null, _boundCloseEvt: false,
 			_lastRenderSig: '', _lastStructSig: '', _lastLedgerSig: '', _lastLedgerTab: '', _lastLedgerRange: '',
 			_ledgerReqSeq: 0, _ledgerLoading: false, _ledgerPruning: false,
-			_pinMeta: {}, _model: null, _selfObserver: null, _observedCard: null
+			_pinMeta: {}, _model: null, _selfObserver: null, _observedCard: null,
+			_pmPopEl: null, _pmPopTrigger: null, _pmPopKind: '', _pmPopCleanup: null, _pmPopCloseTimer: 0, _pmPopClosingEl: null,
+			_keyHandler: null
 		});
 		return inst;
 	},
 
-	destroy: function() { this.stopCameraAnim(); disconnectObs(this); },
+	destroy: function() {
+		this.closePillPopover(true);
+		if (this._boundKeyEvt && this._keyHandler) { window.removeEventListener('keydown', this._keyHandler); this._keyHandler = null; this._boundKeyEvt = false; }
+		this.stopCameraAnim(); disconnectObs(this);
+	},
 
 	ensureViewportObserver: function(body) {
 		var card = (body && body.closest) ? (body.closest('.bento-widget-proxy_map') || body.closest('.bento-card')) : null;
@@ -582,11 +631,112 @@ return baseclass.extend({
 	},
 
 	closeOverlays: function(alsoScrim) {
+		this.closePillPopover(true);
 		var el = this.drawerEl || document.getElementById('zora-proxymap-drawer'); if (el) el.classList.remove('is-open');
 		if (alsoScrim) {
 			var scrim = document.getElementById('zora-scrim'); if (scrim) scrim.classList.remove('is-open');
 			document.body.classList.remove('zora-overlay-lock');
 		}
+	},
+
+	clearSelection: function() {
+		var hadSel = !!this.selected;
+		this.closePillPopover();
+		if (this.drawerEl && this.drawerEl.classList && this.drawerEl.classList.contains('is-open')) this.closeOverlays(true);
+		this.selected = null;
+		if (hadSel) this.render();
+	},
+
+	togglePillPopover: function(kind, trigger) {
+		if (!kind || !trigger) return;
+		if (this._pmPopEl && this._pmPopKind === kind && this._pmPopTrigger === trigger) { this.closePillPopover(); return; }
+		this.openPillPopover(kind, trigger);
+	},
+
+	openPillPopover: function(kind, trigger) {
+		if (!kind || !trigger || (kind !== 'egress' && kind !== 'direct')) return;
+		this.closePillPopover(true);
+		var self = this, en = zi18n.isEn(), model = this._model || normalizeProxyModel(this.data || {});
+		var wrap = trigger.closest ? trigger.closest('.zora-pm-wrap') : null;
+		if (!wrap && this.ov && typeof this.ov.byId === 'function') {
+			var bodyEl = this.ov.byId('zora-proxy-map-body');
+			if (bodyEl) wrap = bodyEl.querySelector('.zora-pm-wrap');
+		}
+		if (!wrap) return;
+		var el = document.createElement('div');
+		el.className = 'zora-pm-popover';
+		el.id = 'zora-pm-popover';
+		el.setAttribute('role', 'menu');
+		el.setAttribute('aria-label', kind === 'direct' ? (en ? 'Direct egress regions' : '直连出口地区') : (en ? 'Proxy egress routes' : '代理出口线路'));
+		el.setAttribute('data-pm-pop-kind', kind);
+		el.innerHTML = buildPillPopoverHtml(model, kind, en, this.selected);
+		wrap.appendChild(el);
+		this._pmPopEl = el; this._pmPopTrigger = trigger; this._pmPopKind = kind;
+		trigger.setAttribute('aria-expanded', 'true');
+		trigger.classList.add('is-open');
+
+		var wr = wrap.getBoundingClientRect ? wrap.getBoundingClientRect() : { left: 0, top: 0, width: 320, height: 200 };
+		var br = trigger.getBoundingClientRect ? trigger.getBoundingClientRect() : { left: 0, top: 0, width: 120, height: 40 };
+		var pad = 8, maxH = Math.max(120, Math.min(260, (Number(wr.height) || 200) - pad * 2));
+		el.style.maxHeight = Math.round(maxH) + 'px';
+		var ew = Number(el.offsetWidth) || 236, eh = Math.min(Number(el.offsetHeight) || 160, maxH);
+		var left = Math.max(pad, Math.min(Math.max(pad, (Number(wr.width) || 320) - ew - pad), (Number(br.left) || 0) - (Number(wr.left) || 0)));
+		var top = (Number(br.top) || 0) - (Number(wr.top) || 0) - eh - pad;
+		top = Math.max(pad, Math.min(Math.max(pad, (Number(wr.height) || 200) - eh - pad), top));
+		el.style.left = Math.round(left) + 'px';
+		el.style.top = Math.round(top) + 'px';
+
+		el.querySelectorAll('[data-pm-pop-pick]').forEach(function(btn) {
+			btn.addEventListener('click', function(ev) {
+				ev.stopPropagation();
+				var k = btn.getAttribute('data-pm-pop-kind') || '', key = btn.getAttribute('data-pm-pop-key') || '';
+				if (!k) return;
+				self.closePillPopover(true);
+				self.openRegionDrawer(k, key);
+			});
+		});
+		var onDocClick = function(ev) {
+			if (!self._pmPopEl) return;
+			var t = ev.target;
+			if (self._pmPopEl.contains && self._pmPopEl.contains(t)) return;
+			if (self._pmPopTrigger && self._pmPopTrigger.contains && self._pmPopTrigger.contains(t)) return;
+			if (t && t.closest && t.closest('[data-pm-pop]')) return;
+			self.closePillPopover();
+		};
+		var onDocKey = function(ev) {
+			if (ev.key !== 'Escape') return;
+			ev.preventDefault();
+			if (ev.stopPropagation) ev.stopPropagation();
+			self.closePillPopover();
+		};
+		document.addEventListener('click', onDocClick, true);
+		document.addEventListener('keydown', onDocKey, true);
+		this._pmPopCleanup = function() {
+			document.removeEventListener('click', onDocClick, true);
+			document.removeEventListener('keydown', onDocKey, true);
+		};
+		try { void el.offsetWidth; } catch (e) {}
+		el.classList.add('is-open');
+	},
+
+	closePillPopover: function(immediate) {
+		if (this._pmPopCloseTimer) { clearTimeout(this._pmPopCloseTimer); this._pmPopCloseTimer = 0; }
+		if (this._pmPopClosingEl && this._pmPopClosingEl.parentNode) this._pmPopClosingEl.parentNode.removeChild(this._pmPopClosingEl);
+		this._pmPopClosingEl = null;
+		if (this._pmPopCleanup) { try { this._pmPopCleanup(); } catch (e) {} this._pmPopCleanup = null; }
+		var el = this._pmPopEl, trigger = this._pmPopTrigger, self = this;
+		this._pmPopEl = null; this._pmPopTrigger = null; this._pmPopKind = '';
+		if (trigger) { trigger.setAttribute('aria-expanded', 'false'); trigger.classList.remove('is-open'); }
+		if (!el) return;
+		var remove = function() { if (el.parentNode) el.parentNode.removeChild(el); };
+		if (immediate || prefersReducedMotion()) { remove(); return; }
+		el.classList.remove('is-open');
+		this._pmPopClosingEl = el;
+		this._pmPopCloseTimer = setTimeout(function() {
+			if (self._pmPopCloseTimer) self._pmPopCloseTimer = 0;
+			if (self._pmPopClosingEl === el) self._pmPopClosingEl = null;
+			remove();
+		}, 140);
 	},
 
 	ingest: function(mapData) { if (mapData && typeof mapData === 'object') this.data = mapData; },
@@ -654,6 +804,7 @@ return baseclass.extend({
 		var lang = zi18n.getLang(), en = (lang === 'en');
 
 		if (this.mode === 'ledger') {
+			this.closePillPopover(true);
 			this.stopCameraAnim(); this._lastRenderSig = ''; this._lastStructSig = '';
 			var lModel = this.data ? normalizeProxyModel(this.data) : null;
 			this.syncHeader(lModel); this.renderLedger(body, lModel); return;
@@ -661,6 +812,7 @@ return baseclass.extend({
 		// Never tear down the SVG mid-pan or mid-box-select; defer until pointerup
 		if (this._gestureActive) { this._pendingRender = true; return; }
 		if (!this.data) {
+			this.closePillPopover(true);
 			var loadSig = 'loading:' + lang + ':' + this.mode + ':' + this.zoom;
 			this._lastStructSig = ''; this._lastLedgerSig = '';
 			if (this._lastRenderSig === loadSig && body.childNodes.length > 0) return;
@@ -788,22 +940,6 @@ return baseclass.extend({
 			 ['.is-attack .zora-pm-pill-val', atkValTxt], ['.is-attack .zora-pm-pill-sub', atkSubTxt]
 			].forEach(function(p) { setTxt(body.querySelector('.zora-pm-pill' + p[0]), p[1]); });
 
-			var chipsEl = body.querySelector('#zora-pm-chips');
-			if (chipsEl) {
-				setTxt(chipsEl.querySelector('[data-pm-open-kind="ingress"][data-pm-open-key="proxy"] span:last-child'), model.lucky ? (en ? 'Lucky Proxy' : 'Lucky 反代') : ((en ? 'Proxy ×' : '反代 ×') + model.trusted_proxies.length));
-				setTxt(chipsEl.querySelector('[data-pm-open-kind="ingress"][data-pm-open-key="wg"] span:last-child'), wgChipTxt);
-				var egressByCC = {}, directByCC = {};
-				model.egress_regions.forEach(function(r) { egressByCC[r.cc] = r; });
-				model.direct_egress.regions.forEach(function(dr) { directByCC[dr.cc] = dr; });
-				chipsEl.querySelectorAll('[data-pm-open-kind="egress"]').forEach(function(btn) {
-					var r = egressByCC[btn.getAttribute('data-pm-open-key')];
-					if (r) setTxt(btn.querySelector('.zora-pm-chip-meta'), r.node_count + (r.min_latency_ms != null ? (' · ' + r.min_latency_ms + 'ms') : ''));
-				});
-				chipsEl.querySelectorAll('[data-pm-open-kind="direct"]').forEach(function(btn) {
-					var dr = directByCC[btn.getAttribute('data-pm-open-key')];
-					if (dr) setTxt(btn.querySelector('.zora-pm-chip-meta'), String(dr.active_flows));
-				});
-			}
 			mountedStage.querySelectorAll('[data-pm-label-id]').forEach(function(lblEl) {
 				var lid = lblEl.getAttribute('data-pm-label-id');
 				if (lid && labelTextMap[lid] != null) setTxt(lblEl, labelTextMap[lid]);
@@ -811,7 +947,7 @@ return baseclass.extend({
 			this._lastRenderSig = renderSig; return;
 		}
 
-		var prevChips = body.querySelector('#zora-pm-chips'), prevChipsScrollLeft = prevChips ? prevChips.scrollLeft : 0, prevBodyScrollTop = body.scrollTop || 0;
+		var prevBodyScrollTop = body.scrollTop || 0;
 		var s = viewportScale(this.vp), isZoomed = this.vp.w < 760, viewBox = formatViewBox(this.vp), ccSlots = {};
 		function registerCCSlot(cc, layer) { if (cc) { if (!ccSlots[cc]) ccSlots[cc] = []; if (ccSlots[cc].indexOf(layer) === -1) ccSlots[cc].push(layer); } }
 		if (showEgress) {
@@ -948,34 +1084,19 @@ return baseclass.extend({
 		var pillHtml = function(tag, cls, attrs, lbl, topExtra, valCls, val, subCls, sub) {
 			return '<' + tag + ' class="zora-pm-pill ' + cls + '"' + attrs + '><div class="zora-pm-pill-top"><span class="zora-pm-pill-label">' + lbl + '</span>' + topExtra + '</div><div class="zora-pm-pill-val ' + valCls + '">' + esc(val) + '</div><div class="zora-pm-pill-sub' + subCls + '">' + esc(sub) + '</div></' + tag + '>';
 		};
+		/* space #6: zero-shift floating popovers replace the old bottom chips row */
+		var pillCaret = '<span class="zora-pm-pill-caret" aria-hidden="true">▾</span>';
 		var stripHtml = '<div class="zora-pm-strip">' +
 			pillHtml('div', 'is-hub', '', en ? 'Gateway' : '网关', hubActs, 'mono', wanShow, '', hubSubTxt) +
-			pillHtml('div', 'is-egress', '', en ? 'Proxy Egress' : '代理出口', '', 'tabular', egressValTxt, ' tabular', egressSubTxt) +
-			pillHtml('div', 'is-direct', '', en ? 'Direct' : '直连', '', 'tabular', directValTxt, ' tabular', directSubTxt) +
+			pillHtml('button', 'is-egress is-trigger', ' type="button" data-pm-pop="egress" aria-haspopup="menu" aria-expanded="false" title="' + esc(en ? 'Open proxy egress list' : '展开代理出口列表') + '"', en ? 'Proxy Egress' : '代理出口', pillCaret, 'tabular', egressValTxt, ' tabular', egressSubTxt) +
+			pillHtml('button', 'is-direct is-trigger', ' type="button" data-pm-pop="direct" aria-haspopup="menu" aria-expanded="false" title="' + esc(en ? 'Open direct egress list' : '展开直连出口列表') + '"', en ? 'Direct' : '直连', pillCaret, 'tabular', directValTxt, ' tabular', directSubTxt) +
 			pillHtml('button', 'is-attack', ' type="button" data-pm-open-kind="ingress" data-pm-open-key="attack"', en ? 'Blocked' : '拦截', '', 'tabular', atkValTxt, '', atkSubTxt) + '</div>';
 
-		var chipBtn = function(cls, kind, key, extraCls, inner) {
-			return '<button type="button" class="zora-pm-chip ' + cls + extraCls + '" data-pm-open-kind="' + kind + '" data-pm-open-key="' + esc(key) + '">' + inner + '</button>';
-		};
-		var chips = [chipBtn('is-hub', 'hub', 'hub', sel && sel.kind === 'hub' ? ' is-selected' : '', '<span class="zora-pm-chip-dot is-hub"></span><span>' + (en ? 'Gateway' : '网关') + '</span>')];
-		if (hasProxy) chips.push(chipBtn('is-ingress', 'ingress', 'proxy', isSelected('ingress', 'proxy') ? ' is-selected' : '', '<span class="zora-pm-chip-dot is-ingress"></span><span>' + (model.lucky ? (en ? 'Lucky Proxy' : 'Lucky 反代') : ((en ? 'Proxy ×' : '反代 ×') + model.trusted_proxies.length)) + '</span>'));
-		if (model.wg.available) chips.push(chipBtn('is-wg', 'ingress', 'wg', isSelected('ingress', 'wg') ? ' is-selected' : '', '<span class="zora-pm-chip-dot is-wg"></span><span>' + wgChipTxt + '</span>'));
-		model.egress_regions.forEach(function(r) {
-			chips.push(chipBtn('is-egress', 'egress', r.cc, (r.active_flows > 0 ? ' is-live' : '') + (isSelected('egress', r.cc) ? ' is-selected' : ''),
-				'<span class="mono" style="font-weight:700;color:var(--ink-primary);letter-spacing:0.02em;">' + esc(r.cc) + '</span><span class="mono zora-pm-chip-meta">' + r.node_count + (r.min_latency_ms != null ? (' · ' + r.min_latency_ms + 'ms') : '') + '</span>'));
-		});
-		model.direct_egress.regions.slice(0, 4).forEach(function(dr) {
-			chips.push(chipBtn('is-direct', 'direct', dr.cc, isSelected('direct', dr.cc) ? ' is-selected' : '',
-				'<span class="zora-pm-chip-dot is-direct"></span><span>' + (en ? 'Direct ' : '直连 ') + esc(getCCInfo(dr.cc).cc) + '</span><span class="mono zora-pm-chip-meta">' + dr.active_flows + '</span>'));
-		});
-
-		/* space #6: hide duplicate node chips unless a node is selected or map is zoomed */
-		var showChips = !!(sel || this.customZoom || this.boxZoomMode || this.vp.w < 760);
+		this.closePillPopover(true);
 		body.innerHTML = '<div class="zora-pm-wrap"><div class="zora-pm-stage' + (this.boxZoomMode ? ' is-boxzoom' : (this.vp.w < 799 ? ' is-pannable' : '')) + '" id="zora-pm-stage">' +
 			svgHtml + '<div class="zora-pm-box" id="zora-pm-box" hidden></div>' + controlsHtml + '<div class="zora-pm-tooltip" id="zora-pm-tooltip" hidden></div></div>' +
-			stripHtml + '<div class="zora-pm-chips" id="zora-pm-chips"' + (showChips ? '' : ' hidden') + '>' + chips.join('') + '</div></div>';
+			stripHtml + '</div>';
 
-		if (prevChipsScrollLeft > 0) { var newChips = body.querySelector('#zora-pm-chips'); if (newChips) newChips.scrollLeft = prevChipsScrollLeft; }
 		if (prevBodyScrollTop > 0) body.scrollTop = prevBodyScrollTop;
 		this._pinMeta = pinMeta; this._lastStructSig = structSig; this._lastRenderSig = renderSig;
 		this.bindStageEvents(body);
@@ -1033,7 +1154,13 @@ return baseclass.extend({
 			}
 		});
 		body.querySelectorAll('[data-pm-open-kind]').forEach(function(btn) {
-			btn.addEventListener('click', function() { self.openRegionDrawer(btn.getAttribute('data-pm-open-kind'), btn.getAttribute('data-pm-open-key') || ''); });
+			btn.addEventListener('click', function() { self.closePillPopover(true); self.openRegionDrawer(btn.getAttribute('data-pm-open-kind'), btn.getAttribute('data-pm-open-key') || ''); });
+		});
+		body.querySelectorAll('[data-pm-pop]').forEach(function(btn) {
+			btn.addEventListener('click', function(ev) {
+				ev.stopPropagation();
+				self.togglePillPopover(btn.getAttribute('data-pm-pop'), btn);
+			});
 		});
 
 		if (!stage) return;
@@ -1124,9 +1251,23 @@ return baseclass.extend({
 			window.addEventListener('pointermove', onMove); window.addEventListener('pointerup', onEnd); window.addEventListener('pointercancel', onEnd);
 		});
 
+		stage.addEventListener('click', function(ev) {
+			if (!svg || self._didDrag) return;
+			var t = ev.target;
+			if (t && t.closest && (t.closest('.zora-pm-controls') || t.closest('[data-pm-kind]') || t.closest('.zora-pm-tooltip'))) return;
+			if (self._pmPopEl && self._pmPopEl.contains && self._pmPopEl.contains(t)) return;
+			self.clearSelection();
+		});
+
 		if (!this._boundKeyEvt) {
 			this._boundKeyEvt = true;
-			window.addEventListener('keydown', function(ev) { if (ev.key === 'Escape' && self.boxZoomMode) { self.boxZoomMode = false; self.applyLiveViewport(); } });
+			this._keyHandler = function(ev) {
+				if (ev.key !== 'Escape') return;
+				if (self.boxZoomMode) { self.boxZoomMode = false; self.applyLiveViewport(); return; }
+				if (self._pmPopEl) { self.closePillPopover(); return; }
+				if (self.selected) self.clearSelection();
+			};
+			window.addEventListener('keydown', this._keyHandler);
 		}
 	},
 
@@ -1417,6 +1558,7 @@ return baseclass.extend({
 
 	openRegionDrawer: function(kind, key) {
 		if (!this.data) return;
+		this.closePillPopover(true);
 		var d = this._prepDrawer(); if (!d) return;
 		var self = this, en = zi18n.isEn(), model = normalizeProxyModel(this.data);
 		this.selected = { kind: kind, key: key }; this.render();

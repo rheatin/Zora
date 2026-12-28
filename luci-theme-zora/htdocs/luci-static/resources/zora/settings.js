@@ -1467,15 +1467,42 @@ return baseclass.extend({
 			'</div><input type="text" class="zora-input" id="zora-g-ip-filter" style="flex:1 1 160px;min-width:140px;" placeholder="' + esc(L('过滤 IP / 备注 / 来源…', 'Filter IP, note, or source...')) + '"></div>' +
 			'<div class="zora-scroll-table" id="zora-g-ip-list">' + self.renderIpRowsHtml(ips, '') + '</div>';
 
-		/* Card 4: Reusable Block Schedules */
+		/* Card 4: Reusable Block Schedules (Weekly / Monthly / One-time) */
 		var schedBody =
 			'<div class="zora-sch-form">' +
 				'<input type="text" class="zora-input" id="zora-g-sch-name" placeholder="' + esc(L('策略名称，如：工作日夜间', 'Profile name, e.g. Weeknight')) + '">' +
-				zui.buildTimeTrackHtml({ start: '23:00', stop: '07:00', startId: 'zora-g-sch-start', stopId: 'zora-g-sch-stop' }) +
-				'<div class="zora-sch-footer">' +
+				'<div class="seg-control zora-sch-mode-seg" id="zora-g-sch-mode" role="group" aria-label="' + esc(L('定时模式', 'Schedule mode')) + '">' +
+					'<button type="button" class="seg-btn is-active" data-sch-mode="weekly" aria-pressed="true">' + esc(L('每周循环', 'Weekly')) + '</button>' +
+					'<button type="button" class="seg-btn" data-sch-mode="monthly" aria-pressed="false">' + esc(L('每月固定日', 'Monthly')) + '</button>' +
+					'<button type="button" class="seg-btn" data-sch-mode="once" aria-pressed="false">' + esc(L('指定时间段', 'One-time')) + '</button>' +
+				'</div>' +
+				'<div class="zora-sch-panel" data-sch-panel="weekly">' +
+					'<div class="zora-field-label">' + esc(L('生效星期', 'Active days')) + '</div>' +
 					'<div class="zora-day-seg" id="zora-g-sch-days" role="group" aria-label="' + esc(L('生效星期', 'Active days')) + '">' + [1, 2, 3, 4, 5, 6, 0].map(function(d) {
 						return '<button type="button" class="zora-day-btn is-on" data-day="' + d + '" aria-pressed="true">' + esc(L('周' + dayZh[d], dayEn[d])) + '</button>';
 					}).join('') + '</div>' +
+				'</div>' +
+				'<div class="zora-sch-panel" data-sch-panel="monthly" hidden>' +
+					'<div class="zora-field-label">' + esc(L('每月生效日期', 'Days of month')) + '</div>' +
+					'<div class="zora-sch-month-presets" id="zora-g-sch-month-presets">' +
+						[{ k: '1', zh: '月初 1', en: 'Start 1' }, { k: '15', zh: '月中 15', en: 'Mid 15' }, { k: '28-31', zh: '月末 28–31', en: 'End 28–31' }].map(function(pr) {
+							return '<button type="button" class="micro-pill zora-sch-month-preset" data-sch-month-preset="' + pr.k + '" aria-pressed="false">' + esc(L(pr.zh, pr.en)) + '</button>';
+						}).join('') +
+					'</div>' +
+					'<div class="zora-sch-month-grid" id="zora-g-sch-month-days" role="group" aria-label="' + esc(L('每月生效日期', 'Days of month')) + '">' +
+						(function() { var out = []; for (var d = 1; d <= 31; d++) out.push('<button type="button" class="zora-day-btn zora-sch-mday-btn" data-mday="' + d + '" aria-pressed="false">' + d + '</button>'); return out.join(''); })() +
+					'</div>' +
+				'</div>' +
+				'<div class="zora-sch-time" id="zora-g-sch-time-wrap">' +
+					zui.buildTimeTrackHtml({ start: '23:00', stop: '07:00', startId: 'zora-g-sch-start', stopId: 'zora-g-sch-stop' }) +
+				'</div>' +
+				'<div class="zora-sch-panel" data-sch-panel="once" hidden>' +
+					'<div class="zora-sch-dt-wrap">' +
+						'<label class="zora-sch-dt-field"><span>' + esc(L('开始时间', 'Start')) + '</span><input type="datetime-local" class="zora-dt-input zora-sch-dt" id="zora-g-sch-start-at" name="start_at" step="60"></label>' +
+						'<label class="zora-sch-dt-field"><span>' + esc(L('结束时间', 'End')) + '</span><input type="datetime-local" class="zora-dt-input zora-sch-dt" id="zora-g-sch-end-at" name="end_at" step="60"></label>' +
+					'</div>' +
+				'</div>' +
+				'<div class="zora-sch-footer">' +
 					'<div class="zora-sch-actions">' +
 						'<button type="button" class="btn-ghost" id="zora-g-sch-cancel" hidden>' + esc(L('取消', 'Cancel')) + '</button>' +
 						'<button type="button" class="btn-tactile is-primary" id="zora-g-sch-add">' + esc(L('+ 添加策略', '+ Add Schedule')) + '</button>' +
@@ -1484,13 +1511,16 @@ return baseclass.extend({
 			'</div><div class="zora-divider"></div>' +
 			'<div><div class="zora-field-label">' + esc(L('已创建策略', 'Saved Profiles')) + ' (' + scheds.length + ')</div><div class="zora-list-stack" style="margin-top:8px;">' +
 				(scheds.length ? scheds.map(function(r) {
-					var dTxt = asArr(r.days).map(function(d) { return L('周' + (dayZh[d] || d), dayEn[d] || String(d)); }).join(' ');
-					var titleTxt = zrpc.stripEmoji(r.name) || (r.start + '–' + r.stop);
+					var summaryTxt = (zwidgets && typeof zwidgets.formatSchedSummary === 'function') ? zwidgets.formatSchedSummary(r, zi18n.isEn()) : (r.start_at ? (r.start_at + ' → ' + r.end_at) : ((r.start || '') + '–' + (r.stop || '')));
+					var titleTxt = zrpc.stripEmoji(r.name) || summaryTxt;
 					var bg = asArr(r.bound_groups).filter(Boolean);
 					var boundH = bg.length ? dom.badge(L('已绑定: ', 'Bound: ') + bg.join(', ')) : '<span class="zora-muted-note">' + esc(L('未绑定分组', 'Unbound')) + '</span>';
+					var stateBadge = r.expired === true
+						? (' ' + dom.badge(L('已结束', 'Expired'), 'zora-sched-expired'))
+						: (r.active ? (' ' + dom.badge(L('生效中', 'Active'), 'is-danger')) : '');
 					return toggleRow(
-						esc(titleTxt) + (r.mac ? ' ' + dom.badge(r.mac, 'mono') : '') + (r.active ? ' ' + dom.badge(L('生效中', 'Active'), 'is-danger') : ''),
-						'<span class="mono">' + esc(dTxt) + ' · ' + esc(r.start) + '–' + esc(r.stop) + '</span> ' + boundH,
+						esc(titleTxt) + (r.mac ? ' ' + dom.badge(r.mac, 'mono') : '') + stateBadge,
+						'<span class="mono zora-sch-summary">' + esc(summaryTxt) + '</span> ' + boundH,
 						'<div class="zora-btn-row">' +
 							actBtn(L('编辑', 'Edit'), 'btn-ghost', { 'data-edit-sch': r.id }) +
 							actBtn(L('删除', 'Delete'), 'btn-ghost is-danger-txt', { 'data-del-sch': r.id }) + '</div>',
@@ -1699,29 +1729,108 @@ return baseclass.extend({
 				.catch(function(e) { btn.disabled = false; toast(zi18n.t('dom.toast_allow_del_failed', { msg: (e && e.message) || '' }), 'danger'); });
 		});
 
-		this.bodyEl.querySelectorAll('#zora-g-sch-days [data-day]').forEach(function(btn) {
-			btn.addEventListener('click', function() { var next = !btn.classList.contains('is-on'); btn.classList.toggle('is-on', next); btn.setAttribute('aria-pressed', next ? 'true' : 'false'); });
-		});
-		var editingSchedId = null, schedMap = {};
+		var editingSchedId = null, schedMap = {}, schedMode = 'weekly';
 		curScheds.forEach(function(r) { if (r && r.id != null) schedMap[String(r.id)] = r; });
 		var schAdd = gEl('zora-g-sch-add'), schCancel = gEl('zora-g-sch-cancel'), schName = gEl('zora-g-sch-name');
 		var schStart = gEl('zora-g-sch-start'), schStop = gEl('zora-g-sch-stop');
+		var schStartAt = gEl('zora-g-sch-start-at'), schEndAt = gEl('zora-g-sch-end-at');
+		var readMonthDays = function() {
+			var out = [];
+			self.bodyEl.querySelectorAll('#zora-g-sch-month-days [data-mday].is-on').forEach(function(b) { out.push(Number(b.getAttribute('data-mday'))); });
+			return out.filter(function(n) { return isFinite(n) && n >= 1 && n <= 31; }).sort(function(a, b) { return a - b; });
+		};
+		var syncMonthPresetState = function() {
+			var md = readMonthDays().join(',');
+			self.bodyEl.querySelectorAll('[data-sch-month-preset]').forEach(function(b) {
+				var k = b.getAttribute('data-sch-month-preset') || '';
+				var target = k === '28-31' ? '28,29,30,31' : String(Number(k));
+				var on = md === target;
+				b.classList.toggle('is-active', on);
+				b.setAttribute('aria-pressed', on ? 'true' : 'false');
+			});
+		};
+		var writeMonthDays = function(raw) {
+			var set = {};
+			var src = Array.isArray(raw) ? raw : String(raw == null ? '' : raw).split(/[^0-9]+/);
+			src.forEach(function(v) { var n = Number(v); if (isFinite(n) && Math.floor(n) === n && n >= 1 && n <= 31) set[n] = true; });
+			self.bodyEl.querySelectorAll('#zora-g-sch-month-days [data-mday]').forEach(function(b) {
+				var on = !!set[Number(b.getAttribute('data-mday'))];
+				b.classList.toggle('is-on', on);
+				b.setAttribute('aria-pressed', on ? 'true' : 'false');
+			});
+			syncMonthPresetState();
+		};
+		var writeDays = function(raw) {
+			var set = {};
+			var src = Array.isArray(raw) ? raw : String(raw == null ? '' : raw).split(/[^0-9]+/);
+			src.forEach(function(v) { var n = Number(v); if (isFinite(n) && Math.floor(n) === n && n >= 0 && n <= 6) set[n] = true; });
+			self.bodyEl.querySelectorAll('#zora-g-sch-days [data-day]').forEach(function(b) {
+				var on = !!set[Number(b.getAttribute('data-day'))];
+				b.classList.toggle('is-on', on);
+				b.setAttribute('aria-pressed', on ? 'true' : 'false');
+			});
+		};
+		var pad2n = function(n) { return (n < 10 ? '0' : '') + n; };
+		var dateToDtInput = function(d) { return d.getFullYear() + '-' + pad2n(d.getMonth() + 1) + '-' + pad2n(d.getDate()) + 'T' + pad2n(d.getHours()) + ':' + pad2n(d.getMinutes()); };
+		var tsToDtInput = function(ts) { var n = Number(ts); if (!n) return ''; return dateToDtInput(new Date(n * 1000)); };
+		var setDefaultOnceRange = function() {
+			var nowMs = Date.now();
+			if (schStartAt && !schStartAt.value) schStartAt.value = dateToDtInput(new Date(nowMs + 10 * 60 * 1000));
+			if (schEndAt && !schEndAt.value) schEndAt.value = dateToDtInput(new Date(nowMs + 2 * 60 * 60 * 1000));
+		};
+		var syncTimeTrackValues = function() {
+			if (schStart) { schStart.dispatchEvent(new Event('blur')); schStart.dispatchEvent(new Event('change', { bubbles: true })); }
+			if (schStop) { schStop.dispatchEvent(new Event('blur')); schStop.dispatchEvent(new Event('change', { bubbles: true })); }
+		};
+		var applySchedMode = function(mode) {
+			schedMode = (mode === 'monthly' || mode === 'once') ? mode : 'weekly';
+			self.bodyEl.querySelectorAll('#zora-g-sch-mode [data-sch-mode]').forEach(function(b) {
+				var on = b.getAttribute('data-sch-mode') === schedMode;
+				b.classList.toggle('is-active', on);
+				b.setAttribute('aria-pressed', on ? 'true' : 'false');
+			});
+			self.bodyEl.querySelectorAll('[data-sch-panel]').forEach(function(p) {
+				p.hidden = p.getAttribute('data-sch-panel') !== schedMode;
+			});
+			var timeWrap = gEl('zora-g-sch-time-wrap');
+			if (timeWrap) timeWrap.hidden = (schedMode === 'once');
+			if (schedMode === 'monthly' && !readMonthDays().length) writeMonthDays([1]);
+			if (schedMode === 'once') setDefaultOnceRange();
+		};
+		this.bodyEl.querySelectorAll('#zora-g-sch-mode [data-sch-mode]').forEach(function(btn) {
+			btn.addEventListener('click', function() { applySchedMode(btn.getAttribute('data-sch-mode')); });
+		});
+		this.bodyEl.querySelectorAll('#zora-g-sch-days [data-day]').forEach(function(btn) {
+			btn.addEventListener('click', function() { var next = !btn.classList.contains('is-on'); btn.classList.toggle('is-on', next); btn.setAttribute('aria-pressed', next ? 'true' : 'false'); });
+		});
+		this.bodyEl.querySelectorAll('#zora-g-sch-month-days [data-mday]').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				var next = !btn.classList.contains('is-on');
+				btn.classList.toggle('is-on', next);
+				btn.setAttribute('aria-pressed', next ? 'true' : 'false');
+				syncMonthPresetState();
+			});
+		});
+		this.bodyEl.querySelectorAll('[data-sch-month-preset]').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				var raw = btn.getAttribute('data-sch-month-preset') || '';
+				var days = raw === '28-31' ? [28, 29, 30, 31] : [Number(raw)].filter(function(n) { return isFinite(n) && n >= 1 && n <= 31; });
+				writeMonthDays(days);
+			});
+		});
 		var setSchedEditMode = function(rule) {
 			if (rule) {
 				editingSchedId = String(rule.id);
+				var mode = (rule.mode === 'monthly' || rule.mode === 'once') ? rule.mode : 'weekly';
 				if (schName) schName.value = zrpc.stripEmoji(rule.name) || rule.name || '';
 				if (schStart) schStart.value = rule.start || '23:00';
 				if (schStop) schStop.value = rule.stop || '07:00';
-				if (schStart) { schStart.dispatchEvent(new Event('blur')); schStart.dispatchEvent(new Event('change', { bubbles: true })); }
-				if (schStop) { schStop.dispatchEvent(new Event('blur')); schStop.dispatchEvent(new Event('change', { bubbles: true })); }
-				var daySet = {};
-				var rawDays = Array.isArray(rule.days) ? rule.days : String(rule.days || '').split(',');
-				rawDays.forEach(function(d) { var s = String(d).trim(); if (s !== '') daySet[s] = true; });
-				self.bodyEl.querySelectorAll('#zora-g-sch-days [data-day]').forEach(function(b) {
-					var on = !!daySet[String(b.getAttribute('data-day'))];
-					b.classList.toggle('is-on', on);
-					b.setAttribute('aria-pressed', on ? 'true' : 'false');
-				});
+				syncTimeTrackValues();
+				writeDays(rule.days);
+				writeMonthDays(rule.month_days);
+				if (schStartAt) schStartAt.value = rule.start_at ? String(rule.start_at).trim().replace(' ', 'T').slice(0, 16) : tsToDtInput(rule.start_ts);
+				if (schEndAt) schEndAt.value = rule.end_at ? String(rule.end_at).trim().replace(' ', 'T').slice(0, 16) : tsToDtInput(rule.end_ts);
+				applySchedMode(mode);
 				if (schAdd) schAdd.textContent = L('保存修改', 'Save Changes');
 				if (schCancel) schCancel.hidden = false;
 				self.bodyEl.querySelectorAll('[data-sch-row]').forEach(function(row) {
@@ -1735,12 +1844,12 @@ return baseclass.extend({
 				if (schName) schName.value = '';
 				if (schStart) schStart.value = '23:00';
 				if (schStop) schStop.value = '07:00';
-				if (schStart) { schStart.dispatchEvent(new Event('blur')); schStart.dispatchEvent(new Event('change', { bubbles: true })); }
-				if (schStop) { schStop.dispatchEvent(new Event('blur')); schStop.dispatchEvent(new Event('change', { bubbles: true })); }
-				self.bodyEl.querySelectorAll('#zora-g-sch-days [data-day]').forEach(function(b) {
-					b.classList.add('is-on');
-					b.setAttribute('aria-pressed', 'true');
-				});
+				syncTimeTrackValues();
+				writeDays([0, 1, 2, 3, 4, 5, 6]);
+				writeMonthDays([]);
+				if (schStartAt) schStartAt.value = '';
+				if (schEndAt) schEndAt.value = '';
+				applySchedMode('weekly');
 				if (schAdd) schAdd.textContent = L('+ 添加策略', '+ Add Schedule');
 				if (schCancel) schCancel.hidden = true;
 				self.bodyEl.querySelectorAll('[data-sch-row]').forEach(function(row) {
@@ -1750,19 +1859,36 @@ return baseclass.extend({
 		};
 		var submitSched = function() {
 			if (!schAdd) return;
-			var name = (schName && schName.value || '').trim(), st = gVal('zora-g-sch-start'), sp = gVal('zora-g-sch-stop'), days = [];
-			self.bodyEl.querySelectorAll('#zora-g-sch-days [data-day].is-on').forEach(function(b) { days.push(b.getAttribute('data-day')); });
-			if (!days.length) { toast(L('请至少选择一天', 'Select at least one day'), 'warn'); return; }
-			if (!st || !sp || st === sp) { toast(L('请设置不同的起止时间', 'Start and end time must differ'), 'warn'); return; }
+			var name = (schName && schName.value || '').trim(), mode = schedMode || 'weekly';
+			var st = '', sp = '', daysStr = '', monthStr = '', startAt = '', endAt = '';
+			if (mode === 'once') {
+				startAt = (schStartAt && schStartAt.value || '').trim();
+				endAt = (schEndAt && schEndAt.value || '').trim();
+				if (!startAt || !endAt) { toast(L('请填写开始和结束时间', 'Enter both start and end times'), 'warn'); return; }
+				if (endAt <= startAt) { toast(L('结束时间必须晚于开始时间', 'End time must be after start time'), 'warn'); return; }
+			} else {
+				st = gVal('zora-g-sch-start'); sp = gVal('zora-g-sch-stop');
+				if (!st || !sp || st === sp) { toast(L('请设置不同的起止时间', 'Start and end time must differ'), 'warn'); return; }
+				if (mode === 'monthly') {
+					var md = readMonthDays();
+					if (!md.length) { toast(L('请至少选择一个每月日期', 'Select at least one day of month'), 'warn'); return; }
+					monthStr = md.join(',');
+				} else {
+					var days = [];
+					self.bodyEl.querySelectorAll('#zora-g-sch-days [data-day].is-on').forEach(function(b) { days.push(b.getAttribute('data-day')); });
+					if (!days.length) { toast(L('请至少选择一天', 'Select at least one day'), 'warn'); return; }
+					daysStr = days.join(',');
+				}
+			}
 			var editId = editingSchedId;
 			if (editId) {
-				runBtn(schAdd, function() { return zrpc.callSchedSet(editId, days.join(','), st, sp, name); }, function() {
+				runBtn(schAdd, function() { return zrpc.callSchedSet(editId, daysStr, st, sp, name, mode, monthStr, startAt, endAt); }, function() {
 					editingSchedId = null;
 					toast(L('策略已更新', 'Schedule updated'), 'ok');
 					self.renderGuard(true);
 				}, L('更新失败', 'Update failed'), true);
 			} else {
-				runBtn(schAdd, function() { return zrpc.callSchedAdd('', days.join(','), st, sp, name); }, function() {
+				runBtn(schAdd, function() { return zrpc.callSchedAdd('', daysStr, st, sp, name, mode, monthStr, startAt, endAt); }, function() {
 					toast(L('策略已添加', 'Schedule added'), 'ok');
 					self.renderGuard(true);
 				}, L('添加失败', 'Add failed'), true);

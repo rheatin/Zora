@@ -1763,10 +1763,10 @@ check('P6.9a Space-saving UI: History/Security/Domains/Topology/Real-Time', () =
 	assert.ok(!widgetsSrc.includes('class="zora-dr-health tabular"'), 'Domains body health strip must be removed');
 	assert.ok(/zora-dr-meta-hint" title=/.test(widgetsSrc), 'Domains suffix hint must move to tooltip');
 	assert.ok(/\.zora-dr-health-pill\s*\{/.test(css), 'Domains health pill CSS missing');
-	// #6 Topology: chips hidden unless selected/zoomed
-	assert.ok(proxySrc.includes('var showChips = !!(sel || this.customZoom || this.boxZoomMode || this.vp.w < 760)'), 'Topology chips visibility condition missing');
-	assert.ok(proxySrc.includes("(showChips ? '' : ' hidden')"), 'Topology chips must be hidden by default');
-	assert.ok(/\.zora-pm-chips\[hidden\]\s*\{/.test(css), 'Topology hidden chips CSS missing');
+	// #6 Topology: zero-shift popovers replace bottom chips row
+	assert.ok(!proxySrc.includes('zora-pm-chips') && !proxySrc.includes('showChips'), 'Topology layout-shifting chips row must be removed');
+	assert.ok(proxySrc.includes('data-pm-pop="egress"') && proxySrc.includes('data-pm-pop="direct"'), 'Topology summary pills must be popover triggers');
+	assert.ok(/\.zora-pm-popover\s*\{[^}]*position:\s*absolute/.test(css), 'Topology popover must float without shifting layout');
 	// #8 Real-Time: custom range capsule overlays chart stage
 	assert.ok(liveSrc.includes("E('div', { 'class': 'bento-body', id: 'zora-live-chart-body' }, [customBar])"), 'Real-Time custom bar must mount inside chart body/stage');
 	assert.ok(liveSrc.includes('newStage.appendChild(keepCustomBar)'), 'Real-Time custom bar must survive skeleton rebuilds');
@@ -1954,6 +1954,142 @@ check('P6.13 Full error visibility: AutoDirect banner, Feeds inline error, wrapp
 	assert.ok(menuSrc.includes("tone === 'danger' ? ' is-danger' : ''"), 'showToast must apply is-danger class for danger tone');
 	assert.ok(/\.zora-toast\.is-danger \.zora-toast-msg[\s\S]*?-webkit-line-clamp:\s*3/.test(css), 'danger toast message must wrap up to 3 lines');
 	assert.ok(/\.zora-toast\.is-danger \.zora-toast-msg[^{]*\{[^}]*text-overflow:\s*clip/.test(css), 'danger toast must disable single-line ellipsis clipping');
+});
+
+check('P6.14 Curfew UI polish: fixed-height schedule button, locked popover edge, distinct perm/release buttons', () => {
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	// 1) No dynamic schedule-tags row; count lives inside the trigger button; full names+state in tooltip.
+	assert.ok(!widgetsSrc.includes('zora-gc-sched-tags'), 'dynamic .zora-gc-sched-tags row must be removed from widgets.js');
+	assert.ok(!widgetsSrc.includes('schedTagsHtml'), 'dynamic schedule tags markup must be removed');
+	assert.ok(!css.includes('.zora-gc-sched-tags') && !css.includes('.zora-gc-sched-tag '), 'unused schedule-tags CSS must be removed');
+	assert.ok(/var schedCount = gs\.boundProfiles\.length;/.test(widgetsSrc), 'schedule trigger count must use boundProfiles.length');
+	assert.ok(widgetsSrc.includes("esc(schedCount ? L('定时 (' + schedCount + ') ▾', 'Schedule (' + schedCount + ') ▾') : L('定时 ▾', 'Schedule ▾'))"), 'schedule count must stay inside the trigger label');
+	assert.ok(widgetsSrc.includes("L('已绑定定时策略: ', 'Bound schedules: ')") && widgetsSrc.includes('r.active ? L(') && widgetsSrc.includes("'（生效中）'") && widgetsSrc.includes("'（未生效）'"), 'button tooltip must list full bound schedule names with active state');
+	assert.ok(widgetsSrc.includes("esc(boundScheduleTip)"), 'bound schedule tooltip must be escaped into the trigger title');
+	assert.ok(widgetsSrc.includes('var optName = stripEmoji(r.name) || metaTxt;') && widgetsSrc.includes("var optTip = optName + ' · ' + stateTxt"), 'popover items must expose full name + active state in title');
+	// 2) Popover placement locked to initial edge, re-synced after updates, scroll/resize rAF-coalesced and cleaned up.
+	assert.ok(widgetsSrc.includes('var placement = null;'), 'popover placement lock variable missing');
+	assert.ok(widgetsSrc.includes("placement = (!fitsBelow && fitsAbove) ? 'top' : 'bottom';"), 'initial popover edge must be decided once from fit');
+	assert.ok(widgetsSrc.includes("var openAbove = placement === 'top';"), 'repositioning must reuse the locked edge, not flip across the button');
+	assert.ok(!/flipped\s*=/.test(widgetsSrc), 'old per-call flip logic must be removed');
+	assert.ok(/self\.updateGroupsCurfew\(\);[\s\S]{0,180}?positionMenu\(\)/.test(widgetsSrc), 'checkbox handler must re-sync positionMenu after updateGroupsCurfew');
+	assert.ok(/renderMenu\(false\); self\.updateGroupsCurfew\(\);[\s\S]{0,220}?positionMenu\(\);/.test(widgetsSrc), 'async schedule render must re-sync positionMenu after updateGroupsCurfew');
+	assert.ok(widgetsSrc.includes("window.addEventListener('scroll', onScroll, { capture: true, passive: true });"), 'scroll capture listener must be passive');
+	assert.ok(widgetsSrc.includes("window.addEventListener('resize', onResize, { passive: true });"), 'resize listener must be passive');
+	assert.ok(widgetsSrc.includes('requestAnimationFrame(function()') && widgetsSrc.includes('cancelAnimationFrame(rafId)'), 'scroll/resize repositioning must coalesce with rAF and cancel on cleanup');
+	assert.ok(/window\.removeEventListener\('scroll', onScroll, true\);\s*window\.removeEventListener\('resize', onResize\);/.test(widgetsSrc), '_schedMenuCleanup must remove scroll and resize listeners');
+	assert.ok(widgetsSrc.includes('var schedulePosition = function()') && widgetsSrc.includes('schedulePosition();'), 'scroll/resize handlers must schedule repositioning');
+	// 3) Distinct permanently-danger vs safe-release action buttons, with theme-aware states.
+	assert.ok(widgetsSrc.includes('class="micro-pill is-xs zora-gc-perm-btn"'), 'Forever button must use zora-gc-perm-btn');
+	assert.ok(widgetsSrc.includes('class="micro-pill is-xs zora-gc-rel-btn"'), 'Release button must use zora-gc-rel-btn');
+	assert.ok(!widgetsSrc.includes("permBtn = '<button type=\"button\" class=\"micro-pill is-xs is-danger-txt\""), 'Forever button must not share old is-danger-txt pill');
+	assert.ok(!widgetsSrc.includes("relBtn = function(lbl, tip) { return '<button type=\"button\" class=\"micro-pill is-xs is-danger-txt\""), 'Release button must not share old is-danger-txt pill');
+	assert.ok(/\.zora-gc-acts \.micro-pill\.zora-gc-perm-btn:not\(\.is-live\):not\(\.is-active\)\s*\{[^}]*color:\s*var\(--danger\)[^}]*background:\s*var\(--danger-soft\)[^}]*font-weight:\s*var\(--fw-semibold\)/.test(css), 'perm button CSS must use danger text/soft background/semibold');
+	assert.ok(/\.zora-gc-acts \.micro-pill\.zora-gc-rel-btn:not\(\.is-live\):not\(\.is-active\)\s*\{[^}]*color:\s*var\(--ok\)[^}]*background:\s*var\(--ok-soft\)[^}]*font-weight:\s*var\(--fw-semibold\)/.test(css), 'release button CSS must use ok text/soft background/semibold');
+	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-gc-acts \.micro-pill\.zora-gc-perm-btn:not\(\.is-live\):not\(\.is-active\)/.test(css), 'perm button needs dark-theme token override');
+	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-gc-acts \.micro-pill\.zora-gc-rel-btn:not\(\.is-live\):not\(\.is-active\)/.test(css), 'release button needs dark-theme token override');
+	assert.ok(/\.zora-gc-acts \.micro-pill\.zora-gc-perm-btn:not\(\.is-live\):not\(\.is-active\):hover\s*\{[^}]*var\(--danger\)/.test(css), 'perm button hover state missing');
+	assert.ok(/\.zora-gc-acts \.micro-pill\.zora-gc-rel-btn:not\(\.is-live\):not\(\.is-active\):hover\s*\{[^}]*var\(--ok\)/.test(css), 'release button hover state missing');
+	assert.ok(/\.zora-gc-acts \.micro-pill\.zora-gc-perm-btn:focus-visible,\s*\.zora-gc-acts \.micro-pill\.zora-gc-rel-btn:focus-visible\s*\{[^}]*outline:/.test(css), 'perm/release focus-visible states missing');
+});
+
+check('P6.15 Three-mode Block Schedules: weekly/monthly/once backend UI, formatting, expired state', () => {
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	// rpc.js trailing optional args preserve existing callers while exposing new params.
+	assert.ok(rpcSrc.includes("callSchedAdd: ['schedadd', 'mac,days,start,stop,name,mode,month_days,start_at,end_at', 1]"), 'callSchedAdd signature must include mode/month_days/start_at/end_at');
+	assert.ok(rpcSrc.includes("callSchedSet: ['schedset', 'id,days,start,stop,name,mode,month_days,start_at,end_at', 1]"), 'callSchedSet signature must include mode/month_days/start_at/end_at');
+	// Settings 3-mode segmented control + panels.
+	assert.ok(settingsSrc.includes('zora-sch-mode-seg') && settingsSrc.includes('data-sch-mode="weekly"') && settingsSrc.includes('data-sch-mode="monthly"') && settingsSrc.includes('data-sch-mode="once"'), '3-mode segmented toggle missing');
+	for (const label of ["L('每周循环', 'Weekly')", "L('每月固定日', 'Monthly')", "L('指定时间段', 'One-time')"]) {
+		assert.ok(settingsSrc.includes(label), `missing mode label: ${label}`);
+	}
+	assert.ok(settingsSrc.includes('for (var d = 1; d <= 31; d++)') && settingsSrc.includes('data-mday="'), '1–31 month-day grid missing');
+	assert.ok(settingsSrc.includes('data-sch-month-preset="') && settingsSrc.includes('月初 1') && settingsSrc.includes('月中 15') && settingsSrc.includes('月末 28–31'), 'month-day presets missing');
+	assert.ok(settingsSrc.includes('type="datetime-local"') && settingsSrc.includes('id="zora-g-sch-start-at"') && settingsSrc.includes('id="zora-g-sch-end-at"'), 'one-time datetime-local inputs missing');
+	assert.ok(settingsSrc.includes('nowMs + 10 * 60 * 1000') && settingsSrc.includes('nowMs + 2 * 60 * 60 * 1000'), 'one-time defaults must be now+10m / now+2h');
+	assert.ok(settingsSrc.includes('writeMonthDays') && settingsSrc.includes('applySchedMode') && settingsSrc.includes('schStartAt') && settingsSrc.includes('schEndAt'), 'edit form must populate monthly/month/once fields');
+	assert.ok(settingsSrc.includes('zrpc.callSchedSet(editId, daysStr, st, sp, name, mode, monthStr, startAt, endAt)'), 'schedset must send mode/month_days/start_at/end_at');
+	assert.ok(settingsSrc.includes("zrpc.callSchedAdd('', daysStr, st, sp, name, mode, monthStr, startAt, endAt)"), 'schedadd must send mode/month_days/start_at/end_at');
+	assert.ok(settingsSrc.includes('zwidgets.formatSchedSummary(r, zi18n.isEn())') && settingsSrc.includes('r.expired === true') && settingsSrc.includes("L('已结束', 'Expired')"), 'settings list must use summary labels and expired pill');
+	// Widgets formatting helpers + popover/tooltip monthly/once labels and expired badge.
+	assert.ok(widgetsSrc.includes('function formatSchedSummary(rule, en)') && widgetsSrc.includes('function formatSchedMonthLabel(') && widgetsSrc.includes('function formatSchedWeekLabel('), 'schedule formatting helpers missing');
+	assert.ok(widgetsSrc.includes('formatSchedSummary(r, en)') && widgetsSrc.includes('formatSchedStateLabel(r, en)'), 'popover/tooltip must use shared schedule formatter/state');
+	assert.ok(widgetsSrc.includes('r.expired === true') && widgetsSrc.includes("L('已结束', 'Expired')") && widgetsSrc.includes('zora-sched-expired'), 'popover must show expired badge');
+	assert.ok(widgetsSrc.includes("r.expired === true ? L('（已结束）', ' (expired)')"), 'tooltip must indicate expired state');
+	// Actual summary formatter outputs match examples.
+	const wmod = createLuciSandbox().load('zora.widgets', ['formatSchedSummary', 'formatSchedStateLabel']);
+	const fmt = wmod.locals.formatSchedSummary, st = wmod.locals.formatSchedStateLabel;
+	assert.equal(typeof fmt, 'function');
+	assert.equal(fmt({ mode: 'weekly', days: [1, 2, 3, 4, 5], start: '23:00', stop: '07:00' }, false), '每周一~五 23:00–07:00');
+	assert.equal(fmt({ mode: 'monthly', month_days: '15,1,15', start: '23:00', stop: '07:00' }, false), '每月 1、15 日 23:00–07:00');
+	assert.equal(fmt({ mode: 'once', start_at: '2026-12-31 20:00', end_at: '2027-01-01 02:00' }, false), '2026-12-31 20:00 → 2027-01-01 02:00');
+	assert.equal(fmt({ mode: 'monthly', month_days: [1], start: '23:00', stop: '07:00' }, true), 'Monthly 1 23:00–07:00');
+	assert.equal(fmt({ mode: 'once', start_at: '2026-12-31 20:00', end_at: '2027-01-01 02:00' }, true), '2026-12-31 20:00 → 2027-01-01 02:00');
+	assert.equal(st({ expired: true, active: false }, false), '已结束');
+	assert.equal(st({ expired: true }, true), 'Expired');
+	// CSS: month grid, datetime inputs, theme tokens, expired pill.
+	assert.ok(/\.zora-sch-mode-seg\s*\{/.test(css), 'mode segment CSS missing');
+	assert.ok(/\.zora-sch-month-grid\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*repeat\(7,\s*minmax\(0,\s*1fr\)\)/.test(css), 'month day grid CSS missing');
+	assert.ok(/\.zora-sch-month-presets\s*\{/.test(css) && /\.zora-day-btn\.zora-sch-mday-btn\s*\{/.test(css), 'month presets/button CSS missing');
+	assert.ok(/\.zora-sch-dt-wrap\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(css), 'datetime input layout CSS missing');
+	assert.ok(/\.zora-sch-dt\s*\{[^}]*color-scheme:\s*light/.test(css) && /html\[data-zora-mode="dark"[\s\S]*?\.zora-sch-dt\s*\{[^}]*color-scheme:\s*dark/.test(css), 'datetime input must be styled for Light/Dark themes');
+	assert.ok(/\.badge-pill\.zora-sched-expired|\.zora-sched-expired/.test(css), 'expired pill CSS missing');
+});
+
+check('P6.16 Topology zero-shift floating popovers, pill triggers, selection + cleanup', () => {
+	const proxySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	// 1) No layout-shifting chips row; summary pills become accessible triggers with caret.
+	assert.ok(!proxySrc.includes('zora-pm-chips') && !proxySrc.includes('showChips'), 'layout-shifting chips row must be gone');
+	assert.ok(!/\.zora-pm-chips/.test(css), 'old chips CSS must be gone');
+	assert.ok(proxySrc.includes("pillHtml('button', 'is-egress is-trigger', ' type=\"button\" data-pm-pop=\"egress\" aria-haspopup=\"menu\" aria-expanded=\"false\""), 'Proxy Egress pill must be a menu trigger');
+	assert.ok(proxySrc.includes("pillHtml('button', 'is-direct is-trigger', ' type=\"button\" data-pm-pop=\"direct\" aria-haspopup=\"menu\" aria-expanded=\"false\""), 'Direct pill must be a menu trigger');
+	assert.ok(proxySrc.includes('zora-pm-pill-caret') && proxySrc.includes('▾'), 'pill triggers need subtle ▾ caret cue');
+	assert.ok(proxySrc.includes("pillHtml('div', 'is-hub'"), 'Gateway pill must remain an info card');
+	assert.ok(proxySrc.includes("pillHtml('button', 'is-attack', ' type=\"button\" data-pm-open-kind=\"ingress\" data-pm-open-key=\"attack\"'"), 'Blocked pill must stay a direct drawer button');
+	assert.ok(proxySrc.includes('/* space #6:'), '#6 marker missing');
+	// 2) Floating popover content for both categories.
+	assert.ok(proxySrc.includes('function buildPillPopoverHtml(model, kind, en, selected)'), 'popover HTML builder missing');
+	assert.ok(proxySrc.includes("model.lucky") && proxySrc.includes('Lucky Proxy') && proxySrc.includes('Lucky 反代'), 'Proxy Egress popover must list Lucky Proxy');
+	assert.ok(proxySrc.includes('model.wg && model.wg.available') && proxySrc.includes("'WireGuard'"), 'Proxy Egress popover must list WireGuard when available');
+	assert.ok(proxySrc.includes('model.egress_regions') && proxySrc.includes('node_count') && proxySrc.includes('min_latency_ms'), 'Proxy Egress popover must list region cc/node_count/min_latency_ms');
+	assert.ok(proxySrc.includes('model.direct_egress') && proxySrc.includes('active_flows'), 'Direct popover must list direct egress cc/active_flows');
+	assert.ok(proxySrc.includes("setAttribute('role', 'menu')") && proxySrc.includes('role="menuitem"'), 'popover ARIA menu roles missing');
+	const pmod = createLuciSandbox().load('zora.proxy_map', ['buildPillPopoverHtml']);
+	const buildPop = pmod.locals.buildPillPopoverHtml;
+	assert.equal(typeof buildPop, 'function');
+	const sample = {
+		lucky: true, wg: { available: true, running: true, online_peers: 1, peer_count: 2, listen_port: 51820 },
+		egress_regions: [{ cc: 'JP', node_count: 2, active_flows: 3, min_latency_ms: 42 }],
+		direct_egress: { regions: [{ cc: 'US', active_flows: 4, sample_hosts: [] }] }
+	};
+	const ep = buildPop(sample, 'egress', false, { kind: 'egress', key: 'JP' });
+	for (const needle of ['Lucky 反代', 'WireGuard', 'JP', '2 节点', '42ms', 'is-selected', 'role="menuitem"']) assert.ok(ep.includes(needle), `egress popover missing ${needle}`);
+	const dp = buildPop(sample, 'direct', false, null);
+	for (const needle of ['US', '4 活跃', 'data-pm-pop-kind="direct"', 'role="menuitem"']) assert.ok(dp.includes(needle), `direct popover missing ${needle}`);
+	// 3) Floating positioning + zero layout shift + theme/motion CSS.
+	assert.ok(/\.zora-pm-wrap\s*\{[^}]*position:\s*relative/.test(css), '.zora-pm-wrap must anchor absolute popover');
+	assert.ok(/\.zora-pm-popover\s*\{[^}]*position:\s*absolute/.test(css) && /\.zora-pm-popover\s*\{[^}]*opacity:\s*0/.test(css), 'popover must be an invisible absolute overlay until open');
+	assert.ok(/\.zora-pm-popover\.is-open\s*\{[^}]*opacity:\s*1/.test(css), 'popover open fade state missing');
+	assert.ok(/\.zora-pm-popover\s*\{[^}]*transition:\s*opacity\s+140ms/.test(css), 'popover needs 140ms fade');
+	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-pm-popover\s*\{/.test(css), 'popover needs dark-theme tokens');
+	assert.ok(/@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.zora-pm-popover[\s\S]*?transition:\s*none/.test(css), 'popover must be reduced-motion safe');
+	assert.ok(proxySrc.includes('openPillPopover') && proxySrc.includes('closePillPopover') && proxySrc.includes('togglePillPopover'), 'popover lifecycle methods missing');
+	assert.ok(proxySrc.includes("document.addEventListener('click', onDocClick, true)") && proxySrc.includes("document.removeEventListener('click', onDocClick, true)"), 'outside-click listener must be added and cleaned up');
+	assert.ok(proxySrc.includes("document.addEventListener('keydown', onDocKey, true)") && proxySrc.includes("document.removeEventListener('keydown', onDocKey, true)"), 'Escape listener must be added and cleaned up');
+	assert.ok(proxySrc.includes('this.closePillPopover(true);') && /destroy: function\(\) \{[\s\S]*?closePillPopover\(true\)/.test(proxySrc), 'destroy must clean up popover/listeners');
+	assert.ok(/body\.innerHTML = '<div class="zora-pm-wrap">/.test(proxySrc) && proxySrc.includes('this.closePillPopover(true);\n\t\tbody.innerHTML'), 'rerender must clean up old popover listeners before replacing DOM');
+	assert.ok(proxySrc.includes('self.closePillPopover(true);\n\t\t\t\tself.openRegionDrawer(k, key);'), 'clicking popover item must close popover and open drawer');
+	assert.ok(proxySrc.indexOf('this.closePillPopover(true);') !== -1 && /openRegionDrawer: function\(kind, key\) \{[\s\S]*?closePillPopover\(true\)/.test(proxySrc), 'opening drawer must close popover');
+	// 4) Canvas background click / Esc clears selection.
+	assert.ok(/stage\.addEventListener\('click', function\(ev\) \{[\s\S]*?self\.clearSelection\(\);/.test(proxySrc), 'empty canvas click must clear selection');
+	assert.ok(proxySrc.includes('clearSelection: function()') && proxySrc.includes('this.selected = null;'), 'clearSelection helper missing');
+	assert.ok(/if \(self\.selected\) self\.clearSelection\(\);/.test(proxySrc), 'Escape must clear current selection');
+	assert.ok(proxySrc.includes('if (self._pmPopEl) { self.closePillPopover(); return; }'), 'Escape must close open popover');
 });
 
 // ============================================================================
