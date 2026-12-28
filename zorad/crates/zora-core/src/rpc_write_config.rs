@@ -6,7 +6,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -19,7 +20,7 @@ use crate::state::{
 };
 use crate::write_util::{
     append_evlog, http_download_to_file, read_json_object_fresh, read_json_value_fresh,
-    resolve_safe_child_path, run_cmd_bounded, write_bytes_atomic, write_json_atomic,
+    resolve_safe_existing_child_path, run_cmd_bounded, write_bytes_atomic, write_json_atomic,
     write_text_atomic,
 };
 
@@ -1534,14 +1535,20 @@ impl ZoraDispatcher {
         let login_log = self.state_path("login.log");
         if !trim_text_log_cap(&login_log, 5000, cap_bytes) {
             warnings.push("login_log");
+        } else {
+            self.invalidate_path(&login_log);
         }
         let audit_log = self.state_path("block-audit.log");
         if !trim_text_log_cap(&audit_log, 1000, cap_bytes) {
             warnings.push("audit_log");
+        } else {
+            self.invalidate_path(&audit_log);
         }
         let evlog = self.tmp_path("zora-events.log");
         if !trim_text_log_cap(&evlog, pol.evlog_max_lines as usize, cap_bytes) {
             warnings.push("evlog");
+        } else {
+            self.invalidate_path(&evlog);
         }
 
         append_evlog(
@@ -1708,9 +1715,12 @@ impl ZoraDispatcher {
             return err_resp("bad file name");
         }
         let uploads_dir = self.state_path("uploads");
-        let path = match resolve_safe_child_path(&uploads_dir, name) {
+        let path = match resolve_safe_existing_child_path(&uploads_dir, name) {
             Ok(p) => p,
-            Err(_) => return err_resp("bad file name"),
+            Err(e) if e.contains("symlink") || e.contains("escapes") => {
+                return err_resp("bad file name");
+            }
+            Err(_) => return err_resp("upload not found"),
         };
         let Some(raw) = read_string_bounded(&path, MAX_IMPORT_BYTES) else {
             return err_resp("upload not found");
@@ -1954,9 +1964,12 @@ impl ZoraDispatcher {
                     return err_resp("invalid base64 data");
                 }
                 let cur: usize = if action == "chunk" {
-                    match fs::metadata(&staging).ok().filter(|m| m.is_file()) {
-                        Some(m) => m.len() as usize,
-                        None => return err_resp("upload session missing"),
+                    match fs::symlink_metadata(&staging) {
+                        Ok(m) if m.file_type().is_symlink() => {
+                            return err_resp("symlink temp file is forbidden");
+                        }
+                        Ok(m) if m.is_file() => m.len() as usize,
+                        _ => return err_resp("upload session missing"),
                     }
                 } else {
                     0
@@ -1972,7 +1985,15 @@ impl ZoraDispatcher {
                         return err_resp(format!("cannot open temp file: {e}"));
                     }
                 } else {
-                    let mut f = match OpenOptions::new().append(true).open(&staging) {
+                    #[cfg(unix)]
+                    if fs::symlink_metadata(&staging).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return err_resp("symlink temp file is forbidden");
+                    }
+                    let mut opts = OpenOptions::new();
+                    opts.append(true);
+                    #[cfg(unix)]
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                    let mut f = match opts.open(&staging) {
                         Ok(f) => f,
                         Err(e) => return err_resp(format!("cannot append temp file: {e}")),
                     };
@@ -1980,7 +2001,8 @@ impl ZoraDispatcher {
                         let _ = fs::remove_file(&staging);
                         return err_resp("cannot append temp file");
                     }
-                    let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o600));
+                    #[cfg(unix)]
+                    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
                 }
                 self.invalidate_path(&staging);
                 json!({
@@ -1991,6 +2013,10 @@ impl ZoraDispatcher {
                 })
             }
             "commit" => {
+                #[cfg(unix)]
+                if fs::symlink_metadata(&staging).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return err_resp("symlink temp file is forbidden");
+                }
                 let b64 = read_string_bounded(&staging, WALLPAPER_MAX_B64 + 16).unwrap_or_default();
                 let _ = fs::remove_file(&staging);
                 self.invalidate_path(&staging);
@@ -2951,5 +2977,37 @@ mod tests {
         let hist = read_json_object_fresh(&disp.state_path("traffic_history.json"));
         assert!(hist["hours"].as_object().unwrap().is_empty());
         assert!(hist["days"].as_object().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_importfile_rejects_symlink_in_uploads() {
+        let td = TestDir::new("imp_symlink");
+        let disp = build_dispatcher(&td, false).await;
+
+        let outside = td.root.join("outside-backup.json");
+        write_json_atomic(
+            &outside,
+            &json!({"version": 1, "data": {"trusted_proxies": {"10.9.9.9": true}}}),
+            0o644,
+        )
+        .unwrap();
+
+        let uploads = disp.state_path("uploads");
+        fs::create_dir_all(&uploads).unwrap();
+        let link = uploads.join("evil-link.json");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let res = disp.rpc_importfile(&json!({"name": "evil-link.json"}));
+        assert_eq!(res["success"], false, "importfile must reject symlink in uploads/");
+        assert!(outside.exists(), "outside symlink target must never be deleted");
+        assert!(
+            fs::symlink_metadata(&link).is_ok(),
+            "symlink itself must not be unlinked"
+        );
+        assert!(
+            !disp.state_path("trusted_proxies.json").exists(),
+            "symlink payload must not be imported"
+        );
     }
 }

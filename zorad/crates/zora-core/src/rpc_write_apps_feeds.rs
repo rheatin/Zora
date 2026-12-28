@@ -12,8 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -22,7 +24,8 @@ use crate::params::{param_bool, param_i64, param_str, param_usize};
 use crate::rpc::{json_id_opt, val_u64, ZoraDispatcher};
 use crate::state::{now_unix_secs, read_string_bounded, read_uci_option};
 use crate::write_util::{
-    append_evlog, http_download_to_file, read_json_object_fresh, resolve_safe_child_path,
+    append_evlog, http_download_to_file, is_trusted_proxy_target, load_trusted_proxy_cidrs,
+    read_json_object_fresh, resolve_safe_child_path, resolve_safe_existing_child_path,
     run_cmd_bounded, validate_external_url, write_json_atomic, write_text_atomic,
 };
 
@@ -1173,53 +1176,6 @@ fn feed_skip_ip(norm: &str) -> bool {
     false
 }
 
-fn is_trusted_proxy_active(v: &Value) -> bool {
-    match v {
-        Value::Bool(b) => *b,
-        Value::String(s) => s.eq_ignore_ascii_case("true") || s == "1",
-        _ => false,
-    }
-}
-
-fn is_trusted_entry(norm: &str, trusted: &Map<String, Value>) -> bool {
-    if trusted.is_empty() {
-        return false;
-    }
-    if trusted.get(norm).map(is_trusted_proxy_active).unwrap_or(false) {
-        return true;
-    }
-    if norm.contains(':') {
-        let nb = norm.strip_suffix("/128").unwrap_or(norm);
-        for (p, v) in trusted {
-            if !is_trusted_proxy_active(v) || !p.contains(':') {
-                continue;
-            }
-            let pb = p.strip_suffix("/128").unwrap_or(p);
-            if pb.eq_ignore_ascii_case(nb) {
-                return true;
-            }
-        }
-        return false;
-    }
-    let t_base = norm.split('/').next().unwrap_or(norm);
-    let Ok(t_v4) = t_base.parse::<Ipv4Addr>() else {
-        return false;
-    };
-    for (p, v) in trusted {
-        if !is_trusted_proxy_active(v) || p.contains(':') {
-            continue;
-        }
-        let p_base = p.split('/').next().unwrap_or(p);
-        let Ok(p_v4) = p_base.parse::<Ipv4Addr>() else {
-            continue;
-        };
-        if cidr_match_v4(p_v4, norm) || cidr_match_v4(t_v4, p) {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_domain_token(tok: &str) -> bool {
     if tok.len() < 4 || tok.len() > 253 || !tok.contains('.') || tok.contains("..") {
         return false;
@@ -1304,25 +1260,41 @@ fn valid_sig_host(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return Some(String::new());
     }
-    let host = trimmed.trim_end_matches('.');
-    if host.is_empty()
-        || host.len() > 253
-        || host.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    if trimmed.len() > 253
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
     {
         return None;
     }
-    if host.contains('.') {
-        return Some(host.to_string());
+    if trimmed.contains('.') {
+        let body = trimmed.strip_prefix("*.").unwrap_or(&trimmed);
+        if body.is_empty() {
+            return None;
+        }
+        for label in body.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return None;
+            }
+        }
+        return Some(trimmed);
     }
-    if host.len() < 4
-        || COMMON_TLDS.contains(&host)
-        || !host
+    if trimmed.len() < 4
+        || COMMON_TLDS.contains(&trimmed.as_str())
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+        || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
         return None;
     }
-    Some(host.to_string())
+    Some(trimmed)
 }
 
 fn valid_sig_ip(raw: &str) -> Result<String, &'static str> {
@@ -1801,7 +1773,11 @@ enum FeedSource {
     Local(PathBuf),
 }
 
-fn validate_feed_url(uploads_dir: &Path, raw: &str) -> Result<FeedSource, String> {
+fn validate_feed_url(
+    uploads_dir: &Path,
+    raw: &str,
+    require_existing: bool,
+) -> Result<FeedSource, String> {
     let url = raw.trim();
     if url.is_empty() || url.len() > 2048 {
         return Err("invalid url".to_string());
@@ -1809,22 +1785,27 @@ fn validate_feed_url(uploads_dir: &Path, raw: &str) -> Result<FeedSource, String
     if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err("url contains whitespace or control characters".to_string());
     }
+    let resolve_local = |fname: &str| -> Result<FeedSource, String> {
+        let p = if require_existing {
+            resolve_safe_existing_child_path(uploads_dir, fname)?
+        } else {
+            resolve_safe_child_path(uploads_dir, fname)?
+        };
+        Ok(FeedSource::Local(p))
+    };
     if let Some(fname) = url.strip_prefix("upload://") {
-        let p = resolve_safe_child_path(uploads_dir, fname)?;
-        return Ok(FeedSource::Local(p));
+        return resolve_local(fname);
     }
     if let Some(path_part) = url.strip_prefix("file://") {
         if path_part.contains("..") {
             return Err("invalid upload path".to_string());
         }
         if let Some(fname) = path_part.strip_prefix("/etc/zora/uploads/") {
-            let p = resolve_safe_child_path(uploads_dir, fname)?;
-            return Ok(FeedSource::Local(p));
+            return resolve_local(fname);
         }
         let dyn_prefix = format!("{}/", uploads_dir.to_string_lossy().trim_end_matches('/'));
         if let Some(fname) = path_part.strip_prefix(&dyn_prefix) {
-            let p = resolve_safe_child_path(uploads_dir, fname)?;
-            return Ok(FeedSource::Local(p));
+            return resolve_local(fname);
         }
         return Err("local feed must reside in uploads directory".to_string());
     }
@@ -2780,17 +2761,18 @@ impl ZoraDispatcher {
 
         let hosts_path = self.state_path("domainblock.hosts");
         write_text_atomic(&hosts_path, &hosts_buf, 0o644)?;
+        self.invalidate_path(&hosts_path);
         let servers_path = self.state_path("domainblock.servers");
         write_text_atomic(&servers_path, &servers_buf, 0o644)?;
+        self.invalidate_path(&servers_path);
 
         // Also mirror into `/tmp/hosts/zora-domainblock.hosts` if `/tmp/hosts` exists under tmp_dir.
         let live_hosts_dir = self.tmp_path("hosts");
         if live_hosts_dir.is_dir() {
-            let _ = write_text_atomic(
-                &live_hosts_dir.join("zora-domainblock.hosts"),
-                &hosts_buf,
-                0o644,
-            );
+            let live_hosts = live_hosts_dir.join("zora-domainblock.hosts");
+            if write_text_atomic(&live_hosts, &hosts_buf, 0o644).is_ok() {
+                self.invalidate_path(&live_hosts);
+            }
         }
 
         // Write compact sidecar `domains.meta.json` (`0644`).
@@ -3078,6 +3060,7 @@ impl ZoraDispatcher {
         lines.push(String::new());
 
         write_text_atomic(&self.cfg.rule_file, &lines.join("\n"), 0o644)?;
+        self.invalidate_path(&self.cfg.rule_file);
         Ok((smacs.len(), v4.len(), v6.len()))
     }
 
@@ -3753,7 +3736,7 @@ impl ZoraDispatcher {
         if url.is_empty() {
             return err_resp("url required");
         }
-        if let Err(why) = validate_feed_url(&self.state_path("uploads"), url) {
+        if let Err(why) = validate_feed_url(&self.state_path("uploads"), url, false) {
             return err_resp(why);
         }
 
@@ -3897,7 +3880,9 @@ impl ZoraDispatcher {
 
         // Unlink local upload file safely if this feed used upload:// or file://.../uploads/.
         if let Some(url) = gone_fd.get("url").and_then(|v| v.as_str()) {
-            if let Ok(FeedSource::Local(p)) = validate_feed_url(&self.state_path("uploads"), url) {
+            if let Ok(FeedSource::Local(p)) =
+                validate_feed_url(&self.state_path("uploads"), url, true)
+            {
                 let _ = fs::remove_file(p);
             }
         }
@@ -4094,18 +4079,36 @@ impl ZoraDispatcher {
             "urlpack" => 90,
             _ => 60,
         };
-        let raw_bytes = match validate_feed_url(&self.state_path("uploads"), &fd_url) {
+        let raw_bytes = match validate_feed_url(&self.state_path("uploads"), &fd_url, true) {
             Err(why) => return record_fail(&mut fdoc, &mut feeds, &why),
-            Ok(FeedSource::Local(path)) => match fs::metadata(&path) {
-                Err(_) => return record_fail(&mut fdoc, &mut feeds, "upload file not found"),
-                Ok(m) if m.len() > MAX_FEED_BYTES => {
-                    return record_fail(&mut fdoc, &mut feeds, "feed exceeds 32MB limit")
-                }
-                Ok(_) => match fs::read(&path) {
-                    Ok(b) => b,
+            Ok(FeedSource::Local(path)) => {
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true);
+                #[cfg(unix)]
+                opts.custom_flags(libc::O_NOFOLLOW);
+                let mut f = match opts.open(&path) {
+                    Ok(f) => f,
                     Err(_) => return record_fail(&mut fdoc, &mut feeds, "cannot read upload file"),
-                },
-            },
+                };
+                match f.metadata() {
+                    Err(_) => return record_fail(&mut fdoc, &mut feeds, "upload file not found"),
+                    Ok(m) if !m.is_file() => {
+                        return record_fail(&mut fdoc, &mut feeds, "cannot read upload file")
+                    }
+                    Ok(m) if m.len() > MAX_FEED_BYTES => {
+                        return record_fail(&mut fdoc, &mut feeds, "feed exceeds 32MB limit")
+                    }
+                    Ok(_) => {
+                        let mut b = Vec::new();
+                        match f.read_to_end(&mut b) {
+                            Ok(_) => b,
+                            Err(_) => {
+                                return record_fail(&mut fdoc, &mut feeds, "cannot read upload file")
+                            }
+                        }
+                    }
+                }
+            }
             Ok(FeedSource::Remote(safe_url)) => {
                 let tmp_file = self.tmp_path(&format!(
                     "zora-feed.{}.{}.tmp",
@@ -4300,7 +4303,7 @@ impl ZoraDispatcher {
         }
         let raw_str = String::from_utf8_lossy(&raw_bytes);
         let is_dom_kind = fd_kind == "domain";
-        let trusted = read_json_object_fresh(&self.state_path("trusted_proxies.json"));
+        let trusted = load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
 
         let mut wanted_ips: BTreeSet<String> = BTreeSet::new();
         let mut wanted_doms: BTreeSet<String> = BTreeSet::new();
@@ -4351,7 +4354,7 @@ impl ZoraDispatcher {
                     }
                     if let Some(norm) = normalize_ip(tok) {
                         if !feed_skip_ip(&norm)
-                            && !is_trusted_entry(&norm, &trusted)
+                            && !is_trusted_proxy_target(&norm, &trusted)
                             && !wanted_ips.contains(&norm)
                         {
                             if wanted_ips.len() >= MAX_FEED_ITEMS {
@@ -5321,5 +5324,127 @@ game.example.gg\tBetaGame\t2
 
         let f_bad = disp.rpc_fix(&json!({"id": "unknown_check"})).await;
         assert_eq!(f_bad["success"], false);
+    }
+
+    #[tokio::test]
+    async fn test_sigadd_rejects_malformed_and_injected_hosts() {
+        let env = TestEnv::new("sig_host_m11");
+        let disp = env.dispatcher(false).await;
+
+        for bad_host in [
+            "evil.com\"\\;{}|x",
+            "a.b\\",
+            "a.b'c",
+            "a.b$c",
+            "a.b`id`",
+            "a..b.com",
+            ".leading.com",
+            "trailing.com.",
+            "-bad.example.com",
+            "bad-.example.com",
+            "*.",
+            "*..example.com",
+            "a.b c.com",
+            "a.b\nc.com",
+        ] {
+            let res = disp.rpc_sigadd(&json!({"name": "InjectTest", "host": bad_host}));
+            assert_eq!(
+                res["success"], false,
+                "sigadd must reject malformed host '{bad_host}', got {res}"
+            );
+        }
+
+        // Valid dotted, wildcard, and underscore DNS hosts must still succeed.
+        for ok_host in ["*.example.com", "_dmarc.example.com", "sub-1.example.org"] {
+            let res = disp.rpc_sigadd(&json!({"name": "ValidHostApp", "host": ok_host}));
+            assert_eq!(
+                res["success"], true,
+                "sigadd must accept valid host '{ok_host}', got {res}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_feedrefresh_exempts_ipv6_covering_cidr_and_rejects_upload_symlink() {
+        let env = TestEnv::new("v6_trusted_symlink");
+        let disp = env.dispatcher(false).await;
+
+        write_json_atomic(
+            &env.state.join("trusted_proxies.json"),
+            &json!({
+                "2001:db8::1": {"note": "ipv6 proxy"},
+                "198.51.100.1": 1
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        let uploads = env.state.join("uploads");
+        fs::create_dir_all(&uploads).unwrap();
+        let ip_list = "\
+2001:db8::/32
+2001:db9::1
+198.51.100.0/24
+192.0.2.88
+";
+        fs::write(uploads.join("v6.txt"), ip_list).unwrap();
+
+        let fid = disp
+            .rpc_feedadd(&json!({
+                "name": "Mixed V6 Feed",
+                "url": "upload://v6.txt",
+                "kind": "ip"
+            }))["id"]
+            .as_u64()
+            .unwrap();
+
+        let res = disp.rpc_feedrefresh(&json!({"id": fid})).await;
+        assert_eq!(res["success"], true, "v6 feed refresh failed: {res}");
+
+        let blocked = read_json_object_fresh(&env.state.join("blocked_ips.json"));
+        // Covering IPv6 & IPv4 CIDRs overlapping trusted proxies must NEVER be blocked.
+        assert!(!blocked.contains_key("2001:db8::/32"));
+        assert!(!blocked.contains_key("198.51.100.0/24"));
+        // Non-overlapping public addresses are blocked as expected.
+        assert!(blocked.contains_key("2001:db9::1"));
+        assert!(blocked.contains_key("192.0.2.88"));
+
+        // Symlink inside uploads/ must be rejected on feedrefresh and never unlinked on feeddel.
+        #[cfg(unix)]
+        {
+            let outside = env.tmp.join("secret-outside.txt");
+            fs::write(&outside, "192.0.2.99\n").unwrap();
+            let link = uploads.join("sym.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+            // Register feed pointing at uploads/sym.txt directly in feeds.json to test refresh & del.
+            let feeds_path = env.state.join("feeds.json");
+            let mut fdoc = read_json_object_fresh(&feeds_path);
+            let mut feeds = fdoc
+                .remove("feeds")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            feeds.push(json!({
+                "id": 99,
+                "name": "SymlinkFeed",
+                "url": "upload://sym.txt",
+                "kind": "ip",
+                "enabled": true,
+                "interval": 3600
+            }));
+            fdoc.insert("feeds".to_string(), Value::Array(feeds));
+            write_json_atomic(&feeds_path, &Value::Object(fdoc), 0o644).unwrap();
+
+            let r_sym = disp.rpc_feedrefresh(&json!({"id": 99})).await;
+            assert_eq!(r_sym["success"], false, "symlink upload must fail refresh");
+
+            let r_del = disp.rpc_feeddel(&json!({"id": 99}));
+            assert_eq!(r_del["success"], true);
+            assert!(outside.exists(), "symlink target must remain intact");
+            assert!(
+                fs::symlink_metadata(&link).is_ok(),
+                "symlink itself must not be unlinked by feeddel"
+            );
+        }
     }
 }

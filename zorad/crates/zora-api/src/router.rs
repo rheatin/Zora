@@ -35,7 +35,7 @@ pub const DEFAULT_WS_BROADCAST_INTERVAL_MS: u64 = 1000;
 pub const DEFAULT_WS_BROADCAST_CAPACITY: usize = 32;
 
 pub const SERVICE_NAME: &str = "zorad";
-pub const SERVICE_VERSION: &str = "4.0.0-m1";
+pub const SERVICE_VERSION: &str = "4.0.0-m3";
 
 const MAX_RPC_BODY_BYTES: usize = 1024 * 1024;
 const GZIP_MIN_BYTES: usize = 1024;
@@ -267,7 +267,7 @@ async fn rpc_handler(
     }
 
     let is_write = state.dispatcher.is_write_method(&method);
-    if is_write && scope == TokenScope::Readonly {
+    if is_write && scope != TokenScope::Admin {
         return json_error(
             StatusCode::FORBIDDEN,
             "readonly token cannot invoke write RPC",
@@ -683,7 +683,7 @@ mod tests {
         let body = read_json(resp).await;
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["service"], json!("zorad"));
-        assert_eq!(body["version"], json!("4.0.0-m1"));
+        assert_eq!(body["version"], json!("4.0.0-m3"));
     }
 
     #[tokio::test]

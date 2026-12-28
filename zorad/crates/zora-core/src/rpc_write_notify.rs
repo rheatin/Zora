@@ -18,6 +18,7 @@ use crate::rpc::ZoraDispatcher;
 use crate::state::now_unix_secs;
 use crate::write_util::{
     append_evlog, http_post_json, read_json_object_fresh, validate_external_url, write_json_atomic,
+    ParsedCidr,
 };
 
 const NOTIFY_FILE: &str = "notify.json";
@@ -1251,7 +1252,15 @@ impl ZoraDispatcher {
         let blocked_path = self.state_path(BLOCKED_IPS_FILE);
         if blocked_path.exists() {
             let mut blocked = read_json_object_fresh(&blocked_path);
-            if blocked.remove(&norm).is_some()
+            let before = blocked.len();
+            let new_cidr = ParsedCidr::parse(&norm);
+            blocked.retain(|k, _| {
+                k != &norm
+                    && !new_cidr
+                        .zip(ParsedCidr::parse(k))
+                        .is_some_and(|(nc, kc)| nc.overlaps(&kc))
+            });
+            if blocked.len() != before
                 && write_json_atomic(&blocked_path, &Value::Object(blocked), 0o644).is_ok()
             {
                 self.invalidate_path(&blocked_path);
@@ -1886,5 +1895,46 @@ mod tests {
 
         // State directory must remain completely empty
         assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_proxyadd_removes_overlapping_covering_cidrs_from_blocked_ips() {
+        let td = TestDir::new("proxy_overlap");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let d = build_dispatcher(&state, &tmp, false).await;
+
+        write_json_atomic(
+            &state.join("blocked_ips.json"),
+            &json!({
+                "192.168.1.0/24": {"since": 100, "note": "covering v4 cidr"},
+                "1.2.3.4": {"since": 100, "note": "unrelated v4"},
+                "2001:db8::/32": {"since": 100, "note": "covering v6 cidr"},
+                "2001:db9::1": {"since": 100, "note": "unrelated v6"}
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        let res_v4 = d.rpc_proxyadd(&json!({"ip": "192.168.1.2"}));
+        assert_eq!(res_v4["success"], true);
+
+        let blocked = read_json_object_fresh(&state.join("blocked_ips.json"));
+        assert!(
+            !blocked.contains_key("192.168.1.0/24"),
+            "covering IPv4 CIDR must be removed when trusted proxy inside it is added"
+        );
+        assert!(blocked.contains_key("1.2.3.4"));
+        assert!(blocked.contains_key("2001:db8::/32"));
+
+        let res_v6 = d.rpc_proxyadd(&json!({"ip": "2001:db8::1"}));
+        assert_eq!(res_v6["success"], true);
+        let blocked_after_v6 = read_json_object_fresh(&state.join("blocked_ips.json"));
+        assert!(
+            !blocked_after_v6.contains_key("2001:db8::/32"),
+            "covering IPv6 CIDR must be removed when trusted proxy inside it is added"
+        );
+        assert!(blocked_after_v6.contains_key("2001:db9::1"));
+        assert!(blocked_after_v6.contains_key("1.2.3.4"));
     }
 }

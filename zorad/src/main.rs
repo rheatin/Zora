@@ -577,6 +577,7 @@ async fn run_serve(opts: ServeOptions) -> Result<(), String> {
         ubus_enabled = !opts.no_ubus,
         http_enabled = !opts.no_http,
         ebpf_enabled = !opts.no_ebpf,
+        read_only = opts.read_only,
         "starting zorad"
     );
 
@@ -852,6 +853,7 @@ mod tests {
         let default_opts = ServeOptions::default();
         assert_eq!(default_opts.wal_dir, PathBuf::from("/tmp/zora-v4-wal"));
         assert_eq!(default_opts.wal_flush_secs, 120);
+        assert!(!default_opts.read_only);
 
         let parsed = parse_args(&sv(&[
             "serve",
@@ -877,6 +879,7 @@ mod tests {
             "br-lan, wg0 , ",
             "--no-ubus",
             "--no-http",
+            "--read-only",
         ]))
         .unwrap();
 
@@ -896,11 +899,13 @@ mod tests {
                 assert_eq!(opts.ebpf_ifaces, vec!["br-lan", "wg0"]);
                 assert!(opts.no_ubus);
                 assert!(opts.no_http);
+                assert!(opts.read_only);
             }
             other => panic!("expected Serve, got {other:?}"),
         }
 
         assert!(parse_args(&sv(&["serve", "--wal-flush-secs", "not-a-num"])).is_err());
+        assert!(parse_args(&sv(&["serve", "--read-only=true"])).is_err());
     }
 
     #[test]

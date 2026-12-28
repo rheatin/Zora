@@ -28,7 +28,8 @@ use crate::state::{
     read_uci_option, scan_procs,
 };
 use crate::write_util::{
-    append_evlog, read_json_object_fresh, run_cmd_bounded, write_json_atomic, write_text_atomic,
+    append_evlog, is_trusted_proxy_target, load_trusted_proxy_cidrs, read_json_object_fresh,
+    run_cmd_bounded, write_json_atomic, write_text_atomic, ParsedCidr,
 };
 
 const VALID_DSCP: &[&str] = &["ef", "cs5", "cs4", "af41", "cs0", "af11", "cs2", "cs1"];
@@ -72,6 +73,9 @@ impl ZoraDispatcher {
             }
         };
         let ct = ct_raw.floor() as u64;
+        if ct > 0 && self.is_trusted_proxy(&ip) {
+            return err_json("cannot set conntrack limit on trusted proxy");
+        }
 
         let enabled = param_bool(params, "enabled", true);
         let start = param_str(params, "start", "").trim().to_string();
@@ -1058,6 +1062,7 @@ impl ZoraDispatcher {
             })
             .unwrap_or_default();
 
+        let trusted_proxies = load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
         let mut cap_changed = false;
         let mut rule_ips = HashSet::new();
         for r in &rules {
@@ -1066,7 +1071,10 @@ impl ZoraDispatcher {
             };
             rule_ips.insert(ip.to_string());
             let ct_lim = val_as_u64(r.get("ct_limit"));
-            if ct_lim > 0 && limit_rule_schedule_active(r, now) {
+            if ct_lim > 0
+                && !is_trusted_proxy_target(ip, &trusted_proxies)
+                && limit_rule_schedule_active(r, now)
+            {
                 if let Some(&c) = conns.get(ip) {
                     if !capped.contains(ip) && c >= ct_lim {
                         capped.insert(ip.to_string());
@@ -1268,39 +1276,25 @@ impl ZoraDispatcher {
     }
 
     fn is_trusted_proxy(&self, ip: &str) -> bool {
-        let Some(norm_ip) = normalize_ip_or_cidr(ip) else {
-            return false;
-        };
-        let target_base = norm_ip.split('/').next().unwrap_or(&norm_ip);
-        let proxies = read_json_object_fresh(&self.state_path("trusted_proxies.json"));
-        for (k, v) in &proxies {
-            let enabled = matches!(v, Value::Bool(true))
-                || matches!(v, Value::String(s) if s.eq_ignore_ascii_case("true"));
-            if !enabled {
-                continue;
-            }
-            if let Some(kn) = normalize_ip_or_cidr(k) {
-                if kn == norm_ip || kn == target_base {
-                    return true;
-                }
-                if kn.contains('/') && ip_in_cidr(target_base, &kn) {
-                    return true;
-                }
-            }
-        }
-        false
+        let proxies = load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
+        is_trusted_proxy_target(ip, &proxies)
     }
 
     fn trusted_proxy_v4_list(&self) -> Vec<String> {
-        let proxies = read_json_object_fresh(&self.state_path("trusted_proxies.json"));
+        let proxies = load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
         let mut out: Vec<String> = proxies
-            .iter()
-            .filter(|(_, v)| {
-                matches!(v, Value::Bool(true))
-                    || matches!(v, Value::String(s) if s.eq_ignore_ascii_case("true"))
+            .into_iter()
+            .filter_map(|cidr| match cidr {
+                ParsedCidr::V4 { net, prefix } => {
+                    let addr = Ipv4Addr::from(net);
+                    if prefix == 32 {
+                        Some(addr.to_string())
+                    } else {
+                        Some(format!("{addr}/{prefix}"))
+                    }
+                }
+                ParsedCidr::V6 { .. } => None,
             })
-            .filter_map(|(k, _)| normalize_ip_or_cidr(k))
-            .filter(|ip| !ip.contains(':'))
             .collect();
         out.sort();
         out.dedup();
@@ -1325,9 +1319,15 @@ impl ZoraDispatcher {
 
     fn detect_dnsmasq_upstream(&self) -> String {
         for raw in read_uci_dnsmasq_servers(&self.cfg.uci_dir.join("dhcp")) {
+            if raw
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\'' | '"' | '/' | '\\' | ';'))
+            {
+                continue;
+            }
             for tok in raw.split_whitespace() {
-                if !tok.is_empty() && !tok.contains('/') {
-                    return tok.to_string();
+                if let Some(valid) = validate_dnsmasq_upstream(tok) {
+                    return valid;
                 }
             }
         }
@@ -1339,12 +1339,12 @@ impl ZoraDispatcher {
                 if let Some(content) = read_string_bounded(rf, 64 * 1024) {
                     for line in content.lines() {
                         let trimmed = line.trim();
-                        if let Some(rest) = trimmed.strip_prefix("nameserver") {
-                            if let Some(ns) = rest.split_whitespace().next() {
-                                if !ns.is_empty() {
-                                    return ns.to_string();
-                                }
-                            }
+                        if let Some(valid) = trimmed
+                            .strip_prefix("nameserver")
+                            .and_then(|rest| rest.split_whitespace().next())
+                            .and_then(validate_dnsmasq_upstream)
+                        {
+                            return valid;
                         }
                     }
                 }
@@ -1411,43 +1411,43 @@ impl ZoraDispatcher {
         Ok(true)
     }
 
-    async fn reconcile_honk_bypass(&self) {
+    fn render_honk_bypass_config(&self) -> String {
         let feat = self.load_features();
         let appid_on = self.feature_enabled(&feat, "appid");
-        let body = if !appid_on {
-            "routing {\n    # zora: appid disabled\n}\n".to_string()
-        } else {
-            let qos_doc = read_json_object_fresh(&self.state_path("app_qos.json"));
-            let app_ips = read_json_object_fresh(&self.state_path("app_ips.json"));
-            let mut want: BTreeSet<String> = BTreeSet::new();
-            if let Some(rules) = qos_doc.get("rules").and_then(Value::as_array) {
-                for r in rules {
-                    let action = r.get("action").and_then(Value::as_str).unwrap_or("dscp");
-                    let app = r.get("app").and_then(Value::as_str).unwrap_or("");
-                    if action != "block" && !app.is_empty() {
-                        if let Some(list) = app_ips.get(app).and_then(Value::as_array) {
-                            for item in list {
-                                if let Some(ip) = item.as_str() {
-                                    if !ip_in_cidr(ip, "198.18.0.0/15") {
-                                        want.insert(ip.to_string());
-                                    }
-                                }
+        if !appid_on {
+            return "routing {\n    # zora: appid disabled\n}\n".to_string();
+        }
+        let qos_doc = read_json_object_fresh(&self.state_path("app_qos.json"));
+        let app_ips = read_json_object_fresh(&self.state_path("app_ips.json"));
+        let mut want: BTreeSet<String> = BTreeSet::new();
+        if let Some(rules) = qos_doc.get("rules").and_then(Value::as_array) {
+            for r in rules {
+                let action = r.get("action").and_then(Value::as_str).unwrap_or("dscp");
+                let app = r.get("app").and_then(Value::as_str).unwrap_or("");
+                if action != "block" && !app.is_empty() {
+                    if let Some(list) = app_ips.get(app).and_then(Value::as_array) {
+                        for item in list {
+                            if let Some(valid) = item.as_str().and_then(validate_honk_bypass_entry) {
+                                want.insert(valid);
                             }
                         }
                     }
                 }
             }
-            if want.is_empty() {
-                "routing {\n    # zora: no per-app QoS addresses learned yet\n}\n".to_string()
-            } else {
-                let joined: Vec<&str> = want.iter().map(String::as_str).collect();
-                format!(
-                    "routing {{\n    # zora: per-app QoS direct bypass\n    dip({}) && !dport(53) -> direct(must)\n}}\n",
-                    joined.join(", ")
-                )
-            }
-        };
+        }
+        if want.is_empty() {
+            "routing {\n    # zora: no per-app QoS addresses learned yet\n}\n".to_string()
+        } else {
+            let joined: Vec<&str> = want.iter().map(String::as_str).collect();
+            format!(
+                "routing {{\n    # zora: per-app QoS direct bypass\n    dip({}) && !dport(53) -> direct(must)\n}}\n",
+                joined.join(", ")
+            )
+        }
+    }
 
+    async fn reconcile_honk_bypass(&self) {
+        let body = self.render_honk_bypass_config();
         let inc_path = Path::new(BYPASS_INC_PATH);
         let prev = read_string_bounded(inc_path, 512 * 1024).unwrap_or_default();
         if prev == body {
@@ -1547,6 +1547,8 @@ impl ZoraDispatcher {
                 }
             }
 
+            let trusted_proxies =
+                load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
             for r in active_rules {
                 let rip = r
                     .get("ip")
@@ -1576,7 +1578,10 @@ impl ZoraDispatcher {
                 );
                 let action = r.get("action").and_then(Value::as_str).unwrap_or("dscp");
                 if action == "block" {
-                    if rip.as_deref().is_some_and(|ip_s| self.is_trusted_proxy(ip_s)) {
+                    if rip
+                        .as_deref()
+                        .is_some_and(|ip_s| is_trusted_proxy_target(ip_s, &trusted_proxies))
+                    {
                         continue;
                     }
                     block_lines.push(format!(
@@ -1792,7 +1797,7 @@ fn sanitize_dev(raw: &str) -> Option<String> {
 
 fn sanitize_nft_comment(raw: &str) -> String {
     raw.chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\\' | '"' | ';' | '{' | '}'))
+        .filter(|c| !c.is_control() && !matches!(c, '\\' | '"' | ';' | '{' | '}' | '$' | '`' | '#'))
         .collect()
 }
 
@@ -1817,29 +1822,54 @@ fn normalize_ip_or_cidr(raw: &str) -> Option<String> {
     }
 }
 
-fn ip_in_cidr(ip_s: &str, cidr_s: &str) -> bool {
-    let Some((net_s, pfx_s)) = cidr_s.split_once('/') else {
-        return ip_s == cidr_s;
+/// Strictly validate an `app_ips.json` element for `reconcile_honk_bypass`:
+/// must be a canonical IPv4 or IPv4/CIDR with zero control chars/braces/parens,
+/// and must not overlap the RFC 2544 fake-IP range (`198.18.0.0/15`).
+fn validate_honk_bypass_entry(raw: &str) -> Option<String> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '{' | '}' | '(' | ')' | ',' | ';'))
+    {
+        return None;
+    }
+    let norm = normalize_ip_or_cidr(raw)?;
+    if norm.contains(':') {
+        return None;
+    }
+    let parsed = ParsedCidr::parse(&norm)?;
+    let fake_ip = ParsedCidr::V4 {
+        net: u32::from(Ipv4Addr::new(198, 18, 0, 0)),
+        prefix: 15,
     };
-    let Ok(pfx) = pfx_s.parse::<u32>() else {
-        return false;
-    };
-    match (ip_s.parse::<IpAddr>(), net_s.parse::<IpAddr>()) {
-        (Ok(IpAddr::V4(ip)), Ok(IpAddr::V4(net))) if pfx <= 32 => {
-            if pfx == 0 {
-                return true;
-            }
-            let mask = !0u32 << (32 - pfx);
-            (u32::from(ip) & mask) == (u32::from(net) & mask)
+    if parsed.overlaps(&fake_ip) {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Strictly validate a dnsmasq upstream token as `<IpAddr>` or `<IpAddr>#<u16>`.
+/// Rejects quotes, spaces, control characters, `/`, port 0, and malformed values.
+fn validate_dnsmasq_upstream(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | '/' | '\\' | ';'))
+    {
+        return None;
+    }
+    if let Some((ip_s, port_s)) = raw.split_once('#') {
+        if port_s.is_empty() || !port_s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        (Ok(IpAddr::V6(ip)), Ok(IpAddr::V6(net))) if pfx <= 128 => {
-            if pfx == 0 {
-                return true;
-            }
-            let mask = !0u128 << (128 - pfx);
-            (u128::from(ip) & mask) == (u128::from(net) & mask)
+        let ip: IpAddr = ip_s.parse().ok()?;
+        let port: u16 = port_s.parse().ok()?;
+        if port == 0 {
+            return None;
         }
-        _ => false,
+        Some(format!("{ip}#{port}"))
+    } else {
+        let ip: IpAddr = raw.parse().ok()?;
+        Some(ip.to_string())
     }
 }
 
@@ -1865,7 +1895,7 @@ fn is_valid_app_name(app: &str) -> bool {
         && app.len() <= 64
         && !app
             .chars()
-            .any(|c| c.is_control() || matches!(c, '\\' | '"' | ';' | '{' | '}'))
+            .any(|c| c.is_control() || matches!(c, '\\' | '"' | ';' | '{' | '}' | '$' | '`' | '#'))
 }
 
 fn hm_to_min(s: &str) -> Option<u32> {
@@ -3249,7 +3279,10 @@ fn compute_skipped_parents(
     }
     let mut has_child_allow = HashSet::new();
     for al in allow.keys() {
-        let mut cur = al.as_str();
+        let Ok(valid_al) = validate_domain(al) else {
+            continue;
+        };
+        let mut cur = valid_al.as_str();
         while let Some((_, parent)) = cur.split_once('.') {
             if !parent.is_empty() {
                 has_child_allow.insert(parent.to_string());
@@ -3283,36 +3316,59 @@ fn render_dnsmasq_files(
     let mut servers = String::from("# generated by zora - edits are lost on the next refresh\n");
     let mut blocked_cnt = 0usize;
     let mut skipped_cnt = 0usize;
+    let mut seen_names: HashSet<String> = HashSet::new();
 
     for name in keys {
-        if match_suffix_map(&doc.allow, name).is_some() {
+        let Ok(valid_name) = validate_domain(name) else {
+            continue;
+        };
+        if !seen_names.insert(valid_name.clone()) {
             continue;
         }
-        if skipped_parents.contains(name) {
+        if match_suffix_map(&doc.allow, &valid_name).is_some()
+            || match_suffix_map(&doc.allow, name).is_some()
+        {
+            continue;
+        }
+        if skipped_parents.contains(&valid_name) || skipped_parents.contains(name) {
             skipped_cnt += 1;
             continue;
         }
         hosts.push_str("0.0.0.0 ");
-        hosts.push_str(name);
+        hosts.push_str(&valid_name);
         hosts.push_str("\n:: ");
-        hosts.push_str(name);
+        hosts.push_str(&valid_name);
         hosts.push('\n');
 
         servers.push_str("server=/");
-        servers.push_str(name);
+        servers.push_str(&valid_name);
         servers.push_str("/\n");
         blocked_cnt += 1;
     }
 
-    if !upstream.is_empty() && !doc.allow.is_empty() {
+    let valid_upstream = if doc.allow.is_empty() {
+        None
+    } else {
+        validate_dnsmasq_upstream(upstream)
+    };
+    if let Some(valid_upstream) = valid_upstream {
         let mut akeys: Vec<&String> = doc.allow.keys().collect();
         akeys.sort();
+        let mut seen_allow: HashSet<String> = HashSet::new();
         for al in akeys {
-            if match_suffix_map(&doc.names, al).is_some() {
+            let Ok(valid_al) = validate_domain(al) else {
+                continue;
+            };
+            if !seen_allow.insert(valid_al.clone()) {
+                continue;
+            }
+            if match_suffix_map(&doc.names, &valid_al).is_some()
+                || match_suffix_map(&doc.names, al).is_some()
+            {
                 servers.push_str("server=/");
-                servers.push_str(al);
+                servers.push_str(&valid_al);
                 servers.push('/');
-                servers.push_str(upstream);
+                servers.push_str(&valid_upstream);
                 servers.push('\n');
             }
         }
@@ -3975,5 +4031,205 @@ mod tests {
         let body_off = fs::read_to_string(&sysctl_path).unwrap();
         assert!(body_off.contains("net.ipv6.conf.pppoe-wan.disable_ipv6=1\n"));
         assert!(body_off.contains("net.ipv6.conf.pppoe-wan.accept_ra=0\n"));
+    }
+
+    #[tokio::test]
+    async fn test_trusted_proxy_covering_cidr_rejects_qosadd_limitset_and_renders_chain_pre() {
+        let td = TestDir::new("trusted-proxy-cidr");
+        let d = build_dispatcher(&td, false).await;
+
+        // Seed trusted_proxies.json with bool, numeric `1`, object value, disabled object, and IPv6.
+        write_json_atomic(
+            &td.state_dir().join("trusted_proxies.json"),
+            &json!({
+                "192.168.1.2": { "note": "lucky reverse proxy" },
+                "10.50.0.0/24": 1,
+                "172.16.9.9": { "enabled": false },
+                "2001:db8:cafe::1": true
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        // Covering CIDRs that overlap `192.168.1.2` MUST be rejected in `qosadd` block rules.
+        for covering in [
+            "192.168.1.2",
+            "192.168.1.0/24",
+            "0.0.0.0/0",
+            "10.50.0.42",
+            "10.50.0.0/16",
+            "2001:db8:cafe::/48",
+            "::/0",
+        ] {
+            let r = d
+                .rpc_qosadd(&json!({"ip": covering, "dscp": "block"}))
+                .await;
+            assert_eq!(
+                r["success"], false,
+                "qosadd block must reject covering CIDR '{covering}' overlapping trusted proxy"
+            );
+        }
+
+        // Disabled trusted proxy entry is NOT protected.
+        assert_eq!(
+            d.rpc_qosadd(&json!({"ip": "172.16.9.9", "dscp": "block"}))
+                .await["success"],
+            true
+        );
+
+        // `limitset` with ct_limit > 0 MUST reject trusted proxies (exact & CIDR-covered),
+        // while ct_limit == 0 (no conntrack drop) remains allowed.
+        assert_eq!(
+            d.rpc_limitset(&json!({"ip": "192.168.1.2", "ct_limit": 200}))
+                .await["success"],
+            false
+        );
+        assert_eq!(
+            d.rpc_limitset(&json!({"ip": "10.50.0.77", "ct_limit": 200}))
+                .await["success"],
+            false
+        );
+        assert_eq!(
+            d.rpc_limitset(&json!({"ip": "192.168.1.2", "up_mbps": 50, "ct_limit": 0}))
+                .await["success"],
+            true
+        );
+
+        // Directly inject a covering CIDR block rule into app_qos.json and verify
+        // `build_zora_tag_ruleset` skips it AND emits object/`1` trusted proxies in `chain pre`.
+        write_json_atomic(
+            &td.state_dir().join("app_qos.json"),
+            &json!({
+                "seq": 3,
+                "rules": [
+                    {"id": 1, "ip": "192.168.1.0/24", "app": "", "action": "block"},
+                    {"id": 2, "ip": "0.0.0.0/0", "app": "", "action": "block"},
+                    {"id": 3, "ip": "192.168.99.50", "app": "", "action": "block"}
+                ]
+            }),
+            0o644,
+        )
+        .unwrap();
+        let (script, _, _, block_cnt) = d.build_zora_tag_ruleset(None);
+        assert_eq!(block_cnt, 1);
+        assert!(!script.contains("block:device@192.168.1.0/24"));
+        assert!(!script.contains("block:device@0.0.0.0/0"));
+        assert!(script.contains("block:device@192.168.99.50"));
+        assert!(script.contains("ip saddr 192.168.1.2 return"));
+        assert!(script.contains("ip daddr 192.168.1.2 return"));
+        assert!(script.contains("ip saddr 10.50.0.0/24 return"));
+        assert!(script.contains("ip daddr 10.50.0.0/24 return"));
+        assert!(!script.contains("172.16.9.9 return"));
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_honk_bypass_filters_injected_app_ips() {
+        let td = TestDir::new("honk-bypass-sanitize");
+        let d = build_dispatcher(&td, false).await;
+
+        write_json_atomic(
+            &td.state_dir().join("app_qos.json"),
+            &json!({
+                "seq": 1,
+                "rules": [
+                    {"id": 1, "ip": "", "app": "YouTube", "action": "dscp", "dscp": "af41"}
+                ]
+            }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &td.state_dir().join("app_ips.json"),
+            &json!({
+                "YouTube": [
+                    "142.250.1.10",
+                    "142.250.2.0/24",
+                    "198.18.0.5",
+                    "198.18.1.0/24",
+                    "1.2.3.4) -> block\nrouting {",
+                    "5.6.7.8\n} # inject",
+                    "9.9.9.9; id",
+                    "2001:db8::1",
+                    "not-an-ip"
+                ]
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        let body = d.render_honk_bypass_config();
+        assert!(body.contains("dip(142.250.1.10, 142.250.2.0/24) && !dport(53) -> direct(must)"));
+        assert!(!body.contains("198.18."));
+        assert!(!body.contains("1.2.3.4"));
+        assert!(!body.contains("5.6.7.8"));
+        assert!(!body.contains("9.9.9.9"));
+        assert!(!body.contains("2001:db8"));
+        assert!(!body.contains("inject"));
+    }
+
+    #[tokio::test]
+    async fn test_render_dnsmasq_files_and_upstream_filter_injected_entries() {
+        let td = TestDir::new("dnsmasq-sanitize");
+        let d = build_dispatcher(&td, false).await;
+
+        let mut names = Map::new();
+        names.insert("ads.example.com".to_string(), json!("manual"));
+        names.insert("parent.example.org".to_string(), json!("manual"));
+        names.insert(
+            "evil.com\naddress=/#/1.2.3.4".to_string(),
+            json!("manual"),
+        );
+        names.insert("slash/inject.com".to_string(), json!("manual"));
+        names.insert("*.wildcard.example.com".to_string(), json!("manual"));
+        names.insert("bad domain.com".to_string(), json!("manual"));
+
+        let mut allow = Map::new();
+        allow.insert("good.parent.example.org".to_string(), json!(true));
+        allow.insert(
+            "bad.parent.example.org/1.2.3.4\naddress=/#/9.9.9.9".to_string(),
+            json!(true),
+        );
+
+        let doc = DomainsDoc {
+            enabled: true,
+            paused_until: 0,
+            names,
+            allow,
+        };
+        let skipped = compute_skipped_parents(&doc.names, &doc.allow, "127.0.0.1#5399");
+        let (hosts, servers, blocked_cnt, _) =
+            render_dnsmasq_files(&doc, true, "127.0.0.1#5399", &skipped);
+
+        assert_eq!(blocked_cnt, 2);
+        assert!(hosts.contains("0.0.0.0 ads.example.com\n:: ads.example.com\n"));
+        assert!(hosts.contains("0.0.0.0 parent.example.org\n:: parent.example.org\n"));
+        assert!(servers.contains("server=/ads.example.com/\n"));
+        assert!(servers.contains("server=/good.parent.example.org/127.0.0.1#5399\n"));
+        assert!(!hosts.contains("address=/#/"));
+        assert!(!servers.contains("address=/#/"));
+        assert!(!servers.contains("slash/inject"));
+        assert!(!servers.contains("wildcard"));
+        assert!(!servers.contains("bad domain"));
+
+        // Invalid upstream passed directly to render_dnsmasq_files must not emit server overrides.
+        let (_, servers_bad_ups, _, _) =
+            render_dnsmasq_files(&doc, true, "1.1.1.1\naddress=/#/2.2.2.2", &skipped);
+        assert!(!servers_bad_ups.contains("address=/#/"));
+        assert!(!servers_bad_ups.contains("good.parent.example.org/1.1.1.1"));
+
+        // detect_dnsmasq_upstream must reject injected tokens and accept only <IpAddr>[#<u16>].
+        write_text_atomic(
+            &td.uci_dir().join("dhcp"),
+            "config dnsmasq\n\tlist server '/example.com/1.1.1.1'\n\tlist server '1.1.1.1\"bad'\n\tlist server '1.1.1.1#0'\n\tlist server '1.1.1.1#99999'\n\tlist server 'not-an-ip#53'\n\tlist server '9.9.9.9#5353'\n",
+            0o644,
+        )
+        .unwrap();
+        assert_eq!(d.detect_dnsmasq_upstream(), "9.9.9.9#5353");
+
+        // Defense-in-depth app name and nft comment sanitization.
+        assert!(!is_valid_app_name("bad$app"));
+        assert!(!is_valid_app_name("bad`app"));
+        assert!(!is_valid_app_name("bad#app"));
+        assert_eq!(sanitize_nft_comment("ok$bad`#name"), "okbadname");
     }
 }

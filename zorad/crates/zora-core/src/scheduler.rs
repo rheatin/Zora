@@ -13,6 +13,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,8 +35,8 @@ use crate::state::{
     SOFT_MEMORY_LIMIT_KB,
 };
 use crate::write_util::{
-    append_evlog, read_json_object_fresh, run_cmd_bounded, validate_external_url,
-    write_json_atomic, write_text_atomic,
+    append_evlog, is_trusted_proxy_target, load_trusted_proxy_cidrs, read_json_object_fresh,
+    run_cmd_bounded, validate_external_url, write_json_atomic, write_text_atomic,
 };
 
 const TRAFFIC_RING_MAX: usize = 180;
@@ -161,6 +162,18 @@ fn same_ip(a: &str, b: &str) -> bool {
             }
         },
         _ => false,
+    }
+}
+
+fn parse_canonical_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let addr = IpAddr::from_str(trimmed).ok()?;
+    match addr {
+        IpAddr::V6(v6) => Some(v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6))),
+        IpAddr::V4(v4) => Some(IpAddr::V4(v4)),
     }
 }
 
@@ -1929,14 +1942,18 @@ impl ZoraDispatcher {
             .unwrap_or(now);
         let kind = sanitize_pipe_field(&param_str(params, "kind", ""));
         let result = sanitize_pipe_field(&param_str(params, "result", ""));
-        let ip_raw = sanitize_pipe_field(&param_str(params, "ip", ""));
-        let ip = clean_geo_ip(&ip_raw);
+        let ip_raw = param_str(params, "ip", "");
+        let ip_trimmed = ip_raw.trim();
         let user = sanitize_pipe_field(&param_str(params, "user", ""));
         let detail = sanitize_pipe_field(&param_str(params, "detail", ""));
 
-        if ip.is_empty() {
+        if ip_trimmed.is_empty() {
             return json!({ "success": false, "running": true, "error": "ip required" });
         }
+        let Some(parsed_ip) = parse_canonical_ip(ip_trimmed) else {
+            return json!({ "success": false, "running": true, "error": "invalid ip" });
+        };
+        let ip = parsed_ip.to_string();
 
         if let Err(e) = self.sched_append_login_log(epoch, &kind, &result, &ip, &user, &detail) {
             return json!({ "success": false, "running": true, "error": e });
@@ -1975,16 +1992,8 @@ impl ZoraDispatcher {
     }
 
     fn sched_is_trusted_proxy(&self, ip: &str) -> bool {
-        let proxies = read_json_object_fresh(&self.state_path("trusted_proxies.json"));
-        for (k, v) in proxies {
-            if v == Value::Bool(false) || v.is_null() {
-                continue;
-            }
-            if same_ip(&k, ip) {
-                return true;
-            }
-        }
-        false
+        let proxies = load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
+        is_trusted_proxy_target(ip, &proxies)
     }
 
     fn sched_append_login_log(
@@ -2262,8 +2271,8 @@ impl ZoraDispatcher {
 /// Spawn the in-process Tokio background scheduler loop for `zorad`.
 ///
 /// - When `dispatcher.cfg.read_only` is `true` (`--read-only` shadow mode), stays 100% passive
-///   and never writes timer artifacts or competes with v3 `zora-watch`, exiting immediately on
-///   `shutdown` after flushing the Delta WAL.
+///   and never writes timer artifacts, WAL files, or competes with v3 `zora-watch`, exiting
+///   immediately on `shutdown` with zero filesystem writes.
 /// - When writable, runs 2s (`honkpoll`), 10s (`qosrefresh`), 15s (`wanpulsesample` + presence),
 ///   and 55s (`tick`) cadences on Tokio timers, stopping cleanly in < 5ms on `shutdown` and
 ///   running the final zero-loss WAL + dirty state checkpoint.
@@ -2281,8 +2290,7 @@ pub fn spawn_background_schedulers(
                     }
                 }
             }
-            let flushed = dispatcher.flush_wal_sync("shutdown_readonly");
-            debug!(flushed, "readonly scheduler shutdown complete");
+            debug!("readonly scheduler shutdown complete");
             return;
         }
 
@@ -2605,6 +2613,14 @@ mod tests {
     async fn test_spawn_background_schedulers_readonly_passive_and_fast_shutdown() {
         let dir = TestDir::new("bg-readonly");
         let disp = build_test_dispatcher(&dir, true).await;
+        // Seed a dirty eBPF DNS sample so a shutdown WAL flush would have written files to `.wal`.
+        disp.ebpf.restore_dns_sample(zora_ebpf::DnsSample {
+            ip: "93.184.216.34".to_string(),
+            host: "readonly-test.example.com".to_string(),
+            cnames: vec![],
+            ts: now_unix_secs(),
+            ifindex: 2,
+        });
         let (tx, rx) = watch::channel(false);
 
         let handle = spawn_background_schedulers(Arc::clone(&disp), rx);
@@ -2626,6 +2642,13 @@ mod tests {
             "shutdown took too long: {:?}",
             t0.elapsed()
         );
+        // Zero WAL / state / tmpfs writes even on shutdown in --read-only shadow mode.
+        let wal_entries = fs::read_dir(dir.tmp().join(".wal"))
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(wal_entries, 0, "readonly shutdown must not flush WAL files");
+        assert!(!dir.tmp().join("zora-traffic-live.json").exists());
+        assert!(!dir.state().join("presence.json").exists());
     }
 
     #[tokio::test]
@@ -2709,5 +2732,91 @@ mod tests {
         assert_eq!(ring.len(), 1);
         assert_eq!(ring[0]["bdu"], json!(2000));
         assert_eq!(ring[0]["bdd"], json!(8000));
+    }
+
+    #[tokio::test]
+    async fn test_rpc_logevent_rejects_non_ip_and_exempts_cidr_trusted_proxy() {
+        let dir = TestDir::new("logevent-cidr-ip-check");
+        write_json_atomic(
+            &dir.state().join("auto.json"),
+            &json!({
+                "enabled": true,
+                "threshold": 2,
+                "window": 600,
+                "ttl": 3600,
+                "ssh_password": true
+            }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &dir.state().join("trusted_proxies.json"),
+            &json!({
+                "10.20.30.0/24": true
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(&dir, false).await;
+
+        // 1. Reject non-IP injection strings cleanly without writing to login.log or blocked_ips.json.
+        for bad_ip in [
+            "1.2.3.4; id",
+            "1.2.3.4|ssh|failure",
+            "1.2.3.4\n5.6.7.8",
+            "1.2.3.4/24",
+            "not-an-ip",
+        ] {
+            let r = disp.rpc_logevent(&json!({
+                "kind": "ssh_password",
+                "result": "failure",
+                "ip": bad_ip,
+                "user": "root"
+            }));
+            assert_eq!(r["success"], json!(false), "must reject '{bad_ip}'");
+            assert_eq!(r["error"], json!("invalid ip"));
+        }
+        assert!(!dir.state().join("login.log").exists());
+        assert!(!dir.state().join("blocked_ips.json").exists());
+
+        // 2. IP covered by CIDR trusted proxy (`10.20.30.0/24`) — including IPv4-mapped IPv6 —
+        // MUST be canonicalized and exempted from auto-ban past threshold.
+        for raw_ip in ["10.20.30.55", " 10.20.30.55 ", "::ffff:10.20.30.55"] {
+            let r = disp.rpc_logevent(&json!({
+                "kind": "ssh_password",
+                "result": "failure",
+                "ip": raw_ip,
+                "user": "root",
+                "detail": "bad pw"
+            }));
+            assert_eq!(r["success"], json!(true));
+            assert_eq!(r["trusted_proxy_exempt"], json!(true));
+            assert_eq!(r["auto_banned"], json!(false));
+        }
+        let blocked = read_json_object_fresh(&dir.state().join("blocked_ips.json"));
+        assert!(
+            !blocked.contains_key("10.20.30.55"),
+            "CIDR-covered trusted proxy member must NEVER be auto-banned"
+        );
+        let login_raw = fs::read_to_string(dir.state().join("login.log")).unwrap();
+        assert!(!login_raw.contains("::ffff:"));
+        assert!(login_raw.contains("|10.20.30.55|root|bad pw"));
+
+        // 3. IP outside `10.20.30.0/24` is NOT exempt and gets auto-banned at threshold=2.
+        let o1 = disp.rpc_logevent(&json!({
+            "kind": "ssh_password",
+            "result": "failure",
+            "ip": "10.20.31.55",
+            "user": "root"
+        }));
+        assert_eq!(o1["auto_banned"], json!(false));
+        let o2 = disp.rpc_logevent(&json!({
+            "kind": "ssh_password",
+            "result": "failure",
+            "ip": "10.20.31.55",
+            "user": "root"
+        }));
+        assert_eq!(o2["auto_banned"], json!(true));
     }
 }

@@ -123,9 +123,9 @@ pub const M2_READ_ONLY_RPCS: &[&str] = &[
     "wallpaperget",
 ];
 
-/// Known write/mutating RPCs (matching `root/usr/share/rpcd/acl.d/zora-core.json`).
-/// In M1/M2 these are classified as write methods (`is_write_method == true`) and are not
-/// implemented or allowed yet (reserved for M3).
+/// All 88 M3 write/mutating RPCs (matching `root/usr/share/rpcd/acl.d/zora-core.json`).
+/// Classified as write methods (`is_write_method == true`); exposed over ubus and the external
+/// API (requiring `TokenScope::Admin`) unless the daemon is started with `--read-only`.
 pub const KNOWN_WRITE_RPCS: &[&str] = &[
     "block",
     "unblock",
@@ -257,8 +257,8 @@ pub fn is_write_method(method: &str) -> bool {
     KNOWN_WRITE_RPCS.contains(&method)
 }
 
-/// Returns `MethodSpec` definitions for all 64 M1+M2 read-only ubus methods with exact v3
-/// `IDX.RPC_SCHEMA` parameter names.
+/// Returns `MethodSpec` definitions for all 162 M3 ubus methods (64 read-only + 88 write +
+/// 10 internal) with exact v3 `IDX.RPC_SCHEMA` parameter names and types.
 pub fn ubus_method_specs() -> Vec<MethodSpec> {
     let s = |name: &str| (name.to_string(), BlobMsgType::String);
     vec![
@@ -365,7 +365,14 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("importconfig", vec![s("payload")]),
         MethodSpec::new("importfile", vec![s("name")]),
         MethodSpec::new("wallpaperrefresh", vec![s("force")]),
-        MethodSpec::new("wallpaperupload", vec![s("action"), s("data"), s("seq")]),
+        MethodSpec::new(
+            "wallpaperupload",
+            vec![
+                s("action"),
+                s("data"),
+                ("seq".to_string(), BlobMsgType::Int32),
+            ],
+        ),
         MethodSpec::new("updateapply", vec![s("version")]),
         MethodSpec::new("trafficreset", vec![]),
         // M3A Notify / Alerts / Auto-Ban / Trusted Proxies Writes (11)
@@ -552,8 +559,9 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
 }
 
 /// Build the JSON schema descriptor returned by `GET /api/v1/schema` (152 external RPCs;
-/// all 10 internal-only RPCs are strictly omitted).
-pub fn rpc_schema_json() -> Value {
+/// all 10 internal-only RPCs are strictly omitted), reflecting whether the daemon is running
+/// in `--read-only` mode.
+pub fn rpc_schema_json_with_mode(read_only: bool) -> Value {
     let mut methods = Map::new();
     for spec in ubus_method_specs() {
         if is_internal_only_rpc(&spec.name) {
@@ -584,10 +592,15 @@ pub fn rpc_schema_json() -> Value {
         "success": true,
         "engine": "zorad-v4",
         "milestone": "M3",
-        "read_only": false,
+        "read_only": read_only,
         "read_only_count": M1_READ_ONLY_RPCS.len() + M2_READ_ONLY_RPCS.len(),
         "write_count": KNOWN_WRITE_RPCS.len(),
         "internal_count": INTERNAL_ONLY_RPCS.len(),
         "methods": Value::Object(methods),
     })
+}
+
+/// Build the JSON schema descriptor returned by `GET /api/v1/schema` with `read_only = false`.
+pub fn rpc_schema_json() -> Value {
+    rpc_schema_json_with_mode(false)
 }

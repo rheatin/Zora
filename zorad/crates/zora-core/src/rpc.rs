@@ -47,7 +47,7 @@ use crate::state::{
 use crate::wal::{
     WalConfig, WalDnsSample, WalIpSample, WalStatus, WalStore, WAL_COMPACT_BYTES,
 };
-use crate::{is_allowed_external, is_write_method, rpc_schema_json, ubus_method_specs};
+use crate::{is_allowed_external, is_write_method, ubus_method_specs};
 
 /// Runtime path configuration for [`ZoraDispatcher`]. All paths are strictly read-only in M1
 /// except the isolated tmpfs WAL directory (`wal_dir`).
@@ -408,9 +408,16 @@ impl ZoraDispatcher {
         if crate::is_read_only_rpc(method) {
             return self.dispatch_read_only(method, params).await;
         }
+        if self.cfg.read_only {
+            return Err(format!(
+                "daemon is running in --read-only mode; RPC '{method}' rejected"
+            ));
+        }
         debug!(method, "dispatching M3 write/internal RPC");
+        // Keep synchronous handlers inline (zero allocation) and box async arms individually
+        // so the dispatch_rpc future does not accumulate 50+ async sub-futures on the stack.
         match method {
-            // M3A Config / Storage / Logs / Wallpaper / Update (16)
+            // M3A Config / Storage / Logs / Wallpaper / Update (sync)
             "prefsset" => Ok(self.rpc_prefsset(&params)),
             "featuresset" => Ok(self.rpc_featuresset(&params)),
             "customiconset" => Ok(self.rpc_customiconset(&params)),
@@ -423,38 +430,25 @@ impl ZoraDispatcher {
             "storagepolicyset" => Ok(self.rpc_storagepolicyset(&params)),
             "importconfig" => Ok(self.rpc_importconfig(&params)),
             "importfile" => Ok(self.rpc_importfile(&params)),
-            "wallpaperrefresh" => Ok(self.rpc_wallpaperrefresh(&params).await),
             "wallpaperupload" => Ok(self.rpc_wallpaperupload(&params)),
-            "updateapply" => Ok(self.rpc_updateapply(&params).await),
             "trafficreset" => Ok(self.rpc_trafficreset()),
-            // M3A Notify / Alerts / Auto-Ban / Trusted Proxies (11)
+            // M3A Notify / Alerts / Auto-Ban / Trusted Proxies (sync)
             "notifyadd" => Ok(self.rpc_notifyadd(&params)),
             "notifydel" => Ok(self.rpc_notifydel(&params)),
             "notifytoggle" => Ok(self.rpc_notifytoggle(&params)),
             "notifyevents" => Ok(self.rpc_notifyevents(&params)),
             "notifychannelset" => Ok(self.rpc_notifychannelset(&params)),
-            "notifytest" => Ok(self.rpc_notifytest(&params).await),
             "alertcfgset" => Ok(self.rpc_alertcfgset(&params)),
-            "dailyreporttest" => Ok(self.rpc_dailyreporttest().await),
             "autoset" => Ok(self.rpc_autoset(&params)),
             "proxyadd" => Ok(self.rpc_proxyadd(&params)),
             "proxydel" => Ok(self.rpc_proxydel(&params)),
-            // M3A Proxy / WireGuard / GeoIP / Scan (14)
-            "proxyselect" => Ok(self.rpc_proxyselect(&params).await),
+            // M3A Proxy / WireGuard / GeoIP (sync)
             "proxybudgetset" => Ok(self.rpc_proxybudgetset(&params)),
             "proxyledgerprune" => Ok(self.rpc_proxyledgerprune(&params)),
-            "autodirectact" => Ok(self.rpc_autodirectact(&params).await),
-            "wgadd" => Ok(self.rpc_wgadd(&params).await),
-            "wgdel" => Ok(self.rpc_wgdel(&params).await),
-            "wgpeerips" => Ok(self.rpc_wgpeerips(&params).await),
             "wgrename" => Ok(self.rpc_wgrename(&params)),
-            "wgset" => Ok(self.rpc_wgset(&params).await),
-            "wgservice" => Ok(self.rpc_wgservice(&params).await),
             "geoipset" => Ok(self.rpc_geoipset(&params)),
-            "geoipdownload" => Ok(self.rpc_geoipdownload(&params).await),
             "geoipdel" => Ok(self.rpc_geoipdel(&params)),
-            "scan" => Ok(self.rpc_scan().await),
-            // M3A Apps / Feeds / Fix (10)
+            // M3A Apps / Feeds (sync)
             "appdel" => Ok(self.rpc_appdel(&params)),
             "appseed" => Ok(self.rpc_appseed()),
             "sigadd" => Ok(self.rpc_sigadd(&params)),
@@ -463,59 +457,86 @@ impl ZoraDispatcher {
             "feedadd" => Ok(self.rpc_feedadd(&params)),
             "feeddel" => Ok(self.rpc_feeddel(&params)),
             "feedset" => Ok(self.rpc_feedset(&params)),
-            "feedrefresh" => Ok(self.rpc_feedrefresh(&params).await),
-            "fix" => Ok(self.rpc_fix(&params).await),
-            // M3B Firewall / Block / Groups / Curfew / Schedules / Ports / Sync (24)
-            "block" => Ok(self.rpc_block(&params).await),
-            "unblock" => Ok(self.rpc_unblock(&params).await),
-            "unblock_all" => Ok(self.rpc_unblock_all(&params).await),
-            "expire" => Ok(self.rpc_expire().await),
-            "panic" => Ok(self.rpc_panic(&params).await),
-            "wladd" => Ok(self.rpc_wladd(&params).await),
-            "wldel" => Ok(self.rpc_wldel(&params).await),
-            "groupadd" => Ok(self.rpc_groupadd(&params).await),
-            "groupdel" => Ok(self.rpc_groupdel(&params).await),
-            "groupset" => Ok(self.rpc_groupset(&params).await),
-            "curfew" => Ok(self.rpc_curfew(&params).await),
-            "ipadd" => Ok(self.rpc_ipadd(&params).await),
-            "ipdel" => Ok(self.rpc_ipdel(&params).await),
-            "ipflush" => Ok(self.rpc_ipflush(&params).await),
-            "schedadd" => Ok(self.rpc_schedadd(&params).await),
-            "scheddel" => Ok(self.rpc_scheddel(&params).await),
-            "schedset" => Ok(self.rpc_schedset(&params).await),
-            "schedtoggle" => Ok(self.rpc_schedtoggle(&params).await),
-            "schedeval" => Ok(self.rpc_schedeval().await),
-            "portadd" => Ok(self.rpc_portadd(&params).await),
-            "portdel" => Ok(self.rpc_portdel(&params).await),
-            "porttoggle" => Ok(self.rpc_porttoggle(&params).await),
-            "porttemplate" => Ok(self.rpc_porttemplate(&params).await),
-            "sync" => Ok(self.rpc_sync().await),
-            // M3B QoS / Limits / IPv6 / Domains (13)
-            "limitset" => Ok(self.rpc_limitset(&params).await),
-            "limitdel" => Ok(self.rpc_limitdel(&params).await),
-            "qosadd" => Ok(self.rpc_qosadd(&params).await),
-            "qosdel" => Ok(self.rpc_qosdel(&params).await),
-            "gameqosset" => Ok(self.rpc_gameqosset(&params).await),
-            "ipv6set" => Ok(self.rpc_ipv6set(&params).await),
-            "domainadd" => Ok(self.rpc_domainadd(&params).await),
-            "domaindel" => Ok(self.rpc_domaindel(&params).await),
-            "domainallow" => Ok(self.rpc_domainallow(&params).await),
-            "domainallowdel" => Ok(self.rpc_domainallowdel(&params).await),
-            "domaintoggle" => Ok(self.rpc_domaintoggle(&params).await),
-            "domainpause" => Ok(self.rpc_domainpause(&params).await),
-            "domaintogglelog" => Ok(self.rpc_domaintogglelog(&params).await),
-            // Internal-Only Local ubus RPCs (10)
-            "honkpoll" => Ok(self.rpc_honkpoll().await),
-            "qosrefresh" => Ok(self.rpc_qosrefresh().await),
-            "wanpulsesample" => Ok(self.rpc_wanpulsesample().await),
-            "tick" => Ok(self.rpc_tick().await),
-            "feedrefreshdue" => Ok(self.rpc_feedrefreshdue().await),
-            "ouienrich" => Ok(self.rpc_ouienrich().await),
+            // Internal-Only (sync)
             "logevent" => Ok(self.rpc_logevent(&params)),
-            "ensure_dnsmasq" => Ok(self.rpc_ensure_dnsmasq().await),
-            "probe" => Ok(self.rpc_probe().await),
             "exportfile" => Ok(self.rpc_exportfile()),
-            _ => Err(format!("unknown RPC method: {method}")),
+            _ => self.dispatch_write_or_internal_async(method, params).await,
+        }
+    }
+
+    /// Individually boxes each async M3 write/internal handler to keep per-call stack usage tiny.
+    fn dispatch_write_or_internal_async<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>
+    {
+        match method {
+            // M3A async
+            "wallpaperrefresh" => Box::pin(async move { Ok(self.rpc_wallpaperrefresh(&params).await) }),
+            "updateapply" => Box::pin(async move { Ok(self.rpc_updateapply(&params).await) }),
+            "notifytest" => Box::pin(async move { Ok(self.rpc_notifytest(&params).await) }),
+            "dailyreporttest" => Box::pin(async move { Ok(self.rpc_dailyreporttest().await) }),
+            "proxyselect" => Box::pin(async move { Ok(self.rpc_proxyselect(&params).await) }),
+            "autodirectact" => Box::pin(async move { Ok(self.rpc_autodirectact(&params).await) }),
+            "wgadd" => Box::pin(async move { Ok(self.rpc_wgadd(&params).await) }),
+            "wgdel" => Box::pin(async move { Ok(self.rpc_wgdel(&params).await) }),
+            "wgpeerips" => Box::pin(async move { Ok(self.rpc_wgpeerips(&params).await) }),
+            "wgset" => Box::pin(async move { Ok(self.rpc_wgset(&params).await) }),
+            "wgservice" => Box::pin(async move { Ok(self.rpc_wgservice(&params).await) }),
+            "geoipdownload" => Box::pin(async move { Ok(self.rpc_geoipdownload(&params).await) }),
+            "scan" => Box::pin(async move { Ok(self.rpc_scan().await) }),
+            "feedrefresh" => Box::pin(async move { Ok(self.rpc_feedrefresh(&params).await) }),
+            "fix" => Box::pin(async move { Ok(self.rpc_fix(&params).await) }),
+            // M3B Firewall / Block / Groups / Curfew / Schedules / Ports / Sync (24)
+            "block" => Box::pin(async move { Ok(self.rpc_block(&params).await) }),
+            "unblock" => Box::pin(async move { Ok(self.rpc_unblock(&params).await) }),
+            "unblock_all" => Box::pin(async move { Ok(self.rpc_unblock_all(&params).await) }),
+            "expire" => Box::pin(async move { Ok(self.rpc_expire().await) }),
+            "panic" => Box::pin(async move { Ok(self.rpc_panic(&params).await) }),
+            "wladd" => Box::pin(async move { Ok(self.rpc_wladd(&params).await) }),
+            "wldel" => Box::pin(async move { Ok(self.rpc_wldel(&params).await) }),
+            "groupadd" => Box::pin(async move { Ok(self.rpc_groupadd(&params).await) }),
+            "groupdel" => Box::pin(async move { Ok(self.rpc_groupdel(&params).await) }),
+            "groupset" => Box::pin(async move { Ok(self.rpc_groupset(&params).await) }),
+            "curfew" => Box::pin(async move { Ok(self.rpc_curfew(&params).await) }),
+            "ipadd" => Box::pin(async move { Ok(self.rpc_ipadd(&params).await) }),
+            "ipdel" => Box::pin(async move { Ok(self.rpc_ipdel(&params).await) }),
+            "ipflush" => Box::pin(async move { Ok(self.rpc_ipflush(&params).await) }),
+            "schedadd" => Box::pin(async move { Ok(self.rpc_schedadd(&params).await) }),
+            "scheddel" => Box::pin(async move { Ok(self.rpc_scheddel(&params).await) }),
+            "schedset" => Box::pin(async move { Ok(self.rpc_schedset(&params).await) }),
+            "schedtoggle" => Box::pin(async move { Ok(self.rpc_schedtoggle(&params).await) }),
+            "schedeval" => Box::pin(async move { Ok(self.rpc_schedeval().await) }),
+            "portadd" => Box::pin(async move { Ok(self.rpc_portadd(&params).await) }),
+            "portdel" => Box::pin(async move { Ok(self.rpc_portdel(&params).await) }),
+            "porttoggle" => Box::pin(async move { Ok(self.rpc_porttoggle(&params).await) }),
+            "porttemplate" => Box::pin(async move { Ok(self.rpc_porttemplate(&params).await) }),
+            "sync" => Box::pin(async move { Ok(self.rpc_sync().await) }),
+            // M3B QoS / Limits / IPv6 / Domains (13)
+            "limitset" => Box::pin(async move { Ok(self.rpc_limitset(&params).await) }),
+            "limitdel" => Box::pin(async move { Ok(self.rpc_limitdel(&params).await) }),
+            "qosadd" => Box::pin(async move { Ok(self.rpc_qosadd(&params).await) }),
+            "qosdel" => Box::pin(async move { Ok(self.rpc_qosdel(&params).await) }),
+            "gameqosset" => Box::pin(async move { Ok(self.rpc_gameqosset(&params).await) }),
+            "ipv6set" => Box::pin(async move { Ok(self.rpc_ipv6set(&params).await) }),
+            "domainadd" => Box::pin(async move { Ok(self.rpc_domainadd(&params).await) }),
+            "domaindel" => Box::pin(async move { Ok(self.rpc_domaindel(&params).await) }),
+            "domainallow" => Box::pin(async move { Ok(self.rpc_domainallow(&params).await) }),
+            "domainallowdel" => Box::pin(async move { Ok(self.rpc_domainallowdel(&params).await) }),
+            "domaintoggle" => Box::pin(async move { Ok(self.rpc_domaintoggle(&params).await) }),
+            "domainpause" => Box::pin(async move { Ok(self.rpc_domainpause(&params).await) }),
+            "domaintogglelog" => Box::pin(async move { Ok(self.rpc_domaintogglelog(&params).await) }),
+            // Internal-Only Local ubus RPCs (async)
+            "honkpoll" => Box::pin(async move { Ok(self.rpc_honkpoll().await) }),
+            "qosrefresh" => Box::pin(async move { Ok(self.rpc_qosrefresh().await) }),
+            "wanpulsesample" => Box::pin(async move { Ok(self.rpc_wanpulsesample().await) }),
+            "tick" => Box::pin(async move { Ok(self.rpc_tick().await) }),
+            "feedrefreshdue" => Box::pin(async move { Ok(self.rpc_feedrefreshdue().await) }),
+            "ouienrich" => Box::pin(async move { Ok(self.rpc_ouienrich().await) }),
+            "ensure_dnsmasq" => Box::pin(async move { Ok(self.rpc_ensure_dnsmasq().await) }),
+            "probe" => Box::pin(async move { Ok(self.rpc_probe().await) }),
+            _ => Box::pin(async move { Err(format!("unknown RPC method: {method}")) }),
         }
     }
 
@@ -4284,6 +4305,12 @@ impl UbusHandler for ZoraDispatcher {
         if !known {
             return Err(UbusInvokeError::method_not_found(method));
         }
+        if self.cfg.read_only && !crate::is_read_only_rpc(method) {
+            return Err(UbusInvokeError::new(
+                zora_ubus::UBUS_STATUS_PERMISSION_DENIED,
+                format!("daemon is running in --read-only mode; RPC '{method}' rejected"),
+            ));
+        }
         self.dispatch_rpc(method, params)
             .await
             .map_err(UbusInvokeError::unknown)
@@ -4293,7 +4320,7 @@ impl UbusHandler for ZoraDispatcher {
 #[async_trait]
 impl RpcDispatcher for ZoraDispatcher {
     fn schema(&self) -> Value {
-        rpc_schema_json()
+        crate::rpc_schema_json_with_mode(self.cfg.read_only)
     }
 
     fn is_allowed_external(&self, method: &str) -> bool {
@@ -5152,7 +5179,10 @@ mod tests {
     use super::*;
     use crate::honk::{decode_chunked, parse_http_response};
     use crate::params::{param_bool, param_csv, param_json_obj, param_str, param_usize};
-    use crate::{INTERNAL_ONLY_RPCS, KNOWN_WRITE_RPCS, M1_READ_ONLY_RPCS, M2_READ_ONLY_RPCS};
+    use crate::{
+        rpc_schema_json, INTERNAL_ONLY_RPCS, KNOWN_WRITE_RPCS, M1_READ_ONLY_RPCS,
+        M2_READ_ONLY_RPCS,
+    };
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::sync::watch;
@@ -5206,7 +5236,11 @@ mod tests {
         out
     }
 
-    async fn build_test_dispatcher(state_dir: &Path, tmp_dir: &Path) -> ZoraDispatcher {
+    async fn build_test_dispatcher_with_read_only(
+        state_dir: &Path,
+        tmp_dir: &Path,
+        read_only: bool,
+    ) -> ZoraDispatcher {
         let geo_cfg = GeoIpConfig {
             cfg_file: state_dir.join("geoip.json"),
             managed_dir: state_dir.join("ipdb"),
@@ -5242,9 +5276,13 @@ mod tests {
             dispatcher_uc_path: tmp_dir.join("dispatcher.uc"),
             uci_dir: tmp_dir.join("uci"),
             run_nft_selfcheck: false,
-            read_only: false,
+            read_only,
         };
         ZoraDispatcher::new(cfg, geoip, ebpf)
+    }
+
+    async fn build_test_dispatcher(state_dir: &Path, tmp_dir: &Path) -> ZoraDispatcher {
+        build_test_dispatcher_with_read_only(state_dir, tmp_dir, false).await
     }
 
     #[test]
@@ -5309,26 +5347,33 @@ mod tests {
         }
 
         assert_eq!(M1_READ_ONLY_RPCS.len(), 18);
-        for &m1 in M1_READ_ONLY_RPCS {
+        assert_eq!(M2_READ_ONLY_RPCS.len(), 46);
+        for &ro in M1_READ_ONLY_RPCS.iter().chain(M2_READ_ONLY_RPCS.iter()) {
             assert!(
-                is_allowed_external(m1),
-                "M1 RPC '{m1}' must be allowed externally"
+                is_allowed_external(ro),
+                "read-only RPC '{ro}' must be allowed externally"
             );
             assert!(
-                !is_write_method(m1),
-                "M1 RPC '{m1}' must be classified read-only"
+                !is_write_method(ro),
+                "read-only RPC '{ro}' must be classified read-only"
             );
         }
 
         assert!(!is_allowed_external("unknown_method"));
-        assert!(!is_allowed_external("block"));
+        assert_eq!(KNOWN_WRITE_RPCS.len(), 88);
+        assert!(is_allowed_external("block"));
+        assert!(is_allowed_external("ipadd"));
         for &w in KNOWN_WRITE_RPCS {
+            assert!(
+                is_allowed_external(w),
+                "M3 write RPC '{w}' must be allowed externally (admin-scoped)"
+            );
             assert!(
                 is_write_method(w),
                 "M3 write RPC '{w}' must be classified as write"
             );
         }
-        assert_eq!(ubus_method_specs().len(), 64);
+        assert_eq!(ubus_method_specs().len(), 162);
     }
 
     #[test]
@@ -5544,7 +5589,7 @@ mod tests {
         // 1. status
         let st = RpcDispatcher::dispatch(&disp, "status", json!({})).await.unwrap();
         assert_eq!(st["success"], true);
-        assert_eq!(st["engine"], "zorad-v4-m1");
+        assert_eq!(st["engine"], "zorad-v4");
         assert_eq!(st["version"], "3.10.1");
         assert_eq!(st["blocked_count"], 1);
         assert_eq!(st["ebpf_active"], false);
@@ -5654,7 +5699,7 @@ mod tests {
         let ws = disp.ws_snapshot().await;
         assert_eq!(ws["type"], "telemetry");
         assert!(ws["ts"].as_u64().unwrap_or(0) > 0);
-        assert_eq!(ws["status"]["engine"], "zorad-v4-m1");
+        assert_eq!(ws["status"]["engine"], "zorad-v4");
         assert_eq!(ws["trafficlive"]["success"], true);
         assert_eq!(ws["ebpf"]["success"], true);
 
@@ -5663,6 +5708,35 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(blocked_err.code, 403);
+
+        // 12. Shadow --read-only enforcement across schema, HTTP RpcDispatcher, UbusHandler, and dispatch_rpc
+        let ro_disp = build_test_dispatcher_with_read_only(sd, td, true).await;
+        assert_eq!(RpcDispatcher::schema(&disp)["read_only"], false);
+        assert_eq!(RpcDispatcher::schema(&ro_disp)["read_only"], true);
+
+        let ro_http_err = RpcDispatcher::dispatch(&ro_disp, "block", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(ro_http_err.code, 403);
+
+        let ro_ubus_write_err = UbusHandler::invoke(&ro_disp, "block", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ro_ubus_write_err.status,
+            zora_ubus::UBUS_STATUS_PERMISSION_DENIED
+        );
+
+        let ro_ubus_internal_err = UbusHandler::invoke(&ro_disp, "tick", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ro_ubus_internal_err.status,
+            zora_ubus::UBUS_STATUS_PERMISSION_DENIED
+        );
+
+        assert!(ro_disp.dispatch_rpc("block", json!({})).await.is_err());
+        assert!(ro_disp.dispatch_rpc("tick", json!({})).await.is_err());
 
         // STRICT M1 READ-ONLY INVARIANT: ZERO files created, deleted, or modified!
         let state_after = snapshot_tree(sd);

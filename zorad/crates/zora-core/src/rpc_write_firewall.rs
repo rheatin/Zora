@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -30,7 +30,8 @@ use crate::state::{
     read_uci_static_hosts,
 };
 use crate::write_util::{
-    append_evlog, read_json_object_fresh, run_cmd_bounded, write_json_atomic, write_text_atomic,
+    append_evlog, is_trusted_proxy_target, load_trusted_proxy_cidrs, read_json_object_fresh,
+    run_cmd_bounded, write_json_atomic, write_text_atomic, ParsedCidr,
 };
 
 const MAX_POLICY_PORTS: usize = 16;
@@ -324,40 +325,11 @@ fn merge_policy(a: &BlockPolicy, b: &BlockPolicy) -> BlockPolicy {
 }
 
 // =============================================================================
-// Strict Validators: IP/CIDR, Trusted Proxy Overlap, HH:MM, Ports, Confirm
+// Strict Validators: IP/CIDR, HH:MM, Ports, Confirm
 // =============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParsedCidr {
-    V4(Ipv4Addr, u8),
-    V6(Ipv6Addr, u8),
-}
-
-impl ParsedCidr {
-    fn overlaps(&self, other: &Self) -> bool {
-        match (*self, *other) {
-            (ParsedCidr::V4(a, pa), ParsedCidr::V4(b, pb)) => {
-                let min_p = pa.min(pb);
-                if min_p == 0 {
-                    return true;
-                }
-                let mask = !0u32 << (32 - min_p);
-                (u32::from(a) & mask) == (u32::from(b) & mask)
-            }
-            (ParsedCidr::V6(a, pa), ParsedCidr::V6(b, pb)) => {
-                let min_p = pa.min(pb);
-                if min_p == 0 {
-                    return true;
-                }
-                let mask = !0u128 << (128 - min_p);
-                (u128::from(a) & mask) == (u128::from(b) & mask)
-            }
-            _ => false,
-        }
-    }
-}
-
-fn parse_ip_or_cidr(raw: &str) -> Option<(String, ParsedCidr)> {
+/// Validate and normalize an IPv4/IPv6 address or CIDR, returning `(normalized, is_ipv6)`.
+fn normalize_ip_or_cidr_family(raw: &str) -> Option<(String, bool)> {
     let s = raw.trim();
     if s.is_empty() || s.len() > 43 || s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return None;
@@ -368,51 +340,63 @@ fn parse_ip_or_cidr(raw: &str) -> Option<(String, ParsedCidr)> {
         }
         let plen: u8 = plen_s.parse().ok()?;
         match addr_s.parse::<IpAddr>().ok()? {
-            IpAddr::V4(v4) if plen <= 32 => {
-                Some((format!("{v4}/{plen}"), ParsedCidr::V4(v4, plen)))
-            }
-            IpAddr::V6(v6) if plen <= 128 => {
-                Some((format!("{v6}/{plen}"), ParsedCidr::V6(v6, plen)))
-            }
+            IpAddr::V4(v4) if plen <= 32 => Some((format!("{v4}/{plen}"), false)),
+            IpAddr::V6(v6) if plen <= 128 => Some((format!("{v6}/{plen}"), true)),
             _ => None,
         }
     } else {
         match s.parse::<IpAddr>().ok()? {
-            IpAddr::V4(v4) => Some((v4.to_string(), ParsedCidr::V4(v4, 32))),
-            IpAddr::V6(v6) => Some((v6.to_string(), ParsedCidr::V6(v6, 128))),
+            IpAddr::V4(v4) => Some((v4.to_string(), false)),
+            IpAddr::V6(v6) => Some((v6.to_string(), true)),
         }
     }
 }
 
 fn normalize_ip_or_cidr(raw: &str) -> Option<String> {
-    parse_ip_or_cidr(raw).map(|(norm, _)| norm)
+    normalize_ip_or_cidr_family(raw).map(|(norm, _)| norm)
 }
 
-fn load_trusted_proxy_cidrs(proxy_file: &Path) -> Vec<ParsedCidr> {
-    let map = read_json_object_fresh(proxy_file);
-    let mut out = Vec::new();
-    for (k, v) in map {
-        let enabled = v.as_bool() == Some(true)
-            || v.as_str()
-                .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
-                .unwrap_or(false);
-        if enabled {
-            if let Some((_, cidr)) = parse_ip_or_cidr(&k) {
-                out.push(cidr);
+/// Aggregated per-MAC IP/host inventory across DHCP leases, UCI static hosts, ARP/neighbor,
+/// discovered devices (`dev.ip` / `dev.ipv6` / aliases), and persisted `blocked.json` (`prev_ip`).
+struct MacIpInventory {
+    leases: HashMap<String, (String, String)>,
+    statics: HashMap<String, (String, String)>,
+    arp: HashMap<String, String>,
+    dev_by_mac: HashMap<String, DeviceRow>,
+    all_ips: HashMap<String, Vec<String>>,
+}
+
+impl MacIpInventory {
+    fn push_ip(all_ips: &mut HashMap<String, Vec<String>>, mac: &str, ip: &str) {
+        if let Some(clean_ip) = non_empty_str(ip) {
+            let entry = all_ips.entry(mac.to_string()).or_default();
+            if !entry.iter().any(|existing| existing == clean_ip) {
+                entry.push(clean_ip.to_string());
             }
         }
     }
-    out
-}
 
-fn matches_trusted_proxy(target: &str, proxies: &[ParsedCidr]) -> bool {
-    if proxies.is_empty() || target.trim().is_empty() {
-        return false;
+    fn is_trusted_proxy_mac(
+        &self,
+        mac: &str,
+        extra_ips: &[Option<&str>],
+        proxies: &[ParsedCidr],
+    ) -> bool {
+        if proxies.is_empty() {
+            return false;
+        }
+        if extra_ips
+            .iter()
+            .flatten()
+            .filter_map(|ip| non_empty_str(ip))
+            .any(|ip| is_trusted_proxy_target(ip, proxies))
+        {
+            return true;
+        }
+        self.all_ips
+            .get(mac)
+            .is_some_and(|ips| ips.iter().any(|ip| is_trusted_proxy_target(ip, proxies)))
     }
-    let Some((_, target_cidr)) = parse_ip_or_cidr(target) else {
-        return false;
-    };
-    proxies.iter().any(|p| p.overlaps(&target_cidr))
 }
 
 /// Strictly validate `HH:MM` (`00:00..=23:59`, exact two-digit hour and two-digit minute).
@@ -901,7 +885,83 @@ impl ZoraDispatcher {
 
     fn is_trusted_proxy_fresh(&self, target: &str) -> bool {
         let proxies = self.load_trusted_proxies_fresh();
-        matches_trusted_proxy(target, &proxies)
+        is_trusted_proxy_target(target, &proxies)
+    }
+
+    fn load_mac_ip_inventory(&self, blocked_state: Option<&Map<String, Value>>) -> MacIpInventory {
+        let mut leases = HashMap::new();
+        let mut statics = HashMap::new();
+        let mut arp = HashMap::new();
+        let mut dev_by_mac = HashMap::new();
+        let mut all_ips: HashMap<String, Vec<String>> = HashMap::new();
+
+        for l in read_dhcp_leases(&self.cfg.leases_path) {
+            MacIpInventory::push_ip(&mut all_ips, &l.mac, &l.ip);
+            leases.insert(l.mac, (l.ip, l.host));
+        }
+        for s in read_uci_static_hosts(&self.cfg.dhcp_uci_path) {
+            MacIpInventory::push_ip(&mut all_ips, &s.mac, &s.ip);
+            statics.insert(s.mac, (s.ip, s.host));
+        }
+        for a in read_arp_entries(&self.cfg.arp_path) {
+            MacIpInventory::push_ip(&mut all_ips, &a.mac, &a.ip);
+            arp.insert(a.mac, a.ip);
+        }
+
+        let owned_blocked;
+        let blocked_map = match blocked_state {
+            Some(m) => m,
+            None => {
+                owned_blocked = read_json_object_fresh(&self.state_path("blocked.json"));
+                &owned_blocked
+            }
+        };
+        for (raw_mac, meta) in blocked_map {
+            if let Some(mac) = normalize_mac(raw_mac) {
+                if let Some(prev_ip) = meta.get("ip").and_then(Value::as_str) {
+                    MacIpInventory::push_ip(&mut all_ips, &mac, prev_ip);
+                }
+            }
+        }
+
+        for dev in self.collect_devices_readonly() {
+            MacIpInventory::push_ip(&mut all_ips, &dev.mac, &dev.ip);
+            for v6 in &dev.ipv6 {
+                MacIpInventory::push_ip(&mut all_ips, &dev.mac, v6);
+            }
+            let alias_macs: Vec<String> = dev
+                .aliases
+                .iter()
+                .filter_map(|a| normalize_mac(a))
+                .collect();
+            if !alias_macs.is_empty() {
+                let mut merged = all_ips.get(&dev.mac).cloned().unwrap_or_default();
+                for am in &alias_macs {
+                    if let Some(a_ips) = all_ips.get(am) {
+                        for ip in a_ips {
+                            if !merged.iter().any(|existing| existing == ip) {
+                                merged.push(ip.clone());
+                            }
+                        }
+                    }
+                }
+                for ip in &merged {
+                    MacIpInventory::push_ip(&mut all_ips, &dev.mac, ip);
+                    for am in &alias_macs {
+                        MacIpInventory::push_ip(&mut all_ips, am, ip);
+                    }
+                }
+            }
+            dev_by_mac.insert(dev.mac.clone(), dev);
+        }
+
+        MacIpInventory {
+            leases,
+            statics,
+            arp,
+            dev_by_mac,
+            all_ips,
+        }
     }
 
     fn load_seq_doc_fresh(&self, file: &str, key: &str) -> (u64, Vec<Value>) {
@@ -1039,13 +1099,24 @@ impl ZoraDispatcher {
         let blocked_ips = read_json_object_fresh(&self.state_path("blocked_ips.json"));
         let (_, port_rules) = self.load_seq_doc_fresh("ports.json", "rules");
         let proxies = self.load_trusted_proxies_fresh();
+        let inventory = if !proxies.is_empty() && (!blocked.is_empty() || !port_rules.is_empty()) {
+            Some(self.load_mac_ip_inventory(Some(&blocked)))
+        } else {
+            None
+        };
 
-        // Collect & validate MAC entries in deterministic sorted order
+        // Collect & validate MAC entries in deterministic sorted order — defense-in-depth skips
+        // any MAC that resolves to a trusted proxy IP.
         let mut mac_entries: BTreeMap<String, BlockPolicy> = BTreeMap::new();
         for (raw_mac, meta) in &blocked {
             let Some(mac) = normalize_mac(raw_mac) else {
                 continue;
             };
+            if let Some(ref inv) = inventory {
+                if inv.is_trusted_proxy_mac(&mac, &[], &proxies) {
+                    continue;
+                }
+            }
             let source = meta
                 .get("source")
                 .and_then(Value::as_str)
@@ -1059,7 +1130,7 @@ impl ZoraDispatcher {
             mac_entries.insert(mac, pol);
         }
 
-        // Collect & validate active port rules
+        // Collect & validate active port rules — defense-in-depth skips any trusted proxy MAC.
         let mut active_ports: Vec<(u64, String, &'static str, u16)> = Vec::new();
         for r in &port_rules {
             let Some(obj) = r.as_object() else {
@@ -1071,6 +1142,11 @@ impl ZoraDispatcher {
             let Some(mac) = obj.get("mac").and_then(Value::as_str).and_then(normalize_mac) else {
                 continue;
             };
+            if let Some(ref inv) = inventory {
+                if inv.is_trusted_proxy_mac(&mac, &[], &proxies) {
+                    continue;
+                }
+            }
             let Some(proto) = parse_strict_proto(obj.get("proto")) else {
                 continue;
             };
@@ -1085,19 +1161,16 @@ impl ZoraDispatcher {
         let mut v4_set: BTreeSet<String> = BTreeSet::new();
         let mut v6_set: BTreeSet<String> = BTreeSet::new();
         for raw_ip in blocked_ips.keys() {
-            let Some((norm, parsed)) = parse_ip_or_cidr(raw_ip) else {
+            let Some((norm, is_v6)) = normalize_ip_or_cidr_family(raw_ip) else {
                 continue;
             };
-            if proxies.iter().any(|p| p.overlaps(&parsed)) {
+            if is_trusted_proxy_target(&norm, &proxies) {
                 continue;
             }
-            match parsed {
-                ParsedCidr::V4(_, _) => {
-                    v4_set.insert(norm);
-                }
-                ParsedCidr::V6(_, _) => {
-                    v6_set.insert(norm);
-                }
+            if is_v6 {
+                v6_set.insert(norm);
+            } else {
+                v4_set.insert(norm);
             }
         }
 
@@ -1348,25 +1421,34 @@ impl ZoraDispatcher {
                 }))
             }
             Some(ruleset) => {
-                write_text_atomic(&self.cfg.rule_file, &ruleset, 0o644)?;
                 let mut applied = false;
                 if self.cfg.run_nft_selfcheck {
-                    // Dry-run validate written rule file first; never disturb live table on syntax error.
-                    let (check_rc, _cout, cerr) = run_cmd_bounded(
+                    // Validate in tmpfs FIRST so a syntax error never overwrites the persisted
+                    // `rule_file` or disturbs the live kernel table.
+                    let check_path = self
+                        .cfg
+                        .tmp_dir
+                        .join(format!("zora-block-check.{}.nft", std::process::id()));
+                    write_text_atomic(&check_path, &ruleset, 0o600)?;
+                    let check_path_str = check_path.to_string_lossy().into_owned();
+                    let check_res = run_cmd_bounded(
                         "nft",
-                        &["-c", "-f", &rule_file_str],
+                        &["-c", "-f", &check_path_str],
                         NFT_TIMEOUT_SECS,
                     )
-                    .await?;
+                    .await;
+                    let _ = fs::remove_file(&check_path);
+                    let (check_rc, _cout, cerr) = check_res?;
                     if check_rc != 0 {
                         return Err(format!(
                             "nft syntax check failed (rc={check_rc}): {}",
                             cerr.trim()
                         ));
                     }
-                    // Atomic single-transaction replacement via stdin (`table` + `delete` + `table { ... }`).
+                    // Validation passed: atomically persist `rule_file` (0o644) and apply via `nft -f`.
+                    write_text_atomic(&self.cfg.rule_file, &ruleset, 0o644)?;
                     let (apply_rc, _aout, aerr) =
-                        run_nft_stdin(&["-f", "-"], &ruleset, NFT_TIMEOUT_SECS).await?;
+                        run_cmd_bounded("nft", &["-f", &rule_file_str], NFT_TIMEOUT_SECS).await?;
                     if apply_rc != 0 {
                         return Err(format!(
                             "nft atomic apply failed (rc={apply_rc}): {}",
@@ -1374,6 +1456,8 @@ impl ZoraDispatcher {
                         ));
                     }
                     applied = true;
+                } else {
+                    write_text_atomic(&self.cfg.rule_file, &ruleset, 0o644)?;
                 }
                 self.snapshots.clear();
                 Ok(json!({
@@ -1416,17 +1500,24 @@ impl ZoraDispatcher {
         let source_raw = param_str(params, "source", "");
         let arg_source = non_empty_str(&source_raw).map(str::to_string);
 
-        let (leases, statics, arp) = self.load_lease_static_arp_maps();
-        let lease = leases.get(&mac);
-        let stat = statics.get(&mac);
-        let neigh_ip = arp.get(&mac);
+        let blocked_path = self.state_path("blocked.json");
+        let mut state = read_json_object_fresh(&blocked_path);
+        let prev = state.get(&mac).cloned();
 
         let proxies = self.load_trusted_proxies_fresh();
-        let any_proxy = arg_ip.as_deref().is_some_and(|ip| matches_trusted_proxy(ip, &proxies))
-            || neigh_ip.map(String::as_str).is_some_and(|ip| matches_trusted_proxy(ip, &proxies))
-            || lease.and_then(|(ip, _)| non_empty_str(ip)).is_some_and(|ip| matches_trusted_proxy(ip, &proxies))
-            || stat.and_then(|(ip, _)| non_empty_str(ip)).is_some_and(|ip| matches_trusted_proxy(ip, &proxies));
-        if any_proxy {
+        let inv = self.load_mac_ip_inventory(Some(&state));
+        let lease = inv.leases.get(&mac);
+        let stat = inv.statics.get(&mac);
+        let neigh_ip = inv.arp.get(&mac);
+
+        let prev_ip = prev
+            .as_ref()
+            .and_then(|p| p.get("ip"))
+            .and_then(Value::as_str)
+            .and_then(non_empty_str)
+            .map(str::to_string);
+
+        if inv.is_trusted_proxy_mac(&mac, &[arg_ip.as_deref(), prev_ip.as_deref()], &proxies) {
             return err_msg("trusted proxy cannot be blocked");
         }
 
@@ -1435,16 +1526,6 @@ impl ZoraDispatcher {
             .filter(|&m| m > 0.0)
             .map(|m| now + (m.ceil().max(1.0) as u64) * 60);
 
-        let blocked_path = self.state_path("blocked.json");
-        let mut state = read_json_object_fresh(&blocked_path);
-        let prev = state.get(&mac).cloned();
-
-        let prev_ip = prev
-            .as_ref()
-            .and_then(|p| p.get("ip"))
-            .and_then(Value::as_str)
-            .and_then(non_empty_str)
-            .map(str::to_string);
         let resolved_ip = arg_ip
             .or_else(|| lease.and_then(|(ip, _)| non_empty_str(ip)).map(str::to_string))
             .or_else(|| stat.and_then(|(ip, _)| non_empty_str(ip)).map(str::to_string))
@@ -1453,7 +1534,7 @@ impl ZoraDispatcher {
 
         if resolved_ip
             .as_deref()
-            .is_some_and(|ip| matches_trusted_proxy(ip, &proxies))
+            .is_some_and(|ip| is_trusted_proxy_target(ip, &proxies))
         {
             return err_msg("trusted proxy cannot be blocked");
         }
@@ -1745,11 +1826,15 @@ impl ZoraDispatcher {
         let mut changed = false;
 
         if on {
-            let (leases, statics, arp) = self.load_lease_static_arp_maps();
+            let inv = self.load_mac_ip_inventory(Some(&state));
             let known = read_json_object_fresh(&self.state_path("known_devices.json"));
             let aliases = read_json_object_fresh(&self.state_path("aliases.json"));
 
-            let mut sorted_arp: Vec<(String, String)> = arp.into_iter().collect();
+            let mut sorted_arp: Vec<(String, String)> = inv
+                .arp
+                .iter()
+                .map(|(m, ip)| (m.clone(), ip.clone()))
+                .collect();
             sorted_arp.sort_by(|a, b| a.0.cmp(&b.0));
 
             for (mac, nip) in sorted_arp {
@@ -1760,19 +1845,23 @@ impl ZoraDispatcher {
                 });
                 let check_mac = alias_target.unwrap_or_else(|| mac.clone());
 
-                let cand_ip = leases
+                let cand_ip = inv
+                    .leases
                     .get(&check_mac)
                     .and_then(|(ip, _)| non_empty_str(ip))
-                    .or_else(|| statics.get(&check_mac).and_then(|(ip, _)| non_empty_str(ip)))
-                    .or_else(|| leases.get(&mac).and_then(|(ip, _)| non_empty_str(ip)))
-                    .or_else(|| statics.get(&mac).and_then(|(ip, _)| non_empty_str(ip)))
+                    .or_else(|| inv.statics.get(&check_mac).and_then(|(ip, _)| non_empty_str(ip)))
+                    .or_else(|| inv.leases.get(&mac).and_then(|(ip, _)| non_empty_str(ip)))
+                    .or_else(|| inv.statics.get(&mac).and_then(|(ip, _)| non_empty_str(ip)))
                     .unwrap_or(nip.as_str())
                     .to_string();
 
                 let is_known = known.contains_key(&mac) || known.contains_key(&check_mac);
                 let is_trusted = trusted.contains(&mac) || trusted.contains(&check_mac);
-                let is_proxy = matches_trusted_proxy(&nip, &proxies)
-                    || matches_trusted_proxy(&cand_ip, &proxies);
+                let is_proxy = inv.is_trusted_proxy_mac(
+                    &mac,
+                    &[Some(nip.as_str()), Some(cand_ip.as_str())],
+                    &proxies,
+                ) || inv.is_trusted_proxy_mac(&check_mac, &[], &proxies);
 
                 if !is_known
                     && !is_trusted
@@ -1780,12 +1869,13 @@ impl ZoraDispatcher {
                     && !state.contains_key(&mac)
                     && !state.contains_key(&check_mac)
                 {
-                    let host = statics
+                    let host = inv
+                        .statics
                         .get(&check_mac)
                         .and_then(|(_, h)| non_empty_str(h))
-                        .or_else(|| leases.get(&check_mac).and_then(|(_, h)| non_empty_str(h)))
-                        .or_else(|| statics.get(&mac).and_then(|(_, h)| non_empty_str(h)))
-                        .or_else(|| leases.get(&mac).and_then(|(_, h)| non_empty_str(h)))
+                        .or_else(|| inv.leases.get(&check_mac).and_then(|(_, h)| non_empty_str(h)))
+                        .or_else(|| inv.statics.get(&mac).and_then(|(_, h)| non_empty_str(h)))
+                        .or_else(|| inv.leases.get(&mac).and_then(|(_, h)| non_empty_str(h)))
                         .map(str::to_string);
 
                     let mut entry = Map::new();
@@ -2197,33 +2287,31 @@ impl ZoraDispatcher {
 
         let trusted: HashSet<String> = self.load_whitelist_macs_fresh().into_iter().collect();
         let proxies = self.load_trusted_proxies_fresh();
-        let (leases, statics, _arp) = self.load_lease_static_arp_maps();
-        let dev_by_mac: HashMap<String, DeviceRow> = self
-            .collect_devices_readonly()
-            .into_iter()
-            .map(|d| (d.mac.clone(), d))
-            .collect();
+        let blocked_path = self.state_path("blocked.json");
+        let mut state = read_json_object_fresh(&blocked_path);
+        let inv = self.load_mac_ip_inventory(Some(&state));
 
         let grp_macs = split_macs_value(grp.get("macs"));
         let mut targets: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        let mut skipped_proxy = 0usize;
         for mac in grp_macs {
             if trusted.contains(&mac) {
                 continue;
             }
-            let lease = leases.get(&mac);
-            let stat = statics.get(&mac);
-            let dev = dev_by_mac.get(&mac);
+            if inv.is_trusted_proxy_mac(&mac, &[], &proxies) {
+                skipped_proxy += 1;
+                continue;
+            }
+            let lease = inv.leases.get(&mac);
+            let stat = inv.statics.get(&mac);
+            let dev = inv.dev_by_mac.get(&mac);
+            let arp_ip = inv.arp.get(&mac);
             let ip = lease
                 .and_then(|(ip, _)| non_empty_str(ip))
                 .or_else(|| stat.and_then(|(ip, _)| non_empty_str(ip)))
                 .or_else(|| dev.and_then(|d| non_empty_str(&d.ip)))
+                .or_else(|| arp_ip.and_then(|ip| non_empty_str(ip)))
                 .map(str::to_string);
-            if ip
-                .as_deref()
-                .is_some_and(|addr| matches_trusted_proxy(addr, &proxies))
-            {
-                continue;
-            }
             let host = stat
                 .and_then(|(_, h)| non_empty_str(h))
                 .or_else(|| lease.and_then(|(_, h)| non_empty_str(h)))
@@ -2233,6 +2321,9 @@ impl ZoraDispatcher {
         }
 
         if targets.is_empty() {
+            if skipped_proxy > 0 {
+                return err_msg("trusted proxy cannot be blocked");
+            }
             let mut resp = Map::new();
             resp.insert("blocked".to_string(), json!(0));
             resp.insert("minutes".to_string(), json!(mins as u64));
@@ -2241,26 +2332,21 @@ impl ZoraDispatcher {
         }
 
         let grp_pol = normalize_policy(grp.get("policy"), "wan_only").to_json();
-        let blocked_path = self.state_path("blocked.json");
-        let mut state = read_json_object_fresh(&blocked_path);
         let mut audited: Vec<(String, Option<String>, bool)> = Vec::new();
         let mut kept_perm = 0usize;
 
         for (mac, cand_ip, cand_host) in targets {
             let prev = state.get(&mac).cloned();
-            let ip = cand_ip.or_else(|| {
-                prev.as_ref()
-                    .and_then(|p| p.get("ip"))
-                    .and_then(Value::as_str)
-                    .and_then(non_empty_str)
-                    .map(str::to_string)
-            });
-            if ip
-                .as_deref()
-                .is_some_and(|addr| matches_trusted_proxy(addr, &proxies))
-            {
+            let prev_ip = prev
+                .as_ref()
+                .and_then(|p| p.get("ip"))
+                .and_then(Value::as_str)
+                .and_then(non_empty_str)
+                .map(str::to_string);
+            if inv.is_trusted_proxy_mac(&mac, &[cand_ip.as_deref(), prev_ip.as_deref()], &proxies) {
                 continue;
             }
+            let ip = cand_ip.or(prev_ip);
             let prev_is_perm_manual = prev.as_ref().is_some_and(|p| {
                 p.get("source").and_then(Value::as_str) == Some("manual")
                     && val_u64_opt(p.get("expires")).is_none()
@@ -2885,15 +2971,27 @@ impl ZoraDispatcher {
         let mut state = read_json_object_fresh(&blocked_path);
         let mut changed = false;
 
-        #[allow(clippy::type_complexity)]
-        let mut lease_static_arp: Option<(
-            HashMap<String, (String, String)>,
-            HashMap<String, (String, String)>,
-            HashMap<String, String>,
-        )> = None;
-        let mut dev_by_mac: Option<HashMap<String, DeviceRow>> = None;
+        let inv = if !want.is_empty() {
+            Some(self.load_mac_ip_inventory(Some(&state)))
+        } else {
+            None
+        };
 
         for (mac, label) in &want {
+            if let Some(ref inventory) = inv {
+                if inventory.is_trusted_proxy_mac(mac, &[], &proxies) {
+                    if state
+                        .get(mac)
+                        .and_then(|e| e.get("source"))
+                        .and_then(Value::as_str)
+                        == Some("schedule")
+                    {
+                        state.remove(mac);
+                        changed = true;
+                    }
+                    continue;
+                }
+            }
             if let Some(existing) = state.get_mut(mac) {
                 if existing.get("source").and_then(Value::as_str) == Some("schedule") {
                     if let Some(target_pol) = want_pol.get(mac) {
@@ -2912,33 +3010,18 @@ impl ZoraDispatcher {
                 continue;
             }
 
-            let (leases, statics, _arp) =
-                lease_static_arp.get_or_insert_with(|| self.load_lease_static_arp_maps());
-            let lease = leases.get(mac);
-            let stat = statics.get(mac);
-            let mut ip = lease
+            let inventory = inv.as_ref().expect("inventory loaded when want non-empty");
+            let lease = inventory.leases.get(mac);
+            let stat = inventory.statics.get(mac);
+            let dev = inventory.dev_by_mac.get(mac);
+            let arp_ip = inventory.arp.get(mac);
+            let ip = lease
                 .and_then(|(ip, _)| non_empty_str(ip))
                 .or_else(|| stat.and_then(|(ip, _)| non_empty_str(ip)))
+                .or_else(|| dev.and_then(|d| non_empty_str(&d.ip)))
+                .or_else(|| arp_ip.and_then(|ip| non_empty_str(ip)))
                 .map(str::to_string);
-            let mut dev_host: Option<String> = None;
-            if ip.is_none() {
-                let dmap = dev_by_mac.get_or_insert_with(|| {
-                    self.collect_devices_readonly()
-                        .into_iter()
-                        .map(|d| (d.mac.clone(), d))
-                        .collect()
-                });
-                if let Some(dv) = dmap.get(mac) {
-                    ip = non_empty_str(&dv.ip).map(str::to_string);
-                    dev_host = non_empty_str(&dv.host).map(str::to_string);
-                }
-            }
-            if ip
-                .as_deref()
-                .is_some_and(|addr| matches_trusted_proxy(addr, &proxies))
-            {
-                continue;
-            }
+            let dev_host = dev.and_then(|d| non_empty_str(&d.host)).map(str::to_string);
             let host = stat
                 .and_then(|(_, h)| non_empty_str(h))
                 .or_else(|| lease.and_then(|(_, h)| non_empty_str(h)))
@@ -3013,6 +3096,14 @@ impl ZoraDispatcher {
         let Some(port) = parse_strict_port(params.get("port")) else {
             return err_msg("port must be 1-65535");
         };
+
+        let proxies = self.load_trusted_proxies_fresh();
+        if !proxies.is_empty() {
+            let inv = self.load_mac_ip_inventory(None);
+            if inv.is_trusted_proxy_mac(&mac, &[], &proxies) {
+                return err_msg("trusted proxy cannot be blocked");
+            }
+        }
 
         let note_raw = param_str(params, "note", "");
         let note = non_empty_str(&note_raw).map(str::to_string);
@@ -3134,6 +3225,26 @@ impl ZoraDispatcher {
         if targets.is_empty() {
             return err_msg("no devices selected");
         }
+
+        let proxies = self.load_trusted_proxies_fresh();
+        let targets = if !proxies.is_empty() {
+            let inv = self.load_mac_ip_inventory(None);
+            let mut allowed = Vec::with_capacity(targets.len());
+            let mut skipped_proxy = 0usize;
+            for mac in targets {
+                if inv.is_trusted_proxy_mac(&mac, &[], &proxies) {
+                    skipped_proxy += 1;
+                } else {
+                    allowed.push(mac);
+                }
+            }
+            if allowed.is_empty() && skipped_proxy > 0 {
+                return err_msg("trusted proxy cannot be blocked");
+            }
+            allowed
+        } else {
+            targets
+        };
 
         let (mut seq, mut rules) = self.load_seq_doc_fresh("ports.json", "rules");
         let mut added = 0usize;
@@ -3880,5 +3991,197 @@ mod tests {
         assert!(!nft_txt.contains("192.168.1.2"));
         assert!(nft_txt.contains("203.0.113.44"));
         assert!(nft_txt.contains("2001:db8:cafe::1"));
+    }
+
+    #[tokio::test]
+    async fn test_trusted_proxies_object_and_numeric_values_respected_by_ipadd_and_portadd() {
+        let td = TestDir::new("trusted-proxy-obj");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        fs::write(
+            state.join("trusted_proxies.json"),
+            json!({
+                "192.168.1.2": { "note": "lucky" },
+                "10.99.0.2": 1,
+                "10.99.0.3": { "note": "disabled", "enabled": false }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("dhcp.leases"),
+            "1900000000 aa:bb:cc:dd:ee:41 192.168.1.2 lucky-proxy *\n\
+             1900000000 aa:bb:cc:dd:ee:42 10.99.0.2 num-proxy *\n\
+             1900000000 aa:bb:cc:dd:ee:43 10.99.0.3 disabled-proxy *\n",
+        )
+        .unwrap();
+
+        // Object value (`{"note": "lucky"}`), IPv4-mapped IPv6, CIDR overlap, and Number(1) must be rejected by rpc_ipadd
+        for blocked_target in [
+            "192.168.1.2",
+            "192.168.1.0/24",
+            "::ffff:192.168.1.2",
+            "10.99.0.2",
+        ] {
+            let res = disp.rpc_ipadd(&json!({"ip": blocked_target})).await;
+            assert_eq!(res["success"], false, "expected rejection for {blocked_target}");
+            assert!(
+                res["error"].as_str().unwrap_or("").contains("trusted proxy"),
+                "unexpected error for {blocked_target}: {res}"
+            );
+        }
+
+        // Explicitly disabled object entry (`"enabled": false`) is NOT a trusted proxy
+        let ok_disabled = disp.rpc_ipadd(&json!({"ip": "10.99.0.3"})).await;
+        assert_eq!(ok_disabled["success"], true);
+
+        // rpc_portadd and rpc_porttemplate must also honor object & Number(1) trusted proxy entries
+        for mac in ["aa:bb:cc:dd:ee:41", "aa:bb:cc:dd:ee:42"] {
+            let pr = disp
+                .rpc_portadd(&json!({"mac": mac, "proto": "tcp", "port": 1443}))
+                .await;
+            assert_eq!(pr["success"], false, "portadd must reject trusted proxy MAC {mac}");
+            assert!(
+                pr["error"].as_str().unwrap_or("").contains("trusted proxy"),
+                "unexpected portadd error for {mac}: {pr}"
+            );
+
+            let pt = disp
+                .rpc_porttemplate(&json!({"macs": mac, "preset": "smb"}))
+                .await;
+            assert_eq!(pt["success"], false, "porttemplate must reject trusted proxy MAC {mac}");
+            assert!(pt["error"].as_str().unwrap_or("").contains("trusted proxy"));
+        }
+
+        let ok_port = disp
+            .rpc_portadd(&json!({"mac": "aa:bb:cc:dd:ee:43", "proto": "tcp", "port": 445}))
+            .await;
+        assert_eq!(ok_port["success"], true);
+    }
+
+    #[tokio::test]
+    async fn test_portadd_curfew_schedeval_and_render_reject_trusted_proxy_mac_by_lease_and_arp() {
+        let td = TestDir::new("proxy-blindspots");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        fs::write(
+            state.join("trusted_proxies.json"),
+            json!({
+                "192.168.1.2": { "note": "lucky" },
+                "192.168.1.3": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // ee:51 -> trusted proxy via DHCP lease
+        // ee:52 -> non-proxy DHCP lease (192.168.1.50), BUT trusted proxy IP (192.168.1.3) in ARP!
+        // ee:53 -> normal non-proxy device
+        // ee:54 -> trusted proxy via ARP only (no DHCP lease)
+        fs::write(
+            tmp.join("dhcp.leases"),
+            "1900000000 aa:bb:cc:dd:ee:51 192.168.1.2 proxy-lease *\n\
+             1900000000 aa:bb:cc:dd:ee:52 192.168.1.50 dual-ip-proxy *\n\
+             1900000000 aa:bb:cc:dd:ee:53 192.168.1.60 normal-client *\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("arp"),
+            "IP address       HW type     Flags       HW address            Mask     Device\n\
+             192.168.1.3      0x1         0x2         aa:bb:cc:dd:ee:52     *        br-lan\n\
+             192.168.1.2      0x1         0x2         aa:bb:cc:dd:ee:54     *        br-lan\n\
+             192.168.1.60     0x1         0x2         aa:bb:cc:dd:ee:53     *        br-lan\n",
+        )
+        .unwrap();
+
+        // 1. rpc_portadd rejects all three proxy MACs (lease, lease+ARP dual-IP, ARP-only)
+        for mac in ["aa:bb:cc:dd:ee:51", "aa:bb:cc:dd:ee:52", "aa:bb:cc:dd:ee:54"] {
+            let res = disp
+                .rpc_portadd(&json!({"mac": mac, "proto": "tcp", "port": 443}))
+                .await;
+            assert_eq!(res["success"], false, "portadd must reject {mac}");
+            assert!(res["error"].as_str().unwrap_or("").contains("trusted proxy"));
+        }
+
+        // 2. rpc_curfew rejects a group containing trusted proxy MACs (via lease and/or ARP)
+        let g_proxy = disp
+            .rpc_groupadd(&json!({
+                "name": "ProxyOnly",
+                "macs": "aa:bb:cc:dd:ee:51, aa:bb:cc:dd:ee:52, aa:bb:cc:dd:ee:54",
+                "policy": "wan_only"
+            }))
+            .await;
+        assert_eq!(g_proxy["success"], true);
+        let curf_proxy = disp
+            .rpc_curfew(&json!({"id": g_proxy["id"], "minutes": 60}))
+            .await;
+        assert_eq!(curf_proxy["success"], false);
+        assert!(curf_proxy["error"].as_str().unwrap_or("").contains("trusted proxy"));
+        assert!(read_json_object_fresh(&state.join("blocked.json")).is_empty());
+
+        // Mixed group: curfew skips ARP-resolved trusted proxy (ee:52) and blocks normal client (ee:53)
+        let g_mix = disp
+            .rpc_groupadd(&json!({
+                "name": "MixedGroup",
+                "macs": "aa:bb:cc:dd:ee:52, aa:bb:cc:dd:ee:53",
+                "policy": "wan_only"
+            }))
+            .await;
+        let curf_mix = disp
+            .rpc_curfew(&json!({"id": g_mix["id"], "minutes": 60}))
+            .await;
+        assert_eq!(curf_mix["success"], true);
+        assert_eq!(curf_mix["blocked"], 1);
+        let blk = read_json_object_fresh(&state.join("blocked.json"));
+        assert!(!blk.contains_key("aa:bb:cc:dd:ee:52"));
+        assert!(blk.contains_key("aa:bb:cc:dd:ee:53"));
+
+        // 3. schedeval_at skips ARP-resolved trusted proxy MAC
+        let sched = disp
+            .rpc_schedadd(&json!({
+                "mac": "aa:bb:cc:dd:ee:52",
+                "days": [1],
+                "start": "00:00",
+                "stop": "23:59"
+            }))
+            .await;
+        assert_eq!(sched["success"], true);
+        let mon_noon = make_local_ts(2026, 12, 28, 12, 0);
+        let ev = disp.schedeval_at(mon_noon).await;
+        assert_eq!(ev["success"], true);
+        assert!(!read_json_object_fresh(&state.join("blocked.json")).contains_key("aa:bb:cc:dd:ee:52"));
+
+        // 4. render_zora_block_nft defense-in-depth skips hand-injected proxy MAC in blocked.json & ports.json
+        fs::write(
+            state.join("blocked.json"),
+            json!({
+                "aa:bb:cc:dd:ee:52": { "since": 1700000000, "source": "manual" },
+                "aa:bb:cc:dd:ee:53": { "since": 1700000000, "source": "manual" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.join("ports.json"),
+            json!({
+                "seq": 2,
+                "rules": [
+                    { "id": 1, "mac": "aa:bb:cc:dd:ee:52", "proto": "tcp", "port": 1443, "enabled": true },
+                    { "id": 2, "mac": "aa:bb:cc:dd:ee:53", "proto": "tcp", "port": 22, "enabled": true }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sync = disp.rpc_sync().await;
+        assert_eq!(sync["success"], true);
+        assert_eq!(sync["reconciled"]["mac_count"], 1);
+        assert_eq!(sync["reconciled"]["port_count"], 1);
+        let nft_txt = fs::read_to_string(tmp.join("90-zora-block.nft")).unwrap();
+        assert!(!nft_txt.contains("aa:bb:cc:dd:ee:52"));
+        assert!(nft_txt.contains("aa:bb:cc:dd:ee:53"));
     }
 }

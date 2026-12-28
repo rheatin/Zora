@@ -15,7 +15,8 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,8 +35,9 @@ use crate::state::{
     read_string_bounded, scan_procs, udp_port_listening,
 };
 use crate::write_util::{
-    append_evlog, http_download_to_file, read_json_object_fresh, resolve_safe_child_path,
-    run_cmd_bounded, validate_external_url, write_json_atomic, write_text_atomic,
+    append_evlog, http_download_to_file, is_trusted_proxy_target, load_trusted_proxy_cidrs,
+    read_json_object_fresh, resolve_safe_child_path, run_cmd_bounded, validate_external_url,
+    write_json_atomic, write_text_atomic,
 };
 
 const MAX_GEOIP_DL_BYTES: u64 = 128 * 1024 * 1024;
@@ -726,12 +728,18 @@ impl ZoraDispatcher {
                 } else {
                     ("dry", self.tmp_path("zora-autodirect-dry.log"), false)
                 };
-                let log_file = fs::OpenOptions::new()
-                    .create(true)
+                #[cfg(unix)]
+                if fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return err_running("refused: autodirect log path is a symlink");
+                }
+                let mut opts = fs::OpenOptions::new();
+                opts.create(true)
                     .write(true)
                     .append(append)
-                    .truncate(!append)
-                    .open(&log_path);
+                    .truncate(!append);
+                #[cfg(unix)]
+                opts.custom_flags(libc::O_NOFOLLOW).mode(0o644);
+                let log_file = opts.open(&log_path);
                 let Ok(lf) = log_file else {
                     return err_running("cannot open autodirect log file");
                 };
@@ -1536,6 +1544,21 @@ impl ZoraDispatcher {
             }
         };
 
+        if fs::symlink_metadata(&managed_dir)
+            .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+        {
+            return err_running("refused: managed ipdb directory is not a regular directory");
+        }
+        let Ok(canon_state) = fs::canonicalize(&self.cfg.state_dir) else {
+            return err_running("file not found");
+        };
+        let Ok(canon_managed) = fs::canonicalize(&managed_dir) else {
+            return err_running("file not found");
+        };
+        if !canon_managed.starts_with(&canon_state) {
+            return err_running("refused: managed ipdb directory escapes state directory");
+        }
+
         let mut deleted: Vec<String> = Vec::new();
         let mut deleted_set: HashSet<String> = HashSet::new();
         for p in &targets {
@@ -1548,11 +1571,19 @@ impl ZoraDispatcher {
             if !meta.is_file() {
                 continue;
             }
-            if fs::remove_file(p).is_ok() {
+            let Ok(canon_target) = fs::canonicalize(p) else {
+                return err_running("refused: invalid managed xdb path");
+            };
+            if !canon_target.starts_with(&canon_managed) {
+                return err_running("refused: path escapes managed ipdb directory");
+            }
+            if fs::remove_file(&canon_target).is_ok() {
                 let ps = p.to_string_lossy().into_owned();
                 deleted_set.insert(ps.clone());
+                deleted_set.insert(canon_target.to_string_lossy().into_owned());
                 deleted.push(ps);
                 self.invalidate_path(p);
+                self.invalidate_path(&canon_target);
             }
         }
 
@@ -1763,16 +1794,6 @@ impl ZoraDispatcher {
         }
     }
 
-    fn load_trusted_proxies(&self) -> Vec<String> {
-        let doc = read_json_object_fresh(&self.state_path("trusted_proxies.json"));
-        doc.into_iter()
-            .filter_map(|(k, v)| {
-                let active = v == Value::Bool(true) || v.as_str() == Some("true");
-                active.then_some(k)
-            })
-            .collect()
-    }
-
     async fn scan_login_failures(&self, cfg: &AutoScanCfg) -> Vec<String> {
         let now = now_unix_secs();
         let scan_path = self.state_path("scan.json");
@@ -1820,7 +1841,7 @@ impl ZoraDispatcher {
             return Vec::new();
         }
 
-        let trusted = self.load_trusted_proxies();
+        let trusted = load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
         for pat in &patterns {
             let Ok((0, out, _)) = run_cmd_bounded("logread", &["-e", pat], 3).await else {
                 continue;
@@ -1831,12 +1852,12 @@ impl ZoraDispatcher {
                 let Some(mut norm) = extract_log_ip(line) else {
                     continue;
                 };
-                if is_trusted_proxy_ip(&norm, &trusted) {
+                if is_trusted_proxy_target(&norm, &trusted) {
                     if let Some(fwd) = extract_forwarded_ip(line) {
                         norm = fwd;
                     }
                 }
-                if is_trusted_proxy_ip(&norm, &trusted) {
+                if is_trusted_proxy_target(&norm, &trusted) {
                     continue;
                 }
                 let key = format!("{norm}@{}@{line}", line.len());
@@ -1870,7 +1891,7 @@ impl ZoraDispatcher {
             let count = h.get("count").and_then(Value::as_u64).unwrap_or(0);
             if count >= cfg.threshold
                 && !ip_state.contains_key(ip)
-                && !is_trusted_proxy_ip(ip, &trusted)
+                && !is_trusted_proxy_target(ip, &trusted)
             {
                 let reason = h.get("reason").and_then(Value::as_str).unwrap_or("auto");
                 let evidence = h.get("line").and_then(Value::as_str).unwrap_or("");
@@ -3068,12 +3089,16 @@ fn install_binary_atomic(src: &Path, dst: &Path, mode: u32) -> Result<(), String
                 wf.write_all(&buf[..n])
                     .map_err(|e| format!("write staging file failed (disk full?): {e}"))?;
             }
-            wf.sync_all()
-                .map_err(|e| format!("fsync staging file failed: {e}"))?;
             let _ = fs::remove_file(src);
         }
+        #[cfg(unix)]
         fs::set_permissions(&tmp_dst, fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod staging file failed: {e}"))?;
+        let sync_f = File::open(&tmp_dst)
+            .map_err(|e| format!("open staging file for fsync failed: {e}"))?;
+        sync_f
+            .sync_all()
+            .map_err(|e| format!("fsync staging file failed: {e}"))?;
         fs::rename(&tmp_dst, dst)
             .map_err(|e| format!("atomic rename failed: {e}"))?;
         Ok(())
@@ -3155,37 +3180,6 @@ fn extract_forwarded_ip(line: &str) -> Option<String> {
         .trim()
         .trim_end_matches([',', ';']);
     tok.parse::<IpAddr>().ok().map(|ip| ip.to_string())
-}
-
-fn is_trusted_proxy_ip(ip_str: &str, trusted: &[String]) -> bool {
-    let Ok(target_ip) = ip_str.parse::<IpAddr>() else {
-        return false;
-    };
-    for entry in trusted {
-        let e = entry.trim();
-        if e == ip_str {
-            return true;
-        }
-        if let Some((net_s, plen_s)) = e.split_once('/') {
-            if let (IpAddr::V4(t4), Ok(n4), Ok(plen)) =
-                (target_ip, net_s.parse::<Ipv4Addr>(), plen_s.parse::<u32>())
-            {
-                if plen <= 32 {
-                    let mask = if plen == 0 {
-                        0u32
-                    } else {
-                        u32::MAX.checked_shl(32 - plen).unwrap_or(0)
-                    };
-                    if (u32::from(t4) & mask) == (u32::from(n4) & mask) {
-                        return true;
-                    }
-                }
-            }
-        } else if e.parse::<IpAddr>().ok() == Some(target_ip) {
-            return true;
-        }
-    }
-    false
 }
 
 // =============================================================================
@@ -3794,5 +3788,32 @@ mod tests {
         assert_eq!(enabled["scanned"], true);
         assert_eq!(enabled["neighbors"], 1);
         assert!(sd.path().join("scan.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_geoipdel_rejects_symlink_ipdb_dir_and_install_atomic_syncs() {
+        let sd = TestDir::new("geodel-sym-state");
+        let td = TestDir::new("geodel-sym-tmp");
+        let disp = make_dispatcher(sd.path(), td.path(), false).await;
+
+        let outside_dir = td.path().join("outside-ipdb");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_xdb = outside_dir.join("ip2region_v4.xdb");
+        write_synthetic_xdb(&outside_xdb, 4);
+
+        // Symlink state_dir/ipdb -> outside_dir; geoipdel must refuse and keep outside_xdb intact.
+        std::os::unix::fs::symlink(&outside_dir, sd.path().join("ipdb")).unwrap();
+        let res = disp.rpc_geoipdel(&json!({"target": "ip2region_v4"}));
+        assert_eq!(res["success"], false, "geoipdel must reject symlinked ipdb dir");
+        assert!(outside_xdb.exists(), "outside xdb must never be deleted");
+
+        // Same-filesystem atomic install succeeds with sync_all before rename.
+        let src = td.path().join("src.xdb");
+        let dst = td.path().join("dst.xdb");
+        write_synthetic_xdb(&src, 4);
+        install_binary_atomic(&src, &dst, 0o644).unwrap();
+        assert!(!src.exists());
+        assert!(dst.exists());
     }
 }
