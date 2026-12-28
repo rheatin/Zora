@@ -2048,6 +2048,7 @@ mod tests {
             dispatcher_uc_path: tmp.join("dispatcher.uc"),
             uci_dir: tmp.join("uci"),
             run_nft_selfcheck: false,
+            read_only: false,
         };
         ZoraDispatcher::new(cfg, geoip, ebpf)
     }

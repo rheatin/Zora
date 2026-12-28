@@ -1,5 +1,6 @@
-//! `zora-core`: Strictly read-only M1+M2 RPC dispatcher (64 read-only RPCs),
-//! parameter compatibility layer, stat-keyed JSON file cache, and zero-dependency Honk HTTP/1.1 client.
+//! `zora-core`: Complete M3 162-RPC dispatcher (64 read-only + 88 write + 10 internal schedulers),
+//! parameter compatibility layer, stat-keyed JSON file cache, crash-safe WAL, pure-Rust Netlink,
+//! declarative nftables/dnsmasq reconciliation, and pooled Honk HTTP/1.1 client.
 
 pub mod honk;
 pub mod netlink;
@@ -10,11 +11,20 @@ pub mod rpc_policy;
 pub mod rpc_security;
 pub mod rpc_system;
 pub mod rpc_telemetry;
+pub mod rpc_write_apps_feeds;
+pub mod rpc_write_config;
+pub mod rpc_write_firewall;
+pub mod rpc_write_notify;
+pub mod rpc_write_proxy_wg;
+pub mod rpc_write_qos_domains;
+pub mod scheduler;
 pub mod snapshot;
 pub mod state;
 pub mod wal;
+pub mod write_util;
 
 pub use rpc::{ZoraConfig, ZoraDispatcher};
+pub use scheduler::spawn_background_schedulers;
 pub use snapshot::{SnapshotHub, SNAPSHOT_TTL};
 pub use state::{MemoryCredibility, HARD_MEMORY_LIMIT_KB, SOFT_MEMORY_LIMIT_KB};
 pub use wal::{WalConfig, WalStatus, WalStore};
@@ -228,13 +238,14 @@ pub fn is_read_only_rpc(method: &str) -> bool {
 }
 
 /// External API allowlist + hard blocklist.
-/// Always returns `false` for all 10 `INTERNAL_ONLY_RPCS` and all 88 `KNOWN_WRITE_RPCS`,
-/// and `true` for all 64 M1+M2 read-only RPCs.
+/// Always returns `false` for all 10 `INTERNAL_ONLY_RPCS`, and `true` for all 152 external
+/// RPCs (64 read-only + 88 admin write). `zora-api` enforces `TokenScope::Admin` whenever
+/// `is_write_method(method)` returns `true`.
 pub fn is_allowed_external(method: &str) -> bool {
     if is_internal_only_rpc(method) {
         return false;
     }
-    is_read_only_rpc(method)
+    is_read_only_rpc(method) || KNOWN_WRITE_RPCS.contains(&method)
 }
 
 /// Read/write RPC classification.
@@ -337,13 +348,217 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("updatecheck", vec![s("force")]),
         MethodSpec::new("updatestatus", vec![]),
         MethodSpec::new("wallpaperget", vec![]),
+        // M3A Config / Storage / Logs / Wallpaper / Update Writes (16)
+        MethodSpec::new("prefsset", vec![s("payload")]),
+        MethodSpec::new("featuresset", vec![s("payload")]),
+        MethodSpec::new(
+            "customiconset",
+            vec![s("key"), s("label"), s("bg"), s("stroke"), s("body"), s("vb")],
+        ),
+        MethodSpec::new("deviceiconset", vec![s("mac"), s("icon")]),
+        MethodSpec::new("rename", vec![s("mac"), s("name")]),
+        MethodSpec::new("knownadd", vec![s("mac")]),
+        MethodSpec::new("evlogclear", vec![]),
+        MethodSpec::new("evlogdebug", vec![s("enabled")]),
+        MethodSpec::new("storageclean", vec![s("target"), s("confirm")]),
+        MethodSpec::new("storagepolicyset", vec![s("payload")]),
+        MethodSpec::new("importconfig", vec![s("payload")]),
+        MethodSpec::new("importfile", vec![s("name")]),
+        MethodSpec::new("wallpaperrefresh", vec![s("force")]),
+        MethodSpec::new("wallpaperupload", vec![s("action"), s("data"), s("seq")]),
+        MethodSpec::new("updateapply", vec![s("version")]),
+        MethodSpec::new("trafficreset", vec![]),
+        // M3A Notify / Alerts / Auto-Ban / Trusted Proxies Writes (11)
+        MethodSpec::new(
+            "notifyadd",
+            vec![s("type_"), s("name"), s("url"), s("token"), s("chat")],
+        ),
+        MethodSpec::new("notifydel", vec![s("id")]),
+        MethodSpec::new("notifytoggle", vec![s("id"), s("enabled")]),
+        MethodSpec::new("notifyevents", vec![s("events")]),
+        MethodSpec::new("notifychannelset", vec![s("id"), s("events")]),
+        MethodSpec::new("notifytest", vec![s("id")]),
+        MethodSpec::new(
+            "alertcfgset",
+            vec![
+                s("report_hour"),
+                s("report_top"),
+                s("ct_pct"),
+                s("mem_avail_mb"),
+                s("oom_enabled"),
+                s("sys_cooldown_min"),
+                s("qos_check_down"),
+                s("qos_rt_drop_min"),
+                s("qos_cooldown_min"),
+                s("report_opts"),
+            ],
+        ),
+        MethodSpec::new("dailyreporttest", vec![]),
+        MethodSpec::new(
+            "autoset",
+            vec![
+                s("enabled"),
+                s("threshold"),
+                s("window"),
+                s("ttl"),
+                s("ssh_password"),
+                s("ssh_user"),
+                s("web_auth"),
+            ],
+        ),
+        MethodSpec::new("proxyadd", vec![s("ip")]),
+        MethodSpec::new("proxydel", vec![s("ip")]),
+        // M3A Proxy / WireGuard / GeoIP / Scan Writes (14)
+        MethodSpec::new("proxyselect", vec![s("group"), s("node")]),
+        MethodSpec::new("proxybudgetset", vec![s("payload")]),
+        MethodSpec::new("proxyledgerprune", vec![s("mode")]),
+        MethodSpec::new("autodirectact", vec![s("action"), s("target")]),
+        MethodSpec::new("wgadd", vec![s("name")]),
+        MethodSpec::new("wgdel", vec![s("pubkey")]),
+        MethodSpec::new("wgpeerips", vec![s("pubkey"), s("allowed_ips")]),
+        MethodSpec::new("wgrename", vec![s("pubkey"), s("name")]),
+        MethodSpec::new("wgset", vec![s("listen_port"), s("address"), s("mtu")]),
+        MethodSpec::new("wgservice", vec![s("action")]),
+        MethodSpec::new("geoipset", vec![s("payload")]),
+        MethodSpec::new("geoipdownload", vec![s("id"), s("url")]),
+        MethodSpec::new("geoipdel", vec![s("target")]),
+        MethodSpec::new("scan", vec![]),
+        // M3A Apps / Feeds / Selfcheck Fix Writes (10)
+        MethodSpec::new("appdel", vec![s("id"), s("confirm")]),
+        MethodSpec::new("appseed", vec![]),
+        MethodSpec::new(
+            "sigadd",
+            vec![s("name"), s("proto"), s("dport"), s("host"), s("ip")],
+        ),
+        MethodSpec::new("sigdel", vec![s("name"), s("idx")]),
+        MethodSpec::new("sigrestore", vec![s("name")]),
+        MethodSpec::new(
+            "feedadd",
+            vec![s("name"), s("url"), s("interval"), s("kind"), s("cls")],
+        ),
+        MethodSpec::new("feeddel", vec![s("id")]),
+        MethodSpec::new("feedset", vec![s("id"), s("interval")]),
+        MethodSpec::new("feedrefresh", vec![s("id")]),
+        MethodSpec::new("fix", vec![s("id")]),
+        // M3B Firewall / Block / Groups / Curfew / Schedules / Ports / Sync Writes (24)
+        MethodSpec::new(
+            "block",
+            vec![s("mac"), s("host"), s("ip"), s("source"), s("minutes")],
+        ),
+        MethodSpec::new("unblock", vec![s("mac")]),
+        MethodSpec::new("unblock_all", vec![s("confirm")]),
+        MethodSpec::new("expire", vec![]),
+        MethodSpec::new("panic", vec![s("on_")]),
+        MethodSpec::new("wladd", vec![s("mac")]),
+        MethodSpec::new("wldel", vec![s("mac")]),
+        MethodSpec::new(
+            "groupadd",
+            vec![s("name"), s("macs"), s("schedules"), s("policy")],
+        ),
+        MethodSpec::new("groupdel", vec![s("id")]),
+        MethodSpec::new(
+            "groupset",
+            vec![s("id"), s("name"), s("macs"), s("schedules"), s("policy")],
+        ),
+        MethodSpec::new("curfew", vec![s("id"), s("minutes")]),
+        MethodSpec::new(
+            "ipadd",
+            vec![
+                s("ip"),
+                s("note"),
+                s("source"),
+                s("fast"),
+                s("evidence"),
+                s("minutes"),
+            ],
+        ),
+        MethodSpec::new("ipdel", vec![s("ip")]),
+        MethodSpec::new("ipflush", vec![s("confirm")]),
+        MethodSpec::new(
+            "schedadd",
+            vec![s("mac"), s("days"), s("start"), s("stop"), s("name")],
+        ),
+        MethodSpec::new("scheddel", vec![s("id")]),
+        MethodSpec::new(
+            "schedset",
+            vec![s("id"), s("days"), s("start"), s("stop"), s("name")],
+        ),
+        MethodSpec::new("schedtoggle", vec![s("id"), s("enabled")]),
+        MethodSpec::new("schedeval", vec![]),
+        MethodSpec::new("portadd", vec![s("mac"), s("proto"), s("port"), s("note")]),
+        MethodSpec::new("portdel", vec![s("id")]),
+        MethodSpec::new("porttoggle", vec![s("id"), s("enabled")]),
+        MethodSpec::new("porttemplate", vec![s("macs"), s("preset")]),
+        MethodSpec::new("sync", vec![]),
+        // M3B QoS / Limits / IPv6 / Dnsmasq Domain Writes (13)
+        MethodSpec::new(
+            "limitset",
+            vec![
+                s("ip"),
+                s("mac"),
+                s("up_mbps"),
+                s("down_mbps"),
+                s("ct_limit"),
+                s("days"),
+                s("start"),
+                s("stop"),
+                s("enabled"),
+                s("note"),
+            ],
+        ),
+        MethodSpec::new("limitdel", vec![s("ip")]),
+        MethodSpec::new("qosadd", vec![s("ip"), s("app"), s("dscp"), s("schedule")]),
+        MethodSpec::new("qosdel", vec![s("id")]),
+        MethodSpec::new(
+            "gameqosset",
+            vec![
+                s("enabled"),
+                s("devices"),
+                s("extra_ports"),
+                s("interval"),
+                s("dry_run"),
+            ],
+        ),
+        MethodSpec::new("ipv6set", vec![s("on_")]),
+        MethodSpec::new("domainadd", vec![s("name"), s("note")]),
+        MethodSpec::new("domaindel", vec![s("name")]),
+        MethodSpec::new("domainallow", vec![s("name"), s("note")]),
+        MethodSpec::new("domainallowdel", vec![s("name")]),
+        MethodSpec::new("domaintoggle", vec![s("on_")]),
+        MethodSpec::new("domainpause", vec![s("seconds")]),
+        MethodSpec::new("domaintogglelog", vec![s("on_")]),
+        // Internal-Only Local ubus Methods (10 — NEVER exposed externally on :9530)
+        MethodSpec::new("ensure_dnsmasq", vec![]),
+        MethodSpec::new("exportfile", vec![]),
+        MethodSpec::new("feedrefreshdue", vec![]),
+        MethodSpec::new("honkpoll", vec![]),
+        MethodSpec::new(
+            "logevent",
+            vec![
+                s("epoch"),
+                s("kind"),
+                s("result"),
+                s("ip"),
+                s("user"),
+                s("detail"),
+            ],
+        ),
+        MethodSpec::new("ouienrich", vec![]),
+        MethodSpec::new("probe", vec![]),
+        MethodSpec::new("qosrefresh", vec![]),
+        MethodSpec::new("tick", vec![]),
+        MethodSpec::new("wanpulsesample", vec![]),
     ]
 }
 
-/// Build the JSON schema descriptor returned by `GET /api/v1/schema`.
+/// Build the JSON schema descriptor returned by `GET /api/v1/schema` (152 external RPCs;
+/// all 10 internal-only RPCs are strictly omitted).
 pub fn rpc_schema_json() -> Value {
     let mut methods = Map::new();
     for spec in ubus_method_specs() {
+        if is_internal_only_rpc(&spec.name) {
+            continue;
+        }
         let mut params = Map::new();
         for (pname, ptype) in spec.params {
             let tname = match ptype {
@@ -367,10 +582,12 @@ pub fn rpc_schema_json() -> Value {
     }
     json!({
         "success": true,
-        "engine": "zorad-v4-m2",
-        "milestone": "M2",
-        "read_only": true,
-        "read_only_count": 64,
+        "engine": "zorad-v4",
+        "milestone": "M3",
+        "read_only": false,
+        "read_only_count": M1_READ_ONLY_RPCS.len() + M2_READ_ONLY_RPCS.len(),
+        "write_count": KNOWN_WRITE_RPCS.len(),
+        "internal_count": INTERNAL_ONLY_RPCS.len(),
         "methods": Value::Object(methods),
     })
 }

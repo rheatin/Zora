@@ -178,6 +178,13 @@ impl JsonFileCache {
         self.len() == 0
     }
 
+    /// Evict a single cached file path immediately after an atomic write.
+    pub fn invalidate(&self, path: &Path) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.map.remove(path);
+        }
+    }
+
     /// Evict all cached JSON DOM entries (used on soft memory watermark).
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.lock() {
@@ -1434,6 +1441,15 @@ impl SummaryCache {
             });
         }
         arc
+    }
+
+    /// Clear all cached summaries (called after atomic writes to apps.json / blocked_ips.json).
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.apps = None;
+            g.apps_matcher = None;
+            g.blocked_ips = None;
+        }
     }
 }
 

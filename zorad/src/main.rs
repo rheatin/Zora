@@ -41,6 +41,7 @@ struct ServeOptions {
     ebpf_ifaces: Vec<String>,
     no_ubus: bool,
     no_http: bool,
+    read_only: bool,
 }
 
 impl Default for ServeOptions {
@@ -63,6 +64,7 @@ impl Default for ServeOptions {
             ebpf_ifaces: Vec::new(),
             no_ubus: false,
             no_http: false,
+            read_only: false,
         }
     }
 }
@@ -117,7 +119,8 @@ fn help_text() -> &'static str {
         "    --no-ebpf               Disable eBPF TCX loader (run in fallback mode)\n",
         "    --ebpf-ifaces CSV       Comma-separated interfaces for eBPF TCX attachment\n",
         "    --no-ubus               Disable ubus server transport\n",
-        "    --no-http               Disable HTTP/WS API server transport\n\n",
+        "    --no-http               Disable HTTP/WS API server transport\n",
+        "    --read-only             Shadow mode: reject all write RPCs and disable background timers\n\n",
         "TOKEN COMMANDS:\n",
         "    zorad token create --name <NAME> [--scope readonly|admin] [--token-file PATH] [--json]\n",
         "    zorad token list [--token-file PATH] [--json]\n",
@@ -234,6 +237,12 @@ fn parse_serve_args(args: &[String]) -> Result<Command, String> {
                     return Err("--no-http does not take a value".to_string());
                 }
                 opts.no_http = true;
+            }
+            "--read-only" => {
+                if inline.is_some() {
+                    return Err("--read-only does not take a value".to_string());
+                }
+                opts.read_only = true;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -600,6 +609,7 @@ async fn run_serve(opts: ServeOptions) -> Result<(), String> {
         tmp_dir: opts.tmp_dir.clone(),
         wal_dir: opts.wal_dir.clone(),
         wal_flush_secs: opts.wal_flush_secs,
+        read_only: opts.read_only,
         ..ZoraConfig::default()
     };
     let dispatcher = Arc::new(ZoraDispatcher::new(
@@ -607,6 +617,11 @@ async fn run_serve(opts: ServeOptions) -> Result<(), String> {
         Arc::clone(&geoip),
         Arc::clone(&ebpf),
     ));
+
+    let scheduler_handle = zora_core::spawn_background_schedulers(
+        Arc::clone(&dispatcher),
+        shutdown_rx.clone(),
+    );
 
     let wal_handle = if opts.wal_flush_secs > 0 {
         let disp = Arc::clone(&dispatcher);
@@ -713,6 +728,7 @@ async fn run_serve(opts: ServeOptions) -> Result<(), String> {
     if let Some(handle) = wal_handle {
         let _ = handle.await;
     }
+    let _ = scheduler_handle.await;
 
     let wal_t0 = std::time::Instant::now();
     let wal_flushed = dispatcher.flush_wal_sync("shutdown");
