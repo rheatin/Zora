@@ -415,7 +415,7 @@ function kv(cls, lbl, valHtml, subHtml, titleAttr) {
 	return '<div class="' + cls + '"' + (titleAttr ? ' title="' + esc(titleAttr) + '"' : '') + '><span class="zora-kpi-lbl">' + lbl + '</span>' + valHtml + (subHtml || '') + '</div>';
 }
 function switchSec(titleHtml, bodyHtml, gap) {
-	return '<div class="switch-row" style="flex-direction:column;align-items:stretch;gap:' + (gap || 8) + 'px;"><span class="switch-title">' + titleHtml + '</span>' + bodyHtml + '</div>';
+	return '<div class="zora-drawer-sec"><div class="zora-drawer-sec-head"><span>' + titleHtml + '</span></div><div class="zora-drawer-card">' + bodyHtml + '</div></div>';
 }
 function finishSpin(btn, startTs) {
 	if (!btn) return;
@@ -2644,11 +2644,11 @@ return baseclass.extend({
 					if (probe.code != null && probe.code !== '') okBits.push(String(probe.code));
 					var okTitle = okBits.join(' · ') + (probe.host ? (' · ' + probe.host) : '') + (probe.grade ? (' · ' + probe.grade) : '') + (probe.rule ? (' · ' + probe.rule) : '');
 					probeHtml = '<span class="zora-ad-probe-res is-ok" title="' + esc(okTitle) + '">' + esc(okBits.join(' · ')) + '</span>';
-					actsHtml = '<span class="zora-ad-split">' +
+					actsHtml = '<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>' +
+						'<span class="zora-ad-split">' +
 						'<button type="button" class="micro-pill is-xs is-active" data-ad-act="add_member" data-ad-target="' + esc(domName) + '" title="' + esc(en ? 'Add this domain to the direct group' : '将该域名加入直连分组') + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Add Direct' : '加入直连') + '</button>' +
 						'<button type="button" class="micro-pill is-xs is-active zora-ad-split-chev" data-ad-route-menu="1" data-ad-target="' + esc(domName) + '" data-ad-route-fail="0" title="' + esc(routeTip) + '" aria-label="' + esc(routeTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_CHEV_DOWN + '</button>' +
-						'</span>' +
-						'<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>';
+						'</span>';
 				} else if (probeState === 'fail' || probeState === 'error') {
 					var pTls = (probe.tls_s != null && probe.tls_s !== '' && isFinite(Number(probe.tls_s))) ? Number(probe.tls_s) : 0;
 					var pCode = (probe.code != null && probe.code !== '') ? String(probe.code) : '';
@@ -2669,11 +2669,11 @@ return baseclass.extend({
 					}
 					var failTitle = failText + (probe.host ? (' · ' + probe.host) : '') + (pTls > 0 ? (' · tls=' + (Math.round(pTls * 100) / 100) + 's') : '') + (pCode ? (' · code=' + pCode) : '');
 					probeHtml = '<span class="zora-ad-probe-res is-fail" title="' + esc(failTitle) + '">' + esc(failText) + '</span>';
-					actsHtml = '<span class="zora-ad-split">' +
+					actsHtml = '<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>' +
+						'<span class="zora-ad-split is-neutral">' +
 						'<button type="button" class="btn-ghost is-xs" data-ad-act="ignore" data-ad-target="' + esc(domName) + '" title="' + esc(keepTip) + '">' + esc(en ? 'Keep Proxy' : '保持代理') + '</button>' +
 						'<button type="button" class="btn-ghost is-xs zora-ad-split-chev" data-ad-route-menu="1" data-ad-target="' + esc(domName) + '" data-ad-route-fail="1" title="' + esc(routeTip) + '" aria-label="' + esc(routeTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_CHEV_DOWN + '</button>' +
-						'</span>' +
-						'<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>';
+						'</span>';
 				} else {
 					actsHtml = '<button type="button" class="micro-pill is-xs' + (isPri ? ' is-active' : '') + '" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(writable ? probeTip : roTitle) + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Direct Test' : '直连测试') + '</button>' +
 						'<button type="button" class="btn-ghost is-xs" data-ad-route-menu="1" data-ad-target="' + esc(domName) + '" data-ad-route-fail="0" title="' + esc(routeTip) + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Group ▾' : '归组 ▾') + '</button>';
@@ -3844,7 +3844,7 @@ return baseclass.extend({
 
 		var body = document.getElementById('zora-gd-body');
 		body.innerHTML =
-			'<label class="zora-field"><span>' + (en ? 'Group Name' : '分组名称') + '</span><input type="text" class="zora-input" id="zora-gd-name" value="' + esc(isEdit ? (stripEmoji(grp.name) || grp.name || '') : '') + '" placeholder="' + (en ? 'e.g. Kids / IoT / Living Room' : '例如：儿童设备 / IoT 智能家居') + '"></label>' +
+			'<div class="zora-drawer-card"><label class="zora-field"><span>' + (en ? 'Group Name' : '分组名称') + '</span><input type="text" class="zora-input" id="zora-gd-name" value="' + esc(isEdit ? (stripEmoji(grp.name) || grp.name || '') : '') + '" placeholder="' + (en ? 'e.g. Kids / IoT / Living Room' : '例如：儿童设备 / IoT 智能家居') + '"></label></div>' +
 			switchSec(en ? 'Curfew Policy' : '宵禁阻断策略', policyHtml) +
 			switchSec(en ? ('Select Members (' + allDevs.length + ' available)') : ('选择成员终端 (' + allDevs.length + ' 台可选)'),
 				'<div class="zora-gd-dev-list">' + (allDevs.length ? allDevs.map(function(d) {
@@ -4224,7 +4224,7 @@ return baseclass.extend({
 			var msTxt = it.ms != null ? (it.ms + 'ms') : (it.state === 'err' ? (en ? 'Fail' : '失败') : '···');
 			var msCls = it.state === 'ok' ? (it.ms < 300 ? 'is-ok' : (it.ms < 900 ? 'is-warn' : 'is-danger')) : (it.state === 'err' ? 'is-danger' : 'is-probing');
 			var asnHtml = (it.state === 'ok' && it.asn) ? ('<span class="zora-sp-asn mono">' + esc(it.asn) + '</span>') : '';
-			return '<div class="zora-sp-card">' +
+			return '<div class="zora-sp-card zora-drawer-card">' +
 				'<div class="zora-sp-card-head"><span class="zora-sp-card-lbl"><span class="zora-sp-tag is-' + it.group + '">' + esc(badge) + '</span><span>' + esc(en ? it.en : it.zh) + '</span></span><span class="zora-sp-card-src mono">' + esc(it.src) + ' · <span class="' + msCls + '">' + esc(msTxt) + '</span></span></div>' +
 				'<div class="zora-sp-ip-row">' +
 				(it.state === 'ok'
@@ -4235,7 +4235,7 @@ return baseclass.extend({
 		};
 
 		var wanAsnHtml = (st && st.wanAsn) ? ('<span class="zora-sp-asn mono">' + esc(st.wanAsn) + '</span>') : '';
-		var routerCard = '<div class="zora-sp-card is-router">' +
+		var routerCard = '<div class="zora-sp-card is-router zora-drawer-card">' +
 			'<div class="zora-sp-card-head"><span class="zora-sp-card-lbl"><span class="zora-sp-tag is-wan">' + esc(wanDev) + '</span><span>' + esc(en ? 'Router WAN Interface' : '路由器广域网出口') + '</span></span><span class="zora-sp-card-src mono">' + esc(d.wan_up ? (en ? 'Online' : '在线') : (en ? 'Offline' : '离线')) + '</span></div>' +
 			'<div class="zora-sp-ip-row">' +
 				(wanIp ? '<button type="button" class="zora-sp-ip mono tabular" data-copy-ip="' + esc(wanIp) + '" data-copy-lbl="WAN IPv4">' + esc(wanIp) + '</button>' : '<span class="zora-sp-ip is-muted mono">--</span>') +
@@ -4246,8 +4246,8 @@ return baseclass.extend({
 		'</div>';
 
 		var self = this;
-		var sitesSection = '<div class="zora-sp-sites-sec">' +
-			'<div class="zora-sp-sec-head"><span>' + esc(en ? '8-Site Connectivity (Click tile to re-probe)' : '8 站点实时连通性（点击单格重测）') + '</span><button type="button" class="micro-pill" data-sp-reprobe-sites="1">' + esc(en ? 'Probe All' : '全部重测') + '</button></div>' +
+		var sitesSection = '<div class="zora-sp-sites-sec zora-drawer-sec">' +
+			'<div class="zora-sp-sec-head zora-drawer-sec-head"><span>' + esc(en ? '8-Site Connectivity (Click tile to re-probe)' : '8 站点实时连通性（点击单格重测）') + '</span><button type="button" class="micro-pill" data-sp-reprobe-sites="1">' + esc(en ? 'Probe All' : '全部重测') + '</button></div>' +
 			'<div class="zora-wp-sites is-drawer">' + WP_SITES.map(function(s) {
 				var tip = self.siteTileTip(s, en);
 				return '<button type="button" class="zora-wp-site" id="zora-sp-site-' + s.id + '" data-wp-site="' + s.id + '" data-tip="' + esc(tip.main) + '" data-tip-sub="' + esc(tip.sub) + '" aria-label="' + esc(tip.main + ' · ' + tip.sub) + '">' + self.buildSiteTileInner(s, en) + '</button>';

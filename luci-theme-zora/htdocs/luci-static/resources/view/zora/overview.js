@@ -1196,7 +1196,7 @@ return view.extend({
 				]),
 				E('button', { 'type': 'button', 'class': 'btn-ghost is-sm', 'id': 'zora-wdg-close', 'click': function() { self.closeWidgetDrawer(true); } }, T('common.close'))
 			]),
-			E('div', { 'id': 'zora-wdg-list', 'class': 'switch-list' })
+			E('div', { 'id': 'zora-wdg-list', 'class': 'switch-list zora-wdg-list zora-drawer-card' })
 		]);
 		host.appendChild(drawer);
 		if (window.ZoraShell && window.ZoraShell.bindSheetSwipe) window.ZoraShell.bindSheetSwipe(drawer, function() { self.closeWidgetDrawer(true); });
@@ -1260,7 +1260,7 @@ return view.extend({
 				}
 			};
 			if (disableEnable) swAttrs.disabled = 'disabled';
-			var row = E('div', { 'class': 'switch-row widget-drawer-row' + (on ? ' is-active' : '') + (!capOk ? ' is-cap-missing' : ''), 'data-wdg-id': meta.id }, [
+			var row = E('div', { 'class': 'widget-drawer-row' + (on ? ' is-active' : '') + (!capOk ? ' is-cap-missing' : ''), 'data-wdg-id': meta.id }, [
 				E('div', { 'class': 'switch-info' }, [
 					E('div', { 'class': 'widget-drawer-title-line' }, [E('span', { 'class': 'switch-title' }, meta.title), E('span', { 'class': 'badge-pill is-accent' }, meta.badge)]),
 					E('div', { 'class': 'widget-drawer-meta-line' }, metaChildren),
@@ -3522,22 +3522,22 @@ return view.extend({
 			], { role: 'tablist' }) +
 			'<div id="zora-insp-pane-overview" class="zora-insp-pane' + (activeTab === 'overview' ? '' : ' is-hidden') + '">' +
 				'<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;" class="tabular">' +
-					'<div class="switch-row" style="flex-direction:column;align-items:flex-start;"><strong id="zora-insp-dn" class="zora-dir-dn" style="font-size:16px;">↓ ' + fmtRate(dev.dn_bps) + '</strong><span style="font-size:11px;color:var(--ink-muted);">' + esc(T('insp.live_dn_tot')) + '<span id="zora-insp-dn-tot">' + fmtBytes(dev.dn) + '</span></span></div>' +
-					'<div class="switch-row" style="flex-direction:column;align-items:flex-start;"><strong id="zora-insp-up" class="zora-dir-up" style="font-size:16px;">↑ ' + fmtRate(dev.up_bps) + '</strong><span style="font-size:11px;color:var(--ink-muted);">' + esc(T('insp.live_up_tot')) + '<span id="zora-insp-up-tot">' + fmtBytes(dev.up) + '</span></span></div>' +
+					'<div class="zora-drawer-card" style="align-items:flex-start;gap:2px;"><strong id="zora-insp-dn" class="zora-dir-dn" style="font-size:16px;">↓ ' + fmtRate(dev.dn_bps) + '</strong><span style="font-size:11px;color:var(--ink-muted);">' + esc(T('insp.live_dn_tot')) + '<span id="zora-insp-dn-tot">' + fmtBytes(dev.dn) + '</span></span></div>' +
+					'<div class="zora-drawer-card" style="align-items:flex-start;gap:2px;"><strong id="zora-insp-up" class="zora-dir-up" style="font-size:16px;">↑ ' + fmtRate(dev.up_bps) + '</strong><span style="font-size:11px;color:var(--ink-muted);">' + esc(T('insp.live_up_tot')) + '<span id="zora-insp-up-tot">' + fmtBytes(dev.up) + '</span></span></div>' +
 				'</div>' +
-				'<div class="switch-row"><div class="switch-info"><span class="switch-title">' + Ltxt('分流流量分布', 'Traffic Split') + '</span><span class="switch-desc mono" id="zora-insp-split">' + T('common.direct') + ' ' + fmtBytes(dev.direct) + ' · ' + T('common.proxy') + ' ' + fmtBytes(dev.proxy) + '</span></div><span class="badge-pill is-accent" id="zora-insp-conns">CT ' + dev.conns + '</span></div>' +
+				'<div class="zora-drawer-card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;"><div class="switch-info"><span class="switch-title">' + Ltxt('分流流量分布', 'Traffic Split') + '</span><span class="switch-desc mono" id="zora-insp-split">' + T('common.direct') + ' ' + fmtBytes(dev.direct) + ' · ' + T('common.proxy') + ' ' + fmtBytes(dev.proxy) + '</span></div><span class="badge-pill is-accent" id="zora-insp-conns">CT ' + dev.conns + '</span></div>' +
 				(dev.ip ? ('<section class="zora-df-wrap" id="zora-insp-liveflows" aria-label="' + esc(T('insp.flows_title')) + '"></section>') : '') +
 				'<section class="zora-dh-wrap" id="zora-insp-history" aria-label="' + esc(Ltxt('流量时光轴', 'Traffic Timeline')) + '"></section>' +
-				(!dev.mac && dev.ingress ? ('<div class="switch-row"><div class="switch-info"><span class="switch-title">' + Ltxt('隧道接入终端', 'Tunnel Ingress Peer') + ' ' + ingressTagHtml(dev) + '</span><span class="switch-desc">' + Ltxt('经由 ' + esc(dev.ingress_tag || dev.ingress) + ' 隧道连入 · 方向按家庭宽带出口统计（访问家里内网影音/NAS 计为宽带上传）', 'Connected via ' + esc(dev.ingress_tag || dev.ingress) + ' tunnel · Directions reflect home WAN exit (LAN media/NAS counts as WAN upload)') + '</span></div><button type="button" class="btn-ghost is-xs" id="zora-insp-tunnel-btn">' + Ltxt('隧道设置', 'Tunnel Settings') + '</button></div>') : '') +
-				(dev.mac ? ('<div class="switch-row" style="flex-direction:column;align-items:stretch;gap:8px;"><span class="switch-title">' + Ltxt('设备备注名称', 'Client Alias') + '</span><div class="zora-inline-form"><input type="text" class="zora-input" id="zora-insp-rename-inp" value="' + esc(dev.rawHost || '') + '" placeholder="' + esc(dev.vendor ? (Ltxt('输入设备名称 (厂商: ', 'Client name (Vendor: ') + dev.vendor + ')') : Ltxt('输入设备名称，留空清除', 'Enter alias (blank to clear)')) + '"><button type="button" class="btn-tactile" id="zora-insp-rename-btn">' + Ltxt('改名', 'Rename') + '</button></div></div>') : '') +
+				(!dev.mac && dev.ingress ? ('<div class="zora-drawer-card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;"><div class="switch-info"><span class="switch-title">' + Ltxt('隧道接入终端', 'Tunnel Ingress Peer') + ' ' + ingressTagHtml(dev) + '</span><span class="switch-desc">' + Ltxt('经由 ' + esc(dev.ingress_tag || dev.ingress) + ' 隧道连入 · 方向按家庭宽带出口统计（访问家里内网影音/NAS 计为宽带上传）', 'Connected via ' + esc(dev.ingress_tag || dev.ingress) + ' tunnel · Directions reflect home WAN exit (LAN media/NAS counts as WAN upload)') + '</span></div><button type="button" class="btn-ghost is-xs" id="zora-insp-tunnel-btn">' + Ltxt('隧道设置', 'Tunnel Settings') + '</button></div>') : '') +
+				(dev.mac ? ('<div class="zora-drawer-sec"><div class="zora-drawer-sec-head"><span>' + Ltxt('设备备注名称', 'Client Alias') + '</span></div><div class="zora-drawer-card"><div class="zora-inline-form"><input type="text" class="zora-input" id="zora-insp-rename-inp" value="' + esc(dev.rawHost || '') + '" placeholder="' + esc(dev.vendor ? (Ltxt('输入设备名称 (厂商: ', 'Client name (Vendor: ') + dev.vendor + ')') : Ltxt('输入设备名称，留空清除', 'Enter alias (blank to clear)')) + '"><button type="button" class="btn-tactile" id="zora-insp-rename-btn">' + Ltxt('改名', 'Rename') + '</button></div></div></div>') : '') +
 				(dev.ip ? (
-					'<div class="switch-row" id="zora-insp-limit-box" style="flex-direction:column;align-items:stretch;gap:12px;">' +
+					'<div class="zora-drawer-card" id="zora-insp-limit-box" style="gap:12px;">' +
 						zui.buildLogSliderHtml({ inputId: 'zora-rng-dncap', label: Ltxt('下行限速', 'Download Limit'), value: initD, unit: 'Mbps', unitShort: 'M', max: 10000, stops: [0, 5, 10, 25, 50, 100, 300, 1000, 10000], labels: [Ltxt('不限', 'Unl'), '5M', '10M', '25M', '50M', '100M', '300M', '1G', '10G'] }) +
 						zui.buildLogSliderHtml({ inputId: 'zora-rng-upcap', label: Ltxt('上行限速', 'Upload Limit'), value: initU, unit: 'Mbps', unitShort: 'M', max: 10000, stops: [0, 5, 10, 25, 50, 100, 300, 1000, 10000], labels: [Ltxt('不限', 'Unl'), '5M', '10M', '25M', '50M', '100M', '300M', '1G', '10G'] }) +
 						zui.buildLogSliderHtml({ inputId: 'zora-rng-ctcap', label: Ltxt('Conntrack 上限', 'Conntrack Limit'), value: initC, unit: '', unitShort: '', max: 65535, stops: [0, 256, 512, 1024, 2048, 4096, 8192, 65535], labels: [Ltxt('不限', 'Unl'), '256', '512', '1k', '2k', '4k', '8k', '64k'] }) +
 					'</div>'
-				) : '<div class="switch-row" id="zora-insp-limit-box"><div class="switch-info"><span class="switch-title">' + Ltxt('IP 限速与连接数管控', 'IP Rate & Conntrack Limits') + '</span><span class="switch-desc">' + Ltxt('该设备当前未分配 IP，仅支持改名与 MAC 断网控制', 'No IP assigned; only rename and MAC block available') + '</span></div></div>') +
-				(dev.mac ? ('<div class="switch-row"><div class="switch-info"><span class="switch-title">' + Ltxt('阻断外网访问', 'Block WAN Access') + '</span><span class="switch-desc">' + Ltxt('按 MAC 实时阻断或恢复访问', 'Block or allow outbound access by MAC') + '</span></div><button type="button" class="zora-switch is-danger" id="zora-insp-block-sw" role="switch" aria-checked="' + blocked + '"></button></div>') : '') +
+				) : '<div class="zora-drawer-card" id="zora-insp-limit-box"><div class="switch-info"><span class="switch-title">' + Ltxt('IP 限速与连接数管控', 'IP Rate & Conntrack Limits') + '</span><span class="switch-desc">' + Ltxt('该设备当前未分配 IP，仅支持改名与 MAC 断网控制', 'No IP assigned; only rename and MAC block available') + '</span></div></div>') +
+				(dev.mac ? ('<div class="zora-drawer-card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;"><div class="switch-info"><span class="switch-title">' + Ltxt('阻断外网访问', 'Block WAN Access') + '</span><span class="switch-desc">' + Ltxt('按 MAC 实时阻断或恢复访问', 'Block or allow outbound access by MAC') + '</span></div><button type="button" class="zora-switch is-danger" id="zora-insp-block-sw" role="switch" aria-checked="' + blocked + '"></button></div>') : '') +
 				'<div style="display:flex;justify-content:space-between;gap:8px;margin-top:auto;padding-top:8px;">' + ((dev.ip && dev.rule) ? '<button type="button" class="btn-ghost" id="zora-insp-del-btn">' + Ltxt('清除限速规则', 'Clear Limit') + '</button>' : '<span></span>') + '<button type="button" class="btn-tactile is-primary" id="zora-insp-apply-btn">' + Ltxt('保存并下发内核', 'Apply Policy') + '</button></div>' +
 			'</div><div id="zora-insp-pane-apps" class="zora-insp-pane' + (activeTab === 'apps' ? '' : ' is-hidden') + '"></div>';
 
@@ -4936,7 +4936,7 @@ return view.extend({
 			var sharePct = Math.round(d.total * 100 / shareBase), fillPct = d.total > 0 ? Math.max(8, Math.min(100, Math.round(Math.pow(d.total / maxDevTotal, 0.45) * 100))) : 0;
 			var segSum = d.direct_dn + d.direct_up + (honkOn ? (d.proxy_dn + d.proxy_up) : 0);
 			var mkSeg = function(cls, v) { return (segSum > 0 && v > 0) ? ('<span class="' + cls + '" style="width:' + (v * 100 / segSum).toFixed(2) + '%"></span>') : ''; };
-			return hRow('ztd-dev-row', [
+			return hRow('ztd-dev-row zora-drawer-card is-interactive', [
 				hRow('ztd-dev-top', [zicons.deviceBadgeHTML(self.devInfoFor(d), 28), '<div class="ztd-dev-id"><div class="ztd-dev-name-row"><span class="ztd-dev-name">' + esc(d.name) + '</span>' + ingressTagHtml(d) + '</div><span class="ztd-dev-ip mono">' + esc(d.ip || d.mac || '-') + '</span></div>', '<span class="badge-pill is-accent tabular">' + sharePct + '%</span>', '<strong class="ztd-dev-total tabular">' + fmtBytes(d.total) + '</strong>']),
 				'<div class="luminous-track is-slim" aria-hidden="true"><div class="luminous-fill" style="width:' + fillPct + '%">' + mkSeg('seg-dd', d.direct_dn) + mkSeg('seg-du', d.direct_up) + (honkOn ? (mkSeg('seg-pd', d.proxy_dn) + mkSeg('seg-pu', d.proxy_up)) : '') + '</div></div>',
 				'<div class="ztd-dev-meta tabular"><span class="cbd-item"><span class="cbd-dot is-direct"></span>' + T('common.direct') + ' <strong>' + fmtBytes(d.direct) + '</strong><span class="cbd-io">(' + Ltxt('下', 'Dn ') + fmtBytes(d.direct_dn) + ' ' + Ltxt('上', 'Up ') + fmtBytes(d.direct_up) + ')</span></span>' +
@@ -5126,7 +5126,7 @@ return view.extend({
 			var cApps = asArr(c.apps);
 			var nestedApps = cApps.length ? '<div class="zora-ts-apps">' + cApps.map(function(a) { return renderAppDetails(c, a); }).join('') + '</div>'
 				: '<div class="zora-ts-empty zora-ts-dev-empty">' + esc(Ltxt('该设备无应用明细', 'No app breakdown for this device')) + '</div>';
-			return '<div class="zora-ts-dev-card" data-ts-device="' + esc(String(c.ip || '')) + '">' +
+			return '<div class="zora-ts-dev-card zora-drawer-card" data-ts-device="' + esc(String(c.ip || '')) + '">' +
 				'<div class="zora-ts-dev-head"><div class="zora-ts-dev-id"><span class="zora-ts-dev-name" title="' + esc(devName) + '">' + esc(devName) + '</span><span class="zora-ts-dev-ip mono">' + esc(c.ip || '-') + '</span></div>' +
 				'<div class="zora-ts-dev-stats"><span class="zora-ts-dev-rate tabular">' + esc(rateTxt) + '</span><span class="zora-ts-dev-bytes mono tabular">' + esc(fmtBytes(c.bytes || 0)) + '</span>' + splitTag + '</div></div>' +
 				nestedApps + '</div>';
@@ -5174,7 +5174,7 @@ return view.extend({
 					'</summary>' +
 					'<div class="zora-ts-app-flows">' + appFlowsHtml(c.ip, g.app) + '</div></details>';
 			}).join('');
-			return '<div class="zora-ts-app-card" data-ts-app-card="' + esc(g.app) + '">' +
+			return '<div class="zora-ts-app-card zora-drawer-card" data-ts-app-card="' + esc(g.app) + '">' +
 				'<div class="zora-ts-app-card-head">' +
 					'<span class="zora-ts-app-ico" aria-hidden="true">' + appIconHtml(g.app, g.class) + '</span>' +
 					'<span class="zora-ts-app-name" title="' + esc(appName) + '">' + esc(appName) + '</span>' +
