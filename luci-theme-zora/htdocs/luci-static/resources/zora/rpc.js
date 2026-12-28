@@ -5,6 +5,7 @@
 'require ui';
 'require zora.dom as dom';
 'require zora.i18n as zi18n';
+'require zora.palette as zpalette';
 
 function unwrapWrite(fn) {
 	return function() {
@@ -131,7 +132,8 @@ var RETIRED_WIDGET_IDS = { caps: true, ingress_radar: true, proxy_ledger: true, 
 var POLL_STORAGE_KEY = 'zora_poll_sec', SLOW_POLL_STORAGE_KEY = 'zora_slow_poll_sec',
 	DNS_POLL_STORAGE_KEY = 'zora_dns_poll_sec', HISTORY_POLL_STORAGE_KEY = 'zora_history_poll_sec',
 	SITE_PROBE_STORAGE_KEY = 'zora_site_probe_sec', EVLOG_POLL_STORAGE_KEY = 'zora_evlog_poll_sec',
-	WALLPAPER_STORAGE_KEY = 'zora_wallpaper', WALLPAPER_URL_STORAGE_KEY = 'zora_wallpaper_url';
+	WALLPAPER_STORAGE_KEY = 'zora_wallpaper', WALLPAPER_URL_STORAGE_KEY = 'zora_wallpaper_url',
+	PALETTE_STORAGE_KEY = 'zora_palette', PALETTE_CUSTOM_STORAGE_KEY = 'zora_palette_custom', IFACE_COLORS_STORAGE_KEY = 'zora_iface_colors';
 var VALID_WIDTHS = [4, 6, 8, 12], VALID_HEIGHTS = [1, 2, 3];
 var AVATAR_PALETTE = ['#4B6B8A', '#3F7A77', '#5A6577', '#4D748E', '#7B6B5A', '#4A7562', '#645E78', '#475569'];
 
@@ -380,6 +382,18 @@ function hydrateRemotePrefs() {
 				var epNorm = (ep === 1 || ep === 3 || ep === 10) ? ep : 3;
 				if (epNorm !== getEvlogPollSec()) setEvlogPollSec(epNorm, true);
 			}
+			if (p.palette_custom !== undefined) {
+				if (p.palette_custom === null) setPaletteCustom(null, true);
+				else if (zpalette.normalizeCustomPalette(p.palette_custom)) setPaletteCustom(p.palette_custom, true);
+			}
+			if (p.palette !== undefined && p.palette !== null && p.palette !== '') {
+				var palNorm = zpalette.normalizePalette(p.palette);
+				if (palNorm !== 'custom' || getPaletteCustom()) setPalette(palNorm, true);
+			}
+			if (p.iface_colors !== undefined && p.iface_colors !== null) {
+				var ic = zpalette.normalizeIfaceColors(p.iface_colors);
+				if (ic !== null) setIfaceColors(ic, true);
+			}
 		}
 		return p;
 	});
@@ -500,6 +514,120 @@ function uploadCustomWallpaper(base64Str) {
 	for (var j = 1; j < parts.length; j++) (function(idx, data) { p = p.then(function() { return rpcApi.callWallpaperUpload('chunk', data, idx); }); })(j, parts[j]);
 	return p.then(function() { return rpcApi.callWallpaperUpload('commit', '', parts.length); });
 }
+function _paletteCssProps(keys) {
+	var el = (typeof document !== 'undefined') ? document.documentElement : null;
+	if (!el || !el.style) return;
+	keys.forEach(function(k) {
+		var prop = '--' + k.replace(/_/g, '-');
+		if (typeof el.style.removeProperty === 'function') el.style.removeProperty(prop);
+	});
+}
+function _dispatchPaletteChanged(palette, custom) {
+	if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+		try { window.dispatchEvent(new CustomEvent('zora:palette-changed', { detail: { palette: palette, custom: custom || null } })); } catch (e) {}
+	}
+}
+function _paletteIsDarkMode() {
+	try {
+		if (typeof document === 'undefined' || !document.documentElement || typeof document.documentElement.getAttribute !== 'function') return false;
+		return document.documentElement.getAttribute('data-zora-mode') === 'dark' || document.documentElement.getAttribute('data-darkmode') === 'true';
+	} catch (e) { return false; }
+}
+function applyPalette(palette, custom, skipEvent) {
+	var p = zpalette.normalizePalette(palette);
+	var c = zpalette.normalizeCustomPalette(custom || null);
+	var el = (typeof document !== 'undefined') ? document.documentElement : null;
+	var applied = null;
+	if (p === 'custom' && c) {
+		var isDark = _paletteIsDarkMode();
+		applied = {};
+		zpalette.CUSTOM_KEYS.forEach(function(k) { applied[k] = zpalette.adaptHexForMode(c[k], isDark); });
+	}
+	if (el) {
+		if (typeof el.setAttribute === 'function') {
+			el.setAttribute('data-zora-palette', p);
+			el.setAttribute('data-zora-accent', p);
+		}
+		_paletteCssProps(zpalette.CUSTOM_KEYS);
+		if (p === 'custom' && applied && el.style && typeof el.style.setProperty === 'function') {
+			zpalette.CUSTOM_KEYS.forEach(function(k) { el.style.setProperty('--' + k.replace(/_/g, '-'), applied[k]); });
+		}
+	}
+	if (!skipEvent) _dispatchPaletteChanged(p, p === 'custom' ? c : null);
+	return { palette: p, custom: p === 'custom' ? c : null, applied: applied };
+}
+function getPaletteCustom() {
+	var raw = null;
+	try { raw = localStorage.getItem(PALETTE_CUSTOM_STORAGE_KEY); } catch (e) {}
+	if (!raw) return null;
+	return zpalette.normalizeCustomPalette(raw);
+}
+function getPalette() {
+	var p = 'default';
+	try {
+		var raw = localStorage.getItem(PALETTE_STORAGE_KEY);
+		if (raw) p = zpalette.normalizePalette(raw);
+		else if (typeof document !== 'undefined' && document.documentElement && typeof document.documentElement.getAttribute === 'function') {
+			p = zpalette.normalizePalette(document.documentElement.getAttribute('data-zora-palette') || 'default');
+		}
+	} catch (e) {}
+	if (p === 'custom' && !getPaletteCustom()) p = 'default';
+	return p;
+}
+function setPalette(palette, skipRemote) {
+	var p = zpalette.normalizePalette(palette);
+	var c = getPaletteCustom();
+	if (p === 'custom' && !c) p = 'default';
+	try { localStorage.setItem(PALETTE_STORAGE_KEY, p); } catch (e) {}
+	applyPalette(p, c, false);
+	if (!skipRemote) syncRemotePrefs({ palette: p });
+	return p;
+}
+function setPaletteCustom(custom, skipRemote) {
+	var isClear = custom === null || custom === undefined;
+	var c = isClear ? null : zpalette.normalizeCustomPalette(custom);
+	if (!isClear && !c) return null;
+	try {
+		if (c) localStorage.setItem(PALETTE_CUSTOM_STORAGE_KEY, JSON.stringify(c));
+		else localStorage.removeItem(PALETTE_CUSTOM_STORAGE_KEY);
+	} catch (e) {}
+	var cur = getPalette();
+	if (cur === 'custom') applyPalette(cur, c, false);
+	else _dispatchPaletteChanged(cur, c);
+	if (!skipRemote) syncRemotePrefs({ palette_custom: c });
+	return c;
+}
+function getIfaceColors() {
+	var raw = null;
+	try { raw = localStorage.getItem(IFACE_COLORS_STORAGE_KEY); } catch (e) {}
+	if (!raw) return {};
+	var parsed = zpalette.normalizeIfaceColors(raw);
+	return parsed || {};
+}
+function setIfaceColors(colors, skipRemote) {
+	var c = (colors === null || colors === undefined) ? {} : zpalette.normalizeIfaceColors(colors);
+	if (c === null) return null;
+	try {
+		if (Object.keys(c).length) localStorage.setItem(IFACE_COLORS_STORAGE_KEY, JSON.stringify(c));
+		else localStorage.removeItem(IFACE_COLORS_STORAGE_KEY);
+	} catch (e) {}
+	_dispatchPaletteChanged(getPalette(), getPaletteCustom());
+	if (!skipRemote) syncRemotePrefs({ iface_colors: c });
+	return c;
+}
+function _refreshCustomPaletteForTheme() {
+	if (getPalette() !== 'custom') return;
+	var c = getPaletteCustom();
+	if (c) applyPalette('custom', c, false);
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !window._zoraPaletteThemeBound) {
+	window._zoraPaletteThemeBound = true;
+	window.addEventListener('zora:theme-changed', function() { _refreshCustomPaletteForTheme(); });
+}
+if (typeof document !== 'undefined' && getPalette() === 'custom') {
+	var _initPalCustom = getPaletteCustom();
+	if (_initPalCustom) applyPalette('custom', _initPalCustom, true);
+}
 var _luciLangQueue = null, _luciLangPending = null;
 function _runLuciLangSync(p) {
 	var record = function(target) {
@@ -580,7 +708,10 @@ var extras = {
 	getEvlogPollSec: getEvlogPollSec, setEvlogPollSec: setEvlogPollSec,
 	getWallpaperMode: getWallpaperMode, setWallpaperMode: setWallpaperMode,
 	getCustomWallpaperUrl: getCustomWallpaperUrl, setCustomWallpaperUrl: setCustomWallpaperUrl,
-	isSafeWallpaperUrl: isSafeWallpaperUrl
+	isSafeWallpaperUrl: isSafeWallpaperUrl,
+	getPalette: getPalette, setPalette: setPalette, getPaletteCustom: getPaletteCustom, setPaletteCustom: setPaletteCustom,
+	applyPalette: applyPalette, getIfaceColors: getIfaceColors, setIfaceColors: setIfaceColors,
+	PALETTE_STORAGE_KEY: PALETTE_STORAGE_KEY, PALETTE_CUSTOM_STORAGE_KEY: PALETTE_CUSTOM_STORAGE_KEY, IFACE_COLORS_STORAGE_KEY: IFACE_COLORS_STORAGE_KEY
 };
 Object.keys(extras).forEach(function(k) { rpcApi[k] = extras[k]; });
 
