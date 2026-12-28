@@ -1735,6 +1735,87 @@ pub fn statvfs_storage(path: &str) -> Option<StorageInfo> {
     })
 }
 
+/// Retention and log-size policy matching v3 `zora/json.lua` (`storage_policy.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoragePolicy {
+    pub traffic_1m_days: u64,
+    pub traffic_1h_days: u64,
+    pub traffic_1d_days: u64,
+    pub ledger_days: u64,
+    pub app_days: u64,
+    pub presence_days: u64,
+    pub dnshits_days: u64,
+    pub wan_pulse_days: u64,
+    pub log_max_kb: u64,
+    pub evlog_max_lines: u64,
+}
+
+impl Default for StoragePolicy {
+    fn default() -> Self {
+        Self {
+            traffic_1m_days: 7,
+            traffic_1h_days: 30,
+            traffic_1d_days: 90,
+            ledger_days: 35,
+            app_days: 7,
+            presence_days: 7,
+            dnshits_days: 30,
+            wan_pulse_days: 7,
+            log_max_kb: 256,
+            evlog_max_lines: 800,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawStoragePolicy {
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    traffic_1m_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    traffic_1h_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    traffic_1d_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    ledger_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    app_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    presence_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    dnshits_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    wan_pulse_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    log_max_kb: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    evlog_max_lines: Option<u64>,
+}
+
+/// Read `<state_dir>/storage_policy.json` (if present), filling missing fields with v3 defaults
+/// and clamping each field to v3 bounds.
+pub fn read_storage_policy(state_dir: &Path) -> StoragePolicy {
+    let def = StoragePolicy::default();
+    let Some(raw) = read_json_typed::<RawStoragePolicy>(&state_dir.join("storage_policy.json"))
+    else {
+        return def;
+    };
+    StoragePolicy {
+        traffic_1m_days: raw.traffic_1m_days.unwrap_or(def.traffic_1m_days).clamp(1, 90),
+        traffic_1h_days: raw.traffic_1h_days.unwrap_or(def.traffic_1h_days).clamp(7, 365),
+        traffic_1d_days: raw.traffic_1d_days.unwrap_or(def.traffic_1d_days).clamp(30, 730),
+        ledger_days: raw.ledger_days.unwrap_or(def.ledger_days).clamp(7, 365),
+        app_days: raw.app_days.unwrap_or(def.app_days).clamp(3, 365),
+        presence_days: raw.presence_days.unwrap_or(def.presence_days).clamp(1, 365),
+        dnshits_days: raw.dnshits_days.unwrap_or(def.dnshits_days).clamp(1, 365),
+        wan_pulse_days: raw.wan_pulse_days.unwrap_or(def.wan_pulse_days).clamp(1, 90),
+        log_max_kb: raw.log_max_kb.unwrap_or(def.log_max_kb).clamp(64, 16384),
+        evlog_max_lines: raw
+            .evlog_max_lines
+            .unwrap_or(def.evlog_max_lines)
+            .clamp(200, 20000),
+    }
+}
+
 // ---------- Conntrack / ARP / Leases / Routes / IPv6 ----------
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -2089,6 +2170,125 @@ fn unquote_uci(s: &str) -> String {
     }
 }
 
+fn split_uci_token(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    match s.find(char::is_whitespace) {
+        Some(i) => (&s[..i], s[i..].trim_start()),
+        None => (s, ""),
+    }
+}
+
+fn parse_uci_value(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            return rest[..end].to_string();
+        }
+        return rest.to_string();
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in rest.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return out;
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    s.split('#').next().unwrap_or("").trim().to_string()
+}
+
+/// Static DHCP reservation parsed from OpenWrt `/etc/config/dhcp` `config host` sections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticHostEntry {
+    pub mac: String,
+    pub ip: String,
+    pub host: String,
+}
+
+/// Parse OpenWrt `/etc/config/dhcp` `config host` sections into normalized static host entries.
+/// Supports single-quoted, double-quoted, and unquoted `option mac`/`option ip`/`option name`
+/// as well as multiple `list mac` lines (emitting one `StaticHostEntry` per valid MAC).
+pub fn read_uci_static_hosts(path: &Path) -> Vec<StaticHostEntry> {
+    let Some(raw) = read_string_bounded(path, 512 * 1024) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut in_host = false;
+    let mut cur_macs: Vec<String> = Vec::new();
+    let mut cur_ip = String::new();
+    let mut cur_host = String::new();
+
+    let flush = |out: &mut Vec<StaticHostEntry>,
+                 cur_macs: &mut Vec<String>,
+                 cur_ip: &mut String,
+                 cur_host: &mut String| {
+        if !cur_ip.is_empty() {
+            for raw_mac in cur_macs.iter() {
+                for tok in raw_mac.split_whitespace() {
+                    if let Some(mac) = normalize_mac(tok) {
+                        out.push(StaticHostEntry {
+                            mac,
+                            ip: cur_ip.clone(),
+                            host: cur_host.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        cur_macs.clear();
+        cur_ip.clear();
+        cur_host.clear();
+    };
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (kw, rest) = split_uci_token(line);
+        if kw == "config" {
+            if in_host {
+                flush(&mut out, &mut cur_macs, &mut cur_ip, &mut cur_host);
+            }
+            let (stype_raw, _) = split_uci_token(rest);
+            in_host = unquote_uci(stype_raw) == "host";
+        } else if in_host && (kw == "option" || kw == "list") {
+            let (key_raw, val_raw) = split_uci_token(rest);
+            let key = unquote_uci(key_raw);
+            let val = parse_uci_value(val_raw);
+            match (kw, key.as_str()) {
+                ("option", "mac") => {
+                    cur_macs.clear();
+                    cur_macs.push(val);
+                }
+                ("list", "mac") => {
+                    cur_macs.push(val);
+                }
+                ("option", "ip") => {
+                    cur_ip = val.trim().to_string();
+                }
+                ("option", "name") => {
+                    cur_host = val.trim().to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_host {
+        flush(&mut out, &mut cur_macs, &mut cur_ip, &mut cur_host);
+    }
+    out
+}
+
 // ---------- Pure `/proc` Process Scan & `/sys/class/net` ----------
 
 #[derive(Debug, Clone)]
@@ -2194,6 +2394,61 @@ pub fn read_sys_net_attr(dev: &str, attr: &str) -> Option<String> {
         return None;
     }
     read_trimmed(&PathBuf::from(format!("/sys/class/net/{dev}/{attr}")))
+}
+
+/// Returns `true` for non-LAN interfaces (loopback, WAN, VPN/tunnels, container veth/bridges,
+/// shaping IFB, proxy virtual devices) matching v3 `zora/net.lua`.
+pub fn is_excluded_lan_dev(name: &str) -> bool {
+    let d = name.trim().to_ascii_lowercase();
+    if d.is_empty() || d == "lo" {
+        return true;
+    }
+    if d.starts_with("wan")
+        || d.starts_with("pppoe-")
+        || d.starts_with("pptp-")
+        || d.starts_with("l2tp-")
+        || d.starts_with("wg")
+        || d.starts_with("tailscale")
+        || d.starts_with("zt")
+        || d.starts_with("tun")
+        || d.starts_with("tap")
+        || d.starts_with("docker")
+        || d.starts_with("veth")
+        || d.starts_with("honk")
+        || d.starts_with("dae")
+        || d.starts_with("utun")
+        || d.starts_with("ifb")
+        || d.starts_with("sit")
+        || d.starts_with("teql")
+    {
+        return true;
+    }
+    if let Some(hex) = d.strip_prefix("br-") {
+        if hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan `/sys/class/net/*/ifindex` into an `ifindex -> interface name` map.
+/// Returns an empty map on non-Linux hosts or read errors.
+pub fn read_ifindex_name_map() -> HashMap<i32, String> {
+    let mut map = HashMap::new();
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return map;
+    };
+    for ent in entries.flatten() {
+        let Some(name) = ent.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some(idx) =
+            read_trimmed(&ent.path().join("ifindex")).and_then(|s| s.parse::<i32>().ok())
+        {
+            map.insert(idx, name);
+        }
+    }
+    map
 }
 
 pub fn read_sys_br_ports(dev: &str) -> Vec<String> {
@@ -2393,6 +2648,55 @@ pub fn is_private_or_special_ipv6(v6: &Ipv6Addr) -> bool {
     let seg0 = v6.segments()[0];
     // Link-local fe80::/10, ULA fc00::/7, unspecified/reserved 0000::/16
     seg0 == 0 || (0xfe80..=0xfebf).contains(&seg0) || (0xfc00..=0xfdff).contains(&seg0)
+}
+
+/// Mask secret tokens/queries in notification channel URLs, matching v3 `notify.lua:104-117`.
+pub fn mask_notify_url(url: &str, kind: &str) -> String {
+    if url.is_empty() {
+        return String::new();
+    }
+    let scheme_len = if url.starts_with("https://") {
+        8
+    } else if url.starts_with("http://") {
+        7
+    } else {
+        return "***".to_string();
+    };
+    let after_scheme = &url[scheme_len..];
+    let auth_len = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if auth_len == 0 {
+        return "***".to_string();
+    }
+    let base = &url[..scheme_len + auth_len];
+    let rest = &url[scheme_len + auth_len..];
+    if rest.is_empty() || rest == "/" {
+        return url.to_string();
+    }
+    if kind == "bark" {
+        return format!("{base}/***");
+    }
+    let (raw_path, has_query) = match rest.split_once('?') {
+        Some((p, _)) => (p, true),
+        None => (rest, false),
+    };
+    let masked_path = if raw_path.is_empty() || raw_path == "/" {
+        raw_path.to_string()
+    } else if let Some((prefix, last)) = raw_path.rsplit_once('/') {
+        if !last.is_empty() {
+            format!("{prefix}/***")
+        } else {
+            "/***".to_string()
+        }
+    } else {
+        "/***".to_string()
+    };
+    if has_query {
+        format!("{base}{masked_path}?***")
+    } else {
+        format!("{base}{masked_path}")
+    }
 }
 
 // ---------- WireGuard INI + UAPI Read-Only Helpers ----------
@@ -2625,4 +2929,187 @@ pub fn udp_port_listening(port: u16) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zora-state-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_read_uci_static_hosts_quotes_and_list_mac() {
+        let dir = temp_dir("uci-hosts");
+        let dhcp = dir.join("dhcp");
+        fs::write(
+            &dhcp,
+            r#"
+config dnsmasq
+	option domainneeded '1'
+
+config host
+	option name 'NAS-Box'
+	option ip '192.168.1.50'
+	option mac 'AA:BB:CC:DD:EE:01'
+
+config host 'laptop_static'
+	option name "Work Laptop"
+	option ip "192.168.1.60"
+	list mac 'AA:BB:CC:DD:EE:02'
+	list mac "aa-bb-cc-dd-ee-03"
+	list mac AA:BB:CC:DD:EE:04 # inline comment
+
+config host
+	option name unquoted_dev
+	option ip 192.168.1.70
+	option mac 11:22:33:44:55:66
+
+config host
+	option name no_ip
+	option mac '22:33:44:55:66:77'
+
+config host
+	option name bad_mac
+	option ip '192.168.1.80'
+	option mac '00:00:00:00:00:00'
+"#,
+        )
+        .unwrap();
+
+        let entries = read_uci_static_hosts(&dhcp);
+        assert_eq!(
+            entries,
+            vec![
+                StaticHostEntry {
+                    mac: "aa:bb:cc:dd:ee:01".to_string(),
+                    ip: "192.168.1.50".to_string(),
+                    host: "NAS-Box".to_string(),
+                },
+                StaticHostEntry {
+                    mac: "aa:bb:cc:dd:ee:02".to_string(),
+                    ip: "192.168.1.60".to_string(),
+                    host: "Work Laptop".to_string(),
+                },
+                StaticHostEntry {
+                    mac: "aa:bb:cc:dd:ee:03".to_string(),
+                    ip: "192.168.1.60".to_string(),
+                    host: "Work Laptop".to_string(),
+                },
+                StaticHostEntry {
+                    mac: "aa:bb:cc:dd:ee:04".to_string(),
+                    ip: "192.168.1.60".to_string(),
+                    host: "Work Laptop".to_string(),
+                },
+                StaticHostEntry {
+                    mac: "11:22:33:44:55:66".to_string(),
+                    ip: "192.168.1.70".to_string(),
+                    host: "unquoted_dev".to_string(),
+                },
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_excluded_lan_dev() {
+        for excluded in [
+            "",
+            "lo",
+            "wan",
+            "wan0",
+            "pppoe-wan",
+            "wg0",
+            "docker0",
+            "veth1a2b3c",
+            "honk0",
+            "dae0",
+            "ifb-pppoe-wan",
+            "sit0",
+            "teql0",
+            "br-a1b2c3d4e5f6",
+        ] {
+            assert!(
+                is_excluded_lan_dev(excluded),
+                "expected '{excluded}' to be excluded"
+            );
+        }
+        for allowed in ["br-lan", "br-lan.10", "br-guest", "eth0", "lan1", "wlan0"] {
+            assert!(
+                !is_excluded_lan_dev(allowed),
+                "expected '{allowed}' to be allowed LAN dev"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mask_notify_url() {
+        assert_eq!(mask_notify_url("", "webhook"), "");
+        assert_eq!(mask_notify_url("ftp://example.com/key", "webhook"), "***");
+        assert_eq!(mask_notify_url("https://", "webhook"), "***");
+        assert_eq!(
+            mask_notify_url("https://example.com", "webhook"),
+            "https://example.com"
+        );
+        assert_eq!(
+            mask_notify_url("https://example.com/", "webhook"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            mask_notify_url("https://api.day.app/SecretKey123/push", "bark"),
+            "https://api.day.app/***"
+        );
+        assert_eq!(
+            mask_notify_url("https://hooks.example.com/v1/secret?token=abc", "webhook"),
+            "https://hooks.example.com/v1/***?***"
+        );
+        assert_eq!(
+            mask_notify_url("https://hooks.example.com/secret", "webhook"),
+            "https://hooks.example.com/***"
+        );
+        assert_eq!(
+            mask_notify_url("https://hooks.example.com/?token=abc", "webhook"),
+            "https://hooks.example.com/?***"
+        );
+    }
+
+    #[test]
+    fn test_read_storage_policy_defaults_and_clamping() {
+        let dir = temp_dir("storage-policy");
+        let def = read_storage_policy(&dir);
+        assert_eq!(def, StoragePolicy::default());
+        assert_eq!(def.traffic_1m_days, 7);
+        assert_eq!(def.traffic_1h_days, 30);
+        assert_eq!(def.traffic_1d_days, 90);
+        assert_eq!(def.ledger_days, 35);
+        assert_eq!(def.app_days, 7);
+        assert_eq!(def.presence_days, 7);
+        assert_eq!(def.dnshits_days, 30);
+        assert_eq!(def.wan_pulse_days, 7);
+        assert_eq!(def.log_max_kb, 256);
+        assert_eq!(def.evlog_max_lines, 800);
+
+        fs::write(
+            dir.join("storage_policy.json"),
+            r#"{"traffic_1m_days":14,"log_max_kb":999999,"evlog_max_lines":50}"#,
+        )
+        .unwrap();
+        let pol = read_storage_policy(&dir);
+        assert_eq!(pol.traffic_1m_days, 14);
+        assert_eq!(pol.log_max_kb, 16384);
+        assert_eq!(pol.evlog_max_lines, 200);
+        assert_eq!(pol.traffic_1h_days, 30);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
