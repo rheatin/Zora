@@ -26,7 +26,14 @@ var WP_PROBE_TIMEOUT_MS = 4500;
 var WP_WARM_WINDOW_MS = 45000;
 var WP_SITE_SLOTS = 12;
 var WP_SITE_HIST_MAX = WP_SITE_SLOTS;
-var WP_SITE_HEARTBEAT_MS = 30000;
+function getSiteProbeMs() {
+	var sec = (typeof zrpc.getSiteProbeSec === 'function') ? zrpc.getSiteProbeSec() : 30;
+	return sec > 0 ? (sec * 1000) : 0;
+}
+function getDnsPollMs() {
+	var sec = (typeof zrpc.getDnsPollSec === 'function') ? zrpc.getDnsPollSec() : 3;
+	return sec > 0 ? (sec * 1000) : 0;
+}
 
 function wpCopy(text, label) {
 	var v = String(text || '').trim(); if (!v) return;
@@ -630,7 +637,7 @@ return baseclass.extend({
 			_dnsLiveTimer: null, _dnsLiveIntervalMs: 0, _dnsInFlight: false, _lfLiveBusy: false, editingGroupId: null, _flowsSeq: 0, _classifyTarget: null,
 			_adDryOpen: false, _adDryPending: false, _adDryDismissed: false, _adDryTimers: [],
 			groupDrawerEl: null, classifyModalEl: null, splitDrawerEl: null, _classifyKeepInspector: false,
-			_wpSites: {}, _wpSiteHist: {}, _wpSiteTimer: null, _wpProbeInFlight: false, _wpProbeAutoDone: false, _wpSplitState: null, _wpSplitSeq: 0, _wpAsnCache: {},
+			_wpSites: {}, _wpSiteHist: {}, _wpSiteTimer: null, _wpSiteIntervalMs: 0, _wpProbeInFlight: false, _wpProbeAutoDone: false, _wpSplitState: null, _wpSplitSeq: 0, _wpAsnCache: {},
 			_wpSpan: '15m', _wpZoom: null, _wpSeries: null, _wpSeriesLoading: false, _wpSeriesError: '',
 			_wpScrubSeries: null, _wpScrubTs: 0, _wpScrubLoading: false, _wpScrubFailTs: 0,
 			_wpBrushing: false, _wpBrushCleanup: null, _wpScrubCleanup: null, _wpWheelTimer: null,
@@ -638,8 +645,17 @@ return baseclass.extend({
 			_wpHidden: { cn: false, dns: false, prx: false },
 			_wpChartPts: null, _wpHoverIdx: -1, _wpLastDoc: null, _wpLegendHtml: '', _wpProxyActive: false,
 			_wpViewStart: 0, _wpViewEnd: 0, _wpResolution: '15s',
-			_schedProfiles: null, _schedFetching: false, _schedMenuEl: null, _schedMenuGid: null, _schedMenuCleanup: null
+			_schedProfiles: null, _schedFetching: false, _schedMenuEl: null, _schedMenuGid: null, _schedMenuCleanup: null,
+			_onPollChanged: null
 		});
+		inst._onPollChanged = function(ev) {
+			var k = ev && ev.detail && ev.detail.key;
+			if (!k || k === 'dns_poll_sec') inst.syncDnsLiveTimer();
+			if (!k || k === 'site_probe_sec') inst.syncWpSiteTimer();
+		};
+		if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+			window.addEventListener('zora:poll-changed', inst._onPollChanged);
+		}
 		return inst;
 	},
 
@@ -671,7 +687,11 @@ return baseclass.extend({
 		if (this._wpBrushCleanup) { this._wpBrushCleanup(); this._wpBrushCleanup = null; }
 		if (this._wpScrubCleanup) { this._wpScrubCleanup(); this._wpScrubCleanup = null; }
 		if (this._wpWheelTimer) { clearTimeout(this._wpWheelTimer); this._wpWheelTimer = null; }
-		if (this._wpSiteTimer) { clearInterval(this._wpSiteTimer); this._wpSiteTimer = null; }
+		if (this._onPollChanged && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+			window.removeEventListener('zora:poll-changed', this._onPollChanged);
+			this._onPollChanged = null;
+		}
+		if (this._wpSiteTimer) { clearInterval(this._wpSiteTimer); this._wpSiteTimer = null; this._wpSiteIntervalMs = 0; }
 		this._wpBrushing = false;
 		this.closeGroupSchedMenu();
 		if (this._dnsLiveTimer) { clearInterval(this._dnsLiveTimer); this._dnsLiveTimer = null; this._dnsLiveIntervalMs = 0; }
@@ -692,14 +712,16 @@ return baseclass.extend({
 
 	buildShell: function(cfg, meta) {
 		var self = this, id = cfg.id, en = zi18n.isEn(); meta = meta || {};
-		var shell = function(title, leftExtra, rightEls, bodyId) {
-			return E('div', { 'class': 'bento-inner' }, [
+		var shell = function(title, leftExtra, rightEls, bodyId, footerEl) {
+			var kids = [
 				E('div', { 'class': 'card-head' }, [
 					E('div', { 'class': 'card-head-left' }, [E('h2', { 'class': 'card-title' }, title)].concat(leftExtra || [])),
 					E('div', { 'class': 'card-head-right' }, rightEls)
 				]),
 				E('div', { 'class': 'bento-body', id: bodyId })
-			]);
+			];
+			if (footerEl) kids.push(footerEl);
+			return E('div', { 'class': 'bento-inner' }, kids);
 		};
 		var mkFreeze = function(btnId, frozen, sigProp, onClick) {
 			var b = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: btnId, click: onClick });
@@ -832,13 +854,19 @@ return baseclass.extend({
 				if (!self.flowsFrozen) self.refreshLiveFlows(false, true);
 				toast(self.flowsFrozen ? (isEn ? 'Live flows paused' : '实时流已暂停') : (isEn ? 'Live flows resumed' : '实时流已恢复'));
 			});
+			var lfFoot = E('div', { 'class': 'zora-card-foot' }, [
+				E('button', {
+					type: 'button', 'class': 'btn-ghost is-xs zora-card-log-link', id: 'zora-lf-open-log',
+					click: function() { window.dispatchEvent(new CustomEvent('zora:open-logs', { detail: { subtab: 'flows' } })); }
+				}, zi18n.t('logs.open_flow_log'))
+			]);
 			return shell(meta.title || zi18n.t('card.live_flows.title'), [E('span', { 'class': 'badge-pill is-accent', id: 'zora-lf-mode' }, '4-Way')], [
 				E('div', { 'class': 'seg-control zora-mini-seg', id: 'zora-lf-filters' }, [
 					{ k: 'all', l: en ? 'All' : '全部' }, { k: 'proxy', l: en ? 'Proxy' : '代理' }, { k: 'direct', l: en ? 'Direct' : '直连' }, { k: 'final', l: 'Final' }
 				].map(function(o) {
 					return E('button', { type: 'button', 'class': 'seg-btn' + (self.flowsMode === o.k ? ' is-active' : ''), 'data-lf-filter': o.k, click: function() { self.flowsMode = o.k; self.updateLiveFlowsHeader(); self.refreshLiveFlows(false, true); } }, o.l);
 				})), freezeBtn
-			], 'zora-lf-body');
+			], 'zora-lf-body', lfFoot);
 		}
 		if (id === 'dns_radar') {
 			var drFreezeBtn = mkFreeze('zora-dr-freeze', self.dnsFrozen, '_drFreezeSig', function() {
@@ -846,13 +874,19 @@ return baseclass.extend({
 				if (!self.dnsFrozen) self.refreshDnsRadar(false);
 				toast(self.dnsFrozen ? (isEn ? 'Domains live updates paused' : '域名实时刷新已暂停') : (isEn ? 'Domains live updates resumed' : '域名实时刷新已恢复'));
 			});
+			var drFoot = E('div', { 'class': 'zora-card-foot' }, [
+				E('button', {
+					type: 'button', 'class': 'btn-ghost is-xs zora-card-log-link', id: 'zora-dr-open-log',
+					click: function() { window.dispatchEvent(new CustomEvent('zora:open-logs', { detail: { subtab: 'dns' } })); }
+				}, zi18n.t('logs.open_dns_log'))
+			]);
 			return shell(meta.title || zi18n.t('card.dns_radar.title'), [], [
 				E('div', { 'class': 'seg-control zora-mini-seg', id: 'zora-dr-tabs' }, [
 					{ k: 'samples', l: en ? 'DNS Samples' : '学习样本' }, { k: 'hits', l: en ? 'Blocked Hits' : '拦截排行' }
 				].map(function(o) {
 					return E('button', { type: 'button', 'class': 'seg-btn' + (self.dnsTab === o.k ? ' is-active' : ''), 'data-dr-tab': o.k, click: function() { self.dnsTab = o.k; self.updateDnsRadarHeader(); self.updateDnsRadar(); self.syncDnsLiveTimer(); if (!self.dnsFrozen) self.refreshDnsRadar(true); } }, o.l);
 				})), drFreezeBtn
-			], 'zora-dr-body');
+			], 'zora-dr-body', drFoot);
 		}
 		if (id === 'groups_curfew') {
 			var addLbl = en ? 'New Group' : '新建分组';
@@ -972,9 +1006,14 @@ return baseclass.extend({
 		if (arr.length > WP_SITE_HIST_MAX) arr.splice(0, arr.length - WP_SITE_HIST_MAX);
 	},
 
-	_ensureWpSiteTimer: function() {
-		if (this._wpSiteTimer) return;
+	syncWpSiteTimer: function() {
 		var self = this;
+		var clearT = function() { if (self._wpSiteTimer) { clearInterval(self._wpSiteTimer); self._wpSiteTimer = null; self._wpSiteIntervalMs = 0; } };
+		var wantMs = getSiteProbeMs();
+		if (!wantMs) { clearT(); return; }
+		if (this._wpSiteTimer && this._wpSiteIntervalMs === wantMs) return;
+		clearT();
+		this._wpSiteIntervalMs = wantMs;
 		this._wpSiteTimer = setInterval(function() {
 			if (typeof document === 'undefined' || document.hidden) return;
 			var ov = self.ov;
@@ -983,7 +1022,11 @@ return baseclass.extend({
 			if (!document.getElementById('zora-wp-sites')) return;
 			if (self._wpProbeInFlight) return;
 			self.probeAllSites(false, null, true);
-		}, WP_SITE_HEARTBEAT_MS);
+		}, wantMs);
+	},
+
+	_ensureWpSiteTimer: function() {
+		this.syncWpSiteTimer();
 	},
 
 	probeSingleSite: function(siteId, silent) {
@@ -1710,7 +1753,12 @@ return baseclass.extend({
 			var readoutHtml = '<div class="zora-wp-legend">' + readoutParts.join('') + '</div>';
 			return self.buildSitesGridHtml(en) + self.buildWanSparklineHtml(samples, { proxyActive: proxyActive, cnAvg: liveCnAvg, series: sd, scrubModel: scrubModel, readoutHtml: readoutHtml });
 		});
-		if (!this._wpProbeAutoDone && !this._wpProbeInFlight) this.probeAllSites(false);
+		if (getSiteProbeMs() > 0) {
+			if (!this._wpProbeAutoDone && !this._wpProbeInFlight) this.probeAllSites(false);
+			else this.syncWpSiteTimer();
+		} else {
+			this.syncWpSiteTimer();
+		}
 	},
 
 	_handleWpPointer: function(stage, ev) {
@@ -2326,6 +2374,8 @@ return baseclass.extend({
 			});
 		}
 		syncFreezeBtn(ov.byId('zora-lf-freeze'), this.flowsFrozen, '_lfFreezeSig');
+		var lfLogBtn = ov.byId('zora-lf-open-log');
+		if (lfLogBtn) { var lfLbl = zi18n.t('logs.open_flow_log'); if (lfLogBtn.textContent !== lfLbl) lfLogBtn.textContent = lfLbl; }
 	},
 
 	updateLiveFlows: function(force) {
@@ -2634,6 +2684,8 @@ return baseclass.extend({
 	updateDnsRadarHeader: function() {
 		var fBtn = this.ov.byId('zora-dr-freeze');
 		if (fBtn) { fBtn.style.display = ''; syncFreezeBtn(fBtn, this.dnsFrozen, '_drFreezeSig'); }
+		var logBtn = this.ov.byId('zora-dr-open-log');
+		if (logBtn) { var lbl = zi18n.t('logs.open_dns_log'); if (logBtn.textContent !== lbl) logBtn.textContent = lbl; }
 	},
 
 	refreshDnsRadar: function(quiet, refBtn) {
@@ -2648,10 +2700,10 @@ return baseclass.extend({
 	},
 
 	syncDnsLiveTimer: function() {
-		var self = this, shouldRun = (!this.dnsFrozen && this.ov && this.ov.isWidgetVisible('dns_radar'));
+		var self = this, wantMs = getDnsPollMs();
+		var shouldRun = (wantMs > 0 && !this.dnsFrozen && this.ov && this.ov.isWidgetVisible('dns_radar'));
 		var clearT = function() { if (self._dnsLiveTimer) { clearInterval(self._dnsLiveTimer); self._dnsLiveTimer = null; self._dnsLiveIntervalMs = 0; } };
 		if (!shouldRun) { clearT(); return; }
-		var wantMs = (this.dnsTab === 'hits') ? 3000 : 5000;
 		if (this._dnsLiveTimer && this._dnsLiveIntervalMs === wantMs) return;
 		clearT(); this._dnsLiveIntervalMs = wantMs;
 		this._dnsLiveTimer = setInterval(function() {

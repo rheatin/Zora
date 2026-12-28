@@ -708,7 +708,7 @@ function buildOverlayMarkup(ver, hasCore) {
 		coreControls +
 		'<div class="switch-row" style="flex-direction:column;align-items:stretch;gap:10px;"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
 		'<div class="switch-info"><span class="switch-title" id="zora-studio-lbl-fallback-title">' + escHtml(Ltxt('主题回退', 'Theme Fallback')) + '</span><span class="switch-desc" id="zora-studio-lbl-fallback-desc">' + escHtml(Ltxt('通过 UCI 切回官方默认主题，不触碰 fw4 / dnsmasq', 'Switch back to official theme via UCI without touching fw4 or dnsmasq')) + '</span></div>' +
-		'<a class="btn-ghost" id="zora-studio-sys-link" href="' + L.url('admin/system/system') + '">' + escHtml(Ltxt('系统语言与主题设置', 'System Theme Settings')) + ' ' + SVG_EXT + '</a></div>' +
+		'<a class="btn-ghost" id="zora-studio-sys-link" href="' + L.url('admin/system/system') + '">' + escHtml(Ltxt('系统主机名与时区', 'System Hostname & Timezone')) + ' ' + SVG_EXT + '</a></div>' +
 		'<div id="zora-escape-buttons" style="display:flex;gap:8px;flex-wrap:wrap;"><button type="button" class="btn-tactile" id="zora-studio-bootstrap-btn" data-escape-theme="/luci-static/bootstrap">' + escHtml(Ltxt('切换回官方默认 Bootstrap', 'Switch to Bootstrap')) + '</button></div></div>' +
 		'</div></div><div class="toast-stack" id="zora-toast-stack" aria-live="polite"></div>';
 }
@@ -1350,11 +1350,15 @@ return baseclass.extend({
 		});
 		root.querySelectorAll('[data-zora-set-poll]').forEach(function(b) {
 			b.addEventListener('click', function() {
-				var sec = Number(b.getAttribute('data-zora-set-poll'));
-				if (sec !== 1 && sec !== 2 && sec !== 5) sec = 2;
-				try { localStorage.setItem('zora_poll_sec', String(sec)); } catch (e) {}
-				if (self.isZoraRoute()) window.dispatchEvent(new CustomEvent('zora:poll-changed', { detail: { sec: sec } }));
-				else if (hasZoraCore()) { try { zrpc.callPrefsSet(JSON.stringify({ poll_sec: sec })).catch(function() {}); } catch (e) {} }
+				var raw = Number(b.getAttribute('data-zora-set-poll'));
+				var sec = (raw === 1 || raw === 2 || raw === 5) ? raw : 2;
+				if (typeof zrpc.setPollIntervalSec === 'function') {
+					sec = zrpc.setPollIntervalSec(sec);
+				} else {
+					try { localStorage.setItem('zora_poll_sec', String(sec)); } catch (e) {}
+					if (self.isZoraRoute()) window.dispatchEvent(new CustomEvent('zora:poll-changed', { detail: { key: 'poll_sec', sec: sec } }));
+					else if (hasZoraCore()) { try { zrpc.callPrefsSet(JSON.stringify({ poll_sec: sec })).catch(function() {}); } catch (e) {} }
+				}
 				self.syncStudioUI();
 				self.showToast(Ltxt('已将实时刷新频率设为 ' + sec + ' 秒', 'Poll interval set to ' + sec + 's'), 'ok');
 			});
@@ -1530,19 +1534,64 @@ return baseclass.extend({
 	toggleLanguage: function(btnEl) {
 		var self = this, isZora = this.isZoraRoute();
 		if (!isZora && this._langSwitching) return;
-		var cur = (zi18n && zi18n.getLang) ? zi18n.getLang() : (isEn() ? 'en' : 'zh'), next = (cur === 'zh') ? 'en' : 'zh';
-		var syncPromise = (zrpc && typeof zrpc.setLang === 'function') ? Promise.resolve(zrpc.setLang(next)) : (zi18n && zi18n.setLang && zi18n.setLang(next), Promise.resolve(false));
+		var curPref = (zi18n && typeof zi18n.getLangPref === 'function') ? zi18n.getLangPref() : (isEn() ? 'en' : 'zh');
+		var next = (curPref === 'zh') ? 'en' : (curPref === 'en' ? 'auto' : 'zh');
+		if (zrpc && typeof zrpc.setLang === 'function') zrpc.setLang(next);
+		else if (zi18n && typeof zi18n.setLang === 'function') zi18n.setLang(next);
+		var msg = (next === 'auto')
+			? Ltxt('语言已设为跟随系统', 'Language set to Auto (System)')
+			: (next === 'en' ? 'Language switched to English' : '界面语言已切换为中文');
 		if (!isZora) {
-			this._langSwitching = true; if (btnEl) btnEl.disabled = true;
-			self.showToast(next === 'en' ? 'Switching language…' : '切换语言中…');
-			syncPromise.catch(function() {}).then(function() { window.location.reload(); });
-		} else self.showToast(next === 'en' ? 'Language switched to English' : '界面语言已切换为中文');
+			var luciAttr = String(document.documentElement.getAttribute('data-luci-lang') || '').trim().toLowerCase();
+			var resolved = (zi18n && typeof zi18n.getLang === 'function') ? zi18n.getLang() : (isEn() ? 'en' : 'zh');
+			var pageIsEn = !!(luciAttr && luciAttr !== 'auto' && !/^zh/i.test(luciAttr));
+			var needsReload = (next === 'auto') || ((resolved === 'en') !== pageIsEn);
+			if (needsReload && zrpc && typeof zrpc.syncLuciLang === 'function') {
+				this._langSwitching = true;
+				if (btnEl) btnEl.disabled = true;
+				self.showToast(next === 'en' ? 'Switching language…' : Ltxt('切换语言中…', 'Switching language…'));
+				var done = false;
+				var finish = function(changed) {
+					if (done) return;
+					done = true;
+					self._langSwitching = false;
+					if (btnEl) btnEl.disabled = false;
+					if (changed) window.location.reload();
+					else self.showToast(msg);
+				};
+				var timer = setTimeout(function() { finish(false); }, 6000);
+				zrpc.syncLuciLang(next).then(function(changed) {
+					clearTimeout(timer);
+					finish(!!changed);
+				}).catch(function() {
+					clearTimeout(timer);
+					finish(false);
+				});
+			} else {
+				self.showToast(msg);
+			}
+		} else {
+			self.showToast(msg);
+		}
 	},
 
 	syncLangButton: function() {
 		var btn = byId('zora-btn-lang-toggle');
 		if (!btn) return;
-		btn.textContent = isEn() ? '中文' : 'EN'; btn.title = T('nav.lang_toggle'); btn.setAttribute('aria-label', T('nav.lang_toggle'));
+		var pref = (zi18n && typeof zi18n.getLangPref === 'function') ? zi18n.getLangPref() : (isEn() ? 'en' : 'zh');
+		var resolved = (zi18n && typeof zi18n.getLang === 'function') ? zi18n.getLang() : (isEn() ? 'en' : 'zh');
+		var label = (pref === 'zh') ? '中' : (pref === 'en' ? 'EN' : 'Auto');
+		var next = (pref === 'zh') ? 'en' : (pref === 'en' ? 'auto' : 'zh');
+		var curDesc = (pref === 'zh') ? Ltxt('中文', 'Chinese')
+			: (pref === 'en' ? 'English'
+				: Ltxt('跟随系统 (' + (resolved === 'en' ? 'EN' : '中文') + ')', 'Auto (' + (resolved === 'en' ? 'EN' : '中文') + ')'));
+		var nextDesc = (next === 'zh') ? Ltxt('中文', 'Chinese')
+			: (next === 'en' ? 'English' : Ltxt('跟随系统', 'Auto'));
+		var tip = Ltxt('语言: ' + curDesc + ' · 点击切换至 ' + nextDesc, 'Language: ' + curDesc + ' · Click for ' + nextDesc);
+		btn.textContent = label;
+		btn.setAttribute('data-lang-pref', pref);
+		btn.title = tip;
+		btn.setAttribute('aria-label', tip);
 	},
 
 	syncUpdateBadge: function(checkData) {
@@ -1595,7 +1644,7 @@ return baseclass.extend({
 		 ['zora-studio-bootstrap-btn', Ltxt('切换回官方默认 Bootstrap', 'Switch to Bootstrap')]
 		].forEach(function(p) { var el = byId(p[0]); if (el) el.textContent = p[1]; });
 		var sysLink = byId('zora-studio-sys-link');
-		if (sysLink) sysLink.innerHTML = escHtml(Ltxt('系统语言与主题设置', 'System Theme Settings')) + ' ' + SVG_EXT;
+		if (sysLink) sysLink.innerHTML = escHtml(Ltxt('系统主机名与时区', 'System Hostname & Timezone')) + ' ' + SVG_EXT;
 		[['[data-zora-set-pref="light"]', T('nav.theme_light')], ['[data-zora-set-pref="dark"]', T('nav.theme_dark')], ['[data-zora-set-pref="auto"]', T('nav.theme_auto')],
 		 ['[data-zora-set-wallpaper="solid"]', T('wallpaper.solid')], ['[data-zora-set-wallpaper="bing"]', T('wallpaper.bing')], ['[data-zora-set-wallpaper="custom"]', T('wallpaper.custom')]
 		].forEach(function(p) { var el = document.querySelector(p[0]); if (el) el.textContent = p[1]; });
