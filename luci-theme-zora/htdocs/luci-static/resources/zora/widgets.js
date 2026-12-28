@@ -72,6 +72,23 @@ function parseCfTrace(txt) {
 }
 
 function L(zh, en) { return zi18n.isEn() ? en : zh; }
+function confirmDestructive(opts) {
+	var en = zi18n.isEn(), o = opts || {};
+	var title = o.title || (en ? 'Confirm Action' : '确认操作');
+	var message = o.message || '', confirmText = o.confirmText || (en ? 'Confirm' : '确认');
+	if (typeof window !== 'undefined' && window.ZoraShell && typeof window.ZoraShell.confirm === 'function') {
+		try {
+			return Promise.resolve(window.ZoraShell.confirm({
+				title: title, message: message, danger: true, confirmText: confirmText,
+				cancelText: o.cancelText || (en ? 'Cancel' : '取消')
+			})).then(function(ok) { return !!ok; }).catch(function() { return false; });
+		} catch (e) {}
+	}
+	if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+		try { return Promise.resolve(!!window.confirm((title ? title + '\n\n' : '') + message)); } catch (e2) {}
+	}
+	return Promise.resolve(false);
+}
 function pad2(x) { return (x < 10 ? '0' : '') + x; }
 function ingressTagHtml(f) {
 	if (!f || !f.ingress_tag) return '';
@@ -2503,7 +2520,7 @@ return baseclass.extend({
 				var clsTip = hasFlowApp ? L('改归类：重新指定所属应用（最高优先级覆盖）', 'Reclassify: assign to another app (highest-priority override)') : L('归类：手动标记所属应用（最高优先级）', 'Classify: tag domain/IP to an app (highest priority)');
 				var appLabel = hasFlowApp ? appName : (en ? 'Unclassified' : '未识别');
 				var appAria = hasFlowApp ? L('改归类 ' + appName, 'Reclassify ' + appName) : L('归类 未识别连接', 'Classify unclassified flow');
-				var appInner = hasFlowApp ? (zicons.appBadgeHTML(rawApp, f.app_class || f.class || '', 16, 'is-micro') + '<span class="zora-lf-app-lbl">' + esc(appName) + '</span>') : ('<span class="zora-lf-app-lbl">' + esc(appLabel) + '</span>');
+				var appInner = (hasFlowApp ? (zicons.appBadgeHTML(rawApp, f.app_class || f.class || '', 16, 'is-micro') + '<span class="zora-lf-app-lbl">' + esc(appName) + '</span>') : ('<span class="zora-lf-app-lbl">' + esc(appLabel) + '</span>')) + '<span class="zora-lf-app-cue" aria-hidden="true">▾</span>';
 				var appEl = '<button type="button" class="zora-lf-app zora-lf-app-btn' + (hasFlowApp ? '' : ' is-unclassified') + '" data-lf-classify="' + idx + '" title="' + esc(clsTip) + '" aria-label="' + esc(appAria) + '">' + appInner + '</button>';
 				var liveTip = liveBps > 0 ? (en ? ('Live: ↓ ' + fmtRate(dnBps) + ' · ↑ ' + fmtRate(upBps)) : ('实时: ↓ ' + fmtRate(dnBps) + ' · ↑ ' + fmtRate(upBps))) : '';
 				var bytesTip = (dom && f.dst_ip ? (dstAddr + ' · ') : '') + (dstGeo ? (dstGeo + ' · ') : '') + (liveTip ? (liveTip + ' · ') : '') + fmtBytes(f.bytes || 0) + (en ? (' (↓' + fmtBytes(f.dn || 0) + ' / ↑' + fmtBytes(f.up || 0) + ')') : (' (下' + fmtBytes(f.dn || 0) + ' / 上' + fmtBytes(f.up || 0) + ')'));
@@ -2525,7 +2542,7 @@ return baseclass.extend({
 							(dstGeo ? ('<span style="opacity:0.35;flex-shrink:0;">·</span><span class="zora-lf-geo zora-muted-note" style="font-size:inherit;" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span>') : '') +
 							'<span style="opacity:0.35;flex-shrink:0;">·</span><span class="mono zora-muted-note tabular" style="flex-shrink:0;" title="' + esc(bytesTip) + '">' + fmtBytes(f.bytes || 0) + '</span>' + rateEl + '</div>' +
 						/* space #13: native compact icon actions replace the old overflow menu */
-						'<div class="zora-lf-acts" style="gap:2px;flex-shrink:0;">' +
+						'<div class="zora-lf-acts" style="flex-shrink:0;">' +
 							'<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-lf-blockdom="' + idx + '"' + (!dom ? (' disabled aria-label="' + esc(L('屏蔽域名（纯 IP 连接不可用）', 'Block host (unavailable for pure IP flow)')) + '" title="' + (en ? 'Pure IP flow — no hostname to block' : '纯 IP 连接，无域名可屏蔽') + '"') : (' aria-label="' + esc(L('屏蔽域名 ', 'Block host ') + dom) + '" title="' + (en ? 'Add hostname to Dnsmasq blocklist (undo in Settings → Guard → Domains)' : '将该域名加入 Dnsmasq 拦截表（可在 设置 → 防护 → 域名拦截 中取消）') + '"')) + '>' + ACT_ICO_BLOCK_HOST + '</button>' +
 							'<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico is-danger-txt" data-lf-blockip="' + idx + '"' + (!f.dst_ip ? (' disabled aria-label="' + esc(L('封禁 IP（无目标 IP）', 'Block IP (no destination IP)')) + '" title="' + (en ? 'No destination IP' : '无目标 IP') + '"') : (' aria-label="' + esc(L('封禁 IP ', 'Block IP ') + f.dst_ip) + '" title="' + (en ? 'Block destination IP in nftables (undo in Settings → Guard)' : '在 nftables 中封禁该目标 IP（可在 设置 → 防护 中解封）') + '"')) + '>' + ACT_ICO_BLOCK_IP + '</button>' +
 						'</div></div></div>';
@@ -2563,21 +2580,28 @@ return baseclass.extend({
 			btn.addEventListener('click', function() {
 				var f = flows[Number(btn.getAttribute('data-lf-blockip'))]; if (!f || !f.dst_ip) return;
 				var dstIp = f.dst_ip;
-				btn.disabled = true;
-				zrpc.callIpAdd(dstIp, 'liveflow:' + (f.domain || dstIp), 'manual', '1', '').then(function() {
-					toast(en ? ('Blocked IP ' + dstIp) : ('已封禁 IP ' + dstIp), 'ok', {
-						actionLabel: en ? 'Undo' : '撤销',
-						onAction: function() {
-							return zrpc.callIpDel(dstIp).then(function() {
-								btn.disabled = false;
-								toast(en ? ('Unblocked IP ' + dstIp) : ('已撤销封禁 ' + dstIp), 'ok');
-							}).catch(function(err) {
-								btn.disabled = false;
-								toast((en ? 'Undo unblock IP failed: ' : '撤销封禁失败: ') + ((err && err.message) || ''), 'danger');
-							});
-						}
-					});
-				}).catch(function(err) { btn.disabled = false; toast((en ? 'Block IP failed: ' : '封禁 IP 失败: ') + (err.message || ''), 'danger'); });
+				confirmDestructive({
+					title: L('确认封禁目标 IP', 'Confirm IP Block'),
+					message: L('确认在 nftables 中封禁目标 IP ' + dstIp + ' 吗？封禁后该地址的外网连接将被阻断。', 'Block destination IP ' + dstIp + ' in nftables? Connections to this IP will be dropped.'),
+					confirmText: L('封禁 IP', 'Block IP')
+				}).then(function(ok) {
+					if (!ok) return;
+					btn.disabled = true;
+					zrpc.callIpAdd(dstIp, 'liveflow:' + (f.domain || dstIp), 'manual', '1', '').then(function() {
+						toast(en ? ('Blocked IP ' + dstIp) : ('已封禁 IP ' + dstIp), 'ok', {
+							actionLabel: en ? 'Undo' : '撤销',
+							onAction: function() {
+								return zrpc.callIpDel(dstIp).then(function() {
+									btn.disabled = false;
+									toast(en ? ('Unblocked IP ' + dstIp) : ('已撤销封禁 ' + dstIp), 'ok');
+								}).catch(function(err) {
+									btn.disabled = false;
+									toast((en ? 'Undo unblock IP failed: ' : '撤销封禁失败: ') + ((err && err.message) || ''), 'danger');
+								});
+							}
+						});
+					}).catch(function(err) { btn.disabled = false; toast((en ? 'Block IP failed: ' : '封禁 IP 失败: ') + (err.message || ''), 'danger'); });
+				});
 			});
 		});
 	},
@@ -3140,12 +3164,27 @@ return baseclass.extend({
 		var findGrp = function(gid) { return groups.find(function(x) { return String(x.id) === String(gid); }); };
 		box.querySelectorAll('[data-gc-curfew]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
-				btn.disabled = true;
-				zrpc.callCurfew(btn.getAttribute('data-gc-curfew'), btn.getAttribute('data-gc-mins') || '0').then(function(res) {
-					toast(en ? ('Group permanently blocked (' + ((res && res.blocked) || 0) + ' devices)') : ('已对分组永久断网 (' + ((res && res.blocked) || 0) + ' 台)'), 'warn');
-					return self.ov.fetchAllDashboardData(true);
-				}).then(function() { self.ov.updateAllWidgets(true); btn.disabled = false; })
-				.catch(function(err) { btn.disabled = false; toast((en ? 'Block failed: ' : '断网执行失败: ') + ((err && err.message) || ''), 'danger'); });
+				var gid = btn.getAttribute('data-gc-curfew'), minsStr = btn.getAttribute('data-gc-mins') || '0';
+				var grp = findGrp(gid) || {};
+				var grpName = stripEmoji(grp.name) || grp.name || L('当前分组', 'this group');
+				var devCnt = Array.isArray(grp.macs) ? grp.macs.length : 0;
+				var runCurfew = function() {
+					btn.disabled = true;
+					zrpc.callCurfew(gid, minsStr).then(function(res) {
+						toast(en ? ('Group permanently blocked (' + ((res && res.blocked) || 0) + ' devices)') : ('已对分组永久断网 (' + ((res && res.blocked) || 0) + ' 台)'), 'warn');
+						return self.ov.fetchAllDashboardData(true);
+					}).then(function() { self.ov.updateAllWidgets(true); btn.disabled = false; })
+					.catch(function(err) { btn.disabled = false; toast((en ? 'Block failed: ' : '断网执行失败: ') + ((err && err.message) || ''), 'danger'); });
+				};
+				if (String(minsStr) === '0') {
+					confirmDestructive({
+						title: L('确认永久断网', 'Confirm Permanent Block'),
+						message: L('确认永久断开「' + grpName + '」组内 ' + devCnt + ' 台设备的外网吗？需要手动解除才会恢复。', 'Permanently disconnect WAN internet for ' + devCnt + ' device(s) in "' + grpName + '"? You must release manually to restore.'),
+						confirmText: L('永久断网', 'Block Forever')
+					}).then(function(ok) { if (ok) runCurfew(); });
+				} else {
+					runCurfew();
+				}
 			});
 		});
 		box.querySelectorAll('[data-gc-release]').forEach(function(btn) {
@@ -3537,9 +3576,16 @@ return baseclass.extend({
 		});
 		body.querySelectorAll('[data-gd-pdel]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
-				btn.disabled = true;
-				zrpc.callPortDel(btn.getAttribute('data-gd-pdel')).then(function() { toast(en ? 'Port rule deleted' : '已删除端口规则', 'ok'); return reopenAfterRefresh(); })
-					.catch(function(err) { btn.disabled = false; toast((en ? 'Delete failed: ' : '删除失败: ') + (err.message || ''), 'danger'); });
+				confirmDestructive({
+					title: L('确认删除端口规则', 'Confirm Delete Port Rule'),
+					message: L('确认删除这条端口封禁规则吗？删除后该规则立即失效。', 'Delete this port rule? It stops applying immediately.'),
+					confirmText: L('删除规则', 'Delete Rule')
+				}).then(function(ok) {
+					if (!ok) return;
+					btn.disabled = true;
+					zrpc.callPortDel(btn.getAttribute('data-gd-pdel')).then(function() { toast(en ? 'Port rule deleted' : '已删除端口规则', 'ok'); return reopenAfterRefresh(); })
+						.catch(function(err) { btn.disabled = false; toast((en ? 'Delete failed: ' : '删除失败: ') + (err.message || ''), 'danger'); });
+				});
 			});
 		});
 		openOverlayPanel(this.groupDrawerEl);

@@ -2133,9 +2133,11 @@ return baseclass.extend({
 		var color = tone === 'ok' ? 'var(--ok)' : (tone === 'warn' ? 'var(--warn)' : (tone === 'danger' ? 'var(--danger)' : 'var(--accent)'));
 		var hasAct = !!(opts.actionLabel && typeof opts.onAction === 'function');
 		var durMs = Math.max(1500, Number(opts.duration) || (hasAct ? 5000 : 3000));
+		var fullMsg = String(msg || '');
+		var msgEl = E('span', { 'class': 'zora-toast-msg' }, fullMsg);
 		var children = [
 			E('span', { 'class': 'zora-toast-dot', 'style': 'background:' + color + ';' }),
-			E('span', { 'class': 'zora-toast-msg' }, String(msg || ''))
+			msgEl
 		];
 		var actBtn = null;
 		if (hasAct) {
@@ -2145,6 +2147,20 @@ return baseclass.extend({
 		var closeBtn = E('button', { 'type': 'button', 'class': 'zora-toast-x', 'aria-label': T('common.close') }, '×');
 		children.push(closeBtn);
 		var el = E('div', { 'class': 'zora-toast' + (tone === 'danger' ? ' is-danger' : '') }, children);
+		var toastSwiped = false;
+		if (tone === 'danger') {
+			el.classList.add('is-copyable');
+			var copyTip = isEn() ? 'Click to copy full error' : '点击复制完整错误信息';
+			el.setAttribute('title', copyTip);
+			msgEl.setAttribute('title', copyTip);
+			el.addEventListener('click', function(ev) {
+				if (toastSwiped) { toastSwiped = false; return; }
+				if (ev && ev.target && ev.target.closest && ev.target.closest('button')) return;
+				try {
+					dom.copyText(fullMsg, function() { self.showToast(isEn() ? 'Full error copied' : '已复制完整错误信息', 'ok'); }, function() { self.showToast(isEn() ? 'Copy failed' : '复制失败', 'warn'); });
+				} catch (e) { self.showToast(isEn() ? 'Copy failed' : '复制失败', 'warn'); }
+			});
+		}
 
 		var dismiss = function() {
 			if (el.classList.contains('is-leaving')) return;
@@ -2178,6 +2194,7 @@ return baseclass.extend({
 		el.addEventListener('pointerdown', function(ev) {
 			if (ev.button && ev.button !== 0) return;
 			if (ev.target && ev.target.closest && ev.target.closest('button')) return;
+			toastSwiped = false;
 			var pid = ev.pointerId, startX = ev.clientX, moved = false;
 			try { el.setPointerCapture(pid); } catch (e) {}
 			el.style.transition = 'none';
@@ -2193,6 +2210,7 @@ return baseclass.extend({
 				el.removeEventListener('pointermove', onM); el.removeEventListener('pointerup', onU); el.removeEventListener('pointercancel', onU);
 				var dx = ue.clientX - startX;
 				el.style.transition = ''; el.style.transform = ''; el.style.opacity = '';
+				if (moved && Math.abs(dx) > 8) toastSwiped = true;
 				if (moved && dx > 56) dismiss();
 			};
 			el.addEventListener('pointermove', onM); el.addEventListener('pointerup', onU); el.addEventListener('pointercancel', onU);

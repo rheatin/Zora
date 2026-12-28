@@ -378,26 +378,32 @@ function pmDrillItemHtml(kind, key, tone, cc, name, meta) {
 
 function buildEgressDrawerOverviewHtml(model, en) {
 	model = model || {};
-	var items = [];
-	if (model.lucky) items.push(pmDrillItemHtml('ingress', 'proxy', 'proxy', '', en ? 'Lucky Proxy' : 'Lucky 反代', ':1443'));
+	var inboundItems = [], egressItems = [];
+	if (model.lucky) inboundItems.push(pmDrillItemHtml('ingress', 'proxy', 'proxy', '', en ? 'Lucky Proxy' : 'Lucky 反代', ':1443'));
 	if (model.wg && model.wg.available) {
 		var wgMeta = model.wg.running
 			? ((Number(model.wg.online_peers) || 0) + '/' + (Number(model.wg.peer_count) || 0) + (en ? ' peers' : ' 节点'))
 			: (en ? 'Stopped' : '已停止');
 		if (model.wg.listen_port) wgMeta += ' · :' + model.wg.listen_port;
-		items.push(pmDrillItemHtml('ingress', 'wg', 'wg', '', 'WireGuard', wgMeta));
+		inboundItems.push(pmDrillItemHtml('ingress', 'wg', 'wg', '', 'WireGuard', wgMeta));
 	}
 	(model.egress_regions || []).forEach(function(r) {
 		var cc = String(r.cc || 'UN').toUpperCase(), info = getCCInfo(cc);
 		var meta = (Number(r.node_count) || 0) + (en ? ' nodes · ' : ' 节点 · ') + (r.min_latency_ms != null ? (r.min_latency_ms + 'ms') : '--');
 		if ((Number(r.active_flows) || 0) > 0) meta += ' · ' + (Number(r.active_flows) || 0) + (en ? ' active' : ' 活跃');
-		items.push(pmDrillItemHtml('egress', cc, 'egress', cc, info.label, meta));
+		egressItems.push(pmDrillItemHtml('egress', cc, 'egress', cc, info.label, meta));
 	});
+	var egressSection = egressItems.length
+		? '<div class="zora-pm-drill-section" data-pm-section="egress"><div class="zora-pm-drill-subhead">' + (en ? 'Proxy Egress Regions' : '代理出口地区') + '</div><div class="zora-pm-drill-list">' + egressItems.join('') + '</div></div>'
+		: '';
+	var inboundSection = inboundItems.length
+		? '<div class="zora-pm-drill-section" data-pm-section="inbound"><div class="zora-pm-drill-subhead">' + (en ? 'Inbound / Home Access' : '入站 / 回家服务') + '</div><div class="zora-pm-drill-list">' + inboundItems.join('') + '</div></div>'
+		: '';
 	return '<div class="zora-pm-drawer-kpis">' +
 		pmKpi(en ? 'Active Flows' : '活跃连接', Number(model.active_proxy_flows) || 0) +
 		pmKpi(en ? 'Egress Regions' : '出口地区', (model.egress_regions || []).length) +
 		pmKpi(en ? 'Proxy Nodes' : '代理节点', (model.egress_nodes || []).length) + '</div>' +
-		(items.length ? '<div class="zora-pm-drill-list">' + items.join('') + '</div>' : '<div class="zora-muted-note">' + (en ? 'No proxy egress yet' : '暂无代理出口') + '</div>');
+		(egressSection + inboundSection || '<div class="zora-muted-note">' + (en ? 'No proxy egress yet' : '暂无代理出口') + '</div>');
 }
 
 function buildDirectDrawerOverviewHtml(model, en) {

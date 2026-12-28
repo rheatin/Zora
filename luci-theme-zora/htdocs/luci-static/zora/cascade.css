@@ -1916,7 +1916,8 @@ html[data-zora-mode="dark"] #view div[style]:not([id^="zora-"]):not([class*="zor
 .zora-toast-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .zora-toast.is-danger, .toast.is-danger { align-items: flex-start; border-radius: 16px; padding-top: 10px; padding-bottom: 10px; }
 .zora-toast.is-danger .zora-toast-dot, .toast.is-danger .toast-dot { margin-top: 6px; }
-.zora-toast.is-danger .zora-toast-msg, .toast.is-danger .toast-msg { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; white-space: normal; overflow: hidden; text-overflow: clip; overflow-wrap: anywhere; word-break: break-word; }
+.zora-toast.is-danger { cursor: pointer; }
+.zora-toast.is-danger .zora-toast-msg, .toast.is-danger .toast-msg { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; white-space: normal; overflow: hidden; text-overflow: ellipsis; overflow-wrap: anywhere; word-break: break-word; }
 .zora-toast-act { flex-shrink: 0; height: 24px; padding: 0 9px; border-radius: 999px; border: 0; background: var(--accent-soft); color: var(--accent); font-family: inherit; font-size: var(--fs-xs); font-weight: 600; cursor: pointer; transition: background-color 140ms var(--ease-out); }
 .zora-toast-act:hover { background: rgba(var(--accent-rgb), 0.22); }
 .zora-toast-x { flex-shrink: 0; width: 20px; height: 20px; border-radius: 50%; border: 0; background: transparent; color: var(--ink-muted); font-size: 14px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out); }
@@ -2658,6 +2659,9 @@ button.zora-pm-pill:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0
 .bento-w-4 .zora-pm-pill-val { font-size: 16px; }
 .zora-pm-pill-sub { font-size: var(--fs-xs); font-weight: 400; color: var(--ink-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* space #6: drawer drill-down list for Proxy Egress / Direct overview */
+.zora-pm-drill-section { display: flex; flex-direction: column; gap: 6px; }
+.zora-pm-drill-section + .zora-pm-drill-section { margin-top: 2px; padding-top: 10px; border-top: 1px dashed var(--hairline); }
+.zora-pm-drill-subhead { font-size: var(--fs-xs); font-weight: var(--fw-semibold); letter-spacing: 0.02em; color: var(--ink-muted); padding: 0 2px; }
 .zora-pm-drill-list { display: flex; flex-direction: column; gap: 5px; }
 .zora-pm-drill-item { display: flex; align-items: center; gap: 9px; width: 100%; padding: 9px 10px; border-radius: 11px; border: 1px solid var(--hairline); background: var(--surface-pure); color: var(--ink-primary); text-align: left; font: inherit; cursor: pointer; transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out); }
 .zora-pm-drill-item:hover, .zora-pm-drill-item:focus-visible { background: var(--surface-recessed-hover); border-color: var(--hairline-strong); outline: none; }
@@ -3052,11 +3056,14 @@ html[data-zora-mode="dark"] .client-card.is-offline .zora-ico-badge, html[data-d
 }
 .zora-lf-app { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; white-space: nowrap; }
 .zora-lf-app-lbl { font-size: var(--fs-xs); font-weight: 600; color: var(--accent); }
-.zora-lf-app-btn { margin: -2px -5px; padding: 2px 5px; border: 1px solid transparent; border-radius: 999px; background: transparent; color: inherit; font: inherit; line-height: 1.35; cursor: pointer; transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out); }
-.zora-lf-app-btn.is-unclassified .zora-lf-app-lbl { color: var(--ink-muted); font-weight: 500; }
+.zora-lf-app-btn { display: inline-flex; align-items: center; gap: 3px; margin: -2px -5px; padding: 2px 5px; border: 1px solid transparent; border-radius: 999px; background: transparent; color: inherit; font: inherit; line-height: 1.35; cursor: pointer; transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), box-shadow 140ms var(--ease-out); }
+.zora-lf-app-btn.is-unclassified { margin-left: -3px; padding: 2px 7px; border-style: dashed; border-color: var(--hairline-strong, var(--hairline)); background: var(--surface-recessed); }
+.zora-lf-app-btn.is-unclassified .zora-lf-app-lbl { color: var(--ink-secondary); font-weight: var(--fw-semibold); }
+.zora-lf-app-cue { font-size: 9px; line-height: 1; opacity: 0.55; color: var(--ink-muted); flex-shrink: 0; transition: opacity 140ms var(--ease-out), color 140ms var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {
-	.zora-lf-app-btn:hover { background: var(--surface-recessed-hover); border-color: var(--hairline); }
+	.zora-lf-app-btn:hover { background: var(--surface-recessed-hover); border-color: color-mix(in srgb, var(--accent) 40%, var(--hairline)); box-shadow: 0 0 0 2px var(--accent-soft); }
 	.zora-lf-app-btn:hover .zora-lf-app-lbl { color: var(--accent); }
+	.zora-lf-app-btn:hover .zora-lf-app-cue { opacity: 1; color: var(--accent); }
 }
 .zora-lf-app-btn:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.72); outline-offset: 2px; }
 /* Inspector Header Device Icon Button & Liquid Glass Icon Picker Popover */
@@ -3813,4 +3820,32 @@ html[data-zora-mode="dark"][data-zora-wallpaper="bing"] .zora-login-aurora, html
 	.zora-log-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 	.zora-log-copy { max-width: 220px; }
 	.zora-log-answers { max-width: 180px; }
+}
+
+
+/* === Batch 1 UX acceptance fixes === */
+/* #1: mobile/coarse pointer icon tap targets: 36x36 with visible recessed boundary + >=6px row gap */
+@media (hover: none), (pointer: coarse) {
+	.btn-ghost.is-ico, .btn-ghost.is-ico.zora-act-ico, .zora-act-ico {
+		width: 36px; height: 36px; min-width: 36px; min-height: 36px; flex: 0 0 36px;
+		border-radius: 10px; background: var(--surface-recessed); border-color: var(--hairline);
+	}
+	.btn-ghost.is-ico svg, .btn-ghost.is-ico.zora-act-ico svg, .zora-act-ico svg { width: 16px; height: 16px; }
+	.zora-lf-acts { gap: 6px !important; }
+	.zora-lf-line2 { gap: 6px !important; }
+	.zora-lf-acts, .zora-dr-row, .zora-audit-row, .zora-ir-pend-acts { gap: 6px; }
+}
+@media (max-width: 760px) {
+	.btn-ghost.is-ico, .btn-ghost.is-ico.zora-act-ico, .zora-act-ico {
+		width: 36px; height: 36px; min-width: 36px; min-height: 36px; flex: 0 0 36px;
+		border-radius: 10px; background: var(--surface-recessed); border-color: var(--hairline);
+	}
+	.btn-ghost.is-ico svg, .btn-ghost.is-ico.zora-act-ico svg, .zora-act-ico svg { width: 16px; height: 16px; }
+	.zora-lf-acts { gap: 6px !important; }
+	.zora-lf-line2 { gap: 6px !important; }
+	.zora-lf-acts, .zora-dr-row, .zora-audit-row, .zora-ir-pend-acts { gap: 6px; }
+	/* #9: narrow phones get 2x2 gateway action grid so labels never collapse into ellipsis */
+}
+@media (max-width: 480px) {
+	.orb-quick-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

@@ -1949,10 +1949,10 @@ check('P6.13 Full error visibility: AutoDirect banner, Feeds inline error, wrapp
 	// Feeds: inline full error string with safe escape and muted danger styling.
 	assert.ok(settingsSrc.includes('zora-feed-error') && settingsSrc.includes('esc(String(f.last_error))'), 'Feeds must render full escaped inline error');
 	assert.ok(/\.zora-feed-error\s*\{[^}]*color:\s*var\(--danger\)[^}]*overflow-wrap:\s*anywhere/.test(css), 'Feeds error must use muted danger token and wrap');
-	// Toast: danger tone gets class, message wraps up to 3 lines instead of ellipsis clipping.
+	// Toast: danger tone gets class, message wraps up to 3 lines with ellipsis + click-to-copy.
 	assert.ok(menuSrc.includes("tone === 'danger' ? ' is-danger' : ''"), 'showToast must apply is-danger class for danger tone');
 	assert.ok(/\.zora-toast\.is-danger \.zora-toast-msg[\s\S]*?-webkit-line-clamp:\s*3/.test(css), 'danger toast message must wrap up to 3 lines');
-	assert.ok(/\.zora-toast\.is-danger \.zora-toast-msg[^{]*\{[^}]*text-overflow:\s*clip/.test(css), 'danger toast must disable single-line ellipsis clipping');
+	assert.ok(/\.zora-toast\.is-danger \.zora-toast-msg[^{]*\{[^}]*text-overflow:\s*ellipsis/.test(css), 'danger toast keeps 3-line clamp with ellipsis affordance');
 });
 
 check('P6.14 Curfew UI polish: fixed-height schedule button, locked popover edge, distinct perm/release buttons', () => {
@@ -2160,6 +2160,67 @@ check('P6.20 Topology drawer back button: overview parent tracking, fallback inf
 	assert.ok(/\.zora-pmd-back\[hidden\]\s*\{[^}]*display:\s*none\s*!important/.test(css), 'back hidden CSS missing');
 	assert.ok(/\.zora-pmd-back:hover\s*\{[^}]*var\(--accent-soft\)/.test(css) && /\.zora-pmd-back:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\)/.test(css), 'back hover/focus styles missing');
 	assert.ok(/html\[data-zora-mode="dark"\]\s+\.zora-pmd-back/.test(css), 'back dark theme override missing');
+});
+
+check('P6.21 Batch 1 UX acceptance: mobile icon targets, confirms, Topology sections, app badge, 480px Gateway grid, copyable danger toast', () => {
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const proxySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
+	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+
+	// #1 Mobile/coarse icon tap targets + visible boundaries + >=6px row gap.
+	const touchRe = /@media \(hover: none\), \(pointer: coarse\)\s*\{[\s\S]*?\.zora-act-ico\s*\{[^}]*width:\s*36px[^}]*height:\s*36px[^}]*min-width:\s*36px[^}]*min-height:\s*36px[^}]*background:\s*var\(--surface-recessed\)[^}]*border-color:\s*var\(--hairline\)/;
+	const mobRe = /@media \(max-width: 760px\)\s*\{[\s\S]*?\.zora-act-ico\s*\{[^}]*width:\s*36px[^}]*height:\s*36px[^}]*min-width:\s*36px[^}]*min-height:\s*36px[^}]*background:\s*var\(--surface-recessed\)[^}]*border-color:\s*var\(--hairline\)/;
+	assert.ok(touchRe.test(css), 'coarse-pointer icon buttons must be >=36x36 with recessed bg + hairline border');
+	assert.ok(mobRe.test(css), 'narrow-mobile icon buttons must be >=36x36 with recessed bg + hairline border');
+	assert.ok(/\.zora-lf-acts\s*\{\s*gap:\s*6px\s*!important/.test(css) && /\.zora-lf-line2\s*\{\s*gap:\s*6px\s*!important/.test(css), 'icon action row gap must be >=6px on touch/mobile');
+	assert.ok(widgetsSrc.includes('class="zora-lf-acts" style="flex-shrink:0;"') && !widgetsSrc.includes('class="zora-lf-acts" style="gap:2px'), 'Flows icon row must not force 2px inline gap');
+
+	// #1/#2 Lightweight confirm guards (Zora confirm helper if present, else window.confirm).
+	assert.ok(widgetsSrc.includes('function confirmDestructive(opts)') && widgetsSrc.includes('window.ZoraShell.confirm') && widgetsSrc.includes('window.confirm'), 'confirm helper must use ZoraShell.confirm with window.confirm fallback');
+	assert.ok((widgetsSrc.match(/confirmDestructive\(\{/g) || []).length >= 3, 'Block IP, Port Delete and Curfew Forever must each use confirm guard');
+	assert.ok(widgetsSrc.includes("L('确认封禁目标 IP', 'Confirm IP Block')") && widgetsSrc.includes('Block destination IP ') && widgetsSrc.includes("L('封禁 IP', 'Block IP')"), 'Flows Block IP confirm copy missing');
+	assert.ok(widgetsSrc.includes("L('确认删除端口规则', 'Confirm Delete Port Rule')") && widgetsSrc.includes("L('删除规则', 'Delete Rule')"), 'Groups port-rule delete confirm copy missing');
+	assert.ok(widgetsSrc.includes("L('确认永久断网', 'Confirm Permanent Block')") && widgetsSrc.includes('需要手动解除才会恢复') && widgetsSrc.includes('You must release manually to restore') && widgetsSrc.includes("if (String(minsStr) === '0')"), 'Curfew Forever confirm copy/guard missing');
+	assert.ok(widgetsSrc.includes('runCurfew') && widgetsSrc.includes('if (ok) runCurfew();'), 'Curfew must only invoke callCurfew after confirmation');
+
+	// #6 Topology Proxy Egress overview must separate outbound regions from inbound/home access.
+	const pmod = createLuciSandbox().load('zora.proxy_map', ['buildEgressDrawerOverviewHtml']);
+	const buildE = pmod.locals.buildEgressDrawerOverviewHtml;
+	const sample = {
+		lucky: true, active_proxy_flows: 3,
+		wg: { available: true, running: true, online_peers: 1, peer_count: 2, listen_port: 51820 },
+		egress_nodes: [{ cc: 'JP' }, { cc: 'HK' }],
+		egress_regions: [{ cc: 'HK', node_count: 2, active_flows: 3, min_latency_ms: 42 }, { cc: 'JP', node_count: 1, active_flows: 1, min_latency_ms: 60 }]
+	};
+	const zhOverview = buildE(sample, false), enOverview = buildE(sample, true);
+	assert.ok(zhOverview.includes('data-pm-section="egress"') && zhOverview.includes('代理出口地区'), 'zh egress section heading missing');
+	assert.ok(zhOverview.includes('data-pm-section="inbound"') && zhOverview.includes('入站 / 回家服务'), 'zh inbound section heading missing');
+	assert.ok(enOverview.includes('Proxy Egress Regions') && enOverview.includes('Inbound / Home Access'), 'en inbound/outbound headings missing');
+	const egStart = zhOverview.indexOf('data-pm-section="egress"'), inStart = zhOverview.indexOf('data-pm-section="inbound"');
+	assert.ok(egStart >= 0 && inStart > egStart, 'outbound egress section must render before inbound/home section');
+	const egressChunk = zhOverview.slice(egStart, inStart), inboundChunk = zhOverview.slice(inStart);
+	assert.ok(egressChunk.includes('HK') && egressChunk.includes('JP') && !egressChunk.includes('Lucky 反代') && !egressChunk.includes('WireGuard'), 'outbound section must contain only egress regions');
+	assert.ok(inboundChunk.includes('Lucky 反代') && inboundChunk.includes('WireGuard'), 'inbound section must contain Lucky/WireGuard services');
+	assert.ok(proxySrc.includes("data-pm-section=\"egress\"") && proxySrc.includes("data-pm-section=\"inbound\""), 'separate section markers missing');
+	assert.ok(/\.zora-pm-drill-section\s*\{/.test(css) && /\.zora-pm-drill-subhead\s*\{/.test(css), 'Topology drill section/subhead CSS missing');
+
+	// #8 Flows app badge clickable affordance.
+	assert.ok(widgetsSrc.includes('zora-lf-app-cue') && widgetsSrc.includes('▾'), 'Flows app button needs subtle caret cue');
+	assert.ok(/\.zora-lf-app-btn\.is-unclassified\s*\{[^}]*border-style:\s*dashed[^}]*background:\s*var\(--surface-recessed\)/.test(css), 'unclassified app badge needs dashed hairline + recessed affordance');
+	assert.ok(/\.zora-lf-app-btn:hover\s*\{[^}]*box-shadow:\s*0 0 0 2px var\(--accent-soft\)/.test(css), 'app badge hover needs crisp focus ring');
+	assert.ok(/\.zora-lf-app-cue\s*\{[^}]*opacity:/.test(css), 'app badge cue styling missing');
+
+	// #9 Gateway 4 actions collapse to 2x2 on narrow phones while desktop stays 4 columns.
+	assert.ok(/@media \(max-width: 480px\)\s*\{[\s\S]*?\.orb-quick-row\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(css), '<=480px Gateway action grid must be 2 columns');
+	assert.ok(/\.orb-quick-row\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/.test(css), 'desktop Gateway action grid must stay 4 equal columns');
+
+	// #11 Danger toast ellipsis + click copies full error text.
+	assert.ok(/\.zora-toast\.is-danger \.zora-toast-msg[^{]*\{[^}]*text-overflow:\s*ellipsis[^}]*overflow-wrap:\s*anywhere/.test(css), 'danger toast must use ellipsis with 3-line clamp wrapping');
+	assert.ok(/\.zora-toast\.is-danger\s*\{[^}]*cursor:\s*pointer/.test(css), 'danger toast must signal click-to-copy cursor');
+	assert.ok(menuSrc.includes('fullMsg') && menuSrc.includes("el.classList.add('is-copyable')") && menuSrc.includes('Click to copy full error') && menuSrc.includes('点击复制完整错误信息'), 'danger toast copy tooltip/class missing');
+	assert.ok(menuSrc.includes('dom.copyText(fullMsg') && menuSrc.includes("self.showToast(isEn() ? 'Full error copied' : '已复制完整错误信息', 'ok')"), 'danger toast click must copy full error and confirm with ok toast');
+	assert.ok(!/\.zora-toast\.is-danger \.zora-toast-msg[^{]*\{[^}]*text-overflow:\s*clip/.test(css), 'old clip rule must be gone');
 });
 
 // ============================================================================
