@@ -2274,7 +2274,11 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(widgetsSrc.includes("data-wp-grp=\"' + (s.group === 'cn' ? 'direct' : 'proxy')") && widgetsSrc.includes('_syncWpModeSiteDim') && widgetsSrc.includes('is-mode-proxy') && widgetsSrc.includes('is-mode-direct'), 'Latency site card data-wp-grp/dimming sync missing');
 	// Real-Time header symmetry: no span select, segmented range row + calendar presets.
 	assert.ok(!liveSrc.includes('zora-lc-span-sel'), 'Real-Time span <select> must be removed');
-	assert.ok(liveSrc.includes("E('div', { 'class': 'card-head-right' }, [pauseBtn, scaleBtn, modeSeg])"), 'Real-Time header must order pause/scale/mode controls');
+	assert.ok(liveSrc.includes("E('div', { 'class': 'card-head-right' }, [modeSeg, scaleBtn, pauseBtn])"), 'Real-Time header must order mode/scale/pause controls');
+	assert.ok(widgetsSrc.includes("wpModeSeg, wpSplitBtn, wpProbeBtn, wpPauseBtn"), 'Latency header must order mode/split/probe/pause controls');
+	assert.ok(widgetsSrc.includes("id: 'zora-wp-pause-btn'") && widgetsSrc.includes('_wpPaused: false') && widgetsSrc.includes("if (this._wpPaused && !this._wpForceRender)") && widgetsSrc.includes('this._wpLiveDirty = true;') && widgetsSrc.includes('self._wpLiveDirty = false; self.updateWanPulse();'), 'Latency pause button/state/_wpPaused guard missing');
+	assert.ok(/syncFreezeBtn\(ov\.byId\('zora-wp-pause-btn'\), this\._wpPaused, '_wpPauseSig'\)/.test(widgetsSrc), 'Latency pause button must reuse syncFreezeBtn states');
+	assert.ok(/svg_pause|SVG_PAUSE/.test(widgetsSrc) && /SVG_PAUSE_ICON/.test(liveSrc), 'pause/play SVG assets missing');
 	assert.ok(liveSrc.includes('zora-lc-chart-head') && liveSrc.includes('zora-wp-ranges zora-lc-ranges') && liveSrc.includes('data-lc-range="') && liveSrc.includes("['3m', '1h', '24h', '7d'].map") && liveSrc.includes('SVG_CALENDAR'), 'Real-Time segmented range toggle + calendar icon missing');
 	assert.ok(liveSrc.includes("if (act === 'cal') self._openCustomCalPopover(btn);") && liveSrc.includes('else self._setSpan(act);'), 'Real-Time range button handlers missing');
 	assert.ok(liveSrc.includes('zora-lc-cal-presets') && liveSrc.includes("'30d'") && liveSrc.includes("'90d'") && liveSrc.includes("'180d'") && liveSrc.includes("'all'") && liveSrc.includes("zh: '半年'") && liveSrc.includes("zh: '全部'"), 'Real-Time calendar popover quick presets missing');
@@ -2335,6 +2339,7 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(/html\[data-zora-mode="dark"\]\s+\.zora-zb-badge[^{]*\{[^}]*color:\s*var\(--accent-bright/.test(css) && /html\[data-zora-mode="dark"\]\s+\.zora-chart-zoombar[^{]*\{/.test(css), 'shared zoombar/badge need dark-mode contrast overrides');
 	assert.ok(!/\.zora-lc-zoombar\s*\{/.test(css) && !/\.zora-wp-zoombar\s*\{/.test(css) && !/\.zora-wp-zb-/.test(css), 'duplicate divergent chart zoombar CSS must be removed');
 	assert.ok(/\.zora-ts-inspect-btn:hover\s*\{[^}]*box-shadow:/.test(css), 'Inspect icon button needs smooth hover glow');
+	assert.ok(/\.zora-lc-xaxis \.is-now\s*\{[^}]*color:\s*var\(--ink-muted\)[^}]*font-weight:\s*400/.test(css), 'Real-Time Now axis label must be muted regular matching Latency');
 	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-ts-inspect-btn\s*\{/.test(css), 'Inspect moment button needs dark theme tint');
 	// Fixed single-line Real-Time detail bar: zero hover height shift, pinned badge/button, ellipsis text.
 	assert.ok(/\.zora-lc-detail\s*\{[^}]*height:\s*28px/.test(css) && /\.zora-lc-detail\s*\{[^}]*min-height:\s*28px/.test(css) && /\.zora-lc-detail\s*\{[^}]*max-height:\s*28px/.test(css) && /\.zora-lc-detail\s*\{[^}]*flex-wrap:\s*nowrap/.test(css) && /\.zora-lc-detail\s*\{[^}]*overflow:\s*hidden/.test(css) && /\.zora-lc-detail\s*\{[^}]*white-space:\s*nowrap/.test(css), 'Real-Time detail bar must be fixed 28px single-line height with nowrap/hidden overflow');

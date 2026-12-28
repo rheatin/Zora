@@ -2625,7 +2625,7 @@ html[data-zora-mode="dark"] .luminous-fill, html[data-darkmode="true"] .luminous
 .zora-lc-edge-dot.is-dn { color: var(--proxy-down); }
 .zora-lc-edge-dot.is-up { color: var(--dir-up); }
 .zora-lc-xaxis { display: flex; align-items: center; justify-content: space-between; font-size: var(--fs-xs); line-height: 1.2; color: var(--ink-muted); padding: 0 2px; flex-shrink: 0; user-select: none; }
-.zora-lc-xaxis .is-now { color: var(--ink-primary); font-weight: 600; }
+.zora-lc-xaxis .is-now { color: var(--ink-muted); font-weight: 400; }
 .zora-lc-scrubber { position: relative; margin-top: 0; display: flex; flex-direction: column; gap: 2px; flex-shrink: 0; user-select: none; touch-action: none; cursor: crosshair; }
 .zora-lc-scrub-sel { position: absolute; top: 0; bottom: 0; background: rgba(var(--accent-rgb), 0.24); border-left: 1.5px solid var(--accent); border-right: 1.5px solid var(--accent); border-radius: 3px; pointer-events: none; }
 .zora-lc-scrub-sel.is-live { background: rgba(22, 163, 74, 0.16); border-left-color: var(--ok); border-right-color: var(--ok); }

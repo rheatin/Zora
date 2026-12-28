@@ -192,8 +192,8 @@ function mkSvg(sz, attrs, body) { return '<svg width="' + sz + '" height="' + sz
 var S_STROKE = 'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
 var SVG_ARROW_RIGHT = mkSvg(11, S_STROKE, '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>');
 var SVG_GEAR = mkSvg(13, S_STROKE, '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.78 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>');
-var SVG_PAUSE = mkSvg(10, 'fill="currentColor"', '<rect x="5" y="4" width="5" height="16" rx="1.2"/><rect x="14" y="4" width="5" height="16" rx="1.2"/>');
-var SVG_PLAY = mkSvg(10, 'fill="currentColor"', '<polygon points="6 4 20 12 6 20 6 4"/>');
+var SVG_PAUSE = mkSvg(13, 'fill="currentColor"', '<rect x="5" y="4" width="5" height="16" rx="1.2"/><rect x="14" y="4" width="5" height="16" rx="1.2"/>');
+var SVG_PLAY = mkSvg(13, 'fill="currentColor"', '<polygon points="6 4 20 12 6 20 6 4"/>');
 var SVG_PROBE = mkSvg(13, S_STROKE, '<path d="M9 3h6"/><path d="M10 3v6.5L4.5 18.6A2 2 0 0 0 6.2 21h11.6a2 2 0 0 0 1.7-2.4L14 9.5V3"/><path d="M7.5 15h9"/>');
 var SVG_SPINNER = mkSvg(13, 'fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"', '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>');
 var SVG_INACTIVE = mkSvg(26, 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"', '<circle cx="12" cy="12" r="9"/><line x1="8.5" y1="8.5" x2="15.5" y2="15.5"/>');
@@ -757,7 +757,7 @@ return baseclass.extend({
 			_adDryOpen: false, _adDryPending: false, _adDryDismissed: false, _adDryTimers: [],
 			groupDrawerEl: null, classifyModalEl: null, splitDrawerEl: null, _classifyKeepInspector: false,
 			_wpSites: {}, _wpSiteHist: {}, _wpSiteTimer: null, _wpSiteIntervalMs: 0, _wpProbeInFlight: false, _wpProbeAutoDone: false, _wpSplitState: null, _wpSplitSeq: 0, _wpAsnCache: {},
-			_wpSpan: '15m', _wpZoom: null, _wpMode: 'all', _wpSeries: null, _wpSeriesLoading: false, _wpSeriesError: '',
+			_wpSpan: '15m', _wpZoom: null, _wpMode: 'all', _wpPaused: false, _wpForceRender: false, _wpSeries: null, _wpSeriesLoading: false, _wpSeriesError: '',
 			_wpScrubSeries: null, _wpScrubTs: 0, _wpScrubLoading: false, _wpScrubFailTs: 0,
 			_wpBrushing: false, _wpBrushCleanup: null, _wpScrubCleanup: null, _wpWheelTimer: null,
 			_wpReqSeq: 0, _wpCalCleanup: null, _wpLiveDirty: false,
@@ -871,8 +871,16 @@ return baseclass.extend({
 					click: function() { self._setWpMode(o.k); }
 				}, en ? o.en : o.zh);
 			}));
+			var wpPauseBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill is-live', id: 'zora-wp-pause-btn', click: function() {
+				var isEn = zi18n.isEn();
+				self._wpPaused = !self._wpPaused;
+				if (!self._wpPaused) { self._wpLiveDirty = false; self.updateWanPulse(); }
+				else syncFreezeBtn(wpPauseBtn, true, '_wpPauseSig');
+				toast(self._wpPaused ? (isEn ? 'Latency refresh paused' : '延迟监控已暂停') : (isEn ? 'Latency refresh resumed' : '延迟监控已恢复'));
+			} });
+			syncFreezeBtn(wpPauseBtn, self._wpPaused, '_wpPauseSig');
 			var wpShell = shell(meta.title || zi18n.t('card.wan_pulse.title'), [E('span', { 'class': 'zora-wp-grade is-ok', id: 'zora-wp-grade', hidden: 'hidden' }, '')], [
-				wpSplitBtn, wpProbeBtn, wpModeSeg
+				wpModeSeg, wpSplitBtn, wpProbeBtn, wpPauseBtn
 			], 'zora-wp-body');
 			var wpBody = wpShell.querySelector('#zora-wp-body');
 			if (wpBody) {
@@ -1806,9 +1814,15 @@ return baseclass.extend({
 			probeBtn.title = probeTip; probeBtn.setAttribute('aria-label', probeTip);
 		}
 		this._syncWpModesUi();
+		syncFreezeBtn(ov.byId('zora-wp-pause-btn'), this._wpPaused, '_wpPauseSig');
 		if (!d) { safeHtmlPatch(box, '_wpSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))); }); return; }
 
 		this._wpLastDoc = d;
+		if (this._wpPaused && !this._wpForceRender) {
+			this._wpLiveDirty = true;
+			return;
+		}
+		this._wpForceRender = false;
 		var gradeEl = ov.byId('zora-wp-grade'), latest = d.latest || {}, samples = Array.isArray(d.samples) ? d.samples : [];
 		if (!latest.ts && samples.length) latest = samples[samples.length - 1] || {};
 

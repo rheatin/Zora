@@ -50,8 +50,8 @@ function fmtRateCompact(bytesPerSec) {
 }
 
 function mkSvg(sz, attrs, body) { return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 24 24" ' + attrs + ' aria-hidden="true">' + body + '</svg>'; }
-var SVG_PAUSE_ICON = mkSvg(10, 'fill="currentColor"', '<rect x="5" y="4" width="5" height="16" rx="1.2"/><rect x="14" y="4" width="5" height="16" rx="1.2"/>');
-var SVG_PLAY_ICON = mkSvg(10, 'fill="currentColor"', '<polygon points="6 4 20 12 6 20 6 4"/>');
+var SVG_PAUSE_ICON = mkSvg(13, 'fill="currentColor"', '<rect x="5" y="4" width="5" height="16" rx="1.2"/><rect x="14" y="4" width="5" height="16" rx="1.2"/>');
+var SVG_PLAY_ICON = mkSvg(13, 'fill="currentColor"', '<polygon points="6 4 20 12 6 20 6 4"/>');
 var SVG_SCALE_SYM = mkSvg(13, 'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"', '<line x1="3" y1="12" x2="21" y2="12"/><polyline points="8 7 12 3 16 7"/><line x1="12" y1="3" x2="12" y2="9"/><polyline points="8 17 12 21 16 17"/><line x1="12" y1="21" x2="12" y2="15"/>');
 var SVG_SCALE_SPLIT = mkSvg(13, 'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"', '<line x1="3" y1="12" x2="21" y2="12" stroke-dasharray="2 2"/><polyline points="5 6 8 3 11 6"/><line x1="8" y1="3" x2="8" y2="10"/><polyline points="13 18 16 21 19 18"/><line x1="16" y1="21" x2="16" y2="14"/>');
 var ZB_ATTRS = 'fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="display:block;"';
@@ -638,7 +638,7 @@ return baseclass.extend({
 		return E('div', { 'class': 'bento-inner' }, [
 			E('div', { 'class': 'card-head' }, [
 				E('div', { 'class': 'card-head-left' }, [E('h2', { 'class': 'card-title' }, meta.title || zi18n.t('card.live_chart.title'))]),
-				E('div', { 'class': 'card-head-right' }, [pauseBtn, scaleBtn, modeSeg])
+				E('div', { 'class': 'card-head-right' }, [modeSeg, scaleBtn, pauseBtn])
 			]),
 			E('div', { 'class': 'bento-body', id: 'zora-live-chart-body' }, [customBar])
 		]);
