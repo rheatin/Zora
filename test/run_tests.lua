@@ -777,7 +777,7 @@ end)
 
 -- ---------- 8. zora.version & zora.system (semver + current_version + hot update guards) ----------
 with_tmpdir(function(dir)
-	check("zora.version returns 4.0.0", verm == "4.0.0")
+	check("zora.version returns 4.0.1", verm == "4.0.1")
 	check("compare_semver equal without/with v",
 		sysm.compare_semver("3.1.0", "3.1.0") == 0 and sysm.compare_semver("v3.1.0", "3.1.0") == 0 and sysm.compare_semver("3.1.0", "v3.1.0") == 0)
 	check("compare_semver less/greater across minor/patch/multi-digit",
@@ -787,14 +787,14 @@ with_tmpdir(function(dir)
 	local ver_f, st_f, chk_f = dir .. "/version", dir .. "/update-status.json", dir .. "/update-check.json"
 	local base_sdeps = { read_all = read_all, load_json_map = jsonm.load, save_json_map = jsonm.save }
 	sysm.setup({ version_file = ver_f, update_status_file = st_f, update_check_cache = chk_f, deps = base_sdeps })
-	check("current_version falls back to zora.version when version file missing", sysm.current_version() == "4.0.0")
+	check("current_version falls back to zora.version when version file missing", sysm.current_version() == "4.0.1")
 	write_all(ver_f, "  3.2.1 \n")
 	check("current_version reads and trims version file", sysm.current_version() == "3.2.1")
 	write_all(ver_f, "   \n")
-	check("current_version falls back to 4.0.0 when version file is blank", sysm.current_version() == "4.0.0")
+	check("current_version falls back to 4.0.1 when version file is blank", sysm.current_version() == "4.0.1")
 	local ust = sysm.updatestatus()
 	check("updatestatus returns idle + current when status file absent",
-		ust and ust.success == true and ust.state == "idle" and ust.current == "4.0.0")
+		ust and ust.success == true and ust.state == "idle" and ust.current == "4.0.1")
 	check("updateapply rejects shell injection version tags",
 		sysm.updateapply("3.2.0; rm -rf /").success == false and sysm.updateapply("$(id)").success == false)
 
@@ -815,7 +815,7 @@ with_tmpdir(function(dir)
 	local u1, u2, u3, u4
 	with_exec(function() return 0 end, function()
 		m_red = "302 https://github.com/rheatin/zora/releases/tag/v9.9.9\n"; u1 = sysm.updatecheck(true)
-		m_red = "302 https://github.com/rheatin/zora/releases/tag/v4.0.0\n"; u2 = sysm.updatecheck(true)
+		m_red = "302 https://github.com/rheatin/zora/releases/tag/v4.0.1\n"; u2 = sysm.updatecheck(true)
 		m_red = "302 https://github.com/rheatin/zora/releases\n"; u3 = sysm.updatecheck(true)
 		m_red = "000 \n"; u4 = sysm.updatecheck(true)
 	end)
@@ -824,7 +824,7 @@ with_tmpdir(function(dir)
 		and u1.html_url == "https://github.com/rheatin/zora/releases/tag/v9.9.9"
 		and u1.tarball_url == "https://github.com/rheatin/zora/releases/download/v9.9.9/zora-9.9.9.tar.gz"
 		and u1.sha_url == "https://github.com/rheatin/zora/releases/download/v9.9.9/zora-9.9.9.tar.gz.sha256")
-	check("updatecheck 403 redirect same version reports up_to_date", u2 and u2.status == "up_to_date" and u2.has_update == false and u2.latest == "4.0.0")
+	check("updatecheck 403 redirect same version reports up_to_date", u2 and u2.status == "up_to_date" and u2.has_update == false and u2.latest == "4.0.1")
 	check("updatecheck 403 redirect to /releases reports no_release", u3 and u3.status == "no_release" and u3.has_update == false)
 	check("updatecheck 403 with unreachable redirect reports offline HTTP 403", u4 and u4.status == "offline" and u4.error == "HTTP 403")
 
@@ -1166,7 +1166,7 @@ with_tmpdir(function(dir)
 		local ok_rej = IDX_t.is_learnable_app_ip(nil) == false
 		for _, ip in ipairs({ "", "2001:db8::1", "1.2.3.256", "0.0.0.0", "127.0.0.1", "10.0.0.1", "192.168.1.50",
 			"172.16.0.1", "172.31.255.254", "169.254.1.1", "100.64.0.1", "100.127.255.1", "198.18.0.1", "198.19.255.1",
-			"224.0.0.1", "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "223.5.5.5",
+			"224.0.1.1", "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "223.5.5.5",
 			"223.6.6.6", "119.29.29.29", "114.114.114.114", "180.76.76.76" }) do
 			if IDX_t.is_learnable_app_ip(ip) ~= false then ok_rej = false end
 		end
