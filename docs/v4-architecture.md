@@ -2,6 +2,7 @@
 
 > **Branch**: `v4/rust-ebpf-core` (active v4.0 development) · **`main`** remains the stable `v3.10.x` production branch (`625c765`).
 > **Target platform**: OpenWrt 25.12.6+ · Linux kernel `6.12.112` (CO-RE BTF + TCX) · `x86_64` / `aarch64` · 2 GB RAM budget.
+> **Milestone Status**: **M2 COMPLETE** — **`64/162` RPCs** (`18` M1 + `46` M2 = **100%** of all read-only RPCs) are live on both `zora-ubus` (`zora.v4`) and `:9530` External Panel API under `readonly` scope. The `88` M3 write RPCs remain gated `403`/unimplemented; the `10` internal RPCs remain permanently blocked `403` on `:9530`.
 
 ---
 
@@ -18,8 +19,8 @@ Zora v4.0 replaces the v3 multi-process Lua 5.1 / shell stack (`rpcd/zora.core` 
    - **Reconcile from scratch**: derived artifacts (`nftables` sets, DSCP maps, `honk` bypass includes) are always recomputed declaratively rather than appended.
    - **Flash wear protection**: persistent config remains in `/etc/zora/*.json` (wire- and file-compatible with v3.10.x); high-frequency telemetry samples live exclusively in memory and `/tmp/zora-*` (tmpfs).
 3. **Zero-Downtime Shadow Rollout (M1 -> M2 -> M3)**:
-   - In **M1 & M2**, `zorad` registers on ubus as **`zora.v4`** alongside production `zora.core` (read-only), enabling side-by-side parity verification without touching LuCI or firewall tables.
-   - In **M3**, once all 88 write/kernel RPCs pass parity tests, `zorad` cuts over to **`zora.core`** and retires `zora-watch` / `zora-dnslearn` / `rpcd/zora.core`.
+   - In **M1 & M2 (COMPLETE — `64/162` read-only RPCs live)**, `zorad` registers on ubus as **`zora.v4`** alongside production `zora.core` (strictly read-only), enabling side-by-side parity verification across 100% of read-only RPCs without touching LuCI, `/etc/zora/*`, or firewall tables.
+   - In **M3 (upcoming)**, once all 88 write/kernel RPCs pass parity tests, `zorad` cuts over to **`zora.core`** and retires `zora-watch` / `zora-dnslearn` / `rpcd/zora.core`.
 
 ---
 
@@ -104,8 +105,8 @@ Built with `axum 0.8` and `tokio`, listening on loopback **`127.0.0.1:9530`** by
 3. **Constant-Time Verification**:
    - Incoming bearer tokens are SHA-256 hashed and compared against stored 32-byte digests using **`subtle::ConstantTimeEq`** to eliminate timing side-channels.
 4. **Scope-Based RBAC (`readonly` vs `admin`)**:
-   - `readonly`: permitted to call `GET /api/v1/schema`, all M1/M2 read-only RPCs, and subscribe to read-only WS telemetry channels.
-   - `admin`: permitted to call all externally exposed read and write (M3) RPCs.
+   - `readonly`: permitted to call `GET /api/v1/schema`, all 64 M1+M2 read-only RPCs (100% read-only coverage), and subscribe to read-only WS telemetry channels.
+   - `admin`: permitted to call all externally exposed read and write (M3) RPCs (the 88 M3 write RPCs remain gated `403`/unimplemented until M3 cutover).
 5. **WebSocket Authentication (Zero Query-String Secrets)**:
    - **Query-string `?token=...` is strictly banned**: any upgrade request carrying `token` or `access_token` in the URL query string is rejected immediately (`400 Bad Request`) so bearer credentials never enter Lucky access logs, proxy caches, or browser `Referer` headers.
    - **First-Frame Auth**: after upgrade, the client has a **3-second deadline** to send `{"type":"auth","token":"zora_tok_..."}` (or `{"type":"auth","ticket":"..."}` using a 30s single-use ticket from `POST /api/v1/ws-ticket`). Missing, invalid, or expired auth closes the socket immediately with WebSocket close code **`4001`**.
@@ -115,7 +116,7 @@ Built with `axum 0.8` and `tokio`, listening on loopback **`127.0.0.1:9530`** by
 7. **Auth-Failure Rate Limiter**:
    - Per-client-IP sliding window capped at **10 authentication failures per minute** (`429 Too Many Requests` on HTTP; immediate close on WS). `X-Forwarded-For` / `X-Real-IP` is honored **only** when the direct peer address matches `/etc/zora/trusted_proxies.json`.
 8. **10 Internal RPCs Never Exposed Externally**:
-   - The 10 scheduler/daemon-internal RPCs (`ensure_dnsmasq`, `exportfile`, `feedrefreshdue`, `honkpoll`, `logevent`, `ouienrich`, `probe`, `qosrefresh`, `tick`, `wanpulsesample`) are **never routed** on `:9530` — requests return `404`/`403` even with an `admin` token.
+   - The 10 scheduler/daemon-internal RPCs (`ensure_dnsmasq`, `exportfile`, `feedrefreshdue`, `honkpoll`, `logevent`, `ouienrich`, `probe`, `qosrefresh`, `tick`, `wanpulsesample`) are **never routed** on `:9530` — requests are permanently blocked with `403` even with an `admin` token.
 9. **Relaxed Parameter Compatibility Layer**:
    - Legacy v3 callers (LuCI JS / `ubus call`) often serialize booleans and integers as strings (`"1"`, `"0"`, `"true"`, `"30"`) and escape Lua keywords (`on_`, `type_`).
    - The shared dispatcher's serde deserializer accepts both native JSON types (`true`, `30`) and v3 string representations (`"true"`, `"1"`, `"30"`), as well as legacy field aliases (`on_` / `on`, `type_` / `type`), ensuring 100% backward compatibility while keeping external panel APIs ergonomic.
@@ -141,6 +142,19 @@ After `auth_ok`, the server streams 1-second telemetry ticks using a sequence-tr
 | Server -> Client | `telemetry` / `mode: "delta"` | `{"type":"telemetry","mode":"delta","seq":N,"base_seq":N-1,"patch":{...}}` | RFC 7396 JSON Merge Patch against `base_seq`: unchanged keys omitted, deleted keys set to `null`, nested objects diffed recursively, changed primitives/arrays replaced wholesale |
 | Client -> Server | `resync` | `{"type":"resync"}` | Immediately replies with a `mode: "full"` frame carrying the latest cached broadcast snapshot (resets checkpoint counter) |
 | Client -> Server | `subscribe` | `{"type":"subscribe","delta":false}` | Opts out of RFC 7396 patches (`delta: false` forces `mode: "full"` on every tick; `delta: true` re-enables delta mode starting from a fresh full frame) |
+
+### 2.4 Modular `zora-core` RPC Layout (`64/162` Read-Only RPCs)
+
+To keep the shared async dispatcher clean and maintainable as coverage scales from 18 to 64+ RPCs, `zora-core` splits the 46 M2 read-only RPCs across 5 domain-scoped modules alongside the M1 core dispatcher (`rpc.rs`):
+
+| Module (`zorad/crates/zora-core/src/`) | Count | Scope | Implemented RPC Methods |
+|---|---:|---|---|
+| `rpc.rs` | **18** | M1 Core (`readonly`) | Dispatcher core, relaxed param layer, `arc-swap` hub & 18 M1 read-only RPCs (`status`, `capabilities`, `syshealth`, `ipv6get`, `trafficlive`, `liveflows`, `proxymap`, `modules_snapshot`, `devicetimeline`, `dashboard`, `selfcheck`, `feedlist`, `feedpresets`, `geoipstatus`, `wgget`, `tunnelsget`, `list`, `ebpfstats`) |
+| `rpc_telemetry.rs` | **7** | M2 Telemetry (`readonly`) | `trafficseries`, `trend`, `devicetraffic`, `wanpulse`, `wanpulseseries`, `proxyledger`, `flows` |
+| `rpc_appid.rs` | **5** | M2 AppID (`readonly`) | `applist`, `appstats`, `appendpoints`, `devapps`, `siglist` |
+| `rpc_security.rs` | **7** | M2 Security / DNS / Ingress (`readonly`) | `dnsradar`, `domainhits`, `domainlist`, `ingressradar`, `iplist`, `blockaudit`, `loglist` |
+| `rpc_policy.rs` | **12** | M2 Policy & Rules (`readonly`) | `grouplist`, `schedlist`, `portlist`, `portpresets`, `qoslist`, `gameqosget`, `tagview`, `wllist`, `knownlist`, `proxylist`, `autoget`, `autodirectview` |
+| `rpc_system.rs` | **15** | M2 System & Config (`readonly`) | `storagestatus`, `evloglist`, `prefsget`, `featuresget`, `customiconsget`, `iconsearch`, `notifyget`, `alertcfgget`, `dailyreportpreview`, `exportconfig`, `adguardstatus`, `stuncheck`, `updatecheck`, `updatestatus`, `wallpaperget` |
 
 ---
 
@@ -221,7 +235,7 @@ Breaking `honk` (eBPF TPROXY) or `qosmate` (`hfsc + cake` + `inet dscptag`) brea
 - **Directory Layout (`--wal-dir`, default `/tmp/zora-v4-wal`)**:
   - `snapshot.bin` — single compacted `Checkpoint` frame (atomic `snapshot.bin.tmp -> fsync -> rename`).
   - `delta.wal` — append-only sequence of framed `IpDelta` and `DnsEntry` records.
-  - **M1 Shadow Guardrail**: `--wal-dir` defaults to `/tmp/zora-v4-wal` (tmpfs) and **never** mutates v3 `/etc/zora/*.json`.
+  - **M1/M2 Shadow Guardrail**: `--wal-dir` defaults to `/tmp/zora-v4-wal` (tmpfs) and **never** mutates v3 `/etc/zora/*.json`.
 - **Binary Frame Format (24-byte little-endian header + compact UTF-8 JSON payload)**:
 
 | Offset | Field | Type | Value / Semantics |
@@ -264,22 +278,35 @@ Breaking `honk` (eBPF TPROXY) or `qosmate` (`hfsc + cake` + `inet dscptag`) brea
   - **Interval-Set Accuracy**: skips `NFT_SET_ELEM_INTERVAL_END` (`0x1`) closing-bound sentinel elements when counting entries in interval sets (`blocked_ip4`, `blocked_ip6`) so element counts match `nft list set` exactly.
   - **Strict Accuracy Fallback**: immediately falls back to `Command::new("nft")` on `NFT_SET_CONCAT` (`0x80`), `NLM_F_DUMP_INTR` / `NLMSG_OVERRUN`, `EPERM`, or any framing/parse ambiguity rather than misreporting firewall state.
 
-### 4.4 v3/v4 Data Parity Guarantees
+### 4.4 v3/v4 Data Parity & M2 Strict Invariants
 
-All 18 M1 RPCs maintain field-level and behavioral parity with v3.10.x (`main`):
+All **64 read-only RPCs** (`18` M1 + `46` M2) maintain field-level and behavioral parity with v3.10.x (`main`) while enforcing strict M2 engineering invariants:
 
-1. **`liveflows`**: enriches destinations from passive DNS, attributes applications strictly via hostname/IP-only **`AppsMatcherSummary`** (preserving the rule against port-only AppID false positives), and sorts flows by active byte rate descending.
-2. **`list`**: merges active DHCP leases and neighbor/ARP entries with **offline historical devices** from `/etc/zora/known_devices.json` and `/etc/zora/aliases.json`.
-3. **`trafficlive.devices[i].days`**: preserves v3 compact daily counter keys (`du`, `dd`, `pu`, `pd`) for direct/proxy up/down bytes.
-4. **`wgget.mtu`**: surfaces the configured `wg-home` interface MTU alongside server/peer state.
+1. **Strictly Read-Only Execution (Zero Disk/Kernel Mutations)**:
+   - Zero writes to `/etc/zora/*`, `/tmp/zora-stun-cache.json`, `/tmp/zora-update-check.json`, `domains.meta.json`, `nftables`, `dnsmasq`, or UCI across all 64 M1+M2 RPCs.
+   - `stuncheck` and `updatecheck` use bounded in-memory caches instead of tmpfs cache files; both caches are automatically cleared on the soft memory watermark.
+2. **Zero Subprocess Forks on Hot/Probe Paths**:
+   - **Pure-Rust async RFC 5389 UDP STUN probe** (`tokio::net::UdpSocket`) in `stuncheck`, eliminating the v3 `python3` fork.
+   - **Pooled `HonkClient` `/api/v1/flows`** in `flows`, eliminating the v3 `curl` fork.
+3. **Zero-DOM Streaming Parsers**:
+   - Multi-MB state/log files (`apps.json`, `domains.json`, `blocked_ips.json`, `devapps.json`, `appstats.json`, `zora-events.log`) are scanned via `BufReader` + custom `serde::de::Visitor` streaming parsers without building full `serde_json::Value` DOM trees, keeping full 64-RPC runtime memory within **`VmRSS <= 12 MB` / `VmHWM <= 18 MB`**.
+4. **Explicit Truncation Watermarks & `UBUS_MAX_MSGLEN` Protection**:
+   - Capped list/export RPCs (`domainlist`, `iplist`, `exportconfig`, `evloglist`, `loglist`) emit explicit `truncated: true/false` and `total` watermarks alongside `UBUS_MAX_MSGLEN` (1 MiB) frame-size guards so `ubusd` never drops peer sockets on large blocklists or logs.
+5. **1:1 v3/v4 Behavioral Parity**:
+   - **`list`**: 1:1 device seeding parity with v3 — seeds from DHCP leases + UCI `dhcp.@host` static hosts + IPv4 neighbors (including `STALE`) + `blocked.json`, with `known_devices.json` strictly enriching `first_seen` / `is_new` (plus `aliases.json` display names).
+   - **`liveflows`**: enriches destinations from passive DNS, attributes applications strictly via hostname/IP-only **`AppsMatcherSummary`** (preventing port-only AppID false positives), and sorts flows by active byte rate descending.
+   - **`trafficlive.devices[i].days`**: preserves v3 compact daily counter keys (`du`, `dd`, `pu`, `pd`) for direct/proxy up/down bytes.
+   - **`wgget.mtu`**: surfaces the configured `wg-home` interface MTU alongside server/peer state.
 
 ### 4.5 Memory Credibility Watermarks & 2 GB Router Budget
 
 Designed for long-running 24/7 operation on 2 GB OpenWrt routers:
 
-- **Steady-State & Peak Budget**: **`VmRSS <= 8 MB`** and **`VmHWM <= 15 MB`** (achieved via `aya 0.16` lazy BTF, 16 KiB streaming typed JSON loaders, 128 KiB / 16-entry `JsonFileCache` cap, and a 2-thread Tokio runtime).
+- **Steady-State & Peak Budget**:
+  - **M1 Core (18 RPCs)**: `VmRSS <= 8 MB` / `VmHWM <= 15 MB`.
+  - **M2 Full Read-Only (64 RPCs)**: **`VmRSS <= 12 MB`** and **`VmHWM <= 18 MB`** (achieved via `aya 0.16` lazy BTF, zero-DOM `BufReader` + `serde::de::Visitor` streaming parsers for multi-MB files, 128 KiB / 16-entry `JsonFileCache` cap, and a 2-thread Tokio runtime).
 - **Two-Tier Watermark Enforcement**:
-  - **`soft_limit_kb: 24576` (24 MiB)**: automatically triggers a WAL flush and clears non-essential read caches (`JsonFileCache`, `SummaryCache`, idle Honk keep-alive connections) **without dropping telemetry**.
+  - **`soft_limit_kb: 24576` (24 MiB)**: automatically triggers a WAL flush and clears non-essential read caches (`JsonFileCache`, `SummaryCache`, `stuncheck` / `updatecheck` bounded in-memory caches, idle Honk keep-alive connections) **without dropping telemetry**.
   - **`hard_limit_kb: 49152` (48 MiB)**: marks elevated memory pressure in health diagnostics and forces aggressive non-essential cache eviction.
 - **Observability**: both `ebpfstats` and `syshealth` expose structured **`credibility`** and **`memory`** blocks reporting live `VmRSS` / `VmHWM`, watermark thresholds, WAL status, and eBPF/netlink accuracy state.
 
@@ -288,19 +315,19 @@ Designed for long-running 24/7 operation on 2 GB OpenWrt routers:
 ## 5. Complete 161-RPC M1 / M2 / M3 Migration Map (+ `ebpfstats`)
 
 Baseline: **`main` commit `625c765`** (`root/usr/libexec/rpcd/zora.core`, `IDX.RPC_SCHEMA` = **161** RPCs; `root/usr/share/rpcd/acl.d/zora-core.json` = 63 `read` + 88 `write` = 151 external + 10 internal).
-Zora v4 adds **1** new read-only RPC (**`ebpfstats`**), bringing the complete v4 catalog to **162** RPCs.
+Zora v4 adds **1** new read-only RPC (**`ebpfstats`**), bringing the complete v4 catalog to **162** RPCs. **Current status: M2 COMPLETE (`64/162` = 100% of all read-only RPCs implemented).**
 
-| Phase | Count | ubus Object | External `:9530` Scope | Summary |
-|---|---:|---|---|---|
-| **M1 (Read-Only Core)** | **18** *(17 existing + `ebpfstats`)* | `zora.v4` | `readonly` | Core status, capabilities, health, IPv6, clients, live 4-way traffic, flows, proxy topology, batched `modules_snapshot`, timeline, dashboard, selfcheck, feeds/presets (`urlpack`), GeoIP status, WireGuard/tunnels, eBPF stats |
-| **M2 (Read / Telemetry)** | **46** | `zora.v4` | `readonly` | Remaining read/inspection RPCs: AppID stats/endpoints, DNS/ingress radar, `trafficseries` RRD, `wanpulse`, `iplist`, `evloglist`, `storagestatus`, `prefsget`/`featuresget`, icons, logs, config views |
-| **M3 (Write / Kernel)** | **88** | `zora.core` *(cutover)* | `admin` | All mutations & kernel reconciliation: nftables block/limit/QoS, feeds (`urlpack`), GeoIP download/del, WG, curfews, notifications, updates |
-| **Internal-Only** | **10** | Local ubus / internal tasks only | **NEVER EXPOSED** | Scheduler ticks, background pollers, DNS/OUI/feed workers, local log hook |
-| **Total** | **162** *(161 baseline + 1 new)* | — | **152 external / 10 internal** | 100% coverage of `main@625c765` |
+| Phase | Count | Status | ubus Object | External `:9530` Scope | Summary |
+|---|---:|---|---|---|---|
+| **M1 (Read-Only Core)** | **18** *(17 existing + `ebpfstats`)* | **Implemented (M1, Read-Only)** | `zora.v4` | `readonly` | Core status, capabilities, health, IPv6, clients, live 4-way traffic, flows, proxy topology, batched `modules_snapshot`, timeline, dashboard, selfcheck, feeds/presets (`urlpack`), GeoIP status, WireGuard/tunnels, eBPF stats |
+| **M2 (Read / Telemetry)** | **46** | **Implemented (M2, Read-Only)** | `zora.v4` | `readonly` | Remaining read/inspection RPCs (`rpc_telemetry.rs`, `rpc_appid.rs`, `rpc_security.rs`, `rpc_policy.rs`, `rpc_system.rs`): AppID stats/endpoints, DNS/ingress radar, `trafficseries` RRD, `wanpulse`, `iplist`, `evloglist`, `storagestatus`, `prefsget`/`featuresget`, icons, logs, config views |
+| **M3 (Write / Kernel)** | **88** | Gated `403` / Unimplemented | `zora.core` *(cutover)* | `admin` | All mutations & kernel reconciliation: nftables block/limit/QoS, feeds (`urlpack`), GeoIP download/del, WG, curfews, notifications, updates |
+| **Internal-Only** | **10** | Permanently Blocked `403` on `:9530` | Local ubus / internal tasks only | **NEVER EXPOSED** | Scheduler ticks, background pollers, DNS/OUI/feed workers, local log hook |
+| **Total** | **162** *(161 baseline + 1 new)* | **`64/162` Live (100% Read-Only)** | — | **152 external / 10 internal** | 100% coverage of `main@625c765` |
 
 ### 5.1 M1 — Read-Only Core (18 RPCs: 17 from `main` + `ebpfstats`)
 
-Live in M1 on `zora.v4` and `POST /api/v1/rpc/{method}` (`readonly` scope):
+**Status: Implemented (M1, Read-Only)** — live in `rpc.rs` on `zora.v4` and `POST /api/v1/rpc/{method}` (`readonly` scope):
 
 | # | RPC Method | Parameters (`IDX.RPC_SCHEMA`) | Origin | Notes |
 |---:|---|---|---|---|
@@ -320,61 +347,61 @@ Live in M1 on `zora.v4` and `POST /api/v1/rpc/{method}` (`readonly` scope):
 | 14 | `geoipstatus` | `{}` | `main` | Optional IPv4/IPv6 `.xdb` GeoIP DB status, local discovery, presets & config |
 | 15 | `wgget` | `{}` | `main` | `wg-home` (`wireguard-go` / `sing-box`) server config (incl. `mtu`), UAPI status & peer list |
 | 16 | `tunnelsget` | `{}` | `main` | Unified tunnel inventory (`wg-home`, Tailscale, ZeroTier, SOCKS/HTTP, Lucky/HTTPS) |
-| 17 | `list` | `{ probe }` | `main` | LAN clients merged from DHCP leases, `rtnetlink` `RTM_GETNEIGH`/ARP, `known_devices.json`, `aliases.json` & block state (`probe` no-op in M1) |
+| 17 | `list` | `{ probe }` | `main` | 1:1 v3 seeding parity: DHCP leases + UCI `dhcp.@host` static hosts + IPv4 neighbors (incl. `STALE`) + `blocked.json`, enriched by `known_devices.json` (`first_seen`/`is_new`) & `aliases.json` (`probe` no-op in M1/M2) |
 | 18 | `ebpfstats` | `{}` | **NEW (v4)** | PERCPU TCX attachments (`L2`/`L3`), dual-stack v4/v6 & IP counters, DNS ringbuf, WAL status, `credibility`/`memory` watermarks & fallback reason |
 
 ### 5.2 M2 — Read / Telemetry & Config Inspection (46 RPCs)
 
-Read-only (`readonly` scope on `:9530`), implemented before M3 cutover:
+**Status: Implemented (M2, Read-Only)** — all 46 M2 RPCs are live on both `zora-ubus` (`zora.v4`) and `POST /api/v1/rpc/{method}` (`readonly` scope), completing **`64/162` = 100% of all read-only RPCs**:
 
-| # | RPC Method | Parameters | Domain / Purpose |
-|---:|---|---|---|
-| 19 | `adguardstatus` | `{}` | AdGuard Home / local DNS filter coexistence status |
-| 20 | `alertcfgget` | `{}` | System alert thresholds & daily report configuration |
-| 21 | `appendpoints` | `{ app, ip, mac }` | Passive AppID observed domains & learned IPs per app/client |
-| 22 | `applist` | `{}` | Registered application list (presets + custom + feed-merged) |
-| 23 | `appstats` | `{ range }` | Per-application traffic ranking (`today` / `7d`) |
-| 24 | `autodirectview` | `{}` | Nightly `honk` auto-direct audit candidates & log view |
-| 25 | `autoget` | `{}` | SSH/Web brute-force auto-ban settings |
-| 26 | `blockaudit` | `{ limit }` | Security block/unblock audit history |
-| 27 | `customiconsget` | `{}` | User-defined custom SVG icons (`/etc/zora/custom_icons.json`) |
-| 28 | `dailyreportpreview` | `{ report_opts }` | Dry-run preview of daily traffic/security digest |
-| 29 | `devapps` | `{ ip, mac, range }` | Per-device application usage & active duration breakdown |
-| 30 | `devicetraffic` | `{ ip, day }` | Single-device 24h / daily traffic drill-down |
-| 31 | `dnsradar` | `{ range }` | Blocked DNS hit ranking, DNSSEC status & learned CDN mappings |
-| 32 | `domainhits` | `{ limit, range }` | Dnsmasq blocked domain hit counters |
-| 33 | `domainlist` | `{ q }` | Manual blocked domains & persistent allowlist entries |
-| 34 | `evloglist` | `{ level, source, q, limit }` | Filterable tmpfs runtime event & operation audit log |
-| 35 | `exportconfig` | `{}` | JSON configuration bundle export |
-| 36 | `featuresget` | `{}` | Pluggable feature toggles from `/etc/zora/features.json` |
-| 37 | `flows` | `{}` | Raw conntrack + QoS flow view |
-| 38 | `gameqosget` | `{}` | Game UDP low-latency QoS configuration |
-| 39 | `grouplist` | `{}` | Client device groups & curfew policies |
-| 40 | `iconsearch` | `{ q, limit }` | Offline brand/device icon search catalog |
-| 41 | `ingressradar` | `{}` | 24h inbound attack sources with GeoIP enrichment |
-| 42 | `iplist` | `{ limit, cat }` | Blocked IP/CIDR entries from `/etc/zora/blocked_ips.json` |
-| 43 | `knownlist` | `{}` | Approved known LAN MAC inventory |
-| 44 | `loglist` | `{ limit }` | Login & auth failure audit log (`/etc/zora/login.log`) |
-| 45 | `notifyget` | `{}` | Bark / Telegram / Webhook notification channels & routing |
-| 46 | `portlist` | `{}` | Per-device L4 port block rules |
-| 47 | `portpresets` | `{}` | Common service port-block templates |
-| 48 | `prefsget` | `{}` | Dashboard layout & UI preferences from `/etc/zora/ui_prefs.json` |
-| 49 | `proxyledger` | `{ range, show_stale }` | Per-node / per-group daily proxy traffic ledger & quota tracking |
-| 50 | `proxylist` | `{}` | Trusted reverse-proxy IP list (`/etc/zora/trusted_proxies.json`) |
-| 51 | `qoslist` | `{}` | Per-app / per-device DSCP tagging & schedule rules |
-| 52 | `schedlist` | `{}` | Per-device timed curfew schedules |
-| 53 | `siglist` | `{ name }` | Passive AppID signatures for an application |
-| 54 | `storagestatus` | `{}` | Flash (`/etc/zora`) and tmpfs (`/tmp/zora-*`) byte usage breakdown |
-| 55 | `stuncheck` | `{}` | On-demand STUN / Fullcone NAT type probe (CN / INTL) |
-| 56 | `tagview` | `{}` | Live conntrack flows marked by `inet zora_tag` |
-| 57 | `trafficseries` | `{ span, start_ts, end_ts, max_points }` | 4-tier multi-resolution RRD series (`1s` / `1m` / `1h` / `1d`) |
-| 58 | `trend` | `{}` | Hourly (30d) & daily (90d) 4-way traffic history buckets |
-| 59 | `updatecheck` | `{ force }` | GitHub Release / redirect version & SHA-256 manifest check |
-| 60 | `updatestatus` | `{}` | In-progress / last hot-update status |
-| 61 | `wallpaperget` | `{}` | Login page Bing/custom wallpaper metadata |
-| 62 | `wanpulse` | `{}` | WAN RTT, DNS, and proxy probe summary |
-| 63 | `wanpulseseries` | `{ span, start_ts, end_ts, max_points }` | Time-series WAN latency & DNS probe history |
-| 64 | `wllist` | `{}` | Permanent MAC bypass whitelist |
+| # | RPC Method | Parameters | Module | Status | Domain / Purpose |
+|---:|---|---|---|---|---|
+| 19 | `adguardstatus` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | AdGuard Home / local DNS filter coexistence status |
+| 20 | `alertcfgget` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | System alert thresholds & daily report configuration |
+| 21 | `appendpoints` | `{ app, ip, mac }` | `rpc_appid.rs` | Implemented (M2, Read-Only) | Passive AppID observed domains & learned IPs per app/client |
+| 22 | `applist` | `{}` | `rpc_appid.rs` | Implemented (M2, Read-Only) | Registered application list (presets + custom + feed-merged; streaming `apps.json`) |
+| 23 | `appstats` | `{ range }` | `rpc_appid.rs` | Implemented (M2, Read-Only) | Per-application traffic ranking (`today` / `7d`; streaming `appstats.json`) |
+| 24 | `autodirectview` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Nightly `honk` auto-direct audit candidates & log view |
+| 25 | `autoget` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | SSH/Web brute-force auto-ban settings |
+| 26 | `blockaudit` | `{ limit }` | `rpc_security.rs` | Implemented (M2, Read-Only) | Security block/unblock audit history |
+| 27 | `customiconsget` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | User-defined custom SVG icons (`/etc/zora/custom_icons.json`) |
+| 28 | `dailyreportpreview` | `{ report_opts }` | `rpc_system.rs` | Implemented (M2, Read-Only) | Dry-run preview of daily traffic/security digest |
+| 29 | `devapps` | `{ ip, mac, range }` | `rpc_appid.rs` | Implemented (M2, Read-Only) | Per-device application usage & active duration breakdown (streaming `devapps.json`) |
+| 30 | `devicetraffic` | `{ ip, day }` | `rpc_telemetry.rs` | Implemented (M2, Read-Only) | Single-device 24h / daily traffic drill-down |
+| 31 | `dnsradar` | `{ range }` | `rpc_security.rs` | Implemented (M2, Read-Only) | Blocked DNS hit ranking, DNSSEC status & learned CDN mappings |
+| 32 | `domainhits` | `{ limit, range }` | `rpc_security.rs` | Implemented (M2, Read-Only) | Dnsmasq blocked domain hit counters |
+| 33 | `domainlist` | `{ q, limit }` | `rpc_security.rs` | Implemented (M2, Read-Only) | Manual blocked domains & allowlist (streaming `domains.json`, `truncated`/`total` + 1 MiB cap) |
+| 34 | `evloglist` | `{ level, source, q, limit }` | `rpc_system.rs` | Implemented (M2, Read-Only) | Filterable tmpfs runtime event log (streaming `zora-events.log`, `truncated`/`total` + 1 MiB cap) |
+| 35 | `exportconfig` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | JSON configuration bundle export (`truncated`/`total` + 1 MiB cap) |
+| 36 | `featuresget` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | Pluggable feature toggles from `/etc/zora/features.json` |
+| 37 | `flows` | `{}` | `rpc_telemetry.rs` | Implemented (M2, Read-Only) | Raw conntrack + QoS flow view via pooled `HonkClient` `/api/v1/flows` (zero `curl` fork) |
+| 38 | `gameqosget` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Game UDP low-latency QoS configuration |
+| 39 | `grouplist` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Client device groups & curfew policies |
+| 40 | `iconsearch` | `{ q, limit }` | `rpc_system.rs` | Implemented (M2, Read-Only) | Offline brand/device icon search catalog |
+| 41 | `ingressradar` | `{}` | `rpc_security.rs` | Implemented (M2, Read-Only) | 24h inbound attack sources with GeoIP enrichment |
+| 42 | `iplist` | `{ limit, cat }` | `rpc_security.rs` | Implemented (M2, Read-Only) | Blocked IP/CIDR entries (streaming `blocked_ips.json`, `truncated`/`total` + 1 MiB cap) |
+| 43 | `knownlist` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Approved known LAN MAC inventory |
+| 44 | `loglist` | `{ limit }` | `rpc_security.rs` | Implemented (M2, Read-Only) | Login & auth failure audit log (`/etc/zora/login.log`, `truncated`/`total` + 1 MiB cap) |
+| 45 | `notifyget` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | Bark / Telegram / Webhook notification channels & routing |
+| 46 | `portlist` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Per-device L4 port block rules |
+| 47 | `portpresets` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Common service port-block templates |
+| 48 | `prefsget` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | Dashboard layout & UI preferences from `/etc/zora/ui_prefs.json` |
+| 49 | `proxyledger` | `{ range, show_stale }` | `rpc_telemetry.rs` | Implemented (M2, Read-Only) | Per-node / per-group daily proxy traffic ledger & quota tracking |
+| 50 | `proxylist` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Trusted reverse-proxy IP list (`/etc/zora/trusted_proxies.json`) |
+| 51 | `qoslist` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Per-app / per-device DSCP tagging & schedule rules |
+| 52 | `schedlist` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Per-device timed curfew schedules |
+| 53 | `siglist` | `{ name }` | `rpc_appid.rs` | Implemented (M2, Read-Only) | Passive AppID signatures for an application |
+| 54 | `storagestatus` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | Flash (`/etc/zora`) and tmpfs (`/tmp/zora-*`) byte usage breakdown |
+| 55 | `stuncheck` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | Pure-Rust async RFC 5389 UDP STUN probe (`tokio::net::UdpSocket`, in-memory cache, zero `python3` fork) |
+| 56 | `tagview` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Live conntrack flows marked by `inet zora_tag` |
+| 57 | `trafficseries` | `{ span, start_ts, end_ts, max_points }` | `rpc_telemetry.rs` | Implemented (M2, Read-Only) | 4-tier multi-resolution RRD series (`1s` / `1m` / `1h` / `1d`) |
+| 58 | `trend` | `{}` | `rpc_telemetry.rs` | Implemented (M2, Read-Only) | Hourly (30d) & daily (90d) 4-way traffic history buckets |
+| 59 | `updatecheck` | `{ force }` | `rpc_system.rs` | Implemented (M2, Read-Only) | GitHub Release / redirect version & SHA-256 manifest check (bounded in-memory cache, zero disk write) |
+| 60 | `updatestatus` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | In-progress / last hot-update status |
+| 61 | `wallpaperget` | `{}` | `rpc_system.rs` | Implemented (M2, Read-Only) | Login page Bing/custom wallpaper metadata |
+| 62 | `wanpulse` | `{}` | `rpc_telemetry.rs` | Implemented (M2, Read-Only) | WAN RTT, DNS, and proxy probe summary |
+| 63 | `wanpulseseries` | `{ span, start_ts, end_ts, max_points }` | `rpc_telemetry.rs` | Implemented (M2, Read-Only) | Time-series WAN latency & DNS probe history |
+| 64 | `wllist` | `{}` | `rpc_policy.rs` | Implemented (M2, Read-Only) | Permanent MAC bypass whitelist |
 
 ### 5.3 M3 — Write / Policy / Kernel Reconciliation (88 RPCs)
 
@@ -613,9 +640,9 @@ Usage: `zorad [serve] [OPTIONS]` (and `zorad token <create|list|revoke>` for API
 | `--ubus-object` | `NAME` | `zora.v4` | Registered `ubus` object name (`zora.v4` in M1/M2; `zora.core` at M3 cutover) |
 | `--http-bind` | `IP:PORT` | `127.0.0.1:9530` | HTTP/1.1 + WebSocket API listen address (keep loopback behind Lucky) |
 | `--web-dir` | `DIR` | *(disabled)* | Optional static SPA directory served at `/` with path-traversal protection |
-| `--state-dir` | `DIR` | `/etc/zora` | Persistent v3-compatible JSON config directory (strictly read-only in M1) |
+| `--state-dir` | `DIR` | `/etc/zora` | Persistent v3-compatible JSON config directory (strictly read-only in M1/M2) |
 | `--tmp-dir` | `DIR` | `/tmp` | Runtime tmpfs directory for high-frequency telemetry inputs |
-| `--wal-dir` | `DIR` | `/tmp/zora-v4-wal` | Append-only Delta WAL directory (`snapshot.bin` + `delta.wal`; isolated from `/etc/zora` in M1) |
+| `--wal-dir` | `DIR` | `/tmp/zora-v4-wal` | Append-only Delta WAL directory (`snapshot.bin` + `delta.wal`; isolated from `/etc/zora` in M1/M2) |
 | `--wal-flush-secs` | `SECONDS` | `120` | Dirty-only WAL periodic flush interval in seconds (zero writes when `0` dirty deltas) |
 | `--token-file` | `PATH` | `/etc/zora/api_tokens.json` | SHA-256 bearer token digest store (`0600`) |
 | `--api-config` | `PATH` | `/etc/zora/api_config.json` | Optional API config file (`allowed_origins`, `bind_addr`, `max_ws_clients`) |
@@ -645,7 +672,7 @@ CT102_SSH=root@192.168.1.80 SKIP_TESTS=0 REBUILD_IMAGE=0 ./scripts/build-v4-ct10
 # Run directly on CT 102 without SSH hop
 LOCAL_MODE=1 ./scripts/build-v4-ct102.sh
 
-# Copy artifact directly from CT 102 to the OpenWrt router (port 8622) for M1 shadow testing
+# Copy artifact directly from CT 102 to the OpenWrt router (port 8622) for M1/M2 shadow testing
 ssh root@192.168.1.80 "scp -P 8622 /var/lib/zora-v4-builder/out/zorad-x86_64-musl root@192.168.1.5:/tmp/zorad"
 ```
 
