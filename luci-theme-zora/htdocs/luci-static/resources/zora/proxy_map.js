@@ -969,9 +969,11 @@ return baseclass.extend({
 				'<span class="zora-pm-chip-dot is-direct"></span><span>' + (en ? 'Direct ' : '直连 ') + esc(getCCInfo(dr.cc).cc) + '</span><span class="mono zora-pm-chip-meta">' + dr.active_flows + '</span>'));
 		});
 
+		/* space #6: hide duplicate node chips unless a node is selected or map is zoomed */
+		var showChips = !!(sel || this.customZoom || this.boxZoomMode || this.vp.w < 760);
 		body.innerHTML = '<div class="zora-pm-wrap"><div class="zora-pm-stage' + (this.boxZoomMode ? ' is-boxzoom' : (this.vp.w < 799 ? ' is-pannable' : '')) + '" id="zora-pm-stage">' +
 			svgHtml + '<div class="zora-pm-box" id="zora-pm-box" hidden></div>' + controlsHtml + '<div class="zora-pm-tooltip" id="zora-pm-tooltip" hidden></div></div>' +
-			stripHtml + '<div class="zora-pm-chips" id="zora-pm-chips">' + chips.join('') + '</div></div>';
+			stripHtml + '<div class="zora-pm-chips" id="zora-pm-chips"' + (showChips ? '' : ' hidden') + '>' + chips.join('') + '</div></div>';
 
 		if (prevChipsScrollLeft > 0) { var newChips = body.querySelector('#zora-pm-chips'); if (newChips) newChips.scrollLeft = prevChipsScrollLeft; }
 		if (prevBodyScrollTop > 0) body.scrollTop = prevBodyScrollTop;

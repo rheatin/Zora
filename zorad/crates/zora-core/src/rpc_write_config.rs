@@ -777,31 +777,31 @@ impl ZoraDispatcher {
                     clean.insert(k, json!(n.floor() as u64));
                 }
                 "slow_poll_sec" => {
-                    let Some(n) = parse_allowed_u64(&v, &[10, 15, 30]) else {
+                    let Some(n) = parse_allowed_u64(&v, &[5, 15, 30]) else {
                         return err_resp("invalid slow_poll_sec");
                     };
                     clean.insert(k, json!(n));
                 }
                 "dns_poll_sec" => {
-                    let Some(n) = parse_allowed_u64(&v, &[0, 3, 5, 10]) else {
+                    let Some(n) = parse_allowed_u64(&v, &[0, 1, 3, 10]) else {
                         return err_resp("invalid dns_poll_sec");
                     };
                     clean.insert(k, json!(n));
                 }
                 "history_poll_sec" => {
-                    let Some(n) = parse_allowed_u64(&v, &[15, 30, 60]) else {
+                    let Some(n) = parse_allowed_u64(&v, &[5, 15, 30]) else {
                         return err_resp("invalid history_poll_sec");
                     };
                     clean.insert(k, json!(n));
                 }
                 "site_probe_sec" => {
-                    let Some(n) = parse_allowed_u64(&v, &[0, 30, 60, 120]) else {
+                    let Some(n) = parse_allowed_u64(&v, &[0, 15, 30, 60]) else {
                         return err_resp("invalid site_probe_sec");
                     };
                     clean.insert(k, json!(n));
                 }
                 "evlog_poll_sec" => {
-                    let Some(n) = parse_allowed_u64(&v, &[3, 5, 10]) else {
+                    let Some(n) = parse_allowed_u64(&v, &[1, 3, 10]) else {
                         return err_resp("invalid evlog_poll_sec");
                     };
                     clean.insert(k, json!(n));
@@ -2600,7 +2600,7 @@ mod tests {
         let td = TestDir::new("prefs-slow-poll");
         let disp = build_dispatcher(&td, false).await;
 
-        for valid in [10u64, 15, 30] {
+        for valid in [5u64, 15, 30] {
             let res = disp.rpc_prefsset(&json!({"payload": {"slow_poll_sec": valid}}));
             assert_eq!(res["success"], true);
             assert_eq!(res["prefs"]["slow_poll_sec"], valid);
@@ -2608,7 +2608,7 @@ mod tests {
             assert_eq!(got["prefs"]["slow_poll_sec"], valid);
         }
 
-        for bad in [json!(5), json!(20), json!("abc"), json!(10.5)] {
+        for bad in [json!(0), json!(10), json!(20), json!("abc"), json!(10.5)] {
             let res = disp.rpc_prefsset(&json!({"payload": {"slow_poll_sec": bad}}));
             assert_eq!(res["success"], false);
             assert_eq!(res["error"], "invalid slow_poll_sec");
@@ -2623,23 +2623,23 @@ mod tests {
         let cases: [(&str, &[u64], Vec<Value>); 4] = [
             (
                 "dns_poll_sec",
-                &[0, 3, 5, 10],
-                vec![json!(1), json!(2), json!(15), json!(-3), json!(3.5), json!("abc")],
+                &[0, 1, 3, 10],
+                vec![json!(2), json!(5), json!(15), json!(-3), json!(3.5), json!("abc")],
             ),
             (
                 "history_poll_sec",
-                &[15, 30, 60],
-                vec![json!(0), json!(10), json!(45), json!(120), json!(15.5), json!("abc")],
+                &[5, 15, 30],
+                vec![json!(0), json!(10), json!(60), json!(120), json!(15.5), json!("abc")],
             ),
             (
                 "site_probe_sec",
-                &[0, 30, 60, 120],
-                vec![json!(10), json!(45), json!(180), json!(-30), json!(30.5), json!("abc")],
+                &[0, 15, 30, 60],
+                vec![json!(10), json!(45), json!(120), json!(180), json!(30.5), json!("abc")],
             ),
             (
                 "evlog_poll_sec",
-                &[3, 5, 10],
-                vec![json!(0), json!(1), json!(15), json!(-5), json!(5.5), json!("abc")],
+                &[1, 3, 10],
+                vec![json!(0), json!(5), json!(15), json!(-5), json!(5.5), json!("abc")],
             ),
         ];
 
@@ -2666,18 +2666,18 @@ mod tests {
 
         let batch = disp.rpc_prefsset(&json!({
             "payload": {
-                "dns_poll_sec": 0,
-                "history_poll_sec": 30,
-                "site_probe_sec": 60,
-                "evlog_poll_sec": 3
+                "dns_poll_sec": 1,
+                "history_poll_sec": 5,
+                "site_probe_sec": 15,
+                "evlog_poll_sec": 1
             }
         }));
         assert_eq!(batch["success"], true);
         let got = disp.rpc_prefsget();
-        assert_eq!(got["prefs"]["dns_poll_sec"], 0);
-        assert_eq!(got["prefs"]["history_poll_sec"], 30);
-        assert_eq!(got["prefs"]["site_probe_sec"], 60);
-        assert_eq!(got["prefs"]["evlog_poll_sec"], 3);
+        assert_eq!(got["prefs"]["dns_poll_sec"], 1);
+        assert_eq!(got["prefs"]["history_poll_sec"], 5);
+        assert_eq!(got["prefs"]["site_probe_sec"], 15);
+        assert_eq!(got["prefs"]["evlog_poll_sec"], 1);
     }
 
     #[tokio::test]

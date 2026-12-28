@@ -356,23 +356,28 @@ function hydrateRemotePrefs() {
 		if (newer) {
 			if (p.slow_poll_sec !== undefined && p.slow_poll_sec !== null && p.slow_poll_sec !== '') {
 				var sp = Number(p.slow_poll_sec);
-				if ((sp === 10 || sp === 15 || sp === 30) && sp !== getSlowPollIntervalSec()) setSlowPollIntervalSec(sp, true);
+				var spNorm = (sp === 5 || sp === 15 || sp === 30) ? sp : 15;
+				if (spNorm !== getSlowPollIntervalSec()) setSlowPollIntervalSec(spNorm, true);
 			}
 			if (p.dns_poll_sec !== undefined && p.dns_poll_sec !== null && p.dns_poll_sec !== '') {
 				var dp = Number(p.dns_poll_sec);
-				if ((dp === 0 || dp === 3 || dp === 5 || dp === 10) && dp !== getDnsPollSec()) setDnsPollSec(dp, true);
+				var dpNorm = (dp === 0 || dp === 1 || dp === 3 || dp === 10) ? dp : 3;
+				if (dpNorm !== getDnsPollSec()) setDnsPollSec(dpNorm, true);
 			}
 			if (p.history_poll_sec !== undefined && p.history_poll_sec !== null && p.history_poll_sec !== '') {
 				var hp = Number(p.history_poll_sec);
-				if ((hp === 15 || hp === 30 || hp === 60) && hp !== getHistoryPollSec()) setHistoryPollSec(hp, true);
+				var hpNorm = (hp === 5 || hp === 15 || hp === 30) ? hp : 15;
+				if (hpNorm !== getHistoryPollSec()) setHistoryPollSec(hpNorm, true);
 			}
 			if (p.site_probe_sec !== undefined && p.site_probe_sec !== null && p.site_probe_sec !== '') {
 				var wp = Number(p.site_probe_sec);
-				if ((wp === 0 || wp === 30 || wp === 60 || wp === 120) && wp !== getSiteProbeSec()) setSiteProbeSec(wp, true);
+				var wpNorm = (wp === 0 || wp === 15 || wp === 30 || wp === 60) ? wp : 30;
+				if (wpNorm !== getSiteProbeSec()) setSiteProbeSec(wpNorm, true);
 			}
 			if (p.evlog_poll_sec !== undefined && p.evlog_poll_sec !== null && p.evlog_poll_sec !== '') {
 				var ep = Number(p.evlog_poll_sec);
-				if ((ep === 3 || ep === 5 || ep === 10) && ep !== getEvlogPollSec()) setEvlogPollSec(ep, true);
+				var epNorm = (ep === 1 || ep === 3 || ep === 10) ? ep : 3;
+				if (epNorm !== getEvlogPollSec()) setEvlogPollSec(epNorm, true);
 			}
 		}
 		return p;
@@ -416,6 +421,7 @@ function readCadenceSec(storageKey, allowed, fallback) {
 		if (raw !== null && raw !== '') {
 			var v = Number(raw);
 			if (allowed.indexOf(v) !== -1) return v;
+			try { localStorage.setItem(storageKey, String(fallback)); } catch (e2) {}
 		}
 	} catch (e) {}
 	return fallback;
@@ -438,16 +444,16 @@ function writeCadenceSec(storageKey, prefKey, allowed, fallback, sec, skipRemote
 }
 function getPollIntervalSec() { return readCadenceSec(POLL_STORAGE_KEY, [1, 2, 5], 2); }
 function setPollIntervalSec(sec, skipRemote) { return writeCadenceSec(POLL_STORAGE_KEY, 'poll_sec', [1, 2, 5], 2, sec, skipRemote); }
-function getSlowPollIntervalSec() { return readCadenceSec(SLOW_POLL_STORAGE_KEY, [10, 15, 30], 10); }
-function setSlowPollIntervalSec(sec, skipRemote) { return writeCadenceSec(SLOW_POLL_STORAGE_KEY, 'slow_poll_sec', [10, 15, 30], 10, sec, skipRemote); }
-function getDnsPollSec() { return readCadenceSec(DNS_POLL_STORAGE_KEY, [0, 3, 5, 10], 3); }
-function setDnsPollSec(sec, skipRemote) { return writeCadenceSec(DNS_POLL_STORAGE_KEY, 'dns_poll_sec', [0, 3, 5, 10], 3, sec, skipRemote); }
-function getHistoryPollSec() { return readCadenceSec(HISTORY_POLL_STORAGE_KEY, [15, 30, 60], 15); }
-function setHistoryPollSec(sec, skipRemote) { return writeCadenceSec(HISTORY_POLL_STORAGE_KEY, 'history_poll_sec', [15, 30, 60], 15, sec, skipRemote); }
-function getSiteProbeSec() { return readCadenceSec(SITE_PROBE_STORAGE_KEY, [0, 30, 60, 120], 30); }
-function setSiteProbeSec(sec, skipRemote) { return writeCadenceSec(SITE_PROBE_STORAGE_KEY, 'site_probe_sec', [0, 30, 60, 120], 30, sec, skipRemote); }
-function getEvlogPollSec() { return readCadenceSec(EVLOG_POLL_STORAGE_KEY, [3, 5, 10], 5); }
-function setEvlogPollSec(sec, skipRemote) { return writeCadenceSec(EVLOG_POLL_STORAGE_KEY, 'evlog_poll_sec', [3, 5, 10], 5, sec, skipRemote); }
+function getSlowPollIntervalSec() { return readCadenceSec(SLOW_POLL_STORAGE_KEY, [5, 15, 30], 15); }
+function setSlowPollIntervalSec(sec, skipRemote) { return writeCadenceSec(SLOW_POLL_STORAGE_KEY, 'slow_poll_sec', [5, 15, 30], 15, sec, skipRemote); }
+function getDnsPollSec() { return readCadenceSec(DNS_POLL_STORAGE_KEY, [0, 1, 3, 10], 3); }
+function setDnsPollSec(sec, skipRemote) { return writeCadenceSec(DNS_POLL_STORAGE_KEY, 'dns_poll_sec', [0, 1, 3, 10], 3, sec, skipRemote); }
+function getHistoryPollSec() { return readCadenceSec(HISTORY_POLL_STORAGE_KEY, [5, 15, 30], 15); }
+function setHistoryPollSec(sec, skipRemote) { return writeCadenceSec(HISTORY_POLL_STORAGE_KEY, 'history_poll_sec', [5, 15, 30], 15, sec, skipRemote); }
+function getSiteProbeSec() { return readCadenceSec(SITE_PROBE_STORAGE_KEY, [0, 15, 30, 60], 30); }
+function setSiteProbeSec(sec, skipRemote) { return writeCadenceSec(SITE_PROBE_STORAGE_KEY, 'site_probe_sec', [0, 15, 30, 60], 30, sec, skipRemote); }
+function getEvlogPollSec() { return readCadenceSec(EVLOG_POLL_STORAGE_KEY, [1, 3, 10], 3); }
+function setEvlogPollSec(sec, skipRemote) { return writeCadenceSec(EVLOG_POLL_STORAGE_KEY, 'evlog_poll_sec', [1, 3, 10], 3, sec, skipRemote); }
 function isSafeWallpaperUrl(u) {
 	return typeof u === 'string' && u.length <= 512 && /^(https?:\/\/|\/luci-static\/)[^\s"'()\\<>]+$/.test(u);
 }

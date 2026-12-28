@@ -247,8 +247,8 @@ function getNotifyEventLabels() {
 		dep_down: L('依赖服务离线', 'Service Down'), dep_up: L('依赖服务恢复', 'Service Recovered'),
 		daily_report: L('每日流量日报', 'Daily Traffic Report'), sys_alert: L('内存 / OOM / CT 告警', 'Memory / OOM / CT Alert'),
 		qos_alert: L('QoSmate 丢包异常', 'QoSmate Drop Alert'),
-		autodirect_change: L('自动巡检变动/异常', 'Auto-Direct Changes / Errors'),
-		autodirect_patrol: L('自动巡检完成摘要', 'Auto-Direct Patrol Summary')
+		autodirect_change: L('自动直连变动/异常', 'Auto-Direct Changes / Errors'),
+		autodirect_patrol: L('自动直连检查摘要', 'Auto-Direct Check Summary')
 	};
 }
 function getFeedIntervals() {
@@ -466,14 +466,24 @@ function formatGeoHtml(raw, cc) {
 	if (!cleaned) return '';
 	return (zwidgets && typeof zwidgets.formatGeoHtml === 'function') ? zwidgets.formatGeoHtml(cleaned, cc) : esc(formatGeoText(cleaned, cc));
 }
+function readLocalCadence(key, allowed, fallback) {
+	try {
+		var raw = localStorage.getItem(key);
+		if (raw !== null && raw !== '') {
+			var v = Number(raw);
+			if (allowed.indexOf(v) !== -1) return v;
+			try { localStorage.setItem(key, String(fallback)); } catch (e2) {}
+		}
+	} catch (e) {}
+	return fallback;
+}
 function getSlowPollSec() {
 	if (typeof zrpc.getSlowPollIntervalSec === 'function') return zrpc.getSlowPollIntervalSec();
-	try { var v = Number(localStorage.getItem('zora_slow_poll_sec') || '10'); if (v === 10 || v === 15 || v === 30) return v; } catch (e) {}
-	return 10;
+	return readLocalCadence('zora_slow_poll_sec', [5, 15, 30], 15);
 }
 function setSlowPollSec(sec) {
 	if (typeof zrpc.setSlowPollIntervalSec === 'function') return zrpc.setSlowPollIntervalSec(sec);
-	var v = (sec === 10 || sec === 15 || sec === 30) ? sec : 10;
+	var n = Number(sec), v = (n === 5 || n === 15 || n === 30) ? n : 15;
 	try { localStorage.setItem('zora_slow_poll_sec', String(v)); } catch (e) {}
 	if (typeof zrpc.syncRemotePrefs === 'function') zrpc.syncRemotePrefs({ slow_poll_sec: v });
 	window.dispatchEvent(new CustomEvent('zora:slow-poll-changed', { detail: { sec: v } }));
@@ -482,12 +492,11 @@ function setSlowPollSec(sec) {
 }
 function getDnsPollSec() {
 	if (typeof zrpc.getDnsPollSec === 'function') return zrpc.getDnsPollSec();
-	try { var r = localStorage.getItem('zora_dns_poll_sec'); if (r !== null && r !== '') { var v = Number(r); if (v === 0 || v === 3 || v === 5 || v === 10) return v; } } catch (e) {}
-	return 3;
+	return readLocalCadence('zora_dns_poll_sec', [0, 1, 3, 10], 3);
 }
 function setDnsPollSec(sec) {
 	if (typeof zrpc.setDnsPollSec === 'function') return zrpc.setDnsPollSec(sec);
-	var n = Number(sec), v = (n === 0 || n === 3 || n === 5 || n === 10) ? n : 3;
+	var n = Number(sec), v = (n === 0 || n === 1 || n === 3 || n === 10) ? n : 3;
 	try { localStorage.setItem('zora_dns_poll_sec', String(v)); } catch (e) {}
 	if (typeof zrpc.syncRemotePrefs === 'function') zrpc.syncRemotePrefs({ dns_poll_sec: v });
 	window.dispatchEvent(new CustomEvent('zora:poll-changed', { detail: { key: 'dns_poll_sec', sec: v, fromSetter: true } }));
@@ -495,12 +504,11 @@ function setDnsPollSec(sec) {
 }
 function getHistoryPollSec() {
 	if (typeof zrpc.getHistoryPollSec === 'function') return zrpc.getHistoryPollSec();
-	try { var r = localStorage.getItem('zora_history_poll_sec'); if (r !== null && r !== '') { var v = Number(r); if (v === 15 || v === 30 || v === 60) return v; } } catch (e) {}
-	return 15;
+	return readLocalCadence('zora_history_poll_sec', [5, 15, 30], 15);
 }
 function setHistoryPollSec(sec) {
 	if (typeof zrpc.setHistoryPollSec === 'function') return zrpc.setHistoryPollSec(sec);
-	var n = Number(sec), v = (n === 15 || n === 30 || n === 60) ? n : 15;
+	var n = Number(sec), v = (n === 5 || n === 15 || n === 30) ? n : 15;
 	try { localStorage.setItem('zora_history_poll_sec', String(v)); } catch (e) {}
 	if (typeof zrpc.syncRemotePrefs === 'function') zrpc.syncRemotePrefs({ history_poll_sec: v });
 	window.dispatchEvent(new CustomEvent('zora:poll-changed', { detail: { key: 'history_poll_sec', sec: v, fromSetter: true } }));
@@ -508,12 +516,11 @@ function setHistoryPollSec(sec) {
 }
 function getSiteProbeSec() {
 	if (typeof zrpc.getSiteProbeSec === 'function') return zrpc.getSiteProbeSec();
-	try { var r = localStorage.getItem('zora_site_probe_sec'); if (r !== null && r !== '') { var v = Number(r); if (v === 0 || v === 30 || v === 60 || v === 120) return v; } } catch (e) {}
-	return 30;
+	return readLocalCadence('zora_site_probe_sec', [0, 15, 30, 60], 30);
 }
 function setSiteProbeSec(sec) {
 	if (typeof zrpc.setSiteProbeSec === 'function') return zrpc.setSiteProbeSec(sec);
-	var n = Number(sec), v = (n === 0 || n === 30 || n === 60 || n === 120) ? n : 30;
+	var n = Number(sec), v = (n === 0 || n === 15 || n === 30 || n === 60) ? n : 30;
 	try { localStorage.setItem('zora_site_probe_sec', String(v)); } catch (e) {}
 	if (typeof zrpc.syncRemotePrefs === 'function') zrpc.syncRemotePrefs({ site_probe_sec: v });
 	window.dispatchEvent(new CustomEvent('zora:poll-changed', { detail: { key: 'site_probe_sec', sec: v, fromSetter: true } }));
@@ -521,12 +528,11 @@ function setSiteProbeSec(sec) {
 }
 function getEvlogPollSec() {
 	if (typeof zrpc.getEvlogPollSec === 'function') return zrpc.getEvlogPollSec();
-	try { var r = localStorage.getItem('zora_evlog_poll_sec'); if (r !== null && r !== '') { var v = Number(r); if (v === 3 || v === 5 || v === 10) return v; } } catch (e) {}
-	return 5;
+	return readLocalCadence('zora_evlog_poll_sec', [1, 3, 10], 3);
 }
 function setEvlogPollSec(sec) {
 	if (typeof zrpc.setEvlogPollSec === 'function') return zrpc.setEvlogPollSec(sec);
-	var n = Number(sec), v = (n === 3 || n === 5 || n === 10) ? n : 5;
+	var n = Number(sec), v = (n === 1 || n === 3 || n === 10) ? n : 3;
 	try { localStorage.setItem('zora_evlog_poll_sec', String(v)); } catch (e) {}
 	if (typeof zrpc.syncRemotePrefs === 'function') zrpc.syncRemotePrefs({ evlog_poll_sec: v });
 	window.dispatchEvent(new CustomEvent('zora:poll-changed', { detail: { key: 'evlog_poll_sec', sec: v, fromSetter: true } }));
@@ -1061,19 +1067,19 @@ return baseclass.extend({
 				segBtns([1, 2, 5].map(function(sec) { return fmtSecOpt(sec, 2); }), 'data-set-poll', curPoll) +
 			'</div><div class="zora-field-hint">' + esc(L('控制实时流量曲线、终端速率、活跃连接与终端/应用抽屉刷新频率（后端采样周期 2 秒）。', 'Controls Real-Time chart, Client rates, Live Flows & open Inspector drawers (backend samples every 2s).')) + '</div></div>' +
 			'<div><div class="zora-field-label">' + esc(zi18n.t('studio.slow_poll_interval')) + '</div><div class="seg-control">' +
-				segBtns([10, 15, 30].map(function(sec) { return fmtSecOpt(sec, 10); }), 'data-set-slow-poll', curSlowPoll) +
+				segBtns([5, 15, 30].map(function(sec) { return fmtSecOpt(sec, 15); }), 'data-set-slow-poll', curSlowPoll) +
 			'</div><div class="zora-field-hint">' + esc(L('控制网关状态、代理拓扑、终端活动、应用排行、分流与安全概览卡片的轮询周期。', 'Controls Gateway, Topology, Activity, Apps, Auto-Direct & Security overview cards.')) + '</div></div>' +
 			'<div><div class="zora-field-label">' + esc(zi18n.t('studio.dns_poll_interval')) + '</div><div class="seg-control">' +
-				segBtns([3, 5, 10, 0].map(function(sec) { return fmtSecOpt(sec, 3); }), 'data-set-dns-poll', curDnsPoll) +
+				segBtns([0, 1, 3, 10].map(function(sec) { return fmtSecOpt(sec, 3); }), 'data-set-dns-poll', curDnsPoll) +
 			'</div><div class="zora-field-hint">' + esc(L('控制域名与 DNS 雷达卡片（学习样本与拦截排行）自动刷新间隔，关闭后仅手动刷新。', 'Controls Domains & DNS Radar card (samples & blocked hits) auto-refresh; set Off for manual only.')) + '</div></div>' +
 			'<div><div class="zora-field-label">' + esc(zi18n.t('studio.history_poll_interval')) + '</div><div class="seg-control">' +
-				segBtns([15, 30, 60].map(function(sec) { return fmtSecOpt(sec, 15); }), 'data-set-history-poll', curHistPoll) +
+				segBtns([5, 15, 30].map(function(sec) { return fmtSecOpt(sec, 15); }), 'data-set-history-poll', curHistPoll) +
 			'</div><div class="zora-field-hint">' + esc(L('控制实时流量卡片切换至 1h / 24h / 7d 等历史视图时的静默刷新周期。', 'Controls background refresh cadence when Real-Time chart views 1h / 24h / 7d historical spans.')) + '</div></div>' +
 			'<div><div class="zora-field-label">' + esc(zi18n.t('studio.site_probe_interval')) + '</div><div class="seg-control">' +
-				segBtns([30, 60, 120, 0].map(function(sec) { return fmtSecOpt(sec, 30); }), 'data-set-site-probe', curSiteProbe) +
+				segBtns([0, 15, 30, 60].map(function(sec) { return fmtSecOpt(sec, 30); }), 'data-set-site-probe', curSiteProbe) +
 			'</div><div class="zora-field-hint">' + esc(L('控制延迟卡片内 8 个国内外站点的浏览器定时测速间隔，关闭后仅手动点击测速。', 'Controls periodic browser RTT probes for the 8 sites in the Latency card; set Off for manual only.')) + '</div></div>' +
 			'<div><div class="zora-field-label">' + esc(zi18n.t('studio.evlog_poll_interval')) + '</div><div class="seg-control">' +
-				segBtns([3, 5, 10].map(function(sec) { return fmtSecOpt(sec, 5); }), 'data-set-evlog-poll', curEvlogPoll) +
+				segBtns([1, 3, 10].map(function(sec) { return fmtSecOpt(sec, 3); }), 'data-set-evlog-poll', curEvlogPoll) +
 			'</div><div class="zora-field-hint">' + esc(L('控制「日志」页开启自动刷新时的拉取间隔；切后台或暂停时全部自动休眠。', 'Controls polling interval when Auto-Refresh is enabled in Logs; all timers pause in background tabs.')) + '</div></div>';
 
 		var extLink = '<a class="btn-tactile" href="' + window.L.url('admin/system/system') + '" style="display:inline-flex;align-items:center;gap:5px;text-decoration:none;flex-shrink:0;">' +
@@ -1880,7 +1886,8 @@ return baseclass.extend({
 				((Number(f.skipped) || 0) > 0 ? dom.badge(L('跳过', 'Skipped') + ' ' + f.skipped, 'tabular', { title: L('已跳过不支持的修饰符或元素隐藏规则', 'Skipped unsupported modifiers/cosmetic rules') }) : '') +
 				(f.last_error ? dom.badge(L('拉取失败', 'Fetch error'), 'is-danger', { title: f.last_error }) : '') +
 				(f.truncated ? dom.badge(L('已截断', 'Truncated') + ' ' + (f.imported || 0) + '/' + (f.total || 0), 'is-warn') : '') +
-				'</div><div class="zora-feed-sub mono" title="' + esc(f.url || '') + '">' + esc(f.url || '') + ' · ' + esc(L('上次刷新', 'Last refresh')) + ': ' + (f.last ? fmtTime(f.last) : esc(L('从未', 'Never'))) + '</div></div>' +
+				'</div><div class="zora-feed-sub mono" title="' + esc(f.url || '') + '">' + esc(f.url || '') + ' · ' + esc(L('上次刷新', 'Last refresh')) + ': ' + (f.last ? fmtTime(f.last) : esc(L('从未', 'Never'))) + '</div>' +
+				(f.last_error ? '<div class="zora-feed-error" role="alert">' + esc(String(f.last_error)) + '</div>' : '') + '</div>' +
 				'<div class="zora-feed-controls"><select class="zora-select" data-feed-iv="' + esc(f.id) + '">' +
 					intervals.map(function(o) { return '<option value="' + o.v + '" ' + (curIv === o.v ? 'selected' : '') + '>' + esc(o.l) + '</option>'; }).join('') +
 				'</select>' + actBtn(L('立即刷新', 'Refresh'), 'btn-tactile', { 'data-feed-refresh': f.id }) + actBtn(L('删除', 'Delete'), 'btn-ghost is-danger-txt', { 'data-feed-del': f.id }) + '</div></div>';
@@ -3033,7 +3040,7 @@ return baseclass.extend({
 			if (!lr || lr.status !== 'failed') return '';
 			var consec = Number(lr.consecutive_failures || 0);
 			var errTxt = String(lr.error || '');
-			var head = L('巡逻失败', 'Patrol failed') +
+			var head = L('检测失败', 'Check failed') +
 				(consec > 1 ? L('（连续 ' + consec + ' 晚）', ' (' + consec + ' nights in a row)') : '');
 			return '<strong>' + esc(head) + '</strong>' +
 				(errTxt ? ' <span class="mono">' + esc(errTxt) + '</span>' : '');
@@ -3045,9 +3052,9 @@ return baseclass.extend({
 		var adHasLastRun = !!(adLastRun.updated || adLastRun.members_count != null || adLastRun.rejected_count != null);
 		var adLastRunHtml = adHasLastRun
 			? ('<div class="zora-muted-note mono zora-ad-set-summary" id="zora-ad-set-summary">' +
-				esc(L('上次运行', 'Last run')) + ': ' +
+				esc(L('上次检查', 'Checked')) + ': ' +
 				(adLastRun.updated ? esc(fmtTime(adLastRun.updated)) : esc(L('暂无记录', 'Never'))) +
-				' · ' + esc(L('已提升 ' + (Number(adLastRun.members_count) || 0) + ' 条', (Number(adLastRun.members_count) || 0) + ' promoted')) +
+				' · ' + esc(L('已直连 ' + (Number(adLastRun.members_count) || 0) + ' 条', (Number(adLastRun.members_count) || 0) + ' direct')) +
 				' · ' + esc(L('已排除 ' + (Number(adLastRun.rejected_count) || 0) + ' 条', (Number(adLastRun.rejected_count) || 0) + ' rejected')) +
 			'</div>')
 			: '<div class="zora-muted-note mono zora-ad-set-summary" id="zora-ad-set-summary" hidden></div>';
@@ -3074,7 +3081,7 @@ return baseclass.extend({
 		var dgSecDefs = [
 			{ k: 'traffic', t: L('流量总览', 'Traffic Overview'), fb: true },
 			{ k: 'top_clients', t: L('Top 终端', 'Top Clients'), fb: true },
-			{ k: 'autodirect', t: L('自动巡检摘要', 'Auto-Direct Summary'), fb: true },
+			{ k: 'autodirect', t: L('自动直连摘要', 'Auto-Direct Summary'), fb: true },
 			{ k: 'security', t: L('安全与新设备', 'Security & New Devices'), fb: true },
 			{ k: 'dns_block', t: L('DNS 拦截', 'DNS Blocks'), fb: false },
 			{ k: 'proxy_ledger', t: L('代理账本', 'Proxy Ledger'), fb: false },
@@ -3083,7 +3090,7 @@ return baseclass.extend({
 		];
 		var adNotifyBits = [];
 		if (evMap.autodirect_change !== false) adNotifyBits.push(L('变动即时', 'Changes'));
-		if (evMap.autodirect_patrol === true) adNotifyBits.push(L('巡检全量摘要', 'Patrol summary'));
+		if (evMap.autodirect_patrol === true) adNotifyBits.push(L('自动直连完整摘要', 'Auto-Direct summary'));
 		if (dgSecOn('autodirect', true)) adNotifyBits.push(L('并入日报', 'In digest'));
 		var adNotifyTxt = adNotifyBits.length ? adNotifyBits.join(' + ') : L('已关闭', 'Off');
 		var adNotifyHtml = '<div class="zora-muted-note mono zora-ad-set-summary" id="zora-ad-notify-summary">' +
@@ -3177,19 +3184,19 @@ return baseclass.extend({
 						'<div class="card-head">' +
 							'<div style="min-width:0;flex:1;">' +
 								'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-									'<h2 class="card-title">' + esc(L('自动巡检', 'Auto-Direct')) + '</h2>' +
+									'<h2 class="card-title">' + esc(L('自动直连', 'Auto-Direct')) + '</h2>' +
 									'<span class="badge-pill ' + adModeCls + '" id="zora-ad-set-badge">' + esc(adModeTxt) + '</span>' +
 								'</div>' +
-								'<p class="zora-card-desc">' + esc(L('每日自动探测直连可达性并同步至 Honk 直连分组', 'Daily direct-reachability patrol & Honk AutoDirect sync')) + '</p>' +
+								'<p class="zora-card-desc">' + esc(L('自动检测掉入兜底代理的域名，可直连的切到直连', 'Patrols fallback-proxied domains and routes reachable ones direct')) + '</p>' +
 							'</div>' +
 							'<button type="button" class="zora-switch" id="zora-ad-set-en" role="switch" aria-checked="' + String(adEnabled) + '"></button>' +
 						'</div>' +
 						'<div class="zora-set-stack">' +
 							adFailHtml +
 							'<div class="zora-form-grid-2 zora-ad-set-grid">' +
-								'<label class="zora-field"><span>' + esc(L('来源分组 (待巡逻)', 'Source Group')) + '</span><select class="zora-select" id="zora-ad-set-src">' + adGroupOptsHtml(adGroups, adSrcGrp) + '</select></label>' +
-								'<label class="zora-field"><span>' + esc(L('目标分组 (自动直连)', 'Target Group')) + '</span><select class="zora-select" id="zora-ad-set-tgt">' + adGroupOptsHtml(adGroups, adTgtGrp) + '</select></label>' +
-								'<label class="zora-field"><span>' + esc(L('每日运行时间', 'Daily Patrol Hour')) + '</span><select class="zora-select tabular" id="zora-ad-set-hour">' + adHourOpts + '</select></label>' +
+								'<label class="zora-field"><span>' + esc(L('来源分组 (兜底代理)', 'Source Group (Fallback Proxy)')) + '</span><select class="zora-select" id="zora-ad-set-src">' + adGroupOptsHtml(adGroups, adSrcGrp) + '</select></label>' +
+								'<label class="zora-field"><span>' + esc(L('目标分组 (自动直连)', 'Target Group (Auto-Direct)')) + '</span><select class="zora-select" id="zora-ad-set-tgt">' + adGroupOptsHtml(adGroups, adTgtGrp) + '</select></label>' +
+								'<label class="zora-field"><span>' + esc(L('每日检查时间', 'Daily Check Hour')) + '</span><select class="zora-select tabular" id="zora-ad-set-hour">' + adHourOpts + '</select></label>' +
 								'<label class="zora-field"><span>' + esc(L('单次新探上限 (1–200)', 'Max New Probes (1–200)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ad-set-maxnew', min: 1, max: 200, step: 1, value: adMaxNew }) + '</label>' +
 								'<label class="zora-field"><span>' + esc(L('疑似复测上限 (0–100)', 'Max Retests (0–100)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ad-set-retest', min: 0, max: 100, step: 1, value: adRetest }) + '</label>' +
 								'<label class="zora-field"><span>' + esc(L('失败冷却 (天, 1–90)', 'Failure Cooldown (1–90d)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ad-set-retry', min: 1, max: 90, step: 1, value: adRetry }) + '</label>' +
@@ -3203,8 +3210,8 @@ return baseclass.extend({
 							'</label>' +
 							'<div class="zora-btn-row">' +
 								'<button type="button" class="btn-tactile is-primary" id="zora-ad-set-save">' + esc(L('保存配置', 'Save Config')) + '</button>' +
-								'<button type="button" class="btn-ghost" id="zora-ad-set-dry"' + (adWritable ? '' : ' disabled') + '>' + esc(L('试跑预览 (Dry Run)', 'Dry Run')) + '</button>' +
-								'<button type="button" class="btn-ghost" id="zora-ad-set-run"' + (adWritable ? '' : ' disabled') + '>' + esc(L('立即执行巡检', 'Run Now')) + '</button>' +
+								'<button type="button" class="btn-ghost" id="zora-ad-set-dry"' + (adWritable ? '' : ' disabled') + ' title="' + esc(L('仅预览检测结果，不修改规则', 'Preview results only; no rule changes')) + '">' + esc(L('模拟检测', 'Preview')) + '</button>' +
+								'<button type="button" class="btn-ghost" id="zora-ad-set-run"' + (adWritable ? '' : ' disabled') + '>' + esc(L('立即检查', 'Run Check')) + '</button>' +
 							'</div>' +
 							adLastRunHtml +
 							adNotifyHtml +
@@ -3361,9 +3368,9 @@ return baseclass.extend({
 			if (sumEl && (lr.updated || lr.members_count != null || lr.rejected_count != null)) {
 				sumEl.hidden = false;
 				sumEl.textContent =
-					L('上次运行', 'Last run') + ': ' +
+					L('上次检查', 'Checked') + ': ' +
 					(lr.updated ? fmtTime(lr.updated) : L('暂无记录', 'Never')) +
-					' · ' + L('已提升 ' + (Number(lr.members_count) || 0) + ' 条', (Number(lr.members_count) || 0) + ' promoted') +
+					' · ' + L('已直连 ' + (Number(lr.members_count) || 0) + ' 条', (Number(lr.members_count) || 0) + ' direct') +
 					' · ' + L('已排除 ' + (Number(lr.rejected_count) || 0) + ' 条', (Number(lr.rejected_count) || 0) + ' rejected');
 			}
 		};
@@ -3384,7 +3391,7 @@ return baseclass.extend({
 					if (self.ov && self.ov.zwidgets && self.ov.zwidgets.data && self.ov.zwidgets.data.autodirect) {
 						self.ov.zwidgets.data.autodirect.enabled = next;
 					}
-					toast(next ? L('已开启每日自动巡检', 'Auto-Direct daily patrol enabled') : L('已关闭每日自动巡检', 'Auto-Direct daily patrol disabled'), 'ok');
+					toast(next ? L('已开启每日自动直连检查', 'Auto-Direct daily check enabled') : L('已关闭每日自动直连检查', 'Auto-Direct daily check disabled'), 'ok');
 				}).catch(function(e) {
 					adSw.setAttribute('aria-checked', String(prev));
 					toast(e.message || L('切换失败', 'Toggle failed'), 'danger');
@@ -3396,7 +3403,7 @@ return baseclass.extend({
 		if (adSaveBtn) {
 			adSaveBtn.addEventListener('click', function() {
 				var adSpecs = [
-					{ id: 'zora-ad-set-hour',    key: 'run_hour',      min: 0,   max: 23,  intOnly: true,  label: L('每日运行时间', 'Daily Patrol Hour') },
+					{ id: 'zora-ad-set-hour',    key: 'run_hour',      min: 0,   max: 23,  intOnly: true,  label: L('每日检查时间', 'Daily Check Hour') },
 					{ id: 'zora-ad-set-maxnew',  key: 'max_new',       min: 1,   max: 200, intOnly: true,  label: L('单次新探上限', 'Max New Probes') },
 					{ id: 'zora-ad-set-retest',  key: 'retest_max',    min: 0,   max: 100, intOnly: true,  label: L('疑似复测上限', 'Max Retests') },
 					{ id: 'zora-ad-set-retry',   key: 'retry_days',    min: 1,   max: 90,  intOnly: true,  label: L('失败冷却 (天)', 'Failure Cooldown') },
@@ -3450,7 +3457,7 @@ return baseclass.extend({
 				adSaveBtn.disabled = true;
 				zrpc.callAutoDirectAct('set_config', JSON.stringify(payload)).then(function() {
 					adSaveBtn.classList.remove('is-dirty'); self.updateDirtyBar();
-					toast(L('自动巡检配置已保存', 'Auto-Direct settings saved'), 'ok');
+					toast(L('自动直连配置已保存', 'Auto-Direct settings saved'), 'ok');
 					return zrpc.callAutoDirectView().catch(function() { return null; });
 				}).then(function(nextAd) {
 					if (nextAd && nextAd.success !== false) {
@@ -3462,7 +3469,7 @@ return baseclass.extend({
 						syncAutoDirectUi(self.notifyData.autodirect);
 					}
 				}).catch(function(e) {
-					toast(e.message || L('保存自动巡检配置失败', 'Failed to save Auto-Direct settings'), 'danger');
+					toast(e.message || L('保存自动直连配置失败', 'Failed to save Auto-Direct settings'), 'danger');
 				}).finally(function() {
 					adSaveBtn.disabled = false;
 				});
@@ -3474,9 +3481,9 @@ return baseclass.extend({
 			adDryBtn.addEventListener('click', function() {
 				adDryBtn.disabled = true;
 				zrpc.callAutoDirectAct('dry_run', '').then(function() {
-					toast(L('已触发试跑预览，可在首页「直连」卡片查看日志', 'Dry run triggered; check logs in the Direct card on Overview'), 'ok');
+					toast(L('已开始模拟检测，可在首页「自动直连」卡片查看结果', 'Preview started; check results in the Auto-Direct card on Overview'), 'ok');
 				}).catch(function(e) {
-					toast(e.message || L('试跑预览失败', 'Dry run failed'), 'danger');
+					toast(e.message || L('模拟检测失败', 'Preview failed'), 'danger');
 				}).finally(function() {
 					adDryBtn.disabled = false;
 				});
@@ -3488,9 +3495,9 @@ return baseclass.extend({
 			adRunBtn.addEventListener('click', function() {
 				adRunBtn.disabled = true;
 				zrpc.callAutoDirectAct('run', '').then(function() {
-					toast(L('已触发自动直连巡检（后台运行）', 'Auto-Direct patrol started in background'), 'ok');
+					toast(L('已开始自动直连检查（后台运行）', 'Auto-Direct check started in background'), 'ok');
 				}).catch(function(e) {
-					toast(e.message || L('启动巡检失败', 'Failed to start patrol'), 'danger');
+					toast(e.message || L('启动检查失败', 'Failed to start check'), 'danger');
 				}).finally(function() {
 					adRunBtn.disabled = false;
 				});
@@ -3656,7 +3663,7 @@ return baseclass.extend({
 			var secMap = (self.notifyData && self.notifyData.alertCfg && self.notifyData.alertCfg.report_sections) || dgSections;
 			var bits = [];
 			if (em.autodirect_change !== false) bits.push(L('变动即时', 'Changes'));
-			if (em.autodirect_patrol === true) bits.push(L('巡检全量摘要', 'Patrol summary'));
+			if (em.autodirect_patrol === true) bits.push(L('自动直连完整摘要', 'Auto-Direct summary'));
 			if (secMap.autodirect !== false) bits.push(L('并入日报', 'In digest'));
 			var badge = box.querySelector('.badge-pill');
 			if (badge) badge.textContent = bits.length ? bits.join(' + ') : L('已关闭', 'Off');

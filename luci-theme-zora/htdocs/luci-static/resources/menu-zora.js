@@ -680,7 +680,7 @@ function buildOverlayMarkup(ver, hasCore) {
 	var grp = function(id, lbl, body) { return '<div><div id="' + id + '" class="zora-sec-label" style="margin-bottom:6px;">' + escHtml(lbl) + '</div>' + body + '</div>'; };
 	var coreControls = hasCore
 		? (grp('zora-studio-lbl-poll', T('studio.poll_interval'), segBtns('data-zora-set-poll', [['1', '1s'], ['2', '2s'], ['5', '5s']])) +
-			grp('zora-studio-lbl-slow-poll', T('studio.slow_poll_interval'), segBtns('data-zora-set-slow-poll', [['10', '10s'], ['15', '15s'], ['30', '30s']])) +
+			grp('zora-studio-lbl-slow-poll', T('studio.slow_poll_interval'), segBtns('data-zora-set-slow-poll', [['5', '5s'], ['15', '15s'], ['30', '30s']])) +
 			'<div class="switch-row"><div class="switch-info"><span class="switch-title" id="zora-studio-lbl-bento-title">' + escHtml(Ltxt('Bento 布局', 'Bento Layout')) + '</span><span class="switch-desc" id="zora-studio-lbl-bento-desc">' + escHtml(Ltxt('重置所有卡片列宽、行高与显隐状态', 'Reset card widths, heights, and visibility')) + '</span></div>' +
 			'<button type="button" class="btn-tactile" id="zora-studio-reset-bento">' + escHtml(T('studio.reset_layout')) + '</button></div>')
 		: '';
@@ -1366,7 +1366,7 @@ return baseclass.extend({
 		root.querySelectorAll('[data-zora-set-slow-poll]').forEach(function(b) {
 			b.addEventListener('click', function() {
 				var raw = Number(b.getAttribute('data-zora-set-slow-poll'));
-				var sec = (raw === 10 || raw === 15 || raw === 30) ? raw : 10;
+				var sec = (raw === 5 || raw === 15 || raw === 30) ? raw : 15;
 				if (typeof zrpc.setSlowPollIntervalSec === 'function') {
 					sec = zrpc.setSlowPollIntervalSec(sec);
 				} else {
@@ -1691,10 +1691,10 @@ return baseclass.extend({
 	},
 
 	syncStudioUI: function() {
-		var pref = this.getThemePref(), wp = this.getWallpaperPref(), pollSec = 2, slowPollSec = 10;
+		var pref = this.getThemePref(), wp = this.getWallpaperPref(), pollSec = 2, slowPollSec = 15;
 		try { var pv = Number(localStorage.getItem('zora_poll_sec') || '2'); if (pv === 1 || pv === 2 || pv === 5) pollSec = pv; } catch (e) {}
 		if (typeof zrpc.getSlowPollIntervalSec === 'function') slowPollSec = zrpc.getSlowPollIntervalSec();
-		else { try { var sv = Number(localStorage.getItem('zora_slow_poll_sec') || '10'); if (sv === 10 || sv === 15 || sv === 30) slowPollSec = sv; } catch (e) {} }
+		else { try { var svRaw = localStorage.getItem('zora_slow_poll_sec'); if (svRaw !== null && svRaw !== '') { var sv = Number(svRaw); if (sv === 5 || sv === 15 || sv === 30) slowPollSec = sv; else localStorage.setItem('zora_slow_poll_sec', '15'); } } catch (e) {} }
 		document.querySelectorAll('[data-zora-set-pref]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-zora-set-pref') === pref); });
 		document.querySelectorAll('[data-zora-set-wallpaper]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-zora-set-wallpaper') === wp); });
 		document.querySelectorAll('[data-zora-set-poll]').forEach(function(b) { b.classList.toggle('is-active', Number(b.getAttribute('data-zora-set-poll')) === pollSec); });
@@ -2144,7 +2144,7 @@ return baseclass.extend({
 		}
 		var closeBtn = E('button', { 'type': 'button', 'class': 'zora-toast-x', 'aria-label': T('common.close') }, '×');
 		children.push(closeBtn);
-		var el = E('div', { 'class': 'zora-toast' }, children);
+		var el = E('div', { 'class': 'zora-toast' + (tone === 'danger' ? ' is-danger' : '') }, children);
 
 		var dismiss = function() {
 			if (el.classList.contains('is-leaving')) return;

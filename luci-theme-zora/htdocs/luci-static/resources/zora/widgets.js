@@ -103,6 +103,7 @@ var SVG_PROBE = mkSvg(13, S_STROKE, '<path d="M9 3h6"/><path d="M10 3v6.5L4.5 18
 var SVG_SPINNER = mkSvg(13, 'fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"', '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>');
 var SVG_INACTIVE = mkSvg(26, 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"', '<circle cx="12" cy="12" r="9"/><line x1="8.5" y1="8.5" x2="15.5" y2="15.5"/>');
 var SVG_PLUS = mkSvg(12, 'fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"', '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>');
+var SVG_PENCIL = mkSvg(12, S_STROKE, '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/>');
 var SVG_SEARCH = mkSvg(13, 'fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"', '<circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/>');
 var SVG_CLEAR = mkSvg(11, 'fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"', '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>');
 var WP_ZB_ATTRS = 'fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"';
@@ -297,6 +298,11 @@ function safeHtmlPatch(box, sigKey, nextSig, htmlBuilder, scrollSelectors) {
 
 /* Compact HTML / DOM factories */
 function emptyBox(txt, style) { return '<div class="clients-empty"' + (style ? ' style="' + style + '"' : '') + '>' + txt + '</div>'; }
+function cardLogLinkHtml(subtab) {
+	var id = subtab === 'flows' ? 'zora-lf-open-log' : 'zora-dr-open-log';
+	var key = subtab === 'flows' ? 'logs.open_flow_log' : 'logs.open_dns_log';
+	return '<button type="button" class="zora-ev-more-link" id="' + id + '" data-zora-open-logs="' + esc(subtab) + '">' + esc(zi18n.t(key)) + '</button>';
+}
 function pill(cls, txt, extra) { return '<span class="badge-pill' + (cls ? ' ' + cls : '') + '"' + (extra || '') + '>' + txt + '</span>'; }
 function kv(cls, lbl, valHtml, subHtml, titleAttr) {
 	return '<div class="' + cls + '"' + (titleAttr ? ' title="' + esc(titleAttr) + '"' : '') + '><span class="zora-kpi-lbl">' + lbl + '</span>' + valHtml + (subHtml || '') + '</div>';
@@ -634,7 +640,7 @@ return baseclass.extend({
 		var inst = Object.create(this);
 		Object.assign(inst, {
 			ov: ov, data: {}, flowsMode: 'all', flowsFrozen: false, dnsTab: 'samples', dnsRange: '24h', dnsHitsView: 'top', dnsFrozen: false,
-			_dnsLiveTimer: null, _dnsLiveIntervalMs: 0, _dnsInFlight: false, _lfLiveBusy: false, editingGroupId: null, _flowsSeq: 0, _classifyTarget: null,
+			_dnsLiveTimer: null, _dnsLiveIntervalMs: 0, _dnsInFlight: false, _lfLiveBusy: false, _lfMenuOpen: false, _lfMenuBtn: null, _lfMenuCleanup: null, editingGroupId: null, _flowsSeq: 0, _classifyTarget: null,
 			_adDryOpen: false, _adDryPending: false, _adDryDismissed: false, _adDryTimers: [],
 			groupDrawerEl: null, classifyModalEl: null, splitDrawerEl: null, _classifyKeepInspector: false,
 			_wpSites: {}, _wpSiteHist: {}, _wpSiteTimer: null, _wpSiteIntervalMs: 0, _wpProbeInFlight: false, _wpProbeAutoDone: false, _wpSplitState: null, _wpSplitSeq: 0, _wpAsnCache: {},
@@ -671,6 +677,7 @@ return baseclass.extend({
 	closeAllOverlays: function(alsoScrim) {
 		this._classifyKeepInspector = false;
 		this.closeGroupSchedMenu();
+		this.closeFlowMenu(false);
 		this._closeWpCalPop();
 		if (this.groupDrawerEl) this.groupDrawerEl.classList.remove('is-open');
 		if (this.classifyModalEl) this.classifyModalEl.classList.remove('is-open');
@@ -694,6 +701,7 @@ return baseclass.extend({
 		if (this._wpSiteTimer) { clearInterval(this._wpSiteTimer); this._wpSiteTimer = null; this._wpSiteIntervalMs = 0; }
 		this._wpBrushing = false;
 		this.closeGroupSchedMenu();
+		this.closeFlowMenu(false);
 		if (this._dnsLiveTimer) { clearInterval(this._dnsLiveTimer); this._dnsLiveTimer = null; this._dnsLiveIntervalMs = 0; }
 		if (Array.isArray(this._adDryTimers)) { this._adDryTimers.forEach(clearTimeout); this._adDryTimers = []; }
 	},
@@ -712,16 +720,23 @@ return baseclass.extend({
 
 	buildShell: function(cfg, meta) {
 		var self = this, id = cfg.id, en = zi18n.isEn(); meta = meta || {};
-		var shell = function(title, leftExtra, rightEls, bodyId, footerEl) {
-			var kids = [
+		var shell = function(title, leftExtra, rightEls, bodyId) {
+			var body = E('div', { 'class': 'bento-body', id: bodyId });
+			if (bodyId === 'zora-lf-body' || bodyId === 'zora-dr-body') {
+				body.addEventListener('click', function(ev) {
+					var btn = ev.target && ev.target.closest ? ev.target.closest('[data-zora-open-logs]') : null;
+					if (!btn || (body.contains && !body.contains(btn))) return;
+					var subtab = btn.getAttribute('data-zora-open-logs') || '';
+					if (subtab) window.dispatchEvent(new CustomEvent('zora:open-logs', { detail: { subtab: subtab } }));
+				});
+			}
+			return E('div', { 'class': 'bento-inner' }, [
 				E('div', { 'class': 'card-head' }, [
 					E('div', { 'class': 'card-head-left' }, [E('h2', { 'class': 'card-title' }, title)].concat(leftExtra || [])),
 					E('div', { 'class': 'card-head-right' }, rightEls)
 				]),
-				E('div', { 'class': 'bento-body', id: bodyId })
-			];
-			if (footerEl) kids.push(footerEl);
-			return E('div', { 'class': 'bento-inner' }, kids);
+				body
+			]);
 		};
 		var mkFreeze = function(btnId, frozen, sigProp, onClick) {
 			var b = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: btnId, click: onClick });
@@ -835,16 +850,18 @@ return baseclass.extend({
 			return wpShell;
 		}
 		if (id === 'autodirect') {
-			var adSetLbl = en ? 'Auto-Direct Settings' : '自动巡检设置', adDryLbl = L('试跑直连探测 (Dry Run)', 'Dry-run direct probe');
+			var adHint = L('自动检测掉入兜底代理的域名，可直连的切到直连', 'Patrols fallback-proxied domains and routes reachable ones direct');
+			var adSetLbl = L('自动直连设置', 'Auto-Direct Settings'), adDryLbl = L('模拟检测（仅预览，不修改规则）', 'Preview (no rule changes)');
 			var adSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ad-settings', title: adSetLbl, 'aria-label': adSetLbl, click: function() { self.ov.switchSurface('settings', false, 'notify'); } });
 			adSetBtn.innerHTML = SVG_GEAR; adSetBtn._adLang = zi18n.getLang();
 			var adDryBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ad-dryrun', 'data-ad-dry': '1', title: adDryLbl, 'aria-label': adDryLbl, click: function(ev) { self.handleAutoDirectDryRun(ev.currentTarget); } });
 			adDryBtn.innerHTML = SVG_PROBE; adDryBtn._adDrySig = '0|' + zi18n.getLang();
 			return shell(meta.title || zi18n.t('card.autodirect.title'), [
 				E('span', { 'class': 'badge-pill', id: 'zora-ad-mode' }, zi18n.t('common.probing')),
-				E('span', { 'class': 'zora-ad-fail-dot', id: 'zora-ad-fail-dot', hidden: true, 'data-tip': '' })
+				E('span', { 'class': 'zora-ad-fail-dot', id: 'zora-ad-fail-dot', hidden: true, 'data-tip': '' }),
+				E('span', { 'class': 'zora-ad-hint', id: 'zora-ad-hint', title: adHint, 'aria-label': adHint, tabindex: '0', style: 'display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;border:1px solid var(--hairline);color:var(--ink-muted);font-size:10px;font-weight:600;line-height:1;cursor:help;flex-shrink:0;' }, '?')
 			], [
-				E('button', { type: 'button', 'class': 'micro-pill', id: 'zora-ad-toggle', 'data-ad-toggle': '1', 'aria-pressed': 'false', click: function(ev) { self.handleAutoDirectToggle(ev.currentTarget); } }, [E('span', { 'class': 'pill-mini-dot', 'aria-hidden': 'true' }), E('span', { id: 'zora-ad-toggle-lbl' }, en ? 'Auto: Off' : '自动巡检: 关')]),
+				E('button', { type: 'button', 'class': 'micro-pill', id: 'zora-ad-toggle', 'data-ad-toggle': '1', 'aria-pressed': 'false', click: function(ev) { self.handleAutoDirectToggle(ev.currentTarget); } }, [E('span', { 'class': 'pill-mini-dot', 'aria-hidden': 'true' }), E('span', { id: 'zora-ad-toggle-lbl' }, en ? 'Auto: Off' : '自动直连: 关')]),
 				adDryBtn, adSetBtn
 			], 'zora-ad-body');
 		}
@@ -854,19 +871,13 @@ return baseclass.extend({
 				if (!self.flowsFrozen) self.refreshLiveFlows(false, true);
 				toast(self.flowsFrozen ? (isEn ? 'Live flows paused' : '实时流已暂停') : (isEn ? 'Live flows resumed' : '实时流已恢复'));
 			});
-			var lfFoot = E('div', { 'class': 'zora-card-foot' }, [
-				E('button', {
-					type: 'button', 'class': 'btn-ghost is-xs zora-card-log-link', id: 'zora-lf-open-log',
-					click: function() { window.dispatchEvent(new CustomEvent('zora:open-logs', { detail: { subtab: 'flows' } })); }
-				}, zi18n.t('logs.open_flow_log'))
-			]);
 			return shell(meta.title || zi18n.t('card.live_flows.title'), [E('span', { 'class': 'badge-pill is-accent', id: 'zora-lf-mode' }, '4-Way')], [
 				E('div', { 'class': 'seg-control zora-mini-seg', id: 'zora-lf-filters' }, [
 					{ k: 'all', l: en ? 'All' : '全部' }, { k: 'proxy', l: en ? 'Proxy' : '代理' }, { k: 'direct', l: en ? 'Direct' : '直连' }, { k: 'final', l: 'Final' }
 				].map(function(o) {
 					return E('button', { type: 'button', 'class': 'seg-btn' + (self.flowsMode === o.k ? ' is-active' : ''), 'data-lf-filter': o.k, click: function() { self.flowsMode = o.k; self.updateLiveFlowsHeader(); self.refreshLiveFlows(false, true); } }, o.l);
 				})), freezeBtn
-			], 'zora-lf-body', lfFoot);
+			], 'zora-lf-body');
 		}
 		if (id === 'dns_radar') {
 			var drFreezeBtn = mkFreeze('zora-dr-freeze', self.dnsFrozen, '_drFreezeSig', function() {
@@ -874,19 +885,18 @@ return baseclass.extend({
 				if (!self.dnsFrozen) self.refreshDnsRadar(false);
 				toast(self.dnsFrozen ? (isEn ? 'Domains live updates paused' : '域名实时刷新已暂停') : (isEn ? 'Domains live updates resumed' : '域名实时刷新已恢复'));
 			});
-			var drFoot = E('div', { 'class': 'zora-card-foot' }, [
-				E('button', {
-					type: 'button', 'class': 'btn-ghost is-xs zora-card-log-link', id: 'zora-dr-open-log',
-					click: function() { window.dispatchEvent(new CustomEvent('zora:open-logs', { detail: { subtab: 'dns' } })); }
-				}, zi18n.t('logs.open_dns_log'))
+			/* space #5: DNSSEC / passive-learn health moves into a header status pill */
+			var drHealthPill = E('span', { 'class': 'zora-dr-health-pill', id: 'zora-dr-health-pill', role: 'status', tabindex: '0', 'aria-label': en ? 'DNS security and learning status' : 'DNS 防护与学习状态' }, [
+				E('span', { 'class': 'zora-status-dot', 'aria-hidden': 'true' }),
+				E('span', { id: 'zora-dr-health-lbl' }, 'DNSSEC')
 			]);
-			return shell(meta.title || zi18n.t('card.dns_radar.title'), [], [
+			return shell(meta.title || zi18n.t('card.dns_radar.title'), [drHealthPill], [
 				E('div', { 'class': 'seg-control zora-mini-seg', id: 'zora-dr-tabs' }, [
 					{ k: 'samples', l: en ? 'DNS Samples' : '学习样本' }, { k: 'hits', l: en ? 'Blocked Hits' : '拦截排行' }
 				].map(function(o) {
 					return E('button', { type: 'button', 'class': 'seg-btn' + (self.dnsTab === o.k ? ' is-active' : ''), 'data-dr-tab': o.k, click: function() { self.dnsTab = o.k; self.updateDnsRadarHeader(); self.updateDnsRadar(); self.syncDnsLiveTimer(); if (!self.dnsFrozen) self.refreshDnsRadar(true); } }, o.l);
 				})), drFreezeBtn
-			], 'zora-dr-body', drFoot);
+			], 'zora-dr-body');
 		}
 		if (id === 'groups_curfew') {
 			var addLbl = en ? 'New Group' : '新建分组';
@@ -2138,7 +2148,7 @@ return baseclass.extend({
 		var self = this, en = zi18n.isEn(), next = !(this.data.autodirect && this.data.autodirect.enabled);
 		if (btn) btn.disabled = true;
 		zrpc.callAutoDirectAct('set_enabled', next ? '1' : '0').then(function() {
-			toast(next ? (en ? 'AutoDirect daily patrol enabled' : '已开启每日自动巡检') : (en ? 'AutoDirect daily patrol disabled' : '已关闭每日自动巡检'), 'ok');
+			toast(next ? (en ? 'Auto-Direct daily check enabled' : '已开启每日自动直连检测') : (en ? 'Auto-Direct daily check disabled' : '已关闭每日自动直连检测'), 'ok');
 			return safeCall(zrpc.callAutoDirectView());
 		}).then(function(res) {
 			if (res && res.success !== false) { self.data.autodirect = res; self.updateAutoDirect(); }
@@ -2153,7 +2163,7 @@ return baseclass.extend({
 		this.updateAutoDirect();
 		if (btn) { btn.disabled = true; btn.classList.add('is-spinning'); btn.innerHTML = SVG_SPINNER; btn._adDrySig = '1|' + zi18n.getLang(); }
 		zrpc.callAutoDirectAct('dry_run', '').then(function() {
-			toast(en ? 'AutoDirect dry run triggered' : '已触发 AutoDirect 试运行', 'ok');
+			toast(en ? 'Preview started' : '已开始模拟检测', 'ok');
 			var pollDry = function(isFinal) {
 				safeCall(zrpc.callAutoDirectView()).then(function(res) {
 					if (res && res.success !== false) {
@@ -2167,7 +2177,7 @@ return baseclass.extend({
 			self._adDryTimers.push(setTimeout(function() { pollDry(false); }, 3000), setTimeout(function() { pollDry(true); }, 8000));
 		}).catch(function(err) {
 			self._adDryPending = false; self.updateAutoDirect();
-			toast((en ? 'Dry run failed: ' : '试运行失败: ') + (err.message || ''), 'danger');
+			toast((en ? 'Preview failed: ' : '模拟检测失败: ') + (err.message || ''), 'danger');
 		}).finally(function() {
 			if (btn && !self._adDryPending) { btn.classList.remove('is-spinning'); btn.disabled = false; btn.innerHTML = SVG_PROBE; btn._adDrySig = '0|' + zi18n.getLang(); }
 			self.updateAutoDirect();
@@ -2179,7 +2189,7 @@ return baseclass.extend({
 		var lang = zi18n.getLang(), en = (lang === 'en'), d = this.data.autodirect, self = this;
 		var modeEl = ov.byId('zora-ad-mode'), failDot = ov.byId('zora-ad-fail-dot'), toggleBtn = ov.byId('zora-ad-toggle'), dryBtn = ov.byId('zora-ad-dryrun'), adSetBtn = ov.byId('zora-ad-settings');
 		if (adSetBtn && adSetBtn._adLang !== lang) {
-			var adSetLbl = en ? 'Auto-Direct Settings' : '自动巡检设置';
+			var adSetLbl = L('自动直连设置', 'Auto-Direct Settings');
 			adSetBtn.title = adSetLbl; adSetBtn.setAttribute('aria-label', adSetLbl); adSetBtn._adLang = lang;
 		}
 		if (!d) {
@@ -2187,12 +2197,12 @@ return baseclass.extend({
 			safeHtmlPatch(box, '_adSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))); }); return;
 		}
 
-		var lastRun = (d && d.last_run) || {}, failing = (lastRun.status === 'failed'), consec = Number(lastRun.consecutive_failures || 0), errMsg = String(lastRun.error || '');
+		var lastRun = (d && d.last_run) || {}, errMsg = String(lastRun.error || ''), hasErr = errMsg.trim().length > 0, failing = (lastRun.status === 'failed') || hasErr, consec = Number(lastRun.consecutive_failures || 0);
 		if (failDot) {
 			var showDot = !!(d.available && failing);
 			failDot.hidden = !showDot;
 			if (showDot) {
-				var dotTip = (en ? 'Patrol failed' : '巡逻失败') +
+				var dotTip = (en ? 'Check failed' : '检测失败') +
 					(consec > 1 ? (en ? (' (' + consec + ' nights)') : ('（连续 ' + consec + ' 晚）')) : '') +
 					(errMsg ? (': ' + errMsg) : '');
 				if (failDot.getAttribute('data-tip') !== dotTip) failDot.setAttribute('data-tip', dotTip);
@@ -2209,21 +2219,21 @@ return baseclass.extend({
 			if (modeEl.className !== nextCls) modeEl.className = nextCls;
 			if (modeEl.textContent !== nextTxt) modeEl.textContent = nextTxt;
 		}
-		var roTitle = en ? 'Current engine only supports observing fallback domains; writing direct rules requires Honk' : '当前内核仅支持观测兜底域名；自动写入直连规则需 Honk';
+		var roTitle = en ? 'Current engine only supports watching fallback domains; Auto-Direct needs Honk' : '当前内核仅支持观察兜底域名；自动直连需要 Honk';
 		if (toggleBtn) {
 			var adOn = !!d.enabled, runHr = (typeof d.run_hour === 'number' && !isNaN(d.run_hour)) ? d.run_hour : 2, hrStr = pad2(runHr) + ':00';
 			toggleBtn.hidden = !d.available; toggleBtn.disabled = !(d.available && d.writable);
 			toggleBtn.classList.toggle('is-on', adOn); toggleBtn.setAttribute('aria-pressed', adOn ? 'true' : 'false');
-			var nextTogTxt = adOn ? (en ? 'Auto: On' : '自动巡检: 开') : (en ? 'Auto: Off' : '自动巡检: 关');
+			var nextTogTxt = adOn ? (en ? 'Auto: On' : '自动直连: 开') : (en ? 'Auto: Off' : '自动直连: 关');
 			var adTogLbl = toggleBtn.querySelector('#zora-ad-toggle-lbl');
 			if (adTogLbl && adTogLbl.textContent !== nextTogTxt) adTogLbl.textContent = nextTogTxt;
-			toggleBtn.title = d.writable ? (en ? ('Daily AutoDirect patrol at ' + hrStr + ' (' + (adOn ? 'Enabled' : 'Disabled') + ')') : ('每日 ' + hrStr + ' 自动巡检 (' + (adOn ? '已开启' : '已关闭') + ')')) : roTitle;
+			toggleBtn.title = d.writable ? (en ? ('Daily Auto-Direct check at ' + hrStr + ' (' + (adOn ? 'Enabled' : 'Disabled') + ')') : ('每日 ' + hrStr + ' 自动直连检查 (' + (adOn ? '已开启' : '已关闭') + ')')) : roTitle;
 		}
 		var dryRun = d.dry_run || {}, dryBusy = !!dryRun.running || !!this._adDryPending;
 		if (dryBtn) {
 			dryBtn.hidden = !d.available; dryBtn.classList.add('zora-icon-pill'); dryBtn.classList.toggle('is-spinning', dryBusy);
 			dryBtn.disabled = !(d.available && d.writable) || dryBusy; dryBtn.setAttribute('aria-busy', dryBusy ? 'true' : 'false');
-			var dryTip = !d.writable ? roTitle : (dryBusy ? L('试跑直连探测进行中…', 'Dry-run direct probe running…') : L('试跑直连探测 (Dry Run)', 'Dry-run direct probe'));
+			var dryTip = !d.writable ? roTitle : (dryBusy ? L('模拟检测进行中…', 'Preview running…') : L('模拟检测（仅预览，不修改规则）', 'Preview (no rule changes)'));
 			if (dryBtn.title !== dryTip) dryBtn.title = dryTip;
 			if (dryBtn.getAttribute('aria-label') !== dryTip) dryBtn.setAttribute('aria-label', dryTip);
 			var drySig = (dryBusy ? '1' : '0') + '|' + lang;
@@ -2231,7 +2241,7 @@ return baseclass.extend({
 		}
 		if (!d.available) {
 			if (safeHtmlPatch(box, '_adSig', 'inactive:' + lang + ':' + (d.reason || ''), function() {
-				return self.renderInactiveCard('autodirect', en ? 'AutoDirect Inactive' : 'AutoDirect 未激活', d.reason || (en ? 'No proxy engine detected' : '未检测到代理内核'));
+				return self.renderInactiveCard('autodirect', en ? 'Auto-Direct Inactive' : '自动直连未启用', d.reason || (en ? 'No proxy engine detected' : '未检测到代理内核'));
 			})) this.bindHideButtons(box);
 			return;
 		}
@@ -2252,46 +2262,49 @@ return baseclass.extend({
 		var patched = safeHtmlPatch(box, '_adSig', adSig, function() {
 			var lastRunStr = lastRun.updated ? fmtTime(lastRun.updated) : (en ? 'Never' : '未运行');
 			var summaryHtml = '<div class="zora-ad-summary tabular">' +
-				kv('zora-ad-stat', en ? 'Pending' : '待审兜底', '<strong style="white-space:nowrap;">' + candidates.length + '</strong>') +
-				kv('zora-ad-stat', en ? 'Priority' : '优先队列', '<strong style="white-space:nowrap;">' + priorities.length + '</strong>') +
-				kv('zora-ad-stat', en ? 'Promoted' : '已晋升直连', '<strong style="white-space:nowrap;">' + Number(lastRun.members_count || 0) + '</strong>') +
-				kv('zora-ad-stat', en ? 'Last Run' : '上次运行', '<strong style="white-space:nowrap;font-size:12px;overflow:hidden;text-overflow:ellipsis;" title="' + esc(lastRunStr) + '">' + esc(lastRunStr) + '</strong>') + '</div>';
+				kv('zora-ad-stat', en ? 'Found' : '新发现', '<strong style="white-space:nowrap;">' + candidates.length + '</strong>', '', en ? 'Recently fell back to proxy and not yet handled' : '最近掉入兜底代理、尚未处理的域名') +
+				kv('zora-ad-stat', en ? 'Queued' : '待测速', '<strong style="white-space:nowrap;">' + priorities.length + '</strong>', '', en ? 'Probed first on the next run for direct reachability' : '下次巡检优先检测直连可达性') +
+				kv('zora-ad-stat', en ? 'Direct' : '已直连', '<strong style="white-space:nowrap;">' + Number(lastRun.members_count || 0) + '</strong>', '', en ? 'Domains synced to the Honk direct group' : '已同步到 Honk 直连分组的域名') +
+				kv('zora-ad-stat', en ? 'Checked' : '上次检查', '<strong style="white-space:nowrap;font-size:12px;overflow:hidden;text-overflow:ellipsis;" title="' + esc(lastRunStr) + '">' + esc(lastRunStr) + '</strong>') + '</div>';
 
-			var dryHtml = '';
+			var dryHtml = '', dryRuleTip = L('仅预览检测结果，不修改规则', 'Preview results only; no rule changes');
 			if (self._adDryOpen || (dryBusy && !self._adDryDismissed)) {
-				var dryTitle = dryBusy ? (en ? 'Dry Run Output · Running…' : '试运行输出 · 试运行中…') : ((en ? 'Dry Run Output' : '试运行输出') + (dryTs ? (' · ' + fmtTime(dryTs)) : ''));
-				dryHtml = '<div class="zora-ad-dry-box"><div class="zora-ad-dry-head"><span class="tabular">' + esc(dryTitle) + '</span><span class="zora-ad-dry-acts">' +
+				var dryTitle = dryBusy ? (en ? 'Preview Result · Running…' : '模拟检测结果 · 检测中…') : ((en ? 'Preview Result' : '模拟检测结果') + (dryTs ? (' · ' + fmtTime(dryTs)) : ''));
+				dryHtml = '<div class="zora-ad-dry-box"><div class="zora-ad-dry-head"><span class="tabular" title="' + esc(dryRuleTip) + '">' + esc(dryTitle) + '</span><span class="zora-ad-dry-acts">' +
 					'<button type="button" class="btn-ghost is-xs" data-ad-dry-refresh="1">' + (en ? 'Refresh' : '刷新') + '</button>' +
 					'<button type="button" class="btn-ghost is-xs" data-ad-dry-close="1">' + (en ? 'Hide' : '收起') + '</button></span></div>' +
-					'<pre class="zora-ad-dry-pre mono">' + esc(dryLog.length ? dryLog.join('\n') : (dryBusy ? (en ? 'Running dry-run probe…' : '试运行中…') : (en ? 'No dry-run output yet' : '暂无试运行输出'))) + '</pre></div>';
+					'<pre class="zora-ad-dry-pre mono">' + esc(dryLog.length ? dryLog.join('\n') : (dryBusy ? (en ? 'Running preview…' : '模拟检测中…') : (en ? 'No preview result yet' : '暂无模拟检测结果'))) + '</pre></div>';
 			} else if (dryLog.length > 0 || dryBusy) {
-				var dryCol = dryBusy ? (en ? 'Dry Run Output · Running…' : '试运行输出 · 试运行中…') : ((en ? 'Dry Run Output' : '上次试运行输出') + (dryTs ? (' · ' + fmtTime(dryTs)) : ''));
-				dryHtml = '<div class="zora-ad-dry-box is-collapsed"><div class="zora-ad-dry-head"><span class="tabular">' + esc(dryCol) + '</span><span class="zora-ad-dry-acts"><button type="button" class="btn-ghost is-xs" data-ad-dry-open="1">' + (en ? 'Show' : '展开') + '</button></span></div></div>';
+				var dryCol = dryBusy ? (en ? 'Preview Result · Running…' : '模拟检测结果 · 检测中…') : ((en ? 'Preview Result' : '模拟检测结果') + (dryTs ? (' · ' + fmtTime(dryTs)) : ''));
+				dryHtml = '<div class="zora-ad-dry-box is-collapsed"><div class="zora-ad-dry-head"><span class="tabular" title="' + esc(dryRuleTip) + '">' + esc(dryCol) + '</span><span class="zora-ad-dry-acts"><button type="button" class="btn-ghost is-xs" data-ad-dry-open="1">' + (en ? 'Show' : '展开') + '</button></span></div></div>';
 			}
 
 			var candHtml = candidates.length
 				? '<div class="zora-ad-list">' + candidates.slice(0, 30).map(function(c) {
 					var pri = !!c.in_priority;
+					var priLabel = pri ? (en ? 'Unqueue' : '移出测速') : (en ? 'Queue Test' : '加入测速');
+					var priTip = pri ? (en ? 'Remove from the test queue' : '移出待测速名单') : (en ? 'Does not switch direct immediately; probed first on the next run and routed direct when reachable' : '不会立刻切直连；下次巡检优先检测，通过后自动切直连');
+					var keepTip = en ? 'Confirm this domain should stay proxied and stop suggesting it' : '确认该域名应走代理，不再提示';
 					return '<div class="zora-ad-row"><div class="zora-ad-main"><span class="mono zora-ad-dom" title="' + esc(c.domain) + '">' + esc(c.domain) + '</span>' +
-						'<span class="zora-muted-note tabular">' + fmtBytes(c.bytes || 0) + ' · ' + Number(c.hits || 1) + (en ? ' hits' : ' 次') + (pri ? (en ? ' · Priority' : ' · 已在优先队列') : '') + '</span></div>' +
-						'<div class="zora-ad-actions"><button type="button" class="micro-pill is-xs' + (pri ? ' is-active' : '') + '" data-ad-act="' + (pri ? 'unprioritize' : 'prioritize') + '" data-ad-target="' + esc(c.domain) + '"' + (!writable ? (' disabled title="' + esc(roTitle) + '"') : '') + '>' + (pri ? (en ? 'Unprioritize' : '取消优先') : (en ? 'Prioritize' : '优先直连')) + '</button>' +
-						'<button type="button" class="btn-ghost is-xs" data-ad-act="ignore" data-ad-target="' + esc(c.domain) + '" title="' + (en ? 'Confirm domain should stay proxied and remove from candidates' : '确认该域名应当走代理，移出候选列表') + '">' + (en ? 'Ignore' : '忽略') + '</button></div></div>';
+						'<span class="zora-muted-note tabular">' + fmtBytes(c.bytes || 0) + ' · ' + Number(c.hits || 1) + (en ? ' hits' : ' 次') + (pri ? (en ? ' · Queued' : ' · 待测速') : '') + '</span></div>' +
+						'<div class="zora-ad-actions"><button type="button" class="micro-pill is-xs' + (pri ? ' is-active' : '') + '" data-ad-act="' + (pri ? 'unprioritize' : 'prioritize') + '" data-ad-target="' + esc(c.domain) + '" title="' + esc(writable ? priTip : roTitle) + '"' + (!writable ? ' disabled' : '') + '>' + esc(priLabel) + '</button>' +
+						'<button type="button" class="btn-ghost is-xs" data-ad-act="ignore" data-ad-target="' + esc(c.domain) + '" title="' + esc(keepTip) + '">' + (en ? 'Keep Proxy' : '保持代理') + '</button></div></div>';
 				}).join('') + '</div>'
-				: emptyBox(en ? 'No suspected direct domains hitting Final fallback' : '当前暂无落入 Final 兜底组的疑似直连域名');
+				: emptyBox(en ? 'No fallback domains waiting for a direct test' : '暂无待检测的兜底域名');
 
 			var priHtml = priorities.length
-				? '<div class="zora-ad-pri-box zora-ad-pri-wrap"><div class="zora-field-label" style="margin-bottom:4px;">' + (en ? ('Priority Whitelist (' + priorities.length + ')') : ('优先探测白名单 (' + priorities.length + ')')) + '</div><div class="zora-chip-list">' +
+				? '<div class="zora-ad-pri-box zora-ad-pri-wrap"><div class="zora-field-label" style="margin-bottom:4px;">' + (en ? ('Test Queue (' + priorities.length + ')') : ('待测速名单 (' + priorities.length + ')')) + '</div><div class="zora-chip-list">' +
 					priorities.slice(0, 70).map(function(p) {
-						var rmLbl = en ? 'Remove from priority queue' : '移出优先队列';
+						var rmLbl = en ? 'Remove from the test queue' : '移出待测速名单';
 						return '<span class="zora-chip zora-ad-chip mono">' + esc(p) + (writable ? '<button type="button" class="zora-chip-x" data-ad-act="unprioritize" data-ad-target="' + esc(p) + '" title="' + rmLbl + '" aria-label="' + rmLbl + '">' + SVG_CLEAR + '</button>' : '') + '</span>';
 					}).join('') + '</div></div>' : '';
 
 			var statusBanner = '';
 			if (failing) {
-				var failHead = (en ? 'Patrol failed' : '巡逻失败') + (consec > 1 ? (en ? (' (' + consec + ' nights in a row)') : ('（连续 ' + consec + ' 晚）')) : '');
+				var failHead = (en ? 'Check failed' : '检测失败') + (consec > 1 ? (en ? (' (' + consec + ' nights in a row)') : ('（连续 ' + consec + ' 晚）')) : '');
 				statusBanner = '<div class="zora-ad-fail-banner" role="alert"><strong>' + esc(failHead) + '</strong>' + (errMsg ? (' <span class="mono">' + esc(errMsg) + '</span>') : '') + '</div>';
 			} else if (lastRun.status === 'no_candidates') {
-				statusBanner = '<div class="zora-ad-ok-note">' + esc(en ? 'No new candidates last run; groups unchanged' : '昨晚无新增候选，分组保持不变') + '</div>';
+				statusBanner = '<div class="zora-ad-ok-note">' + esc(en ? 'No new domains found last run; rules unchanged' : '昨晚无新发现域名，规则未变动') + '</div>';
 			}
 			var roBanner = !writable ? '<div class="zora-ad-readonly-note">' + esc(roTitle) + '</div>' : '';
 			return statusBanner + roBanner + summaryHtml + dryHtml + candHtml + priHtml;
@@ -2313,7 +2326,7 @@ return baseclass.extend({
 				if (!act || !tgt) return;
 				btn.disabled = true;
 				zrpc.callAutoDirectAct(act, tgt).then(function() {
-					toast(act === 'ignore' ? (en ? ('Ignored ' + tgt) : ('已忽略 ' + tgt)) : (act === 'prioritize' ? (en ? ('Prioritized ' + tgt) : ('已加入优先探测: ' + tgt)) : (en ? ('Removed from priority: ' + tgt) : ('已移出优先队列: ' + tgt))), 'ok');
+					toast(act === 'ignore' ? (en ? ('Kept as proxy: ' + tgt) : ('已设为保持代理: ' + tgt)) : (act === 'prioritize' ? (en ? ('Queued for test: ' + tgt) : ('已加入测速: ' + tgt)) : (en ? ('Removed from test queue: ' + tgt) : ('已移出测速: ' + tgt))), 'ok');
 					return safeCall(zrpc.callAutoDirectView());
 				}).then(function(res) {
 					if (res && res.success !== false) { self.data.autodirect = res; self.updateAutoDirect(); }
@@ -2337,7 +2350,7 @@ return baseclass.extend({
 	tickLiveFlows: function(didSlow) {
 		var self = this;
 		if (didSlow && this.flowsMode === 'all') return;
-		if (document.hidden || this.flowsFrozen || this._lfLiveBusy) return;
+		if (document.hidden || this.flowsFrozen || this._lfLiveBusy || this._lfMenuOpen) return;
 		if (this.ov && (this.ov.surface !== 'dashboard' || this.ov.livePaused || !this.ov.isWidgetVisible('live_flows'))) return;
 		var box = document.getElementById('zora-lf-body');
 		if (!box || box.offsetParent === null) return;
@@ -2350,6 +2363,53 @@ return baseclass.extend({
 		}).catch(function() {
 			self._lfLiveBusy = false;
 		});
+	},
+
+	/* space #13: overflow menu open/close with outside-click, Esc, arrow-key navigation and refresh pause */
+	openFlowMenu: function(btn) {
+		if (!btn) return;
+		var box = document.getElementById('zora-lf-body'); if (!box) return;
+		this.closeFlowMenu(false);
+		var wrap = btn.closest ? btn.closest('.zora-lf-more-wrap') : null;
+		var menu = wrap ? wrap.querySelector('.zora-lf-menu') : null;
+		if (!menu) return;
+		menu.hidden = false; menu.classList.add('is-open');
+		btn.setAttribute('aria-expanded', 'true');
+		this._lfMenuOpen = true; this._lfMenuBtn = btn;
+		var self = this;
+		var onDocClick = function(ev) { if (menu.contains(ev.target) || btn.contains(ev.target)) return; self.closeFlowMenu(false); };
+		var onDocKey = function(ev) {
+			if (ev.key === 'Escape') { ev.preventDefault(); self.closeFlowMenu(true); return; }
+			if (ev.key === 'Tab') { self.closeFlowMenu(false); return; }
+			if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp' && ev.key !== 'Home' && ev.key !== 'End') return;
+			var items = Array.prototype.slice.call(menu.querySelectorAll('[role="menuitem"]:not(:disabled)'));
+			if (!items.length) return;
+			ev.preventDefault();
+			var cur = items.indexOf(document.activeElement);
+			var next = ev.key === 'Home' ? 0 : (ev.key === 'End' ? items.length - 1 : (ev.key === 'ArrowUp' ? (cur <= 0 ? items.length - 1 : cur - 1) : (cur < 0 || cur >= items.length - 1 ? 0 : cur + 1)));
+			if (items[next]) items[next].focus();
+		};
+		document.addEventListener('click', onDocClick, true);
+		document.addEventListener('keydown', onDocKey);
+		this._lfMenuCleanup = function() {
+			document.removeEventListener('click', onDocClick, true);
+			document.removeEventListener('keydown', onDocKey);
+		};
+		var first = menu.querySelector('[role="menuitem"]:not(:disabled)');
+		if (first) first.focus();
+	},
+
+	closeFlowMenu: function(refocus) {
+		var cleanup = this._lfMenuCleanup; this._lfMenuCleanup = null;
+		if (cleanup) cleanup();
+		var box = document.getElementById('zora-lf-body');
+		if (box) {
+			box.querySelectorAll('.zora-lf-menu.is-open').forEach(function(m) { m.classList.remove('is-open'); m.hidden = true; });
+			box.querySelectorAll('[data-lf-menu-btn][aria-expanded="true"]').forEach(function(b) { b.setAttribute('aria-expanded', 'false'); });
+		}
+		this._lfMenuOpen = false;
+		var btn = this._lfMenuBtn; this._lfMenuBtn = null;
+		if (refocus && btn && btn.isConnected) btn.focus();
 	},
 
 	updateLiveFlowsHeader: function() {
@@ -2380,14 +2440,16 @@ return baseclass.extend({
 
 	updateLiveFlows: function(force) {
 		var ov = this.ov, box = ov.byId('zora-lf-body'); if (!box) return;
+		if (this._lfMenuOpen && !force) return;
+		if (force) this.closeFlowMenu(false);
 		var lang = zi18n.getLang(), en = (lang === 'en');
 		this.updateLiveFlowsHeader();
 		var d = this.data.live_flows;
-		if (!d) { safeHtmlPatch(box, '_lfSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))); }); return; }
+		if (!d) { safeHtmlPatch(box, '_lfSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))) + cardLogLinkHtml('flows'); }); return; }
 		// Preserve hover & clickable action buttons while the user is inspecting a flow row
 		if (!this.flowsFrozen && !force && box.querySelector('.zora-lf-row:hover')) return;
 		var flows = Array.isArray(d.flows) ? d.flows : [];
-		if (!flows.length) { safeHtmlPatch(box, '_lfSig', 'empty:' + lang + ':' + this.flowsMode, function() { return emptyBox(en ? 'No active flows matching filter' : '当前筛选条件下暂无活跃连接'); }); return; }
+		if (!flows.length) { safeHtmlPatch(box, '_lfSig', 'empty:' + lang + ':' + this.flowsMode, function() { return emptyBox(en ? 'No active flows matching filter' : '当前筛选条件下暂无活跃连接') + cardLogLinkHtml('flows'); }); return; }
 
 		var lfSig = lang + '|' + this.flowsMode + '|' + flows.map(function(f) {
 			var rk = f.is_final ? 'F' : (f.is_direct ? 'D' : ('P:' + (f.outbound || '') + ':' + (f.node || '')));
@@ -2403,8 +2465,11 @@ return baseclass.extend({
 				var routeColor = f.is_final ? 'var(--warn)' : (f.is_direct ? 'var(--direct-down)' : 'var(--proxy-down)');
 				var routeText = f.is_final ? 'Final' : (f.is_direct ? (en ? 'Direct' : '直连') : ([stripEmoji(f.outbound), stripEmoji(f.node)].filter(Boolean).join(' · ') || (en ? 'Proxy' : '代理')));
 				var rawApp = f.app || '', appName = stripEmoji(rawApp) || rawApp || '', hasFlowApp = !!(rawApp && rawApp !== '未识别' && rawApp !== 'Unclassified');
-				var clsTip = hasFlowApp ? L('重新指定所属应用（最高优先级覆盖）', 'Reassign to another app (highest-priority override)') : L('手动标记所属应用（最高优先级）', 'Classify domain/IP to an app (highest priority)');
-				var appEl = appName ? ('<span class="zora-lf-app">' + zicons.appBadgeHTML(rawApp, f.app_class || f.class || '', 16, 'is-micro') + '<span class="zora-lf-app-lbl">' + esc(appName) + '</span></span>') : ('<span style="font-size:11px;color:var(--ink-muted);white-space:nowrap;flex-shrink:0;">' + (en ? 'Unclassified' : '未归类') + '</span>');
+				var clsTip = hasFlowApp ? L('改归类：重新指定所属应用（最高优先级覆盖）', 'Reclassify: assign to another app (highest-priority override)') : L('归类：手动标记所属应用（最高优先级）', 'Classify: tag domain/IP to an app (highest priority)');
+				var appLabel = hasFlowApp ? appName : (en ? 'Unclassified' : '未识别');
+				var appAria = hasFlowApp ? L('改归类 ' + appName, 'Reclassify ' + appName) : L('归类 未识别连接', 'Classify unclassified flow');
+				var appInner = hasFlowApp ? (zicons.appBadgeHTML(rawApp, f.app_class || f.class || '', 16, 'is-micro') + '<span class="zora-lf-app-lbl">' + esc(appName) + '</span>') : ('<span class="zora-lf-app-lbl">' + esc(appLabel) + '</span>');
+				var appEl = '<button type="button" class="zora-lf-app zora-lf-app-btn' + (hasFlowApp ? '' : ' is-unclassified') + '" data-lf-classify="' + idx + '" title="' + esc(clsTip) + '" aria-label="' + esc(appAria) + '">' + appInner + '</button>';
 				var liveTip = liveBps > 0 ? (en ? ('Live: ↓ ' + fmtRate(dnBps) + ' · ↑ ' + fmtRate(upBps)) : ('实时: ↓ ' + fmtRate(dnBps) + ' · ↑ ' + fmtRate(upBps))) : '';
 				var bytesTip = (dom && f.dst_ip ? (dstAddr + ' · ') : '') + (dstGeo ? (dstGeo + ' · ') : '') + (liveTip ? (liveTip + ' · ') : '') + fmtBytes(f.bytes || 0) + (en ? (' (↓' + fmtBytes(f.dn || 0) + ' / ↑' + fmtBytes(f.up || 0) + ')') : (' (下' + fmtBytes(f.dn || 0) + ' / 上' + fmtBytes(f.up || 0) + ')'));
 				var liveDotEl = liveBps > 0 ? '<span class="zora-lf-live-dot" aria-hidden="true"></span>' : '';
@@ -2424,20 +2489,30 @@ return baseclass.extend({
 							'<span style="display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden;color:' + routeColor + ';font-weight:500;" title="' + esc(routeText) + '"><span class="zora-status-dot"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(routeText) + '</span></span>' +
 							(dstGeo ? ('<span style="opacity:0.35;flex-shrink:0;">·</span><span class="zora-lf-geo zora-muted-note" style="font-size:inherit;" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span>') : '') +
 							'<span style="opacity:0.35;flex-shrink:0;">·</span><span class="mono zora-muted-note tabular" style="flex-shrink:0;" title="' + esc(bytesTip) + '">' + fmtBytes(f.bytes || 0) + '</span>' + rateEl + '</div>' +
-						'<div class="zora-lf-acts" style="gap:2px;flex-shrink:0;">' +
-							'<button type="button" class="zora-ep-act-btn zora-ep-cls-btn' + (hasFlowApp ? ' is-reassign' : '') + '" data-lf-classify="' + idx + '" title="' + esc(clsTip) + '">' + esc(hasFlowApp ? L('改归类', 'Reassign') : L('归类', 'Classify')) + '</button>' +
-							'<button type="button" class="btn-ghost is-xs is-bare" data-lf-blockdom="' + idx + '"' + (!dom ? (' disabled title="' + (en ? 'Pure IP flow — no hostname to block' : '纯 IP 连接，无域名可屏蔽') + '"') : (' title="' + (en ? 'Add hostname to Dnsmasq blocklist (undo in Settings → Guard → Domains)' : '将该域名加入 Dnsmasq 拦截表（可在 设置 → 防护 → 域名拦截 中取消）') + '"')) + '>' + (en ? 'Block Host' : '屏蔽域名') + '</button>' +
-							'<button type="button" class="btn-ghost is-xs is-bare is-danger-txt" data-lf-blockip="' + idx + '"' + (!f.dst_ip ? (' disabled title="' + (en ? 'No destination IP' : '无目标 IP') + '"') : (' title="' + (en ? 'Block destination IP in nftables (undo in Settings → Guard)' : '在 nftables 中封禁该目标 IP（可在 设置 → 防护 中解封）') + '"')) + '>' + (en ? 'Block IP' : '封禁 IP') + '</button>' +
+						/* space #13: per-row block actions collapse into an accessible overflow menu */
+						'<div class="zora-lf-acts zora-lf-more-wrap" style="gap:2px;flex-shrink:0;">' +
+							'<button type="button" class="btn-ghost is-xs is-bare zora-lf-more-btn" data-lf-menu-btn="' + idx + '" aria-haspopup="menu" aria-expanded="false" aria-controls="zora-lf-menu-' + idx + '" aria-label="' + esc(L('更多操作：屏蔽域名 / 封禁 IP', 'More actions: block host / block IP')) + '" title="' + esc(L('更多操作', 'More actions')) + '">⋯</button>' +
+							'<div class="zora-lf-menu" id="zora-lf-menu-' + idx + '" role="menu" hidden>' +
+								'<button type="button" class="btn-ghost is-xs is-bare" role="menuitem" data-lf-blockdom="' + idx + '"' + (!dom ? (' disabled aria-label="' + esc(L('屏蔽域名（纯 IP 连接不可用）', 'Block host (unavailable for pure IP flow)')) + '" title="' + (en ? 'Pure IP flow — no hostname to block' : '纯 IP 连接，无域名可屏蔽') + '"') : (' aria-label="' + esc(L('屏蔽域名 ', 'Block host ') + dom) + '" title="' + (en ? 'Add hostname to Dnsmasq blocklist (undo in Settings → Guard → Domains)' : '将该域名加入 Dnsmasq 拦截表（可在 设置 → 防护 → 域名拦截 中取消）') + '"')) + '>' + (en ? 'Block Host' : '屏蔽域名') + '</button>' +
+								'<button type="button" class="btn-ghost is-xs is-bare is-danger-txt" role="menuitem" data-lf-blockip="' + idx + '"' + (!f.dst_ip ? (' disabled aria-label="' + esc(L('封禁 IP（无目标 IP）', 'Block IP (no destination IP)')) + '" title="' + (en ? 'No destination IP' : '无目标 IP') + '"') : (' aria-label="' + esc(L('封禁 IP ', 'Block IP ') + f.dst_ip) + '" title="' + (en ? 'Block destination IP in nftables (undo in Settings → Guard)' : '在 nftables 中封禁该目标 IP（可在 设置 → 防护 中解封）') + '"')) + '>' + (en ? 'Block IP' : '封禁 IP') + '</button>' +
+							'</div>' +
 						'</div></div></div>';
-			}).join('') + '</div>';
+			}).join('') + '</div>' + cardLogLinkHtml('flows');
 		});
 		if (!patched) return;
 
+		box.querySelectorAll('[data-lf-menu-btn]').forEach(function(btn) {
+			btn.addEventListener('click', function(ev) {
+				ev.stopPropagation();
+				if (btn.getAttribute('aria-expanded') === 'true') self.closeFlowMenu(true); else self.openFlowMenu(btn);
+			});
+		});
 		box.querySelectorAll('[data-lf-classify]').forEach(function(btn) {
-			btn.addEventListener('click', function() { var f = flows[Number(btn.getAttribute('data-lf-classify'))]; if (f) self.openClassifyModal(f, f.app ? { currentApp: f.app } : null); });
+			btn.addEventListener('click', function(ev) { if (ev) ev.stopPropagation(); var f = flows[Number(btn.getAttribute('data-lf-classify'))]; if (f) self.openClassifyModal(f, (f.app && f.app !== '未识别' && f.app !== 'Unclassified') ? { currentApp: f.app } : null); });
 		});
 		box.querySelectorAll('[data-lf-blockdom]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
+				self.closeFlowMenu(false);
 				var f = flows[Number(btn.getAttribute('data-lf-blockdom'))]; if (!f || !f.domain) return;
 				var domName = f.domain;
 				btn.disabled = true;
@@ -2461,6 +2536,7 @@ return baseclass.extend({
 		});
 		box.querySelectorAll('[data-lf-blockip]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
+				self.closeFlowMenu(false);
 				var f = flows[Number(btn.getAttribute('data-lf-blockip'))]; if (!f || !f.dst_ip) return;
 				var dstIp = f.dst_ip;
 				btn.disabled = true;
@@ -2686,6 +2762,25 @@ return baseclass.extend({
 		if (fBtn) { fBtn.style.display = ''; syncFreezeBtn(fBtn, this.dnsFrozen, '_drFreezeSig'); }
 		var logBtn = this.ov.byId('zora-dr-open-log');
 		if (logBtn) { var lbl = zi18n.t('logs.open_dns_log'); if (logBtn.textContent !== lbl) logBtn.textContent = lbl; }
+		/* space #5: reflect DNSSEC + passive DNS learning state in the header pill tooltip */
+		var pill = this.ov.byId('zora-dr-health-pill'), pLbl = this.ov.byId('zora-dr-health-lbl'), d = this.data.dns_radar, en = zi18n.isEn();
+		if (pill && pLbl) {
+			if (!d) {
+				pill.className = 'zora-dr-health-pill';
+				if (pLbl.textContent !== 'DNSSEC') pLbl.textContent = 'DNSSEC';
+				var loadTip = en ? 'Loading DNS security & passive learning status' : '正在读取 DNS 防护与被动学习状态';
+				dom.setTitleIf(pill, loadTip); pill.setAttribute('aria-label', loadTip);
+			} else {
+				var dnssecOk = !!d.dnssec_proxy, learnOk = !!d.dns_learn_active;
+				var dnssecTxt = dnssecOk ? (en ? 'DNSSEC Passed' : 'DNSSEC 已透传') : (en ? 'DNSSEC Off' : 'DNSSEC 未开启');
+				var learnTxt = learnOk ? (en ? ('DNS Learn ' + Number(d.learned_count || 0) + ' IPs') : ('DNS 学习 ' + Number(d.learned_count || 0) + ' IP')) : (en ? ('DNS Learn ' + (d.dns_learn_reason || 'Off')) : ('DNS 学习 ' + (d.dns_learn_reason || '未启用')));
+				var shortTxt = (dnssecOk ? 'DNSSEC' : (en ? 'DNSSEC Off' : 'DNSSEC 未开')) + ' · ' + (learnOk ? (en ? ('Learn ' + Number(d.learned_count || 0)) : ('学习 ' + Number(d.learned_count || 0))) : (en ? 'Learn Off' : '学习 未开'));
+				pill.className = 'zora-dr-health-pill ' + ((dnssecOk && learnOk) ? 'is-ok' : 'is-warn');
+				if (pLbl.textContent !== shortTxt) pLbl.textContent = shortTxt;
+				var fullTip = dnssecTxt + ' · ' + learnTxt;
+				dom.setTitleIf(pill, fullTip); pill.setAttribute('aria-label', fullTip);
+			}
+		}
 	},
 
 	refreshDnsRadar: function(quiet, refBtn) {
@@ -2726,7 +2821,7 @@ return baseclass.extend({
 				b.classList.toggle('is-active', k === self2.dnsTab);
 			});
 		}
-		if (!d) { safeHtmlPatch(box, '_drSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))); }); return; }
+		if (!d) { safeHtmlPatch(box, '_drSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))) + cardLogLinkHtml('dns'); }); return; }
 
 		var samples = Array.isArray(d.samples) ? d.samples : [], hits = Array.isArray(d.hits) ? d.hits : [];
 		var topDomains = Array.isArray(d.top_domains) ? d.top_domains : [], topClients = Array.isArray(d.top_clients) ? d.top_clients : [];
@@ -2836,7 +2931,8 @@ return baseclass.extend({
 				var metaHtml = '<div class="zora-dr-meta tabular"><span class="zora-dr-meta-left">' +
 					(self2.dnsFrozen ? '<span class="zora-status-dot" style="background:var(--warn);"></span>' : '<span class="zora-status-dot is-pulse" style="background:var(--ok);"></span>') +
 					'<span>' + esc(en ? (Number(d.hit_count || hits.length) + ' hits · ' + (self2.dnsFrozen ? 'paused' : 'live 3s') + ' · saved ' + retDays + 'd') : ('命中 ' + Number(d.hit_count || hits.length) + ' 次 · ' + (self2.dnsFrozen ? '已暂停' : '实时 3s') + ' · 持久化 ' + retDays + ' 天')) + '</span></span>' +
-					'<span class="zora-dr-meta-hint">' + esc(en ? '* suffix rule' : '* 泛子域规则') + '</span></div>';
+					/* space #5: suffix explanation moved to a compact tooltip icon */
+					'<span class="zora-dr-meta-hint" title="' + esc(en ? '* suffix rule: wildcard match for subdomains' : '* 泛子域规则：匹配该域名的子域名') + '" aria-label="' + esc(en ? 'suffix rule explanation' : '泛子域规则说明') + '">*</span></div>';
 
 				var allowBtn = function(dom) { return '<button type="button" class="btn-ghost is-xs is-bare is-ok-txt" data-dr-allow="' + esc(dom) + '" style="flex-shrink:0;" title="' + esc(zi18n.t('dom.allow_title', { domain: dom })) + '">' + esc(zi18n.t('dom.allow')) + '</button>'; };
 				var listHtml = (selfHitsView === 'log')
@@ -2849,7 +2945,7 @@ return baseclass.extend({
 						return '<div class="zora-dr-row"><span class="mono zora-dr-host" title="' + esc(item.domain + (item.rule && item.rule !== item.domain ? ('\nrule: ' + item.rule) : '')) + '">' + esc(item.domain) + '</span>' + fmtRuleBadge(item) + pill('is-danger tabular', item.count + (en ? ' hits' : ' 次'), ' style="flex-shrink:0;"') + allowBtn(item.domain) + '</div>';
 					}).join('') + '</div>' : emptyBox(en ? 'Query log enabled; no blocklist hits in this window' : '已开启日志，当前窗口暂无黑名单域名命中'));
 
-				return metaHtml + trendHtml + listHtml + (topClients.length ? ('<div style="margin-top:8px;"><div class="zora-field-label">' + (en ? 'Top Blocked Clients' : '高频拦截终端') + '</div><div class="zora-chip-list">' + topClients.slice(0, 6).map(function(c) { return '<span class="zora-chip mono">' + esc(stripEmoji(c.name) || c.ip || '-') + ' · ' + Number(c.count || 0) + '</span>'; }).join('') + '</div></div>') : '');
+				return metaHtml + trendHtml + listHtml + (topClients.length ? ('<div style="margin-top:8px;"><div class="zora-field-label">' + (en ? 'Top Blocked Clients' : '高频拦截终端') + '</div><div class="zora-chip-list">' + topClients.slice(0, 6).map(function(c) { return '<span class="zora-chip mono">' + esc(stripEmoji(c.name) || c.ip || '-') + ' · ' + Number(c.count || 0) + '</span>'; }).join('') + '</div></div>') : '') + cardLogLinkHtml('dns');
 			});
 			if (panelPatched) bindDrActionHandlers(panel);
 			return;
@@ -2862,12 +2958,7 @@ return baseclass.extend({
 		].join('|');
 
 		var patched = safeHtmlPatch(box, '_drSig', drSig, function() {
-			var dnssecOk = !!d.dnssec_proxy, learnOk = !!d.dns_learn_active;
-			var dnssecTxt = dnssecOk ? (en ? 'DNSSEC Passed' : 'DNSSEC 已透传') : (en ? 'DNSSEC Off' : 'DNSSEC 未开启');
-			var learnTxt = learnOk ? (en ? ('DNS Learn ' + Number(d.learned_count || 0) + ' IPs') : ('DNS 学习 ' + Number(d.learned_count || 0) + ' IP')) : (en ? ('DNS Learn ' + (d.dns_learn_reason || 'Off')) : ('DNS 学习 ' + (d.dns_learn_reason || '未启用')));
-			var statusStrip = '<div class="zora-dr-health tabular" style="gap:6px;flex-wrap:nowrap;overflow:hidden;font-size:11.5px;color:var(--ink-secondary);margin-bottom:8px;"><span class="zora-status-dot" style="background:' + ((dnssecOk && learnOk) ? 'var(--ok)' : 'var(--warn)') + ';"></span>' +
-				'<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + esc(dnssecTxt + ' · ' + learnTxt) + '"><span style="color:' + (dnssecOk ? 'var(--ink-primary)' : 'var(--warn)') + ';font-weight:500;">' + esc(dnssecTxt) + '</span><span style="opacity:0.38;margin:0 5px;">·</span><span style="color:' + (learnOk ? 'var(--ink-secondary)' : 'var(--warn)') + ';">' + esc(learnTxt) + '</span></span></div>';
-
+			/* space #5: status strip removed from body; header pill carries DNSSEC/learn state */
 			var bodyHtml;
 			if (selfTab === 'samples') {
 				bodyHtml = !samples.length
@@ -2885,7 +2976,7 @@ return baseclass.extend({
 			} else {
 				bodyHtml = '<div class="zora-dr-off-box"><div class="zora-muted-note">' + (en ? 'Dnsmasq query log disabled (zero extra I/O)' : '未开启 Dnsmasq 查询日志（零额外 I/O 模式）') + '</div><button type="button" class="btn-tactile" id="zora-dr-log-on">' + (en ? 'Enable Hit Stats' : '开启拦截统计') + '</button></div>';
 			}
-			return statusStrip + bodyHtml;
+			return bodyHtml + cardLogLinkHtml('dns');
 		});
 		if (patched) bindDrActionHandlers(box);
 	},
@@ -3003,13 +3094,15 @@ return baseclass.extend({
 				var actionBtns = gs.allBlocked
 					? relBtn(en ? 'Release' : '解除', en ? ('Unblock all ' + blockedCnt + ' device(s) in this group (shared members in other groups will also be unblocked)') : ('解除本组全部 ' + blockedCnt + ' 台设备的断网状态（若含跨分组共享设备，也会一并恢复）'))
 					: (permBtn + (gs.partialBlocked ? relBtn(en ? ('Release (' + blockedCnt + ')') : ('解除 (' + blockedCnt + ')'), en ? ('Unblock ' + blockedCnt + ' blocked device(s) in this group (shared members in other groups will also be unblocked)') : ('解除本组内已断网的 ' + blockedCnt + ' 台设备（若该设备同时属于其他分组，也会一并恢复上网）')) : ''));
+				/* space #11: omit empty schedule row; scope+status share one line; edit button moves to title row */
 				var schedTagsHtml = gs.boundProfiles.length ? ('<div class="zora-gc-sched-tags' + (gs.activeSchedIds.length ? ' is-active' : '') + '">' + esc(L('定时: ', 'Schedules: ') + gs.boundProfiles.map(function(r) { return stripEmoji(r.name) || (r.start + '–' + r.stop); }).join(en ? ', ' : '、')) + '</div>') : '';
+				var editLbl = en ? 'Edit group' : '编辑分组';
+				var editBtn = '<button type="button" class="micro-pill zora-icon-pill zora-gc-edit-btn" data-gc-edit="' + gidAttr + '" title="' + esc(editLbl) + '" aria-label="' + esc(editLbl) + '">' + SVG_PENCIL + '</button>';
 
-				return '<div class="zora-gc-card"><div class="zora-gc-top"><div class="zora-gc-title-wrap"><span class="zora-gc-name">' + esc(stripEmoji(g.name) || g.name || (en ? 'Unnamed Group' : '未命名分组')) + '</span><span class="zora-gc-count tabular" data-tip="' + esc(total + (en ? ' devices in this group' : ' 台分组设备')) + '">' + total + (en ? ' dev' : ' 台') + '</span>' + scopePill + '</div>' + statusBadge + '</div>' +
-					schedTagsHtml + '<div class="zora-gc-acts"><span class="zora-gc-curfew-lbl" title="' + (en ? 'Permanently block WAN internet or bind block schedules for devices in this group' : '对该分组内终端执行永久断网或绑定定时断网策略') + '">' + (en ? 'Control' : '管控') + '</span>' +
+				return '<div class="zora-gc-card"><div class="zora-gc-top"><div class="zora-gc-title-wrap"><span class="zora-gc-name">' + esc(stripEmoji(g.name) || g.name || (en ? 'Unnamed Group' : '未命名分组')) + '</span><span class="zora-gc-count tabular" data-tip="' + esc(total + (en ? ' devices in this group' : ' 台分组设备')) + '">' + total + (en ? ' dev' : ' 台') + '</span>' + scopePill + statusBadge + '</div>' + editBtn + '</div>' +
+					schedTagsHtml + '<div class="zora-gc-acts">' +
 					actionBtns + '<button type="button" class="micro-pill is-xs zora-gc-sched-btn' + (gs.gScheds.length ? ' has-sched' : '') + '" data-gc-sched-gid="' + gidAttr + '" aria-haspopup="dialog" aria-expanded="false" title="' + esc(en ? 'Bind reusable block schedule profiles to this group' : '为本分组多选绑定定时断网策略') + '">' +
-					esc(gs.gScheds.length ? L('定时 (' + gs.gScheds.length + ') ▾', 'Schedule (' + gs.gScheds.length + ') ▾') : L('定时 ▾', 'Schedule ▾')) + '</button>' +
-					'<button type="button" class="btn-ghost is-xs" data-gc-edit="' + gidAttr + '" style="margin-left:auto;">' + zi18n.t('common.edit') + '</button></div></div>';
+					esc(gs.gScheds.length ? L('定时 (' + gs.gScheds.length + ') ▾', 'Schedule (' + gs.gScheds.length + ') ▾') : L('定时 ▾', 'Schedule ▾')) + '</button></div></div>';
 			}).join('') + '</div>';
 		});
 		if (!patched) return;

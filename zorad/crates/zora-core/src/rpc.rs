@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader};
 use std::net::Ipv6Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -126,6 +126,9 @@ pub struct ZoraDispatcher {
     pub(crate) active_flows_meta: Mutex<HashMap<String, ActiveFlowMeta>>,
     pub(crate) blocked_domains_cache: Mutex<BlockedDomainsCache>,
     pub(crate) dnshits_mem: Mutex<DnsHitsMem>,
+    pub(crate) honk_pending_mem: Mutex<HashMap<String, HonkPendingFlow>>,
+    pub(crate) last_watermark_evict_ts: AtomicU64,
+    pub(crate) honk_pending_legacy_cleaned: AtomicBool,
 }
 
 impl ZoraDispatcher {
@@ -191,6 +194,9 @@ impl ZoraDispatcher {
             active_flows_meta: Mutex::new(HashMap::new()),
             blocked_domains_cache: Mutex::new(BlockedDomainsCache::default()),
             dnshits_mem: Mutex::new(DnsHitsMem::default()),
+            honk_pending_mem: Mutex::new(HashMap::new()),
+            last_watermark_evict_ts: AtomicU64::new(0),
+            honk_pending_legacy_cleaned: AtomicBool::new(false),
         }
     }
 
@@ -228,36 +234,81 @@ impl ZoraDispatcher {
     }
 
     /// Evaluate daemon memory watermarks. When VmRSS exceeds the 24 MiB soft watermark,
-    /// flushes dirty WAL deltas and evicts non-essential read caches without ever dropping
-    /// live eBPF telemetry or WAL state.
+    /// flushes dirty WAL deltas and evicts non-essential read caches with cooldown protection
+    /// (preserving the hot compact `blocked_domains_cache` until the 48 MiB hard watermark
+    /// to prevent evict->reload->evict thrashing) without ever dropping live eBPF telemetry
+    /// or WAL state.
     pub fn enforce_memory_watermark(&self) -> MemoryCredibility {
         let (rss_kb, _) = read_proc_self_memory_kb();
-        if rss_kb > SOFT_MEMORY_LIMIT_KB {
-            let flushed = self.flush_wal_sync("memory_soft_watermark");
-            self.cache.clear();
-            self.snapshots.clear();
-            self.honk.clear_pool();
-            if let Ok(mut g) = self.stun_cache.lock() {
-                *g = None;
-            }
-            if let Ok(mut g) = self.update_cache.lock() {
-                *g = None;
-            }
-            if let Ok(mut g) = self.blocked_domains_cache.lock() {
-                g.stat_key = None;
-                g.snapshot = Arc::new(BlockedDomainsSnapshot::default());
-            }
-            warn!(
-                rss_kb,
-                soft_limit_kb = SOFT_MEMORY_LIMIT_KB,
-                hard_limit_kb = HARD_MEMORY_LIMIT_KB,
-                flushed,
-                "soft memory watermark exceeded; flushed WAL and cleared read caches"
-            );
-        }
+        let _ = self.enforce_memory_watermark_for_rss(rss_kb, now_unix_secs());
         let stats = self.ebpf.stats();
         let wal_st = self.wal_status_with_stats(&stats);
         self.build_memory_credibility(&stats, &wal_st)
+    }
+
+    /// Core watermark enforcement logic parameterized by `(rss_kb, now_sec)` for deterministic
+    /// testing. Returns `true` when eviction ran, `false` when below soft limit or in cooldown.
+    pub(crate) fn enforce_memory_watermark_for_rss(&self, rss_kb: u64, now_sec: u64) -> bool {
+        const SOFT_WATERMARK_COOLDOWN_SECS: u64 = 120;
+        const HARD_WATERMARK_COOLDOWN_SECS: u64 = 15;
+
+        if rss_kb <= SOFT_MEMORY_LIMIT_KB {
+            return false;
+        }
+        let hard = rss_kb > HARD_MEMORY_LIMIT_KB;
+        let cooldown = if hard {
+            HARD_WATERMARK_COOLDOWN_SECS
+        } else {
+            SOFT_WATERMARK_COOLDOWN_SECS
+        };
+        let prev_ts = self.last_watermark_evict_ts.load(Ordering::Acquire);
+        if prev_ts > 0 && now_sec.saturating_sub(prev_ts) < cooldown {
+            debug!(
+                rss_kb,
+                hard,
+                cooldown_secs = cooldown,
+                "memory watermark eviction skipped within cooldown"
+            );
+            return false;
+        }
+        self.last_watermark_evict_ts
+            .store(now_sec.max(1), Ordering::Release);
+
+        let flushed = self.flush_wal_sync(if hard {
+            "memory_hard_watermark"
+        } else {
+            "memory_soft_watermark"
+        });
+        self.cache.clear();
+        self.snapshots.clear();
+        self.honk.clear_pool();
+        {
+            let mut g = self.stun_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *g = None;
+        }
+        {
+            let mut g = self.update_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *g = None;
+        }
+        // Only evict the hot compact blocked-domains cache under hard memory pressure (>48 MiB);
+        // evicting it at the soft watermark causes immediate 2s reload thrashing on `honkpoll`.
+        if hard {
+            let mut g = self
+                .blocked_domains_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.stat_key = None;
+            g.snapshot = Arc::new(BlockedDomainsSnapshot::default());
+        }
+        warn!(
+            rss_kb,
+            soft_limit_kb = SOFT_MEMORY_LIMIT_KB,
+            hard_limit_kb = HARD_MEMORY_LIMIT_KB,
+            hard,
+            flushed,
+            "memory watermark exceeded; flushed WAL and cleared read caches"
+        );
+        true
     }
 
     fn collect_wal_samples_from(
@@ -5134,19 +5185,184 @@ pub(crate) struct ActiveFlowMeta {
     pub dn: u64,
 }
 
+/// Compact, zero-false-positive exact/suffix domain set stored as a single sorted,
+/// deduplicated UTF-8 byte buffer (`data`) plus a `u32` offset array (`offsets`).
+///
+/// For ~110k domains (~2.2 MiB of ASCII text), this consumes ~2.64 MiB across 2 flat
+/// heap allocations instead of ~7–11 MiB across 110k+ fragmented `HashSet<String>` slots.
+#[derive(Debug, Default)]
+pub(crate) struct CompactDomainSet {
+    data: Box<[u8]>,
+    offsets: Box<[u32]>,
+}
+
+impl CompactDomainSet {
+    /// Build a compact sorted, deduplicated set from a flat raw byte buffer and `(start, end)`
+    /// byte ranges of already-normalized (trimmed, trailing-dot stripped, ASCII-lowercased)
+    /// non-empty domains.
+    pub(crate) fn from_raw_parts(raw_data: &[u8], mut ranges: Vec<(u32, u32)>) -> Self {
+        if ranges.is_empty() {
+            return Self::default();
+        }
+        ranges.sort_unstable_by(|&(a0, a1), &(b0, b1)| {
+            raw_data[a0 as usize..a1 as usize].cmp(&raw_data[b0 as usize..b1 as usize])
+        });
+        ranges.dedup_by(|a, b| {
+            raw_data[a.0 as usize..a.1 as usize] == raw_data[b.0 as usize..b.1 as usize]
+        });
+
+        let total_bytes: usize = ranges.iter().map(|&(s, e)| (e - s) as usize).sum();
+        let mut data = Vec::with_capacity(total_bytes);
+        let mut offsets = Vec::with_capacity(ranges.len() + 1);
+        offsets.push(0u32);
+        for (s, e) in ranges {
+            let slice = &raw_data[s as usize..e as usize];
+            if data.len().saturating_add(slice.len()) > u32::MAX as usize {
+                break;
+            }
+            data.extend_from_slice(slice);
+            offsets.push(data.len() as u32);
+        }
+        if offsets.len() <= 1 {
+            return Self::default();
+        }
+        Self {
+            data: data.into_boxed_slice(),
+            offsets: offsets.into_boxed_slice(),
+        }
+    }
+
+    /// Build from an iterator of domain strings (normalizing whitespace, trailing dots, and ASCII case).
+    #[cfg(test)]
+    pub(crate) fn from_iter_normalized<I, S>(iter: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut raw_data = Vec::new();
+        let mut ranges = Vec::new();
+        for item in iter {
+            let trimmed = item.as_ref().trim().trim_end_matches('.');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let start = raw_data.len();
+            if start.saturating_add(trimmed.len()) > u32::MAX as usize {
+                break;
+            }
+            raw_data.extend(trimmed.bytes().map(|b| b.to_ascii_lowercase()));
+            ranges.push((start as u32, raw_data.len() as u32));
+        }
+        Self::from_raw_parts(&raw_data, ranges)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn slice_bytes(&self, idx: usize) -> &[u8] {
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        &self.data[start..end]
+    }
+
+    /// Exact domain membership check (ASCII case-insensitive, zero heap allocations).
+    pub(crate) fn contains(&self, domain: &str) -> bool {
+        let n = self.len();
+        if n == 0 {
+            return false;
+        }
+        let q = domain.as_bytes();
+        if q.is_empty() {
+            return false;
+        }
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let stored = self.slice_bytes(mid);
+            match cmp_lower_stored_vs_query(stored, q) {
+                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        false
+    }
+
+    /// Match `domain` or any parent suffix against the set, returning the most specific
+    /// matched suffix slice from `domain` (after trimming whitespace and trailing dots).
+    pub(crate) fn match_suffix<'a>(&self, domain: &'a str) -> Option<&'a str> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut cur = domain.trim().trim_end_matches('.');
+        while !cur.is_empty() {
+            if self.contains(cur) {
+                return Some(cur);
+            }
+            match cur.find('.') {
+                Some(dot) => cur = &cur[dot + 1..],
+                None => break,
+            }
+        }
+        None
+    }
+
+    /// Materialize into a `HashSet<String>` (used by legacy test helpers).
+    #[allow(dead_code)]
+    pub(crate) fn to_hash_set(&self) -> HashSet<String> {
+        let n = self.len();
+        let mut out = HashSet::with_capacity(n);
+        for i in 0..n {
+            if let Ok(s) = std::str::from_utf8(self.slice_bytes(i)) {
+                out.insert(s.to_string());
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn cmp_lower_stored_vs_query(stored_lc: &[u8], query: &[u8]) -> std::cmp::Ordering {
+    for (&a, &b) in stored_lc.iter().zip(query.iter()) {
+        let ord = a.cmp(&b.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    stored_lc.len().cmp(&query.len())
+}
+
 /// Stat-keyed cached snapshot of enabled/allowlisted domains from `domains.json`.
 #[derive(Debug, Default)]
 pub(crate) struct BlockedDomainsSnapshot {
     pub enabled: bool,
     pub paused_until: u64,
-    pub blocked: HashSet<String>,
-    pub allow: HashSet<String>,
+    pub blocked: CompactDomainSet,
+    pub allow: CompactDomainSet,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct BlockedDomainsCache {
     pub stat_key: Option<(i64, i64, u64, u64)>,
     pub snapshot: Arc<BlockedDomainsSnapshot>,
+}
+
+/// Bounded in-memory Honk flow delta entry replacing the legacy unconsumed
+/// `/tmp/zora-honk-pending.json` 2s read-clone-write cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HonkPendingFlow {
+    pub up: u64,
+    pub dn: u64,
+    pub last_seen: u64,
 }
 
 #[derive(Debug, Clone)]

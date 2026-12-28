@@ -508,7 +508,6 @@ html[data-zora-mode="dark"] .zora-update-pill, html[data-darkmode="true"] .zora-
 .pill-mini-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex-shrink: 0; opacity: 0.85; transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple), box-shadow 180ms var(--ease-apple), opacity 160ms var(--ease-out); }
 .wan-capsule { display: inline-flex; align-items: center; gap: 8px; min-height: 26px; padding: 2px 4px; border-radius: 0; font-size: var(--fs-sm); color: var(--ink-secondary); background: transparent; border: none; flex-wrap: wrap; }
 .wan-capsule .wan-iface { font-weight: 600; color: var(--ink-primary); }
-.wan-capsule .wan-metric { white-space: nowrap; }
 .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); transition: background-color 180ms var(--ease-apple), color 180ms var(--ease-apple), box-shadow 180ms var(--ease-apple), opacity 160ms var(--ease-out); }
 .status-dot.is-paused { background: var(--ink-muted); box-shadow: none; }
 /* Row 1 Hero Card: Global 4-Way / 2-Way Split Bar + Top 6 Active LAN Clients */
@@ -524,6 +523,11 @@ html[data-zora-mode="dark"] .zora-update-pill, html[data-darkmode="true"] .zora-
 .split-metric { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .split-legend-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 .split-ct { font-size: var(--fs-xs); color: var(--ink-muted); white-space: nowrap; }
+.split-metrics-bottom { align-items: center; gap: 4px 12px; }
+.split-metrics-bottom .split-metric-group { flex: 1 1 auto; min-width: 0; }
+.split-live-speed { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; white-space: nowrap; flex-shrink: 0; color: var(--ink-muted); font-size: var(--fs-xs); }
+.split-live-item { display: inline-flex; align-items: baseline; gap: 2px; }
+.split-live-speed strong { font-weight: 600; color: var(--ink-secondary); }
 .active-clients-list { display: flex; flex-direction: column; gap: 0; }
 /* Shared Semantic Empty State */
 .zora-empty, .clients-empty, .zora-dh-empty, .zora-ut-empty, .zora-empty-state { padding: 24px 16px; text-align: center; color: var(--ink-muted); font-size: var(--fs-sm); line-height: var(--lh-snug); border-radius: 14px; background: var(--surface-recessed); border: 1px dashed var(--hairline-strong); }
@@ -593,6 +597,9 @@ html[data-zora-mode="dark"] .flow-status-pill.is-limit-glass, html[data-darkmode
 /* Card 1: Active Events & Alerts */
 #zora-sunburst-heal { background: transparent !important; border: none !important; border-bottom: 1px solid var(--hairline) !important; border-radius: 0 !important; box-shadow: none !important; padding: 4px 0 10px !important; }
 #zora-sunburst-heal[style*="warn-soft"] { background: var(--warn-soft) !important; border-bottom: 1px solid rgba(217, 144, 11, 0.34) !important; border-radius: var(--radius-chip) !important; padding: 6px 8px 8px !important; }
+/* space #2: healthy banner collapses to a thin single-line status; drift/anomaly keeps full meta */
+#zora-sunburst-heal.is-compact { padding: 2px 0 6px !important; margin-bottom: 6px; }
+#zora-sunburst-heal.is-compact .zora-heal-title { font-size: var(--fs-sm); }
 .zora-heal-banner { display: flex; flex-direction: column; gap: 4px; padding: 4px 2px 10px; margin-bottom: 8px; border: none; border-bottom: 1px solid var(--hairline); border-radius: 0; background: transparent; cursor: pointer; transition: background-color 160ms var(--ease-out); }
 .zora-heal-banner.is-warn { padding: 6px 8px 8px; border-radius: var(--radius-chip); background: var(--warn-soft); border-bottom: 1px solid rgba(217, 144, 11, 0.34); }
 @media (hover: hover) and (pointer: fine) {
@@ -626,6 +633,12 @@ html[data-zora-mode="dark"] .flow-status-pill.is-limit-glass, html[data-darkmode
 .orb-hw-line { font-size: var(--fs-xs); color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Gateway Specs & Telemetry Matrix */
 .orb-specs { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+/* gateway: compact h>=2 spacing so 4 net rows + footer fit without body scroll */
+.bento-widget-orb:not(.bento-h-1) .orb-body { gap: 8px; padding-bottom: 0; }
+.bento-widget-orb:not(.bento-h-1) .orb-specs { gap: 6px; }
+.bento-widget-orb:not(.bento-h-1) .orb-metric-cell { padding-top: 6px; padding-bottom: 6px; gap: 2px; }
+.bento-widget-orb:not(.bento-h-1) .orb-net-row { min-height: 26px; padding-top: 4px; padding-bottom: 4px; }
+.bento-widget-orb:not(.bento-h-1) .orb-footer-controls { padding-top: 4px; gap: 4px; }
 .orb-metric-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; border-top: 1px solid var(--hairline); border-bottom: 1px solid var(--hairline); }
 .orb-metric-cell { min-width: 0; padding: 8px 10px; border-radius: 0; background: transparent; border: none; box-shadow: none; display: flex; flex-direction: column; gap: 3px; }
 .orb-metric-cell:nth-child(odd) { padding-left: 2px; }
@@ -683,8 +696,11 @@ html[data-zora-mode="dark"] .flow-status-pill.is-limit-glass, html[data-darkmode
 .orb-svc-chip.is-optional, .zora-svc-chip.is-optional { color: var(--ink-muted); opacity: 0.72; }
 .orb-svc-chip.is-optional .orb-svc-dot, .zora-svc-chip.is-optional .orb-svc-dot { background: transparent; box-shadow: inset 0 0 0 1.25px var(--ink-muted); }
 .orb-footer-controls { display: flex; flex-direction: column; gap: 6px; margin-top: auto; padding-top: 6px; flex-shrink: 0; }
-.orb-quick-row { display: flex; align-items: center; justify-content: flex-start; gap: 6px; flex-wrap: wrap; }
+/* gateway: strict 1-row 4-column action grid */
+.orb-quick-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: stretch; gap: 6px; width: 100%; min-width: 0; }
 .orb-action-pill { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: var(--ctrl-h-sm); padding: 0 12px; border-radius: var(--radius-pill); font-size: var(--fs-sm); font-weight: var(--fw-regular); line-height: 1.2; color: var(--btn-ink); background-color: var(--btn-ghost-bg); background-image: var(--pill-sheen); background-clip: padding-box; border: 1px solid var(--btn-ghost-border); box-shadow: var(--btn-ghost-shadow); cursor: pointer; transition: background-color 180ms var(--ease-apple), border-color 180ms var(--ease-apple), color 180ms var(--ease-apple), box-shadow 180ms var(--ease-apple), opacity 160ms var(--ease-out), transform 160ms var(--ease-spring); flex: 1 1 auto; min-width: 0; white-space: nowrap; }
+.orb-quick-row .orb-action-pill { width: 100%; min-width: 0; padding: 0 6px; gap: 4px; font-size: var(--fs-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+.orb-quick-row .orb-action-pill > span:not(.pill-dot) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .orb-action-pill svg { flex-shrink: 0; }
 @media (hover: hover) and (pointer: fine) {
 	.orb-action-pill:hover:not(:disabled) { color: var(--ink-primary); background-color: var(--pill-hover-bg); border-color: var(--btn-ghost-border-hover); box-shadow: var(--btn-ghost-shadow-hover); }
@@ -715,6 +731,7 @@ html[data-zora-mode="dark"] .orb-mini-bar, html[data-darkmode="true"] .orb-mini-
 	.seg-control.zora-mini-seg { height: 28px; min-height: 28px; }
 	.traffic-split-bar { padding: 10px 12px; }
 	.orb-action-pill { position: relative; height: 28px; min-height: 28px; padding: 0 8px; }
+	.orb-quick-row .orb-action-pill { height: 28px; min-height: 28px; padding: 0 4px; gap: 3px; }
 	.orb-action-pill::after { content: ""; position: absolute; inset: -5px -2px; }
 	.orb-net-row { flex-wrap: wrap; padding: 5px 9px; }
 	.orb-svc-dots { flex-wrap: wrap; }
@@ -823,6 +840,8 @@ html[data-zora-mode="dark"] .orb-mini-bar, html[data-darkmode="true"] .orb-mini-
 .bento-widget-orb.bento-h-1 .orb-action-pill { flex: 0 0 auto; }
 /* Pure HTML/CSS Interactive Trend Chart (v0.4.2), Apps Ranking, Events Audit, Caps Adaptive Grid, WG & QoS */
 #zora-trend-body { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+/* space #1: compact total/peak summary in the History card header */
+.zora-tr-head-summary { font-size: var(--fs-xs); color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
 .zora-trend-chart { display: flex; flex-direction: column; gap: 8px; flex: 1; min-width: 0; min-height: 0; }
 .zora-trend-kpis { display: flex; align-items: stretch; gap: 0; flex-wrap: wrap; flex-shrink: 0; border-bottom: 1px solid var(--hairline); padding-bottom: 4px; }
 .zora-trend-kpi { flex: 1 1 100px; min-width: 0; padding: 6px 10px; border-radius: 0; background: transparent; border: none; border-left: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 2px; }
@@ -901,10 +920,7 @@ html[data-zora-mode="dark"] .orb-mini-bar, html[data-darkmode="true"] .orb-mini-
 }
 .zora-audit-ip { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-primary); }
 .zora-audit-time { color: var(--ink-muted); font-size: var(--fs-xs); flex-shrink: 0; }
-.zora-ev-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; padding: 2px 8px; margin: 8px 0 4px; border-radius: 7px; background: var(--surface-recessed); font-size: var(--fs-xs); line-height: 1.3; color: var(--ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.zora-ev-summary strong { font-weight: var(--fw-semibold); color: var(--ink-primary); }
-.zora-ev-summary strong.is-ok { color: var(--ok); }
-.zora-ev-summary strong.is-danger { color: var(--danger); }
+/* space #2: .zora-ev-summary removed; attack/audit counts live in the heal tooltip */
 .zora-ev-more-link { display: flex; align-items: center; justify-content: center; gap: 4px; width: 100%; margin-top: 8px; padding: 6px 8px; border: 1px dashed var(--hairline); border-radius: 9px; background: transparent; color: var(--ink-muted); font-size: var(--fs-xs); font-weight: var(--fw-medium); cursor: pointer; transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out); }
 .zora-sec-footer-links { display: flex; align-items: stretch; gap: 6px; margin-top: 8px; }
 .zora-sec-footer-links > .zora-ev-more-link { flex: 1 1 0; width: auto; margin-top: 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -938,7 +954,13 @@ html[data-zora-mode="dark"] .orb-mini-bar, html[data-darkmode="true"] .orb-mini-
 .zora-qos-flows-wrap { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding-right: 2px; padding-bottom: 14px; }
 .zora-qos-flow-list { display: flex; flex-direction: column; gap: 0; }
 .zora-qos-flow-target { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-primary); font-size: var(--fs-xs); }
-.zora-qos-dscp-strip { font-size: var(--fs-xs); line-height: 1.4; color: var(--ink-muted); margin: -2px 0 4px; padding: 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* space #12: DSCP strip removed (legend carries counts); direct rules / app blocks are collapsible */
+.zora-qos-fold { margin-top: 10px; }
+.zora-qos-fold-sum { margin: 0; padding: 2px; cursor: pointer; list-style: none; user-select: none; }
+.zora-qos-fold-sum::-webkit-details-marker { display: none; }
+.zora-qos-fold-chev { display: inline-block; margin-left: 5px; transition: transform 140ms var(--ease-out); }
+.zora-qos-fold[open] .zora-qos-fold-chev { transform: rotate(90deg); }
+.zora-qos-fold-body { margin-top: 4px; }
 #zora-qos-widget-body .zora-qos-flows-wrap .zora-audit-row { gap: 8px; padding: 6px 4px; font-size: var(--fs-xs); }
 #zora-qos-widget-body .zora-audit-row .mono { font-size: var(--fs-xs); }
 #zora-qos-widget-body .zora-audit-row .badge-pill { height: 20px; min-width: 42px; padding: 0 7px; border-radius: 999px; font-size: var(--fs-xs); font-weight: 600; justify-content: center; }
@@ -1099,6 +1121,7 @@ html[data-zora-mode="dark"] .zora-toggle-chip.is-on, html[data-darkmode="true"] 
 .zora-feed-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
 .zora-feed-title-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: var(--fs-base); }
 .zora-feed-sub { font-size: var(--fs-xs); color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-feed-error { margin-top: 2px; max-width: 100%; min-width: 0; font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.45; color: var(--danger); opacity: 0.86; white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
 .zora-feed-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .zora-feed-dest-hint { margin-top: 8px; font-size: var(--fs-xs); line-height: 1.45; color: var(--ink-muted); }
 .zora-fd-guide { margin-top: 12px; padding: 10px 12px; border-radius: 12px; background: var(--surface-recessed); border: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 5px; font-size: var(--fs-xs); line-height: 1.55; color: var(--ink-secondary); }
@@ -1891,6 +1914,9 @@ html[data-zora-mode="dark"] #view div[style]:not([id^="zora-"]):not([class*="zor
 .zora-toast.is-leaving { opacity: 0; transform: translateX(28px) scale(0.95); transition: opacity 160ms var(--ease-out), transform 180ms var(--ease-out); }
 .zora-toast-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .zora-toast-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-toast.is-danger, .toast.is-danger { align-items: flex-start; border-radius: 16px; padding-top: 10px; padding-bottom: 10px; }
+.zora-toast.is-danger .zora-toast-dot, .toast.is-danger .toast-dot { margin-top: 6px; }
+.zora-toast.is-danger .zora-toast-msg, .toast.is-danger .toast-msg { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; white-space: normal; overflow: hidden; text-overflow: clip; overflow-wrap: anywhere; word-break: break-word; }
 .zora-toast-act { flex-shrink: 0; height: 24px; padding: 0 9px; border-radius: 999px; border: 0; background: var(--accent-soft); color: var(--accent); font-family: inherit; font-size: var(--fs-xs); font-weight: 600; cursor: pointer; transition: background-color 140ms var(--ease-out); }
 .zora-toast-act:hover { background: rgba(var(--accent-rgb), 0.22); }
 .zora-toast-x { flex-shrink: 0; width: 20px; height: 20px; border-radius: 50%; border: 0; background: transparent; color: var(--ink-muted); font-size: 14px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out); }
@@ -2148,6 +2174,8 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 .zora-pl-sum-item strong { font-size: var(--fs-kpi); font-weight: 600; letter-spacing: -0.028em; line-height: 1.18; font-variant-numeric: tabular-nums; font-feature-settings: "tnum", "cv02", "cv03", "cv04", "cv11"; color: var(--ink-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .bento-w-4 .zora-pl-sum-item strong { font-size: 16px; }
 .zora-pl-list, .zora-ad-list, .zora-lf-list, .zora-dr-list, .zora-gc-list { display: flex; flex-direction: column; gap: 0; }
+/* keep DNS/Flows lists non-scrolling so full-log links sit at the end of the single .bento-body scroller */
+#zora-dr-panel, .zora-dr-list, .zora-lf-list { overflow: visible; max-height: none; }
 .zora-pl-row { position: relative; padding: 8px 6px; border-radius: 10px; background: transparent; border: none; box-shadow: none; display: flex; flex-direction: column; gap: 5px; cursor: pointer; outline: none; transition: background-color 150ms var(--ease-out); }
 .zora-pl-row.is-static { cursor: default; }
 @media (hover: hover) and (pointer: fine) {
@@ -2161,10 +2189,11 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 /* 3. AutoDirect */
 .zora-ad-fail-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); flex-shrink: 0; cursor: help; }
 .zora-ad-fail-dot[hidden] { display: none !important; }
-.zora-ad-fail-banner { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 8px 10px; border-radius: 10px; background: var(--danger-soft); border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent); color: var(--danger); font-size: var(--fs-sm); line-height: 1.45; margin-bottom: 8px; }
+.zora-ad-fail-banner { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 10px; border-radius: 10px; background: var(--danger-soft); border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent); color: var(--danger); font-size: var(--fs-sm); line-height: 1.45; margin-bottom: 8px; }
 .zora-ad-fail-banner[hidden] { display: none !important; }
 .zora-set-stack > .zora-ad-fail-banner { margin-bottom: 0; }
-.zora-ad-fail-banner .mono { font-size: var(--fs-xs); color: var(--ink-primary); word-break: break-word; }
+.zora-ad-fail-banner strong { max-width: 100%; overflow-wrap: anywhere; }
+.zora-ad-fail-banner .mono { width: 100%; max-width: 100%; min-width: 0; font-size: var(--fs-xs); color: var(--ink-primary); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .zora-ad-ok-note { padding: 7px 10px; border-radius: 10px; background: var(--ok-soft); color: var(--ok); font-size: var(--fs-xs); font-weight: 500; line-height: 1.45; margin-bottom: 8px; }
 .zora-ad-readonly-note { padding: 7px 10px; border-radius: 10px; background: var(--warn-soft); color: var(--warn); font-size: var(--fs-xs); font-weight: 500; margin-bottom: 8px; }
 .zora-ad-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; border-bottom: 1px solid var(--hairline); padding-bottom: 6px; margin-bottom: 6px; }
@@ -2216,6 +2245,14 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 .zora-lf-acts { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
 .zora-lf-acts .btn-ghost { height: var(--ctrl-h-xs); min-height: var(--ctrl-h-xs); padding: 0 9px; font-size: var(--fs-sm); font-weight: var(--fw-regular); background: transparent; border-color: transparent; color: var(--btn-ink); box-shadow: none; }
 .zora-lf-acts .btn-ghost.is-danger-txt { color: var(--danger); background: rgba(220, 38, 38, 0.09); border-color: var(--btn-danger-border); box-shadow: none; }
+/* space #13: per-row block actions collapse into a compact overflow menu */
+.zora-lf-more-wrap { position: relative; }
+.zora-lf-acts .zora-lf-more-btn { min-width: 26px; padding: 0 6px; font-size: var(--fs-base); line-height: 1; letter-spacing: 0.03em; }
+.zora-lf-acts .zora-lf-more-btn[aria-expanded="true"] { background: var(--surface-recessed-hover); border-color: var(--hairline); color: var(--ink-primary); }
+.zora-lf-menu { position: absolute; top: calc(100% + 4px); right: 0; z-index: 30; display: flex; flex-direction: column; gap: 2px; min-width: 132px; padding: 4px; border-radius: 12px; background: var(--surface-pure); border: 1px solid var(--hairline-strong); box-shadow: var(--well-shadow); }
+.zora-lf-menu[hidden] { display: none !important; }
+.zora-lf-acts .zora-lf-menu .btn-ghost { justify-content: flex-start; width: 100%; height: var(--ctrl-h-xs); min-height: var(--ctrl-h-xs); padding: 0 8px; font-size: var(--fs-xs); border-radius: 8px; }
+.zora-lf-acts .zora-lf-menu .btn-ghost.is-danger-txt { background: transparent; border-color: transparent; }
 @media (hover: hover) and (pointer: fine) {
 	.zora-lf-acts .btn-ghost:hover { background: var(--surface-recessed-hover); border-color: transparent; color: var(--ink-primary); }
 }
@@ -2244,8 +2281,13 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 .zora-ir-cc-badge { white-space: nowrap; flex-shrink: 0; }
 .zora-audit-geo { font-size: var(--fs-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 110px; min-width: 0; }
 /* 6. DNS Radar */
-.zora-dr-health { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
-.zora-dr-health .badge-pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+/* space #5: DNSSEC / passive-learn status merged into a header pill with tooltip */
+.zora-dr-health-pill { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 180px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--hairline); background: var(--surface-recessed); font-size: var(--fs-xs); line-height: 1.2; color: var(--ink-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zora-dr-health-pill > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.zora-dr-health-pill .zora-status-dot { background: var(--ink-muted); }
+.zora-dr-health-pill.is-ok .zora-status-dot { background: var(--ok); }
+.zora-dr-health-pill.is-warn .zora-status-dot { background: var(--warn); }
+.zora-dr-health-pill:focus-visible { outline: 2px solid var(--accent-soft); outline-offset: 2px; }
 .zora-dr-row { position: relative; display: flex; align-items: center; gap: 6px; padding: 7px 6px; border-radius: 10px; background: transparent; border: none; box-shadow: none; font-size: var(--fs-sm); min-width: 0; transition: background-color 140ms var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {
 	.zora-dr-row:hover { background: var(--surface-recessed-hover); }
@@ -2257,7 +2299,7 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 .zora-dr-controls-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .zora-dr-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); color: var(--ink-secondary); margin-bottom: 5px; }
 .zora-dr-meta-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.zora-dr-meta-hint { color: var(--ink-tertiary); white-space: nowrap; flex-shrink: 0; }
+.zora-dr-meta-hint { color: var(--ink-tertiary); white-space: nowrap; flex-shrink: 0; cursor: help; }
 .zora-dr-trend-wrap { margin-bottom: 8px; padding: 6px 6px 4px; border-radius: 10px; background: var(--surface-recessed); border: 1px solid var(--hairline); }
 .zora-dr-trend { display: flex; align-items: flex-end; gap: 2px; height: 30px; }
 .zora-dr-bar { flex: 1; min-width: 2px; border-radius: 2px; background: var(--hairline-strong); opacity: 0.45; transition: height 180ms var(--ease-out), opacity 140ms var(--ease-out); }
@@ -2291,6 +2333,10 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-gc-scope.is-wan { color: #E8B86D; background: rgba(240, 180, 76, 0.11); border-color: rgba(240, 180, 76, 0.22); }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-gc-scope.is-infra { color: #93B4FF; background: rgba(104, 158, 255, 0.12); border-color: rgba(104, 158, 255, 0.24); }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-gc-scope.is-isolate { color: #F59898; background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.24); }
+/* space #11: compact edit button in title row; scope/status share the title line */
+.zora-gc-top { flex-wrap: nowrap; align-items: flex-start; }
+.micro-pill.zora-icon-pill.zora-gc-edit-btn { width: 24px; height: 24px; min-height: 24px; padding: 0; flex-shrink: 0; }
+.zora-gc-edit-btn svg { width: 12px; height: 12px; display: block; }
 .zora-gc-acts { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .zora-gc-acts .micro-pill:not(.is-live):not(.is-active), .zora-gc-acts .btn-ghost { min-height: var(--ctrl-h-xs); height: var(--ctrl-h-xs); padding: 0 9px; font-size: var(--fs-sm); font-weight: var(--fw-regular); color: var(--btn-ink); background: transparent; border-color: transparent; box-shadow: none; }
 .zora-gc-acts .micro-pill.is-active, .zora-gc-acts .micro-pill.is-live { min-height: var(--ctrl-h-xs); height: var(--ctrl-h-xs); padding: 0 10px; font-size: var(--fs-sm); font-weight: var(--fw-medium); }
@@ -2408,10 +2454,11 @@ html[data-zora-mode="dark"] .luminous-fill, html[data-darkmode="true"] .luminous
 .bento-widget-live_chart .card-head-right, .bento-widget-proxy_map .card-head-right { gap: 5px; max-width: 100%; }
 .bento-w-4.bento-widget-live_chart .zora-mini-seg .seg-btn, .bento-w-4.bento-widget-proxy_map .zora-mini-seg .seg-btn { padding: 0 6px; }
 /* --- 1. Mirrored Live Throughput Chart --- */
-.zora-lc-custom-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 5px 8px; margin-bottom: 6px; border-radius: 10px; background: var(--surface-recessed); border: 1px solid var(--hairline); font-size: var(--fs-xs); color: var(--ink-secondary); flex-shrink: 0; }
-.zora-lc-custom-bar input[type="date"] { height: var(--ctrl-h-sm); min-height: var(--ctrl-h-sm); padding: 0 8px; border-radius: var(--radius-pill); background: var(--surface-pure); border: 1px solid var(--hairline-strong); color: var(--ink-primary); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1; outline: none; flex: 1 1 112px; min-width: 106px; max-width: 148px; transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out); }
-.zora-lc-custom-bar input[type="date"]:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-.zora-lc-custom-bar button, .zora-lc-custom-bar .micro-pill { height: var(--ctrl-h-sm); min-height: var(--ctrl-h-sm); flex-shrink: 0; }
+/* space #8: compact custom-range capsule overlays chart top-right instead of adding a full row */
+.zora-lc-custom-bar { position: absolute; top: 6px; right: 6px; z-index: 6; display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; padding: 3px 4px 3px 6px; margin: 0; max-width: calc(100% - 12px); border-radius: 999px; background: var(--surface-pure); border: 1px solid var(--hairline-strong); box-shadow: var(--well-shadow); font-size: var(--fs-xs); color: var(--ink-secondary); flex-shrink: 0; }
+.zora-lc-custom-bar[hidden] { display: none !important; }
+.zora-lc-custom-bar button, .zora-lc-custom-bar .micro-pill { height: 22px; min-height: 22px; padding: 0 7px; font-size: var(--fs-xs); flex-shrink: 0; }
+.zora-lc-custom-bar .micro-pill.mono { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 #zora-live-chart-body { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; padding-right: 0; }
 .zora-lc-wrap { display: flex; flex-direction: column; gap: 7px; flex: 1; min-width: 0; min-height: 0; }
 .zora-lc-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; border-bottom: 1px solid var(--hairline); padding-bottom: 6px; flex-shrink: 0; }
@@ -2592,7 +2639,9 @@ button.zora-pm-pill:active { opacity: 0.92; }
 .zora-pm-pill-val { font-size: var(--fs-kpi); font-weight: 600; letter-spacing: -0.025em; line-height: 1.18; font-variant-numeric: tabular-nums; color: var(--ink-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bento-w-4 .zora-pm-pill-val { font-size: 16px; }
 .zora-pm-pill-sub { font-size: var(--fs-xs); font-weight: 400; color: var(--ink-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* space #6: chips row hidden by default; shown only when a node is selected or map is zoomed */
 .zora-pm-chips { display: flex; align-items: center; gap: 6px; overflow-x: auto; overflow-y: hidden; flex-shrink: 0; padding: 1px 20px 2px 0; scrollbar-width: none; -webkit-mask-image: linear-gradient(to right, #000 90%, transparent 100%); mask-image: linear-gradient(to right, #000 90%, transparent 100%); }
+.zora-pm-chips[hidden] { display: none !important; }
 .zora-pm-chips::-webkit-scrollbar { display: none; }
 .zora-pm-chip { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border-radius: 999px; background: var(--surface-recessed); border: 1px solid transparent; font-size: var(--fs-xs); font-weight: 500; line-height: 1; color: var(--ink-secondary); white-space: nowrap; flex-shrink: 0; cursor: pointer; transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {
@@ -2940,13 +2989,16 @@ input[type="time"]::-webkit-calendar-picker-indicator:hover, input[type="datetim
 .zora-app-chev { display: inline-flex; align-items: center; color: var(--ink-muted); flex-shrink: 0; transition: transform 180ms var(--ease-out), color 140ms var(--ease-out); }
 .zora-apps-sub { font-size: var(--fs-xs); color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .zora-apps-dev-card { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 12px; background: var(--surface-recessed); border: 1px solid var(--hairline); cursor: pointer; transition: background-color 140ms var(--ease-out); }
-.zora-apps-chips { display: flex; flex-wrap: wrap; gap: 5px; padding-left: 40px; }
-.zora-apps-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px; background: var(--surface-well); border: 1px solid var(--hairline); font-size: var(--fs-xs); line-height: 1; color: var(--ink-secondary); white-space: nowrap; }
+/* space #10A: compact inline micro app icons on the device row's bottom meta line (right-aligned) */
+.zora-app-bottom { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.zora-app-bottom .zora-app-dir { flex: 0 1 auto; min-width: 0; }
+.zora-apps-inline-icons { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; min-width: 0; flex-shrink: 0; }
+.zora-apps-inline-ico { display: inline-flex; align-items: center; flex-shrink: 0; line-height: 0; }
+.zora-apps-more-pill { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: var(--surface-well); border: 1px solid var(--hairline); font-size: 9.5px; font-weight: 600; line-height: 1; color: var(--ink-muted); white-space: nowrap; flex-shrink: 0; }
 @media (hover: hover) and (pointer: fine) {
 	.zora-app-row.is-clickable:hover, .zora-apps-dev-card:hover { background: var(--surface-recessed-hover); }
 }
 @media (max-width: 760px) {
-	.zora-apps-chips { padding-left: 0; }
 	.zora-da-hours-bars { gap: 2px; height: 64px; }
 	.zora-da-sched-times { gap: 6px; }
 	.zora-da-day-pill { min-height: 30px; }
@@ -2975,6 +3027,13 @@ html[data-zora-mode="dark"] .client-card.is-offline .zora-ico-badge, html[data-d
 }
 .zora-lf-app { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; white-space: nowrap; }
 .zora-lf-app-lbl { font-size: var(--fs-xs); font-weight: 600; color: var(--accent); }
+.zora-lf-app-btn { margin: -2px -5px; padding: 2px 5px; border: 1px solid transparent; border-radius: 999px; background: transparent; color: inherit; font: inherit; line-height: 1.35; cursor: pointer; transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out); }
+.zora-lf-app-btn.is-unclassified .zora-lf-app-lbl { color: var(--ink-muted); font-weight: 500; }
+@media (hover: hover) and (pointer: fine) {
+	.zora-lf-app-btn:hover { background: var(--surface-recessed-hover); border-color: var(--hairline); }
+	.zora-lf-app-btn:hover .zora-lf-app-lbl { color: var(--accent); }
+}
+.zora-lf-app-btn:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.72); outline-offset: 2px; }
 /* Inspector Header Device Icon Button & Liquid Glass Icon Picker Popover */
 .zora-insp-head-wrap { position: relative; }
 .zora-insp-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
@@ -3212,10 +3271,8 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 	.bento-widget-clients .card-head { flex-wrap: nowrap; gap: 8px; }
 	.bento-widget-clients .card-head-left { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; overflow: hidden; gap: 8px; }
 	.bento-widget-clients #zora-wan-meta, .bento-widget-clients .wan-capsule { display: block; flex: 0 1 auto; min-width: 0; padding: 0 2px; line-height: 26px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-	.bento-widget-clients .wan-capsule .zora-wan-if, .bento-widget-clients .wan-capsule .zora-wan-if-sep { margin-right: 6px; }
-	.bento-widget-clients .wan-capsule .wan-metric + .wan-metric { margin-left: 6px; }
-	.bento-widget-clients .wan-capsule .zora-wan-mode-sep { margin: 0 6px; }
-	.bento-widget-clients.bento-w-4 .zora-wan-if, .bento-widget-clients.bento-w-4 .zora-wan-if-sep, .bento-widget-clients.bento-w-6 .zora-wan-if, .bento-widget-clients.bento-w-6 .zora-wan-if-sep { display: none; }
+	.bento-widget-clients .wan-capsule .zora-wan-mode-sep { margin: 0 2px; }
+	.bento-widget-clients.bento-w-4 .zora-wan-if, .bento-widget-clients.bento-w-4 .zora-wan-mode-sep, .bento-widget-clients.bento-w-6 .zora-wan-if, .bento-widget-clients.bento-w-6 .zora-wan-mode-sep { display: none; }
 	.bento-widget-clients .card-head-right { flex-shrink: 0; flex-wrap: nowrap; gap: 5px; }
 	.bento-widget-clients .card-head-right .micro-pill { padding: 0 9px; }
 	.bento-widget-clients .card-head-right .micro-pill.zora-icon-pill { width: var(--ctrl-h-sm); padding: 0; }
@@ -3229,7 +3286,7 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 	.bento-widget-live_flows .zora-mini-seg .seg-btn { padding: 0 7px; }
 }
 @media (min-width: 761px) and (max-width: 1380px) {
-	.bento-widget-clients.bento-w-8 .zora-wan-if, .bento-widget-clients.bento-w-8 .zora-wan-if-sep { display: none; }
+	.bento-widget-clients.bento-w-8 .zora-wan-if, .bento-widget-clients.bento-w-8 .zora-wan-mode-sep { display: none; }
 }
 
 /* === RETINA 2X+ TRUE 0.5PX (1 PHYSICAL PX) INNER HAIRLINES === */
@@ -3300,7 +3357,7 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-confirm-title { margin: 0 0 8px; font-size: var(--fs-drawer); font-weight: var(--fw-semibold); line-height: 1.3; color: var(--ink-primary); }
 .zora-confirm-msg { margin: 0 0 18px; font-size: var(--fs-base); line-height: 1.5; color: var(--ink-secondary); word-break: break-word; }
 .zora-confirm-acts { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-.zora-gc-curfew-lbl { font-size: var(--fs-xs); color: var(--ink-muted); margin-right: 2px; white-space: nowrap; }
+/* space #11: .zora-gc-curfew-lbl removed */
 .zora-copyable { cursor: copy; border-radius: 5px; transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {
 	.zora-copyable:hover { color: var(--accent-bright) !important; background: var(--accent-soft); }
@@ -3622,10 +3679,7 @@ html[data-zora-mode="dark"][data-zora-wallpaper="bing"] .zora-login-aurora, html
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-flag-svg { box-shadow: 0 0 0 0.5px rgba(255, 255, 255, .20); }
 .zora-flag-code { display: inline-flex; align-items: center; justify-content: center; height: 13px; padding: 0 3px; border-radius: 2px; font-size: 9px; font-weight: 700; line-height: 1; letter-spacing: .02em; font-family: var(--font-mono, ui-monospace, monospace); background: var(--zora-chip-bg, rgba(128, 128, 128, .16)); color: var(--zora-text-2, var(--ink-secondary, inherit)); flex: 0 0 auto; }
 
-/* 11. DNS Query Log, Flow History Log & Dashboard Card Log Links */
-.zora-card-foot { flex-shrink: 0; display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding-top: 6px; margin-top: auto; border-top: 1px solid var(--hairline); }
-.zora-card-log-link { font-size: var(--fs-xs); font-weight: var(--fw-medium); color: var(--ink-secondary); letter-spacing: 0.01em; }
-.zora-card-log-link:hover { color: var(--accent); }
+/* 11. DNS Query Log & Flow History Log */
 
 .zora-logs-subtabs-bar { display: flex; align-items: center; justify-content: flex-start; gap: 10px; flex-wrap: wrap; }
 .zora-logs-subtabs { max-width: 100%; overflow-x: auto; }

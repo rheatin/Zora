@@ -1712,6 +1712,250 @@ check('P6.7c UI modernization CSS & sysauth.ut invariants (mobile sheet, a11y, b
 	assert.ok(!ut.includes('aria-label="Toggle password visibility"'), 'sysauth.ut eye aria-label must be localized');
 });
 
+check('P6.8a Domains/Flows log links scroll with body in every state (Security pattern)', () => {
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	assert.ok(/function cardLogLinkHtml\(subtab\)/.test(widgetsSrc), 'cardLogLinkHtml helper must exist');
+	assert.ok(/data-zora-open-logs/.test(widgetsSrc), 'log links must use delegated data-zora-open-logs binding');
+	assert.equal((widgetsSrc.match(/cardLogLinkHtml\('flows'\)/g) || []).length, 3, 'Flows loading/empty/normal renders must each include the log link');
+	assert.equal((widgetsSrc.match(/cardLogLinkHtml\('dns'\)/g) || []).length, 3, 'Domains loading/panel/general renders must each include the log link');
+	assert.ok(!widgetsSrc.includes('zora-card-foot') && !widgetsSrc.includes('zora-card-log-link'), 'old fixed card footer must be removed');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	assert.ok(!css.includes('.zora-card-foot') && !css.includes('.zora-card-log-link'), 'old fixed card footer CSS must be removed');
+	assert.ok(/\.zora-ev-more-link\s*\{[^}]*margin-top:\s*8px/.test(css), 'log links must reuse Security .zora-ev-more-link style');
+});
+
+check('P6.8b Flows app badge is the classify/reclassify button; separate row button removed', () => {
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	assert.ok(/zora-lf-app zora-lf-app-btn/.test(widgetsSrc), 'flow app badge must be a clickable button');
+	assert.ok(/data-lf-classify="' \+ idx \+ '"[^\n]*aria-label=/.test(widgetsSrc), 'flow app button must carry data-lf-classify and aria-label');
+	assert.ok(!widgetsSrc.includes('zora-ep-cls-btn'), 'separate classify button must be removed from flow rows');
+	assert.ok(widgetsSrc.includes("is-unclassified") && widgetsSrc.includes('Unclassified'), 'unclassified state must be represented');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	assert.ok(/\.zora-lf-app-btn\s*\{[^}]*cursor:\s*pointer/.test(css), 'app button needs pointer cursor');
+	assert.ok(/\.zora-lf-app-btn:focus-visible\s*\{/.test(css), 'app button needs theme focus-visible ring');
+	assert.ok(/@media \(hover: hover\) and \(pointer: fine\)\s*\{[\s\S]*?\.zora-lf-app-btn:hover/.test(css), 'app button needs pointer-fine hover style');
+});
+
+check('P6.9a Space-saving UI: History/Security/Domains/Topology/Real-Time', () => {
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const proxySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
+	const liveSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/live_chart.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	assert.ok(overviewSrc.includes('/* space #1:'), '#1 marker missing');
+	assert.ok(overviewSrc.includes('/* space #2:'), '#2 marker missing');
+	assert.ok(widgetsSrc.includes('/* space #5:'), '#5 marker missing');
+	assert.ok(proxySrc.includes('/* space #6:'), '#6 marker missing');
+	assert.ok(liveSrc.includes('/* space #8:'), '#8 marker missing');
+	// #1 History: compact KPI row omitted at normal heights, summary in header
+	assert.ok(overviewSrc.includes("'id': 'zora-tr-head-summary'"), 'History header summary missing');
+	assert.ok(/var compactKpi = !\(cfg\.h >= 3 \|\| cfg\.w >= 8\)/.test(overviewSrc), 'History compact threshold missing');
+	assert.ok(overviewSrc.includes('var kpiHtml = compactKpi ?'), 'History KPI row must be conditional');
+	assert.ok(/\.zora-tr-head-summary\s*\{/.test(css), 'History header summary CSS missing');
+	// #2 Security: compact healthy banner, full on anomaly, duplicate summaries removed
+	assert.ok(/var healExpanded = mismatch \|\| !realipOk \|\| fail24h > 0/.test(overviewSrc), 'Security compact/anomaly condition missing');
+	assert.ok(overviewSrc.includes("(healExpanded ? healMetaHtml : '')"), 'Security meta must collapse when healthy');
+	assert.ok(!overviewSrc.includes('zora-ev-summary'), 'Security duplicate summary rows must be removed');
+	assert.ok(overviewSrc.includes('data-ev-open-logs') && overviewSrc.includes('data-ev-open-ips'), 'Security actions must remain available');
+	assert.ok(/\.zora-heal-banner\.is-compact|#zora-sunburst-heal\.is-compact/.test(css), 'Security compact banner CSS missing');
+	// #5 Domains: health pill in header, body status strip removed, suffix hint tooltip
+	assert.ok(widgetsSrc.includes('zora-dr-health-pill'), 'Domains header health pill missing');
+	assert.ok(!widgetsSrc.includes('class="zora-dr-health tabular"'), 'Domains body health strip must be removed');
+	assert.ok(/zora-dr-meta-hint" title=/.test(widgetsSrc), 'Domains suffix hint must move to tooltip');
+	assert.ok(/\.zora-dr-health-pill\s*\{/.test(css), 'Domains health pill CSS missing');
+	// #6 Topology: chips hidden unless selected/zoomed
+	assert.ok(proxySrc.includes('var showChips = !!(sel || this.customZoom || this.boxZoomMode || this.vp.w < 760)'), 'Topology chips visibility condition missing');
+	assert.ok(proxySrc.includes("(showChips ? '' : ' hidden')"), 'Topology chips must be hidden by default');
+	assert.ok(/\.zora-pm-chips\[hidden\]\s*\{/.test(css), 'Topology hidden chips CSS missing');
+	// #8 Real-Time: custom range capsule overlays chart stage
+	assert.ok(liveSrc.includes("E('div', { 'class': 'bento-body', id: 'zora-live-chart-body' }, [customBar])"), 'Real-Time custom bar must mount inside chart body/stage');
+	assert.ok(liveSrc.includes('newStage.appendChild(keepCustomBar)'), 'Real-Time custom bar must survive skeleton rebuilds');
+	assert.ok(liveSrc.includes("e.target.closest('.zora-lc-custom-bar')"), 'Real-Time stage handlers must ignore custom capsule clicks');
+	assert.ok(/\.zora-lc-custom-bar\s*\{[^}]*position:\s*absolute/.test(css), 'Real-Time custom bar must be an absolute overlay');
+});
+
+check('P6.9b Space-saving UI: Curfew/QoS/Flows overflow menu', () => {
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	// #11 Curfew: edit icon in title row, redundant label removed
+	assert.ok(widgetsSrc.includes('/* space #11:'), '#11 marker missing');
+	assert.ok(widgetsSrc.includes('zora-gc-edit-btn') && widgetsSrc.includes('SVG_PENCIL'), 'Curfew title-row edit icon missing');
+	assert.ok(!widgetsSrc.includes('zora-gc-curfew-lbl'), 'Curfew redundant Control label must be removed');
+	assert.ok(widgetsSrc.includes('scopePill + statusBadge'), 'Curfew scope/status pills must share one line');
+	assert.ok(/\.zora-gc-edit-btn/.test(css), 'Curfew edit icon CSS missing');
+	// #12 QoS: DSCP strip removed, direct rules & app blocks collapsible
+	assert.ok(overviewSrc.includes('/* space #12:'), '#12 marker missing');
+	assert.ok(!overviewSrc.includes('zora-qos-dscp-strip'), 'QoS DSCP strip must be removed');
+	assert.ok(overviewSrc.includes('<details class="zora-qos-fold"') && overviewSrc.includes('data-qos-fold="rules"') && overviewSrc.includes('data-qos-fold="blocks"'), 'QoS collapsible sections missing');
+	assert.ok(/\.zora-qos-fold\s*\{/.test(css), 'QoS fold CSS missing');
+	// #13 Flows: overflow menu, accessibility, refresh pause, callbacks preserved
+	assert.ok(widgetsSrc.includes('/* space #13:'), '#13 marker missing');
+	assert.ok(widgetsSrc.includes('data-lf-menu-btn') && widgetsSrc.includes('zora-lf-menu'), 'Flows overflow menu missing');
+	assert.ok(widgetsSrc.includes('aria-haspopup="menu"') && widgetsSrc.includes('role="menu"') && widgetsSrc.includes('role="menuitem"'), 'Flows menu ARIA roles missing');
+	assert.ok(widgetsSrc.includes('openFlowMenu') && widgetsSrc.includes('closeFlowMenu') && widgetsSrc.includes('_lfMenuOpen'), 'Flows menu open/close state missing');
+	assert.ok(widgetsSrc.includes('_lfMenuOpen) return'), 'Flows auto refresh must pause while menu is open');
+	assert.ok(widgetsSrc.includes('data-lf-blockdom') && widgetsSrc.includes('data-lf-blockip'), 'Flows block callbacks must remain');
+	assert.ok(/\.zora-lf-menu\s*\{/.test(css), 'Flows overflow menu CSS missing');
+});
+
+check('P6.10a No undefined Ltxt() helper calls in standalone widget modules', () => {
+	for (const rel of ['zora/widgets.js', 'zora/live_chart.js', 'zora/proxy_map.js']) {
+		const src = fs.readFileSync(path.join(RESOURCES_DIR, rel), 'utf8');
+		assert.ok(!/\bLtxt\s*\(/.test(src), `${rel} must use L()/zi18n, not undefined Ltxt()`);
+	}
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	assert.ok(/\bfunction L\(zh, en\)/.test(widgetsSrc), 'widgets.js must define L(zh, en)');
+});
+
+check('P6.10d Gateway 4 action buttons use strict 1-row 4-column grid with compact spacing', () => {
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	assert.ok(overviewSrc.includes("E('div', { 'class': 'orb-quick-row' }, ["), 'Gateway quick row container missing');
+	for (const act of ['ipv6', 'panic', 'sync', 'adblock']) {
+		assert.ok(overviewSrc.includes(`data-orb-act="${act}"`) || overviewSrc.includes(`'data-orb-act': '${act}'`), `Gateway button ${act} missing`);
+	}
+	assert.ok(/\.orb-quick-row\s*\{[^}]*display:\s*grid/.test(css), 'Gateway action row must be CSS grid');
+	assert.ok(/\.orb-quick-row\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/.test(css), 'Gateway action grid must be 4 equal columns');
+	assert.ok(/\.orb-quick-row\s*\{[^}]*gap:\s*6px/.test(css), 'Gateway action grid gap must be 6px');
+	assert.ok(/\.orb-quick-row \.orb-action-pill\s*\{[^}]*min-width:\s*0/.test(css), 'Gateway buttons must allow shrink');
+	assert.ok(/\.orb-quick-row \.orb-action-pill\s*\{[^}]*text-overflow:\s*ellipsis/.test(css), 'Gateway button labels must ellipsize');
+	assert.ok(/\.orb-quick-row \.orb-action-pill\s*\{[^}]*white-space:\s*nowrap/.test(css), 'Gateway buttons must stay on one line');
+	assert.ok(/\.bento-widget-orb:not\(\.bento-h-1\) \.orb-net-row\s*\{[^}]*min-height:\s*26px/.test(css), 'Gateway h=2 net rows must be compacted to avoid body scroll');
+});
+
+check('P6.10e Apps device mode #10A uses inline micro app icons instead of second-row wide chips', () => {
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	assert.ok(overviewSrc.includes('/* space #10A:'), '#10A marker missing');
+	assert.ok(overviewSrc.includes('zora-apps-inline-icons') && overviewSrc.includes('zora-apps-inline-ico'), 'inline app icon strip missing');
+	assert.ok(overviewSrc.includes('zora-app-bottom') && overviewSrc.includes("(dDirHtml || appIconsHtml) ? ('<div class=\"zora-app-bottom\">'"), 'icons must sit on the bottom meta/direction line');
+	const appTopLine = overviewSrc.split('\n').find((l) => l.includes('class="zora-app-top"'));
+	assert.ok(appTopLine && !appTopLine.includes('appIconsHtml'), 'icons must not remain in the top row');
+	assert.ok(overviewSrc.includes("zicons.appBadgeHTML(rawApp, ap.class || '', 16, 'is-micro')"), 'inline icons must use existing 16px micro app badges');
+	assert.ok(overviewSrc.includes('role="img" title="\' + esc(appTip) + \'" aria-label="\' + esc(appAria) + \'"'), 'icon strip needs full title tooltip and aria-label');
+	assert.ok(overviewSrc.includes('appTotal > 3') && overviewSrc.includes('zora-apps-more-pill'), 'overflow +N pill missing for >3 apps');
+	assert.ok(!overviewSrc.includes("hRow('zora-apps-chips'") && !overviewSrc.includes('class="zora-apps-chip"'), 'second-row wide app chips must be removed');
+	assert.ok(/\.zora-app-bottom\s*\{[^}]*display:\s*flex/.test(css), 'bottom meta row CSS missing');
+	assert.ok(/\.zora-apps-inline-icons\s*\{[^}]*margin-left:\s*auto/.test(css) && /\.zora-apps-inline-ico\s*\{/.test(css) && /\.zora-apps-more-pill\s*\{/.test(css), 'right-aligned inline app icon CSS missing');
+	assert.ok(!/\.zora-apps-chips\s*\{/.test(css) && !/\.zora-apps-chip\s*\{/.test(css), 'old wide app chips CSS must be removed');
+});
+
+check('P6.10c DNS/Flows log links sit at end of single .bento-body scroller (no nested list scroll)', () => {
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	assert.ok(/E\('div', \{ 'class': 'bento-body', id: bodyId \}\)/.test(widgetsSrc), 'widget shell body must be the single .bento-body scroller');
+	assert.ok(widgetsSrc.includes("}).join('') + '</div>' + cardLogLinkHtml('flows');"), 'Flows log link must follow .zora-lf-list inside #zora-lf-body');
+	assert.ok(widgetsSrc.includes("return bodyHtml + cardLogLinkHtml('dns');"), 'Domains samples/general log link must follow body content');
+	assert.ok(/return metaHtml \+ trendHtml \+ listHtml[\s\S]*?\+ cardLogLinkHtml\('dns'\);/.test(widgetsSrc), 'Domains hits log link must follow panel content');
+	assert.ok(/E\('div', \{ 'class': 'bento-body', 'id': 'zora-events-stack' \}\)/.test(overviewSrc), 'Security stack must share the same .bento-body scroller');
+	assert.ok(/\.bento-body\s*\{[^}]*overflow-y:\s*auto/.test(css), '.bento-body must be the scrolling container');
+	assert.ok(/#zora-dr-panel,\s*\.zora-dr-list,\s*\.zora-lf-list\s*\{[^}]*overflow:\s*visible/.test(css), 'DNS/Flows lists must not be nested scroll containers');
+	assert.ok(!/\.(zora-dr-list|zora-lf-list)\s*\{[^}]*overflow(?:-y)?:\s*(auto|scroll)/.test(css), 'DNS/Flows lists must not define internal scrolling');
+	assert.ok(!/#zora-dr-panel\s*\{[^}]*overflow(?:-y)?:\s*(auto|scroll)/.test(css), '#zora-dr-panel must not define internal scrolling');
+});
+
+check('P6.11a Polling cadence tiers/defaults and legacy coercion are in lockstep', () => {
+	const cases = [
+		{ key: 'zora_poll_sec', get: zrpc.getPollIntervalSec, set: zrpc.setPollIntervalSec, tiers: [1, 2, 5], def: 2, legacy: 10 },
+		{ key: 'zora_slow_poll_sec', get: zrpc.getSlowPollIntervalSec, set: zrpc.setSlowPollIntervalSec, tiers: [5, 15, 30], def: 15, legacy: 10 },
+		{ key: 'zora_dns_poll_sec', get: zrpc.getDnsPollSec, set: zrpc.setDnsPollSec, tiers: [0, 1, 3, 10], def: 3, legacy: 5 },
+		{ key: 'zora_history_poll_sec', get: zrpc.getHistoryPollSec, set: zrpc.setHistoryPollSec, tiers: [5, 15, 30], def: 15, legacy: 60 },
+		{ key: 'zora_site_probe_sec', get: zrpc.getSiteProbeSec, set: zrpc.setSiteProbeSec, tiers: [0, 15, 30, 60], def: 30, legacy: 120 },
+		{ key: 'zora_evlog_poll_sec', get: zrpc.getEvlogPollSec, set: zrpc.setEvlogPollSec, tiers: [1, 3, 10], def: 3, legacy: 5 }
+	];
+	for (const c of cases) {
+		sandbox.storageMap.delete(c.key);
+		assert.equal(c.get(), c.def, `${c.key} default must be ${c.def}`);
+		for (const t of c.tiers) {
+			sandbox.storageMap.delete(c.key);
+			assert.equal(c.set(t, true), t, `${c.key} setter must accept ${t}`);
+			assert.equal(sandbox.storageMap.get(c.key), String(t), `${c.key} setter must persist ${t}`);
+			assert.equal(c.get(), t, `${c.key} getter must read ${t}`);
+		}
+		assert.equal(c.set(999, true), c.def, `${c.key} invalid setter must fall back to ${c.def}`);
+		assert.equal(sandbox.storageMap.get(c.key), String(c.def), `${c.key} invalid setter must persist default`);
+		sandbox.storageMap.set(c.key, String(c.legacy));
+		assert.equal(c.get(), c.def, `${c.key} legacy value ${c.legacy} must coerce to ${c.def}`);
+		assert.equal(sandbox.storageMap.get(c.key), String(c.def), `${c.key} legacy value must be rewritten to ${c.def}`);
+		sandbox.storageMap.delete(c.key);
+	}
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	assert.ok(/getSlowPollMs: function\(\) \{ return Math\.max\(5, Number\(this\.slowPollSec\) \|\| 15\) \* 1000; \}/.test(overviewSrc), 'slow poll floor must allow 5s and default to 15s');
+	assert.ok(!/Math\.max\(10, Number\(this\.slowPollSec\)/.test(overviewSrc), 'old 10s slow poll floor must be removed');
+});
+
+check('P6.11b Clients total live speed sits right-aligned on bottom split row; header capsule stays iface+mode', () => {
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const capStart = overviewSrc.indexOf("'id': 'zora-wan-meta'");
+	assert.ok(capStart > 0, 'Clients header capsule missing');
+	const capChunk = overviewSrc.slice(capStart, capStart + 700);
+	assert.ok(capChunk.includes("'id': 'zora-wan-iface'") && capChunk.includes("'id': 'zora-wan-mode'"), 'header capsule must keep iface + mode');
+	assert.ok(!capChunk.includes('zora-wan-dn') && !capChunk.includes('zora-wan-up') && !capChunk.includes('wan-metric') && !capChunk.includes('zora-wan-if-sep'), 'header capsule must not contain speed spans or extra separator');
+	assert.ok(/split-metrics split-metrics-bottom[^\n]*split-metric-group/.test(overviewSrc), 'bottom split row must contain cumulative byte group');
+	assert.ok(/split-live-speed[^\n]*id="zora-wan-dn"[^\n]*id="zora-wan-up"/.test(overviewSrc), 'bottom split row must contain live speed ids right side');
+	assert.ok(overviewSrc.includes("wanDn: splitEl.querySelector('#zora-wan-dn')") && overviewSrc.includes("wanUp: splitEl.querySelector('#zora-wan-up')"), 'split refs must capture live speed nodes across rebuilds');
+	assert.ok(/if \(sr\.wanDn\) tweenNum\(this\._tweens, 'wan-dn', sr\.wanDn/.test(overviewSrc), 'live download speed must update after split rebuild');
+	assert.ok(/if \(sr\.wanUp\) tweenNum\(this\._tweens, 'wan-up', sr\.wanUp/.test(overviewSrc), 'live upload speed must update after split rebuild');
+	assert.ok(/\.split-metrics-bottom\s*\{/.test(css) && /\.split-live-speed\s*\{[^}]*margin-left:\s*auto/.test(css), 'bottom live speed must be right-aligned CSS');
+	assert.ok(!overviewSrc.includes('zora-wan-if-sep') && !css.includes('zora-wan-if-sep'), 'extra header separator must be removed');
+});
+
+check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions', () => {
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	assert.ok(i18nSrc.includes("'card.autodirect.title': ['自动直连', 'Auto-Direct']"), 'card title must be 自动直连 / Auto-Direct');
+	assert.ok(i18nSrc.includes("'card.autodirect.badge': ['自动直连', 'Auto-Direct']"), 'card badge must be 自动直连 / Auto-Direct');
+	assert.ok(i18nSrc.includes('自动检测掉入兜底代理的域名，可直连的切到直连'), 'card desc explanation missing');
+	assert.ok(widgetsSrc.includes('自动检测掉入兜底代理的域名，可直连的切到直连') && widgetsSrc.includes('Patrols fallback-proxied domains and routes reachable ones direct'), 'card hint/tooltip missing');
+	for (const label of ['新发现', '待测速', '已直连', '上次检查', '加入测速', '移出测速', '保持代理', '模拟检测结果', '待测速名单', '昨晚无新发现域名，规则未变动', '暂无待检测的兜底域名']) {
+		assert.ok(widgetsSrc.includes(label), `AutoDirect copy missing: ${label}`);
+	}
+	for (const tip of ['最近掉入兜底代理、尚未处理的域名', '下次巡检优先检测直连可达性', '已同步到 Honk 直连分组的域名', '不会立刻切直连；下次巡检优先检测，通过后自动切直连', '确认该域名应走代理，不再提示', '仅预览检测结果，不修改规则']) {
+		assert.ok(widgetsSrc.includes(tip), `AutoDirect tooltip missing: ${tip}`);
+	}
+	assert.ok(widgetsSrc.includes('Preview Result') && widgetsSrc.includes('Queue Test') && widgetsSrc.includes('Unqueue') && widgetsSrc.includes('Keep Proxy'), 'AutoDirect English labels missing');
+	for (const oldCopy of ['待审兜底', '优先队列', '已晋升直连', '上次运行', '优先直连', '取消优先', '试运行输出', 'Dry Run Output', '优先探测白名单', '昨晚无新增候选', '当前暂无落入 Final 兜底组', 'Prioritize', 'Unprioritize']) {
+		assert.ok(!widgetsSrc.includes(oldCopy), `old AutoDirect jargon still present in widgets.js: ${oldCopy}`);
+	}
+	assert.ok(settingsSrc.includes("L('自动直连', 'Auto-Direct')") && settingsSrc.includes('自动检测掉入兜底代理的域名，可直连的切到直连'), 'Settings AutoDirect title/desc must match plain wording');
+	assert.ok(settingsSrc.includes("L('模拟检测', 'Preview')") && settingsSrc.includes('仅预览检测结果，不修改规则'), 'Settings preview button/tooltip missing');
+	assert.ok(settingsSrc.includes("L('上次检查', 'Checked')") && settingsSrc.includes('已直连 '), 'Settings checked/direct summary missing');
+	// Preserve IDs, data-ad-act values and RPC action names.
+	for (const id of ["id: 'zora-ad-toggle'", "id: 'zora-ad-dryrun'", "id: 'zora-ad-settings'"]) {
+		assert.ok(widgetsSrc.includes(id), `AutoDirect widget id changed/missing: ${id}`);
+	}
+	for (const id of ['id="zora-ad-set-en"', 'id="zora-ad-set-dry"', 'id="zora-ad-set-run"', 'id="zora-ad-set-save"']) {
+		assert.ok(settingsSrc.includes(id), `AutoDirect settings id changed/missing: ${id}`);
+	}
+	assert.ok(widgetsSrc.includes("data-ad-act=\"' + (pri ? 'unprioritize' : 'prioritize') + '\"") && widgetsSrc.includes('data-ad-act="ignore"'), 'data-ad-act values must stay prioritize/unprioritize/ignore');
+	for (const act of ["callAutoDirectAct('set_enabled'", "callAutoDirectAct('set_config'", "callAutoDirectAct('dry_run'", "callAutoDirectAct('run'"]) {
+		assert.ok(settingsSrc.includes(act), `AutoDirect RPC action changed/missing: ${act}`);
+	}
+});
+
+check('P6.13 Full error visibility: AutoDirect banner, Feeds inline error, wrapping error toasts', () => {
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	// AutoDirect: any non-empty last_run.error triggers banner, not only status == failed.
+	assert.ok(/errMsg = String\(lastRun\.error \|\| ''\), hasErr = errMsg\.trim\(\)\.length > 0, failing = \(lastRun\.status === 'failed'\) \|\| hasErr/.test(widgetsSrc), 'AutoDirect error banner must trigger on any non-empty error');
+	assert.ok(/if \(failing\) \{[\s\S]*?esc\(errMsg\)/.test(widgetsSrc), 'AutoDirect banner must render full escaped error message');
+	assert.ok(/\.zora-ad-fail-banner\s*\{[^}]*flex-direction:\s*column/.test(css), 'AutoDirect banner must stack error below heading');
+	assert.ok(/\.zora-ad-fail-banner \.mono\s*\{[^}]*white-space:\s*pre-wrap[^}]*overflow-wrap:\s*anywhere/.test(css), 'AutoDirect error text must wrap fully');
+	// Feeds: inline full error string with safe escape and muted danger styling.
+	assert.ok(settingsSrc.includes('zora-feed-error') && settingsSrc.includes('esc(String(f.last_error))'), 'Feeds must render full escaped inline error');
+	assert.ok(/\.zora-feed-error\s*\{[^}]*color:\s*var\(--danger\)[^}]*overflow-wrap:\s*anywhere/.test(css), 'Feeds error must use muted danger token and wrap');
+	// Toast: danger tone gets class, message wraps up to 3 lines instead of ellipsis clipping.
+	assert.ok(menuSrc.includes("tone === 'danger' ? ' is-danger' : ''"), 'showToast must apply is-danger class for danger tone');
+	assert.ok(/\.zora-toast\.is-danger \.zora-toast-msg[\s\S]*?-webkit-line-clamp:\s*3/.test(css), 'danger toast message must wrap up to 3 lines');
+	assert.ok(/\.zora-toast\.is-danger \.zora-toast-msg[^{]*\{[^}]*text-overflow:\s*clip/.test(css), 'danger toast must disable single-line ellipsis clipping');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

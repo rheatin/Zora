@@ -606,7 +606,8 @@ return baseclass.extend({
 		}));
 
 		var showCustomInit = (self.span === 'custom' && !!self._customBarOpen);
-		var customBar = E('div', { 'class': 'zora-lc-custom-bar', id: 'zora-lc-custom-bar', style: 'display:' + (showCustomInit ? 'flex' : 'none') + ';align-items:center;gap:6px;flex-wrap:wrap;' }, [
+		/* space #8: custom-range capsule is mounted inside the chart stage and overlays its top-right */
+		var customBar = E('div', { 'class': 'zora-lc-custom-bar', id: 'zora-lc-custom-bar', style: 'display:' + (showCustomInit ? 'flex' : 'none') + ';align-items:center;gap:4px;flex-wrap:nowrap;' }, [
 			E('button', { type: 'button', 'class': 'micro-pill mono tabular', id: 'zora-lc-cal-btn', click: function(ev) { self._openCustomCalPopover(ev.currentTarget); } }, self.customFrom + ' – ' + self.customTo),
 			E('button', { type: 'button', 'class': 'micro-pill is-xs is-active', id: 'zora-lc-custom-apply', click: function() { self._applyCustomRange(); } }, en ? 'Apply' : '查看')
 		]);
@@ -617,8 +618,7 @@ return baseclass.extend({
 				E('div', { 'class': 'card-head-left' }, [E('h2', { 'class': 'card-title' }, meta.title || zi18n.t('card.live_chart.title'))]),
 				E('div', { 'class': 'card-head-right' }, [spanSel, modeSeg, scaleBtn, pauseBtn])
 			]),
-			customBar,
-			E('div', { 'class': 'bento-body', id: 'zora-live-chart-body' })
+			E('div', { 'class': 'bento-body', id: 'zora-live-chart-body' }, [customBar])
 		]);
 	},
 
@@ -756,7 +756,11 @@ return baseclass.extend({
 	_ensureSkeleton: function(box, cfg) {
 		var stageH = this._getStageHeight(cfg), w = Number(cfg && cfg.w) || 6, h = Number(cfg && cfg.h) || 2, lang = zi18n.getLang(), en = (lang === 'en');
 		var existingStage = byId(this.ov, 'zora-lc-stage');
-		if (existingStage && box.contains(existingStage) && this._renderedH === h && this._renderedW === w && this._renderedLang === lang) return;
+		var keepCustomBar = byId(this.ov, 'zora-lc-custom-bar');
+		if (existingStage && box.contains(existingStage) && this._renderedH === h && this._renderedW === w && this._renderedLang === lang) {
+			if (keepCustomBar && keepCustomBar.parentNode !== existingStage) existingStage.appendChild(keepCustomBar);
+			return;
+		}
 		if (this._brushCleanup) { this._brushCleanup(); this._brushCleanup = null; }
 		if (this._scrubCleanup) { this._scrubCleanup(); this._scrubCleanup = null; }
 		this._renderedH = h; this._renderedW = w; this._renderedLang = lang;
@@ -844,6 +848,8 @@ return baseclass.extend({
 					'<div class="zora-lc-scrub-tip mono tabular" id="zora-lc-scrub-tip" hidden style="display:none;"></div>' +
 				'</div>' +
 			'</div>';
+		/* space #8: re-attach the custom-range capsule after skeleton rebuilds */
+		if (keepCustomBar) { var newStage = byId(this.ov, 'zora-lc-stage'); if (newStage) newStage.appendChild(keepCustomBar); }
 
 		this._bindStageEvents();
 		this._bindScrubberEvents();
@@ -856,6 +862,7 @@ return baseclass.extend({
 
 		var pickIndexFromEvent = function(e) {
 			if (isBrushing) return;
+			if (e && e.target && e.target.closest && e.target.closest('.zora-lc-custom-bar')) return;
 			var ps = self._plotState; if (!ps || !ps.pts || !ps.pts.length) return;
 			var rect = stage.getBoundingClientRect(); if (!rect || rect.width <= 0) return;
 			var targetX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width * (SVG_PLOT_W / SVG_W)))) * SVG_PLOT_W;
@@ -872,6 +879,7 @@ return baseclass.extend({
 		stage.addEventListener('pointercancel', function() { clearHover(false); });
 
 		stage.addEventListener('pointerdown', function(e) {
+			if (e.target && e.target.closest && e.target.closest('.zora-lc-custom-bar')) return;
 			if (e.pointerType === 'mouse' && e.button !== 0) return;
 			var rect = stage.getBoundingClientRect(); if (!rect || rect.width <= 0) return;
 			var plotPx = Math.max(1, rect.width * (SVG_PLOT_W / SVG_W)), startX = Math.max(0, Math.min(plotPx, e.clientX - rect.left)), curX = startX;
@@ -910,6 +918,7 @@ return baseclass.extend({
 
 		/* Ctrl/Meta + Wheel zooms 2x around pointer timestamp; never hijack plain vertical scroll. */
 		stage.addEventListener('wheel', function(e) {
+			if (e.target && e.target.closest && e.target.closest('.zora-lc-custom-bar')) return;
 			if (!e.ctrlKey && !e.metaKey) return;
 			e.preventDefault();
 			var rect = stage.getBoundingClientRect(); if (!rect || rect.width <= 0) return;
@@ -918,7 +927,8 @@ return baseclass.extend({
 			self._zoomAround(bounds.start + ratio * Math.max(1, bounds.end - bounds.start), e.deltaY < 0 ? 0.5 : 2.0, ratio, { debounceMs: 140 });
 		}, { passive: false });
 
-		stage.addEventListener('dblclick', function() {
+		stage.addEventListener('dblclick', function(e) {
+			if (e.target && e.target.closest && e.target.closest('.zora-lc-custom-bar')) return;
 			if (self.zoomWindow) { if (self.span === 'custom' && !self._customBarOpen) self._resetToLive(); else self._setSpan(self.span); }
 			else if (self.span !== '3m') self._resetToLive();
 		});
@@ -1398,7 +1408,9 @@ return baseclass.extend({
 			var emptySig = zi18n.getLang();
 			if (this._emptyLoadingSig !== emptySig || !box.firstElementChild) {
 				this._emptyLoadingSig = emptySig;
+				var keepLoadingBar = byId(this.ov, 'zora-lc-custom-bar');
 				box.innerHTML = '<div class="clients-empty">' + esc(zi18n.t('common.loading')) + '</div>';
+				if (keepLoadingBar) box.appendChild(keepLoadingBar);
 			}
 			return;
 		}
