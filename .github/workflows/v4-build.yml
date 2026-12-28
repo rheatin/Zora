@@ -3,10 +3,20 @@ name: Zora v4 Build & Test
 on:
   push:
     branches:
+      - 'main'
       - 'v4/**'
+    tags:
+      - 'v4*'
+    paths:
+      - 'zorad/**'
+      - '.github/workflows/v4-build.yml'
   pull_request:
     branches:
+      - 'main'
       - 'v4/**'
+    paths:
+      - 'zorad/**'
+      - '.github/workflows/v4-build.yml'
   workflow_dispatch:
 
 permissions:
