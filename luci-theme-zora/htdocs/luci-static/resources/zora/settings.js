@@ -25,6 +25,60 @@ var ERR_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" strok
 var COPY_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 
 function L(zh, en) { return zi18n.isEn() ? en : zh; }
+function clampColorNum(v, min, max) {
+	var n = Number(v);
+	if (!isFinite(n)) return min;
+	return n < min ? min : (n > max ? max : n);
+}
+function rgbToHex(r, g, b) {
+	var h2 = function(v) {
+		var n = Math.round(clampColorNum(v, 0, 255));
+		var s = n.toString(16).toUpperCase();
+		return s.length < 2 ? ('0' + s) : s;
+	};
+	return '#' + h2(r) + h2(g) + h2(b);
+}
+function hexToRgb(hex) {
+	var s = String(hex == null ? '' : hex).trim();
+	if (!/^#[0-9a-fA-F]{6}$/.test(s)) return null;
+	var n = parseInt(s.slice(1), 16);
+	return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+function rgbToHsv(r, g, b) {
+	var rr = clampColorNum(r, 0, 255) / 255, gg = clampColorNum(g, 0, 255) / 255, bb = clampColorNum(b, 0, 255) / 255;
+	var max = Math.max(rr, gg, bb), min = Math.min(rr, gg, bb), d = max - min, h = 0;
+	if (d > 0) {
+		if (max === rr) h = ((gg - bb) / d) % 6;
+		else if (max === gg) h = (bb - rr) / d + 2;
+		else h = (rr - gg) / d + 4;
+		h *= 60;
+		if (h < 0) h += 360;
+	}
+	return { h: clampColorNum(h, 0, 360), s: clampColorNum(max > 0 ? d / max : 0, 0, 1), v: clampColorNum(max, 0, 1) };
+}
+function hsvToRgb(h, s, v) {
+	var hh = clampColorNum(h, 0, 360) % 360;
+	if (hh < 0) hh += 360;
+	var ss = clampColorNum(s, 0, 1), vv = clampColorNum(v, 0, 1);
+	var c = vv * ss, x = c * (1 - Math.abs(((hh / 60) % 2) - 1)), m = vv - c;
+	var r = 0, g = 0, b = 0;
+	if (hh < 60) { r = c; g = x; b = 0; }
+	else if (hh < 120) { r = x; g = c; b = 0; }
+	else if (hh < 180) { r = 0; g = c; b = x; }
+	else if (hh < 240) { r = 0; g = x; b = c; }
+	else if (hh < 300) { r = x; g = 0; b = c; }
+	else { r = c; g = 0; b = x; }
+	return { r: Math.round((r + m) * 255), g: Math.round((g + m) * 255), b: Math.round((b + m) * 255) };
+}
+function hsvToHex(h, s, v) {
+	var c = hsvToRgb(h, s, v);
+	return rgbToHex(c.r, c.g, c.b);
+}
+function hexToHsv(hex) {
+	var c = hexToRgb(hex);
+	if (!c) return { h: 0, s: 0, v: 0 };
+	return rgbToHsv(c.r, c.g, c.b);
+}
 function fmtNum(n) { var v = Number(n) || 0; return v.toLocaleString ? v.toLocaleString('en-US') : String(v); }
 function fmtRemaining(expTs, nowSec) {
 	var left = Math.max(0, Math.floor(Number(expTs) - nowSec));
@@ -851,6 +905,7 @@ return baseclass.extend({
 	},
 
 	destroy: function() {
+		if (this._colorPicker) { try { this._colorPicker.close(); } catch (e) {} this._colorPicker = null; }
 		if (this._onOpenLogs) { window.removeEventListener('zora:open-logs', this._onOpenLogs); this._onOpenLogs = null; }
 		if (this._dirtyObserver) { try { this._dirtyObserver.disconnect(); } catch (e) {} this._dirtyObserver = null; }
 		if (this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = null; }
@@ -964,6 +1019,7 @@ return baseclass.extend({
 			);
 			return;
 		}
+		if (this._colorPicker) { try { this._colorPicker.close(); } catch (e) {} this._colorPicker = null; }
 		var changed = !!(this.section && this.section !== sec);
 		if (changed) {
 			this.clearDirtyState();
@@ -1039,6 +1095,7 @@ return baseclass.extend({
 
 	renderAppearance: function() {
 		var self = this;
+		if (self._colorPicker) { try { self._colorPicker.close(); } catch (e) {} self._colorPicker = null; }
 		var curPref = document.documentElement.getAttribute('data-zora-pref') || 'auto';
 		if (curPref !== 'light' && curPref !== 'dark' && curPref !== 'auto') curPref = 'auto';
 		var curPoll = zrpc.getPollIntervalSec();
@@ -1117,9 +1174,7 @@ return baseclass.extend({
 						if (!zpalette.isHexColor(hexVal)) hexVal = '#000000';
 						var hexLow = hexVal.toLowerCase(), hexUp = hexVal.toUpperCase();
 						return '<div class="zora-pal-custom-field' + (d.k === 'direct_down' ? ' is-active' : '') + '" data-pal-field="' + esc(d.k) + '">' +
-							'<label class="zora-pal-swatch-ring" data-pal-swatch="' + esc(d.k) + '" style="--zora-pal-swatch:' + esc(hexUp) + ';" title="' + esc(d.l) + '">' +
-								'<input type="color" class="zora-pal-color-inp" data-pal-custom="' + esc(d.k) + '" value="' + esc(hexLow) + '" aria-label="' + esc(d.l) + '">' +
-							'</label>' +
+							'<button type="button" class="zora-pal-swatch-ring" data-pal-custom="' + esc(d.k) + '" data-pal-swatch="' + esc(d.k) + '" data-pal-value="' + esc(hexLow) + '" style="--zora-pal-swatch:' + esc(hexUp) + ';" title="' + esc(d.l) + '" aria-label="' + esc(L('选择颜色 ', 'Pick color ') + d.l) + '" aria-haspopup="dialog" aria-expanded="false"></button>' +
 							'<div class="zora-pal-custom-meta"><span class="zora-pal-custom-lbl">' + esc(d.l) + '</span>' +
 								'<input type="text" class="zora-pal-hex-inp mono" maxlength="7" data-pal-hex="' + esc(d.k) + '" value="' + esc(hexUp) + '" aria-label="' + esc(d.l + ' HEX') + '" spellcheck="false" autocomplete="off">' +
 							'</div></div>';
@@ -1189,9 +1244,13 @@ return baseclass.extend({
 			toggleRow(L('系统主机名与时区', 'System Hostname & Timezone'), L('前往 OpenWrt 原生系统页面调整主机名、时区与 NTP 时间同步', 'Open native OpenWrt System page for hostname, timezone, and NTP'), extLink);
 
 		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' +
-			secCard(L('外观与语言', 'Appearance'), L('界面主题、全局背景壁纸、显示语言与数据轮询频率', 'Theme mode, background wallpaper, display language, and polling interval'), appBody) +
-			secCard(L('流量语义配色', 'Traffic Colors'), L('自定义 4 通道语义色与多 WAN / 多 LAN / VLAN 接口区分色', 'Customize 4-way semantic colors and multi-WAN / multi-LAN / VLAN interface colors'), paletteBody, { id: 'zora-pal-card' }) +
-			secCard(L('布局与回退', 'Layout'), '', layoutBody) +
+			'<div class="zora-settings-stack">' +
+				secCard(L('外观与语言', 'Appearance'), L('界面主题、全局背景壁纸、显示语言与数据轮询频率', 'Theme mode, background wallpaper, display language, and polling interval'), appBody) +
+			'</div>' +
+			'<div class="zora-settings-stack">' +
+				secCard(L('流量语义配色', 'Traffic Colors'), L('自定义 4 通道语义色与多 WAN / 多 LAN / VLAN 接口区分色', 'Customize 4-way semantic colors and multi-WAN / multi-LAN / VLAN interface colors'), paletteBody, { id: 'zora-pal-card' }) +
+				secCard(L('布局与回退', 'Layout'), '', layoutBody) +
+			'</div>' +
 		'</div>';
 
 		var setSegActive = function(btn) {
@@ -1442,11 +1501,17 @@ return baseclass.extend({
 				if (palId === 'custom') det.setAttribute('open', '');
 			}
 		};
+		var palCustomState = {};
+		zpalette.CUSTOM_KEYS.forEach(function(k) {
+			var h0 = String(customPalVals[k] || '#000000');
+			palCustomState[k] = zpalette.isHexColor(h0) ? h0.toLowerCase() : '#000000';
+		});
 		var readPaletteInputs = function() {
 			var out = {};
 			zpalette.CUSTOM_KEYS.forEach(function(k) {
-				var inp = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
-				out[k] = inp ? inp.value : '';
+				var btn = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
+				var v = btn ? (btn.getAttribute('data-pal-value') || '') : '';
+				out[k] = zpalette.isHexColor(v) ? v : (palCustomState[k] || '#000000');
 			});
 			return out;
 		};
@@ -1456,12 +1521,14 @@ return baseclass.extend({
 				var hex = String(vals[k] || '');
 				if (!zpalette.isHexColor(hex)) return;
 				var up = hex.toUpperCase(), low = hex.toLowerCase();
+				palCustomState[k] = low;
 				var ring = self.bodyEl.querySelector('[data-pal-swatch="' + k + '"]');
-				if (ring && ring.style) ring.style.setProperty('--zora-pal-swatch', up);
+				if (ring) {
+					if (ring.style) ring.style.setProperty('--zora-pal-swatch', up);
+					ring.setAttribute('data-pal-value', low);
+				}
 				var seg = self.bodyEl.querySelector('[data-pal-live="' + k + '"]');
 				if (seg && seg.style) seg.style.background = up;
-				var colorInp = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
-				if (colorInp) colorInp.value = low;
 				var hexInp = self.bodyEl.querySelector('[data-pal-hex="' + k + '"]');
 				if (hexInp) { hexInp.value = up; hexInp.removeAttribute('aria-invalid'); }
 			});
@@ -1495,6 +1562,176 @@ return baseclass.extend({
 			}
 			syncPalActive('custom');
 		};
+		var closeColorPicker = function() {
+			if (self._colorPicker && typeof self._colorPicker.close === 'function') {
+				try { self._colorPicker.close(); } catch (e) {}
+			}
+			self._colorPicker = null;
+		};
+		var openColorPicker = function(anchor, initialHex, opts) {
+			if (!anchor) return;
+			closeColorPicker();
+			var hex0 = zpalette.isHexColor(initialHex) ? initialHex.toLowerCase() : '#000000';
+			var hsv = hexToHsv(hex0);
+			var old = document.getElementById('zora-cp-pop'); if (old && old.parentNode) old.parentNode.removeChild(old);
+			var pop = document.createElement('div');
+			pop.className = 'zora-cp-pop'; pop.id = 'zora-cp-pop';
+			pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', L('选择颜色', 'Pick a color'));
+			pop.setAttribute('tabindex', '-1');
+			var presets = palQuickColors.slice(0, 8);
+			pop.innerHTML = '<div class="zora-cp-sv" data-cp-sv role="slider" tabindex="0" aria-label="' + esc(L('饱和度与明度', 'Saturation and brightness')) + '"><div class="zora-cp-sv-thumb" data-cp-thumb></div></div>' +
+				'<div class="zora-cp-hue" data-cp-hue role="slider" tabindex="0" aria-label="' + esc(L('色相', 'Hue')) + '"><div class="zora-cp-hue-thumb" data-cp-hue-thumb></div></div>' +
+				'<div class="zora-cp-bottom"><span class="zora-cp-preview" data-cp-preview aria-hidden="true"></span>' +
+					'<input type="text" class="zora-cp-hex mono" data-cp-hex maxlength="7" value="' + esc(hex0.toUpperCase()) + '" aria-label="' + esc(L('十六进制颜色', 'Hex color')) + '" spellcheck="false" autocomplete="off">' +
+					'<button type="button" class="btn-tactile is-primary is-sm zora-cp-done" data-cp-done>' + esc(L('完成', 'Done')) + '</button></div>' +
+				'<div class="zora-cp-presets">' + presets.map(function(q) { var lbl = L(q.zh, q.en); return '<button type="button" class="zora-cp-preset" data-cp-preset="' + esc(q.hex) + '" style="background:' + esc(q.hex) + ';" title="' + esc(lbl) + '" aria-label="' + esc(lbl) + '"></button>'; }).join('') + '</div>';
+			(document.getElementById('zora-overlays-root') || document.body).appendChild(pop);
+			var svEl = pop.querySelector('[data-cp-sv]'), hueEl = pop.querySelector('[data-cp-hue]'), thumbEl = pop.querySelector('[data-cp-thumb]'), hueThumbEl = pop.querySelector('[data-cp-hue-thumb]'), previewEl = pop.querySelector('[data-cp-preview]'), hexInp = pop.querySelector('[data-cp-hex]'), doneBtn = pop.querySelector('[data-cp-done]');
+			var pointerCleanup = null, closed = false, currentHex = hex0;
+			var paint = function(updateHexInput) {
+				var hex = hsvToHex(hsv.h, hsv.s, hsv.v);
+				currentHex = hex.toLowerCase();
+				if (svEl && svEl.style) svEl.style.setProperty('--zora-cp-hue', 'hsl(' + hsv.h.toFixed(1) + ' 100% 50%)');
+				if (thumbEl && thumbEl.style) { thumbEl.style.left = (hsv.s * 100).toFixed(2) + '%'; thumbEl.style.top = ((1 - hsv.v) * 100).toFixed(2) + '%'; }
+				if (hueThumbEl && hueThumbEl.style) hueThumbEl.style.left = ((hsv.h / 360) * 100).toFixed(2) + '%';
+				if (previewEl && previewEl.style) previewEl.style.background = hex;
+				if (pop.style) pop.style.setProperty('--zora-cp-current', hex);
+				if (updateHexInput !== false && hexInp && document.activeElement !== hexInp) { hexInp.value = hex.toUpperCase(); if (hexInp.removeAttribute) hexInp.removeAttribute('aria-invalid'); }
+				return hex;
+			};
+			var preview = function() {
+				var hex = paint(true);
+				if (typeof opts.onPreview === 'function') opts.onPreview(hex);
+			};
+			var commit = function() {
+				var hex = paint(true);
+				if (typeof opts.onCommit === 'function') opts.onCommit(hex);
+				return hex;
+			};
+			var finishPointer = function() {
+				if (pointerCleanup) { var c = pointerCleanup; pointerCleanup = null; c(); }
+			};
+			var bindDrag = function(el, onPos) {
+				if (!el) return;
+				el.addEventListener('pointerdown', function(ev) {
+					if (ev.pointerType === 'mouse' && ev.button != null && ev.button !== 0) return;
+					if (ev.preventDefault) ev.preventDefault();
+					finishPointer();
+					var pid = ev.pointerId;
+					try { if (el.setPointerCapture) el.setPointerCapture(pid); } catch (e) {}
+					onPos(ev); preview();
+					var onMove = function(e) { onPos(e); preview(); };
+					var onUp = function(e) {
+						onPos(e); finishPointer();
+						try { if (el.releasePointerCapture) el.releasePointerCapture(pid); } catch (e2) {}
+						commit();
+					};
+					var onCancel = function() { finishPointer(); };
+					pointerCleanup = function() {
+						window.removeEventListener('pointermove', onMove);
+						window.removeEventListener('pointerup', onUp);
+						window.removeEventListener('pointercancel', onCancel);
+					};
+					window.addEventListener('pointermove', onMove);
+					window.addEventListener('pointerup', onUp);
+					window.addEventListener('pointercancel', onCancel);
+				});
+			};
+			bindDrag(svEl, function(ev) {
+				var r = svEl.getBoundingClientRect ? svEl.getBoundingClientRect() : { left: 0, top: 0, width: 200, height: 140 };
+				var w = Math.max(1, Number(r.width) || 200), h = Math.max(1, Number(r.height) || 140);
+				hsv.s = clampColorNum((ev.clientX - r.left) / w, 0, 1);
+				hsv.v = clampColorNum(1 - ((ev.clientY - r.top) / h), 0, 1);
+			});
+			bindDrag(hueEl, function(ev) {
+				var r = hueEl.getBoundingClientRect ? hueEl.getBoundingClientRect() : { left: 0, width: 200 };
+				var w = Math.max(1, Number(r.width) || 200);
+				hsv.h = clampColorNum((ev.clientX - r.left) / w, 0, 1) * 360;
+			});
+			if (hexInp) {
+				hexInp.addEventListener('input', function() {
+					var raw = String(hexInp.value || '').trim();
+					if (!zpalette.isHexColor(raw)) { if (hexInp.setAttribute) hexInp.setAttribute('aria-invalid', 'true'); return; }
+					if (hexInp.removeAttribute) hexInp.removeAttribute('aria-invalid');
+					hsv = hexToHsv(raw);
+					paint(false);
+					if (typeof opts.onPreview === 'function') opts.onPreview(raw.toLowerCase());
+				});
+				hexInp.addEventListener('change', function() {
+					var raw = String(hexInp.value || '').trim();
+					if (!zpalette.isHexColor(raw)) { if (hexInp.setAttribute) hexInp.setAttribute('aria-invalid', 'true'); return; }
+					hsv = hexToHsv(raw);
+					commit();
+				});
+				hexInp.addEventListener('blur', function() {
+					var raw = String(hexInp.value || '').trim();
+					if (!zpalette.isHexColor(raw)) {
+						hexInp.value = currentHex.toUpperCase();
+						if (hexInp.removeAttribute) hexInp.removeAttribute('aria-invalid');
+						hsv = hexToHsv(currentHex);
+						paint(true);
+						return;
+					}
+					if (raw.toLowerCase() !== currentHex.toLowerCase()) { hsv = hexToHsv(raw); commit(); }
+					else if (hexInp.value !== raw.toUpperCase()) hexInp.value = raw.toUpperCase();
+				});
+			}
+			pop.querySelectorAll('[data-cp-preset]').forEach(function(btn) {
+				btn.addEventListener('click', function() {
+					var hex = btn.getAttribute('data-cp-preset');
+					if (!zpalette.isHexColor(hex)) return;
+					hsv = hexToHsv(hex);
+					paint(true);
+					if (typeof opts.onPreview === 'function') opts.onPreview(hex.toLowerCase());
+					commit();
+				});
+			});
+			var close = function() {
+				if (closed) return;
+				closed = true;
+				finishPointer();
+				document.removeEventListener('click', onDocClick, true);
+				document.removeEventListener('keydown', onKey, true);
+				window.removeEventListener('scroll', onScroll, true);
+				window.removeEventListener('resize', onScroll);
+				window.removeEventListener('zora:overlays-close', close);
+				if (anchor && anchor.setAttribute) anchor.setAttribute('aria-expanded', 'false');
+				if (pop && pop.parentNode) pop.parentNode.removeChild(pop);
+				if (self._colorPicker && self._colorPicker.close === close) self._colorPicker = null;
+			};
+			var onDocClick = function(ev) {
+				var t = ev.target;
+				if (pop.contains(t) || (anchor && anchor.contains && anchor.contains(t))) return;
+				close();
+			};
+			var onKey = function(ev) { if (ev.key === 'Escape') { if (ev.preventDefault) ev.preventDefault(); if (ev.stopPropagation) ev.stopPropagation(); close(); } };
+			var onScroll = function() { close(); };
+			if (doneBtn) doneBtn.addEventListener('click', function() { commit(); close(); });
+			document.addEventListener('click', onDocClick, true);
+			document.addEventListener('keydown', onKey, true);
+			window.addEventListener('scroll', onScroll, true);
+			window.addEventListener('resize', onScroll);
+			window.addEventListener('zora:overlays-close', close);
+			paint(true);
+			var vw = (typeof window !== 'undefined' && window.innerWidth) || 1024;
+			var vh = (typeof window !== 'undefined' && window.innerHeight) || 768;
+			var rect = anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { left: 0, right: 0, top: 0, bottom: 0, width: 24, height: 24 };
+			var pw = pop.offsetWidth || 260, ph = pop.offsetHeight || 280;
+			var left = Math.min(Math.max(12, vw - pw - 12), Math.max(12, rect.left + (rect.width || 0) / 2 - pw / 2));
+			var below = (rect.bottom || 0) + 8;
+			var placeBelow = (below + ph <= vh - 12);
+			var top = placeBelow ? below : Math.max(12, (rect.top || 0) - ph - 8);
+			if (top + ph > vh - 12) top = Math.max(12, vh - ph - 12);
+			if (top < 12) top = 12;
+			pop.style.left = Math.round(left) + 'px';
+			pop.style.top = Math.round(top) + 'px';
+			pop.setAttribute('data-cp-placement', placeBelow ? 'bottom' : 'top');
+			if (anchor && anchor.setAttribute) anchor.setAttribute('aria-expanded', 'true');
+			if (pop.offsetWidth !== undefined) void pop.offsetWidth;
+			if (pop.classList) pop.classList.add('is-open');
+			self._colorPicker = { close: close };
+			if (pop.focus) { try { pop.focus({ preventScroll: true }); } catch (e) {} }
+		};
 		this.bodyEl.querySelectorAll('[data-set-palette]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
 				var id = btn.getAttribute('data-set-palette');
@@ -1503,9 +1740,27 @@ return baseclass.extend({
 				toast(L('已切换流量语义配色', 'Traffic color palette applied'), 'ok');
 			});
 		});
-		this.bodyEl.querySelectorAll('[data-pal-custom]').forEach(function(inp) {
-			inp.addEventListener('input', function() { onPaletteInput(false); });
-			inp.addEventListener('change', function() { onPaletteInput(true); });
+		this.bodyEl.querySelectorAll('[data-pal-custom]').forEach(function(btn) {
+			btn.addEventListener('click', function(ev) {
+				if (ev && ev.stopPropagation) ev.stopPropagation();
+				var k = btn.getAttribute('data-pal-custom');
+				setActivePalField(k);
+				var cur = palCustomState[k] || btn.getAttribute('data-pal-value') || '#000000';
+				openColorPicker(btn, cur, {
+					onPreview: function(hex) {
+						palCustomState[k] = hex.toLowerCase();
+						var b = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
+						if (b) b.setAttribute('data-pal-value', hex.toLowerCase());
+						onPaletteInput(false);
+					},
+					onCommit: function(hex) {
+						palCustomState[k] = hex.toLowerCase();
+						var b = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
+						if (b) b.setAttribute('data-pal-value', hex.toLowerCase());
+						onPaletteInput(true);
+					}
+				});
+			});
 		});
 		this.bodyEl.querySelectorAll('[data-pal-hex]').forEach(function(hexInp) {
 			var k = hexInp.getAttribute('data-pal-hex');
@@ -1513,8 +1768,9 @@ return baseclass.extend({
 				var raw = String(hexInp.value || '').trim();
 				if (!zpalette.isHexColor(raw)) return false;
 				hexInp.removeAttribute('aria-invalid');
-				var colorInp = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
-				if (colorInp) colorInp.value = raw.toLowerCase();
+				palCustomState[k] = raw.toLowerCase();
+				var b = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
+				if (b) b.setAttribute('data-pal-value', raw.toLowerCase());
 				return true;
 			};
 			hexInp.addEventListener('input', function() {
@@ -1529,14 +1785,13 @@ return baseclass.extend({
 			});
 			hexInp.addEventListener('blur', function() {
 				var raw = String(hexInp.value || '').trim();
-				var colorInp = self.bodyEl.querySelector('[data-pal-custom="' + k + '"]');
 				if (!zpalette.isHexColor(raw)) {
-					hexInp.value = String((colorInp && colorInp.value) || '#000000').toUpperCase();
+					hexInp.value = String(palCustomState[k] || '#000000').toUpperCase();
 					hexInp.removeAttribute('aria-invalid');
 					return;
 				}
-				if (colorInp && String(colorInp.value).toLowerCase() !== raw.toLowerCase()) {
-					colorInp.value = raw.toLowerCase();
+				if (String(palCustomState[k] || '').toLowerCase() !== raw.toLowerCase()) {
+					palCustomState[k] = raw.toLowerCase();
 					onPaletteInput(true);
 				} else if (hexInp.value !== raw.toUpperCase()) {
 					hexInp.value = raw.toUpperCase();
@@ -1547,9 +1802,9 @@ return baseclass.extend({
 			dot.addEventListener('click', function() {
 				var hex = dot.getAttribute('data-pal-quick');
 				if (!zpalette.isHexColor(hex)) return;
-				var colorInp = self.bodyEl.querySelector('[data-pal-custom="' + activePalField + '"]');
-				if (!colorInp) return;
-				colorInp.value = hex.toLowerCase();
+				palCustomState[activePalField] = hex.toLowerCase();
+				var b = self.bodyEl.querySelector('[data-pal-custom="' + activePalField + '"]');
+				if (b) b.setAttribute('data-pal-value', hex.toLowerCase());
 				var hexInp = self.bodyEl.querySelector('[data-pal-hex="' + activePalField + '"]');
 				if (hexInp) { hexInp.value = hex.toUpperCase(); hexInp.removeAttribute('aria-invalid'); }
 				onPaletteInput(true);
@@ -1582,27 +1837,30 @@ return baseclass.extend({
 				return '<div class="zora-pal-iface-row">' +
 					'<span class="zora-pal-iface-name mono">' + esc(name) + '</span>' +
 					'<span class="zora-pal-iface-role">' + esc(role) + '</span>' +
-					'<label class="zora-pal-swatch-ring zora-pal-iface-swatch-ring" style="--zora-pal-swatch:' + esc(color.toUpperCase()) + ';" title="' + esc(L('接口区分色 ', 'Interface color ') + name) + '">' +
-						'<input type="color" class="zora-pal-iface-color" data-iface-color="' + esc(name) + '" value="' + esc(color.toLowerCase()) + '" aria-label="' + esc(L('接口区分色 ', 'Interface color ') + name) + '">' +
-					'</label>' +
+					'<button type="button" class="zora-pal-swatch-ring zora-pal-iface-swatch-ring" data-iface-color="' + esc(name) + '" data-iface-value="' + esc(color.toLowerCase()) + '" style="--zora-pal-swatch:' + esc(color.toUpperCase()) + ';" title="' + esc(L('接口区分色 ', 'Interface color ') + name) + '" aria-label="' + esc(L('接口区分色 ', 'Interface color ') + name) + '" aria-haspopup="dialog" aria-expanded="false"></button>' +
 				'</div>';
 			}).join('');
-			list.querySelectorAll('[data-iface-color]').forEach(function(inp) {
-				var onIface = function() {
-					var map = {};
-					list.querySelectorAll('[data-iface-color]').forEach(function(x) {
-						map[x.getAttribute('data-iface-color')] = x.value;
-						var ring = x.closest ? x.closest('.zora-pal-swatch-ring') : null;
-						if (ring && ring.style && zpalette.isHexColor(x.value)) ring.style.setProperty('--zora-pal-swatch', x.value.toUpperCase());
+			list.querySelectorAll('[data-iface-color]').forEach(function(btn) {
+				btn.addEventListener('click', function(ev) {
+					if (ev && ev.stopPropagation) ev.stopPropagation();
+					var name = btn.getAttribute('data-iface-color');
+					var cur = btn.getAttribute('data-iface-value') || '#2563EB';
+					openColorPicker(btn, cur, {
+						onPreview: function(hex) {
+							btn.setAttribute('data-iface-value', hex.toLowerCase());
+							if (btn.style) btn.style.setProperty('--zora-pal-swatch', hex.toUpperCase());
+						},
+						onCommit: function(hex) {
+							btn.setAttribute('data-iface-value', hex.toLowerCase());
+							if (btn.style) btn.style.setProperty('--zora-pal-swatch', hex.toUpperCase());
+							var map = {};
+							list.querySelectorAll('[data-iface-color]').forEach(function(x) {
+								map[x.getAttribute('data-iface-color')] = x.getAttribute('data-iface-value') || '#000000';
+							});
+							if (typeof zrpc.setIfaceColors === 'function') zrpc.setIfaceColors(map, false);
+						}
 					});
-					if (typeof zrpc.setIfaceColors === 'function') zrpc.setIfaceColors(map, false);
-				};
-				/* Persist only on change; input is reserved for local preview without writes. */
-				inp.addEventListener('input', function() {
-					var ring = inp.closest ? inp.closest('.zora-pal-swatch-ring') : null;
-					if (ring && ring.style && zpalette.isHexColor(inp.value)) ring.style.setProperty('--zora-pal-swatch', inp.value.toUpperCase());
 				});
-				inp.addEventListener('change', onIface);
 			});
 		};
 		if (palCard) {
