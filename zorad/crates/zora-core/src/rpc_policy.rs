@@ -688,7 +688,19 @@ impl ZoraDispatcher {
     pub(crate) async fn rpc_autodirectview(&self) -> Value {
         let engine = self.honk.detect_engine().await;
         let caps = self.build_capabilities(&engine).await;
-        let mut view = self.build_autodirectview(&caps);
+
+        let empty_map = Map::new();
+        let raw_ad_cfg = self
+            .cache
+            .load_object_or_empty(&self.state_path("autodirect.json"));
+        let ad_cfg = crate::rpc_write_proxy_wg::normalize_autodirect_cfg(
+            raw_ad_cfg.as_object().unwrap_or(&empty_map),
+        );
+        let enabled = ad_cfg
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let run_hour = val_u64(ad_cfg.get("run_hour"));
 
         let dry_path = self.tmp_path("zora-autodirect-dry.log");
         let dry_ts = fs::metadata(&dry_path)
@@ -701,74 +713,234 @@ impl ZoraDispatcher {
             "log": tail_lines(&dry_path, 20),
         });
 
-        let (pri_list, pri_set) = read_priority_lines(&self.state_path("autodirect-priority.txt"));
-        let log_lines = tail_lines(&self.state_path("autodirect.log"), 15);
-
-        if let Some(obj) = view.as_object_mut() {
-            obj.insert("success".to_string(), Value::Bool(true));
-            obj.insert("running".to_string(), Value::Bool(true));
-            obj.entry("dry_run".to_string()).or_insert(dry_info);
-
-            if !pri_list.is_empty()
-                && obj
-                    .get("priorities")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
-            {
-                obj.insert("priorities".to_string(), json!(pri_list));
-            }
-
-            if let Some(cands) = (!pri_set.is_empty())
-                .then(|| obj.get_mut("candidates").and_then(Value::as_array_mut))
-                .flatten()
-            {
-                for cand in cands {
-                    let Some(cobj) = cand.as_object_mut() else {
-                        continue;
-                    };
-                    let Some(dom) = cobj.get("domain").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let in_pri = host_in_priority(dom, &pri_set);
-                    cobj.insert("in_priority".to_string(), Value::Bool(in_pri));
-                }
-            }
-
-            if let Some(lr) = (!log_lines.is_empty())
-                .then(|| obj.get_mut("last_run").and_then(Value::as_object_mut))
-                .flatten()
-                .filter(|lr| {
-                    lr.get("log")
-                        .and_then(Value::as_array)
-                        .is_none_or(Vec::is_empty)
-                })
-            {
-                lr.insert("log".to_string(), json!(log_lines));
-            }
-
-            // Guarantee all required v3 keys exist even if build_autodirectview changes.
-            obj.entry("available".to_string())
-                .or_insert(Value::Bool(false));
-            obj.entry("writable".to_string())
-                .or_insert(Value::Bool(false));
-            obj.entry("engine".to_string())
-                .or_insert_with(|| Value::String("none".to_string()));
-            obj.entry("reason".to_string())
-                .or_insert_with(|| Value::String(String::new()));
-            obj.entry("enabled".to_string())
-                .or_insert(Value::Bool(false));
-            obj.entry("run_hour".to_string()).or_insert_with(|| json!(0));
-            obj.entry("config".to_string()).or_insert_with(|| json!({}));
-            obj.entry("groups".to_string()).or_insert_with(|| json!([]));
-            obj.entry("candidates".to_string())
-                .or_insert_with(|| json!([]));
-            obj.entry("priorities".to_string())
-                .or_insert_with(|| json!([]));
-            obj.entry("last_run".to_string())
-                .or_insert_with(|| json!({}));
+        if !caps
+            .get("proxy_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return json!({
+                "success": true,
+                "running": true,
+                "available": false,
+                "writable": false,
+                "engine": "none",
+                "engine_label": engine.label,
+                "reason": "未检测到 Honk / OpenClash / sing-box 代理内核，暂无兜底分流数据",
+                "enabled": enabled,
+                "run_hour": run_hour,
+                "config": ad_cfg,
+                "dry_run": dry_info,
+                "groups": [],
+                "candidates": [],
+                "priorities": [],
+                "last_run": {},
+            });
         }
 
-        view
+        let groups = self.honk.fetch_group_names(&engine).await;
+        let (pri_list, pri_set) = read_priority_lines(&self.state_path("autodirect-priority.txt"));
+        let fw = self
+            .cache
+            .load_object_or_empty(&self.state_path("final_seen.json"));
+        let fw_seen = fw.get("seen").and_then(Value::as_object);
+        let fw_pending = fw.get("pending").and_then(Value::as_object);
+        let st = self
+            .cache
+            .load_object_or_empty(&self.state_path("appstats.json"));
+        let ad_st = self
+            .cache
+            .load_object_or_empty(&self.state_path("autodirect_state.json"));
+
+        let is_seen = |k: &str| {
+            fw_seen
+                .and_then(|s| s.get(k))
+                .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+        };
+
+        let mut cand_map: HashMap<String, (u64, u64)> = HashMap::new();
+        if let Some(pend) = fw_pending {
+            for (target, e) in pend {
+                if is_seen(target) || !e.is_object() {
+                    continue;
+                }
+                let bytes = val_u64(e.get("b"));
+                let hits = val_u64(e.get("n")).max(1);
+                cand_map.insert(target.clone(), (bytes, hits));
+            }
+        }
+
+        let source_group = ad_cfg
+            .get("source_group")
+            .and_then(Value::as_str)
+            .unwrap_or("Final");
+        let is_src_group = |g: &str| {
+            g.eq_ignore_ascii_case("final")
+                || g.eq_ignore_ascii_case("match")
+                || g.eq_ignore_ascii_case(source_group)
+        };
+
+        if let Some(ph) = st.get("ph").and_then(Value::as_object) {
+            for (host, e0) in ph {
+                if is_seen(host) {
+                    continue;
+                }
+                let Some(e0_obj) = e0.as_object() else {
+                    continue;
+                };
+                let fb = match e0_obj.get("g") {
+                    Some(Value::Object(gmap)) => gmap
+                        .iter()
+                        .filter(|(g, _)| is_src_group(g))
+                        .fold(0u64, |acc, (_, v)| acc.saturating_add(val_u64(Some(v)))),
+                    Some(Value::String(gs)) if is_src_group(gs) => val_u64(e0_obj.get("b")),
+                    _ => 0,
+                };
+                if fb > 0 {
+                    cand_map
+                        .entry(host.clone())
+                        .and_modify(|cur| cur.0 = cur.0.max(fb))
+                        .or_insert((fb, 1));
+                }
+            }
+        }
+
+        let mut cand_vec: Vec<(String, u64, u64)> = cand_map
+            .into_iter()
+            .map(|(domain, (bytes, hits))| (domain, bytes, hits))
+            .collect();
+        cand_vec.sort_by(|a, b| {
+            Reverse(a.1)
+                .cmp(&Reverse(b.1))
+                .then_with(|| Reverse(a.2).cmp(&Reverse(b.2)))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        cand_vec.truncate(40);
+        let candidates: Vec<Value> = cand_vec
+            .into_iter()
+            .map(|(domain, bytes, hits)| {
+                let in_priority = host_in_priority(&domain, &pri_set);
+                json!({
+                    "domain": domain,
+                    "bytes": bytes,
+                    "hits": hits,
+                    "in_priority": in_priority,
+                })
+            })
+            .collect();
+
+        let updated = val_u64(ad_st.get("updated"));
+        let members_count = ad_st
+            .get("members")
+            .and_then(Value::as_object)
+            .map_or(0, Map::len);
+        let rejected_count = ad_st
+            .get("rejected")
+            .and_then(Value::as_object)
+            .map_or(0, Map::len);
+        let log_lines = tail_lines(&self.state_path("autodirect.log"), 15);
+
+        let lr = ad_st.get("last_run").and_then(Value::as_object);
+        let mut lr_ts = lr.map_or(0, |o| val_u64(o.get("ts")));
+        let mut lr_status = lr
+            .and_then(|o| o.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut lr_error = lr
+            .and_then(|o| o.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut lr_added = lr.map_or(0, |o| val_u64(o.get("added")));
+        let mut lr_dropped = lr.map_or(0, |o| val_u64(o.get("dropped")));
+        let mut lr_tested = lr.map_or(0, |o| val_u64(o.get("tested")));
+        let mut lr_consec_fail = lr.map_or(0, |o| val_u64(o.get("consecutive_failures")));
+
+        let lr_missing_or_empty =
+            lr.is_none_or(Map::is_empty) || (lr_status.is_empty() && lr_error.is_empty());
+        if lr_missing_or_empty {
+            match ad_st.get("last_summary") {
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        if lr_status.is_empty() {
+                            lr_status = "warn".to_string();
+                        }
+                        if lr_error.is_empty() {
+                            lr_error = trimmed.to_string();
+                        }
+                        if lr_ts == 0 {
+                            lr_ts = updated;
+                        }
+                    }
+                }
+                Some(Value::Object(ls)) => {
+                    if lr_ts == 0 {
+                        lr_ts = val_u64(ls.get("ts"));
+                    }
+                    if lr_status.is_empty() {
+                        if let Some(s) = ls.get("status").and_then(Value::as_str) {
+                            lr_status = s.to_string();
+                        }
+                    }
+                    if lr_error.is_empty() {
+                        if let Some(e) = ["error", "summary", "reason", "msg"]
+                            .iter()
+                            .find_map(|k| {
+                                ls.get(*k)
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            })
+                        {
+                            lr_error = e.to_string();
+                        }
+                    }
+                    if lr_added == 0 {
+                        lr_added = val_u64(ls.get("added"));
+                    }
+                    if lr_dropped == 0 {
+                        lr_dropped = val_u64(ls.get("dropped"));
+                    }
+                    if lr_tested == 0 {
+                        lr_tested = val_u64(ls.get("tested"));
+                    }
+                    if lr_consec_fail == 0 {
+                        lr_consec_fail = val_u64(ls.get("consecutive_failures"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        json!({
+            "success": true,
+            "running": true,
+            "available": true,
+            "writable": caps.get("autodirect").and_then(Value::as_bool).unwrap_or(false),
+            "engine": engine.engine,
+            "engine_label": engine.label,
+            "reason": caps.get("autodirect_reason").and_then(Value::as_str).unwrap_or(""),
+            "enabled": enabled,
+            "run_hour": run_hour,
+            "config": ad_cfg,
+            "dry_run": dry_info,
+            "groups": groups,
+            "candidates": candidates,
+            "priorities": pri_list,
+            "last_run": {
+                "updated": updated,
+                "members_count": members_count,
+                "rejected_count": rejected_count,
+                "log": log_lines,
+                "ts": lr_ts,
+                "status": lr_status,
+                "error": lr_error,
+                "added": lr_added,
+                "dropped": lr_dropped,
+                "tested": lr_tested,
+                "consecutive_failures": lr_consec_fail,
+            },
+        })
     }
 
     // =========================================================================
@@ -2416,7 +2588,7 @@ mod tests {
         assert_eq!(ag_custom["web_auth"], false);
         assert_eq!(ag_custom["imported"], true);
 
-        // 12. autodirectview has all v3 fields including dry_run & priorities
+        // 12. autodirectview has all v3 fields, normalized 10-field config, dry_run & priorities
         let adv = disp.rpc_autodirectview().await;
         assert_eq!(adv["success"], true);
         assert_eq!(adv["running"], true);
@@ -2424,6 +2596,7 @@ mod tests {
             "available",
             "writable",
             "engine",
+            "engine_label",
             "reason",
             "enabled",
             "run_hour",
@@ -2437,6 +2610,230 @@ mod tests {
             assert!(adv.get(key).is_some(), "missing autodirectview key: {key}");
         }
         assert_eq!(adv["dry_run"]["log"], json!(["line1", "line2"]));
-        assert_eq!(adv["priorities"], json!(["example.com", "foo.cn"]));
+        assert_eq!(adv["run_hour"], 2);
+        assert_eq!(adv["config"]["enabled"], false);
+        assert_eq!(adv["config"]["source_group"], "Final");
+        assert_eq!(adv["config"]["target_group"], "AutoDirect");
+        assert_eq!(adv["config"]["exclude"], json!([]));
+        assert_eq!(adv["config"]["run_hour"], 2);
+        assert_eq!(adv["config"]["max_new"], 40);
+        assert_eq!(adv["config"]["retest_max"], 10);
+        assert_eq!(adv["config"]["retry_days"], 7);
+        assert_eq!(adv["config"]["tls_max"], 5.0);
+        assert_eq!(adv["config"]["probe_timeout"], 12);
+
+        // When a proxy engine is active, priorities are populated
+        fs::write(
+            tmp.join("zora-proxy-engine.json"),
+            r#"{"engine":"openclash","label":"OpenClash"}"#,
+        )
+        .unwrap();
+        disp.invalidate_path(&tmp.join("zora-proxy-engine.json"));
+        let adv_active = disp.rpc_autodirectview().await;
+        assert_eq!(adv_active["available"], true);
+        assert_eq!(adv_active["writable"], false);
+        assert_eq!(adv_active["engine"], "openclash");
+        assert_eq!(adv_active["engine_label"], "OpenClash");
+        assert_eq!(adv_active["priorities"], json!(["example.com", "foo.cn"]));
+    }
+
+    #[tokio::test]
+    async fn test_rpc_autodirectview_full_parity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = TestDir::new("autodirect-parity");
+        let state = dir.path().join("state");
+        let tmp = dir.path().join("tmp");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Start a mock Honk API returning /api/v1/groups
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            let body = r#"{"groups":[{"name":"Final"},{"name":"AutoDirect"},{"name":"CustomSrc"},{"name":"bad group"},"Final"]}"#;
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        fs::write(
+            tmp.join("zora-proxy-engine.json"),
+            json!({
+                "engine": "honk",
+                "label": "Honk",
+                "api": format!("http://{addr}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Partial config -> should fill remaining 9 defaults
+        fs::write(
+            state.join("autodirect.json"),
+            json!({ "source_group": "CustomSrc" }).to_string(),
+        )
+        .unwrap();
+
+        fs::write(
+            state.join("autodirect-priority.txt"),
+            "# comment\nexample.com\nexact.org\n",
+        )
+        .unwrap();
+        fs::write(state.join("autodirect.log"), "run line 1\nrun line 2\n").unwrap();
+
+        // final_seen: seen excludes seen.example.com; pending has overlap + tie-break candidates
+        fs::write(
+            state.join("final_seen.json"),
+            json!({
+                "seen": { "seen.example.com": 1700000000 },
+                "pending": {
+                    "seen.example.com": { "b": 999999, "n": 99 },
+                    "sub.example.com": { "b": 1000, "n": 5 },
+                    "tie-b.net": { "b": 5000, "n": 2 },
+                    "tie-a.net": { "b": 5000, "n": 2 },
+                    "tie-hits.net": { "b": 5000, "n": 4 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // appstats.ph: object g sums Final+Match+CustomSrc; string g matches Match; non-matching ignored
+        fs::write(
+            state.join("appstats.json"),
+            json!({
+                "ph": {
+                    "seen.example.com": { "g": "Final", "b": 888888 },
+                    "sub.example.com": { "g": { "Final": 4000, "CustomSrc": 2000, "Direct": 99999 }, "b": 105999 },
+                    "exact.org": { "g": "Match", "b": 7000 },
+                    "direct-only.com": { "g": "Direct", "b": 50000 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Case 1: explicit last_run with consecutive_failures
+        fs::write(
+            state.join("autodirect_state.json"),
+            json!({
+                "updated": 1700000100,
+                "members": { "a.com": 1, "b.com": 2 },
+                "rejected": { "r.com": 1 },
+                "last_run": {
+                    "ts": 1700000099,
+                    "status": "fail",
+                    "error": "probe timeout",
+                    "added": 1,
+                    "dropped": 2,
+                    "tested": 10,
+                    "consecutive_failures": 3
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let disp = build_policy_dispatcher(&state, &tmp).await;
+        let v1 = disp.rpc_autodirectview().await;
+        assert_eq!(v1["success"], true);
+        assert_eq!(v1["available"], true);
+        assert_eq!(v1["engine"], "honk");
+        assert_eq!(v1["engine_label"], "Honk");
+        assert_eq!(v1["groups"], json!(["AutoDirect", "CustomSrc", "Final"]));
+        assert_eq!(v1["config"]["source_group"], "CustomSrc");
+        assert_eq!(v1["config"]["target_group"], "AutoDirect");
+        assert_eq!(v1["config"]["run_hour"], 2);
+        assert_eq!(v1["config"]["max_new"], 40);
+        assert_eq!(v1["config"].as_object().unwrap().len(), 10);
+
+        // Candidates sorted by (bytes DESC, hits DESC, domain ASC):
+        // 1. exact.org: 7000, hits 1, in_priority true (exact match)
+        // 2. sub.example.com: max(1000, 4000+2000)=6000, hits 5 (preserved from pending), in_priority true (subdomain match)
+        // 3. tie-hits.net: 5000, hits 4, in_priority false
+        // 4. tie-a.net: 5000, hits 2, in_priority false
+        // 5. tie-b.net: 5000, hits 2, in_priority false
+        assert_eq!(
+            v1["candidates"],
+            json!([
+                { "domain": "exact.org", "bytes": 7000, "hits": 1, "in_priority": true },
+                { "domain": "sub.example.com", "bytes": 6000, "hits": 5, "in_priority": true },
+                { "domain": "tie-hits.net", "bytes": 5000, "hits": 4, "in_priority": false },
+                { "domain": "tie-a.net", "bytes": 5000, "hits": 2, "in_priority": false },
+                { "domain": "tie-b.net", "bytes": 5000, "hits": 2, "in_priority": false }
+            ])
+        );
+
+        assert_eq!(v1["last_run"]["updated"], 1700000100);
+        assert_eq!(v1["last_run"]["members_count"], 2);
+        assert_eq!(v1["last_run"]["rejected_count"], 1);
+        assert_eq!(v1["last_run"]["ts"], 1700000099);
+        assert_eq!(v1["last_run"]["status"], "fail");
+        assert_eq!(v1["last_run"]["error"], "probe timeout");
+        assert_eq!(v1["last_run"]["added"], 1);
+        assert_eq!(v1["last_run"]["dropped"], 2);
+        assert_eq!(v1["last_run"]["tested"], 10);
+        assert_eq!(v1["last_run"]["consecutive_failures"], 3);
+        assert_eq!(v1["last_run"]["log"], json!(["run line 1", "run line 2"]));
+
+        // Case 2: last_run absent, last_summary is a non-empty string
+        fs::write(
+            state.join("autodirect_state.json"),
+            json!({
+                "updated": 1700000200,
+                "members": {},
+                "rejected": {},
+                "last_summary": "honk api unreachable"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        disp.invalidate_path(&state.join("autodirect_state.json"));
+        let v2 = disp.rpc_autodirectview().await;
+        assert_eq!(v2["last_run"]["status"], "warn");
+        assert_eq!(v2["last_run"]["error"], "honk api unreachable");
+        assert_eq!(v2["last_run"]["ts"], 1700000200);
+
+        // Case 3: last_run empty object, last_summary is an object with summary + consecutive_failures
+        fs::write(
+            state.join("autodirect_state.json"),
+            json!({
+                "updated": 1700000300,
+                "members": {},
+                "rejected": {},
+                "last_run": {},
+                "last_summary": {
+                    "ts": 1700000290,
+                    "status": "degraded",
+                    "summary": "partial reload",
+                    "added": 4,
+                    "dropped": 1,
+                    "tested": 12,
+                    "consecutive_failures": 2
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        disp.invalidate_path(&state.join("autodirect_state.json"));
+        let v3 = disp.rpc_autodirectview().await;
+        assert_eq!(v3["last_run"]["ts"], 1700000290);
+        assert_eq!(v3["last_run"]["status"], "degraded");
+        assert_eq!(v3["last_run"]["error"], "partial reload");
+        assert_eq!(v3["last_run"]["added"], 4);
+        assert_eq!(v3["last_run"]["dropped"], 1);
+        assert_eq!(v3["last_run"]["tested"], 12);
+        assert_eq!(v3["last_run"]["consecutive_failures"], 2);
+
+        srv.await.unwrap();
     }
 }

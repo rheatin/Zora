@@ -455,6 +455,14 @@ impl ZoraDispatcher {
     // 4. autodirectact
     // =========================================================================
     pub(crate) async fn rpc_autodirectact(&self, params: &Value) -> Value {
+        self.rpc_autodirectact_inner(params, None).await
+    }
+
+    async fn rpc_autodirectact_inner(
+        &self,
+        params: &Value,
+        autodirect_override: Option<bool>,
+    ) -> Value {
         if let Err(e) = self.ensure_writable("autodirectact") {
             return json!({"success": false, "error": e});
         }
@@ -648,6 +656,19 @@ impl ZoraDispatcher {
             }
 
             "prioritize" | "promote" | "add" | "unprioritize" | "remove" => {
+                let autodirect_ok = match autodirect_override {
+                    Some(v) => v,
+                    None => {
+                        let engine = self.honk.detect_engine().await;
+                        let caps = self.build_capabilities(&engine).await;
+                        caps.get("autodirect")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    }
+                };
+                if !autodirect_ok {
+                    return err_running("autodirect unavailable");
+                }
                 let target = param_str(params, "target", "").trim().to_ascii_lowercase();
                 if !valid_domain_token(&target) {
                     return err_running("invalid domain target");
@@ -753,7 +774,10 @@ impl ZoraDispatcher {
                     .stderr(Stdio::from(lf_err))
                     .spawn();
                 match spawn_res {
-                    Ok(_child) => {
+                    Ok(mut child) => {
+                        tokio::spawn(async move {
+                            let _ = child.wait().await;
+                        });
                         append_evlog(
                             &self.cfg.tmp_dir,
                             "info",
@@ -2318,7 +2342,7 @@ fn prune_ph_map(val: Option<&mut Value>) -> usize {
 
 // ---------- AutoDirect helpers ----------
 
-fn valid_honk_group(v: &str) -> bool {
+pub(crate) fn valid_honk_group(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 64
         && !v.bytes().any(|b| b <= 0x20 || b == 0x7f)
@@ -2357,7 +2381,7 @@ fn normalize_autodirect_exclude(arr: &[Value]) -> Vec<String> {
     out
 }
 
-fn normalize_autodirect_cfg(raw: &Map<String, Value>) -> Value {
+pub(crate) fn normalize_autodirect_cfg(raw: &Map<String, Value>) -> Value {
     let enabled = raw.get("enabled").and_then(Value::as_bool).unwrap_or(false);
     let source_group = raw
         .get("source_group")
@@ -3505,9 +3529,12 @@ mod tests {
         assert_eq!(t2["success"], true);
         assert_eq!(t2["enabled"], false);
 
-        // Promote / prioritize & remove / unprioritize
+        // Promote / prioritize & remove / unprioritize (with AutoDirect available)
         let p1 = disp
-            .rpc_autodirectact(&json!({"action": "promote", "target": "CDN.Example.COM"}))
+            .rpc_autodirectact_inner(
+                &json!({"action": "promote", "target": "CDN.Example.COM"}),
+                Some(true),
+            )
             .await;
         assert_eq!(p1["success"], true);
         let pri = fs::read_to_string(sd.path().join("autodirect-priority.txt")).unwrap();
@@ -3520,7 +3547,10 @@ mod tests {
         )
         .unwrap();
         let rm = disp
-            .rpc_autodirectact(&json!({"action": "remove", "target": "cdn.example.com"}))
+            .rpc_autodirectact_inner(
+                &json!({"action": "remove", "target": "cdn.example.com"}),
+                Some(true),
+            )
             .await;
         assert_eq!(rm["success"], true);
         let pri_after = fs::read_to_string(sd.path().join("autodirect-priority.txt")).unwrap();
@@ -3548,6 +3578,40 @@ mod tests {
         assert_eq!(sc["run_hour"], 4);
         assert_eq!(sc["config"]["max_new"], 200);
         assert_eq!(sc["config"]["exclude"], json!(["good.example.com"]));
+    }
+
+    #[tokio::test]
+    async fn test_autodirectact_rejects_priority_actions_when_unavailable() {
+        let sd = TestDir::new("ad-unavail-state");
+        let td = TestDir::new("ad-unavail-tmp");
+        // Pin non-Honk engine so capabilities.autodirect is deterministically false on any host
+        fs::write(
+            td.path().join("zora-proxy-engine.json"),
+            r#"{"engine":"openclash","label":"OpenClash"}"#,
+        )
+        .unwrap();
+        let disp = make_dispatcher(sd.path(), td.path(), false).await;
+
+        for action in ["prioritize", "promote", "add", "unprioritize", "remove"] {
+            let res = disp
+                .rpc_autodirectact(&json!({"action": action, "target": "cdn.example.com"}))
+                .await;
+            assert_eq!(res["success"], false, "action={action} should fail");
+            assert_eq!(res["running"], true, "action={action} should set running");
+            assert_eq!(res["error"], "autodirect unavailable");
+        }
+        assert!(!sd.path().join("autodirect-priority.txt").exists());
+
+        // Config/ignore actions remain allowed even when AutoDirect is unavailable
+        let ig = disp
+            .rpc_autodirectact(&json!({"action": "ignore", "target": "skip.example.org"}))
+            .await;
+        assert_eq!(ig["success"], true);
+        let hr = disp
+            .rpc_autodirectact(&json!({"action": "set_hour", "target": "5"}))
+            .await;
+        assert_eq!(hr["success"], true);
+        assert_eq!(hr["run_hour"], 5);
     }
 
     #[tokio::test]

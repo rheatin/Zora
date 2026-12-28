@@ -9,7 +9,7 @@ use crate::state::{
 use serde::de::{self, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -384,6 +384,39 @@ impl HonkClient {
         self.http_get_typed(&info.api_addr, "/api/v1/groups", &info.secret)
             .await
             .ok()
+    }
+
+    /// Fetch valid Honk group names from `/api/v1/groups` (accepting either
+    /// `{"groups": [...]}` or a top-level `[...]`, with object or bare-string
+    /// elements), deduplicated and sorted lexicographically ascending.
+    pub async fn fetch_group_names(&self, info: &ProxyEngineInfo) -> Vec<String> {
+        if info.engine != "honk" || info.api_addr.is_empty() {
+            return Vec::new();
+        }
+        let Ok(doc) = self
+            .http_get_json(&info.api_addr, "/api/v1/groups", &info.secret)
+            .await
+        else {
+            return Vec::new();
+        };
+        let Some(arr) = doc
+            .get("groups")
+            .and_then(Value::as_array)
+            .or_else(|| doc.as_array())
+        else {
+            return Vec::new();
+        };
+        let mut names = BTreeSet::new();
+        for g in arr {
+            let name = g
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| g.as_str());
+            if let Some(n) = name.filter(|s| crate::rpc_write_proxy_wg::valid_honk_group(s)) {
+                names.insert(n.to_string());
+            }
+        }
+        names.into_iter().collect()
     }
 
     /// Fetch node health list and map, plus group -> selected leaf node map.
@@ -1836,6 +1869,73 @@ mod tests {
         assert_eq!(group_now.get("JP").map(String::as_str), Some("JP-01"));
         assert!(!group_now.contains_key("auto"));
         assert!(!group_now.contains_key("hk"));
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_group_names_supports_wrapped_and_bare_array_and_filters_invalid() {
+        let client = test_client();
+
+        // Non-honk engine or empty api_addr returns empty immediately
+        let non_honk = ProxyEngineInfo {
+            engine: "openclash".to_string(),
+            label: "OpenClash".to_string(),
+            api_addr: "127.0.0.1:9".to_string(),
+            clash_addr: String::new(),
+            secret: String::new(),
+        };
+        assert!(client.fetch_group_names(&non_honk).await.is_empty());
+
+        let empty_addr = ProxyEngineInfo {
+            engine: "honk".to_string(),
+            label: "Honk".to_string(),
+            api_addr: String::new(),
+            clash_addr: String::new(),
+            secret: String::new(),
+        };
+        assert!(client.fetch_group_names(&empty_addr).await.is_empty());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let wrapped_body = r#"{"groups":[{"name":"Final"},{"name":"AutoDirect"},"Final",{"name":"bad name"},{"name":""},"Proxy"]}"#;
+        let bare_body = r#"["Zeta",{"name":"Alpha"},"Alpha","ctrl\nchar",123]"#;
+
+        let srv = tokio::spawn(async move {
+            for body in [wrapped_body, bare_body] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let req = read_one_http_request(&mut sock, &mut buf).await.unwrap();
+                assert!(req.starts_with("GET /api/v1/groups "), "unexpected: {req}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let info = ProxyEngineInfo {
+            engine: "honk".to_string(),
+            label: "Honk".to_string(),
+            api_addr: addr,
+            clash_addr: String::new(),
+            secret: String::new(),
+        };
+
+        assert_eq!(
+            client.fetch_group_names(&info).await,
+            vec![
+                "AutoDirect".to_string(),
+                "Final".to_string(),
+                "Proxy".to_string()
+            ]
+        );
+        assert_eq!(
+            client.fetch_group_names(&info).await,
+            vec!["Alpha".to_string(), "Zeta".to_string()]
+        );
 
         srv.await.unwrap();
     }
