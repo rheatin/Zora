@@ -103,7 +103,11 @@ if mode == "ebpf" then
 	end
 	local att = ""
 	if type(d.attached) == "table" then
-		att = table.concat(d.attached, ",")
+		local items = {}
+		for _, a in ipairs(d.attached) do
+			items[#items + 1] = type(a) == "table" and ((a.name or "?") .. ":" .. (a.mode or "?")) or tostring(a)
+		end
+		att = table.concat(items, ",")
 	end
 	print(string.format(
 		"success=%s active=%s degraded=%s attached=[%s] l2=%s l3=%s dns_sent=%s ip_entries=%s/%s pressure=%s",

@@ -1,8 +1,8 @@
 # Zora v4.0 Architecture — Pure Rust + CO-RE eBPF (`zorad`)
 
-> **Branch**: `v4/rust-ebpf-core` (active v4.0 development) · **`main`** remains the stable `v3.10.x` production branch (`625c765`).
-> **Target platform**: OpenWrt 25.12.6+ · Linux kernel `6.12.112` (CO-RE BTF + TCX) · `x86_64` / `aarch64` · 2 GB RAM budget.
-> **Milestone Status**: **M3 CODE-COMPLETE** — **`162/162` RPCs** (`18` M1 read-only + `46` M2 read-only + `88` M3 write RPCs + `10` internal RPCs / `2s`/`10s`/`15s`/`55s` Tokio background schedulers) implemented across both `zora-ubus` and `:9530` External Panel API (`152` external = `64` `readonly` + `88` `admin`; `10` internal permanently blocked `403` on `:9530`). Ready for `--read-only` shadow soak on the live router (`zora.v4`) before live cutover to `zora.core`.
+> **Branch**: `main` (hybrid v3 Lua + v4 `zorad` release line; `v4/rust-ebpf-core` merged).
+> **Target platform**: OpenWrt 25.12.6+ (live-validated on OpenWrt 25.12.7 · Linux kernel `6.12.122`, CO-RE BTF + TCX) · `x86_64` / `aarch64` · 2 GB RAM budget.
+> **Milestone Status**: **M4 CODE-COMPLETE & LIVE-VALIDATED** — **`162/162` RPCs** (`18` M1 read-only + `46` M2 read-only + `88` M3 write RPCs + `10` internal RPCs / `2s`/`10s`/`15s`/`55s` Tokio background schedulers) across `zora-ubus` and `:9530` External Panel API (`152` external = `64` `readonly` + `88` `admin`; `10` internal permanently blocked `403` on `:9530`), plus procd service lifecycle (`/etc/init.d/zorad`), automated shadow parity diff (`scripts/v4-shadow-diff.sh`), dual-arch hybrid release packaging, and 1-command rollback. See [Section 9](#9-m4-shadow-validation-cutover--rollback-runbook).
 
 ---
 
@@ -696,3 +696,115 @@ Triggered automatically on every `push` or `pull_request` targeting `v4/**` (and
 2. **`build` job (`x86_64-unknown-linux-musl` & `aarch64-unknown-linux-musl`)**:
    - Compiles target-matching CO-RE `zora_tcx.bpf.o` (`__TARGET_ARCH_x86` / `__TARGET_ARCH_arm64` with `-mcpu=v3`).
    - Builds static musl release binaries (`RUSTFLAGS="-C target-feature=+crt-static"`), strips userspace ELF, asserts static linkage via `file`, generates `.sha256`, and uploads `zorad-<arch>-musl` + `.sha256` artifacts.
+
+Release tags (`v*`) built by `.github/workflows/build.yml` reuse this exact `build-zorad` recipe to bundle both `bin/zorad-x86_64-musl` and `bin/zorad-aarch64-musl` inside the hybrid shell tarball (`zora-<ver>.tar.gz`) and attach standalone `zorad-<arch>-musl` (+ `.sha256`) assets directly to the GitHub Release alongside the `.apk` packages.
+
+---
+
+## 9. M4 Shadow Validation, Cutover & Rollback Runbook
+
+### 9.1 M4 Milestone Status
+
+- **Code-complete & live-validated** on **OpenWrt 25.12.7 / Linux kernel `6.12.122`** (`x86_64`, 2 GB RAM) with passive CO-RE TCX eBPF coexisting cleanly alongside `honk` (eBPF TPROXY) and `qosmate` (`hfsc + cake`).
+- **Dual-arch hybrid distribution**: `zora-<ver>.tar.gz` bundles both `bin/zorad-x86_64-musl` and `bin/zorad-aarch64-musl` alongside the complete v3 Lua runtime. `install.sh` (`auto` / `--v4` / `--v3`) and `zora-update` detect `uname -m`, pre-flight verify `zorad --version`, install `/usr/sbin/zorad` atomically (avoiding `ETXTBSY`), and keep v3 Lua intact on disk for instant offline rollback.
+- **OpenWrt `.apk` compatibility**: `zora-core` keeps `LUCI_PKGARCH:=all` and installs `/etc/init.d/zorad` (`0755`); `postinst` starts `zorad` automatically when `/usr/sbin/zorad` is present in `primary` mode and otherwise falls back cleanly to `zora-daemon` + `zora-watch`.
+
+### 9.2 Procd Service (`/etc/init.d/zorad`) & `/etc/zora/zorad.conf`
+
+`/etc/init.d/zorad` runs with `START=11` (ahead of `rpcd` at `START=12` so `primary` mode claims `zora.core` on boot), `STOP=85`, `USE_PROCD=1`, `respawn 3600 5 5`, `term_timeout 10` (allowing the `< 20 ms` SIGTERM WAL flush), and `nofile="4096 4096"`.
+
+Create or edit `/etc/zora/zorad.conf` (POSIX shell assignments; sourced by `/etc/init.d/zorad`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ZORAD_MODE` | `primary` | `shadow`: registers `zora.v4` with `--read-only`, leaving v3 `zora.core` untouched. `primary`: stops `zora-daemon`/`zora-watch`, chmods `644 /usr/libexec/rpcd/zora.core`, reloads `rpcd`, and registers `zora.core` with all `162` RPCs and active Tokio schedulers. |
+| `ZORAD_BIN` | `/usr/sbin/zorad` | Path to the static `zorad` ELF binary. |
+| `ZORAD_HTTP` | `1` | `1` enables `axum 0.8` `:9530` API; `0` passes `--no-http`. |
+| `ZORAD_HTTP_BIND` | `127.0.0.1:9530` | Loopback HTTP/WS bind address (keep behind Lucky `:1443`). |
+| `ZORAD_EXTRA_ARGS` | *(empty)* | Extra CLI flags passed to `zorad serve` (e.g., `--cors-origin https://zora.example.com:1443`). |
+
+Operational helpers exposed by `/etc/init.d/zorad`:
+
+- `/etc/init.d/zorad status_detail` — prints running state, PID, effective mode (`shadow` / `primary`), ubus registration (`zora.v4` / `zora.core`), `VmRSS`, `VmHWM`, and thread count.
+- `/etc/init.d/zorad rollback` — stops/disables `zorad` and restores the v3 Lua stack (`zora-daemon` or `rpcd` exec fallback + `zora-watch`).
+
+### 9.3 Automated Shadow Verification (`scripts/v4-shadow-diff.sh`)
+
+Run `scripts/v4-shadow-diff.sh` while `zorad` is in `shadow` mode (`zora.v4`) alongside live v3 `zora.core`:
+
+```sh
+# From workstation via SSH stdin (no files copied to flash)
+ssh -p 8622 root@192.168.1.5 'sh -s' < scripts/v4-shadow-diff.sh
+
+# Or directly on the router
+sh /tmp/v4-shadow-diff.sh
+```
+
+The script executes 5 verification gates and exits `0` only when `FAIL=0`:
+
+1. **Process & Memory Budget**: confirms `zorad` is running with `--read-only`, `VmRSS <= 12288 kB` (`12 MiB`), and `VmHWM <= 18432 kB` (`18 MiB`) (overridable via `RSS_BUDGET_KB` / `HWM_BUDGET_KB`).
+2. **eBPF Telemetry & `honk` Coexistence**: calls `ubus call zora.v4 ebpfstats '{}'`, reports attached L2/L3 interfaces, packet/DNS/IP-map counters, and memory pressure, and verifies `honk-core` / `honk` remains alive when installed.
+3. **14-RPC Schema & Parity Diff (`zora.core` vs `zora.v4`)**: compares `capabilities`, `syshealth`, `dashboard`, `ingressradar`, `trafficlive`, `liveflows`, `proxymap`, `devicetimeline`, `dnsradar`, `prefsget`, `iplist`, `feedlist`, `applist`, and `qoslist` using built-in `luci.jsonc` (fallback `jq`).
+4. **HTTP Health Probe**: verifies `GET http://127.0.0.1:9530/api/v1/health` returns `{"ok":true,"service":"zorad",...}` (skipped automatically under `--no-http`).
+5. **Write-Guard Enforcement**: invokes `ipadd`, `prefsset`, and `rename` against `zora.v4` and asserts every call is rejected with `Permission denied`.
+
+### 9.4 Step-by-Step Live Cutover Procedure (Shadow -> Primary)
+
+All steps preserve zero LAN interruption (no `fw4 reload`, no `dnsmasq restart`, no `honk` restart):
+
+```sh
+# 1. Verify binary pre-flight and run shadow soak
+/usr/sbin/zorad --version
+cat > /etc/zora/zorad.conf <<'EOF'
+ZORAD_MODE="shadow"
+ZORAD_HTTP="1"
+ZORAD_HTTP_BIND="127.0.0.1:9530"
+EOF
+/etc/init.d/zorad restart
+/etc/init.d/zorad status_detail
+
+# 2. Run parity diff (from workstation) and require FAIL=0 before proceeding
+ssh -p 8622 root@192.168.1.5 'sh -s' < scripts/v4-shadow-diff.sh
+
+# 3. Cut over to primary mode (atomically hands off zora.core from v3 to zorad)
+sed -i 's/^ZORAD_MODE=.*/ZORAD_MODE="primary"/' /etc/zora/zorad.conf
+/etc/init.d/zorad enable
+/etc/init.d/zorad restart
+
+# 4. Disable legacy v3 init scripts so reboot stays on zorad primary
+/etc/init.d/zora-daemon disable 2>/dev/null || true
+/etc/init.d/zora-watch disable 2>/dev/null || true
+
+# 5. Post-cutover verification
+/etc/init.d/zorad status_detail
+ubus call zora.core status
+ubus call zora.core ebpfstats
+ubus call zora.core selfcheck
+curl -fsS http://127.0.0.1:9530/api/v1/health
+ps w | grep -E 'zorad|honk' | grep -v grep
+```
+
+Confirm LuCI (`/cgi-bin/luci/admin/zora/overview`) renders all dashboard cards cleanly and `honk` proxy traffic continues uninterrupted.
+
+### 9.5 1-Command Rollback (`/etc/init.d/zorad rollback`)
+
+If any issue appears after cutover, revert to the v3 Lua runtime in a single command (zero network access, zero `fw4 reload`, zero `dnsmasq` restart):
+
+```sh
+/etc/init.d/zorad rollback
+```
+
+What `rollback` performs automatically:
+
+1. Stops `zorad` (waiting up to 10s for its clean SIGTERM WAL flush and process exit) and disables `/etc/init.d/zorad`.
+2. Restores v3 `zora.core`: if the `ucode` daemon runtime is available, keeps `/usr/libexec/rpcd/zora.core` at `0644`, reloads `rpcd`, and enables/starts `/etc/init.d/zora-daemon`; otherwise restores `chmod 755 /usr/libexec/rpcd/zora.core` and reloads/restarts `rpcd`.
+3. Re-enables and starts `/etc/init.d/zora-watch`.
+4. Polls `ubus -S call zora.core status` for up to 5 seconds and exits `0` once v3 `zora.core` is answering.
+
+To confirm rollback state:
+
+```sh
+/etc/init.d/zorad status_detail
+ubus call zora.core status
+ps w | grep -E 'zora-daemon|zora-watch|rpcd' | grep -v grep
+```

@@ -39,9 +39,11 @@ jobs:
         run: |
           sh -n install.sh uninstall.sh get-zora.sh postinst prerm postrm \
             root/etc/init.d/zora-daemon root/etc/init.d/zora-watch \
+            root/etc/init.d/zorad \
             root/usr/sbin/zora-watch \
             root/usr/sbin/zora-autodirect root/usr/sbin/zora-update \
-            root/www/cgi-bin/zora-upload
+            root/www/cgi-bin/zora-upload \
+            scripts/v4-shadow-diff.sh
 
       - name: Check JS syntax
         run: |
@@ -370,9 +372,103 @@ jobs:
         run: |
           PBT_RUNS=100 node test/pbt_js.mjs
 
+  build-zorad:
+    name: Build zorad static musl (${{ matrix.arch }})
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            bpf_arch: x86
+            apt_pkgs: musl-tools
+            strip_cmd: strip
+            linker: ""
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            bpf_arch: arm64
+            apt_pkgs: gcc-aarch64-linux-gnu
+            strip_cmd: aarch64-linux-gnu-strip
+            linker: aarch64-linux-gnu-gcc
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Clang, BPF headers & cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm libbpf-dev linux-libc-dev file ${{ matrix.apt_pkgs }}
+
+      - name: Setup Rust target (${{ matrix.target }})
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - name: Cache Cargo registry and musl build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: zorad
+          key: release-musl-${{ matrix.arch }}
+
+      - name: Compile CO-RE eBPF object (${{ matrix.bpf_arch }})
+        run: |
+          clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_${{ matrix.bpf_arch }} \
+            -I/usr/include -I/usr/include/x86_64-linux-gnu \
+            -c zorad/ebpf/zora_tcx.bpf.c -o zorad/ebpf/zora_tcx.bpf.o
+          ls -lh zorad/ebpf/zora_tcx.bpf.o
+
+      - name: Build static musl release binary
+        working-directory: zorad
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.linker }}" ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="${{ matrix.linker }}"
+            export CC_aarch64_unknown_linux_musl="${{ matrix.linker }}"
+            export AR_aarch64_unknown_linux_musl="aarch64-linux-gnu-ar"
+          fi
+          cargo build --release --target ${{ matrix.target }} --bin zorad
+
+      - name: Strip, verify static ELF & generate SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          OUT="out/zorad-${{ matrix.arch }}-musl"
+          cp "zorad/target/${{ matrix.target }}/release/zorad" "$OUT"
+          ${{ matrix.strip_cmd }} "$OUT"
+          chmod 755 "$OUT"
+          FILE_OUT=$(file "$OUT")
+          echo "$FILE_OUT"
+          case "$FILE_OUT" in
+            *"statically linked"*|*"static-pie linked"*) ;;
+            *)
+              echo "ERROR: $OUT is not statically linked!" >&2
+              exit 1
+              ;;
+          esac
+          (cd out && sha256sum "zorad-${{ matrix.arch }}-musl" > "zorad-${{ matrix.arch }}-musl.sha256")
+          ls -lh out/
+          cat "out/zorad-${{ matrix.arch }}-musl.sha256"
+
+      - name: Upload zorad artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: zorad-${{ matrix.arch }}-musl
+          path: |
+            out/zorad-${{ matrix.arch }}-musl
+            out/zorad-${{ matrix.arch }}-musl.sha256
+          if-no-files-found: error
+
   bundle:
     name: Build shell installer
-    needs: test
+    needs: [test, build-zorad]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
@@ -383,16 +479,33 @@ jobs:
         id: v
         run: echo "pkg=$(sed -n 's/^PKG_VERSION:=//p' Makefile)" >> "$GITHUB_OUTPUT"
 
+      - name: Download zorad (x86_64)
+        uses: actions/download-artifact@v8
+        with:
+          name: zorad-x86_64-musl
+          path: zorad-bins
+
+      - name: Download zorad (aarch64)
+        uses: actions/download-artifact@v8
+        with:
+          name: zorad-aarch64-musl
+          path: zorad-bins
+
       - name: Build install bundle
         run: |
           set -eo pipefail
           PKG="${{ steps.v.outputs.pkg }}"
           STAGE="zora-${PKG}"
-          rm -rf "$STAGE" && mkdir -p "$STAGE"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/bin"
           cp -r root luci-theme-zora "$STAGE"/
           cp install.sh uninstall.sh LICENSE "$STAGE"/
           [ -f README.md ] && cp README.md "$STAGE"/ || true
+          (cd zorad-bins && sha256sum -c zorad-x86_64-musl.sha256 && sha256sum -c zorad-aarch64-musl.sha256)
+          cp zorad-bins/zorad-x86_64-musl "$STAGE/bin/zorad-x86_64-musl"
+          cp zorad-bins/zorad-aarch64-musl "$STAGE/bin/zorad-aarch64-musl"
           chmod 755 "$STAGE/install.sh" "$STAGE/uninstall.sh" \
+                    "$STAGE/bin/zorad-x86_64-musl" \
+                    "$STAGE/bin/zorad-aarch64-musl" \
                     "$STAGE/root/usr/libexec/rpcd/zora.core" \
                     "$STAGE/root/usr/libexec/zora-realip" \
                     "$STAGE/root/usr/sbin/zora-daemon" \
@@ -401,6 +514,7 @@ jobs:
                     "$STAGE/root/usr/sbin/zora-autodirect" \
                     "$STAGE/root/usr/sbin/zora-update" \
                     "$STAGE/root/www/cgi-bin/zora-upload" \
+                    "$STAGE/root/etc/init.d/zorad" \
                     "$STAGE/root/etc/init.d/zora-daemon" \
                     "$STAGE/root/etc/init.d/zora-watch"
           chmod 755 "$STAGE/root/usr/lib/lua/zora"
@@ -411,7 +525,7 @@ jobs:
           find "$STAGE/luci-theme-zora" -type f -exec chmod 644 {} +
           tar -czf "${STAGE}.tar.gz" "$STAGE"
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
-          ls -lh "${STAGE}".tar.gz*
+          ls -lh "${STAGE}".tar.gz* "$STAGE/bin/"
 
       - name: Upload bundle
         uses: actions/upload-artifact@v7
@@ -547,7 +661,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [build, bundle]
+    needs: [build, build-zorad, bundle]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -563,8 +677,12 @@ jobs:
 
       - name: Flatten
         run: |
+          set -eo pipefail
           mkdir -p dist
           find artifacts -type f -exec cp {} dist/ \;
+          for req in zorad-x86_64-musl zorad-x86_64-musl.sha256 zorad-aarch64-musl zorad-aarch64-musl.sha256; do
+            [ -f "dist/$req" ] || { echo "ERROR: missing release asset $req" >&2; exit 1; }
+          done
           ls -lh dist/
 
       - name: Generate release changelog
