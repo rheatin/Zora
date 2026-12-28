@@ -409,11 +409,17 @@ impl HonkClient {
         if let Some(resp) = ndoc {
             for n in resp.nodes.into_iter().filter_map(|m| m.0) {
                 let name = n.name.trim().to_string();
-                if name.is_empty() || is_builtin_node(&name, n.protocol.as_deref().unwrap_or("")) {
+                if name.is_empty() {
                     continue;
                 }
+                // Keep all nodes (including built-ins like `direct`) in `node_by_id` so group
+                // selection resolution matches v3 `proxy.lua:381-387`, while excluding built-ins
+                // from health maps/lists.
                 if !n.id.is_empty() {
                     node_by_id.insert(n.id.clone(), name.clone());
+                }
+                if is_builtin_node(&name, n.protocol.as_deref().unwrap_or("")) {
+                    continue;
                 }
                 let (latency_ms, state) = parse_honk_health(&n);
                 if let std::collections::hash_map::Entry::Vacant(e) = by_name.entry(name) {
@@ -449,7 +455,7 @@ impl HonkClient {
                     .and_then(|s| s.tcp_member_id.as_deref().or(s.udp_member_id.as_deref()))
                     .unwrap_or("");
                 if !sel_id.is_empty() {
-                    let leaf = resolve_honk_member(
+                    let mut leaf = resolve_honk_member(
                         &node_by_id,
                         &group_by_id,
                         sel_id,
@@ -457,6 +463,14 @@ impl HonkClient {
                         0,
                         &mut HashSet::new(),
                     );
+                    if leaf.is_empty() {
+                        if let Some(sg) = group_by_id.get(sel_id) {
+                            let sg_name = sg.name.trim();
+                            if !sg_name.is_empty() {
+                                leaf = sg_name.to_string();
+                            }
+                        }
+                    }
                     if !leaf.is_empty() {
                         group_now.insert(gname.to_string(), leaf);
                     }
@@ -1746,6 +1760,82 @@ mod tests {
         let v2 = client.http_get_json(&addr, "/eof", "").await.unwrap();
         assert_eq!(v2["c"], 20);
         assert_eq!(client.pool_stats().0, 0);
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_nodes_and_groups_resolves_builtins_and_subgroup_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let nodes_body = r#"{"nodes":[
+            {"id":"n-direct","name":"direct","protocol":"direct"},
+            {"id":"n-block","name":"block","protocol":"block"},
+            {"id":"n-jp1","name":"JP-01","protocol":"vless","health":[{"moving_avg_ms":42.34,"state":"up"}]}
+        ]}"#;
+        let groups_body = r#"{"groups":[
+            {"id":"g-autodirect","name":"AutoDirect","selection":{"tcp_member_id":"n-direct"}},
+            {"id":"g-auto","name":"auto","selection":{"tcp_member_id":"unlisted-uuid-1"}},
+            {"id":"g-hk","name":"hk","selection":{"tcp_member_id":"unlisted-uuid-2"}},
+            {"id":"g-tg","name":"Telegram","selection":{"tcp_member_id":"g-auto"}},
+            {"id":"g-social","name":"Social","selection":{"tcp_member_id":"g-hk"}},
+            {"id":"g-jp","name":"JP","selection":{"tcp_member_id":"n-jp1"}}
+        ]}"#;
+
+        let srv = tokio::spawn(async move {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                handlers.push(tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let req = read_one_http_request(&mut sock, &mut buf).await.unwrap();
+                    let body = if req.starts_with("GET /api/v1/nodes ") {
+                        nodes_body
+                    } else if req.starts_with("GET /api/v1/groups ") {
+                        groups_body
+                    } else {
+                        panic!("unexpected request: {req}");
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }));
+            }
+            for h in handlers {
+                h.await.unwrap();
+            }
+        });
+
+        let client = test_client();
+        let info = ProxyEngineInfo {
+            engine: "honk".to_string(),
+            label: "Honk".to_string(),
+            api_addr: addr,
+            clash_addr: String::new(),
+            secret: String::new(),
+        };
+        let (health_map, health_nodes, group_now) = client.fetch_nodes_and_groups(&info).await;
+
+        // Built-in nodes must stay excluded from health views
+        assert!(!health_map.contains_key("direct"));
+        assert!(!health_map.contains_key("block"));
+        assert!(health_map.contains_key("JP-01"));
+        assert_eq!(health_nodes.len(), 1);
+        assert_eq!(health_nodes[0].name, "JP-01");
+
+        // Built-in resolution and sub-group name fallback must populate group_now
+        assert_eq!(
+            group_now.get("AutoDirect").map(String::as_str),
+            Some("direct")
+        );
+        assert_eq!(group_now.get("Telegram").map(String::as_str), Some("auto"));
+        assert_eq!(group_now.get("Social").map(String::as_str), Some("hk"));
+        assert_eq!(group_now.get("JP").map(String::as_str), Some("JP-01"));
+        assert!(!group_now.contains_key("auto"));
+        assert!(!group_now.contains_key("hk"));
 
         srv.await.unwrap();
     }

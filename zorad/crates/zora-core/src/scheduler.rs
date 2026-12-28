@@ -13,26 +13,30 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Stdio;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::process::Command as TokioCommand;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{interval_at, timeout, Duration, Instant as TokioInstant, MissedTickBehavior};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::params::{param_i64, param_str};
 use crate::rpc::{is_non_proxy_ob, val_u64, ZoraDispatcher};
 use crate::state::{
     clean_geo_ip, detect_wan_dev, format_local_day, format_local_hour, is_private_or_special_ip,
-    normalize_mac, now_unix_secs, proc_find_pid_by_name, read_arp_entries, read_conntrack_entries,
-    read_dhcp_leases, read_global_ipv6, read_json_typed, read_meminfo, read_storage_policy,
-    read_string_bounded, read_temp_c, read_u64_file, scan_procs, HARD_MEMORY_LIMIT_KB,
-    SOFT_MEMORY_LIMIT_KB,
+    local_tm, normalize_mac, now_unix_secs, proc_find_pid_by_name, read_arp_entries,
+    read_conntrack_entries, read_dhcp_leases, read_global_ipv6, read_json_typed, read_meminfo,
+    read_storage_policy, read_string_bounded, read_temp_c, read_u64_file, scan_procs,
+    HARD_MEMORY_LIMIT_KB, SOFT_MEMORY_LIMIT_KB,
 };
 use crate::write_util::{
     append_evlog, is_trusted_proxy_target, load_trusted_proxy_cidrs, read_json_object_fresh,
@@ -56,6 +60,208 @@ const HIT_BUF_MAX_LINES: usize = 2048;
 const PROBE_SYNTHETIC_IP: &str = "192.0.2.254";
 const DEFAULT_WAN_PROBE_IP: &str = "223.5.5.5";
 const FALLBACK_WAN_PROBE_IP: &str = "119.29.29.29";
+const AUTODIRECT_BIN_PATH: &str = "/usr/sbin/zora-autodirect";
+const WALLPAPER_REFRESH_SECS: u64 = 21_600;
+const LOGREAD_RESPAWN_BACKOFF_SECS: u64 = 3;
+
+/// RAII drop guard that unconditionally clears an `AtomicBool` flag on exit, panic, or task abort.
+struct AtomicFlagReset(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Structured auth/session event parsed from a `logread -f` line (Dropbear, LuCI, OpenSSH).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedLogEvent {
+    pub kind: &'static str,
+    pub result: &'static str,
+    pub ip: String,
+    pub user: String,
+    pub detail: String,
+}
+
+fn strip_addr_port(s: &str) -> Option<String> {
+    if let Some(rest) = s.strip_prefix('[') {
+        let inner = rest.split(']').next()?;
+        return parse_canonical_ip(inner).map(|ip| ip.to_string());
+    }
+    // Strip trailing `:port` first for Dropbear `<ip:port>` (including `<2001:db8::1:443>`).
+    if let Some((host, port)) = s.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(ip) = parse_canonical_ip(host) {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    parse_canonical_ip(s).map(|ip| ip.to_string())
+}
+
+fn extract_ip_from_log(line: &str) -> Option<String> {
+    let (_, after_from) = line.rsplit_once("from ")?;
+    let rest = after_from.trim_start();
+    if let Some(after_lt) = rest.strip_prefix('<') {
+        let inside = after_lt.split('>').next()?;
+        return strip_addr_port(inside);
+    }
+    if let Some(after_lb) = rest.strip_prefix('[') {
+        let inside = after_lb.split(']').next()?;
+        return parse_canonical_ip(inside).map(|ip| ip.to_string());
+    }
+    let tok = rest
+        .split_whitespace()
+        .next()?
+        .trim_end_matches([',', ';', ')', '>']);
+    // Parse bare IP first so unbracketed IPv6 (`from 2001:db8::1:2 port 54321`) is not truncated.
+    if let Some(ip) = parse_canonical_ip(tok) {
+        return Some(ip.to_string());
+    }
+    strip_addr_port(tok)
+}
+
+fn pick_quoted_user(line: &str) -> Option<String> {
+    let (_, rest) = line.rsplit_once("for '")?;
+    let user = rest.split('\'').next()?;
+    (!user.is_empty()).then(|| user.to_string())
+}
+
+fn pick_quoted_after(line: &str, marker: &str) -> Option<String> {
+    let (_, rest) = line.rsplit_once(marker)?;
+    let (_, qrest) = rest.split_once('\'')?;
+    let user = qrest.split('\'').next()?;
+    (!user.is_empty()).then(|| user.to_string())
+}
+
+fn pick_exit_user(line: &str) -> Option<String> {
+    let (_, rest) = line.rsplit_once("Exit (")?;
+    let user = rest.split(')').next()?;
+    (!user.is_empty()).then(|| user.to_string())
+}
+
+fn pick_after_marker_before_from(line: &str, marker: &str) -> Option<String> {
+    let (before_from, _) = line.rsplit_once(" from ")?;
+    let (_, rest) = before_from.rsplit_once(marker)?;
+    let tok = rest.split_whitespace().next()?;
+    let clean = tok.trim_matches('\'');
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+/// Parse a single `logread -f` line for LuCI, Dropbear, or OpenSSH auth events.
+/// Matches `root/usr/sbin/zora-watch` patterns plus standard OpenSSH `sshd` failed/accepted lines.
+pub(crate) fn parse_logread_line(line: &str) -> Option<ParsedLogEvent> {
+    if line.contains("auth succeeded for") {
+        let ip = extract_ip_from_log(line)?;
+        let user = pick_quoted_user(line).unwrap_or_default();
+        let method = if line.contains("Pubkey auth") {
+            "pubkey"
+        } else {
+            "password"
+        };
+        return Some(ParsedLogEvent {
+            kind: "ssh",
+            result: "success",
+            ip,
+            user,
+            detail: format!("auth={method}"),
+        });
+    }
+    if line.contains("Accepted password for ") || line.contains("Accepted publickey for ") {
+        let ip = extract_ip_from_log(line)?;
+        let user = pick_after_marker_before_from(line, " for ").unwrap_or_default();
+        let method = if line.contains("Accepted publickey for ") {
+            "pubkey"
+        } else {
+            "password"
+        };
+        return Some(ParsedLogEvent {
+            kind: "ssh",
+            result: "success",
+            ip,
+            user,
+            detail: format!("auth={method}"),
+        });
+    }
+    if line.contains("Exit (") {
+        let ip = extract_ip_from_log(line)?;
+        let user = pick_exit_user(line).unwrap_or_default();
+        return Some(ParsedLogEvent {
+            kind: "ssh",
+            result: "disconnect",
+            ip,
+            user,
+            detail: "session closed".to_string(),
+        });
+    }
+    if line.contains("accepted login") {
+        let ip = extract_ip_from_log(line)?;
+        let user = pick_after_marker_before_from(line, " for ").unwrap_or_default();
+        return Some(ParsedLogEvent {
+            kind: "web",
+            result: "success",
+            ip,
+            user,
+            detail: "luci session".to_string(),
+        });
+    }
+
+    let (kind, detail, user_opt) = if line.contains("Bad password attempt") {
+        (
+            "ssh_password",
+            "wrong password",
+            pick_quoted_user(line).or_else(|| pick_after_marker_before_from(line, " for ")),
+        )
+    } else if line.contains("Max auth tries reached") {
+        (
+            "ssh_password",
+            "too many attempts",
+            pick_quoted_user(line).or_else(|| pick_after_marker_before_from(line, " for ")),
+        )
+    } else if line.contains("Login attempt for nonexistent user") {
+        (
+            "ssh_user",
+            "unknown user",
+            pick_quoted_after(line, "nonexistent user"),
+        )
+    } else if line.contains("Failed password for invalid user ") {
+        (
+            "ssh_user",
+            "unknown user",
+            pick_after_marker_before_from(line, "invalid user "),
+        )
+    } else if line.contains("Failed password for ") {
+        (
+            "ssh_password",
+            "wrong password",
+            pick_after_marker_before_from(line, " for "),
+        )
+    } else if line.contains("Invalid user ") {
+        (
+            "ssh_user",
+            "unknown user",
+            pick_after_marker_before_from(line, "Invalid user "),
+        )
+    } else if line.contains("failed login") {
+        (
+            "web_auth",
+            "bad credentials",
+            pick_quoted_user(line).or_else(|| pick_after_marker_before_from(line, " for ")),
+        )
+    } else {
+        return None;
+    };
+
+    let ip = extract_ip_from_log(line)?;
+    let user = user_opt.unwrap_or_else(|| "(unknown)".to_string());
+    Some(ParsedLogEvent {
+        kind,
+        result: "failure",
+        ip,
+        user,
+        detail: detail.to_string(),
+    })
+}
 
 #[derive(Debug, Default, Deserialize)]
 struct AutoBanCfg {
@@ -1931,6 +2137,10 @@ impl ZoraDispatcher {
     // 7. logevent — auth log append + brute-force tracking (trusted-proxy safe)
     // =========================================================================
     pub(crate) fn rpc_logevent(&self, params: &Value) -> Value {
+        self.logevent_inner(params, true)
+    }
+
+    pub(crate) fn logevent_inner(&self, params: &Value, allow_private_ban: bool) -> Value {
         if let Err(msg) = self.ensure_writable("logevent") {
             return json!({ "success": false, "running": true, "error": msg });
         }
@@ -1968,6 +2178,8 @@ impl ZoraDispatcher {
         append_evlog(&self.cfg.tmp_dir, level, "auth", &msg);
 
         // Brute-force threshold tracking on failures, with strict trusted-proxy exemption.
+        // The in-process `logread -f` watcher passes `allow_private_ban = false` so LAN/private
+        // clients are logged without risking self-lockout, while trusted proxies are NEVER banned.
         let mut auto_banned = false;
         let mut trusted_proxy_exempt = false;
         let mut failure_count = 0usize;
@@ -1975,7 +2187,9 @@ impl ZoraDispatcher {
         if result == "failure" {
             if self.sched_is_trusted_proxy(&ip) {
                 trusted_proxy_exempt = true;
-            } else if !is_loopback_ip(&ip) {
+            } else if !is_loopback_ip(&ip)
+                && (allow_private_ban || !is_private_or_special_ip(&ip))
+            {
                 let (banned, cnt) = self.sched_track_bruteforce(now, &ip, &kind, &detail);
                 auto_banned = banned;
                 failure_count = cnt;
@@ -1989,6 +2203,119 @@ impl ZoraDispatcher {
             "trusted_proxy_exempt": trusted_proxy_exempt,
             "failure_count": failure_count,
         })
+    }
+
+    pub(crate) async fn handle_logread_event(&self, ev: &ParsedLogEvent) -> Value {
+        let res = self.logevent_inner(
+            &json!({
+                "epoch": now_unix_secs(),
+                "kind": ev.kind,
+                "result": ev.result,
+                "ip": ev.ip,
+                "user": ev.user,
+                "detail": ev.detail,
+            }),
+            false,
+        );
+        if res.get("auto_banned").and_then(Value::as_bool) == Some(true) {
+            if let Err(err) = self.reconcile_zora_block().await {
+                warn!(ip = %ev.ip, error = %err, "auto-ban nftables sync failed");
+            }
+        }
+        res
+    }
+
+    /// Inspect `autodirect.json` and spawn `/usr/sbin/zora-autodirect run` non-blocking once
+    /// per day when `enabled == true` and `run_hour` matches the current local hour.
+    pub(crate) fn sched_maybe_run_autodirect(&self, now: u64) -> bool {
+        self.sched_maybe_run_autodirect_with_bin(now, Path::new(AUTODIRECT_BIN_PATH))
+    }
+
+    pub(crate) fn sched_maybe_run_autodirect_with_bin(&self, now: u64, bin_path: &Path) -> bool {
+        if self.cfg.read_only || !bin_path.is_file() {
+            return false;
+        }
+        let is_exec = fs::metadata(bin_path)
+            .map(|m| (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false);
+        if !is_exec {
+            return false;
+        }
+
+        let ad_cfg = read_json_object_fresh(&self.state_path("autodirect.json"));
+        if ad_cfg.get("enabled").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        let run_hour = ad_cfg
+            .get("run_hour")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .filter(|&h| h <= 23)
+            .unwrap_or(2) as u32;
+
+        let (y, m, d, now_hour, _) = local_tm(now as i64);
+        if now_hour != run_hour {
+            return false;
+        }
+
+        let today = format!("{y:04}-{m:02}-{d:02}");
+        if ad_cfg.get("last_run_day").and_then(Value::as_str) == Some(today.as_str()) {
+            return false;
+        }
+        let lastday_path = self.tmp_path("zora-autodirect-lastday");
+        if read_string_bounded(&lastday_path, 64)
+            .map(|s| s.trim().to_string())
+            .as_deref()
+            == Some(today.as_str())
+        {
+            return false;
+        }
+
+        if self
+            .autodirect_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        let _ = write_text_atomic(&lastday_path, &format!("{today}\n"), 0o644);
+        let bin_owned = bin_path.to_path_buf();
+        let inflight = Arc::clone(&self.autodirect_inflight);
+        let tmp_dir = self.cfg.tmp_dir.clone();
+        tokio::spawn(async move {
+            let _guard = AtomicFlagReset(inflight);
+            match TokioCommand::new(&bin_owned)
+                .arg("run")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status()
+                .await
+            {
+                Ok(st) if st.success() => {
+                    append_evlog(
+                        &tmp_dir,
+                        "info",
+                        "autodirect",
+                        "scheduled zora-autodirect run completed",
+                    );
+                }
+                Ok(st) => {
+                    warn!(
+                        code = ?st.code(),
+                        "scheduled zora-autodirect run exited non-zero"
+                    );
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to spawn scheduled zora-autodirect run");
+                }
+            }
+        });
+        true
     }
 
     fn sched_is_trusted_proxy(&self, ip: &str) -> bool {
@@ -2268,20 +2595,140 @@ impl ZoraDispatcher {
     }
 }
 
+/// Spawn a supervised `logread -f` child process that feeds LuCI/Dropbear/OpenSSH
+/// auth events into `ZoraDispatcher::handle_logread_event`.
+fn spawn_logread_watcher(
+    dispatcher: Arc<ZoraDispatcher>,
+    shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    spawn_logread_watcher_with_cmd(
+        dispatcher,
+        shutdown,
+        "logread".to_string(),
+        vec!["-f".to_string()],
+    )
+}
+
+fn spawn_logread_watcher_with_cmd(
+    dispatcher: Arc<ZoraDispatcher>,
+    mut shutdown: watch::Receiver<bool>,
+    program: String,
+    args: Vec<String>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let alive_flag = Arc::clone(&dispatcher.logread_alive);
+        alive_flag.store(false, Ordering::Release);
+        let _exit_guard = AtomicFlagReset(Arc::clone(&alive_flag));
+
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+
+            let mut child = match TokioCommand::new(&program)
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    alive_flag.store(false, Ordering::Release);
+                    debug!(program = %program, error = %err, "logread watcher spawn failed; retrying in 3s");
+                    tokio::select! {
+                        biased;
+                        res = shutdown.changed() => {
+                            if res.is_err() || *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(LOGREAD_RESPAWN_BACKOFF_SECS)) => {}
+                    }
+                    continue;
+                }
+            };
+
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.start_kill();
+                let _ = timeout(Duration::from_millis(50), child.wait()).await;
+                alive_flag.store(false, Ordering::Release);
+                continue;
+            };
+
+            alive_flag.store(true, Ordering::Release);
+            let mut lines = TokioBufReader::new(stdout).lines();
+            let mut stopping = false;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            stopping = true;
+                            break;
+                        }
+                    }
+                    line_res = lines.next_line() => {
+                        match line_res {
+                            Ok(Some(line)) => {
+                                if let Some(ev) = parse_logread_line(&line) {
+                                    let _ = dispatcher.handle_logread_event(&ev).await;
+                                }
+                            }
+                            Ok(None) => {
+                                break;
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "logread stdout read error");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            alive_flag.store(false, Ordering::Release);
+            let _ = child.start_kill();
+            let _ = timeout(Duration::from_millis(50), child.wait()).await;
+
+            if stopping || *shutdown.borrow() {
+                break;
+            }
+
+            tokio::select! {
+                biased;
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(LOGREAD_RESPAWN_BACKOFF_SECS)) => {}
+            }
+        }
+
+        debug!("logread watcher stopped cleanly");
+    })
+}
+
 /// Spawn the in-process Tokio background scheduler loop for `zorad`.
 ///
 /// - When `dispatcher.cfg.read_only` is `true` (`--read-only` shadow mode), stays 100% passive
 ///   and never writes timer artifacts, WAL files, or competes with v3 `zora-watch`, exiting
 ///   immediately on `shutdown` with zero filesystem writes.
-/// - When writable, runs 2s (`honkpoll`), 10s (`qosrefresh`), 15s (`wanpulsesample` + presence),
-///   and 55s (`tick`) cadences on Tokio timers, stopping cleanly in < 5ms on `shutdown` and
-///   running the final zero-loss WAL + dirty state checkpoint.
+/// - When writable, runs boot-time `sync` + `schedeval`, a supervised `logread -f` brute-force
+///   watcher, 2s (`honkpoll`), 10s (`qosrefresh`), 15s (`wanpulsesample` + presence),
+///   55s (`tick` + scheduled `zora-autodirect run`), and startup+6h (`wallpaperrefresh`),
+///   stopping cleanly in < 100ms on `shutdown` and running the final zero-loss WAL + dirty state
+///   checkpoint.
 pub fn spawn_background_schedulers(
     dispatcher: Arc<ZoraDispatcher>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if dispatcher.cfg.read_only {
+            dispatcher.scheduler_running.store(false, Ordering::Release);
+            dispatcher.logread_alive.store(false, Ordering::Release);
             info!("background schedulers passive in --read-only shadow mode");
             if !*shutdown.borrow() {
                 loop {
@@ -2294,17 +2741,53 @@ pub fn spawn_background_schedulers(
             return;
         }
 
-        info!("starting in-process Tokio background schedulers (2s/10s/15s/55s)");
+        info!("starting in-process Tokio background schedulers (2s/10s/15s/55s/6h + logread)");
+        dispatcher.scheduler_running.store(true, Ordering::Release);
+        let _sched_guard = AtomicFlagReset(Arc::clone(&dispatcher.scheduler_running));
 
+        let (boot_handle, logread_handle) = if !*shutdown.borrow() {
+            // One-shot boot-time sync + schedeval (never blocks startup or shutdown)
+            let boot_disp = Arc::clone(&dispatcher);
+            let boot_sd = shutdown.clone();
+            let boot_h = tokio::spawn(async move {
+                if *boot_sd.borrow() {
+                    return;
+                }
+                let sync_res = boot_disp.rpc_sync().await;
+                if sync_res.get("success").and_then(Value::as_bool) != Some(true) {
+                    warn!(result = %sync_res, "boot-time sync failed");
+                }
+                if *boot_sd.borrow() {
+                    return;
+                }
+                let sched_res = boot_disp.rpc_schedeval().await;
+                if sched_res.get("success").and_then(Value::as_bool) != Some(true) {
+                    warn!(result = %sched_res, "boot-time schedeval failed");
+                }
+            });
+
+            // Supervised in-process `logread -f` brute-force watcher
+            let lr_h = spawn_logread_watcher(Arc::clone(&dispatcher), shutdown.clone());
+            (Some(boot_h), Some(lr_h))
+        } else {
+            (None, None)
+        };
+
+        let wp_inflight = Arc::new(AtomicBool::new(false));
         let now_t = TokioInstant::now();
         let mut iv_2s = interval_at(now_t + Duration::from_secs(2), Duration::from_secs(2));
         let mut iv_10s = interval_at(now_t + Duration::from_secs(10), Duration::from_secs(10));
         let mut iv_15s = interval_at(now_t + Duration::from_secs(15), Duration::from_secs(15));
         let mut iv_55s = interval_at(now_t + Duration::from_secs(55), Duration::from_secs(55));
+        let mut iv_wp = interval_at(
+            now_t + Duration::from_secs(15),
+            Duration::from_secs(WALLPAPER_REFRESH_SECS),
+        );
         iv_2s.set_missed_tick_behavior(MissedTickBehavior::Skip);
         iv_10s.set_missed_tick_behavior(MissedTickBehavior::Skip);
         iv_15s.set_missed_tick_behavior(MissedTickBehavior::Skip);
         iv_55s.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        iv_wp.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         if !*shutdown.borrow() {
             loop {
@@ -2327,10 +2810,42 @@ pub fn spawn_background_schedulers(
                     }
                     _ = iv_55s.tick() => {
                         let _ = dispatcher.rpc_tick().await;
+                        dispatcher.sched_maybe_run_autodirect(now_unix_secs());
+                    }
+                    _ = iv_wp.tick() => {
+                        if wp_inflight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let d = Arc::clone(&dispatcher);
+                            let inflight = Arc::clone(&wp_inflight);
+                            tokio::spawn(async move {
+                                let _guard = AtomicFlagReset(inflight);
+                                let res = d.rpc_wallpaperrefresh(&json!({})).await;
+                                if res.get("success").and_then(Value::as_bool) != Some(true) {
+                                    warn!(result = %res, "scheduled wallpaperrefresh failed");
+                                }
+                            });
+                        }
                     }
                 }
             }
         }
+
+        dispatcher.scheduler_running.store(false, Ordering::Release);
+        if let Some(h) = boot_handle {
+            h.abort();
+        }
+        if let Some(mut h) = logread_handle {
+            tokio::select! {
+                _ = &mut h => {}
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                    h.abort();
+                    warn!("logread watcher aborted after 80ms during shutdown");
+                }
+            }
+        }
+        dispatcher.logread_alive.store(false, Ordering::Release);
 
         // Final zero-loss WAL + dirty flash state checkpoint on graceful shutdown.
         let flushed = dispatcher.flush_wal_sync("shutdown");
@@ -2344,7 +2859,7 @@ mod tests {
     use super::*;
     use crate::rpc::ZoraConfig;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     use zora_ebpf::{EbpfConfig, EbpfRuntime};
     use zora_geoip::{GeoIpConfig, GeoIpManager};
 
@@ -2818,5 +3333,294 @@ mod tests {
             "user": "root"
         }));
         assert_eq!(o2["auto_banned"], json!(true));
+    }
+
+    #[test]
+    fn test_parse_logread_line_luci_dropbear_openssh_and_benign() {
+        // 1. LuCI failed login (IPv4 & IPv4-mapped IPv6)
+        let luci_fail = parse_logread_line(
+            "daemon.err uhttpd[1234]: [info] luci: failed login on / for root from 203.0.113.10",
+        )
+        .expect("LuCI failed login must parse");
+        assert_eq!(luci_fail.kind, "web_auth");
+        assert_eq!(luci_fail.result, "failure");
+        assert_eq!(luci_fail.ip, "203.0.113.10");
+        assert_eq!(luci_fail.user, "root");
+        assert_eq!(luci_fail.detail, "bad credentials");
+
+        let luci_v4mapped = parse_logread_line(
+            "daemon.err uhttpd[1234]: [info] luci: failed login on / for admin from ::ffff:203.0.113.15",
+        )
+        .expect("LuCI IPv4-mapped IPv6 failed login must parse");
+        assert_eq!(luci_v4mapped.ip, "203.0.113.15");
+        assert_eq!(luci_v4mapped.user, "admin");
+
+        // 2. LuCI accepted login
+        let luci_ok = parse_logread_line(
+            "daemon.info uhttpd[1234]: [info] luci: accepted login on / for root from 192.168.1.50",
+        )
+        .expect("LuCI accepted login must parse");
+        assert_eq!(luci_ok.kind, "web");
+        assert_eq!(luci_ok.result, "success");
+        assert_eq!(luci_ok.ip, "192.168.1.50");
+        assert_eq!(luci_ok.user, "root");
+
+        // 3. Dropbear bad password attempt (bare ip:port and angle-bracket <ip:port>)
+        let db_bad = parse_logread_line(
+            "authpriv.warn dropbear[42]: Bad password attempt for 'root' from 203.0.113.20:54321",
+        )
+        .expect("Dropbear bad password must parse");
+        assert_eq!(db_bad.kind, "ssh_password");
+        assert_eq!(db_bad.result, "failure");
+        assert_eq!(db_bad.ip, "203.0.113.20");
+        assert_eq!(db_bad.user, "root");
+        assert_eq!(db_bad.detail, "wrong password");
+
+        let db_max = parse_logread_line(
+            "authpriv.info dropbear[42]: Max auth tries reached - user 'admin' from <203.0.113.21:44444>",
+        )
+        .expect("Dropbear max auth tries must parse");
+        assert_eq!(db_max.kind, "ssh_password");
+        assert_eq!(db_max.ip, "203.0.113.21");
+        assert_eq!(db_max.detail, "too many attempts");
+
+        // 4. Dropbear nonexistent user (with user, without user, IPv6 in <[...]:port> & <v6:port>)
+        let db_nouser_named = parse_logread_line(
+            "authpriv.warn dropbear[42]: Login attempt for nonexistent user 'test' from 203.0.113.22:33333",
+        )
+        .expect("Dropbear nonexistent user with name must parse");
+        assert_eq!(db_nouser_named.kind, "ssh_user");
+        assert_eq!(db_nouser_named.result, "failure");
+        assert_eq!(db_nouser_named.ip, "203.0.113.22");
+        assert_eq!(db_nouser_named.user, "test");
+        assert_eq!(db_nouser_named.detail, "unknown user");
+
+        let db_nouser_v6 = parse_logread_line(
+            "authpriv.warn dropbear[42]: Login attempt for nonexistent user from <[2001:db8::9]:44321>",
+        )
+        .expect("Dropbear nonexistent user IPv6 must parse");
+        assert_eq!(db_nouser_v6.kind, "ssh_user");
+        assert_eq!(db_nouser_v6.ip, "2001:db8::9");
+        assert_eq!(db_nouser_v6.user, "(unknown)");
+
+        let db_v6_unbracketed = parse_logread_line(
+            "authpriv.warn dropbear[42]: Bad password attempt for 'root' from <2001:db8::7:443>",
+        )
+        .expect("Dropbear unbracketed IPv6:port in angle brackets must parse");
+        assert_eq!(db_v6_unbracketed.ip, "2001:db8::7");
+
+        // 5. Dropbear auth succeeded & disconnect
+        let db_pubkey = parse_logread_line(
+            "authpriv.notice dropbear[42]: Pubkey auth succeeded for 'root' with ssh-ed25519 key from 192.168.1.9:51234",
+        )
+        .expect("Dropbear pubkey auth must parse");
+        assert_eq!(db_pubkey.kind, "ssh");
+        assert_eq!(db_pubkey.result, "success");
+        assert_eq!(db_pubkey.detail, "auth=pubkey");
+        assert_eq!(db_pubkey.user, "root");
+
+        let db_exit = parse_logread_line(
+            "authpriv.info dropbear[42]: Exit (root) from <192.168.1.9:51234>: Disconnect received",
+        )
+        .expect("Dropbear Exit must parse");
+        assert_eq!(db_exit.kind, "ssh");
+        assert_eq!(db_exit.result, "disconnect");
+        assert_eq!(db_exit.user, "root");
+        assert_eq!(db_exit.ip, "192.168.1.9");
+
+        // 6. OpenSSH failed password (valid user, invalid user, bare IPv6)
+        let ossh_fail = parse_logread_line(
+            "auth.info sshd[900]: Failed password for root from 203.0.113.30 port 51234 ssh2",
+        )
+        .expect("OpenSSH failed password must parse");
+        assert_eq!(ossh_fail.kind, "ssh_password");
+        assert_eq!(ossh_fail.result, "failure");
+        assert_eq!(ossh_fail.ip, "203.0.113.30");
+        assert_eq!(ossh_fail.user, "root");
+        assert_eq!(ossh_fail.detail, "wrong password");
+
+        let ossh_invalid = parse_logread_line(
+            "auth.info sshd[900]: Failed password for invalid user guest from 2001:db8::1:2 port 51234 ssh2",
+        )
+        .expect("OpenSSH failed password for invalid user must parse");
+        assert_eq!(ossh_invalid.kind, "ssh_user");
+        assert_eq!(ossh_invalid.result, "failure");
+        assert_eq!(ossh_invalid.ip, "2001:db8::1:2");
+        assert_eq!(ossh_invalid.user, "guest");
+        assert_eq!(ossh_invalid.detail, "unknown user");
+
+        let ossh_ok = parse_logread_line(
+            "auth.info sshd[900]: Accepted publickey for root from 192.168.1.40 port 55555 ssh2",
+        )
+        .expect("OpenSSH accepted publickey must parse");
+        assert_eq!(ossh_ok.kind, "ssh");
+        assert_eq!(ossh_ok.result, "success");
+        assert_eq!(ossh_ok.detail, "auth=pubkey");
+        assert_eq!(ossh_ok.ip, "192.168.1.40");
+
+        // 7. Benign / normal log lines MUST be ignored (return None)
+        for benign in [
+            "",
+            "daemon.info dnsmasq[100]: query[A] example.com from 192.168.1.50",
+            "kern.info kernel: [123.45] br-lan: port 1(eth0) entered forwarding state",
+            "daemon.notice netifd: Interface 'wan' is now up",
+            "authpriv.info dropbear[42]: Child connection from 203.0.113.99:12345",
+        ] {
+            assert!(
+                parse_logread_line(benign).is_none(),
+                "benign line must be ignored: '{benign}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_logread_watcher_lifecycle_bruteforce_and_fast_shutdown() {
+        let dir = TestDir::new("logread-watch");
+        write_json_atomic(
+            &dir.state().join("auto.json"),
+            &json!({
+                "enabled": true,
+                "threshold": 2,
+                "window": 600,
+                "ttl": 3600,
+                "ssh_password": true,
+                "ssh_user": true,
+                "web_auth": true
+            }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &dir.state().join("trusted_proxies.json"),
+            &json!({ "198.51.100.10": { "note": "lucky reverse proxy" } }),
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(&dir, false).await;
+        let (tx, rx) = watch::channel(false);
+
+        // Mock `logread -f` emits trusted-proxy failures, private-LAN failures, and public
+        // attacker failures, then stays alive until killed on shutdown.
+        let mock_cmd = r#"
+printf '%s\n' "daemon.err uhttpd[1]: luci: failed login on / for root from 198.51.100.10"
+printf '%s\n' "daemon.err uhttpd[1]: luci: failed login on / for root from 198.51.100.10"
+printf '%s\n' "daemon.err uhttpd[1]: luci: failed login on / for root from 198.51.100.10"
+printf '%s\n' "authpriv.warn dropbear[2]: Bad password attempt for 'root' from 192.168.1.50:40001"
+printf '%s\n' "authpriv.warn dropbear[2]: Bad password attempt for 'root' from 192.168.1.50:40002"
+printf '%s\n' "authpriv.warn dropbear[2]: Bad password attempt for 'root' from 192.168.1.50:40003"
+printf '%s\n' "auth.info sshd[3]: Failed password for root from 203.0.113.88 port 50001 ssh2"
+printf '%s\n' "auth.info sshd[3]: Failed password for root from 203.0.113.88 port 50002 ssh2"
+exec sleep 60
+"#;
+
+        let handle = spawn_logread_watcher_with_cmd(
+            Arc::clone(&disp),
+            rx,
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), mock_cmd.to_string()],
+        );
+
+        // Wait until the attacker IP is processed and auto-banned while child stays alive.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let blocked = read_json_object_fresh(&dir.state().join("blocked_ips.json"));
+            if blocked.contains_key("203.0.113.88") && disp.logread_alive() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for mock logread watcher to ban attacker"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        assert!(disp.logread_alive(), "logread_alive must be true while child runs");
+        let blocked = read_json_object_fresh(&dir.state().join("blocked_ips.json"));
+        assert!(blocked.contains_key("203.0.113.88"), "public attacker must be auto-banned");
+        assert!(
+            !blocked.contains_key("198.51.100.10"),
+            "trusted proxy must NEVER be auto-banned"
+        );
+        assert!(
+            !blocked.contains_key("192.168.1.50"),
+            "private LAN client must NEVER be auto-banned by logread watcher"
+        );
+
+        // Clean shutdown must terminate the sleeping child in < 100ms and clear logread_alive.
+        let t0 = Instant::now();
+        let _ = tx.send(true);
+        timeout(Duration::from_millis(200), handle)
+            .await
+            .expect("logread watcher must exit promptly on shutdown")
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "logread watcher shutdown took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(!disp.logread_alive(), "logread_alive must be false after shutdown");
+    }
+
+    #[tokio::test]
+    async fn test_sched_maybe_run_autodirect_schedule_and_inflight_guard() {
+        let dir = TestDir::new("autodirect-sched");
+        let disp = build_test_dispatcher(&dir, false).await;
+
+        let mock_bin = dir.root.join("mock-zora-autodirect");
+        let marker = dir.root.join("autodirect-runs.txt");
+        let script = format!(
+            "#!/bin/sh\necho \"$1\" >> '{}'\nexit 0\n",
+            marker.display()
+        );
+        write_text_atomic(&mock_bin, &script, 0o755).unwrap();
+
+        let now = now_unix_secs();
+        let (_, _, _, cur_hr, _) = local_tm(now as i64);
+        let other_hr = (cur_hr + 1) % 24;
+
+        // 1. Disabled config -> does not spawn
+        write_json_atomic(
+            &dir.state().join("autodirect.json"),
+            &json!({ "enabled": false, "run_hour": cur_hr }),
+            0o644,
+        )
+        .unwrap();
+        assert!(!disp.sched_maybe_run_autodirect_with_bin(now, &mock_bin));
+
+        // 2. Wrong hour -> does not spawn
+        write_json_atomic(
+            &dir.state().join("autodirect.json"),
+            &json!({ "enabled": true, "run_hour": other_hr }),
+            0o644,
+        )
+        .unwrap();
+        assert!(!disp.sched_maybe_run_autodirect_with_bin(now, &mock_bin));
+
+        // 3. Matching hour -> spawns once, records lastday, and passes "run"
+        write_json_atomic(
+            &dir.state().join("autodirect.json"),
+            &json!({ "enabled": true, "run_hour": cur_hr }),
+            0o644,
+        )
+        .unwrap();
+        assert!(disp.sched_maybe_run_autodirect_with_bin(now, &mock_bin));
+
+        // 4. Already ran today -> does not re-spawn
+        assert!(!disp.sched_maybe_run_autodirect_with_bin(now, &mock_bin));
+
+        // Wait for async child task to complete and clear autodirect_inflight
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() || disp.autodirect_inflight.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "mock autodirect did not finish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "run");
+
+        // 5. In-flight guard prevents overlapping spawns even if lastday is cleared
+        let _ = fs::remove_file(dir.tmp().join("zora-autodirect-lastday"));
+        disp.autodirect_inflight.store(true, Ordering::Release);
+        assert!(!disp.sched_maybe_run_autodirect_with_bin(now, &mock_bin));
+        disp.autodirect_inflight.store(false, Ordering::Release);
     }
 }

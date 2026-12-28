@@ -5,11 +5,13 @@
 //! `/tmp/zora-*`, `nftables`, `uci`, `dnsmasq`, or `honk`.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::net::Ipv6Addr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -112,6 +114,10 @@ pub struct ZoraDispatcher {
     pub(crate) flow_rates: FlowRateTracker,
     pub(crate) stun_cache: Mutex<Option<(Instant, Value)>>,
     pub(crate) update_cache: Mutex<Option<(Instant, Value)>>,
+    pub(crate) cpu_prev: Mutex<Option<(u64, u64, f64)>>,
+    pub(crate) scheduler_running: Arc<AtomicBool>,
+    pub(crate) logread_alive: Arc<AtomicBool>,
+    pub(crate) autodirect_inflight: Arc<AtomicBool>,
 }
 
 impl ZoraDispatcher {
@@ -155,11 +161,25 @@ impl ZoraDispatcher {
             flow_rates: FlowRateTracker::default(),
             stun_cache: Mutex::new(None),
             update_cache: Mutex::new(None),
+            cpu_prev: Mutex::new(None),
+            scheduler_running: Arc::new(AtomicBool::new(false)),
+            logread_alive: Arc::new(AtomicBool::new(false)),
+            autodirect_inflight: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn with_defaults(geoip: Arc<GeoIpManager>, ebpf: Arc<EbpfRuntime>) -> Self {
         Self::new(ZoraConfig::default(), geoip, ebpf)
+    }
+
+    /// Returns `true` while the in-process writable Tokio background scheduler loop is active.
+    pub fn scheduler_running(&self) -> bool {
+        self.scheduler_running.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` while the in-process `logread -f` brute-force watcher child is alive.
+    pub fn logread_alive(&self) -> bool {
+        self.logread_alive.load(Ordering::Acquire)
     }
 
     /// Synchronously flush dirty kernel eBPF IP counters and DNS samples to the Delta WAL.
@@ -716,8 +736,18 @@ impl ZoraDispatcher {
         let load = read_loadavg();
         let uptime_s = read_uptime_secs();
         let gws = read_gateway_static();
+        let cpu_pct = self.compute_cpu_pct(now, &load.load1, gws.cpu_cores);
         let temp_c = read_temp_c();
-        let storage = statvfs_storage("/overlay").or_else(|| statvfs_storage("/"));
+        let storage_raw = statvfs_storage("/overlay").or_else(|| statvfs_storage("/"));
+        let storage = storage_raw.as_ref().map(|st| {
+            json!({
+                "total_kb": st.total_kb,
+                "used_kb": st.used_kb,
+                "avail_kb": st.avail_kb,
+                "pct": st.pct,
+                "mount": &st.mount,
+            })
+        });
 
         let lan_info = self.read_lan_info();
         let lan_dev = lan_info.primary_dev.clone();
@@ -776,24 +806,30 @@ impl ZoraDispatcher {
                     .unwrap_or_default()
             });
 
-        let (wan_isp, wan_loc, wan_geo) = if !wan_ip.is_empty() {
-            if let Some(f) = self.geoip.fields(&wan_ip) {
-                let loc = if !f.province.is_empty() && !f.city.is_empty() && f.province != f.city {
-                    format!("{}/{}", f.province, f.city)
-                } else if !f.city.is_empty() {
-                    f.city.clone()
-                } else if !f.province.is_empty() {
-                    f.province.clone()
+        let (wan_isp, wan_loc, wan_geo) =
+            if !wan_ip.is_empty() && !is_private_or_special_ip(&wan_ip) {
+                if let Some(f) = self.geoip.fields(&wan_ip) {
+                    let loc = if f.city.is_empty()
+                        && f.province.is_empty()
+                        && f.isp.is_empty()
+                        && f.cc.is_empty()
+                    {
+                        Value::Null
+                    } else {
+                        json!({
+                            "city": &f.city,
+                            "province": &f.province,
+                            "isp": &f.isp,
+                            "cc": &f.cc,
+                        })
+                    };
+                    (f.isp, loc, self.geoip.short(&wan_ip))
                 } else {
-                    f.cc.clone()
-                };
-                (f.isp.clone(), loc, self.geoip.short(&wan_ip))
+                    (String::new(), Value::Null, String::new())
+                }
             } else {
-                (String::new(), String::new(), String::new())
-            }
-        } else {
-            (String::new(), String::new(), String::new())
-        };
+                (String::new(), Value::Null, String::new())
+            };
 
         let latest = wp.as_ref().and_then(|d| d.get("latest")).cloned();
         let wan_latency_ms = latest.as_ref().and_then(|l| {
@@ -852,12 +888,23 @@ impl ZoraDispatcher {
         };
 
         let ifb_dev = format!("ifb-{wan_dev}");
-        let qos_ok = net_devs.iter().any(|d| d == &ifb_dev || d.starts_with("ifb-"))
-            || self
-                .cache
-                .load(&self.tmp_path("zora-caps-cache.json"))
-                .and_then(|c| c.get("qosmate").and_then(|v| v.as_bool()))
-                .unwrap_or(false);
+        let (wan_has_hfsc, qos_up, qos_down) = if !wan_dev.is_empty() {
+            let has_ifb = net_devs.iter().any(|d| d == &ifb_dev);
+            let ((hfsc, up), down) = tokio::join!(
+                parse_tc_dir(&wan_dev, "up"),
+                async {
+                    if has_ifb {
+                        parse_tc_dir(&ifb_dev, "down").await.1
+                    } else {
+                        Vec::new()
+                    }
+                }
+            );
+            (hfsc, up, down)
+        } else {
+            (false, Vec::new(), Vec::new())
+        };
+        let qos_ok = !qos_up.is_empty() || !qos_down.is_empty() || wan_has_hfsc;
         let qos_installed = qos_ok
             || Path::new("/etc/init.d/qosmate").exists()
             || Path::new("/etc/config/qosmate").exists();
@@ -921,10 +968,14 @@ impl ZoraDispatcher {
             dnsmasq_pid.map(|p| p.to_string()).unwrap_or_else(|| "stopped".to_string()),
         );
 
+        let primary_sched = !self.cfg.read_only && self.scheduler_running();
         let watch_pid = read_u64_file(&self.cfg.watch_pid_file).and_then(|p| u32::try_from(p).ok());
-        let watch_up = watch_pid.map(pid_alive).unwrap_or(false)
+        let watch_up = primary_sched
+            || watch_pid.map(pid_alive).unwrap_or(false)
             || proc_find_pid_by_cmdline(&procs, "zora-watch").is_some();
-        let watch_detail = if let Some(p) = watch_pid.filter(|&p| pid_alive(p)) {
+        let watch_detail = if primary_sched {
+            format!("zorad (pid {})", std::process::id())
+        } else if let Some(p) = watch_pid.filter(|&p| pid_alive(p)) {
             p.to_string()
         } else if let Some(p) = proc_find_pid_by_cmdline(&procs, "zora-watch") {
             p.to_string()
@@ -980,6 +1031,7 @@ impl ZoraDispatcher {
             "cpu_cores": gws.cpu_cores,
             "openwrt_ver": gws.openwrt_ver,
             "kernel": gws.kernel,
+            "cpu_pct": cpu_pct,
             "temp_c": temp_c,
             "uptime_s": uptime_s,
             "storage": &storage,
@@ -1025,6 +1077,7 @@ impl ZoraDispatcher {
                 "load5": load.load5,
                 "load15": load.load15,
                 "uptime_s": uptime_s,
+                "cpu_pct": cpu_pct,
                 "cpu_cores": gws.cpu_cores,
                 "temp_c": temp_c,
                 "oom_count": 0,
@@ -1042,8 +1095,8 @@ impl ZoraDispatcher {
             ],
             "qos": {
                 "active": qos_ok,
-                "up": [],
-                "down": [],
+                "up": qos_up,
+                "down": qos_down,
             }
         })
     }
@@ -1174,7 +1227,7 @@ impl ZoraDispatcher {
                 let (du, dd, pu, pd) = (b.du, b.dd, b.pu, b.pd);
                 daily_rows.push(json!({
                     "day": k,
-                    "direct_up": du, "direct_dn": dd, "proxy_up": pu, "proxy_dn": pd,
+                    "du": du, "dd": dd, "pu": pu, "pd": pd,
                     "direct": du + dd, "proxy": pu + pd, "up": du + pu, "dn": dd + pd,
                     "total": du + dd + pu + pd,
                     "wan_rx": b.wrx,
@@ -1661,9 +1714,12 @@ impl ZoraDispatcher {
         self.flow_rates.update_batch(&mut filtered);
 
         filtered.sort_by(|a, b| {
-            let ra = a.up_bps + a.dn_bps;
-            let rb = b.up_bps + b.dn_bps;
-            rb.cmp(&ra).then_with(|| (b.up + b.dn).cmp(&(a.up + a.dn)))
+            let ra = a.up_bps.saturating_add(a.dn_bps);
+            let rb = b.up_bps.saturating_add(b.dn_bps);
+            rb.cmp(&ra).then_with(|| {
+                b.up.saturating_add(b.dn)
+                    .cmp(&a.up.saturating_add(a.dn))
+            })
         });
 
         let matched = filtered.len();
@@ -1818,18 +1874,39 @@ impl ZoraDispatcher {
         });
 
         let ir = self.build_ingressradar();
-        let pl = self.build_proxyledger(caps);
+        let pl = self.build_proxyledger_with_live(
+            engine_info,
+            caps,
+            "total",
+            false,
+            &health_map,
+            &group_now,
+        );
 
         let mut pl_node_map: HashMap<String, &Value> = HashMap::new();
         if let Some(arr) = pl.get("nodes").and_then(|v| v.as_array()) {
             for n in arr {
                 if let Some(name) = n.get("name").and_then(|v| v.as_str()) {
-                    pl_node_map.insert(name.to_string(), n);
+                    if !name.is_empty() {
+                        pl_node_map.insert(name.to_string(), n);
+                    }
                 }
             }
         }
 
         let mut node_groups: HashMap<String, HashSet<String>> = HashMap::new();
+        if let Some(arr) = pl.get("hosts").and_then(|v| v.as_array()) {
+            for h in arr {
+                let n = h.get("node").and_then(|v| v.as_str()).unwrap_or("");
+                let g = h.get("group").and_then(|v| v.as_str()).unwrap_or("");
+                if !n.is_empty() && !g.is_empty() {
+                    node_groups
+                        .entry(n.to_string())
+                        .or_default()
+                        .insert(g.to_string());
+                }
+            }
+        }
         let mut live_node: HashMap<String, (usize, u64, HashMap<String, u64>)> = HashMap::new();
         let mut direct_reg_map: HashMap<String, (usize, HashMap<String, u64>)> = HashMap::new();
         let (mut active_proxy_flows, mut active_direct_flows) = (0usize, 0usize);
@@ -1897,18 +1974,26 @@ impl ZoraDispatcher {
             }
         }
 
+        let is_honk_engine = engine_info.engine == "honk";
         let mut egress_nodes: Vec<Value> = Vec::new();
         let mut total_proxy_bytes = 0u64;
         for name in cand_names {
             let lv = live_node.get(&name);
             let pn = pl_node_map.get(&name).copied();
             let hm = health_map.get(&name);
+            let has_health = hm
+                .map(|h| {
+                    h.latency_ms.is_some()
+                        || h.state.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+                })
+                .unwrap_or(false);
+            let include = lv.is_some() || pn.is_some() || has_health || (hm.is_some() && is_honk_engine);
             let tot_b = pn.and_then(|v| v.get("bytes")).and_then(|v| v.as_u64()).unwrap_or(0);
             let act_f = lv.map(|x| x.0).unwrap_or(0);
-            if is_info_pseudo_node(&name) && tot_b == 0 && act_f == 0 {
+            if !include || (is_info_pseudo_node(&name) && tot_b == 0 && act_f == 0) {
                 continue;
             }
-            total_proxy_bytes += tot_b;
+            total_proxy_bytes = total_proxy_bytes.saturating_add(tot_b);
 
             let mut grps: Vec<String> = node_groups
                 .get(&name)
@@ -1920,8 +2005,10 @@ impl ZoraDispatcher {
             if let Some(arr) = pn.and_then(|v| v.get("top_hosts")).and_then(|v| v.as_array()) {
                 for th in arr {
                     if let Some(h) = th.get("host").and_then(|v| v.as_str()) {
-                        *merged_hosts.entry(h.to_string()).or_insert(0) +=
-                            val_u64(th.get("bytes"));
+                        if !h.is_empty() {
+                            *merged_hosts.entry(h.to_string()).or_insert(0) +=
+                                val_u64(th.get("bytes"));
+                        }
                     }
                 }
             }
@@ -1940,11 +2027,18 @@ impl ZoraDispatcher {
                 "active_flows": act_f,
                 "live_bytes": lv.map(|x| x.1).unwrap_or(0),
                 "total_bytes": tot_b,
-                "effective_bytes": pn.and_then(|v| v.get("effective_bytes")).and_then(|v| v.as_u64()).unwrap_or(tot_b),
+                "effective_bytes": pn.and_then(|v| v.get("effective_bytes")).and_then(|v| v.as_u64()).unwrap_or(0),
                 "mult": pn.and_then(|v| v.get("mult")).and_then(|v| v.as_f64()).unwrap_or(1.0),
                 "groups": grps,
                 "top_hosts": top_hosts_json(&merged_hosts, 5),
             }));
+        }
+        if total_proxy_bytes == 0 {
+            if let Some(groups) = pl.get("groups").and_then(|v| v.as_array()) {
+                for g in groups {
+                    total_proxy_bytes = total_proxy_bytes.saturating_add(val_u64(g.get("bytes")));
+                }
+            }
         }
 
         egress_nodes.sort_by(|a, b| {
@@ -2003,6 +2097,11 @@ impl ZoraDispatcher {
             val_u64(b.get("active_flows"))
                 .cmp(&val_u64(a.get("active_flows")))
                 .then_with(|| val_u64(b.get("total_bytes")).cmp(&val_u64(a.get("total_bytes"))))
+                .then_with(|| {
+                    a.get("cc")
+                        .and_then(|v| v.as_str())
+                        .cmp(&b.get("cc").and_then(|v| v.as_str()))
+                })
         });
 
         let mut direct_regions: Vec<Value> = direct_reg_map
@@ -2016,7 +2115,13 @@ impl ZoraDispatcher {
             })
             .collect();
         direct_regions.sort_by(|a, b| {
-            val_u64(b.get("active_flows")).cmp(&val_u64(a.get("active_flows")))
+            val_u64(b.get("active_flows"))
+                .cmp(&val_u64(a.get("active_flows")))
+                .then_with(|| {
+                    a.get("cc")
+                        .and_then(|v| v.as_str())
+                        .cmp(&b.get("cc").and_then(|v| v.as_str()))
+                })
         });
 
         let ingresses = tunnels_raw
@@ -2091,7 +2196,9 @@ impl ZoraDispatcher {
                         "device_timeline" | "devicetimeline" => Some(self.rpc_devicetimeline()),
                         "wan_pulse" => Some(self.build_wanpulse(&caps)),
                         "dns_radar" => Some(self.build_dnsradar(&caps)),
-                        "proxy_ledger" => Some(self.build_proxyledger(&caps)),
+                        "proxy_ledger" => {
+                            Some(Box::pin(self.build_proxyledger_live(&engine_info, &caps)).await)
+                        }
                         "ingress_radar" => Some(self.build_ingressradar()),
                         "autodirect" => Some(self.build_autodirectview(&caps)),
                         "groups_curfew" => Some(self.build_groups_curfew()),
@@ -2388,29 +2495,42 @@ impl ZoraDispatcher {
         let ip_auto = ips_summary.auto_total;
 
         let (mut ok_today, mut fail_today, mut fail_24h) = (0usize, 0usize, 0usize);
-        let mut all_logins: Vec<Value> = Vec::new();
-        if let Some(raw) = read_string_bounded(&self.state_path("login.log"), 512 * 1024) {
-            for line in raw.lines() {
-                let mut parts = line.split('|');
-                let Some(ts) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
-                    continue;
-                };
-                let kind = parts.next().unwrap_or("");
-                let result = parts.next().unwrap_or("");
-                all_logins.push(json!({ "ts": ts, "kind": kind, "result": result }));
-                if ts >= day_start {
-                    if result == "success" {
-                        ok_today += 1;
-                    } else if result == "failure" {
-                        fail_today += 1;
+        let mut recent_ring: VecDeque<Value> = VecDeque::with_capacity(6);
+        if let Ok(file) = fs::File::open(self.state_path("login.log")) {
+            let mut reader = BufReader::with_capacity(16 * 1024, file);
+            let mut buf = Vec::with_capacity(256);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        let mut parts = trimmed.split('|');
+                        let Some(ts) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                            continue;
+                        };
+                        let kind = parts.next().unwrap_or("");
+                        let result = parts.next().unwrap_or("");
+                        if recent_ring.len() == 6 {
+                            recent_ring.pop_front();
+                        }
+                        recent_ring.push_back(json!({ "ts": ts, "kind": kind, "result": result }));
+                        if ts >= day_start {
+                            if result == "success" {
+                                ok_today += 1;
+                            } else if result == "failure" {
+                                fail_today += 1;
+                            }
+                        }
+                        if result == "failure" && ts >= now.saturating_sub(86400) {
+                            fail_24h += 1;
+                        }
                     }
-                }
-                if result == "failure" && ts >= now.saturating_sub(86400) {
-                    fail_24h += 1;
                 }
             }
         }
-        let recent: Vec<Value> = all_logins.into_iter().rev().take(6).collect();
+        let recent: Vec<Value> = recent_ring.into_iter().rev().collect();
 
         let (sc, engine_info) = tokio::join!(self.rpc_selfcheck(), self.honk.detect_engine());
         let failing: Vec<Value> = sc
@@ -2443,7 +2563,7 @@ impl ZoraDispatcher {
             .and_then(|v| v.as_array())
             .map(|a| {
                 a.iter()
-                    .filter(|r| r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+                    .filter(|r| sched_is_active_now(r, now as i64))
                     .count()
             })
             .unwrap_or(0);
@@ -2553,33 +2673,27 @@ impl ZoraDispatcher {
             checks.push(obj);
         };
 
+        let primary_sched = !self.cfg.read_only && self.scheduler_running();
         let watch_pid = read_u64_file(&self.cfg.watch_pid_file).and_then(|p| u32::try_from(p).ok());
-        let watch_alive = watch_pid.map(pid_alive).unwrap_or(false);
+        let watch_alive = primary_sched || watch_pid.map(pid_alive).unwrap_or(false);
         add(
             "watcher",
             watch_alive,
-            if let Some(p) = watch_pid.filter(|&p| pid_alive(p)) {
+            if primary_sched {
+                format!("zorad scheduler (pid {})", std::process::id())
+            } else if let Some(p) = watch_pid.filter(|&p| pid_alive(p)) {
                 format!("running (pid {p})")
             } else {
                 "not running".to_string()
             },
-            if watch_alive { "" } else { "/etc/init.d/zora-watch restart" },
+            if watch_alive {
+                ""
+            } else if self.cfg.read_only {
+                "/etc/init.d/zora-watch restart"
+            } else {
+                "/etc/init.d/zorad restart"
+            },
             None,
-        );
-
-        let timers_pid =
-            read_u64_file(&self.cfg.daemon_timers_file).and_then(|p| u32::try_from(p).ok());
-        let timers_ok = timers_pid.map(pid_alive).unwrap_or(false);
-        add(
-            "daemon_timers",
-            timers_ok,
-            if let Some(p) = timers_pid.filter(|&p| pid_alive(p)) {
-                format!("running (pid {p})")
-            } else {
-                "not running".to_string()
-            },
-            if timers_ok { "" } else { "/etc/init.d/zora-daemon restart" },
-            Some(json!({ "optional": true })),
         );
 
         let patched = read_string_bounded(&self.cfg.dispatcher_uc_path, 256 * 1024)
@@ -2610,7 +2724,7 @@ impl ZoraDispatcher {
         );
 
         let procs = scan_procs();
-        let logreads = if let Some(wpid) = watch_pid.filter(|&p| pid_alive(p)) {
+        let legacy_logreads = if let Some(wpid) = watch_pid.filter(|&p| pid_alive(p)) {
             procs
                 .iter()
                 .filter(|p| {
@@ -2622,11 +2736,17 @@ impl ZoraDispatcher {
         } else {
             0
         };
+        let inproc_logread = !self.cfg.read_only && self.logread_alive();
+        let logread_ok = inproc_logread || legacy_logreads > 0;
         add(
             "logread",
-            logreads > 0,
-            format!("{logreads} logread -f child(ren) of the watcher"),
-            if logreads > 0 {
+            logread_ok,
+            if inproc_logread {
+                format!("zorad logread -f watcher (pid {})", std::process::id())
+            } else {
+                format!("{legacy_logreads} logread -f child(ren) of the watcher")
+            },
+            if logread_ok {
                 ""
             } else {
                 "watcher is not reading the log; restart the service"
@@ -2806,26 +2926,6 @@ impl ZoraDispatcher {
             Some(json!({ "optional": true, "installed": !geo_parts.is_empty() })),
         );
 
-        let dmeta = self
-            .cache
-            .load(&self.state_path("domains.meta.json"));
-        let dmeta_cnt = dmeta
-            .as_ref()
-            .and_then(|d| d.get("count"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        add(
-            "domains_meta",
-            true,
-            if dmeta.is_some() {
-                format!("{dmeta_cnt} blocked domains")
-            } else {
-                "no domains.meta.json".to_string()
-            },
-            "",
-            Some(json!({ "optional": true, "installed": dmeta.is_some() })),
-        );
-
         // Read-only metadata check on state_dir — NEVER writes `.probe` in M1!
         let state_ok = fs::metadata(&self.cfg.state_dir)
             .map(|m| m.is_dir() && (m.permissions().mode() & 0o222) != 0)
@@ -2849,11 +2949,16 @@ impl ZoraDispatcher {
         let feat = self.load_features();
         let ts_doc = self
             .cache
-            .load(&self.tmp_path("zora-tick.json"))
+            .load(&self.tmp_path("zora-tickstate.json"))
+            .or_else(|| self.cache.load(&self.tmp_path("zora-tick.json")))
             .or_else(|| self.cache.load(&self.state_path("tickstate.json")))
             .unwrap_or_else(|| Arc::new(json!({})));
         let now = now_unix_secs();
-        let ok_at = ts_doc.get("ok_at").and_then(|v| v.as_u64());
+        let ok_at = ts_doc.get("ok_at").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().filter(|&f| f >= 0.0).map(|f| f as u64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
         let ts_err = ts_doc.get("error").and_then(|v| v.as_str()).unwrap_or("");
         if !self.feature_enabled(&feat, "appid") {
             add("appstats", true, "轻装模式（AppID 已关闭）".to_string(), "", None);
@@ -2866,12 +2971,17 @@ impl ZoraDispatcher {
                 Some(a) => format!("last successful tick {} min ago", a / 60),
                 None => "never recorded a successful tick".to_string(),
             };
+            let restart_hint = if primary_sched {
+                "/etc/init.d/zorad restart"
+            } else {
+                "/etc/init.d/zora-watch restart"
+            };
             let hint = if fresh {
                 String::new()
             } else if !ts_err.is_empty() {
-                format!("last error: {ts_err} — /etc/init.d/zora-watch restart")
+                format!("last error: {ts_err} — {restart_hint}")
             } else {
-                "/etc/init.d/zora-watch restart".to_string()
+                restart_hint.to_string()
             };
             add("appstats", fresh, detail, &hint, None);
         }
@@ -2890,6 +3000,174 @@ impl ZoraDispatcher {
             "",
             None,
         );
+
+        // dep_probes #1: proxyengine (matches v3 zora.core:4153-4162)
+        let engine_info = self.honk.detect_engine().await;
+        if engine_info.engine != "none" {
+            add(
+                "proxyengine",
+                true,
+                format!("running: {}", engine_info.engine),
+                "",
+                Some(json!({ "optional": true, "installed": true })),
+            );
+        } else {
+            let installed_proxy = if Path::new("/etc/init.d/honk").exists()
+                || Path::new("/usr/bin/honk-core").exists()
+                || Path::new("/etc/honk/config.dae").exists()
+            {
+                Some("honk")
+            } else if Path::new("/etc/init.d/openclash").exists() {
+                Some("openclash")
+            } else if Path::new("/etc/init.d/homeproxy").exists()
+                || Path::new("/etc/init.d/sing-box").exists()
+            {
+                Some("sing-box")
+            } else {
+                None
+            };
+            if let Some(inst) = installed_proxy {
+                add(
+                    "proxyengine",
+                    false,
+                    format!("{inst} 已安装但未运行"),
+                    "proxy ledger has no source; direct conntrack continues",
+                    Some(json!({ "optional": true, "installed": true })),
+                );
+            } else {
+                add(
+                    "proxyengine",
+                    true,
+                    "未检测到代理引擎（纯直连模式，可选）".to_string(),
+                    "",
+                    Some(json!({ "optional": true, "installed": false })),
+                );
+            }
+        }
+
+        // dep_probes #2: qosmate (matches v3 zora.core:4163-4171)
+        let qos_doc = self.cache.load_object_or_empty(&self.state_path("qos.json"));
+        let n_qos = qos_doc
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let qos_installed = Path::new("/etc/init.d/qosmate").exists()
+            || Path::new("/etc/config/qosmate").exists();
+        if n_qos == 0 {
+            add(
+                "qosmate",
+                true,
+                if qos_installed {
+                    "no QoS rules"
+                } else {
+                    "未安装（可选）"
+                }
+                .to_string(),
+                "",
+                Some(json!({ "optional": true, "installed": qos_installed })),
+            );
+        } else {
+            let okq = if self.cfg.run_nft_selfcheck {
+                match netlink::query_nft_table_summary("dscptag", &[]) {
+                    Ok(summary) => summary.table_exists,
+                    Err(_) => !run_nft_list_table("dscptag").await.is_empty(),
+                }
+            } else {
+                false
+            };
+            add(
+                "qosmate",
+                okq,
+                if okq {
+                    format!("{n_qos} QoS rule(s), qosmate tables present")
+                } else {
+                    format!("{n_qos} QoS rule(s) but qosmate's dscptag table is missing")
+                },
+                if okq {
+                    ""
+                } else {
+                    "QoS priorities have no hfsc classes to land in; check qosmate"
+                },
+                Some(json!({ "optional": true, "installed": qos_installed || okq })),
+            );
+        }
+
+        // dep_probes #3: dnsmasq (matches v3 zora.core:4172-4204)
+        let dns_running = proc_find_pid_by_name(&procs, "dnsmasq").is_some();
+        if !self.feature_enabled(&feat, "adblock") {
+            add(
+                "dnsmasq",
+                dns_running,
+                if dns_running {
+                    "running (AdBlock 未启用)".to_string()
+                } else {
+                    "dnsmasq is not running".to_string()
+                },
+                if dns_running {
+                    ""
+                } else {
+                    "/etc/init.d/dnsmasq restart"
+                },
+                None,
+            );
+        } else {
+            let dmeta = self.cache.load(&self.state_path("domains.meta.json"));
+            let meta_count_val = dmeta.as_deref().and_then(|m| {
+                m.get("count")
+                    .or_else(|| m.get("names_count"))
+                    .or_else(|| m.get("blocked"))
+                    .or_else(|| m.get("total"))
+            });
+            let (dom_enabled, n_dom) = if let (Some(m), Some(cv)) = (dmeta.as_deref(), meta_count_val) {
+                (
+                    m.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    val_u64(Some(cv)),
+                )
+            } else if let Some(doms) = self.cache.load(&self.state_path("domains.json")) {
+                let en = doms.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let cnt = doms
+                    .get("names")
+                    .and_then(Value::as_object)
+                    .map(|m| m.len() as u64)
+                    .unwrap_or(0);
+                (en, cnt)
+            } else {
+                (true, 0)
+            };
+            if !dom_enabled || n_dom == 0 {
+                add("dnsmasq", true, "no blocked domains".to_string(), "", None);
+            } else {
+                let dhcp_raw = read_string_bounded(&self.cfg.dhcp_uci_path, 256 * 1024)
+                    .unwrap_or_default();
+                let conf_raw = read_string_bounded(Path::new("/etc/dnsmasq.conf"), 256 * 1024)
+                    .unwrap_or_default();
+                let reg = dhcp_raw.contains("domainblock.servers")
+                    || dhcp_raw.contains("domainblock.hosts")
+                    || conf_raw.contains("domainblock.servers")
+                    || conf_raw.contains("domainblock.hosts");
+                let okd = dns_running && reg;
+                add(
+                    "dnsmasq",
+                    okd,
+                    if okd {
+                        format!("{n_dom} blocked domain(s), dnsmasq running")
+                    } else if !dns_running {
+                        format!("{n_dom} blocked domain(s) but dnsmasq is not running")
+                    } else {
+                        format!(
+                            "{n_dom} blocked domain(s) but dnsmasq has not registered our domainblock file"
+                        )
+                    },
+                    if okd {
+                        ""
+                    } else {
+                        "domain blocklist is not being served; check dnsmasq"
+                    },
+                    None,
+                );
+            }
+        }
 
         let all_ok = checks
             .iter()
@@ -3151,6 +3429,37 @@ impl ZoraDispatcher {
             conf.listen_port = uapi.as_ref().and_then(|u| u.listen_port);
         }
 
+        // Populate addresses when wg0.conf omits `Address =`:
+        // live wg0 IPv4 -> wg-peers.json `address` -> ["10.66.0.1/24"] (matches wg.lua:459-464).
+        if conf.addresses.is_empty() {
+            let live_addrs = read_wg_live_ipv4("wg0").await;
+            if !live_addrs.is_empty() {
+                conf.addresses = live_addrs;
+            } else {
+                let mut meta_addrs = Vec::new();
+                if let Some(arr) = meta.get("address").and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            meta_addrs.push(s.to_string());
+                        }
+                    }
+                } else if let Some(s) = meta
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    meta_addrs.push(s.to_string());
+                }
+                if !meta_addrs.is_empty() {
+                    conf.addresses = meta_addrs;
+                } else {
+                    conf.addresses = vec!["10.66.0.1/24".to_string()];
+                }
+            }
+        }
+        let version = self.read_wg_version(&engine).await;
+
         let now = now_unix_secs();
         let mut online_cnt = 0usize;
         let mut peers_out = Vec::with_capacity(conf.peers.len());
@@ -3231,7 +3540,7 @@ impl ZoraDispatcher {
             "listening": listening,
             "service_running": service_running,
             "enabled": true,
-            "version": "",
+            "version": version,
             "online_peers": online_cnt,
             "peers": peers_out,
         })
@@ -3527,11 +3836,23 @@ impl ZoraDispatcher {
                     a.iter()
                         .filter_map(|s| {
                             if let Some(str_v) = s.as_str() {
-                                Some(str_v.to_string())
+                                let trimmed = str_v.trim();
+                                (!trimmed.is_empty()).then(|| trimmed.to_string())
+                            } else if let Some(cidr) = s
+                                .get("cidr")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|c| !c.is_empty())
+                            {
+                                Some(cidr.to_string())
                             } else {
-                                let ip = s.get("ip").and_then(|v| v.as_str())?;
-                                let plen = s.get("plen").and_then(|v| v.as_u64()).unwrap_or(24);
-                                Some(format!("{ip}/{plen}"))
+                                let ip = s.get("ip").and_then(Value::as_str)?;
+                                let plen = s
+                                    .get("plen")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(24)
+                                    .min(32) as u32;
+                                Some(ipv4_network_cidr(ip, plen))
                             }
                         })
                         .collect::<Vec<_>>()
@@ -3945,84 +4266,6 @@ impl ZoraDispatcher {
         Value::Object(out)
     }
 
-    pub(crate) fn build_proxyledger(&self, caps: &Value) -> Value {
-        let proxy_active = caps
-            .get("proxy_active")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if !proxy_active {
-            return json!({
-                "success": true,
-                "running": true,
-                "available": false,
-                "engine": "none",
-                "range": "total",
-                "show_stale": false,
-                "stale_groups": 0,
-                "stale_nodes": 0,
-                "stale_count": 0,
-                "groups": [],
-                "nodes": [],
-                "hosts": [],
-                "budgets": {},
-            });
-        }
-        let st: AppStatsProxySlim =
-            read_json_typed(&self.state_path("appstats.json")).unwrap_or_default();
-        let budgets = self
-            .cache
-            .load_object_or_empty(&self.state_path("proxy_budget.json"));
-        let b_groups = budgets.get("groups").and_then(|v| v.as_object());
-        let b_nodes = budgets.get("nodes").and_then(|v| v.as_object());
-
-        let build_rows = |src: &HashMap<String, u64>, bmap: Option<&Map<String, Value>>| -> Vec<Value> {
-            let mut rows = Vec::new();
-            for (name, &bytes) in src {
-                if is_non_proxy_ob(name) {
-                    continue;
-                }
-                let cfg = bmap.and_then(|bm| bm.get(name));
-                let mult = cfg
-                    .and_then(|c| c.get("mult"))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1.0);
-                let limit_gb = cfg
-                    .and_then(|c| c.get("limit_gb"))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                rows.push(json!({
-                    "name": name,
-                    "bytes": bytes,
-                    "mult": mult,
-                    "effective_bytes": (bytes as f64 * mult).floor() as u64,
-                    "limit_gb": limit_gb,
-                    "active": true,
-                    "top_hosts": [],
-                }));
-            }
-            rows.sort_by_key(|a| Reverse(val_u64(a.get("effective_bytes"))));
-            rows
-        };
-
-        let groups = build_rows(&st.proxy, b_groups);
-        let nodes = build_rows(&st.node, b_nodes);
-        json!({
-            "success": true,
-            "running": true,
-            "available": true,
-            "engine": caps.get("proxy_engine").and_then(|v| v.as_str()).unwrap_or("none"),
-            "range": "total",
-            "show_stale": false,
-            "stale_groups": 0,
-            "stale_nodes": 0,
-            "stale_count": 0,
-            "groups": groups,
-            "nodes": nodes,
-            "hosts": [],
-            "budgets": &*budgets,
-        })
-    }
-
     pub(crate) fn build_ingressradar(&self) -> Value {
         let now = now_unix_secs();
         let cutoff = now.saturating_sub(86400);
@@ -4067,16 +4310,31 @@ impl ZoraDispatcher {
 
         let mut fail_24h = 0usize;
         let mut cc_counts: HashMap<String, usize> = HashMap::new();
-        if let Some(raw) = read_string_bounded(&self.state_path("login.log"), 512 * 1024) {
-            for line in raw.lines() {
-                let parts: Vec<&str> = line.split('|').collect();
-                if parts.len() >= 4 && parts[2] == "failure" {
-                    let ts = parts[0].parse::<u64>().unwrap_or(0);
-                    if ts >= cutoff {
-                        fail_24h += 1;
-                        if let Some(f) = self.geoip.fields(parts[3]) {
-                            if !f.cc.is_empty() {
-                                *cc_counts.entry(f.cc).or_insert(0) += 1;
+        if let Ok(file) = fs::File::open(self.state_path("login.log")) {
+            let mut reader = BufReader::with_capacity(16 * 1024, file);
+            let mut buf = Vec::with_capacity(256);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        let mut parts = trimmed.split('|');
+                        let Some(ts) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                            continue;
+                        };
+                        let _kind = parts.next();
+                        let result = parts.next().unwrap_or("");
+                        let ip = parts.next().unwrap_or("");
+                        if result == "failure" && ts >= cutoff {
+                            fail_24h += 1;
+                            if !ip.is_empty() {
+                                if let Some(f) = self.geoip.fields(ip) {
+                                    if !f.cc.is_empty() {
+                                        *cc_counts.entry(f.cc).or_insert(0) += 1;
+                                    }
+                                }
                             }
                         }
                     }
@@ -4291,6 +4549,130 @@ impl ZoraDispatcher {
             "presets": [],
         })
     }
+
+    fn compute_cpu_pct(&self, now: u64, load1_str: &str, cpu_cores: usize) -> f64 {
+        let stat_raw = read_string_bounded(Path::new("/proc/stat"), 4096);
+        self.compute_cpu_pct_from_stat(stat_raw.as_deref(), now, load1_str, cpu_cores)
+    }
+
+    fn compute_cpu_pct_from_stat(
+        &self,
+        stat_raw: Option<&str>,
+        now: u64,
+        load1_str: &str,
+        cpu_cores: usize,
+    ) -> f64 {
+        let fallback_pct = || {
+            let l1 = load1_str.trim().parse::<f64>().unwrap_or(0.0);
+            let cores = cpu_cores.max(1) as f64;
+            let raw = ((l1 / cores) * 100.0).clamp(0.0, 100.0);
+            (raw * 10.0).round() / 10.0
+        };
+
+        let Some((total, idle_all)) = stat_raw.and_then(parse_proc_stat_cpu) else {
+            return fallback_pct();
+        };
+
+        let prev = {
+            let guard = self.cpu_prev.lock().unwrap_or_else(|e| e.into_inner());
+            *guard
+        }
+        .or_else(|| {
+            let doc = self.cache.load(&self.tmp_path("zora-cpu-stat"))?;
+            let pt = doc.get("total").and_then(Value::as_u64)?;
+            let pi = doc.get("idle").and_then(Value::as_u64)?;
+            let pp = doc.get("pct").and_then(Value::as_f64).unwrap_or_else(fallback_pct);
+            Some((pt, pi, pp))
+        });
+
+        let pct = match prev {
+            Some((prev_total, prev_idle, prev_pct)) => {
+                if total > prev_total {
+                    let dt_total = total - prev_total;
+                    let dt_idle = idle_all.saturating_sub(prev_idle).min(dt_total);
+                    (((dt_total - dt_idle) as f64 * 1000.0) / (dt_total as f64)).round() / 10.0
+                } else {
+                    prev_pct
+                }
+            }
+            None => fallback_pct(),
+        };
+
+        {
+            let mut guard = self.cpu_prev.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((total, idle_all, pct));
+        }
+
+        if !self.cfg.read_only {
+            let payload = json!({
+                "total": total,
+                "idle": idle_all,
+                "pct": pct,
+                "ts": now,
+            });
+            let _ = fs::write(self.tmp_path("zora-cpu-stat"), payload.to_string());
+        }
+        pct
+    }
+
+    async fn read_wg_version(&self, engine: &str) -> String {
+        let (bin, arg, cache_name) = match engine {
+            "wireguard-go" => ("/usr/bin/wireguard-go", "--version", "zora-wgo-ver.json"),
+            "kernel" => ("/usr/bin/wg", "--version", "zora-wg-ver.json"),
+            "sing-box" => ("/usr/bin/sing-box", "version", "zora-sb-ver.json"),
+            _ => return String::new(),
+        };
+        let cache_path = self.tmp_path(cache_name);
+        let bin_key = fs::metadata(bin)
+            .ok()
+            .map(|m| format!("{bin}:{}:{}", m.mtime(), m.size()));
+
+        if let Some(doc) = self.cache.load(&cache_path) {
+            let cached_val = doc
+                .get("val")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(val) = cached_val {
+                let key_ok = match (&bin_key, doc.get("key").and_then(Value::as_str)) {
+                    (Some(cur_k), Some(disk_k)) => cur_k == disk_k,
+                    _ => true,
+                };
+                if key_ok {
+                    return val.to_string();
+                }
+            }
+        }
+
+        let fut = Command::new(bin).arg(arg).output();
+        let val = match timeout(Duration::from_millis(1500), fut).await {
+            Ok(Ok(out)) => {
+                let s_out = String::from_utf8_lossy(&out.stdout);
+                let first_out = s_out.lines().map(str::trim).find(|l| !l.is_empty());
+                if let Some(l) = first_out {
+                    l.to_string()
+                } else {
+                    let s_err = String::from_utf8_lossy(&out.stderr);
+                    s_err
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("")
+                        .to_string()
+                }
+            }
+            _ => String::new(),
+        };
+
+        if !val.is_empty() && !self.cfg.read_only {
+            let payload = json!({
+                "key": bin_key.unwrap_or_default(),
+                "val": &val,
+            });
+            let _ = fs::write(cache_path, payload.to_string());
+        }
+        val
+    }
 }
 
 // =============================================================================
@@ -4377,14 +4759,6 @@ struct DnsIpEntrySlim {
     t: u64,
     #[serde(default, deserialize_with = "de_string_or_default")]
     a: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct AppStatsProxySlim {
-    #[serde(default, deserialize_with = "de_u64_map_or_empty")]
-    proxy: HashMap<String, u64>,
-    #[serde(default, deserialize_with = "de_u64_map_or_empty")]
-    node: HashMap<String, u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -5018,13 +5392,321 @@ fn probe_https_proxy_readonly(
     (false, false, "", String::new(), String::new())
 }
 
-async fn run_nft_list_zora_block() -> String {
+async fn run_nft_list_table(table: &str) -> String {
     let fut = Command::new("nft")
-        .args(["list", "table", "inet", "zora_block"])
+        .args(["list", "table", "inet", table])
         .output();
     match timeout(Duration::from_secs(2), fut).await {
         Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => String::new(),
+    }
+}
+
+async fn run_nft_list_zora_block() -> String {
+    run_nft_list_table("zora_block").await
+}
+
+fn qos_tier_label(cid: &str) -> Option<&'static str> {
+    match cid {
+        "1:11" => Some("Realtime (EF)"),
+        "1:12" => Some("Interactive (CS5/AF)"),
+        "1:13" => Some("Default (CS0)"),
+        "1:14" => Some("Streaming"),
+        "1:15" => Some("Bulk (CS1)"),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct TcQdiscStats {
+    pk_delay: Option<String>,
+    av_delay: Option<String>,
+    q_drops: u64,
+}
+
+fn parse_qdisc_parent(line: &str) -> Option<String> {
+    let mut toks = line.split_whitespace();
+    if toks.next()? != "qdisc" {
+        return None;
+    }
+    while let Some(tok) = toks.next() {
+        if tok == "parent" {
+            let p = toks.next()?;
+            if let Some(rest) = p.strip_prefix("1:") {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(p.to_string());
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_tc_sent_line(line: &str) -> Option<(u64, u64, u64, u64)> {
+    let idx = line.find("Sent ")?;
+    let toks: Vec<&str> = line[idx..].split_whitespace().collect();
+    if toks.len() < 9 || toks[0] != "Sent" || toks[2] != "bytes" || toks[4] != "pkt" {
+        return None;
+    }
+    let bytes = toks[1].parse::<u64>().ok()?;
+    let pkts = toks[3].parse::<u64>().ok()?;
+    let mut drops = 0u64;
+    let mut overlimits = 0u64;
+    let mut i = 5usize;
+    while i + 1 < toks.len() {
+        let key = toks[i].trim_start_matches('(');
+        let val = toks[i + 1].trim_end_matches([',', ')']);
+        if key == "dropped" {
+            drops = val.parse::<u64>().ok()?;
+        } else if key == "overlimits" {
+            overlimits = val.parse::<u64>().ok()?;
+            break;
+        }
+        i += 1;
+    }
+    Some((bytes, pkts, drops, overlimits))
+}
+
+/// Parse `tc -s qdisc show dev <iface>` and `tc -s class show dev <iface>` into v3 QoS tier rows.
+fn parse_tc_output(qdisc_out: &str, class_out: &str, dir: &str) -> Vec<Value> {
+    let mut qmap: HashMap<String, TcQdiscStats> = HashMap::new();
+    let mut cur_parent: Option<String> = None;
+
+    for line in qdisc_out.lines() {
+        if line.starts_with("qdisc ") {
+            cur_parent = parse_qdisc_parent(line);
+            if let Some(ref p) = cur_parent {
+                qmap.entry(p.clone()).or_default();
+            }
+        }
+        if let Some(ref p) = cur_parent {
+            let q = qmap.entry(p.clone()).or_default();
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            for pair in toks.windows(2) {
+                if pair[0] == "pk_delay" {
+                    q.pk_delay = Some(pair[1].to_string());
+                } else if pair[0] == "av_delay" {
+                    q.av_delay = Some(pair[1].to_string());
+                }
+            }
+            if toks.len() >= 2 && toks[0] == "drops" {
+                if let Ok(dr) = toks[1].parse::<u64>() {
+                    q.q_drops = dr;
+                }
+            }
+        }
+    }
+
+    struct TcClassRow {
+        id: String,
+        label: &'static str,
+        bytes: u64,
+        pkts: u64,
+        drops: u64,
+        overlimits: u64,
+        av_delay: String,
+        pk_delay: String,
+    }
+
+    let mut rows: Vec<TcClassRow> = Vec::new();
+    let mut cur_idx: Option<usize> = None;
+
+    for line in class_out.lines() {
+        if line.starts_with("class ") {
+            cur_idx = None;
+            let mut toks = line.split_whitespace();
+            let _kw = toks.next();
+            let kind = toks.next();
+            let cid = toks.next();
+            if kind == Some("hfsc") {
+                if let Some(cid) = cid {
+                    if let Some(label) = qos_tier_label(cid) {
+                        let q = qmap.get(cid);
+                        rows.push(TcClassRow {
+                            id: cid.to_string(),
+                            label,
+                            bytes: 0,
+                            pkts: 0,
+                            drops: 0,
+                            overlimits: 0,
+                            av_delay: q
+                                .and_then(|s| s.av_delay.clone())
+                                .unwrap_or_else(|| "-".to_string()),
+                            pk_delay: q
+                                .and_then(|s| s.pk_delay.clone())
+                                .unwrap_or_else(|| "-".to_string()),
+                        });
+                        cur_idx = Some(rows.len() - 1);
+                    }
+                }
+            }
+        } else if let Some(idx) = cur_idx {
+            if let Some((b, pk, dr, ov)) = parse_tc_sent_line(line) {
+                let row = &mut rows[idx];
+                let q_drops = qmap.get(&row.id).map(|q| q.q_drops).unwrap_or(0);
+                row.bytes = b;
+                row.pkts = pk;
+                row.drops = dr.max(q_drops);
+                row.overlimits = ov;
+                cur_idx = None;
+            }
+        }
+    }
+
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    rows.into_iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "label": r.label,
+                "dir": dir,
+                "bytes": r.bytes,
+                "pkts": r.pkts,
+                "drops": r.drops,
+                "overlimits": r.overlimits,
+                "av_delay": r.av_delay,
+                "pk_delay": r.pk_delay,
+            })
+        })
+        .collect()
+}
+
+async fn run_tc_show(kind: &str, iface: &str) -> String {
+    let fut = Command::new("tc")
+        .args(["-s", kind, "show", "dev", iface])
+        .output();
+    match timeout(Duration::from_millis(1500), fut).await {
+        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    }
+}
+
+async fn parse_tc_dir(iface: &str, dir: &str) -> (bool, Vec<Value>) {
+    if iface.is_empty() {
+        return (false, Vec::new());
+    }
+    let (qdisc_out, class_out) = tokio::join!(run_tc_show("qdisc", iface), run_tc_show("class", iface));
+    let has_hfsc = qdisc_out.contains("hfsc");
+    let tiers = parse_tc_output(&qdisc_out, &class_out, dir);
+    (has_hfsc, tiers)
+}
+
+fn parse_proc_stat_cpu(raw: &str) -> Option<(u64, u64)> {
+    let line = raw
+        .lines()
+        .find(|l| l.starts_with("cpu ") || l.starts_with("cpu\t"))?;
+    let nums: Vec<u64> = line[3..]
+        .split_whitespace()
+        .take(8)
+        .filter_map(|t| t.parse::<u64>().ok())
+        .collect();
+    if nums.len() < 4 {
+        return None;
+    }
+    let idle_all = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
+    let total = nums.iter().copied().fold(0u64, u64::saturating_add);
+    Some((total, idle_all))
+}
+
+fn ipv4_network_cidr(ip: &str, plen: u32) -> String {
+    let p = plen.min(32);
+    if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
+        let mask = if p == 0 { 0u32 } else { u32::MAX << (32 - p) };
+        let net = std::net::Ipv4Addr::from(u32::from(v4) & mask);
+        format!("{net}/{p}")
+    } else {
+        format!("{ip}/{p}")
+    }
+}
+
+fn parse_hhmm_minutes(s: &str) -> Option<u32> {
+    let (h_s, m_s) = s.trim().split_once(':')?;
+    let h: u32 = h_s.parse().ok()?;
+    let m: u32 = m_s.parse().ok()?;
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
+/// Evaluate v3 `schedule.json` active window using local time (`0=Sun..6=Sat`),
+/// supporting overnight windows where `start > stop`.
+#[allow(deprecated)]
+fn sched_is_active_now(rule: &Value, now_ts: i64) -> bool {
+    if !rule.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+        return false;
+    }
+    let start = rule.get("start").and_then(Value::as_str).unwrap_or("");
+    let stop = rule.get("stop").and_then(Value::as_str).unwrap_or("");
+    let (Some(s), Some(e)) = (parse_hhmm_minutes(start), parse_hhmm_minutes(stop)) else {
+        return false;
+    };
+    if s == e {
+        return false;
+    }
+    let mut days = Vec::new();
+    if let Some(arr) = rule.get("days").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(d) = v
+                .as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                .and_then(|d| u32::try_from(d).ok())
+            {
+                if d <= 6 {
+                    days.push(d);
+                }
+            }
+        }
+    }
+    let t = now_ts as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&t, &mut tm);
+    }
+    let wday = tm.tm_wday.clamp(0, 6) as u32;
+    let cur = (tm.tm_hour.clamp(0, 23) as u32) * 60 + (tm.tm_min.clamp(0, 59) as u32);
+    if s < e {
+        days.contains(&wday) && (s..e).contains(&cur)
+    } else {
+        let prev = (wday + 6) % 7;
+        (days.contains(&wday) && cur >= s) || (days.contains(&prev) && cur < e)
+    }
+}
+
+fn parse_ip_o_4_addrs(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        for pair in toks.windows(2) {
+            if pair[0] == "inet" {
+                let cidr = pair[1];
+                if let Some((ip_s, plen_s)) = cidr.split_once('/') {
+                    if ip_s.parse::<std::net::Ipv4Addr>().is_ok()
+                        && plen_s.parse::<u8>().map(|p| p <= 32).unwrap_or(false)
+                    {
+                        out.push(cidr.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn read_wg_live_ipv4(iface: &str) -> Vec<String> {
+    if iface.is_empty() {
+        return Vec::new();
+    }
+    let fut = Command::new("ip")
+        .args(["-o", "-4", "addr", "show", "dev", iface])
+        .output();
+    match timeout(Duration::from_millis(1500), fut).await {
+        Ok(Ok(out)) if out.status.success() => {
+            parse_ip_o_4_addrs(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -5082,12 +5764,124 @@ fn is_info_pseudo_node(name: &str) -> bool {
     LOW_KW.iter().any(|kw| low.contains(kw))
 }
 
+fn strip_byte_quantities(up: &str) -> String {
+    let bytes = up.as_bytes();
+    let mut out = String::with_capacity(up.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'K' | b'M' | b'G' | b'T' | b'P' | b'E') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'B' {
+                out.push(' ');
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = up[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn has_bracketed_gb(cleaned: &str) -> bool {
+    for (open, close) in [("[", "]"), ("(", ")"), ("【", "】")] {
+        let mut rest = cleaned;
+        while let Some(pos) = rest.find(open) {
+            let after_open = &rest[pos + open.len()..];
+            if let Some(end) = after_open.find(close) {
+                if after_open[..end].trim() == "GB" {
+                    return true;
+                }
+            }
+            rest = after_open;
+        }
+    }
+    false
+}
+
+fn has_digit_gb(up: &str) -> bool {
+    let b = up.as_bytes();
+    for (idx, _) in up.match_indices("GB") {
+        let mut k = idx;
+        while k > 0 && (b[k - 1].is_ascii_digit() || b[k - 1] == b'.' || b[k - 1].is_ascii_whitespace()) {
+            k -= 1;
+        }
+        // Check if the prefix [k..idx] starts with (or contains) a digit matching `%d[%d%.%s]*GB`.
+        if b[k..idx].iter().any(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_explicit_gb_tag(up: &str) -> bool {
+    let b = up.as_bytes();
+    for (idx, _) in up.match_indices("GB") {
+        let after = idx + 2;
+        if after >= b.len() {
+            continue;
+        }
+        let after_ok = matches!(b[after], b'-' | b'_' | b'|' | b'0'..=b'9');
+        if !after_ok {
+            continue;
+        }
+        if idx == 0 {
+            return true;
+        }
+        let prev = b[idx - 1];
+        if !(prev.is_ascii_digit() || prev == b'.' || prev.is_ascii_whitespace()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_guarded_gb_tag(up: &str) -> bool {
+    let cleaned = strip_byte_quantities(up);
+    if has_bracketed_gb(&cleaned) {
+        return true;
+    }
+    let padded = format!(" {cleaned} ");
+    let pb = padded.as_bytes();
+    let mut matched_boundary = false;
+    for (idx, _) in padded.match_indices("GB") {
+        if idx > 0 && idx + 2 < pb.len() {
+            let before = pb[idx - 1];
+            let after = pb[idx + 2];
+            if !before.is_ascii_alphanumeric()
+                && (matches!(after, b'-' | b'_' | b'|' | b'0'..=b'9') || after.is_ascii_whitespace())
+            {
+                matched_boundary = true;
+                break;
+            }
+        }
+    }
+    if matched_boundary {
+        return !has_digit_gb(up) || has_explicit_gb_tag(up);
+    }
+    false
+}
+
 fn infer_node_cc(name: &str) -> &'static str {
+    if name.is_empty() {
+        return "";
+    }
     const FLAGS: &[(&str, &str)] = &[
-        ("🇭🇰", "HK"), ("🇹🇼", "TW"), ("🇲🇴", "MO"), ("🇯🇵", "JP"), ("🇸🇬", "SG"), ("🇰🇷", "KR"),
-        ("🇺🇸", "US"), ("🇩🇪", "DE"), ("🇬🇧", "GB"), ("🇫🇷", "FR"), ("🇳🇱", "NL"), ("🇨🇦", "CA"),
-        ("🇦🇺", "AU"), ("🇮🇳", "IN"), ("🇷🇺", "RU"), ("🇹🇷", "TR"), ("🇧🇷", "BR"), ("🇲🇾", "MY"),
-        ("🇹🇭", "TH"), ("🇻🇳", "VN"), ("🇵🇭", "PH"), ("🇮🇩", "ID"), ("🇦🇪", "AE"), ("🇨🇭", "CH"),
+        ("🇭🇰", "HK"), ("🇹🇼", "TW"), ("🇲🇴", "MO"), ("🇯🇵", "JP"), ("🇸🇬", "SG"), ("🇰🇷", "KR"), ("🇺🇸", "US"), ("🇩🇪", "DE"),
+        ("🇬🇧", "GB"), ("🇫🇷", "FR"), ("🇳🇱", "NL"), ("🇨🇦", "CA"), ("🇦🇺", "AU"), ("🇮🇳", "IN"), ("🇷🇺", "RU"), ("🇹🇷", "TR"),
+        ("🇧🇷", "BR"), ("🇲🇾", "MY"), ("🇹🇭", "TH"), ("🇻🇳", "VN"), ("🇵🇭", "PH"), ("🇮🇩", "ID"), ("🇦🇪", "AE"), ("🇨🇭", "CH"),
+        ("🇸🇪", "SE"), ("🇫🇮", "FI"), ("🇳🇴", "NO"), ("🇮🇹", "IT"), ("🇪🇸", "ES"), ("🇵🇱", "PL"), ("🇮🇪", "IE"), ("🇮🇱", "IL"),
+        ("🇿🇦", "ZA"), ("🇨🇱", "CL"), ("🇦🇷", "AR"), ("🇨🇴", "CO"), ("🇸🇦", "SA"), ("🇺🇦", "UA"), ("🇳🇿", "NZ"),
     ];
     for &(flag, cc) in FLAGS {
         if name.contains(flag) {
@@ -5097,45 +5891,96 @@ fn infer_node_cc(name: &str) -> &'static str {
     let low = name.to_ascii_lowercase();
     const KWS: &[(&str, &[&str])] = &[
         ("HK", &["香港", "hong kong", "hongkong"]),
-        ("TW", &["台湾", "台灣", "台北", "taiwan", "taipei"]),
+        ("TW", &["台湾", "台灣", "台北", "臺北", "taiwan", "taipei"]),
         ("MO", &["澳门", "澳門", "macau", "macao"]),
         ("JP", &["日本", "东京", "東京", "大阪", "japan", "tokyo", "osaka"]),
-        ("SG", &["新加坡", "狮城", "singapore"]),
-        ("KR", &["韩国", "韓國", "首尔", "korea", "seoul"]),
-        ("US", &["美国", "美國", "洛杉矶", "圣何塞", "西雅图", "硅谷", "纽约", "united states", "los angeles", "seattle", "new york"]),
-        ("DE", &["德国", "德國", "法兰克福", "germany", "frankfurt"]),
-        ("GB", &["英国", "英國", "伦敦", "united kingdom", "london"]),
-        ("FR", &["法国", "巴黎", "france", "paris"]),
-        ("NL", &["荷兰", "阿姆斯特丹", "netherlands", "amsterdam"]),
-        ("CA", &["加拿大", "多伦多", "温哥华", "canada", "toronto"]),
-        ("AU", &["澳大利亚", "澳洲", "悉尼", "australia", "sydney"]),
+        ("SG", &["新加坡", "狮城", "獅城", "singapore"]),
+        ("KR", &["韩国", "韓國", "首尔", "首爾", "korea", "seoul"]),
+        ("US", &["美国", "美國", "洛杉矶", "洛杉磯", "圣何塞", "聖何塞", "西雅图", "西雅圖", "硅谷", "纽约", "紐約", "united states", "los angeles", "san jose", "seattle", "new york", "silicon valley"]),
+        ("DE", &["德国", "德國", "法兰克福", "法蘭克福", "germany", "frankfurt"]),
+        ("GB", &["英国", "英國", "伦敦", "倫敦", "united kingdom", "britain", "london", "england"]),
+        ("FR", &["法国", "法國", "巴黎", "france", "paris"]),
+        ("NL", &["荷兰", "荷蘭", "阿姆斯特丹", "netherlands", "amsterdam"]),
+        ("CA", &["加拿大", "多伦多", "温哥华", "canada", "toronto", "vancouver"]),
+        ("AU", &["澳大利亚", "澳洲", "悉尼", "墨尔本", "australia", "sydney", "melbourne"]),
+        ("IN", &["印度", "孟买", "india", "mumbai"]),
+        ("RU", &["俄罗斯", "俄羅斯", "莫斯科", "russia", "moscow"]),
+        ("TR", &["土耳其", "伊斯坦布尔", "turkey", "istanbul"]),
+        ("BR", &["巴西", "圣保罗", "brazil"]),
+        ("MY", &["马来西亚", "馬來西亞", "吉隆坡", "malaysia"]),
+        ("TH", &["泰国", "泰國", "曼谷", "thailand", "bangkok"]),
+        ("VN", &["越南", "河内", "胡志明", "vietnam"]),
+        ("PH", &["菲律宾", "菲律賓", "马尼拉", "philippines", "manila"]),
+        ("ID", &["印度尼西亚", "印尼", "雅加达", "indonesia", "jakarta"]),
+        ("AE", &["阿联酋", "阿聯酋", "迪拜", "dubai"]),
+        ("CH", &["瑞士", "苏黎世", "switzerland", "zurich"]),
+        ("SE", &["瑞典", "斯德哥尔摩", "sweden", "stockholm"]),
+        ("FI", &["芬兰", "赫尔辛基", "finland", "helsinki"]),
+        ("NO", &["挪威", "奥斯陆", "norway", "oslo"]),
+        ("IT", &["意大利", "米兰", "罗马", "italy", "milan"]),
+        ("ES", &["西班牙", "马德里", "spain", "madrid"]),
+        ("PL", &["波兰", "华沙", "poland", "warsaw"]),
+        ("IE", &["爱尔兰", "都柏林", "ireland", "dublin"]),
+        ("IL", &["以色列", "特拉维夫", "israel"]),
+        ("ZA", &["南非", "约翰内斯堡", "south africa", "johannesburg"]),
+        ("CL", &["智利", "圣地亚哥", "chile"]),
+        ("AR", &["阿根廷", "argentina"]),
+        ("CO", &["哥伦比亚", "波哥大", "colombia"]),
+        ("SA", &["沙特", "吉达", "saudi"]),
+        ("UA", &["乌克兰", "基辅", "ukraine"]),
+        ("NZ", &["新西兰", "奥克兰", "new zealand"]),
     ];
     for &(cc, words) in KWS {
         if words.iter().any(|w| low.contains(w)) {
             return cc;
         }
     }
-    let up = format!(" {} ", name.to_ascii_uppercase());
+    let up_raw = name.to_ascii_uppercase();
+    let padded = format!(" {up_raw} ");
     const TOKENS: &[(&str, &[&str])] = &[
         ("HK", &["HKG", "HK"]),
-        ("TW", &["TPE", "TWN", "TW"]),
-        ("JP", &["TYO", "OSA", "NRT", "JPN", "JP"]),
+        ("TW", &["TPE", "KHH", "TWN", "TW"]),
+        ("MO", &["MFM", "MO"]),
+        ("JP", &["TYO", "OSA", "NRT", "KIX", "JPN", "JP"]),
         ("SG", &["SIN", "SGP", "SG"]),
         ("KR", &["ICN", "SEL", "KOR", "KR"]),
-        ("US", &["USA", "LAX", "SJC", "SEA", "NYC", "US"]),
+        ("US", &["USA", "LAX", "SJC", "SEA", "NYC", "DFW", "ORD", "US"]),
         ("DE", &["FRA", "DEU", "DE"]),
-        ("GB", &["UK", "LON", "GBR"]),
+        ("GB", &["UK", "LON", "LHR", "GBR"]),
         ("FR", &["CDG", "FR"]),
         ("NL", &["AMS", "NLD", "NL"]),
         ("CA", &["YYZ", "YVR", "CA"]),
         ("AU", &["SYD", "MEL", "AUS", "AU"]),
+        ("IN", &["BOM", "IND"]),
+        ("RU", &["MOW", "SVO", "RUS", "RU"]),
+        ("TR", &["IST", "TUR", "TR"]),
+        ("BR", &["GRU", "BRA", "BR"]),
+        ("MY", &["KUL", "MYS", "MY"]),
+        ("TH", &["BKK", "THA", "TH"]),
+        ("VN", &["SGN", "HAN", "VNM", "VN"]),
+        ("PH", &["MNL", "PHL", "PH"]),
+        ("ID", &["CGK", "IDN"]),
+        ("AE", &["DXB", "UAE", "AE"]),
+        ("CH", &["ZRH", "CH"]),
+        ("SE", &["ARN"]),
+        ("FI", &["HEL"]),
+        ("NO", &["OSL"]),
+        ("IT", &["MXP"]),
+        ("ES", &["MAD"]),
+        ("PL", &["WAW"]),
+        ("IE", &["DUB"]),
+        ("IL", &["TLV"]),
+        ("ZA", &["JNB"]),
     ];
     for &(cc, toks) in TOKENS {
         for &tok in toks {
-            if contains_ascii_word(&up, tok) {
+            if contains_ascii_word(&padded, tok) {
                 return cc;
             }
         }
+    }
+    if has_guarded_gb_tag(&up_raw) {
+        return "GB";
     }
     ""
 }
@@ -5588,7 +6433,7 @@ mod tests {
         let state_before = snapshot_tree(sd);
         let tmp_before = snapshot_tree(td);
 
-        let disp = build_test_dispatcher(sd, td).await;
+        let disp = build_test_dispatcher_with_read_only(sd, td, true).await;
 
         // 1. status
         let st = RpcDispatcher::dispatch(&disp, "status", json!({})).await.unwrap();
@@ -5714,16 +6559,16 @@ mod tests {
         assert_eq!(blocked_err.code, 403);
 
         // 12. Shadow --read-only enforcement across schema, HTTP RpcDispatcher, UbusHandler, and dispatch_rpc
-        let ro_disp = build_test_dispatcher_with_read_only(sd, td, true).await;
-        assert_eq!(RpcDispatcher::schema(&disp)["read_only"], false);
-        assert_eq!(RpcDispatcher::schema(&ro_disp)["read_only"], true);
+        let rw_disp = build_test_dispatcher_with_read_only(sd, td, false).await;
+        assert_eq!(RpcDispatcher::schema(&rw_disp)["read_only"], false);
+        assert_eq!(RpcDispatcher::schema(&disp)["read_only"], true);
 
-        let ro_http_err = RpcDispatcher::dispatch(&ro_disp, "block", json!({}))
+        let ro_http_err = RpcDispatcher::dispatch(&disp, "block", json!({}))
             .await
             .unwrap_err();
         assert_eq!(ro_http_err.code, 403);
 
-        let ro_ubus_write_err = UbusHandler::invoke(&ro_disp, "block", json!({}))
+        let ro_ubus_write_err = UbusHandler::invoke(&disp, "block", json!({}))
             .await
             .unwrap_err();
         assert_eq!(
@@ -5731,7 +6576,7 @@ mod tests {
             zora_ubus::UBUS_STATUS_PERMISSION_DENIED
         );
 
-        let ro_ubus_internal_err = UbusHandler::invoke(&ro_disp, "tick", json!({}))
+        let ro_ubus_internal_err = UbusHandler::invoke(&disp, "tick", json!({}))
             .await
             .unwrap_err();
         assert_eq!(
@@ -5739,8 +6584,8 @@ mod tests {
             zora_ubus::UBUS_STATUS_PERMISSION_DENIED
         );
 
-        assert!(ro_disp.dispatch_rpc("block", json!({})).await.is_err());
-        assert!(ro_disp.dispatch_rpc("tick", json!({})).await.is_err());
+        assert!(disp.dispatch_rpc("block", json!({})).await.is_err());
+        assert!(disp.dispatch_rpc("tick", json!({})).await.is_err());
 
         // STRICT M1 READ-ONLY INVARIANT: ZERO files created, deleted, or modified!
         let state_after = snapshot_tree(sd);
@@ -5977,6 +6822,27 @@ mod tests {
         assert!(d0.get("direct_dn").is_none());
         assert!(d0.get("proxy_up").is_none());
         assert!(d0.get("proxy_dn").is_none());
+
+        // Top-level daily[] MUST also emit v3 short keys (du/dd/pu/pd), NOT direct_up/direct_dn.
+        let daily = tl["daily"].as_array().unwrap();
+        assert_eq!(daily.len(), 1);
+        let day0 = &daily[0];
+        assert_eq!(day0["day"], today);
+        assert_eq!(day0["du"], 111);
+        assert_eq!(day0["dd"], 222);
+        assert_eq!(day0["pu"], 333);
+        assert_eq!(day0["pd"], 444);
+        assert_eq!(day0["direct"], 333);
+        assert_eq!(day0["proxy"], 777);
+        assert_eq!(day0["up"], 444);
+        assert_eq!(day0["dn"], 666);
+        assert_eq!(day0["total"], 1110);
+        assert_eq!(day0["wan_rx"], 666);
+        assert_eq!(day0["wan_tx"], 444);
+        assert!(day0.get("direct_up").is_none());
+        assert!(day0.get("direct_dn").is_none());
+        assert!(day0.get("proxy_up").is_none());
+        assert!(day0.get("proxy_dn").is_none());
     }
 
     #[tokio::test]
@@ -6214,5 +7080,547 @@ mod tests {
             before, after,
             "M2 read-only smoke test MUST NOT write anything to state_dir"
         );
+    }
+
+    #[tokio::test]
+    async fn test_selfcheck_and_syshealth_primary_zorad_mode_and_shadow_fallback() {
+        let state_td = TestDir::new("selfcheck-primary-state");
+        let tmp_td = TestDir::new("selfcheck-primary-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        // 1. Primary zorad mode (!read_only, scheduler_running=true, logread_alive=true)
+        //    MUST pass watcher and logread WITHOUT /var/run/zora-watch.pid, and emit exact 13 v3 checks.
+        let disp = build_test_dispatcher_with_read_only(sd, td, false).await;
+        disp.scheduler_running.store(true, Ordering::Release);
+        disp.logread_alive.store(true, Ordering::Release);
+
+        let sc = disp.rpc_selfcheck().await;
+        assert_eq!(sc["success"], true);
+        let checks = sc["checks"].as_array().expect("checks array");
+        let ids: Vec<&str> = checks
+            .iter()
+            .filter_map(|c| c["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "watcher",
+                "luci_realip",
+                "logread",
+                "rulesfile",
+                "nftset",
+                "nfthook",
+                "geodb",
+                "state",
+                "appstats",
+                "autoprot",
+                "proxyengine",
+                "qosmate",
+                "dnsmasq",
+            ],
+            "selfcheck MUST emit the exact 13 v3 checks in order"
+        );
+        let find_chk = |id: &str| {
+            checks
+                .iter()
+                .find(|c| c["id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing selfcheck '{id}'"))
+        };
+
+        let watcher = find_chk("watcher");
+        assert_eq!(watcher["ok"], true);
+        assert!(
+            watcher["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("zorad scheduler"),
+            "watcher detail should identify zorad scheduler: {watcher}"
+        );
+        assert_eq!(watcher["hint"], "");
+
+        let logread = find_chk("logread");
+        assert_eq!(logread["ok"], true);
+        assert!(
+            logread["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("zorad logread -f"),
+            "logread detail should identify zorad in-process watcher: {logread}"
+        );
+
+        let sh = disp.rpc_syshealth().await;
+        assert_eq!(sh["success"], true);
+        let zorawatch = sh["services"]
+            .as_array()
+            .expect("services array")
+            .iter()
+            .find(|s| s["id"].as_str() == Some("zorawatch"))
+            .expect("zorawatch service entry");
+        assert_eq!(zorawatch["ok"], true);
+        assert_eq!(zorawatch["state"], "running");
+        assert!(
+            zorawatch["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("zorad (pid "),
+            "syshealth zorawatch detail should include zorad pid: {zorawatch}"
+        );
+
+        // 2. Shadow --read-only mode MUST fall back to legacy zora-watch.pid inspection.
+        let ro_disp = build_test_dispatcher_with_read_only(sd, td, true).await;
+        let ro_sc = ro_disp.rpc_selfcheck().await;
+        let ro_checks = ro_sc["checks"].as_array().expect("ro checks");
+        let ro_watcher = ro_checks
+            .iter()
+            .find(|c| c["id"].as_str() == Some("watcher"))
+            .unwrap();
+        assert_eq!(ro_watcher["ok"], false);
+        assert_eq!(ro_watcher["detail"], "not running");
+        assert_eq!(ro_watcher["hint"], "/etc/init.d/zora-watch restart");
+
+        let ro_logread = ro_checks
+            .iter()
+            .find(|c| c["id"].as_str() == Some("logread"))
+            .unwrap();
+        assert_eq!(ro_logread["ok"], false);
+
+        // Writing a live PID to watch_pid_file makes shadow-mode watcher check pass.
+        fs::write(td.join("zora-watch.pid"), format!("{}\n", std::process::id())).unwrap();
+        let ro_sc_live = ro_disp.rpc_selfcheck().await;
+        let ro_watcher_live = ro_sc_live["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"].as_str() == Some("watcher"))
+            .unwrap();
+        assert_eq!(ro_watcher_live["ok"], true);
+        assert!(ro_watcher_live["detail"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("running (pid "));
+    }
+
+    #[test]
+    fn test_parse_tc_output_iproute2_618() {
+        let qdisc_out = "\
+qdisc hfsc 1: root refcnt 2 default 13
+ Sent 987654321 bytes 654321 pkt (dropped 0, overlimits 1234 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc cake 8001: parent 1:11 bandwidth 50Mbit besteffort triple-isolate nat nowash ack-filter split-gso rtt 100ms raw overhead 0
+ Sent 12000 bytes 100 pkt (dropped 4, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+ memory used: 64Kb of 4Mb
+ capacity estimate: 50Mbit
+ min/max network layer size:           40 /    1492
+ min/max overhead-adjusted size:       40 /    1492
+ average network hdr offset:           14
+
+                  Tin 0
+  thresh         50Mbit
+  target            5ms
+  interval        100ms
+  pk_delay        420us
+  av_delay        110us
+  sp_delay         12us
+  backlog            0b
+  pkts              100
+  bytes           12000
+  way_inds            0
+  way_miss            4
+  way_cols            0
+  drops               9
+  marks               0
+qdisc cake 8002: parent 1:13 bandwidth 300Mbit besteffort triple-isolate nat
+ Sent 500000 bytes 400 pkt (dropped 0, overlimits 0 requeues 0)
+  pk_delay        1.8ms
+  av_delay        350us
+  drops               1
+";
+        // Intentionally out-of-order classes (1:15 before 1:11) to assert ascending id sort.
+        let class_out = "\
+class hfsc 1: root
+ Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0)
+class hfsc 1:15 parent 1:1 leaf 8005: sc m1 0bit d 0us m2 10Mbit
+ Sent 8000 bytes 20 pkt (dropped 2, overlimits 5 requeues 0)
+ backlog 0b 0p requeues 0
+class hfsc 1:13 parent 1:1 leaf 8002: sc m1 0bit d 0us m2 100Mbit
+ Sent 500000 bytes 400 pkt (dropped 3, overlimits 11 requeues 0)
+ backlog 0b 0p requeues 0
+class hfsc 1:12 parent 1:1 leaf 8003: sc m1 0bit d 0us m2 40Mbit
+ Sent 64000 bytes 80 pkt (dropped 0, overlimits 1 requeues 0)
+class hfsc 1:14 parent 1:1 leaf 8004: sc m1 0bit d 0us m2 80Mbit
+ Sent 256000 bytes 200 pkt (dropped 0, overlimits 0 requeues 0)
+class hfsc 1:11 parent 1:1 leaf 8001: sc m1 0bit d 0us m2 50Mbit
+ Sent 12000 bytes 100 pkt (dropped 2, overlimits 7 requeues 0)
+ backlog 0b 0p requeues 0
+";
+        let tiers = parse_tc_output(qdisc_out, class_out, "up");
+        assert_eq!(tiers.len(), 5);
+        let ids: Vec<&str> = tiers.iter().filter_map(|t| t["id"].as_str()).collect();
+        assert_eq!(ids, vec!["1:11", "1:12", "1:13", "1:14", "1:15"]);
+
+        // 1:11: q_drops (9) > class drops (2) -> drops = 9; delays from cake qdisc
+        assert_eq!(tiers[0]["label"], "Realtime (EF)");
+        assert_eq!(tiers[0]["dir"], "up");
+        assert_eq!(tiers[0]["bytes"], 12000);
+        assert_eq!(tiers[0]["pkts"], 100);
+        assert_eq!(tiers[0]["drops"], 9);
+        assert_eq!(tiers[0]["overlimits"], 7);
+        assert_eq!(tiers[0]["pk_delay"], "420us");
+        assert_eq!(tiers[0]["av_delay"], "110us");
+
+        // 1:12: no qdisc entry -> defaults to "-"
+        assert_eq!(tiers[1]["label"], "Interactive (CS5/AF)");
+        assert_eq!(tiers[1]["pk_delay"], "-");
+        assert_eq!(tiers[1]["av_delay"], "-");
+
+        // 1:13: class drops (3) > q_drops (1) -> drops = 3
+        assert_eq!(tiers[2]["label"], "Default (CS0)");
+        assert_eq!(tiers[2]["drops"], 3);
+        assert_eq!(tiers[2]["overlimits"], 11);
+        assert_eq!(tiers[2]["pk_delay"], "1.8ms");
+        assert_eq!(tiers[2]["av_delay"], "350us");
+
+        assert_eq!(tiers[3]["label"], "Streaming");
+        assert_eq!(tiers[4]["label"], "Bulk (CS1)");
+        assert_eq!(tiers[4]["drops"], 2);
+        assert_eq!(tiers[4]["overlimits"], 5);
+    }
+
+    #[tokio::test]
+    async fn test_liveflows_sorts_by_live_bps_then_bytes() {
+        let state_td = TestDir::new("lf-sort-state");
+        let tmp_td = TestDir::new("lf-sort-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        fs::write(
+            td.join("zora-lan.json"),
+            r#"{"primary_dev":"br-lan","primary_ip":"192.168.1.5","devs":["br-lan"],"subnets":[{"ip":"192.168.1.5","plen":24,"cidr":"192.168.1.0/24"}]}"#,
+        )
+        .unwrap();
+
+        // Sighting 1: flow A has huge cumulative bytes (50000), flow B has tiny bytes (1000).
+        fs::write(
+            td.join("nf_conntrack"),
+            concat!(
+                "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=1.1.1.1 sport=50001 dport=443 packets=50 bytes=10000 src=1.1.1.1 dst=192.168.1.20 sport=443 dport=50001 packets=50 bytes=40000 [ASSURED]\n",
+                "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=8.8.8.8 sport=50002 dport=443 packets=5 bytes=500 src=8.8.8.8 dst=192.168.1.20 sport=443 dport=50002 packets=5 bytes=500 [ASSURED]\n",
+            ),
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(sd, td).await;
+        let none_eng = ProxyEngineInfo::default();
+        let r1 = disp
+            .build_liveflows(&none_eng, &json!({ "limit": 10, "mode": "all" }))
+            .await;
+        let f1 = r1["flows"].as_array().unwrap();
+        assert_eq!(f1.len(), 2);
+        // On first sighting (both 0 bps), tie-break on cumulative bytes desc -> 1.1.1.1 first.
+        assert_eq!(f1[0]["dst_ip"], "1.1.1.1");
+        assert_eq!(f1[1]["dst_ip"], "8.8.8.8");
+
+        // Wait >50ms so FlowRateTracker computes live bps delta, then burst bytes on 8.8.8.8 while 1.1.1.1 stays idle.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        fs::write(
+            td.join("nf_conntrack"),
+            concat!(
+                "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=1.1.1.1 sport=50001 dport=443 packets=50 bytes=10000 src=1.1.1.1 dst=192.168.1.20 sport=443 dport=50001 packets=50 bytes=40000 [ASSURED]\n",
+                "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=8.8.8.8 sport=50002 dport=443 packets=15 bytes=2500 src=8.8.8.8 dst=192.168.1.20 sport=443 dport=50002 packets=15 bytes=8500 [ASSURED]\n",
+            ),
+        )
+        .unwrap();
+
+        let r2 = disp
+            .build_liveflows(&none_eng, &json!({ "limit": 10, "mode": "all" }))
+            .await;
+        let f2 = r2["flows"].as_array().unwrap();
+        assert_eq!(f2.len(), 2);
+        // Now 8.8.8.8 has live bps > 0 and MUST sort ahead of higher-cumulative-bytes idle 1.1.1.1!
+        assert_eq!(f2[0]["dst_ip"], "8.8.8.8");
+        assert!(f2[0]["dn_bps"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(f2[1]["dst_ip"], "1.1.1.1");
+        assert_eq!(f2[1]["dn_bps"], 0);
+    }
+
+    #[tokio::test]
+    async fn test_syshealth_cpu_pct_wan_loc_lan_subnets_and_storage_mount() {
+        let state_td = TestDir::new("sh-parity-state");
+        let tmp_td = TestDir::new("sh-parity-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        // Subnet 1 has explicit `cidr`; subnet 2 lacks `cidr` and must mask host IP into network CIDR.
+        fs::write(
+            td.join("zora-lan.json"),
+            r#"{"primary_dev":"br-lan","primary_ip":"192.168.1.5","devs":["br-lan"],"subnets":[{"ip":"192.168.1.5","plen":24,"cidr":"192.168.1.0/24"},{"ip":"10.20.30.45","plen":16}]}"#,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher_with_read_only(sd, td, false).await;
+        let lan = disp.read_lan_info();
+        assert_eq!(
+            lan.subnets,
+            vec!["192.168.1.0/24".to_string(), "10.20.0.0/16".to_string()]
+        );
+
+        // CPU delta calculation from /proc/stat line:
+        // Sample 1: total = 1000, idle_all = 800 -> no prev -> fallback(load1=1.0, cores=4) = 25.0
+        let stat1 = "cpu  100 0 100 750 50 0 0 0 0 0\ncpu0 50 0 50 375 25 0 0 0 0 0\n";
+        let pct1 = disp.compute_cpu_pct_from_stat(Some(stat1), 1700000001, "1.00", 4);
+        assert_eq!(pct1, 25.0);
+        assert!(td.join("zora-cpu-stat").exists());
+
+        // Sample 2: dt_total = 200, dt_idle = 150 -> busy = 50 -> 25.0%
+        let stat2 = "cpu  140 0 110 890 60 0 0 0 0 0\n";
+        let pct2 = disp.compute_cpu_pct_from_stat(Some(stat2), 1700000003, "1.00", 4);
+        assert_eq!(pct2, 25.0);
+
+        // Sample 3: dt_total = 100, dt_idle = 35 -> busy = 65 -> 65.0%
+        let stat3 = "cpu  190 0 125 920 65 0 0 0 0 0\n";
+        let pct3 = disp.compute_cpu_pct_from_stat(Some(stat3), 1700000005, "0.10", 4);
+        assert_eq!(pct3, 65.0);
+
+        // Read-only mode MUST NOT write zora-cpu-stat.
+        let tmp_ro = TestDir::new("sh-parity-ro-tmp");
+        let ro_disp = build_test_dispatcher_with_read_only(sd, tmp_ro.path(), true).await;
+        let _ = ro_disp.compute_cpu_pct_from_stat(Some(stat1), 1700000001, "0.50", 2);
+        assert!(!tmp_ro.path().join("zora-cpu-stat").exists());
+
+        // syshealth response shape checks: cpu_pct in system & gateway, wan_loc is null (not string), storage.mount present.
+        let sh = disp.rpc_syshealth().await;
+        assert_eq!(sh["success"], true);
+        assert!(sh["system"]["cpu_pct"].is_f64());
+        assert!(sh["gateway"]["cpu_pct"].is_f64());
+        assert!(sh["gateway"]["wan_loc"].is_null());
+        assert_eq!(
+            sh["gateway"]["lan_subnets"],
+            json!(["192.168.1.0/24", "10.20.0.0/16"])
+        );
+        let top_mount = sh["storage"]["mount"].as_str().unwrap_or("");
+        let gw_mount = sh["gateway"]["storage"]["mount"].as_str().unwrap_or("");
+        assert!(!top_mount.is_empty(), "storage.mount must be populated");
+        assert_eq!(top_mount, gw_mount);
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_dashboard_schedules_active_and_streaming_login_log() {
+        let state_td = TestDir::new("dash-parity-state");
+        let tmp_td = TestDir::new("dash-parity-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        let now = now_unix_secs();
+        let t = now as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::localtime_r(&t, &mut tm);
+        }
+        let wday = tm.tm_wday.clamp(0, 6) as u32;
+        let other_wday = (wday + 3) % 7;
+
+        // Rule 1: enabled & covers current minute (00:00 -> 23:59 on today's wday, or overnight if 23:59)
+        let (active_start, active_stop) = if tm.tm_hour == 23 && tm.tm_min == 59 {
+            ("23:00", "01:00")
+        } else {
+            ("00:00", "23:59")
+        };
+        // Rule 2: enabled, but wrong weekday -> MUST NOT count as active!
+        // Rule 3: disabled -> MUST NOT count as active!
+        fs::write(
+            sd.join("schedule.json"),
+            json!({
+                "rules": [
+                    { "id": 1, "enabled": true, "days": [wday], "start": active_start, "stop": active_stop },
+                    { "id": 2, "enabled": true, "days": [other_wday], "start": "00:00", "stop": "23:59" },
+                    { "id": 3, "enabled": false, "days": [wday], "start": "00:00", "stop": "23:59" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Write >600 KB of old login.log lines BEFORE today's tail entries so any 512 KB cap would drop them!
+        let mut log_buf = String::with_capacity(640 * 1024);
+        let old_line = "1600000000|luci|failure|198.51.100.1|old-padding-entry-to-exceed-512kb-boundary\n";
+        while log_buf.len() < 600 * 1024 {
+            log_buf.push_str(old_line);
+        }
+        log_buf.push_str(&format!("{now}|luci|success|192.168.1.20|root\n"));
+        log_buf.push_str(&format!("{now}|ssh|failure|203.0.113.9|root\n"));
+        log_buf.push_str(&format!("{now}|luci|failure|203.0.113.10|admin\n"));
+        fs::write(sd.join("login.log"), &log_buf).unwrap();
+
+        let disp = build_test_dispatcher(sd, td).await;
+        let dash = disp.rpc_dashboard().await;
+        assert_eq!(dash["success"], true);
+        assert_eq!(dash["schedules"], 3);
+        assert_eq!(dash["schedules_active"], 1);
+        assert_eq!(dash["logins_ok_today"], 1);
+        assert_eq!(dash["logins_fail_today"], 2);
+        assert_eq!(dash["logins_fail_24h"], 2);
+        let recent = dash["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 6);
+        assert_eq!(recent[0]["ts"], now);
+        assert_eq!(recent[0]["result"], "failure");
+
+        let ir = disp.build_ingressradar();
+        assert_eq!(ir["fail_24h"], 2);
+    }
+
+    #[test]
+    fn test_infer_node_cc_v3_parity_and_guarded_gb() {
+        // Previously missing countries restored to match v3 modules.lua:2381-2456
+        assert_eq!(infer_node_cc("🇦🇪 Dubai 01"), "AE");
+        assert_eq!(infer_node_cc("迪拜高速"), "AE");
+        assert_eq!(infer_node_cc("DXB-Edge"), "AE");
+        assert_eq!(infer_node_cc("阿根廷 01"), "AR");
+        assert_eq!(infer_node_cc("智利圣地亚哥"), "CL");
+        assert_eq!(infer_node_cc("哥伦比亚节点"), "CO");
+        assert_eq!(infer_node_cc("西班牙马德里"), "ES");
+        assert_eq!(infer_node_cc("MAD-01"), "ES");
+        assert_eq!(infer_node_cc("以色列特拉维夫"), "IL");
+        assert_eq!(infer_node_cc("TLV-01"), "IL");
+        assert_eq!(infer_node_cc("意大利米兰"), "IT");
+        assert_eq!(infer_node_cc("MXP-01"), "IT");
+        assert_eq!(infer_node_cc("马来西亚吉隆坡"), "MY");
+        assert_eq!(infer_node_cc("KUL-01"), "MY");
+        assert_eq!(infer_node_cc("泰国曼谷"), "TH");
+        assert_eq!(infer_node_cc("BKK-01"), "TH");
+        assert_eq!(infer_node_cc("土耳其伊斯坦布尔"), "TR");
+        assert_eq!(infer_node_cc("IST-01"), "TR");
+        assert_eq!(infer_node_cc("南非约翰内斯堡"), "ZA");
+        assert_eq!(infer_node_cc("JNB-01"), "ZA");
+        assert_eq!(infer_node_cc("新西兰奥克兰"), "NZ");
+        assert_eq!(infer_node_cc("乌克兰基辅"), "UA");
+        assert_eq!(infer_node_cc("沙特吉达"), "SA");
+        assert_eq!(infer_node_cc("波兰华沙"), "PL");
+        assert_eq!(infer_node_cc("爱尔兰都柏林"), "IE");
+
+        // Guarded GB tag: byte quantities MUST NEVER match GB (UK)!
+        assert_eq!(infer_node_cc("剩余流量：64.75 GB"), "");
+        assert_eq!(infer_node_cc("200GB 套餐"), "");
+        assert_eq!(infer_node_cc("10.5 GB"), "");
+        // Explicit GB country tags MUST match GB!
+        assert_eq!(infer_node_cc("[GB] Node 01"), "GB");
+        assert_eq!(infer_node_cc("(GB) Fast"), "GB");
+        assert_eq!(infer_node_cc("【GB】01"), "GB");
+        assert_eq!(infer_node_cc("GB-01"), "GB");
+        assert_eq!(infer_node_cc("Node_GB_02"), "GB");
+    }
+
+    #[tokio::test]
+    async fn test_proxymap_uses_full_proxyledger_and_effective_bytes_zero_default() {
+        let state_td = TestDir::new("pm-parity-state");
+        let tmp_td = TestDir::new("pm-parity-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        fs::write(
+            sd.join("appstats.json"),
+            r#"{
+                "proxy": { "ProxyGroup": 500000 },
+                "node": { "🇭🇰 HK-01": 400000, "StaleNode": 900000 },
+                "ph": {
+                    "github.com": {
+                        "b": 400000,
+                        "g": { "ProxyGroup": 400000 },
+                        "n": { "🇭🇰 HK-01": 400000 }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            sd.join("proxy_budget.json"),
+            r#"{"nodes":{"🇭🇰 HK-01":{"mult":2.0,"limit_gb":100}},"groups":{}}"#,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(sd, td).await;
+        let engine = ProxyEngineInfo {
+            engine: "honk".to_string(),
+            label: "Honk".to_string(),
+            api_addr: String::new(),
+            clash_addr: String::new(),
+            secret: String::new(),
+        };
+        let caps = json!({
+            "proxy_active": true,
+            "proxy_engine": "honk",
+            "proxy_label": "Honk",
+            "lucky": false,
+            "wg_home": false,
+        });
+
+        let mut health_map = HashMap::new();
+        health_map.insert(
+            "🇭🇰 HK-01".to_string(),
+            crate::honk::HonkNodeHealth {
+                id: "1".to_string(),
+                name: "🇭🇰 HK-01".to_string(),
+                protocol: Some("vless".to_string()),
+                latency_ms: Some(42.0),
+                state: Some("ok".to_string()),
+            },
+        );
+        let mut group_now = HashMap::new();
+        group_now.insert("ProxyGroup".to_string(), "🇭🇰 HK-01".to_string());
+
+        let pl = disp.build_proxyledger_with_live(
+            &engine,
+            &caps,
+            "total",
+            false,
+            &health_map,
+            &group_now,
+        );
+        // StaleNode filtered out via active_n, HK-01 retains top_hosts and 2x effective_bytes.
+        let nodes = pl["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["name"], "🇭🇰 HK-01");
+        assert_eq!(nodes[0]["effective_bytes"], 800000);
+        assert_eq!(nodes[0]["top_hosts"][0]["host"], "github.com");
+        assert_eq!(pl["stale_nodes"], 1);
+        let hosts = pl["hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["group"], "ProxyGroup");
+        assert_eq!(hosts[0]["node"], "🇭🇰 HK-01");
+    }
+
+    #[tokio::test]
+    async fn test_rpc_wgget_addresses_fallback_and_version_cache() {
+        let state_td = TestDir::new("wg-parity-state");
+        let tmp_td = TestDir::new("wg-parity-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        // wg0.conf omits `Address =` -> should fall back to wg-peers.json `address` first.
+        fs::write(sd.join("wg0.conf"), "[Interface]\nListenPort = 51820\n").unwrap();
+        fs::write(
+            sd.join("wg-peers.json"),
+            r#"{"address":["10.77.0.1/24"],"peers":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            td.join("zora-wgo-ver.json"),
+            r#"{"key":"mock","val":"wireguard-go v0.0.20230223"}"#,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(sd, td).await;
+        let wg1 = RpcDispatcher::dispatch(&disp, "wgget", json!({})).await.unwrap();
+        assert_eq!(wg1["success"], true);
+        assert_eq!(wg1["addresses"], json!(["10.77.0.1/24"]));
+        assert_eq!(wg1["version"], "wireguard-go v0.0.20230223");
+
+        // When wg-peers.json also omits `address`, default to ["10.66.0.1/24"].
+        fs::write(sd.join("wg-peers.json"), r#"{"peers":{}}"#).unwrap();
+        let disp2 = build_test_dispatcher(sd, td).await;
+        let wg2 = RpcDispatcher::dispatch(&disp2, "wgget", json!({})).await.unwrap();
+        assert_eq!(wg2["addresses"], json!(["10.66.0.1/24"]));
     }
 }

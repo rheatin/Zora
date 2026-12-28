@@ -21,7 +21,7 @@ use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 
-use crate::honk::DEFAULT_HONK_ADDR;
+use crate::honk::{HonkNodeHealth, ProxyEngineInfo, DEFAULT_HONK_ADDR};
 use crate::params::{param_bool, param_i64, param_str, param_usize};
 use crate::rpc::{is_non_proxy_ob, is_yyyy_mm_dd, top_hosts_json, val_u64, ZoraDispatcher};
 use crate::state::{
@@ -1217,15 +1217,76 @@ impl ZoraDispatcher {
     // 6. proxyledger
     // =========================================================================
     pub(crate) async fn rpc_proxyledger(&self, params: &Value) -> Value {
-        let range_raw = param_str(params, "range", "").trim().to_ascii_lowercase();
-        let rng = match range_raw.as_str() {
-            "today" | "yesterday" | "7d" | "month" | "total" => range_raw.as_str(),
-            _ => "total",
-        };
+        let range_raw = param_str(params, "range", "");
         let show_stale = param_bool(params, "show_stale", false);
 
         let engine = self.honk.detect_engine().await;
         let caps = self.build_capabilities(&engine).await;
+        let proxy_active = caps
+            .get("proxy_active")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if !proxy_active {
+            return self.build_proxyledger_with_live(
+                &engine,
+                &caps,
+                &range_raw,
+                show_stale,
+                &HashMap::new(),
+                &HashMap::new(),
+            );
+        }
+
+        let (health_map, _health_list, group_now) =
+            self.honk.fetch_nodes_and_groups(&engine).await;
+        self.build_proxyledger_with_live(
+            &engine,
+            &caps,
+            &range_raw,
+            show_stale,
+            &health_map,
+            &group_now,
+        )
+    }
+
+    pub(crate) async fn build_proxyledger_live(
+        &self,
+        engine: &ProxyEngineInfo,
+        caps: &Value,
+    ) -> Value {
+        let proxy_active = caps
+            .get("proxy_active")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !proxy_active {
+            return self.build_proxyledger_with_live(
+                engine,
+                caps,
+                "total",
+                false,
+                &HashMap::new(),
+                &HashMap::new(),
+            );
+        }
+        let (health_map, _health_list, group_now) = self.honk.fetch_nodes_and_groups(engine).await;
+        self.build_proxyledger_with_live(engine, caps, "total", false, &health_map, &group_now)
+    }
+
+    pub(crate) fn build_proxyledger_with_live(
+        &self,
+        engine: &ProxyEngineInfo,
+        caps: &Value,
+        range_raw: &str,
+        show_stale: bool,
+        health_map: &HashMap<String, HonkNodeHealth>,
+        group_now: &HashMap<String, String>,
+    ) -> Value {
+        let range_norm = range_raw.trim().to_ascii_lowercase();
+        let rng = match range_norm.as_str() {
+            "today" | "yesterday" | "7d" | "month" | "total" => range_norm.as_str(),
+            _ => "total",
+        };
         let proxy_active = caps
             .get("proxy_active")
             .and_then(|v| v.as_bool())
@@ -1270,11 +1331,9 @@ impl ZoraDispatcher {
             "groups": Value::Object(b_groups_map.clone()),
         });
 
-        let (health_map, _health_list, group_now) =
-            self.honk.fetch_nodes_and_groups(&engine).await;
         let mut active_g: HashSet<String> = HashSet::new();
         let mut gnow_leaves: HashSet<String> = HashSet::new();
-        for (gname, leaf) in &group_now {
+        for (gname, leaf) in group_now {
             if !gname.is_empty() && !is_non_proxy_ob(gname) {
                 active_g.insert(gname.clone());
             }

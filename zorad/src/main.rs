@@ -21,6 +21,7 @@ const DEFAULT_STATE_DIR: &str = "/etc/zora";
 const DEFAULT_TMP_DIR: &str = "/tmp";
 const DEFAULT_WAL_DIR: &str = "/tmp/zora-v4-wal";
 const DEFAULT_WAL_FLUSH_SECS: u64 = 120;
+const OPENWRT_TZ_PATH: &str = "/etc/TZ";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TOKIO_WORKER_THREADS: usize = 2;
 
@@ -785,7 +786,30 @@ fn build_serve_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+fn read_tz_file(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// OpenWrt writes a POSIX timezone string (e.g. `CST-8`) to `/etc/TZ` and often omits
+/// `/etc/localtime`. Static musl `localtime_r` reads the `TZ` env var (not `/etc/TZ`), so
+/// seed `TZ` from `/etc/TZ` at the start of `main()` while the process is still single-threaded.
+fn init_openwrt_tz() {
+    if std::env::var_os("TZ").is_none() {
+        if let Some(tz) = read_tz_file(std::path::Path::new(OPENWRT_TZ_PATH)) {
+            std::env::set_var("TZ", tz);
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    init_openwrt_tz();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match parse_args(&args) {
         Ok(c) => c,
@@ -1000,5 +1024,24 @@ mod tests {
     fn serve_runtime_caps_worker_threads() {
         let rt = build_serve_runtime().expect("build serve runtime");
         assert_eq!(rt.metrics().num_workers(), TOKIO_WORKER_THREADS);
+    }
+
+    #[test]
+    fn read_tz_file_trims_and_ignores_blank_or_missing() {
+        let base = std::env::temp_dir().join(format!("zorad-tz-test-{}", std::process::id()));
+        let valid = base.with_extension("valid");
+        let blank = base.with_extension("blank");
+        let missing = base.with_extension("missing");
+
+        std::fs::write(&valid, "  CST-8\r\n").expect("write valid tz");
+        std::fs::write(&blank, " \n\t\r\n").expect("write blank tz");
+        let _ = std::fs::remove_file(&missing);
+
+        assert_eq!(read_tz_file(&valid).as_deref(), Some("CST-8"));
+        assert_eq!(read_tz_file(&blank), None);
+        assert_eq!(read_tz_file(&missing), None);
+
+        let _ = std::fs::remove_file(&valid);
+        let _ = std::fs::remove_file(&blank);
     }
 }

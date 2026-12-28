@@ -2148,7 +2148,7 @@ impl ZoraDispatcher {
         }
 
         let bin_str = bin_path.to_string_lossy().to_string();
-        match run_cmd_bounded(&bin_str, &["apply", &ver], 60).await {
+        match run_cmd_bounded(&bin_str, &[&ver], 60).await {
             Ok((0, _, _)) => {
                 append_evlog(
                     &self.cfg.tmp_dir,
@@ -2976,11 +2976,11 @@ mod tests {
             .unwrap_or("")
             .contains("not found"));
 
-        // Mock updater script verifies safe argv ("apply", "<version>")
+        // Mock updater script verifies exact argv: single arg "<version>" (no "apply" prefix, matching v3 system.lua)
         let mock_bin = td.root.join("mock-zora-update");
         let marker = td.root.join("update-args.txt");
         let script = format!(
-            "#!/bin/sh\necho \"$1 $2\" > '{}'\nexit 0\n",
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$#\" \"$1\" > '{}'\nexit 0\n",
             marker.display()
         );
         write_text_atomic(&mock_bin, &script, 0o755).unwrap();
@@ -2990,7 +2990,7 @@ mod tests {
         assert_eq!(ok_upd["success"], true);
         assert_eq!(ok_upd["started"], true);
         assert_eq!(ok_upd["target"], "3.11.2");
-        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "apply 3.11.2");
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "1|3.11.2");
 
         // trafficreset clears flash + tmpfs traffic files and resets history
         write_json_atomic(

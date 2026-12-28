@@ -71,6 +71,134 @@ struct FeedsDocSlim {
     feeds: Vec<MaybeObj<FeedSlim>>,
 }
 
+#[derive(Deserialize)]
+struct NftListDoc {
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
+    nftables: Vec<NftListItem>,
+}
+
+#[derive(Deserialize)]
+struct NftListItem {
+    #[serde(default)]
+    set: Option<NftSetObj>,
+}
+
+#[derive(Deserialize)]
+struct NftSetObj {
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    name: String,
+    #[serde(default, deserialize_with = "de_vec_or_empty")]
+    elem: Vec<NftSetElemEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NftSetElemEntry {
+    Wrapped { elem: NftElemObj },
+    Prefix { prefix: NftPrefixObj },
+    Addr(String),
+    Other(#[allow(dead_code)] IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct NftElemObj {
+    val: NftElemVal,
+    #[serde(default)]
+    counter: Option<NftCounterObj>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NftElemVal {
+    Addr(String),
+    Prefix { prefix: NftPrefixObj },
+    Other(#[allow(dead_code)] IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct NftPrefixObj {
+    #[serde(default, deserialize_with = "de_string_or_default")]
+    addr: String,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    len: u64,
+}
+
+#[derive(Deserialize)]
+struct NftCounterObj {
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    packets: u64,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    bytes: u64,
+}
+
+/// Parses `nft -j list set inet zora_block blocked_ip4|blocked_ip6` JSON into
+/// `ip_or_cidr -> (drop_packets, drop_bytes)`.
+fn parse_nft_set_counters_json(raw: &str, out: &mut HashMap<String, (u64, u64)>) {
+    let Ok(doc) = serde_json::from_str::<NftListDoc>(raw) else {
+        return;
+    };
+    for item in doc.nftables {
+        let Some(set) = item.set else {
+            continue;
+        };
+        if set.name != "blocked_ip4" && set.name != "blocked_ip6" {
+            continue;
+        }
+        for entry in set.elem {
+            match entry {
+                NftSetElemEntry::Wrapped { elem } => {
+                    let addr = match elem.val {
+                        NftElemVal::Addr(ip) if !ip.is_empty() => ip,
+                        NftElemVal::Prefix { prefix } if !prefix.addr.is_empty() => {
+                            format!("{}/{}", prefix.addr, prefix.len)
+                        }
+                        NftElemVal::Addr(_)
+                        | NftElemVal::Prefix { .. }
+                        | NftElemVal::Other(_) => continue,
+                    };
+                    let (packets, bytes) = elem
+                        .counter
+                        .map(|c| (c.packets, c.bytes))
+                        .unwrap_or((0, 0));
+                    out.insert(addr, (packets, bytes));
+                }
+                NftSetElemEntry::Prefix { prefix } if !prefix.addr.is_empty() => {
+                    let addr = format!("{}/{}", prefix.addr, prefix.len);
+                    out.entry(addr).or_insert((0, 0));
+                }
+                NftSetElemEntry::Addr(ip) if !ip.is_empty() => {
+                    out.entry(ip).or_insert((0, 0));
+                }
+                NftSetElemEntry::Prefix { .. }
+                | NftSetElemEntry::Addr(_)
+                | NftSetElemEntry::Other(_) => {}
+            }
+        }
+    }
+}
+
+fn read_nft_ip_counters(need_v4: bool, need_v6: bool) -> HashMap<String, (u64, u64)> {
+    let mut out = HashMap::new();
+    for (set_name, needed) in [("blocked_ip4", need_v4), ("blocked_ip6", need_v6)] {
+        if !needed {
+            continue;
+        }
+        let Ok(output) = std::process::Command::new("nft")
+            .args(["-j", "list", "set", "inet", "zora_block", set_name])
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        if let Ok(raw) = std::str::from_utf8(&output.stdout) {
+            parse_nft_set_counters_json(raw, &mut out);
+        }
+    }
+    out
+}
+
 fn load_feed_names(path: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Some(doc) = read_json_typed::<FeedsDocSlim>(path) else {
@@ -1721,11 +1849,20 @@ impl ZoraDispatcher {
         )
         .unwrap_or_default();
 
+        let need_v4 = streamed.top.iter().any(|c| !c.ip.contains(':'));
+        let need_v6 = streamed.top.iter().any(|c| c.ip.contains(':'));
+        let ip_counters = if self.cfg.run_nft_selfcheck && (need_v4 || need_v6) {
+            read_nft_ip_counters(need_v4, need_v6)
+        } else {
+            HashMap::new()
+        };
+
         let feed_names = load_feed_names(&self.state_path("feeds.json"));
         let mut ips: Vec<Value> = Vec::with_capacity(streamed.top.len());
         for cand in streamed.top {
             let family = if cand.ip.contains(':') { "ipv6" } else { "ipv4" };
             let per_ip = cand.source != "feed";
+            let (drop_packets, drop_bytes) = ip_counters.get(&cand.ip).copied().unwrap_or((0, 0));
             let feed_name = cand
                 .feed
                 .as_ref()
@@ -1749,6 +1886,8 @@ impl ZoraDispatcher {
             if let Some(ev) = cand.evidence {
                 row.insert("evidence".to_string(), Value::String(ev));
             }
+            row.insert("drop_packets".to_string(), json!(drop_packets));
+            row.insert("drop_bytes".to_string(), json!(drop_bytes));
             row.insert("per_ip".to_string(), Value::Bool(per_ip));
             row.insert(
                 "category".to_string(),
@@ -2159,6 +2298,8 @@ mod tests {
         assert_eq!(res["ips"][0]["ip"], "198.51.100.2");
         assert_eq!(res["ips"][0]["family"], "ipv4");
         assert_eq!(res["ips"][0]["per_ip"], true);
+        assert_eq!(res["ips"][0]["drop_packets"], 0);
+        assert_eq!(res["ips"][0]["drop_bytes"], 0);
 
         let all = disp.rpc_iplist(&json!({ "limit": 0 }));
         assert_eq!(all["shown"], 5);
@@ -2171,9 +2312,106 @@ mod tests {
             .unwrap();
         assert_eq!(feed_row["feed_name"], "FireHOL");
         assert_eq!(feed_row["per_ip"], false);
+        assert_eq!(feed_row["drop_packets"], 0);
+        assert_eq!(feed_row["drop_bytes"], 0);
         let cats = all["categories"].as_array().unwrap();
         assert!(cats.iter().any(|c| c["key"] == "ssh" && c["count"] == 2));
         assert!(cats.iter().any(|c| c["key"] == "import" && c["count"] == 1));
+    }
+
+    #[test]
+    fn test_parse_nft_set_counters_json() {
+        let mut out = HashMap::new();
+        let v4_json = json!({
+            "nftables": [
+                { "metainfo": { "version": "1.1.6" } },
+                {
+                    "set": {
+                        "family": "inet",
+                        "name": "blocked_ip4",
+                        "table": "zora_block",
+                        "elem": [
+                            {
+                                "elem": {
+                                    "val": "198.51.100.2",
+                                    "counter": { "packets": 42, "bytes": 3360 }
+                                }
+                            },
+                            {
+                                "elem": {
+                                    "val": { "prefix": { "addr": "203.0.113.0", "len": 24 } },
+                                    "counter": { "packets": 7, "bytes": 420 }
+                                }
+                            },
+                            {
+                                "elem": {
+                                    "val": "198.51.100.3"
+                                }
+                            },
+                            "10.0.0.5",
+                            { "prefix": { "addr": "10.1.0.0", "len": 16 } },
+                            { "range": ["192.0.2.1", "192.0.2.5"] }
+                        ]
+                    }
+                },
+                {
+                    "set": {
+                        "family": "inet",
+                        "name": "blocked_mac",
+                        "table": "zora_block",
+                        "elem": [
+                            {
+                                "elem": {
+                                    "val": "aa:bb:cc:dd:ee:01",
+                                    "counter": { "packets": 99, "bytes": 9900 }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let v6_json = json!({
+            "nftables": [
+                {
+                    "set": {
+                        "family": "inet",
+                        "name": "blocked_ip6",
+                        "table": "zora_block",
+                        "elem": [
+                            {
+                                "elem": {
+                                    "val": "2001:db8::1",
+                                    "counter": { "packets": 3, "bytes": 240 }
+                                }
+                            },
+                            {
+                                "elem": {
+                                    "val": { "prefix": { "addr": "2001:db8:1::", "len": 48 } },
+                                    "counter": { "packets": 9, "bytes": 720 }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        parse_nft_set_counters_json(&v4_json, &mut out);
+        parse_nft_set_counters_json(&v6_json, &mut out);
+        parse_nft_set_counters_json("not valid json", &mut out);
+
+        assert_eq!(out.get("198.51.100.2"), Some(&(42, 3360)));
+        assert_eq!(out.get("203.0.113.0/24"), Some(&(7, 420)));
+        assert_eq!(out.get("198.51.100.3"), Some(&(0, 0)));
+        assert_eq!(out.get("10.0.0.5"), Some(&(0, 0)));
+        assert_eq!(out.get("10.1.0.0/16"), Some(&(0, 0)));
+        assert_eq!(out.get("2001:db8::1"), Some(&(3, 240)));
+        assert_eq!(out.get("2001:db8:1::/48"), Some(&(9, 720)));
+        assert!(!out.contains_key("aa:bb:cc:dd:ee:01"));
     }
 
     #[tokio::test]

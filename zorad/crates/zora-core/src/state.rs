@@ -1770,6 +1770,15 @@ pub struct StorageInfo {
     pub used_kb: u64,
     pub avail_kb: u64,
     pub pct: f64,
+    pub mount: String,
+}
+
+fn calc_storage_pct(used_kb: u64, total_kb: u64) -> f64 {
+    if total_kb > 0 {
+        ((used_kb as f64 * 1000.0 / total_kb as f64) + 0.5).floor() / 10.0
+    } else {
+        0.0
+    }
 }
 
 pub fn statvfs_storage(path: &str) -> Option<StorageInfo> {
@@ -1791,16 +1800,13 @@ pub fn statvfs_storage(path: &str) -> Option<StorageInfo> {
     let total_kb = total_bytes / 1024;
     let used_kb = used_bytes / 1024;
     let avail_kb = avail_bytes / 1024;
-    let pct = if total_kb > 0 {
-        ((used_kb as f64 * 1000.0 / total_kb as f64).floor()) / 10.0
-    } else {
-        0.0
-    };
+    let pct = calc_storage_pct(used_kb, total_kb);
     Some(StorageInfo {
         total_kb,
         used_kb,
         avail_kb,
         pct,
+        mount: path.to_string(),
     })
 }
 
@@ -2593,12 +2599,10 @@ pub fn read_gateway_static() -> GatewayStatic {
     let mut openwrt_ver = String::new();
     let mut arch = std::env::consts::ARCH.to_string();
     if let Some(raw) = read_string_bounded(Path::new("/etc/openwrt_release"), 4096) {
-        for line in raw.lines() {
-            if let Some(v) = line.strip_prefix("DISTRIB_RELEASE=") {
-                openwrt_ver = unquote_uci(v);
-            } else if let Some(v) = line.strip_prefix("DISTRIB_ARCH=") {
-                arch = unquote_uci(v);
-            }
+        let (ver, parsed_arch) = parse_openwrt_release(&raw);
+        openwrt_ver = ver;
+        if let Some(a) = parsed_arch {
+            arch = a;
         }
     }
 
@@ -2611,6 +2615,32 @@ pub fn read_gateway_static() -> GatewayStatic {
         openwrt_ver,
         kernel,
     }
+}
+
+fn parse_openwrt_release(raw: &str) -> (String, Option<String>) {
+    let mut openwrt_ver = String::new();
+    let mut ow_rel = String::new();
+    let mut arch = None;
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = unquote_uci(v);
+        if v.is_empty() {
+            continue;
+        }
+        match k {
+            "DISTRIB_DESCRIPTION" => openwrt_ver = v,
+            "DISTRIB_RELEASE" => ow_rel = v,
+            "DISTRIB_ARCH" => arch = Some(v),
+            _ => {}
+        }
+    }
+    if openwrt_ver.is_empty() {
+        openwrt_ver = ow_rel;
+    }
+    (openwrt_ver, arch)
 }
 
 pub fn read_temp_c() -> Option<f64> {
@@ -3180,5 +3210,46 @@ config host
         assert_eq!(pol.evlog_max_lines, 200);
         assert_eq!(pol.traffic_1h_days, 30);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_openwrt_release_prefers_description_then_release() {
+        let both = r#"
+DISTRIB_ID='OpenWrt'
+DISTRIB_RELEASE='25.12.6'
+DISTRIB_REVISION='r29000-abcdef'
+DISTRIB_ARCH='x86_64'
+DISTRIB_DESCRIPTION='OpenWrt 25.12.6 r29000-abcdef'
+"#;
+        let (ver, arch) = parse_openwrt_release(both);
+        assert_eq!(ver, "OpenWrt 25.12.6 r29000-abcdef");
+        assert_eq!(arch.as_deref(), Some("x86_64"));
+
+        // Ensure DISTRIB_RELEASE appearing after DISTRIB_DESCRIPTION does not clobber it
+        let reversed = "DISTRIB_DESCRIPTION=\"OpenWrt 25.12.6\"\nDISTRIB_RELEASE=\"25.12.6\"\n";
+        let (ver, arch) = parse_openwrt_release(reversed);
+        assert_eq!(ver, "OpenWrt 25.12.6");
+        assert_eq!(arch, None);
+
+        // Fallback to DISTRIB_RELEASE when DISTRIB_DESCRIPTION is empty or absent
+        let fallback = "DISTRIB_DESCRIPTION=''\nDISTRIB_RELEASE='25.12.6'\nDISTRIB_ARCH='aarch64'\n";
+        let (ver, arch) = parse_openwrt_release(fallback);
+        assert_eq!(ver, "25.12.6");
+        assert_eq!(arch.as_deref(), Some("aarch64"));
+    }
+
+    #[test]
+    fn test_statvfs_storage_mount_and_rounding() {
+        let info = statvfs_storage("/").expect("statvfs('/') should succeed");
+        assert_eq!(info.mount, "/");
+        assert!(info.total_kb > 0);
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["mount"], "/");
+
+        // Half-up rounding to 1 decimal place matching v3 traffic.lua
+        assert_eq!(calc_storage_pct(0, 0), 0.0);
+        assert_eq!(calc_storage_pct(1, 3), 33.3);
+        assert_eq!(calc_storage_pct(2, 3), 66.7);
+        assert_eq!(calc_storage_pct(1235, 10000), 12.4);
     }
 }
