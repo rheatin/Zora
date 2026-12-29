@@ -80,7 +80,8 @@ function fmtCountryHtml(cc) {
 	return esc(fmtCountryFlag(c));
 }
 function readSlowPollSec() {
-	var s = (zrpc && typeof zrpc.getSlowPollIntervalSec === 'function') ? Number(zrpc.getSlowPollIntervalSec()) : 15;
+	var s = (zrpc && typeof zrpc.getSlowPollIntervalSec === 'function') ? Number(zrpc.getSlowPollIntervalSec())
+		: ((zrpc && typeof zrpc.getSlowPollSec === 'function') ? Number(zrpc.getSlowPollSec()) : 15);
 	return (s === 5 || s === 15 || s === 30) ? s : 15;
 }
 function hasZoraCore() {
@@ -652,6 +653,7 @@ return view.extend({
 			var spSec = Number(remotePrefs.slow_poll_sec);
 			var spNorm = (spSec === 5 || spSec === 15 || spSec === 30) ? spSec : 15;
 			this.slowPollSec = (typeof zrpc.setSlowPollIntervalSec === 'function') ? zrpc.setSlowPollIntervalSec(spNorm, true) : spNorm;
+			if (this.surface === 'dashboard' && this.byId && this.byId('zora-orb-live-tag')) this.updateOrbCard();
 		}
 		if (remotePrefs.dns_poll_sec !== undefined && remotePrefs.dns_poll_sec !== null && remotePrefs.dns_poll_sec !== '') {
 			var dpSec = Number(remotePrefs.dns_poll_sec);
@@ -789,7 +791,25 @@ return view.extend({
 		return this._slowPromise;
 	},
 
+	getSlowPollSecSafe: function() {
+		var s = Number(this.slowPollSec);
+		return (s === 5 || s === 15 || s === 30) ? s : readSlowPollSec();
+	},
 	getSlowPollMs: function() { return Math.max(5, Number(this.slowPollSec) || 15) * 1000; },
+	formatOrbLiveTag: function() {
+		return this.livePaused ? T('common.paused') : (this.getSlowPollSecSafe() + 's ' + T('common.sync'));
+	},
+	applySlowPollSec: function(sec) {
+		var n = Number(sec);
+		this.slowPollSec = (n === 5 || n === 15 || n === 30) ? n : readSlowPollSec();
+		if (this.surface === 'dashboard') {
+			this.updateOrbCard();
+			if (!this.livePaused && !document.hidden && !this._slowInFlight && (Date.now() - this.lastSlowFetch >= this.getSlowPollMs())) {
+				var self = this;
+				this.fetchSlowDashboard(false).then(function(ok) { if (ok) self.updateAllWidgets(true); }).catch(function() {});
+			}
+		}
+	},
 
 	fetchAllDashboardData: function(forceSlow) {
 		if (forceSlow) return Promise.all([this.fetchFastTraffic(), this.fetchSlowDashboard(true)]).then(function() { return { didSlow: true }; });
@@ -862,7 +882,8 @@ return view.extend({
 			section: this.settingsSection,
 			onBack: function() { self.switchSurface('dashboard', false); },
 			onSectionChange: function(sec) { self.settingsSection = sec; self.syncUrlHash(); },
-			onPollChange: function(sec) { self.pollSec = sec; self.pollTick = 0; self.updateClientsHeader(); self.updateOrbCard(); },
+			onPollChange: function(sec) { self.pollSec = sec; self.pollTick = 0; self.updateClientsHeader(); },
+			onSlowPollChange: function(sec) { self.applySlowPollSec(sec); },
 			onResetBento: function() {
 				self.layout = zrpc.resetBentoLayout(); self.bentoLayout = self.layout;
 				if (self.surface === 'dashboard') { self.rebuildBentoGrid(); self.fetchAllDashboardData(true).then(function() { self.updateAllWidgets(); }); }
@@ -1497,7 +1518,7 @@ return view.extend({
 							E('span', { 'style': 'opacity:0.35;font-size:11px;' }, '·'),
 							orbUpdPill,
 							E('span', { 'class': 'zora-card-status', 'id': 'zora-orb-status-pill', 'style': 'color:var(--ok);' }, [E('span', { 'class': 'zora-status-dot' }), E('span', {}, T('common.healthy'))]),
-							E('span', { 'class': 'orb-live-tag mono tabular zora-muted-note', 'id': 'zora-orb-live-tag' }, self.pollSec + 's ' + T('common.live'))
+							E('span', { 'class': 'orb-live-tag mono tabular zora-muted-note', 'id': 'zora-orb-live-tag', 'title': T('orb.live_tag_title') }, self.formatOrbLiveTag())
 						]),
 						E('div', { 'class': 'orb-hw-line mono tabular', 'id': 'zora-orb-hw-line' }, 'Load -- · Up --')
 					])
@@ -2433,7 +2454,9 @@ return view.extend({
 			setTextIf(gr.stunBtn, stunBtnLabel);
 			if (gr.stunBtn.disabled !== stunBusy) gr.stunBtn.disabled = stunBusy;
 		}
-		setTextIf(this.byId('zora-orb-live-tag'), this.livePaused ? T('common.paused') : (this.pollSec + 's ' + T('common.live')));
+		var liveTagEl = this.byId('zora-orb-live-tag');
+		setTextIf(liveTagEl, this.formatOrbLiveTag());
+		setTitleIf(liveTagEl, T('orb.live_tag_title'));
 		var ipv6Btn = this.byId('zora-act-ipv6'), panicBtn = this.byId('zora-act-panic'), adBtn = this.byId('zora-act-adblock');
 		if (ipv6Btn) ipv6Btn.classList.toggle('is-on', !!d.ipv6_on);
 		if (panicBtn) panicBtn.classList.toggle('is-on', panicOn);
@@ -6221,10 +6244,10 @@ return view.extend({
 					if (!d.skipRemote && !d.fromSetter) zrpc.syncRemotePrefs({ poll_sec: cur });
 				}
 				self.pollTick = 0;
-				if (self.surface === 'dashboard') { self.updateClientsHeader(); self.updateOrbCard(); }
+				if (self.surface === 'dashboard') { self.updateClientsHeader(); }
 			} else if (key === 'slow_poll_sec') {
 				var sp = (d.sec !== undefined && d.sec !== null) ? Number(d.sec) : readSlowPollSec();
-				self.slowPollSec = (sp === 5 || sp === 15 || sp === 30) ? sp : readSlowPollSec();
+				self.applySlowPollSec(sp);
 			} else if (key === 'dns_poll_sec') {
 				if (self.zwidgets && typeof self.zwidgets.syncDnsLiveTimer === 'function') self.zwidgets.syncDnsLiveTimer();
 			} else if (key === 'site_probe_sec') {
@@ -6235,8 +6258,8 @@ return view.extend({
 		};
 		window.addEventListener('zora:poll-changed', this._onPollChanged);
 		this._onSlowPollChanged = function(ev) {
-			var sec = (ev && ev.detail && ev.detail.sec) ? Number(ev.detail.sec) : readSlowPollSec();
-			self.slowPollSec = (sec === 5 || sec === 15 || sec === 30) ? sec : readSlowPollSec();
+			var sec = (ev && ev.detail && ev.detail.sec !== undefined && ev.detail.sec !== null) ? Number(ev.detail.sec) : readSlowPollSec();
+			self.applySlowPollSec(sec);
 		};
 		window.addEventListener('zora:slow-poll-changed', this._onSlowPollChanged);
 		window.addEventListener('zora:reset-bento', function() {
@@ -6268,11 +6291,12 @@ return view.extend({
 			if (!ev || !ev.key) return;
 			if (ev.key === 'zora_poll_sec') {
 				self.pollSec = zrpc.getPollIntervalSec(); self.pollTick = 0;
-				if (self.surface === 'dashboard') { self.updateClientsHeader(); self.updateOrbCard(); }
+				if (self.surface === 'dashboard') self.updateClientsHeader();
 				if (window.ZoraShell && window.ZoraShell.syncStudioUI) window.ZoraShell.syncStudioUI();
 				window.dispatchEvent(new CustomEvent('zora:poll-changed', { detail: { key: 'poll_sec', sec: self.pollSec, skipRemote: true, fromSetter: true } }));
 			} else if (ev.key === 'zora_slow_poll_sec') {
-				self.slowPollSec = readSlowPollSec();
+				self.applySlowPollSec(readSlowPollSec());
+				if (window.ZoraShell && window.ZoraShell.syncStudioUI) window.ZoraShell.syncStudioUI();
 				window.dispatchEvent(new CustomEvent('zora:slow-poll-changed', { detail: { sec: self.slowPollSec } }));
 				window.dispatchEvent(new CustomEvent('zora:poll-changed', { detail: { key: 'slow_poll_sec', sec: self.slowPollSec, skipRemote: true, fromSetter: true } }));
 			} else if (ev.key === 'zora_dns_poll_sec') {

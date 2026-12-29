@@ -40,6 +40,7 @@ var PAIRS = {
 	// 14 Card Descriptions
 	'card.clients.desc': ['全局直连与代理分流比例，以及 LAN 终端实时速率、限速与阻断控制', 'Global direct/proxy split and per-client live rates, throttling, and blocking'],
 	'card.orb.desc': ['网关硬件规格、CPU/内存/连接数负载、WAN/LAN 服务矩阵及快捷开关', 'Gateway hardware specs, CPU/memory/conntrack load, service status, and quick controls'],
+	'orb.live_tag_title': ['网关数据刷新间隔（跟随「概览卡片刷新」设置）', 'Gateway refresh cadence (follows Dashboard Slow Refresh)'],
 	'card.live_chart.desc': ['上传与下载对称实时吞吐波形，支持全部/代理/直连切换、单位切换与游标回看', 'Mirrored real-time throughput waveform with All/Proxy/Direct toggle, unit toggle, and cursor scrub'],
 	'card.proxy_map.desc': ['路由器 WAN、反代/WireGuard 节点、全球代理流向与节点倍率账本', 'WAN egress, reverse proxy/WireGuard endpoints, global flow map, and node ledger'],
 	'card.device_timeline.desc': ['按 15 分钟粒度记录全网终端过去 24 小时的在线、活跃与离线变更', '15-minute resolution log of client online, active, and offline transitions over 24h'],
@@ -96,6 +97,7 @@ var PAIRS = {
 	'common.direct': ['直连', 'Direct'],
 	'common.proxy': ['代理', 'Proxy'],
 	'common.live': ['实时', 'Live'],
+	'common.sync': ['刷新', 'sync'],
 	'common.paused': ['已暂停', 'Paused'],
 	'common.all': ['全部', 'All'],
 	'common.close': ['关闭', 'Close'],

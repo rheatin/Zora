@@ -3361,6 +3361,58 @@ check('P6.30 Scheme C Time-Slice 3-tier slider UI, archive-lock hot hours, unifi
 	);
 });
 
+check('P6.31 Polling-interval label honesty for Gateway slowPollSec & Domains dns_poll_sec', () => {
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
+
+	// 1) Gateway (#zora-orb-live-tag) must use slowPollSec, never pollSec
+	assert.ok(
+		!/zora-orb-live-tag[^\n]*pollSec/.test(overviewSrc),
+		'overview.js #zora-orb-live-tag must not bind fast pollSec'
+	);
+	assert.ok(
+		overviewSrc.includes("getSlowPollSecSafe: function()") &&
+		overviewSrc.includes("formatOrbLiveTag: function()") &&
+		overviewSrc.includes("this.getSlowPollSecSafe() + 's ' + T('common.sync')") &&
+		overviewSrc.includes("'id': 'zora-orb-live-tag', 'title': T('orb.live_tag_title') }, self.formatOrbLiveTag()") &&
+		overviewSrc.includes("setTextIf(liveTagEl, this.formatOrbLiveTag());"),
+		'overview.js #zora-orb-live-tag must format from slowPollSec with orb.live_tag_title tooltip'
+	);
+	assert.ok(
+		overviewSrc.includes("applySlowPollSec: function(sec)") &&
+		overviewSrc.includes("onSlowPollChange: function(sec) { self.applySlowPollSec(sec); }") &&
+		/key === 'slow_poll_sec'[\s\S]{0,160}self\.applySlowPollSec\(/.test(overviewSrc) &&
+		/_onSlowPollChanged = function\(ev\)[\s\S]{0,180}self\.applySlowPollSec\(/.test(overviewSrc) &&
+		/applySlowPollSec: function\(sec\)[\s\S]{0,480}this\.updateOrbCard\(\)[\s\S]{0,260}this\.fetchSlowDashboard\(false\)/.test(overviewSrc),
+		'overview.js slow_poll_sec handlers must immediately updateOrbCard and trigger fetchSlowDashboard when due'
+	);
+	for (const key of ['common.sync', 'orb.live_tag_title']) {
+		const re = new RegExp(`'${key.replace(/\./g, '\\.')}':\\s*\\['[^']+',\\s*'[^']+'\\]`);
+		assert.ok(re.test(i18nSrc), `i18n.js missing symmetric zh/en key "${key}"`);
+	}
+
+	// 2) Domains (dns_radar) Blocked Hits tab must derive cadence dynamically from zrpc.getDnsPollSec()
+	assert.ok(
+		!widgetsSrc.includes("'实时 3s'") && !widgetsSrc.includes("'live 3s'"),
+		'widgets.js DNS Radar Hits tab must not hardcode "实时 3s" or "live 3s"'
+	);
+	assert.ok(
+		widgetsSrc.includes('function getDnsPollSecSafe()') &&
+		widgetsSrc.includes('zrpc.getDnsPollSec') &&
+		widgetsSrc.includes("var dnsSec = getDnsPollSecSafe();") &&
+		/var panelSig = \[\s*lang,\s*curRange,\s*selfHitsView,\s*this\.dnsFrozen \? 1 : 0,\s*dnsSec,/.test(widgetsSrc) &&
+		widgetsSrc.includes("('live ' + dnsSec + 's')") &&
+		widgetsSrc.includes("('实时 ' + dnsSec + 's')") &&
+		widgetsSrc.includes("(en ? 'manual' : '手动')"),
+		'widgets.js DNS Radar Hits tab must read getDnsPollSec(), include dnsSec in panelSig, and handle manual (0s) mode'
+	);
+	assert.ok(
+		/k === 'dns_poll_sec'[\s\S]{0,120}inst\.syncDnsLiveTimer\(\);[\s\S]{0,80}if \(inst\.data && inst\.data\.dns_radar\) inst\.updateDnsRadar\(\);/.test(widgetsSrc),
+		'widgets.js _onPollChanged must re-render DNS Radar immediately on dns_poll_sec change when data is loaded'
+	);
+});
+
 // ============================================================================
 // Summary
 // ============================================================================
