@@ -2717,6 +2717,7 @@ return baseclass.extend({
 		if (same) return;
 		var d = this.data.autodirect || {};
 		var targetGrp = (d.config && d.config.target_group) ? String(d.config.target_group) : 'AutoDirect';
+		var srcGrp = String((d.src_group || (d.config && d.config.source_group)) || '').trim() || 'Final';
 		var rawGroups = Array.isArray(d.groups) ? d.groups : [];
 		var skipSet = { 'final': 1, 'match': 1, 'block': 1, 'reject': 1 };
 		var seenGrp = {}, ordered = [];
@@ -2802,12 +2803,12 @@ return baseclass.extend({
 		exclBtn.type = 'button';
 		exclBtn.className = 'zora-ad-route-item is-muted';
 		exclBtn.setAttribute('role', 'menuitem');
-		exclBtn.textContent = en ? 'Keep Proxy (Exclude)' : '保持代理（加入排除）';
+		exclBtn.textContent = en ? ('Keep ' + srcGrp + ' (Exclude)') : ('保持 ' + srcGrp + '（加入排除）');
 		exclBtn.addEventListener('click', function() {
 			closePop();
 			zrpc.callAutoDirectAct('ignore', domName).then(function(res) {
 				if (res && res.success === false) throw new Error(res.error || (en ? 'Action failed' : '操作失败'));
-				toast(en ? ('Kept as proxy: ' + domName) : ('已设为保持代理: ' + domName), 'ok');
+				toast(en ? ('Kept in ' + srcGrp + ' (excluded): ' + domName) : ('已保留在 ' + srcGrp + '（加入排除）: ' + domName), 'ok');
 				if (self._adProbeState) delete self._adProbeState[domName];
 				return safeCall(zrpc.callAutoDirectView());
 			}).then(function(res) {
@@ -2950,8 +2951,9 @@ return baseclass.extend({
 			var p = (self._adProbeState && self._adProbeState[dom || '']) || null;
 			return p ? [p.state || '', p.tls_s != null ? p.tls_s : '', p.code != null ? p.code : '', p.grade || '', p.rule || '', p.host || '', p.error || ''].join('~') : '';
 		};
+		var srcGrp = String((d.src_group || (d.config && d.config.source_group)) || '').trim() || 'Final';
 		var adSig = [
-			lang, d.enabled ? 1 : 0, d.run_hour != null ? d.run_hour : '', writable ? 1 : 0, lastRun.updated || 0, Number(lastRun.members_count || 0),
+			lang, d.enabled ? 1 : 0, d.run_hour != null ? d.run_hour : '', writable ? 1 : 0, srcGrp, lastRun.updated || 0, Number(lastRun.members_count || 0),
 			lastRun.status || '', consec, errMsg,
 			dryRun.running ? 1 : 0, dryTs, dryLog.length, dryLog.length ? dryLog[dryLog.length - 1] : '',
 			this._adDryOpen ? 1 : 0, this._adDryPending ? 1 : 0, this._adDryDismissed ? 1 : 0,
@@ -2987,7 +2989,7 @@ return baseclass.extend({
 				var probeTip = en ? 'Test direct reachability now without changing active rules' : '立即临时直连测试该域名，不修改当前规则';
 				var retestTip = en ? 'Retest direct reachability' : '重新直连测试';
 				var probeHtml = '', actsHtml = '';
-				var routeTip = en ? 'Choose a policy group or keep proxied' : '手动选择策略组或保持代理';
+				var routeTip = en ? ('Choose a policy group or keep in ' + srcGrp) : ('手动选择策略组或保持 ' + srcGrp);
 				if (probeState === 'probing') {
 					actsHtml = '<button type="button" class="micro-pill is-xs" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" disabled>' + esc(en ? 'Testing…' : '测试中…') + '</button>';
 				} else if (probeState === 'ok') {
