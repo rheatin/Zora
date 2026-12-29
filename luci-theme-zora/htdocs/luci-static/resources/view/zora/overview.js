@@ -5584,7 +5584,11 @@ return view.extend({
 		};
 		var appFlowsHtml = function(clientIp, appName) {
 			var af = appFlowsFor(clientIp, appName);
-			return af.length ? af.map(subflowHtml).join('') : '<div class="zora-ts-empty zora-ts-subempty">' + esc(Ltxt('Top 连接中暂无该应用明细', 'No matching flow in Top flows')) + '</div>';
+			if (af.length) return af.map(subflowHtml).join('');
+			var emptyMsg = (capFlows > 0 && totalFlowsRaw > capFlows)
+				? Tf('ts.no_app_flows_capped', { cap: capFlows, total: totalFlowsRaw }, '该应用连接未进入本帧 Top {cap} 采样（全网共 {total} 条流），可在「设置 → 系统 → 存储策略」调大单分钟流采样上限', 'Connection fell outside this frame\'s Top {cap} sample ({total} total flows). Increase Max Flows/Min in Settings → System → Storage Policy.')
+				: Tf('ts.no_app_flows_agg', null, '本时刻仅保留了应用流量汇总，未记录该应用的单条连接明细', 'Only aggregated app traffic was kept for this slice; no individual flow target was retained.');
+			return '<div class="zora-ts-empty zora-ts-subempty">' + esc(emptyMsg) + '</div>';
 		};
 		var appIconHtml = function(appRaw, appClass) {
 			return (zicons && typeof zicons.appBadgeHTML === 'function') ? zicons.appBadgeHTML(appRaw, appClass || '', 16, 'is-micro') : '';

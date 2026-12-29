@@ -6,7 +6,7 @@
 //! older than [`ARCHIVE_HOT_RAM_FRAMES`] are flushed to daily multi-member
 //! `.jsonl.gz` files and evicted from hot RAM.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -483,7 +483,7 @@ impl MinuteAccumulator {
         });
         apps.truncate(MINUTE_TOP_APPS);
 
-        let mut flows: Vec<SliceFlow> = self
+        let flows: Vec<SliceFlow> = self
             .flows
             .iter()
             .map(|((src_ip, target, app, route), acc)| SliceFlow {
@@ -498,14 +498,7 @@ impl MinuteAccumulator {
                 bytes: acc.bytes,
             })
             .collect();
-        flows.sort_by(|a, b| {
-            flow_sort_total(b)
-                .cmp(&flow_sort_total(a))
-                .then_with(|| b.bytes.cmp(&a.bytes))
-                .then_with(|| a.src_ip.cmp(&b.src_ip))
-                .then_with(|| a.target.cmp(&b.target))
-        });
-        flows.truncate(max_flows);
+        let flows = stratified_truncate_flows(flows, &clients, max_flows, true);
 
         let total_clients = total_clients.max(clients.len());
         let total_apps = total_apps.max(apps.len());
@@ -573,7 +566,12 @@ impl MinuteSliceRing {
             self.frames.pop_front();
         }
         for frame in &mut self.frames {
-            frame.flows.truncate(self.max_flows);
+            frame.flows = stratified_truncate_flows(
+                std::mem::take(&mut frame.flows),
+                &frame.clients,
+                self.max_flows,
+                true,
+            );
         }
     }
 
@@ -764,7 +762,7 @@ impl MinuteSliceRing {
                 c.apps.truncate(MINUTE_TOP_CLIENT_APPS);
             }
             f.apps.truncate(MINUTE_TOP_APPS);
-            f.flows.truncate(ring.max_flows);
+            f.flows = stratified_truncate_flows(f.flows, &f.clients, ring.max_flows, true);
             if ring.frames.back().is_some_and(|last| last.ts == f.ts) {
                 ring.frames.pop_back();
             }
@@ -1045,7 +1043,7 @@ pub fn query_archive_window(
         f.total_clients = f.total_clients.max(f.clients.len());
         f.total_apps = f.total_apps.max(f.apps.len());
         f.total_flows = f.total_flows.max(f.flows.len());
-        f.flows.truncate(max_flows);
+        f.flows = stratified_truncate_flows(f.flows, &f.clients, max_flows, true);
         Some(f)
     } else {
         Some(merge_minute_snapshots(&matched, requested_ts, max_flows))
@@ -1249,7 +1247,7 @@ fn merge_minute_snapshots(
     });
     apps.truncate(MINUTE_TOP_APPS);
 
-    let mut flows: Vec<SliceFlow> = flow_map
+    let flows: Vec<SliceFlow> = flow_map
         .into_iter()
         .map(|((src_ip, target, app, route), acc)| SliceFlow {
             src_ip,
@@ -1263,14 +1261,7 @@ fn merge_minute_snapshots(
             bytes: acc.bytes,
         })
         .collect();
-    flows.sort_by(|a, b| {
-        flow_sort_total(b)
-            .cmp(&flow_sort_total(a))
-            .then_with(|| b.bytes.cmp(&a.bytes))
-            .then_with(|| a.src_ip.cmp(&b.src_ip))
-            .then_with(|| a.target.cmp(&b.target))
-    });
-    flows.truncate(max_flows);
+    let flows = stratified_truncate_flows(flows, &clients, max_flows, true);
 
     MinuteSnapshot {
         ts: best_ts,
@@ -1289,6 +1280,85 @@ fn merge_minute_snapshots(
 
 fn flow_sort_total(f: &SliceFlow) -> u64 {
     f.dn_bps.saturating_add(f.up_bps)
+}
+
+/// Sort flows and truncate to `cap` using stratified per-`(client, app)` guarantee + global fill.
+///
+/// Pass 1 guarantees each visible `(client.ip, client_app.app)` keeps its top-ranked representative
+/// flow whenever `visible.len() <= cap` so expanding any app in the UI never shows empty sub-flows.
+/// Pass 2 fills remaining slots in global sorted order, preserving strict sort order in output.
+fn stratified_truncate_flows(
+    mut flows: Vec<SliceFlow>,
+    clients: &[SliceClient],
+    cap: usize,
+    rate_first: bool,
+) -> Vec<SliceFlow> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    if rate_first {
+        flows.sort_by(|a, b| {
+            flow_sort_total(b)
+                .cmp(&flow_sort_total(a))
+                .then_with(|| b.bytes.cmp(&a.bytes))
+                .then_with(|| a.src_ip.cmp(&b.src_ip))
+                .then_with(|| a.target.cmp(&b.target))
+        });
+    } else {
+        flows.sort_by(|a, b| {
+            b.bytes
+                .cmp(&a.bytes)
+                .then_with(|| flow_sort_total(b).cmp(&flow_sort_total(a)))
+                .then_with(|| a.src_ip.cmp(&b.src_ip))
+                .then_with(|| a.target.cmp(&b.target))
+        });
+    }
+    if flows.len() <= cap {
+        return flows;
+    }
+
+    let mut visible: HashSet<(&str, &str)> = HashSet::new();
+    for c in clients {
+        for a in &c.apps {
+            visible.insert((c.ip.as_str(), a.app.trim()));
+        }
+    }
+
+    let mut picked = vec![false; flows.len()];
+    let mut picked_count = 0usize;
+
+    // Pass 1 (Guarantee): reserve 1 representative flow per visible (client, app).
+    if !visible.is_empty() {
+        let mut guaranteed_pairs: HashSet<(&str, &str)> =
+            HashSet::with_capacity(visible.len().min(cap));
+        for (idx, f) in flows.iter().enumerate() {
+            if picked_count >= cap {
+                break;
+            }
+            let key = (f.src_ip.as_str(), f.app.trim());
+            if visible.contains(&key) && guaranteed_pairs.insert(key) {
+                picked[idx] = true;
+                picked_count += 1;
+            }
+        }
+    }
+
+    // Pass 2 (Global fill): fill remaining slots in sorted rank order.
+    for is_picked in &mut picked {
+        if picked_count >= cap {
+            break;
+        }
+        if !*is_picked {
+            *is_picked = true;
+            picked_count += 1;
+        }
+    }
+
+    flows
+        .into_iter()
+        .zip(picked)
+        .filter_map(|(f, keep)| keep.then_some(f))
+        .collect()
 }
 
 /// Sort/truncate Top-N lists and record one contiguous tick into the bounded ring.
@@ -1323,14 +1393,7 @@ pub fn record_tick_snapshot(ring: &mut VecDeque<TickSnapshot>, mut snap: TickSna
             .then_with(|| a.app.cmp(&b.app))
     });
     snap.apps.truncate(TOP_APPS);
-    snap.flows.sort_by(|a, b| {
-        flow_sort_total(b)
-            .cmp(&flow_sort_total(a))
-            .then_with(|| b.bytes.cmp(&a.bytes))
-            .then_with(|| a.src_ip.cmp(&b.src_ip))
-            .then_with(|| a.target.cmp(&b.target))
-    });
-    snap.flows.truncate(TOP_FLOWS);
+    snap.flows = stratified_truncate_flows(snap.flows, &snap.clients, TOP_FLOWS, true);
 
     if let Some(last) = ring.back() {
         if snap.ts < last.ts {
@@ -1542,11 +1605,8 @@ fn aggregate_history_slice(entries: &[&FlowLogEntry], window_sec: u64) -> Histor
     apps.truncate(TOP_APPS);
 
     let total_flows = entries.len();
-    let flows: Vec<SliceFlow> = entries
-        .iter()
-        .take(HISTORY_FLOW_CAP)
-        .map(|e| flow_to_slice(e))
-        .collect();
+    let raw_flows: Vec<SliceFlow> = entries.iter().copied().map(flow_to_slice).collect();
+    let flows = stratified_truncate_flows(raw_flows, &clients, HISTORY_FLOW_CAP, false);
     HistorySliceAgg {
         clients,
         apps,
@@ -2913,5 +2973,110 @@ mod tests {
         assert!(arch_dir.join("notes.txt").exists());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_stratified_flow_truncation_guarantees_visible_client_apps() {
+        let mut c = client("192.168.1.42", 60_000);
+        c.name = "Chars-Air".to_string();
+        c.bytes = 750_800;
+        let mut apple_app = app_entry("Apple", 60_000, 600_000, false);
+        apple_app.flows = 60;
+        let mut gcm_app = app_entry("Googlefcm", 0, 150_800, false);
+        gcm_app.flows = 1;
+        c.apps = vec![apple_app, gcm_app];
+
+        let mut flows: Vec<SliceFlow> = (0..60u64)
+            .map(|i| SliceFlow {
+                src_ip: "192.168.1.42".to_string(),
+                target: format!("apple-{i:02}.icloud.com"),
+                app: "Apple".to_string(),
+                route: "proxy".to_string(),
+                is_direct: false,
+                is_final: false,
+                dn_bps: (i + 1) * 1_000,
+                up_bps: 0,
+                bytes: 10_000,
+            })
+            .collect();
+        flows.push(SliceFlow {
+            src_ip: "192.168.1.42".to_string(),
+            target: "mtalk.google.com".to_string(),
+            app: "Googlefcm".to_string(),
+            route: "proxy".to_string(),
+            is_direct: false,
+            is_final: false,
+            dn_bps: 0,
+            up_bps: 0,
+            bytes: 150_800,
+        });
+
+        let raw_snap = TickSnapshot {
+            ts: 1202,
+            dn_bps: 60_000,
+            up_bps: 0,
+            clients: vec![c],
+            apps: vec![
+                SliceApp {
+                    app: "Apple".to_string(),
+                    class: "other".to_string(),
+                    total_bps: 60_000,
+                },
+                SliceApp {
+                    app: "Googlefcm".to_string(),
+                    class: "other".to_string(),
+                    total_bps: 0,
+                },
+            ],
+            flows,
+            ..TickSnapshot::default()
+        };
+
+        // 1. 2s ring truncation (cap = TOP_FLOWS = 50)
+        let mut ring = VecDeque::new();
+        record_tick_snapshot(&mut ring, raw_snap.clone());
+        let snap = ring.back().unwrap();
+        assert_eq!(snap.flows.len(), TOP_FLOWS);
+        assert_eq!(snap.total_flows, 61);
+        assert!(
+            snap.flows.iter().any(|f| {
+                f.src_ip == "192.168.1.42"
+                    && f.app == "Googlefcm"
+                    && f.target == "mtalk.google.com"
+                    && f.bytes == 150_800
+            }),
+            "Googlefcm representative flow must survive TOP_FLOWS truncation"
+        );
+        assert_eq!(snap.flows[0].app, "Apple");
+        assert_eq!(snap.flows[0].target, "apple-59.icloud.com");
+        assert_eq!(snap.flows[TOP_FLOWS - 1].app, "Googlefcm");
+
+        // 2. 1m ring rollover truncation (cap = 20)
+        let mut mring = MinuteSliceRing::new(60, 20);
+        assert!(!mring.record_tick(&raw_snap, None));
+        assert!(mring.record_tick(
+            &TickSnapshot {
+                ts: 1262,
+                dn_bps: 100,
+                clients: vec![client("192.168.1.99", 100)],
+                ..TickSnapshot::default()
+            },
+            None,
+        ));
+        let rolled = mring.query_window(1210, 10).unwrap();
+        assert_eq!(rolled.flows.len(), 20);
+        assert_eq!(rolled.total_flows, 61);
+        assert!(
+            rolled.flows.iter().any(|f| {
+                f.src_ip == "192.168.1.42"
+                    && f.app == "Googlefcm"
+                    && f.target == "mtalk.google.com"
+                    && f.bytes == 150_800
+            }),
+            "Googlefcm representative flow must survive 1m rollover truncation"
+        );
+        assert_eq!(rolled.flows[0].app, "Apple");
+        assert_eq!(rolled.flows[0].target, "apple-59.icloud.com");
+        assert_eq!(rolled.flows[19].app, "Googlefcm");
     }
 }

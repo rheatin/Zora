@@ -417,6 +417,8 @@ var PAIRS = {
 	'ts.lat_dns': ['本地 DNS', 'Local DNS'],
 	'ts.lat_proxy': ['代理节点', 'Proxy RTT'],
 	'ts.lat_loss': ['丢包', 'Loss'],
+	'ts.no_app_flows_capped': ['该应用连接未进入本帧 Top {cap} 采样（全网共 {total} 条流），可在「设置 → 系统 → 存储策略」调大单分钟流采样上限', 'Connection fell outside this frame\'s Top {cap} sample ({total} total flows). Increase Max Flows/Min in Settings → System → Storage Policy.'],
+	'ts.no_app_flows_agg': ['本时刻仅保留了应用流量汇总，未记录该应用的单条连接明细', 'Only aggregated app traffic was kept for this slice; no individual flow target was retained.'],
 
 	// Storage Policy (Time-Slice)
 	'st.ts_1m_hours': ['时刻透视保留时长', 'Time-Slice 1m Retention'],
