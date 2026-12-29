@@ -2226,18 +2226,57 @@ return view.extend({
 			var svcHtml = '<button type="button" class="orb-svc-chip ' + (svcInstalled === 0 ? 'is-idle' : (svcAllOk ? 'is-ok' : 'is-down')) + '" data-orb-svc-all="1" title="' + esc((svcTipLines.length ? (svcTipLines.join(' · ') + ' · ') : '') + Ltxt('点击查看全部服务', 'Click to view all services')) + '"><i class="orb-svc-dot" aria-hidden="true"></i><span>' + esc(svcSummaryTxt) + '</span><span style="opacity:0.55;margin-left:2px;">···</span></button>';
 
 			var stun = this._orbStun || gw.stun || null, stunBusy = !!this._orbStunBusy, natDotCls = 'is-nat', natStatusHtml = '';
+			var buildStunTip = function(st, fallbackVerdict, okCnt, totCnt) {
+				if (!st) return '';
+				var lines = [st.verdict || st.error || fallbackVerdict || ''];
+				var hasRes = Array.isArray(st.results) && st.results.length > 0;
+				var proxiedCnt = Number(st.proxied_count || 0);
+				if (hasRes && !proxiedCnt) {
+					proxiedCnt = st.results.filter(function(r) { return r && r.ok && r.proxied; }).length;
+				}
+				var effOk = okCnt != null ? okCnt : (st.ok_count != null ? Number(st.ok_count) : (hasRes ? st.results.filter(function(r) { return r && r.ok && !r.proxied; }).length : null));
+				var effTot = totCnt != null ? totCnt : (st.total_count != null ? Number(st.total_count) : (hasRes ? st.results.filter(function(r) { return r && !r.proxied; }).length : null));
+				if (hasRes) {
+					var totalProbed = st.results.length;
+					if (effOk != null && effTot != null) {
+						lines.push(Ltxt(
+							'直连统计 ' + effOk + '/' + effTot + (proxiedCnt > 0 ? ('（另有 ' + proxiedCnt + ' 个经代理已排除，共 ' + totalProbed + ' 个节点）') : ('（共 ' + totalProbed + ' 个节点）')),
+							'Direct ' + effOk + '/' + effTot + (proxiedCnt > 0 ? (' (' + proxiedCnt + ' proxied excluded, ' + totalProbed + ' probed)') : (' (' + totalProbed + ' probed)'))
+						));
+					}
+					st.results.forEach(function(r) {
+						if (!r || typeof r !== 'object') return;
+						var reg = r.region ? ('[' + r.region + '] ') : '';
+						var srv = r.server || ((r.host && r.port) ? (r.host + ':' + r.port) : (r.host || ''));
+						var detail = r.ok
+							? (r.proxied ? (Ltxt('代理 ', 'proxy ') + (r.mapped || '')) : ('✓ ' + (r.mapped || '')))
+							: ('✗ ' + (r.error || Ltxt('超时', 'timeout')));
+						lines.push(reg + srv + ' · ' + detail);
+					});
+				} else if (effOk != null && effTot != null && effTot > 0) {
+					var estTotal = effTot + proxiedCnt;
+					lines.push(Ltxt(
+						'直连统计 ' + effOk + '/' + effTot + (proxiedCnt > 0 ? ('（另有 ' + proxiedCnt + ' 个经代理已排除，共 ' + estTotal + ' 个节点）') : ('（共 ' + estTotal + ' 个节点）')),
+						'Direct ' + effOk + '/' + effTot + (proxiedCnt > 0 ? (' (' + proxiedCnt + ' proxied excluded, ' + estTotal + ' probed)') : (' (' + estTotal + ' probed)'))
+					));
+				}
+				return lines.filter(Boolean).join('\n');
+			};
 			if (stunBusy) {
 				natStatusHtml = '<span class="orb-nat-val is-idle">' + esc(Ltxt('检测中…', 'Probing…')) + '</span>';
 			} else if (stun && stun.fullcone === true) {
-				var okCnt = stun.ok_count != null ? Number(stun.ok_count) : (Array.isArray(stun.results) ? stun.results.filter(function(r) { return r && r.ok; }).length : null);
-				var totCnt = stun.total_count != null ? Number(stun.total_count) : (Array.isArray(stun.results) ? stun.results.length : null);
+				var okCnt = stun.ok_count != null ? Number(stun.ok_count) : (Array.isArray(stun.results) ? stun.results.filter(function(r) { return r && r.ok && !r.proxied; }).length : null);
+				var totCnt = stun.total_count != null ? Number(stun.total_count) : (Array.isArray(stun.results) ? stun.results.filter(function(r) { return r && !r.proxied; }).length : null);
 				var ratioTxt = (okCnt != null && totCnt != null && totCnt > 0) ? (okCnt + '/' + totCnt) : '';
-				natStatusHtml = '<span class="orb-nat-val is-ok" title="' + esc(stun.verdict || 'Fullcone (NAT1)') + '">Fullcone (NAT1)</span>' + (ratioTxt ? ('<span class="orb-net-meta mono">' + esc(ratioTxt) + '</span>') : '');
+				var stunTip = buildStunTip(stun, 'Fullcone (NAT1)', okCnt, totCnt);
+				natStatusHtml = '<span class="orb-nat-val is-ok" title="' + esc(stunTip) + '">Fullcone (NAT1)</span>' + (ratioTxt ? ('<span class="orb-net-meta mono" title="' + esc(stunTip) + '">' + esc(ratioTxt) + '</span>') : '');
 			} else if (stun && stun.ok && !stun.fullcone) {
 				var uPorts = Number(stun.unique_ports) || 0, portTxt = uPorts > 0 ? ('(' + uPorts + Ltxt(' 端口', ' ports') + ')') : '';
-				natStatusHtml = '<span class="orb-nat-val is-warn" title="' + esc(stun.verdict || 'Symmetric') + '">Symmetric</span>' + (portTxt ? ('<span class="orb-net-meta">' + esc(portTxt) + '</span>') : '');
+				var symTip = buildStunTip(stun, 'Symmetric');
+				natStatusHtml = '<span class="orb-nat-val is-warn" title="' + esc(symTip) + '">Symmetric</span>' + (portTxt ? ('<span class="orb-net-meta" title="' + esc(symTip) + '">' + esc(portTxt) + '</span>') : '');
 			} else if (stun) {
-				natStatusHtml = '<span class="orb-nat-val is-idle" title="' + esc(stun.verdict || stun.error || '') + '">' + esc(Ltxt('探测失败', 'Inconclusive')) + '</span>';
+				var failTip = buildStunTip(stun, '');
+				natStatusHtml = '<span class="orb-nat-val is-idle" title="' + esc(failTip) + '">' + esc(Ltxt('探测失败', 'Inconclusive')) + '</span>';
 			} else {
 				natStatusHtml = '<span class="orb-net-empty">' + esc(Ltxt('未检测', 'Not probed')) + '</span>';
 			}

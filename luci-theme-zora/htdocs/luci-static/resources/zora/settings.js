@@ -5617,16 +5617,9 @@ return baseclass.extend({
 
 					'<article class="bento-card zora-set-card" id="zora-sys-diag-card">' +
 						'<div class="card-head">' +
-							'<div><h2 class="card-title">' + esc(L('网络诊断', 'Diagnostics')) + '</h2><p class="zora-card-desc">' + esc(L('Fullcone STUN NAT 探测、服务连通探测节点与流量计数器重置', 'Fullcone STUN NAT probe, connectivity probe sites & traffic counter reset')) + '</p></div>' +
+							'<div><h2 class="card-title">' + esc(L('探测节点', 'Probe Targets')) + '</h2><p class="zora-card-desc">' + esc(L('自定义 NAT FullCone (STUN) 与服务连通探测节点（供网关、延迟与分流诊断卡片使用）', 'Customize NAT FullCone (STUN) and connectivity probe targets for Gateway, Latency & Split-Routing cards')) + '</p></div>' +
 						'</div>' +
-						'<div class="zora-set-stack">' +
-							'<div class="zora-btn-row">' +
-								'<button type="button" class="btn-tactile" id="zora-sys-stun">' + esc(L('STUN 探测', 'Run STUN Check')) + '</button>' +
-								'<button type="button" class="btn-ghost is-danger-txt" id="zora-sys-tr-reset">' + esc(L('重置流量统计', 'Reset Traffic Stats')) + '</button>' +
-							'</div>' +
-							'<div id="zora-sys-stun-out" class="zora-muted-note mono"></div>' +
-						'</div>' +
-						'<div class="zora-diag-probes" id="zora-diag-stun">' +
+						'<div class="zora-diag-probes is-first" id="zora-diag-stun">' +
 							'<div class="zora-diag-probes-head">' +
 								'<div class="zora-diag-probes-title-wrap">' +
 									'<div class="zora-diag-probes-title-row">' +
@@ -5897,66 +5890,6 @@ return baseclass.extend({
 				});
 			});
 		});
-
-		var stunBtn = document.getElementById('zora-sys-stun');
-		var stunOut = document.getElementById('zora-sys-stun-out');
-		if (stunBtn && stunOut) {
-			stunBtn.addEventListener('click', function() {
-				stunBtn.disabled = true;
-				stunOut.textContent = L('正在向 STUN 节点发起探测…', 'Probing STUN endpoints...');
-				zrpc.callStunCheck().then(function(res) {
-					if (!res || res.success === false) throw new Error((res && res.error) || L('STUN 探测失败', 'STUN probe failed'));
-					var summaryTxt = (res.verdict || '') + ' · ' + L('端口数', 'Ports') + ': ' + (res.unique_ports || 0) + ' · ' + L('IP 数', 'IPs') + ': ' + (res.unique_ips || 0);
-					var rows = Array.isArray(res.results) ? res.results : (Array.isArray(res.probes) ? res.probes : []);
-					if (rows.length) {
-						var rowsHtml = rows.map(function(item) {
-							if (!item || typeof item !== 'object') return '';
-							var srv = String(item.server || ((item.host && item.port) ? (item.host + ':' + item.port) : (item.host || '')));
-							var reg = String(item.region || '').toUpperCase();
-							var isCn = reg === 'CN';
-							var mapped = String(item.mapped || ((item.ip && item.port) ? (item.ip + ':' + item.port) : (item.ip || '')));
-							var detailHtml = item.ok
-								? ('<span class="mono tabular" style="color:var(--ok);">' + esc(mapped || 'OK') + '</span>' + (item.proxied ? (' <span class="badge-pill is-xs is-warn">' + esc(L('代理', 'Proxy')) + '</span>') : ''))
-								: ('<span style="color:var(--danger);">' + esc(item.error || L('超时', 'timed out')) + '</span>');
-							return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:3px 0;border-top:1px dashed var(--hairline);">' +
-								'<span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">' +
-									'<span class="badge-pill is-xs ' + (isCn ? 'is-ok' : 'is-accent') + '">' + esc(reg || 'INTL') + '</span>' +
-									'<span class="mono" style="word-break:break-all;">' + esc(srv) + '</span>' +
-								'</span>' +
-								'<span style="display:inline-flex;align-items:center;gap:4px;">' + detailHtml + '</span>' +
-							'</div>';
-						}).join('');
-						stunOut.innerHTML = '<div style="font-weight:600;color:var(--ink-primary);">' + esc(summaryTxt) + '</div>' +
-							'<div style="margin-top:6px;display:flex;flex-direction:column;">' + rowsHtml + '</div>';
-					} else {
-						stunOut.textContent = summaryTxt;
-					}
-					toast(res.fullcone ? L('Fullcone EIM NAT 检测通过', 'Fullcone EIM NAT verified') : (res.verdict || L('STUN 检测完成', 'STUN check done')), res.fullcone ? 'ok' : 'warn');
-				}).catch(function(e) {
-					stunOut.textContent = e.message || L('STUN 探测失败', 'STUN probe failed');
-				}).finally(function() { stunBtn.disabled = false; });
-			});
-		}
-
-		var trReset = document.getElementById('zora-sys-tr-reset');
-		if (trReset) {
-			trReset.addEventListener('click', function() {
-				zConfirm(L('确认重置实时与历史流量统计？此操作将清空所有实时与历史流量记录。', 'Reset traffic statistics counters? All live and historical traffic buckets will be cleared.'), {
-					title: L('重置流量统计', 'Reset Traffic Stats'),
-					confirmText: L('确认重置', 'Reset'),
-					danger: true
-				}).then(function(ok) {
-					if (!ok) return;
-					trReset.disabled = true;
-					return zrpc.callTrafficReset().then(function() {
-						toast(L('流量统计已重置', 'Traffic statistics reset'), 'ok');
-						self.refreshStorageCard();
-					}).catch(function(e) {
-						toast(e.message || L('重置失败', 'Reset failed'), 'danger');
-					}).finally(function() { trReset.disabled = false; });
-				});
-			});
-		}
 
 		var diagStunBox = document.getElementById('zora-diag-stun');
 		if (diagStunBox) {
