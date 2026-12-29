@@ -5,6 +5,7 @@
 *.sha256
 /out/
 /dist/
+/demo/dist/
 /sdk/
 
 # honk 配置含订阅源与令牌，禁止入库

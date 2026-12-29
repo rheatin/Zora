@@ -22,7 +22,9 @@
   <a href="#install">安装与热更新</a> ·
   <a href="#architecture">系统架构</a> ·
   <a href="#benchmark">性能基准</a> ·
-  <a href="#cli">命令行参考</a>
+  <a href="#cli">命令行参考</a> ·
+  <a href="docs/api.md">Core API</a> ·
+  <a href="demo/README.md">在线演示</a>
 </p>
 
 <br />
