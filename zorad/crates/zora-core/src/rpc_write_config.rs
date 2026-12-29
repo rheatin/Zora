@@ -52,7 +52,7 @@ const FEATURE_KEYS: [&str; 8] = [
     "wg",
 ];
 
-const PREF_KEYS: [&str; 17] = [
+const PREF_KEYS: [&str; 18] = [
     "bento",
     "poll_sec",
     "slow_poll_sec",
@@ -70,6 +70,7 @@ const PREF_KEYS: [&str; 17] = [
     "palette_custom",
     "iface_colors",
     "site_probes",
+    "stun_servers",
 ];
 
 const ALLOWED_SVG_TAGS: [&str; 8] = [
@@ -268,6 +269,90 @@ fn validate_site_probes(arr: &[Value]) -> Option<Vec<Value>> {
         }));
     }
     Some(out)
+}
+
+pub(crate) fn is_valid_stun_host(host: &str) -> bool {
+    (1..=128).contains(&host.len())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && host.bytes().any(|b| b.is_ascii_alphanumeric())
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && !host.contains("..")
+}
+
+pub(crate) fn parse_stun_port(v: Option<&Value>) -> Option<u16> {
+    match v {
+        None => Some(3478),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .filter(|&p| (1..=65535).contains(&p))
+            .map(|p| p as u16),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            trimmed.parse::<u16>().ok().filter(|&p| p >= 1)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn normalize_stun_region(v: Option<&Value>) -> Option<&'static str> {
+    let s = v.and_then(Value::as_str)?.trim();
+    if s.eq_ignore_ascii_case("CN") {
+        Some("CN")
+    } else if s.eq_ignore_ascii_case("INTL") {
+        Some("INTL")
+    } else {
+        None
+    }
+}
+
+fn validate_stun_servers(arr: &[Value]) -> Result<Vec<Value>, String> {
+    if arr.len() > 12 {
+        return Err("too many stun_servers (max 12)".to_string());
+    }
+    let mut seen: HashSet<(String, u16)> = HashSet::with_capacity(arr.len());
+    let mut out: Vec<Value> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            return Err("invalid stun_servers".to_string());
+        };
+        let Some(host) = obj
+            .get("host")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|h| is_valid_stun_host(h))
+        else {
+            return Err("invalid stun_servers".to_string());
+        };
+        let Some(port) = parse_stun_port(obj.get("port")) else {
+            return Err("invalid stun_servers".to_string());
+        };
+        let Some(region) = normalize_stun_region(obj.get("region")) else {
+            return Err("invalid stun_servers".to_string());
+        };
+        let enabled = match obj.get("enabled") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err("invalid stun_servers".to_string()),
+        };
+        if !seen.insert((host.to_ascii_lowercase(), port)) {
+            continue;
+        }
+        out.push(json!({
+            "host": host,
+            "port": port,
+            "region": region,
+            "enabled": enabled,
+        }));
+    }
+    Ok(out)
 }
 
 fn parse_payload_object(
@@ -843,6 +928,7 @@ impl ZoraDispatcher {
 
         let mut clean = Map::new();
         let mut remove_keys: Vec<String> = Vec::new();
+        let mut stun_servers_updated = false;
         for (k, v) in incoming {
             if !PREF_KEYS.contains(&k.as_str()) {
                 continue;
@@ -955,6 +1041,20 @@ impl ZoraDispatcher {
                     }
                     _ => return err_resp("invalid site_probes"),
                 },
+                "stun_servers" => match &v {
+                    Value::Null => {
+                        remove_keys.push(k);
+                        stun_servers_updated = true;
+                    }
+                    Value::Array(arr) => match validate_stun_servers(arr) {
+                        Ok(normalized) => {
+                            clean.insert(k, Value::Array(normalized));
+                            stun_servers_updated = true;
+                        }
+                        Err(e) => return err_resp(e),
+                    },
+                    _ => return err_resp("invalid stun_servers"),
+                },
                 "lang" => {
                     let Some(s) = v.as_str() else {
                         return err_resp("invalid lang");
@@ -1022,6 +1122,11 @@ impl ZoraDispatcher {
             return err_resp(format!("cannot save prefs: {e}"));
         }
         self.invalidate_path(&path);
+        if stun_servers_updated {
+            if let Ok(mut g) = self.stun_cache.lock() {
+                *g = None;
+            }
+        }
         append_evlog(&self.cfg.tmp_dir, "info", "action", "prefsset: updated ui_prefs");
 
         json!({
@@ -3041,6 +3146,143 @@ mod tests {
         assert!(reset["prefs"].get("site_probes").is_none());
         let after_reset = disp.rpc_prefsget();
         assert!(after_reset["prefs"].get("site_probes").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_prefsset_stun_servers_validation_and_roundtrip() {
+        let td = TestDir::new("prefs-stun-servers");
+        let disp = build_dispatcher(&td, false).await;
+
+        // Seed stun_cache to verify prefsset invalidates it on update
+        {
+            let mut g = disp.stun_cache.lock().unwrap();
+            *g = Some((std::time::Instant::now(), json!({"cached": true})));
+        }
+
+        // Valid servers: trims whitespace, defaults port=3478, accepts numeric string port,
+        // normalizes region case-insensitively, defaults enabled=true, preserves enabled=false,
+        // deduplicates by (host.to_ascii_lowercase(), port) keeping first.
+        let ok = disp.rpc_prefsset(&json!({
+            "payload": {
+                "stun_servers": [
+                    {
+                        "host": " stun.miwifi.com ",
+                        "region": " cn "
+                    },
+                    {
+                        "host": "stun.l.google.com",
+                        "port": "19302",
+                        "region": "intl",
+                        "enabled": false
+                    },
+                    {
+                        "host": "STUN.MIWIFI.COM",
+                        "port": 3478,
+                        "region": "INTL",
+                        "enabled": false
+                    },
+                    {
+                        "host": "stun.miwifi.com",
+                        "port": 18000,
+                        "region": "CN"
+                    }
+                ]
+            }
+        }));
+        assert_eq!(ok["success"], true);
+        assert!(disp.stun_cache.lock().unwrap().is_none());
+
+        let expected = json!([
+            {
+                "host": "stun.miwifi.com",
+                "port": 3478,
+                "region": "CN",
+                "enabled": true
+            },
+            {
+                "host": "stun.l.google.com",
+                "port": 19302,
+                "region": "INTL",
+                "enabled": false
+            },
+            {
+                "host": "stun.miwifi.com",
+                "port": 18000,
+                "region": "CN",
+                "enabled": true
+            }
+        ]);
+        assert_eq!(ok["prefs"]["stun_servers"], expected);
+        let got = disp.rpc_prefsget();
+        assert_eq!(got["prefs"]["stun_servers"], expected);
+
+        // Reject >12 items with explicit error message
+        let too_many: Vec<Value> = (0..13)
+            .map(|i| {
+                json!({
+                    "host": format!("stun{i}.example.com"),
+                    "port": 3478,
+                    "region": "INTL"
+                })
+            })
+            .collect();
+        let res_too_many = disp.rpc_prefsset(&json!({"payload": {"stun_servers": too_many}}));
+        assert_eq!(res_too_many["success"], false);
+        assert_eq!(res_too_many["error"], "too many stun_servers (max 12)");
+
+        // Reject malformed entries and non-array/non-null types
+        let long_host = format!("{}.com", "a".repeat(125));
+        for bad in [
+            json!("not-an-array"),
+            json!({"host": "stun.example.com", "region": "INTL"}),
+            json!(123),
+            json!(["not-an-object"]),
+            json!([{"host": "", "region": "CN"}]),
+            json!([{"host": "   ", "region": "CN"}]),
+            json!([{"host": long_host, "region": "CN"}]),
+            json!([{"host": ".stun.example.com", "region": "CN"}]),
+            json!([{"host": "stun.example.com.", "region": "CN"}]),
+            json!([{"host": "-stun.example.com", "region": "CN"}]),
+            json!([{"host": "stun.example.com-", "region": "CN"}]),
+            json!([{"host": "stun..example.com", "region": "CN"}]),
+            json!([{"host": ".-.", "region": "CN"}]),
+            json!([{"host": "stun_bad.example.com", "region": "CN"}]),
+            json!([{"host": "stun.example.com:3478", "region": "CN"}]),
+            json!([{"host": "stun.example.com/a", "region": "CN"}]),
+            json!([{"host": "stun.example.com", "port": 0, "region": "CN"}]),
+            json!([{"host": "stun.example.com", "port": 65536, "region": "CN"}]),
+            json!([{"host": "stun.example.com", "port": -1, "region": "CN"}]),
+            json!([{"host": "stun.example.com", "port": 3478.5, "region": "CN"}]),
+            json!([{"host": "stun.example.com", "port": "0", "region": "CN"}]),
+            json!([{"host": "stun.example.com", "port": "abc", "region": "CN"}]),
+            json!([{"host": "stun.example.com", "port": true, "region": "CN"}]),
+            json!([{"host": "stun.example.com"}]),
+            json!([{"host": "stun.example.com", "region": "US"}]),
+            json!([{"host": "stun.example.com", "region": ""}]),
+            json!([{"host": "stun.example.com", "region": 1}]),
+            json!([{"host": "stun.example.com", "region": "CN", "enabled": "yes"}]),
+        ] {
+            let res = disp.rpc_prefsset(&json!({"payload": {"stun_servers": bad}}));
+            assert_eq!(res["success"], false);
+            assert_eq!(res["error"], "invalid stun_servers");
+        }
+
+        // Empty array is valid
+        let empty_arr = disp.rpc_prefsset(&json!({"payload": {"stun_servers": []}}));
+        assert_eq!(empty_arr["success"], true);
+        assert_eq!(empty_arr["prefs"]["stun_servers"], json!([]));
+
+        // Re-seed stun_cache and verify null reset clears both stored pref and stun_cache
+        {
+            let mut g = disp.stun_cache.lock().unwrap();
+            *g = Some((std::time::Instant::now(), json!({"cached": true})));
+        }
+        let reset = disp.rpc_prefsset(&json!({"payload": {"stun_servers": null}}));
+        assert_eq!(reset["success"], true);
+        assert!(reset["prefs"].get("stun_servers").is_none());
+        assert!(disp.stun_cache.lock().unwrap().is_none());
+        let after_reset = disp.rpc_prefsget();
+        assert!(after_reset["prefs"].get("stun_servers").is_none());
     }
 
     #[tokio::test]

@@ -37,6 +37,70 @@ function Tf(key, vars, zhFb, enFb) {
 	}
 	return fb;
 }
+var DEFAULT_STUN_SERVERS = [
+	{ host: 'stun.chat.bilibili.com', port: 3478, region: 'CN', enabled: true, builtin: true },
+	{ host: 'stun.miwifi.com', port: 3478, region: 'CN', enabled: true, builtin: true },
+	{ host: 'stun.douyucdn.cn', port: 18000, region: 'CN', enabled: true, builtin: true },
+	{ host: 'stun.voipbuster.com', port: 3478, region: 'INTL', enabled: true, builtin: true },
+	{ host: 'stun.cloudflare.com', port: 3478, region: 'INTL', enabled: true, builtin: true },
+	{ host: 'stun.l.google.com', port: 19302, region: 'INTL', enabled: true, builtin: true }
+];
+var DEFAULT_STUN_MAP = {};
+DEFAULT_STUN_SERVERS.forEach(function(s) { DEFAULT_STUN_MAP[s.host.toLowerCase() + ':' + s.port] = s; });
+var MAX_STUN_SERVERS = 12;
+
+function isValidStunHost(host) {
+	if (typeof host !== 'string') return false;
+	var h = host.trim();
+	if (!h || h.length > 128 || h.indexOf('..') !== -1) return false;
+	if (!/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,126}[a-zA-Z0-9]?$/.test(h)) return false;
+	var last = h.charAt(h.length - 1);
+	return last !== '.' && last !== '-';
+}
+function parseStunPort(val) {
+	var raw = String(val == null ? '' : val).trim();
+	if (!/^\d+$/.test(raw)) return 0;
+	var n = parseInt(raw, 10);
+	return (n >= 1 && n <= 65535) ? n : 0;
+}
+function stunServerKey(host, port) {
+	return String(host || '').trim().toLowerCase() + ':' + Number(port || 0);
+}
+function cloneStunServer(s) {
+	return {
+		host: s.host,
+		port: s.port,
+		region: s.region,
+		enabled: s.enabled !== false,
+		builtin: !!s.builtin
+	};
+}
+function getConfiguredStunServers() {
+	var saved = (typeof zrpc.getStunServers === 'function') ? zrpc.getStunServers() : null;
+	if (!Array.isArray(saved) || !saved.length) return DEFAULT_STUN_SERVERS.map(cloneStunServer);
+	var out = [], seen = Object.create(null);
+	for (var i = 0; i < saved.length && out.length < MAX_STUN_SERVERS; i++) {
+		var item = saved[i];
+		if (!item || typeof item !== 'object') continue;
+		var host = String(item.host || '').trim();
+		var port = parseStunPort(item.port);
+		if (!isValidStunHost(host) || !port) continue;
+		var key = stunServerKey(host, port);
+		if (seen[key]) continue;
+		var def = Object.prototype.hasOwnProperty.call(DEFAULT_STUN_MAP, key) ? DEFAULT_STUN_MAP[key] : null;
+		var regRaw = String(item.region || '').trim().toUpperCase();
+		var region = (regRaw === 'CN' || regRaw === 'INTL') ? regRaw : (def ? def.region : 'INTL');
+		out.push({
+			host: def ? def.host : host,
+			port: port,
+			region: region,
+			enabled: item.enabled !== false,
+			builtin: !!def
+		});
+		seen[key] = true;
+	}
+	return out.length ? out : DEFAULT_STUN_SERVERS.map(cloneStunServer);
+}
 function dscpPillCls(name) {
 	var u = String(name || '').trim().toUpperCase();
 	if (u === 'EF') return 'is-dscp-ef';
@@ -859,7 +923,7 @@ return baseclass.extend({
 		this.bodyEl = E('div', { 'class': 'zora-settings-body', id: 'zora-settings-body' });
 		if (!this.bodyEl._zoraDirtyBound) {
 			this.bodyEl._zoraDirtyBound = true;
-			var SKIP_DIRTY = { 'zora-g-ip-filter': 1, 'zora-evlog-q': 1, 'zora-dnslog-q': 1, 'zora-dnslog-qtype': 1, 'zora-flowlog-q': 1, 'zora-sig-search': 1, 'zora-wp-url-inp': 1, 'zora-geoip-custom-url': 1, 'zora-nt-type': 1, 'zora-nt-name': 1, 'zora-nt-url': 1, 'zora-nt-token': 1, 'zora-nt-chat': 1, 'zora-ad-excl-search': 1, 'zora-ad-excl-input': 1, 'zora-dp-name': 1, 'zora-dp-group': 1, 'zora-dp-url': 1 };
+			var SKIP_DIRTY = { 'zora-g-ip-filter': 1, 'zora-evlog-q': 1, 'zora-dnslog-q': 1, 'zora-dnslog-qtype': 1, 'zora-flowlog-q': 1, 'zora-sig-search': 1, 'zora-wp-url-inp': 1, 'zora-geoip-custom-url': 1, 'zora-nt-type': 1, 'zora-nt-name': 1, 'zora-nt-url': 1, 'zora-nt-token': 1, 'zora-nt-chat': 1, 'zora-ad-excl-search': 1, 'zora-ad-excl-input': 1, 'zora-dp-name': 1, 'zora-dp-group': 1, 'zora-dp-url': 1, 'zora-ds-host': 1, 'zora-ds-port': 1, 'zora-ds-region': 1 };
 			var DIRTY_SAVE_IDS = { 'zora-g-auto-save': 1, 'zora-q-game-save': 1, 'zora-wg-save-cfg': 1, 'zora-nt-events-save': 1, 'zora-ad-set-save': 1, 'zora-dg-save': 1, 'zora-ac-save': 1, 'zora-sp-save': 1, 'zora-geoip-save': 1 };
 			var findCardSaveBtn = function(card) {
 				if (!card || !card.querySelectorAll) return null;
@@ -5562,6 +5626,28 @@ return baseclass.extend({
 							'</div>' +
 							'<div id="zora-sys-stun-out" class="zora-muted-note mono"></div>' +
 						'</div>' +
+						'<div class="zora-diag-probes" id="zora-diag-stun">' +
+							'<div class="zora-diag-probes-head">' +
+								'<div class="zora-diag-probes-title-wrap">' +
+									'<div class="zora-diag-probes-title-row">' +
+										'<span class="zora-field-label" style="margin:0;">' + esc(Tf('diag.stun_title', null, 'STUN / FullCone 探测节点', 'STUN / FullCone Probe Servers')) + '</span>' +
+										'<span class="badge-pill mono tabular" id="zora-diag-stun-cnt">0 / 0</span>' +
+									'</div>' +
+									'<p class="zora-muted-note zora-diag-probes-desc">' + esc(Tf('diag.stun_desc', null, '路由器同端口并发探测 NAT 映射类型（FullCone / 对称型），可开关默认节点或添加自定义 STUN 服务器（最多 12 个）', 'Concurrent UDP STUN servers used for FullCone vs Symmetric NAT detection. Toggle defaults or add custom servers (up to 12).')) + '</p>' +
+								'</div>' +
+								'<button type="button" class="btn-ghost is-xs" id="zora-diag-stun-reset">' + esc(Tf('diag.stun_reset', null, '恢复默认 6 节点', 'Reset 6 Defaults')) + '</button>' +
+							'</div>' +
+							'<div class="zora-diag-probe-list" id="zora-diag-stun-list"></div>' +
+							'<div class="zora-diag-probe-form" id="zora-diag-stun-form" style="display:flex;flex-wrap:wrap;">' +
+								'<input type="text" class="zora-input mono" id="zora-ds-host" maxlength="128" style="width:auto;flex:1 1 160px;" placeholder="' + esc(Tf('diag.stun_host_ph', null, 'STUN 域名或 IP，如 stun.l.google.com', 'STUN host or IP, e.g. stun.l.google.com')) + '">' +
+								'<input type="number" class="zora-input mono tabular" id="zora-ds-port" min="1" max="65535" value="3478" style="width:74px;flex:0 0 74px;" placeholder="' + esc(Tf('diag.stun_port_ph', null, '端口', 'Port')) + '" aria-label="' + esc(Tf('diag.stun_port_ph', null, '端口', 'Port')) + '">' +
+								'<select class="zora-select" id="zora-ds-region" style="width:auto;min-width:74px;flex:0 0 auto;" aria-label="' + esc(L('区域', 'Region')) + '">' +
+									'<option value="CN">CN</option>' +
+									'<option value="INTL">INTL</option>' +
+								'</select>' +
+								'<button type="button" class="btn-tactile is-primary is-sm" id="zora-ds-add" style="flex:0 0 auto;">' + esc(Tf('diag.stun_add', null, '添加 STUN', 'Add STUN')) + '</button>' +
+							'</div>' +
+						'</div>' +
 						'<div class="zora-diag-probes" id="zora-diag-probes">' +
 							'<div class="zora-diag-probes-head">' +
 								'<div class="zora-diag-probes-title-wrap">' +
@@ -5820,7 +5906,31 @@ return baseclass.extend({
 				stunOut.textContent = L('正在向 STUN 节点发起探测…', 'Probing STUN endpoints...');
 				zrpc.callStunCheck().then(function(res) {
 					if (!res || res.success === false) throw new Error((res && res.error) || L('STUN 探测失败', 'STUN probe failed'));
-					stunOut.textContent = (res.verdict || '') + ' · ' + L('端口数', 'Ports') + ': ' + (res.unique_ports || 0) + ' · ' + L('IP 数', 'IPs') + ': ' + (res.unique_ips || 0);
+					var summaryTxt = (res.verdict || '') + ' · ' + L('端口数', 'Ports') + ': ' + (res.unique_ports || 0) + ' · ' + L('IP 数', 'IPs') + ': ' + (res.unique_ips || 0);
+					var rows = Array.isArray(res.results) ? res.results : (Array.isArray(res.probes) ? res.probes : []);
+					if (rows.length) {
+						var rowsHtml = rows.map(function(item) {
+							if (!item || typeof item !== 'object') return '';
+							var srv = String(item.server || ((item.host && item.port) ? (item.host + ':' + item.port) : (item.host || '')));
+							var reg = String(item.region || '').toUpperCase();
+							var isCn = reg === 'CN';
+							var mapped = String(item.mapped || ((item.ip && item.port) ? (item.ip + ':' + item.port) : (item.ip || '')));
+							var detailHtml = item.ok
+								? ('<span class="mono tabular" style="color:var(--ok);">' + esc(mapped || 'OK') + '</span>' + (item.proxied ? (' <span class="badge-pill is-xs is-warn">' + esc(L('代理', 'Proxy')) + '</span>') : ''))
+								: ('<span style="color:var(--danger);">' + esc(item.error || L('超时', 'timed out')) + '</span>');
+							return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:3px 0;border-top:1px dashed var(--hairline);">' +
+								'<span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">' +
+									'<span class="badge-pill is-xs ' + (isCn ? 'is-ok' : 'is-accent') + '">' + esc(reg || 'INTL') + '</span>' +
+									'<span class="mono" style="word-break:break-all;">' + esc(srv) + '</span>' +
+								'</span>' +
+								'<span style="display:inline-flex;align-items:center;gap:4px;">' + detailHtml + '</span>' +
+							'</div>';
+						}).join('');
+						stunOut.innerHTML = '<div style="font-weight:600;color:var(--ink-primary);">' + esc(summaryTxt) + '</div>' +
+							'<div style="margin-top:6px;display:flex;flex-direction:column;">' + rowsHtml + '</div>';
+					} else {
+						stunOut.textContent = summaryTxt;
+					}
 					toast(res.fullcone ? L('Fullcone EIM NAT 检测通过', 'Fullcone EIM NAT verified') : (res.verdict || L('STUN 检测完成', 'STUN check done')), res.fullcone ? 'ok' : 'warn');
 				}).catch(function(e) {
 					stunOut.textContent = e.message || L('STUN 探测失败', 'STUN probe failed');
@@ -5846,6 +5956,143 @@ return baseclass.extend({
 					}).finally(function() { trReset.disabled = false; });
 				});
 			});
+		}
+
+		var diagStunBox = document.getElementById('zora-diag-stun');
+		if (diagStunBox) {
+			var serializeStunServers = function(list) {
+				return list.map(function(item) {
+					return {
+						host: item.host,
+						port: item.port,
+						region: item.region,
+						enabled: item.enabled !== false
+					};
+				});
+			};
+			var commitStunServers = function(nextVal, msg) {
+				var payload = nextVal == null ? null : serializeStunServers(nextVal);
+				if (typeof zrpc.setStunServers === 'function') zrpc.setStunServers(payload, false, true);
+				renderDiagStunList();
+				if (msg) toast(msg, 'ok');
+			};
+			var renderDiagStunList = function() {
+				var listEl = document.getElementById('zora-diag-stun-list');
+				var cntEl = document.getElementById('zora-diag-stun-cnt');
+				if (!listEl) return;
+				var servers = getConfiguredStunServers();
+				var enabledCnt = 0;
+				servers.forEach(function(s) { if (s && s.enabled !== false) enabledCnt++; });
+				if (cntEl) cntEl.textContent = enabledCnt + ' / ' + servers.length;
+				listEl.innerHTML = servers.map(function(s) {
+					var key = stunServerKey(s.host, s.port);
+					var disp = String(s.host || '') + ':' + String(s.port || 3478);
+					var enabled = s.enabled !== false;
+					var builtin = !!s.builtin;
+					var isCn = s.region === 'CN';
+					var tagTxt = builtin ? Tf('diag.probes_builtin', null, '内置', 'Built-in') : Tf('diag.probes_custom', null, '自定义', 'Custom');
+					return '<div class="zora-diag-probe-row' + (enabled ? '' : ' is-disabled') + '" data-ds-row="' + esc(key) + '">' +
+						'<button type="button" class="zora-switch" data-ds-toggle="' + esc(key) + '" role="switch" aria-checked="' + String(enabled) + '" aria-label="' + esc(disp) + '"></button>' +
+						'<div class="zora-diag-probe-info">' +
+							'<div class="zora-diag-probe-top">' +
+								'<span class="zora-diag-probe-name mono" title="' + esc(disp) + '">' + esc(disp) + '</span>' +
+								'<span class="badge-pill is-xs ' + (isCn ? 'is-ok' : 'is-accent') + '">' + esc(isCn ? 'CN' : 'INTL') + '</span>' +
+								'<span class="zora-diag-probe-tag">' + esc(tagTxt) + '</span>' +
+							'</div>' +
+						'</div>' +
+						(!builtin ? ('<button type="button" class="btn-ghost is-xs is-bare is-ico zora-diag-probe-del" data-ds-del="' + esc(key) + '" title="' + esc(L('删除', 'Delete')) + '" aria-label="' + esc(L('删除 ' + disp, 'Delete ' + disp)) + '">' + CLOSE_SVG + '</button>') : '') +
+					'</div>';
+				}).join('');
+				listEl.querySelectorAll('[data-ds-toggle]').forEach(function(sw) {
+					sw.addEventListener('click', function() {
+						var tkey = sw.getAttribute('data-ds-toggle');
+						var cur = getConfiguredStunServers().map(cloneStunServer);
+						var idx = -1, enCnt = 0;
+						for (var i = 0; i < cur.length; i++) {
+							if (cur[i].enabled !== false) enCnt++;
+							if (stunServerKey(cur[i].host, cur[i].port) === tkey) idx = i;
+						}
+						if (idx === -1) return;
+						var nextOn = !(cur[idx].enabled !== false);
+						if (!nextOn && enCnt <= 1) {
+							toast(Tf('diag.stun_min_warn', null, '至少启用 1 个 STUN 节点（建议 ≥ 2 个以区分 FullCone 与对称型 NAT）', 'Enable at least 1 STUN server (2+ recommended for FullCone vs Symmetric detection)'), 'warn');
+							return;
+						}
+						cur[idx].enabled = nextOn;
+						commitStunServers(cur, Tf('diag.stun_saved', null, 'STUN 节点已保存，下次探测生效', 'STUN servers saved for next probe'));
+					});
+				});
+				listEl.querySelectorAll('[data-ds-del]').forEach(function(btn) {
+					btn.addEventListener('click', function() {
+						var tkey = btn.getAttribute('data-ds-del');
+						var cur = getConfiguredStunServers();
+						var next = [];
+						var nextEnabled = 0;
+						for (var i = 0; i < cur.length; i++) {
+							if (stunServerKey(cur[i].host, cur[i].port) === tkey && !cur[i].builtin) continue;
+							var copy = cloneStunServer(cur[i]);
+							if (copy.enabled !== false) nextEnabled++;
+							next.push(copy);
+						}
+						if (nextEnabled < 1) {
+							toast(Tf('diag.stun_min_warn', null, '至少启用 1 个 STUN 节点（建议 ≥ 2 个以区分 FullCone 与对称型 NAT）', 'Enable at least 1 STUN server (2+ recommended for FullCone vs Symmetric detection)'), 'warn');
+							return;
+						}
+						commitStunServers(next, Tf('diag.stun_saved', null, 'STUN 节点已保存，下次探测生效', 'STUN servers saved for next probe'));
+					});
+				});
+			};
+			renderDiagStunList();
+
+			var addStunServer = function() {
+				var hostEl = document.getElementById('zora-ds-host');
+				var portEl = document.getElementById('zora-ds-port');
+				var regEl = document.getElementById('zora-ds-region');
+				var host = hostEl ? String(hostEl.value || '').trim() : '';
+				var port = parseStunPort(portEl ? portEl.value : '');
+				var region = (regEl && regEl.value === 'CN') ? 'CN' : 'INTL';
+				if (!isValidStunHost(host) || !port) {
+					toast(Tf('diag.stun_invalid', null, '请输入有效 STUN 主机名与端口（1–65535）', 'Enter a valid STUN hostname and port (1–65535)'), 'warn');
+					var focusTarget = !isValidStunHost(host) ? hostEl : portEl;
+					if (focusTarget) { try { focusTarget.focus(); } catch (e) {} }
+					return;
+				}
+				var cur = getConfiguredStunServers().map(cloneStunServer);
+				if (cur.length >= MAX_STUN_SERVERS) {
+					toast(Tf('diag.stun_max', null, '最多支持 12 个 STUN 探测节点', 'Maximum 12 STUN servers reached'), 'warn');
+					return;
+				}
+				var newKey = stunServerKey(host, port);
+				if (cur.some(function(item) { return stunServerKey(item.host, item.port) === newKey; })) {
+					toast(Tf('diag.stun_dup', null, '该 STUN 主机与端口已存在', 'This STUN host:port already exists'), 'warn');
+					if (hostEl) { try { hostEl.focus(); } catch (e) {} }
+					return;
+				}
+				cur.push({
+					host: host,
+					port: port,
+					region: region,
+					enabled: true,
+					builtin: false
+				});
+				if (hostEl) hostEl.value = '';
+				if (portEl) portEl.value = '3478';
+				commitStunServers(cur, Tf('diag.stun_saved', null, 'STUN 节点已保存，下次探测生效', 'STUN servers saved for next probe'));
+			};
+			var dsAddBtn = document.getElementById('zora-ds-add');
+			if (dsAddBtn) dsAddBtn.addEventListener('click', addStunServer);
+			['zora-ds-host', 'zora-ds-port'].forEach(function(inpId) {
+				var inp = document.getElementById(inpId);
+				if (inp) inp.addEventListener('keydown', function(ev) {
+					if (ev && ev.key === 'Enter') { ev.preventDefault(); addStunServer(); }
+				});
+			});
+			var dsResetBtn = document.getElementById('zora-diag-stun-reset');
+			if (dsResetBtn) {
+				dsResetBtn.addEventListener('click', function() {
+					commitStunServers(null, Tf('diag.stun_reset_ok', null, '已恢复默认 6 个 STUN 节点', 'Restored 6 default STUN servers'));
+				});
+			}
 		}
 
 		var diagProbesBox = document.getElementById('zora-diag-probes');

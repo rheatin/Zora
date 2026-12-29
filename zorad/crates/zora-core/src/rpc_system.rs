@@ -3885,6 +3885,65 @@ impl ZoraDispatcher {
         String::new()
     }
 
+    fn load_configured_stun_servers(&self) -> Vec<(String, u16, String)> {
+        let default_servers = || -> Vec<(String, u16, String)> {
+            STUN_SERVERS
+                .iter()
+                .map(|&(h, p, r)| (h.to_string(), p, r.to_string()))
+                .collect()
+        };
+
+        let doc = self
+            .cache
+            .load_object_or_empty(&self.state_path("ui_prefs.json"));
+        let Some(arr) = doc
+            .get("stun_servers")
+            .or_else(|| doc.get("prefs").and_then(|p| p.get("stun_servers")))
+            .and_then(Value::as_array)
+        else {
+            return default_servers();
+        };
+
+        let mut seen: HashSet<(String, u16)> = HashSet::with_capacity(arr.len().min(12));
+        let mut out: Vec<(String, u16, String)> = Vec::with_capacity(arr.len().min(12));
+        for item in arr {
+            if out.len() >= 12 {
+                break;
+            }
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(host) = obj
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|h| crate::rpc_write_config::is_valid_stun_host(h))
+            else {
+                continue;
+            };
+            let Some(port) = crate::rpc_write_config::parse_stun_port(obj.get("port")) else {
+                continue;
+            };
+            let Some(region) = crate::rpc_write_config::normalize_stun_region(obj.get("region"))
+            else {
+                continue;
+            };
+            if !seen.insert((host.to_ascii_lowercase(), port)) {
+                continue;
+            }
+            out.push((host.to_string(), port, region.to_string()));
+        }
+
+        if out.is_empty() {
+            default_servers()
+        } else {
+            out
+        }
+    }
+
     pub(crate) async fn rpc_stuncheck(&self) -> Value {
         if let Ok(guard) = self.stun_cache.lock() {
             if let Some((at, ref val)) = *guard {
@@ -3906,10 +3965,11 @@ impl ZoraDispatcher {
             }
         };
         let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        let servers = self.load_configured_stun_servers();
 
         struct StunProbeRec {
             server: String,
-            region: &'static str,
+            region: String,
             ok: bool,
             mapped: String,
             ip: String,
@@ -3918,11 +3978,11 @@ impl ZoraDispatcher {
             error: String,
         }
 
-        let mut records: Vec<StunProbeRec> = STUN_SERVERS
+        let mut records: Vec<StunProbeRec> = servers
             .iter()
-            .map(|&(host, port, region)| StunProbeRec {
+            .map(|(host, port, region)| StunProbeRec {
                 server: format!("{host}:{port}"),
-                region,
+                region: region.clone(),
                 ok: false,
                 mapped: String::new(),
                 ip: String::new(),
@@ -3932,14 +3992,14 @@ impl ZoraDispatcher {
             })
             .collect();
 
-        // Send all 6 RFC 5389 Binding Requests from the SAME local UDP port with distinct
+        // Send all RFC 5389 Binding Requests from the SAME local UDP port with distinct
         // transaction IDs so EIM/Fullcone vs Symmetric NAT detection is accurate AND total
         // latency is bounded by a single 2.2s receive window.
-        let mut pending: Vec<(usize, [u8; 12])> = Vec::with_capacity(STUN_SERVERS.len());
-        for (idx, &(host, port, _)) in STUN_SERVERS.iter().enumerate() {
+        let mut pending: Vec<(usize, [u8; 12])> = Vec::with_capacity(servers.len());
+        for (idx, (host, port, _)) in servers.iter().enumerate() {
             let resolve_res = timeout(
                 Duration::from_millis(2200),
-                lookup_host((host, port)),
+                lookup_host((host.as_str(), *port)),
             )
             .await;
             let addr_v4: Option<SocketAddr> = match resolve_res {
@@ -5074,6 +5134,63 @@ mod tests {
         let res = d.rpc_stuncheck().await;
         assert_eq!(res["fullcone"], true);
         assert!(!tmp_dir.join("zora-stun-cache.json").exists());
+    }
+
+    #[tokio::test]
+    async fn test_load_configured_stun_servers() {
+        let td = TestDir::new("stun-config");
+        let state_dir = td.path().join("state");
+        let tmp_dir = td.path().join("tmp");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let d = build_dispatcher(&state_dir, &tmp_dir).await;
+
+        let defaults: Vec<(String, u16, String)> = STUN_SERVERS
+            .iter()
+            .map(|&(h, p, r)| (h.to_string(), p, r.to_string()))
+            .collect();
+
+        // 1. Unset ui_prefs.json returns the 6 built-in STUN_SERVERS
+        assert_eq!(d.load_configured_stun_servers(), defaults);
+
+        // 2. Respects custom enabled/disabled entries (and skips invalid entries)
+        let prefs_path = state_dir.join("ui_prefs.json");
+        fs::write(
+            &prefs_path,
+            serde_json::to_string(&json!({
+                "stun_servers": [
+                    {"host": "stun.custom-cn.example", "port": 3478, "region": "cn", "enabled": true},
+                    {"host": "stun.disabled.example", "port": 3478, "region": "INTL", "enabled": false},
+                    {"host": "stun.default-en.example", "port": "19302", "region": "INTL"},
+                    {"host": "..bad..", "port": 3478, "region": "CN", "enabled": true}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        d.invalidate_path(&prefs_path);
+        assert_eq!(
+            d.load_configured_stun_servers(),
+            vec![
+                ("stun.custom-cn.example".to_string(), 3478, "CN".to_string()),
+                ("stun.default-en.example".to_string(), 19302, "INTL".to_string()),
+            ]
+        );
+
+        // 3. Falls back to defaults when all configured servers are disabled
+        fs::write(
+            &prefs_path,
+            serde_json::to_string(&json!({
+                "stun_servers": [
+                    {"host": "stun.one.example", "port": 3478, "region": "CN", "enabled": false},
+                    {"host": "stun.two.example", "port": 3478, "region": "INTL", "enabled": false}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        d.invalidate_path(&prefs_path);
+        assert_eq!(d.load_configured_stun_servers(), defaults);
     }
 
     #[tokio::test]

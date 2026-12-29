@@ -438,6 +438,18 @@ var PAIRS = {
 	'diag.probes_builtin': ['内置', 'Built-in'],
 	'diag.probes_custom': ['自定义', 'Custom'],
 	'diag.probes_empty': ['至少保留 1 个启用节点，或开启上方开关', 'Enable at least 1 probe site above'],
+	'diag.stun_title': ['STUN / FullCone 探测节点', 'STUN / FullCone Probe Servers'],
+	'diag.stun_desc': ['路由器同端口并发探测 NAT 映射类型（FullCone / 对称型），可开关默认节点或添加自定义 STUN 服务器（最多 12 个）', 'Concurrent UDP STUN servers used for FullCone vs Symmetric NAT detection. Toggle defaults or add custom servers (up to 12).'],
+	'diag.stun_host_ph': ['STUN 域名或 IP，如 stun.l.google.com', 'STUN host or IP, e.g. stun.l.google.com'],
+	'diag.stun_port_ph': ['端口', 'Port'],
+	'diag.stun_add': ['添加 STUN', 'Add STUN'],
+	'diag.stun_reset': ['恢复默认 6 节点', 'Reset 6 Defaults'],
+	'diag.stun_saved': ['STUN 节点已保存，下次探测生效', 'STUN servers saved for next probe'],
+	'diag.stun_reset_ok': ['已恢复默认 6 个 STUN 节点', 'Restored 6 default STUN servers'],
+	'diag.stun_invalid': ['请输入有效 STUN 主机名与端口（1–65535）', 'Enter a valid STUN hostname and port (1–65535)'],
+	'diag.stun_max': ['最多支持 12 个 STUN 探测节点', 'Maximum 12 STUN servers reached'],
+	'diag.stun_dup': ['该 STUN 主机与端口已存在', 'This STUN host:port already exists'],
+	'diag.stun_min_warn': ['至少启用 1 个 STUN 节点（建议 ≥ 2 个以区分 FullCone 与对称型 NAT）', 'Enable at least 1 STUN server (2+ recommended for FullCone vs Symmetric detection)'],
 
 	// Storage Policy (Time-Slice)
 	'st.ts_1m_hours': ['时刻透视保留时长', 'Time-Slice 1m Retention'],
