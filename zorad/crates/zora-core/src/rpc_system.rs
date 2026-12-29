@@ -49,7 +49,8 @@ const EXPORT_MAX_TOTAL_BYTES: u64 = 900 * 1024;
 const STUN_CACHE_TTL: Duration = Duration::from_secs(60);
 const UPDATE_CACHE_TTL: Duration = Duration::from_secs(900);
 
-const GITHUB_RELEASE_API: &str = "https://api.github.com/repos/rheatin/zora/releases/latest";
+const GITHUB_RELEASE_API: &str = "https://api.github.com/repos/rheatin/Zora/releases/latest";
+const GITHUB_RELEASE_WEB: &str = "https://github.com/rheatin/Zora/releases/latest";
 
 const FEATURE_KEYS: [&str; 8] = [
     "adblock",
@@ -1347,6 +1348,85 @@ fn take_leading_digits(s: &str) -> Option<u64> {
         return None;
     }
     s[..n].parse::<u64>().ok()
+}
+
+/// Parse the `"<http_code> <redirect_url>"` output from a `curl -I` probe against
+/// `https://github.com/rheatin/Zora/releases/latest` (un-rate-limited fallback when
+/// the GitHub REST API returns HTTP 403/429 or fails).
+fn parse_release_redirect_response(cur: &str, now: u64, redirect_line: &str) -> Option<Value> {
+    let line = redirect_line.trim();
+    let code_len = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if code_len == 0 || &line[..code_len] == "000" {
+        return None;
+    }
+    let rurl = line[code_len..].trim();
+    if !(rurl.starts_with("https://") || rurl.starts_with("http://")) {
+        return None;
+    }
+
+    if let Some(after_tag) = rurl.split_once("/releases/tag/").map(|(_, rest)| rest) {
+        if let Some(rest) = after_tag
+            .strip_prefix('v')
+            .or_else(|| after_tag.strip_prefix('V'))
+        {
+            let candidate = rest
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/');
+            let mut parts = candidate.split('.');
+            let (Some(maj), Some(min), Some(pat), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return None;
+            };
+            let is_digits =
+                |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            if is_digits(maj) && is_digits(min) && is_digits(pat) {
+                let ver = candidate.to_string();
+                let tag = format!("v{ver}");
+                let tarball_url = format!(
+                    "https://github.com/rheatin/Zora/releases/download/{tag}/zora-{ver}.tar.gz"
+                );
+                let sha_url = format!("{tarball_url}.sha256");
+                let has_update = compare_semver(cur, &ver) == Ordering::Less;
+                return Some(json!({
+                    "success": true,
+                    "running": true,
+                    "current": cur,
+                    "latest": ver,
+                    "tag_name": tag,
+                    "has_update": has_update,
+                    "checked_at": now,
+                    "status": if has_update { "update_available" } else { "up_to_date" },
+                    "cached": false,
+                    "published_at": "",
+                    "html_url": rurl,
+                    "body": "",
+                    "tarball_url": tarball_url,
+                    "sha_url": sha_url,
+                    "source": "redirect",
+                }));
+            }
+        }
+    }
+
+    if rurl.trim_end_matches('/').ends_with("/releases") {
+        return Some(json!({
+            "success": true,
+            "running": true,
+            "current": cur,
+            "latest": cur,
+            "has_update": false,
+            "checked_at": now,
+            "status": "no_release",
+            "cached": false,
+            "error": "no release published yet",
+            "source": "redirect",
+        }));
+    }
+
+    None
 }
 
 /// Pure RFC 5389 STUN Binding Success Response parser for deterministic offline testing.
@@ -4355,6 +4435,35 @@ impl ZoraDispatcher {
         }
 
         if code != "200" || body_raw.is_empty() {
+            // Fallback to web release redirect (avoids GitHub REST API IP rate limits)
+            let red_fut = Command::new("curl")
+                .args([
+                    "-sS",
+                    "-I",
+                    "--connect-timeout",
+                    "6",
+                    "--max-time",
+                    "12",
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "%{http_code} %{redirect_url}",
+                    "-H",
+                    "User-Agent: zora-router",
+                    GITHUB_RELEASE_WEB,
+                ])
+                .output();
+            let rline = match timeout(Duration::from_secs(14), red_fut).await {
+                Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                _ => String::new(),
+            };
+            if let Some(res) = parse_release_redirect_response(&cur, now, &rline) {
+                if let Ok(mut guard) = self.update_cache.lock() {
+                    *guard = Some((Instant::now(), res.clone()));
+                }
+                return res;
+            }
+
             let err_msg = if !code.is_empty() && code != "000" {
                 format!("HTTP {code}")
             } else {
@@ -5337,6 +5446,98 @@ mod tests {
         assert_eq!(wp_default["success"], true);
         assert_eq!(wp_default["running"], true);
         assert_eq!(wp_default["title"], "Alps");
+    }
+
+    #[test]
+    fn test_rpc_updatecheck_redirect_fallback() {
+        let now = 1700000123u64;
+
+        // 1. Update available from uppercase repo redirect
+        let res = parse_release_redirect_response(
+            "4.1.3",
+            now,
+            "302 https://github.com/rheatin/Zora/releases/tag/v4.2.0",
+        )
+        .expect("should parse valid redirect");
+        assert_eq!(res["success"], true);
+        assert_eq!(res["running"], true);
+        assert_eq!(res["current"], "4.1.3");
+        assert_eq!(res["latest"], "4.2.0");
+        assert_eq!(res["tag_name"], "v4.2.0");
+        assert_eq!(res["has_update"], true);
+        assert_eq!(res["checked_at"], now);
+        assert_eq!(res["status"], "update_available");
+        assert_eq!(res["cached"], false);
+        assert_eq!(res["published_at"], "");
+        assert_eq!(
+            res["html_url"],
+            "https://github.com/rheatin/Zora/releases/tag/v4.2.0"
+        );
+        assert_eq!(res["body"], "");
+        assert_eq!(
+            res["tarball_url"],
+            "https://github.com/rheatin/Zora/releases/download/v4.2.0/zora-4.2.0.tar.gz"
+        );
+        assert_eq!(
+            res["sha_url"],
+            "https://github.com/rheatin/Zora/releases/download/v4.2.0/zora-4.2.0.tar.gz.sha256"
+        );
+        assert_eq!(res["source"], "redirect");
+
+        // 2. Up-to-date from lowercase repo redirect (and uppercase V + trailing slash/query/fragment)
+        let up_to_date = parse_release_redirect_response(
+            "4.2.0",
+            now,
+            "302 https://github.com/rheatin/zora/releases/tag/v4.2.0",
+        )
+        .expect("should parse lowercase repo redirect");
+        assert_eq!(up_to_date["status"], "up_to_date");
+        assert_eq!(up_to_date["has_update"], false);
+        assert_eq!(up_to_date["latest"], "4.2.0");
+        assert_eq!(up_to_date["source"], "redirect");
+
+        let with_suffix = parse_release_redirect_response(
+            "4.1.3",
+            now,
+            "302 https://github.com/rheatin/Zora/releases/tag/V4.2.0/?ref=latest#notes",
+        )
+        .expect("should ignore trailing slash/query/fragment");
+        assert_eq!(with_suffix["latest"], "4.2.0");
+        assert_eq!(with_suffix["has_update"], true);
+        assert_eq!(with_suffix["status"], "update_available");
+
+        // 3. No release published yet
+        let no_rel = parse_release_redirect_response(
+            "4.1.3",
+            now,
+            "302 https://github.com/rheatin/Zora/releases",
+        )
+        .expect("should parse no_release redirect");
+        assert_eq!(no_rel["success"], true);
+        assert_eq!(no_rel["running"], true);
+        assert_eq!(no_rel["current"], "4.1.3");
+        assert_eq!(no_rel["latest"], "4.1.3");
+        assert_eq!(no_rel["status"], "no_release");
+        assert_eq!(no_rel["has_update"], false);
+        assert_eq!(no_rel["error"], "no release published yet");
+        assert_eq!(no_rel["source"], "redirect");
+
+        // 4. Offline / malformed redirect responses -> None
+        assert!(parse_release_redirect_response("4.1.3", now, "000 ").is_none());
+        assert!(parse_release_redirect_response("4.1.3", now, "").is_none());
+        assert!(parse_release_redirect_response(
+            "4.1.3",
+            now,
+            "302 https://github.com/rheatin/Zora/releases/tag/v4.2"
+        )
+        .is_none());
+        assert!(parse_release_redirect_response(
+            "4.1.3",
+            now,
+            "302 https://github.com/rheatin/Zora/releases/tag/v4.2.0-rc1"
+        )
+        .is_none());
+        assert!(parse_release_redirect_response("4.1.3", now, "302 not-a-url").is_none());
     }
 
     #[tokio::test]
