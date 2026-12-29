@@ -2871,9 +2871,9 @@ check('P6.26 Optional Liquid Glass surface: SSR seed, pre-paint hydration, Light
 	assert.ok(liquidDark, 'cascade.css missing Dark html[data-zora-mode="dark"][data-zora-surface="liquid"] token block');
 	assert.ok(liquidDark.decls['--card-backdrop'] && liquidDark.decls['--card-fill'] && liquidDark.decls['--rim-top'], 'Dark liquid block must define backdrop, fill, and rim tokens');
 
-	const hasMeshLight = rules.some((r) => !r.media && r.selectors.some((s) => s.includes('html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] body')) && /radial-gradient/i.test(r.decls['background'] || ''));
-	const hasMeshDark = rules.some((r) => !r.media && r.selectors.some((s) => s.includes('html[data-zora-mode="dark"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] body')) && /radial-gradient/i.test(r.decls['background'] || ''));
-	assert.ok(hasMeshLight && hasMeshDark, 'cascade.css must define Light and Dark ambient radial mesh canvases for liquid + solid');
+	const hasMeshLight = rules.some((r) => !r.media && r.selectors.some((s) => s.includes('html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] body::before')) && /radial-gradient/i.test(r.decls['background-image'] || r.decls['background'] || ''));
+	const hasMeshDark = rules.some((r) => !r.media && r.selectors.some((s) => s.includes('html[data-zora-mode="dark"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] body::before')) && /radial-gradient/i.test(r.decls['background-image'] || r.decls['background'] || ''));
+	assert.ok(hasMeshLight && hasMeshDark, 'cascade.css must define Light and Dark ambient radial mesh canvases on body::before for liquid + solid');
 
 	const rtLight = rules.find((r) => /prefers-reduced-transparency:\s*reduce/i.test(r.media) && r.selectors.includes('html[data-zora-surface="liquid"]'));
 	const rtDark = rules.find((r) => /prefers-reduced-transparency:\s*reduce/i.test(r.media) && r.selectors.includes('html[data-zora-mode="dark"][data-zora-surface="liquid"]'));
