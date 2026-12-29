@@ -1125,19 +1125,43 @@ return baseclass.extend({
 		if (listEl) listEl._zoraAway = away;
 	},
 
+	isLogsAutoPausedByPage: function() {
+		if (this._logsSubtab === 'dns') return !!(this._dnsLogState && Number(this._dnsLogState.offset) > 0);
+		if (this._logsSubtab === 'flows') return !!(this._flowLogState && Number(this._flowLogState.offset) > 0);
+		return false;
+	},
+
+	refreshActiveLogs: function() {
+		if (this._logsSubtab === 'dns') return this.loadDnsLog(false);
+		if (this._logsSubtab === 'flows') return this.loadFlowLog(false);
+		return this.loadLogs(false);
+	},
+
 	syncLogsPollTimer: function() {
 		var self = this;
 		if (this._logsPollTimer) { clearInterval(this._logsPollTimer); this._logsPollTimer = null; }
 		var evSec = getEvlogPollSec();
-		var autoBtn = this.byId('zora-evlog-auto');
-		if (autoBtn && this._logsState) {
-			autoBtn.textContent = this._logsState.auto ? zi18n.t('logs.auto_on', { sec: evSec }) : zi18n.t('logs.auto_off');
+		var autoOn = !!this._logsAuto;
+		var pausedByPage = autoOn && this.isLogsAutoPausedByPage();
+		var autoBtn = this.byId('zora-logs-auto');
+		if (autoBtn) {
+			autoBtn.classList.toggle('is-primary', autoOn && !pausedByPage);
+			autoBtn.classList.toggle('is-paused', pausedByPage);
+			autoBtn.setAttribute('aria-pressed', autoOn ? 'true' : 'false');
+			var lbl = autoOn
+				? (pausedByPage ? L('自动刷新（翻页暂停）', 'Auto (paused)') : zi18n.t('logs.auto_on', { sec: evSec }))
+				: zi18n.t('logs.auto_off');
+			autoBtn.innerHTML = (autoOn ? '<span class="zora-logs-auto-dot" aria-hidden="true"></span>' : '') + '<span>' + esc(lbl) + '</span>';
 		}
-		if (this.section === 'logs' && this._logsSubtab === 'events' && this._logsState && this._logsState.auto) {
+		if (this.section === 'logs' && autoOn) {
 			this._logsPollTimer = setInterval(function() {
-				if (self.section !== 'logs' || self._logsSubtab !== 'events' || !self.hostEl || self.hostEl.hidden) { self.stopLogsPoll(); return; }
-				if (document.hidden) return;
-				self.loadLogs(false);
+				if (self.section !== 'logs' || !self.hostEl || self.hostEl.hidden) { self.stopLogsPoll(); return; }
+				if (document.hidden || self.isLogsAutoPausedByPage()) return;
+				if (self._logsSubtab === 'dns' || self._logsSubtab === 'flows') {
+					var wrap = self.byId(self._logsSubtab === 'dns' ? 'zora-dnslog-wrap' : 'zora-flowlog-wrap');
+					if (wrap && wrap.querySelector('tbody tr:hover')) return;
+				}
+				self.refreshActiveLogs();
 			}, evSec * 1000);
 		}
 	},
@@ -6542,6 +6566,7 @@ return baseclass.extend({
 			{ id: 'flows',  label: zi18n.t('logs.tab_flows') }
 		];
 
+		var autoOn = !!this._logsAuto;
 		this.bodyEl.innerHTML =
 			'<div class="zora-settings-grid">' +
 				'<div class="zora-logs-subtabs-bar" style="grid-column:1 / -1;">' +
@@ -6550,6 +6575,10 @@ return baseclass.extend({
 							var on = self._logsSubtab === tab.id;
 							return '<button type="button" class="seg-btn' + (on ? ' is-active' : '') + '" role="tab" data-logs-subtab="' + esc(tab.id) + '" aria-selected="' + (on ? 'true' : 'false') + '">' + esc(tab.label) + '</button>';
 						}).join('') +
+					'</div>' +
+					'<div class="zora-logs-top-acts">' +
+						'<button type="button" class="btn-tactile zora-logs-auto-btn' + (autoOn ? ' is-primary' : '') + '" id="zora-logs-auto" data-logs-auto="1" aria-pressed="' + (autoOn ? 'true' : 'false') + '">' + (autoOn ? '<span class="zora-logs-auto-dot" aria-hidden="true"></span>' : '') + '<span>' + esc(autoOn ? zi18n.t('logs.auto_on', { sec: getEvlogPollSec() }) : zi18n.t('logs.auto_off')) + '</span></button>' +
+						'<button type="button" class="btn-tactile" id="zora-logs-refresh">' + esc(zi18n.t('common.refresh')) + '</button>' +
 					'</div>' +
 				'</div>' +
 				'<div id="zora-logs-panel" style="grid-column:1 / -1;"></div>' +
@@ -6561,7 +6590,24 @@ return baseclass.extend({
 			});
 		});
 
+		var topAutoBtn = this.byId('zora-logs-auto');
+		if (topAutoBtn) {
+			topAutoBtn.addEventListener('click', function() {
+				self._logsAuto = !self._logsAuto;
+				self.syncLogsPollTimer();
+				if (self._logsAuto && !self.isLogsAutoPausedByPage()) self.refreshActiveLogs();
+			});
+		}
+		var topRefBtn = this.byId('zora-logs-refresh');
+		if (topRefBtn) {
+			topRefBtn.addEventListener('click', function() {
+				topRefBtn.disabled = true;
+				Promise.resolve(self.refreshActiveLogs()).finally(function() { topRefBtn.disabled = false; });
+			});
+		}
+
 		this.renderActiveLogsPanel(silent);
+		this.syncLogsPollTimer();
 		this._consumePendingAnchor();
 	},
 
@@ -6569,7 +6615,6 @@ return baseclass.extend({
 		var sub = normalizeLogsSubtab(rawSub);
 		this._logsSubtab = sub;
 		window._zoraPendingLogsSubtab = null;
-		if (sub !== 'events') this.stopLogsPoll();
 		if (this.bodyEl) {
 			this.bodyEl.querySelectorAll('[data-logs-subtab]').forEach(function(btn) {
 				var on = btn.getAttribute('data-logs-subtab') === sub;
@@ -6578,6 +6623,7 @@ return baseclass.extend({
 			});
 		}
 		this.renderActiveLogsPanel(silent);
+		this.syncLogsPollTimer();
 	},
 
 	renderActiveLogsPanel: function(silent) {
@@ -6627,8 +6673,6 @@ return baseclass.extend({
 					'</div>' +
 					'<div class="zora-btn-row">' +
 						'<button type="button" class="btn-tactile' + (st.debug ? ' is-primary' : '') + '" id="zora-evlog-debug" data-evlog-debug="1" aria-pressed="' + (st.debug ? 'true' : 'false') + '">' + esc(st.debug ? zi18n.t('logs.debug_on') : zi18n.t('logs.debug_off')) + '</button>' +
-						'<button type="button" class="btn-tactile' + (st.auto ? ' is-primary' : '') + '" id="zora-evlog-auto" data-evlog-auto="1" aria-pressed="' + (st.auto ? 'true' : 'false') + '">' + esc(st.auto ? zi18n.t('logs.auto_on', { sec: getEvlogPollSec() }) : zi18n.t('logs.auto_off')) + '</button>' +
-						'<button type="button" class="btn-tactile" id="zora-evlog-refresh">' + esc(zi18n.t('common.refresh')) + '</button>' +
 						'<button type="button" class="btn-tactile" id="zora-evlog-export">' + esc(zi18n.t('logs.export')) + '</button>' +
 						'<button type="button" class="btn-ghost is-danger-txt" id="zora-evlog-clear">' + esc(zi18n.t('logs.clear')) + '</button>' +
 					'</div>' +
@@ -6717,28 +6761,6 @@ return baseclass.extend({
 					toast((e && e.message) || L('操作失败', 'Operation failed'), 'danger');
 				}).finally(function() {
 					dbgBtn.disabled = false;
-				});
-			});
-		}
-
-		var autoBtn = this.byId('zora-evlog-auto');
-		if (autoBtn) {
-			autoBtn.addEventListener('click', function() {
-				st.auto = !st.auto;
-				autoBtn.classList.toggle('is-primary', st.auto);
-				autoBtn.setAttribute('aria-pressed', st.auto ? 'true' : 'false');
-				autoBtn.textContent = st.auto ? zi18n.t('logs.auto_on', { sec: getEvlogPollSec() }) : zi18n.t('logs.auto_off');
-				self.syncLogsPollTimer();
-				if (st.auto) self.loadLogs(false);
-			});
-		}
-
-		var refBtn = this.byId('zora-evlog-refresh');
-		if (refBtn) {
-			refBtn.addEventListener('click', function() {
-				refBtn.disabled = true;
-				self.loadLogs(false).finally(function() {
-					refBtn.disabled = false;
 				});
 			});
 		}
@@ -6903,7 +6925,6 @@ return baseclass.extend({
 							return '<option value="' + esc(qt.id) + '"' + (st.qtype === qt.id ? ' selected' : '') + '>' + esc(qt.label) + '</option>';
 						}).join('') +
 					'</select>' +
-					'<button type="button" class="btn-tactile" id="zora-dnslog-refresh">' + esc(zi18n.t('common.refresh')) + '</button>' +
 				'</div>' +
 				'<div class="zora-ringlog-table-wrap" id="zora-dnslog-wrap">' +
 					'<table class="zora-ringlog-table zora-dnslog-table">' +
@@ -6942,6 +6963,7 @@ return baseclass.extend({
 			panel.querySelectorAll('[data-dnslog-stat]').forEach(function(b) {
 				b.classList.toggle('is-active', b.getAttribute('data-dnslog-stat') === nextStatus);
 			});
+			self.syncLogsPollTimer();
 			self.loadDnsLog(false);
 		};
 
@@ -6960,7 +6982,7 @@ return baseclass.extend({
 				if (self._dnsLogSearchTimer) clearTimeout(self._dnsLogSearchTimer);
 				self._dnsLogSearchTimer = setTimeout(function() {
 					self._dnsLogSearchTimer = null;
-					if (self.section === 'logs' && self._logsSubtab === 'dns') self.loadDnsLog(false);
+					if (self.section === 'logs' && self._logsSubtab === 'dns') { self.syncLogsPollTimer(); self.loadDnsLog(false); }
 				}, 250);
 			});
 		}
@@ -6970,15 +6992,8 @@ return baseclass.extend({
 			qtSel.addEventListener('change', function() {
 				st.qtype = qtSel.value || 'all';
 				st.offset = 0;
+				self.syncLogsPollTimer();
 				self.loadDnsLog(false);
-			});
-		}
-
-		var refBtn = this.byId('zora-dnslog-refresh');
-		if (refBtn) {
-			refBtn.addEventListener('click', function() {
-				refBtn.disabled = true;
-				self.loadDnsLog(false).finally(function() { refBtn.disabled = false; });
 			});
 		}
 
@@ -6987,6 +7002,7 @@ return baseclass.extend({
 			prevBtn.addEventListener('click', function() {
 				if (st.offset <= 0) return;
 				st.offset = Math.max(0, st.offset - (st.limit || 50));
+				self.syncLogsPollTimer();
 				self.loadDnsLog(false);
 			});
 		}
@@ -6995,6 +7011,7 @@ return baseclass.extend({
 			nextBtn.addEventListener('click', function() {
 				if (st.offset + (st.limit || 50) >= (st.matched || 0)) return;
 				st.offset = st.offset + (st.limit || 50);
+				self.syncLogsPollTimer();
 				self.loadDnsLog(false);
 			});
 		}
@@ -7191,7 +7208,6 @@ return baseclass.extend({
 							return '<button type="button" class="seg-btn' + (active ? ' is-active' : '') + '" data-flowlog-mode="' + esc(m.id) + '" aria-pressed="' + (active ? 'true' : 'false') + '">' + esc(m.label) + '</button>';
 						}).join('') +
 					'</div>' +
-					'<button type="button" class="btn-tactile" id="zora-flowlog-refresh">' + esc(zi18n.t('common.refresh')) + '</button>' +
 				'</div>' +
 				'<div class="zora-ringlog-table-wrap" id="zora-flowlog-wrap">' +
 					'<table class="zora-ringlog-table zora-flowlog-table">' +
@@ -7230,6 +7246,7 @@ return baseclass.extend({
 			panel.querySelectorAll('[data-flowlog-stat]').forEach(function(b) {
 				b.classList.toggle('is-active', b.getAttribute('data-flowlog-stat') === nextMode);
 			});
+			self.syncLogsPollTimer();
 			self.loadFlowLog(false);
 		};
 
@@ -7248,16 +7265,8 @@ return baseclass.extend({
 				if (self._flowLogSearchTimer) clearTimeout(self._flowLogSearchTimer);
 				self._flowLogSearchTimer = setTimeout(function() {
 					self._flowLogSearchTimer = null;
-					if (self.section === 'logs' && self._logsSubtab === 'flows') self.loadFlowLog(false);
+					if (self.section === 'logs' && self._logsSubtab === 'flows') { self.syncLogsPollTimer(); self.loadFlowLog(false); }
 				}, 250);
-			});
-		}
-
-		var refBtn = this.byId('zora-flowlog-refresh');
-		if (refBtn) {
-			refBtn.addEventListener('click', function() {
-				refBtn.disabled = true;
-				self.loadFlowLog(false).finally(function() { refBtn.disabled = false; });
 			});
 		}
 
@@ -7266,6 +7275,7 @@ return baseclass.extend({
 			prevBtn.addEventListener('click', function() {
 				if (st.offset <= 0) return;
 				st.offset = Math.max(0, st.offset - (st.limit || 50));
+				self.syncLogsPollTimer();
 				self.loadFlowLog(false);
 			});
 		}
@@ -7274,6 +7284,7 @@ return baseclass.extend({
 			nextBtn.addEventListener('click', function() {
 				if (st.offset + (st.limit || 50) >= (st.matched || 0)) return;
 				st.offset = st.offset + (st.limit || 50);
+				self.syncLogsPollTimer();
 				self.loadFlowLog(false);
 			});
 		}

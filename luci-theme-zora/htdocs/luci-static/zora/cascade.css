@@ -4050,8 +4050,15 @@ html[data-zora-mode="dark"][data-zora-wallpaper="bing"] .zora-login-aurora, html
 
 /* 11. DNS Query Log & Flow History Log */
 
-.zora-logs-subtabs-bar { display: flex; align-items: center; justify-content: flex-start; gap: 10px; flex-wrap: wrap; }
+.zora-logs-subtabs-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .zora-logs-subtabs { max-width: 100%; overflow-x: auto; }
+.zora-logs-top-acts { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; margin-left: auto; }
+.zora-logs-auto-btn { display: inline-flex; align-items: center; gap: 6px; }
+.zora-logs-auto-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+.zora-logs-auto-btn.is-paused { color: var(--warn); }
+@media (max-width: 640px) {
+	.zora-logs-top-acts { margin-left: 0; }
+}
 
 .zora-log-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 8px; margin-bottom: 12px; }
 .zora-log-stat { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 9px 12px; border-radius: 12px; background: var(--surface-pure); border: 1px solid var(--hairline); color: var(--ink-primary); text-align: left; cursor: pointer; transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out); }
