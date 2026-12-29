@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,8 @@ use crate::state::{
 };
 use crate::write_util::{
     append_evlog, is_trusted_proxy_target, load_trusted_proxy_cidrs, read_json_object_fresh,
-    run_cmd_bounded, write_json_atomic, write_text_atomic, ParsedCidr,
+    run_cmd_bounded, try_read_json_object_fresh, write_json_atomic, write_stream_atomic,
+    write_text_atomic, ParsedCidr, MAX_DOMAINS_JSON_RW_BYTES,
 };
 
 const VALID_DSCP: &[&str] = &["ef", "cs5", "cs4", "af41", "cs0", "af11", "cs2", "cs1"];
@@ -733,7 +735,10 @@ impl ZoraDispatcher {
         let note = param_str(params, "note", "").trim().to_string();
 
         let domains_path = self.state_path("domains.json");
-        let mut doc = load_domains_doc(&domains_path);
+        let mut doc = match load_domains_doc(&domains_path) {
+            Ok(d) => d,
+            Err(e) => return err_json(&e),
+        };
 
         if let Some((_, parent)) = norm.split_once('.') {
             if let Some(parent_allow) = match_suffix_map(&doc.allow, parent) {
@@ -750,7 +755,7 @@ impl ZoraDispatcher {
                     return err_json(&format!("cannot save domains: {e}"));
                 }
                 self.invalidate_path(&domains_path);
-                let _ = self.reconcile_dnsmasq_domains().await;
+                let _ = self.reconcile_dnsmasq_domains_with_doc(&doc).await;
             }
             return json!({
                 "success": true,
@@ -777,7 +782,7 @@ impl ZoraDispatcher {
             return err_json(&format!("cannot save domains: {e}"));
         }
         self.invalidate_path(&domains_path);
-        let _ = self.reconcile_dnsmasq_domains().await;
+        let _ = self.reconcile_dnsmasq_domains_with_doc(&doc).await;
         append_evlog(
             &self.cfg.tmp_dir,
             "info",
@@ -807,7 +812,10 @@ impl ZoraDispatcher {
         }
 
         let domains_path = self.state_path("domains.json");
-        let mut doc = load_domains_doc(&domains_path);
+        let mut doc = match load_domains_doc(&domains_path) {
+            Ok(d) => d,
+            Err(e) => return err_json(&e),
+        };
         if doc.names.remove(&norm).is_none() {
             return err_json("not in the list");
         }
@@ -816,7 +824,7 @@ impl ZoraDispatcher {
             return err_json(&format!("cannot save domains: {e}"));
         }
         self.invalidate_path(&domains_path);
-        let _ = self.reconcile_dnsmasq_domains().await;
+        let _ = self.reconcile_dnsmasq_domains_with_doc(&doc).await;
         append_evlog(
             &self.cfg.tmp_dir,
             "info",
@@ -847,7 +855,10 @@ impl ZoraDispatcher {
         let note = param_str(params, "note", "").trim().to_string();
 
         let domains_path = self.state_path("domains.json");
-        let mut doc = load_domains_doc(&domains_path);
+        let mut doc = match load_domains_doc(&domains_path) {
+            Ok(d) => d,
+            Err(e) => return err_json(&e),
+        };
 
         let mut allow_entry = Map::new();
         allow_entry.insert("since".to_string(), json!(now_unix_secs()));
@@ -866,7 +877,7 @@ impl ZoraDispatcher {
             return err_json(&format!("cannot save domains: {e}"));
         }
         self.invalidate_path(&domains_path);
-        let _ = self.reconcile_dnsmasq_domains().await;
+        let _ = self.reconcile_dnsmasq_domains_with_doc(&doc).await;
         append_evlog(
             &self.cfg.tmp_dir,
             "info",
@@ -895,14 +906,17 @@ impl ZoraDispatcher {
         let raw_name = first_non_empty_param(params, &["name", "domain"]);
         let norm = normalize_domain_loose(&raw_name);
         let domains_path = self.state_path("domains.json");
-        let mut doc = load_domains_doc(&domains_path);
+        let mut doc = match load_domains_doc(&domains_path) {
+            Ok(d) => d,
+            Err(e) => return err_json(&e),
+        };
         doc.allow.remove(&norm);
 
         if let Err(e) = save_domains_doc(&domains_path, &doc) {
             return err_json(&format!("cannot save domains: {e}"));
         }
         self.invalidate_path(&domains_path);
-        let _ = self.reconcile_dnsmasq_domains().await;
+        let _ = self.reconcile_dnsmasq_domains_with_doc(&doc).await;
         append_evlog(
             &self.cfg.tmp_dir,
             "info",
@@ -928,7 +942,10 @@ impl ZoraDispatcher {
 
         let enabled = param_bool_aliases(params, &["on_", "on", "enabled"], true);
         let domains_path = self.state_path("domains.json");
-        let mut doc = load_domains_doc(&domains_path);
+        let mut doc = match load_domains_doc(&domains_path) {
+            Ok(d) => d,
+            Err(e) => return err_json(&e),
+        };
         doc.enabled = enabled;
         if enabled {
             doc.paused_until = 0;
@@ -938,7 +955,7 @@ impl ZoraDispatcher {
             return err_json(&format!("cannot save domains: {e}"));
         }
         self.invalidate_path(&domains_path);
-        let _ = self.reconcile_dnsmasq_domains().await;
+        let _ = self.reconcile_dnsmasq_domains_with_doc(&doc).await;
         let _ = fs::remove_file(self.tmp_path("zora-dnshits-cache.json"));
         append_evlog(
             &self.cfg.tmp_dir,
@@ -967,7 +984,10 @@ impl ZoraDispatcher {
             .or_else(|| param_i64(params, "secs"))
             .unwrap_or(0);
         let domains_path = self.state_path("domains.json");
-        let mut doc = load_domains_doc(&domains_path);
+        let mut doc = match load_domains_doc(&domains_path) {
+            Ok(d) => d,
+            Err(e) => return err_json(&e),
+        };
 
         let now = now_unix_secs();
         doc.paused_until = if secs <= 0 {
@@ -980,7 +1000,7 @@ impl ZoraDispatcher {
             return err_json(&format!("cannot save domains: {e}"));
         }
         self.invalidate_path(&domains_path);
-        let _ = self.reconcile_dnsmasq_domains().await;
+        let _ = self.reconcile_dnsmasq_domains_with_doc(&doc).await;
         let _ = fs::remove_file(self.tmp_path("zora-dnshits-cache.json"));
         append_evlog(
             &self.cfg.tmp_dir,
@@ -1192,12 +1212,20 @@ impl ZoraDispatcher {
     // =========================================================================
     pub(crate) async fn reconcile_dnsmasq_domains(&self) -> Result<Value, String> {
         let domains_path = self.state_path("domains.json");
-        let doc = load_domains_doc(&domains_path);
+        let doc = load_domains_doc(&domains_path)?;
+        self.reconcile_dnsmasq_domains_with_doc(&doc).await
+    }
+
+    pub(crate) async fn reconcile_dnsmasq_domains_with_doc(
+        &self,
+        doc: &DomainsDoc,
+    ) -> Result<Value, String> {
+        let domains_path = self.state_path("domains.json");
         let now = now_unix_secs();
 
         let feat = self.load_features();
         let adblock_enabled = self.feature_enabled(&feat, "adblock");
-        let active = adblock_enabled && is_domains_active(&doc, now);
+        let active = adblock_enabled && is_domains_active(doc, now);
 
         let upstream = self.detect_dnsmasq_upstream();
         let skipped_parents = if active {
@@ -1207,7 +1235,7 @@ impl ZoraDispatcher {
         };
 
         let (servers_text, blocked_cnt, skipped_cnt) =
-            render_dnsmasq_servers(&doc, active, &upstream, &skipped_parents);
+            render_dnsmasq_servers(doc, active, &upstream, &skipped_parents);
 
         let servers_path = self.state_path("domainblock.servers");
         write_text_atomic(&servers_path, &servers_text, 0o644)?;
@@ -1219,7 +1247,13 @@ impl ZoraDispatcher {
         }
 
         // Update sidecar `domains.meta.json` so read-only `adguardstatus` / `domainlist` stay synced.
-        let meta = compute_domains_meta(&domains_path, &doc, now, &upstream, active.then_some(skipped_cnt));
+        let meta = compute_domains_meta(
+            &domains_path,
+            doc,
+            now,
+            &upstream,
+            active.then_some(skipped_cnt),
+        );
         let meta_path = self.state_path("domains.meta.json");
         let _ = write_json_atomic(&meta_path, &meta, 0o644);
         self.invalidate_path(&meta_path);
@@ -3157,43 +3191,55 @@ fn find_uci_wan_firewall_section(uci_show_out: &str) -> Option<String> {
 // Domain Blocker Store, Strict Validation, & Dnsmasq File Renderers
 // =============================================================================
 
-struct DomainsDoc {
-    enabled: bool,
-    paused_until: u64,
-    names: Map<String, Value>,
-    allow: Map<String, Value>,
+pub(crate) struct DomainsDoc {
+    pub(crate) enabled: bool,
+    pub(crate) paused_until: u64,
+    pub(crate) names: Map<String, Value>,
+    pub(crate) allow: Map<String, Value>,
 }
 
-fn load_domains_doc(path: &Path) -> DomainsDoc {
-    let obj = read_json_object_fresh(path);
+fn load_domains_doc(path: &Path) -> Result<DomainsDoc, String> {
+    let mut obj = try_read_json_object_fresh(path, MAX_DOMAINS_JSON_RW_BYTES)?;
     let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     let paused_until = val_as_u64(obj.get("paused_until"));
-    let names = obj
-        .get("names")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let allow = obj
-        .get("allow")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    DomainsDoc {
+    let names = match obj.remove("names") {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    let allow = match obj.remove("allow") {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    Ok(DomainsDoc {
         enabled,
         paused_until,
         names,
         allow,
-    }
+    })
+}
+
+#[derive(serde::Serialize)]
+struct DomainsDocRef<'a> {
+    enabled: bool,
+    paused_until: u64,
+    names: &'a Map<String, Value>,
+    allow: &'a Map<String, Value>,
 }
 
 fn save_domains_doc(path: &Path, doc: &DomainsDoc) -> Result<(), String> {
-    let val = json!({
-        "enabled": doc.enabled,
-        "paused_until": doc.paused_until,
-        "names": doc.names,
-        "allow": doc.allow,
-    });
-    write_json_atomic(path, &val, 0o644)
+    let payload = DomainsDocRef {
+        enabled: doc.enabled,
+        paused_until: doc.paused_until,
+        names: &doc.names,
+        allow: &doc.allow,
+    };
+    write_stream_atomic(path, 0o644, |bw| {
+        serde_json::to_writer(&mut *bw, &payload)
+            .map_err(|e| format!("json serialize failed: {e}"))?;
+        bw.write_all(b"\n")
+            .map_err(|e| format!("write newline failed: {e}"))?;
+        Ok(())
+    })
 }
 
 fn is_feed_raw(raw: &Value) -> bool {
@@ -4251,5 +4297,43 @@ mod tests {
         assert!(!is_valid_app_name("bad`app"));
         assert!(!is_valid_app_name("bad#app"));
         assert_eq!(sanitize_nft_comment("ok$bad`#name"), "okbadname");
+    }
+
+    #[tokio::test]
+    async fn test_corrupt_domains_json_refuses_mutation_without_truncating() {
+        let td = TestDir::new("domains-corrupt");
+        let d = build_dispatcher(&td, false).await;
+
+        let domains_path = td.state_dir().join("domains.json");
+        let servers_path = td.state_dir().join("domainblock.servers");
+        let sentinel_domains = "{corrupt-domains-json";
+        let sentinel_servers = "# sentinel\nserver=/keep.example.com/\n";
+        write_text_atomic(&domains_path, sentinel_domains, 0o644).unwrap();
+        write_text_atomic(&servers_path, sentinel_servers, 0o644).unwrap();
+
+        let checks = vec![
+            ("domainadd", d.rpc_domainadd(&json!({"name": "ads.example.com"})).await),
+            ("domaindel", d.rpc_domaindel(&json!({"name": "ads.example.com"})).await),
+            ("domainallow", d.rpc_domainallow(&json!({"name": "good.example.com"})).await),
+            ("domainallowdel", d.rpc_domainallowdel(&json!({"name": "good.example.com"})).await),
+            ("domaintoggle", d.rpc_domaintoggle(&json!({"on": false})).await),
+            ("domainpause", d.rpc_domainpause(&json!({"seconds": 300})).await),
+        ];
+
+        for (name, res) in checks {
+            assert_eq!(
+                res["success"], false,
+                "{name} must reject corrupt domains.json"
+            );
+            let err = res["error"].as_str().unwrap_or("");
+            assert!(
+                err.contains("failed to parse"),
+                "{name} unexpected error: {err}"
+            );
+        }
+
+        assert!(d.reconcile_dnsmasq_domains().await.is_err());
+        assert_eq!(fs::read_to_string(&domains_path).unwrap(), sentinel_domains);
+        assert_eq!(fs::read_to_string(&servers_path).unwrap(), sentinel_servers);
     }
 }
