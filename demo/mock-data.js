@@ -1095,7 +1095,42 @@
 			case 'alertcfgget': return { success: true, config: {} };
 			case 'customiconsget': return { success: true, icons: {} };
 			case 'ipv6get': return { success: true, enabled: true };
-			case 'wallpaperget': return { success: true, mode: 'solid' };
+			case 'wallpaperget': {
+				var curWp = window.__ZORA_DEMO_BING__ || {
+					url: 'https://www.bing.com/th?id=OHR.BoholHills_ZH-CN4967737103_1920x1080.jpg',
+					copyright: '巧克力山，薄荷岛，菲律宾 (© Maciej Rutkowski/Getty Images)',
+					date: '20261228'
+				};
+				return {
+					success: true, running: true, ready: true,
+					mode: PREFS.wallpaper || 'solid',
+					url: curWp.url, title: '', copyright: curWp.copyright, date: curWp.date, ts: NOW()
+				};
+			}
+			case 'wallpaperrefresh': {
+				var fallbacks = [
+					{ url: 'https://www.bing.com/th?id=OHR.BoholHills_ZH-CN4967737103_1920x1080.jpg', copyright: '巧克力山，薄荷岛，菲律宾 (© Maciej Rutkowski/Getty Images)', date: '20261228' },
+					{ url: 'https://www.bing.com/th?id=OHR.SantaStockings_ZH-CN9883648008_1920x1080.jpg', copyright: '圣诞集市上的雪花球，萨尔茨堡，奥地利 (© George Pachantouris/Getty Images)', date: '20261223' }
+				];
+				var isForce = (p.force === '1' || p.force === 1 || p.force === true);
+				var idx = Number(window.__ZORA_DEMO_BING_IDX__ || 0);
+				if (isForce) idx = (idx + 1) % 8;
+				window.__ZORA_DEMO_BING_IDX__ = idx;
+				var fb = fallbacks[idx % fallbacks.length];
+				var toRes = function (item) {
+					window.__ZORA_DEMO_BING__ = item;
+					return { success: true, running: true, ready: true, url: item.url, title: '', copyright: item.copyright, date: item.date || '', ts: NOW() };
+				};
+				if (typeof fetch !== 'function') return toRes(fb);
+				var apiUrl = 'https://bing.biturl.top/?resolution=1920&format=json&index=' + idx + '&mkt=zh-CN';
+				return fetch(apiUrl, { cache: 'no-store' }).then(function (r) {
+					if (!r || !r.ok) throw new Error('bing_http_' + (r ? r.status : 0));
+					return r.json();
+				}).then(function (j) {
+					if (j && j.url) return toRes({ url: String(j.url), copyright: String(j.copyright || ''), date: String(j.start_date || '') });
+					return toRes(fb);
+				}).catch(function () { return toRes(fb); });
+			}
 			case 'curfew':
 				GROUPS.forEach(function (g) { if (String(g.id) === String(p.id)) g.blocked = Number(p.minutes) !== -1; });
 				return { success: true };
