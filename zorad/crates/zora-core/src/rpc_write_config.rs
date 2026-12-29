@@ -1813,9 +1813,13 @@ impl ZoraDispatcher {
                 let appips = sd.join("app_ips.json");
                 let dev_tmp = td.join("zora-devapps.json");
                 let dev_ckpt = sd.join("devapps.json");
+                let dest_tmp = td.join("zora-app-dests.json");
                 let before = stat_file_bytes(&appstat)
                     .saturating_add(stat_file_bytes(&appstat_tmp))
-                    .saturating_add(stat_file_bytes(&appips));
+                    .saturating_add(stat_file_bytes(&appips))
+                    .saturating_add(stat_file_bytes(&dev_tmp))
+                    .saturating_add(stat_file_bytes(&dev_ckpt))
+                    .saturating_add(stat_file_bytes(&dest_tmp));
                 let had_ledger = appstat.exists()
                     || appstat_tmp.exists()
                     || dev_tmp.exists()
@@ -1826,12 +1830,17 @@ impl ZoraDispatcher {
                     let ch = ledger.clear_app_data();
                     Ok((ch, ch || had_ledger))
                 })?;
+                let _ = fs::remove_file(&dest_tmp);
+                self.invalidate_path(&dest_tmp);
                 write_json_atomic(&appips, &json!({}), 0o644)
                     .map_err(|e| format!("cannot save app_ips: {e}"))?;
                 self.invalidate_path(&appips);
                 let after = stat_file_bytes(&appstat)
                     .saturating_add(stat_file_bytes(&appstat_tmp))
-                    .saturating_add(stat_file_bytes(&appips));
+                    .saturating_add(stat_file_bytes(&appips))
+                    .saturating_add(stat_file_bytes(&dev_tmp))
+                    .saturating_add(stat_file_bytes(&dev_ckpt))
+                    .saturating_add(stat_file_bytes(&dest_tmp));
                 Ok(before.saturating_sub(after))
             }
             "timeslice_archive" | "timeslice-archive" => {

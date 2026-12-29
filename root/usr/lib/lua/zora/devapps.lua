@@ -250,16 +250,17 @@ local function load_ledger_doc(now)
 	if S.is_daemon() then
 		local key = ledger_disk_key_now(paths)
 		if S.doc_mem ~= nil and (S.doc_dirty or key == nil or S.doc_disk_key == key) then
-			return S.doc_mem, paths
+			return S.doc_mem, paths, false
 		end
-		local doc = appledger.load(paths, os.date("%Y-%m-%d", ts))
+		local doc, migrated = appledger.load(paths, os.date("%Y-%m-%d", ts))
 		S.doc_mem, S.doc_disk_key = doc, key
 		S.doc_dirty = false
 		S.doc_ckpt_dirty = false
 		S.doc_last_ckpt_ts = ts
-		return doc, paths
+		return doc, paths, migrated
 	end
-	return appledger.load(paths, os.date("%Y-%m-%d", ts)), paths
+	local doc, migrated = appledger.load(paths, os.date("%Y-%m-%d", ts))
+	return doc, paths, migrated
 end
 
 local function load_doc()
@@ -628,35 +629,42 @@ local function record_dests(now, entries, force_flush)
 end
 
 local function record_batch_unlocked(now, entries)
-	local paths = ledger_paths()
 	local day = os.date("%Y-%m-%d", now)
-	local doc = load_ledger_doc(now)
+	local doc, paths, migrated = load_ledger_doc(now)
 	local ip_to_mac = build_ip_mac_lookup()
 	local evs = {}
 	for _, e in ipairs(entries) do
 		if type(e) == "table" then
 			local bytes, app, ip = tonumber(e.bytes) or 0, trim(e.app), trim(e.ip)
 			if bytes > 0 and app ~= "" and ip ~= "" then
-				local is_proxy = entry_is_proxy(e)
+				local is_proxy, ob = entry_is_proxy(e)
 				local ub, db = tonumber(e.up) or 0, tonumber(e.dn) or 0
-				if bytes > 0 then evs[#evs + 1] = { ip = ip, app = app, up = ub, dn = db, bytes = bytes, is_proxy = is_proxy } end
+				evs[#evs + 1] = {
+					ip = ip, mac = e.mac, app = app, up = ub, dn = db, bytes = bytes,
+					is_proxy = is_proxy, outbound = ob,
+					node = trim(e.node or e.leaf), host = trim(e.host),
+					low = (e.low == true),
+				}
 			end
 		end
 	end
-	if #evs == 0 then return 0 end
+	if #evs == 0 then return 0, 0 end
 	local n = appledger.record_events(doc, now, evs, { ip_to_mac = ip_to_mac, active_min_bytes = MIN_ACTIVE_BYTES })
-	if n > 0 then
+	local ac = 0
+	if n > 0 or migrated then
 		local pol = (jm().load_storage_policy and jm().load_storage_policy(D.STATE_DIR)) or {}
 		local app_days = math.max(1, tonumber(pol.app_days) or effective_keep_days())
 		local ledger_days = math.max(1, tonumber(pol.ledger_days) or 35)
 		appledger.apply_retention(doc, day, app_days, ledger_days, math.min(7, app_days))
+		local need_ckpt = false
 		if S.is_daemon() then
 			S.doc_mem = doc
 			S.doc_dirty = true
 			S.doc_ckpt_dirty = true
 			local last_ckpt = tonumber(S.doc_last_ckpt_ts) or 0
-			local need_ckpt = last_ckpt == 0 or (now - last_ckpt) >= CKPT_INTERVAL or now < last_ckpt
+			need_ckpt = migrated or last_ckpt == 0 or (now - last_ckpt) >= CKPT_INTERVAL or now < last_ckpt
 			if need_ckpt then
+				doc.last_ckpt = now
 				if appledger.save(paths, doc) then
 					S.doc_disk_key = ledger_disk_key_now(paths)
 					S.doc_save_ts = now
@@ -674,25 +682,36 @@ local function record_batch_unlocked(now, entries)
 				end
 			end
 		else
-			if appledger.save(paths, doc) then
-				S.doc_dirty = false
-				S.doc_ckpt_dirty = false
-				S.doc_last_ckpt_ts = now
+			local last_ckpt = tonumber(doc.last_ckpt) or 0
+			need_ckpt = migrated or last_ckpt == 0 or (now - last_ckpt) >= CKPT_INTERVAL or now < last_ckpt
+			if need_ckpt then
+				doc.last_ckpt = now
+				if appledger.save(paths, doc) then
+					S.doc_dirty = false
+					S.doc_ckpt_dirty = false
+					S.doc_last_ckpt_ts = now
+				end
+			else
+				if appledger.save_tmp(paths, doc) then
+					S.doc_dirty = false
+				end
 			end
 		end
-		record_dests(now, entries, false)
+		if n > 0 then record_dests(now, entries, need_ckpt) end
 	end
-	return n
+	local today_day = doc.days and doc.days[day]
+	if type(today_day) == "table" then for _ in pairs(appledger.day_app_rows(today_day)) do ac = ac + 1 end end
+	return n, ac
 end
 
 function M.record_batch(now, entries)
-	if type(entries) ~= "table" or #entries == 0 then return 0 end
+	if type(entries) ~= "table" or #entries == 0 then return 0, 0 end
 	local j = jm()
 	local lk = j.lock(appstat_path(), 2)
-	local ok_run, res = pcall(record_batch_unlocked, tonumber(now) or now_ts(), entries)
+	local ok_run, res, ac = pcall(record_batch_unlocked, tonumber(now) or now_ts(), entries)
 	if lk then j.unlock(lk) end
 	if not ok_run then return 0, res end
-	return res
+	return res, ac
 end
 
 local function ip4_to_num(s)
@@ -1652,20 +1671,23 @@ function M.endpoints(app_name, filter_ip, filter_mac, now_override, meta)
 							local dr, alast = dev_agg[akey], tonumber(arow.last) or 0
 							if not dr then
 								dev_agg[akey] = {
-									ip = dip, mac = dmac, bytes = ab, direct_bytes = 0, proxy_bytes = 0,
+									ip = dip, mac = dmac, bytes = ab, direct_bytes = add_b + adu_b, proxy_bytes = apd_b + apu_b,
 									up_bytes = au, dn_bytes = ad,
 									dd_bytes = add_b, du_bytes = adu_b, pd_bytes = apd_b, pu_bytes = apu_b,
 									endpoints_count = 0, last_ts = alast,
 								}
 							else
 								if dr.mac == "" and dmac ~= "" then dr.mac = dmac end
-								if ab > dr.bytes then dr.bytes = ab end
-								if au > dr.up_bytes then dr.up_bytes = au end
-								if ad > dr.dn_bytes then dr.dn_bytes = ad end
-								if add_b > dr.dd_bytes then dr.dd_bytes = add_b end
-								if adu_b > dr.du_bytes then dr.du_bytes = adu_b end
-								if apd_b > dr.pd_bytes then dr.pd_bytes = apd_b end
-								if apu_b > dr.pu_bytes then dr.pu_bytes = apu_b end
+								-- Match the unified ledger authoritatively; do not take max across dests.
+								dr.bytes = ab
+								dr.up_bytes = au
+								dr.dn_bytes = ad
+								dr.dd_bytes = add_b
+								dr.du_bytes = adu_b
+								dr.pd_bytes = apd_b
+								dr.pu_bytes = apu_b
+								dr.direct_bytes = add_b + adu_b
+								dr.proxy_bytes = apd_b + apu_b
 								if alast > dr.last_ts then dr.last_ts = alast end
 							end
 						end
@@ -1885,6 +1907,7 @@ function M.shutdown_flush(now)
 		local paths = ledger_paths()
 		local lk = j and j.lock and j.lock(appstat_path(), 2) or nil
 		local ok_r = pcall(function()
+			S.doc_mem.last_ckpt = ts
 			if appledger.save(paths, S.doc_mem) then
 				S.doc_disk_key = ledger_disk_key_now(paths)
 				S.doc_save_ts = ts
