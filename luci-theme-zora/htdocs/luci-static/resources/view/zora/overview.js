@@ -1877,23 +1877,36 @@ return view.extend({
 		if (searchWrap) { var hideS = !(this.clientsSearchOpen || this.clientsQuery); if (searchWrap.hidden !== hideS) searchWrap.hidden = hideS; }
 
 		var honkOn = this.isHonkRunning(), s = (this.trafficClients && this.trafficClients.summary) || {}, devs = asArr(this.trafficClients && this.trafficClients.devices);
+		var mode = (this.clientsFilter === 'proxy' && honkOn) ? 'proxy' : (this.clientsFilter === 'direct' ? 'direct' : 'all');
 		var invByIp = {}, invByMac = {};
 		asArr(this.devInv).forEach(function(d) { if (d.ip) invByIp[d.ip] = d; if (d.mac) invByMac[String(d.mac).toLowerCase()] = d; });
 
 		if (splitEl) {
 			var dd = Number(s.direct_dn || 0), du = Number(s.direct_up || 0), pd = honkOn ? Number(s.proxy_dn || 0) : 0, pu = honkOn ? Number(s.proxy_up || 0) : 0;
-			var sumAll = dd + du + pd + pu;
-			var pDD = sumAll > 0 ? (dd * 100 / sumAll) : 0, pDU = sumAll > 0 ? (du * 100 / sumAll) : 0, pPD = sumAll > 0 ? (pd * 100 / sumAll) : 0, pPU = sumAll > 0 ? (pu * 100 / sumAll) : 0;
-			var splitSig = (honkOn ? '1' : '0') + ':' + zi18n.getLang();
+			var sumDir = dd + du, sumPrx = pd + pu, sumAll = sumDir + sumPrx;
+			var pDD = 0, pDU = 0, pPD = 0, pPU = 0;
+			if (mode === 'proxy') {
+				if (sumPrx > 0) { pPD = pd * 100 / sumPrx; pPU = pu * 100 / sumPrx; }
+			} else if (mode === 'direct') {
+				if (sumDir > 0) { pDD = dd * 100 / sumDir; pDU = du * 100 / sumDir; }
+			} else if (sumAll > 0) {
+				pDD = dd * 100 / sumAll; pDU = du * 100 / sumAll; pPD = pd * 100 / sumAll; pPU = pu * 100 / sumAll;
+			}
+			var showDir = mode !== 'proxy', showPrx = honkOn && mode !== 'direct';
+			var splitSig = (honkOn ? '1' : '0') + ':' + mode + ':' + zi18n.getLang();
 			if (splitEl.getAttribute('data-split-sig') !== splitSig) {
+				cancelTweensWithPrefix(this._tweens, 'sp-'); cancelTween(this._tweens, 'wan-dn'); cancelTween(this._tweens, 'wan-up');
 				splitEl.innerHTML =
 					'<div class="split-metrics tabular"><span style="font-weight:600;color:var(--ink-primary);"><span data-sp="prefix"></span> <span class="tabular" data-sp="total"></span></span>' +
-					'<span class="split-ct mono tabular">' + esc(T('common.direct')) + ' ↓ <span class="tabular" data-sp="dd-bps"></span> ↑ <span class="tabular" data-sp="du-bps"></span>' +
-					(honkOn ? (' · ' + esc(T('common.proxy')) + ' ↓ <span class="tabular" data-sp="pd-bps"></span> ↑ <span class="tabular" data-sp="pu-bps"></span>') : '') +
-					' · CT <span class="tabular" data-sp="ct"></span> / <span data-sp="ct-max"></span></span></div>' +
+					'<span class="split-ct mono tabular">' +
+					(showDir ? (esc(T('common.direct')) + ' ↓ <span class="tabular" data-sp="dd-bps"></span> ↑ <span class="tabular" data-sp="du-bps"></span>') : '') +
+					(showDir && showPrx ? ' · ' : '') +
+					(showPrx ? (esc(T('common.proxy')) + ' ↓ <span class="tabular" data-sp="pd-bps"></span> ↑ <span class="tabular" data-sp="pu-bps"></span>') : '') +
+					' · CT <span class="tabular" data-sp="ct"></span>' + (mode === 'all' ? ' / <span data-sp="ct-max"></span>' : '') + '</span></div>' +
 					'<div class="split-track"><div class="split-seg is-dd" data-sp="seg-dd" style="width:0%"></div><div class="split-seg is-du" data-sp="seg-du" style="width:0%"></div><div class="split-seg is-pd" data-sp="seg-pd" style="width:0%"></div><div class="split-seg is-pu" data-sp="seg-pu" style="width:0%"></div></div>' +
-					'<div class="split-metrics split-metrics-bottom tabular"><div class="split-metric-group"><span class="split-metric"><span class="split-legend-dot" style="background:var(--direct-down)"></span>' + esc(T('common.direct')) + ' ↓ <span class="tabular" data-sp="dd-b"></span> <span class="split-legend-dot" style="background:var(--direct-up);margin-left:3px"></span>↑ <span class="tabular" data-sp="du-b"></span></span>' +
-					(honkOn ? '<span class="split-metric"><span class="split-legend-dot" style="background:var(--proxy-down)"></span>' + esc(T('common.proxy')) + ' ↓ <span class="tabular" data-sp="pd-b"></span> <span class="split-legend-dot" style="background:var(--proxy-up);margin-left:3px"></span>↑ <span class="tabular" data-sp="pu-b"></span></span>' : '') + '</div>' +
+					'<div class="split-metrics split-metrics-bottom tabular"><div class="split-metric-group">' +
+					(showDir ? '<span class="split-metric"><span class="split-legend-dot" style="background:var(--direct-down)"></span>' + esc(T('common.direct')) + ' ↓ <span class="tabular" data-sp="dd-b"></span> <span class="split-legend-dot" style="background:var(--direct-up);margin-left:3px"></span>↑ <span class="tabular" data-sp="du-b"></span></span>' : '') +
+					(showPrx ? '<span class="split-metric"><span class="split-legend-dot" style="background:var(--proxy-down)"></span>' + esc(T('common.proxy')) + ' ↓ <span class="tabular" data-sp="pd-b"></span> <span class="split-legend-dot" style="background:var(--proxy-up);margin-left:3px"></span>↑ <span class="tabular" data-sp="pu-b"></span></span>' : '') + '</div>' +
 					'<span class="split-live-speed mono tabular"><span class="split-live-item">↓ <strong id="zora-wan-dn" class="tabular">0 B/s</strong></span><span class="split-live-item">↑ <strong id="zora-wan-up" class="tabular">0 B/s</strong></span></span></div>';
 				splitEl.setAttribute('data-split-sig', splitSig);
 				var qSp = function(k) { return splitEl.querySelector('[data-sp="' + k + '"]'); };
@@ -1906,18 +1919,26 @@ return view.extend({
 			}
 			var sr = splitEl._refs;
 			if (sr) {
-				setTextIf(sr.prefix, this.getRangeTotalPrefix());
-				tweenNum(this._tweens, 'sp-total', sr.total, Number(s.total_bytes || sumAll), fmtBytes, 240);
-				tweenNum(this._tweens, 'sp-dd-bps', sr.ddBps, Number(s.direct_dn_bps || 0), fmtRate, 240);
-				tweenNum(this._tweens, 'sp-du-bps', sr.duBps, Number(s.direct_up_bps || 0), fmtRate, 240);
-				if (honkOn) { tweenNum(this._tweens, 'sp-pd-bps', sr.pdBps, Number(s.proxy_dn_bps || 0), fmtRate, 240); tweenNum(this._tweens, 'sp-pu-bps', sr.puBps, Number(s.proxy_up_bps || 0), fmtRate, 240); }
-				tweenNum(this._tweens, 'sp-ct', sr.ct, Number(s.ct_count || 0), Math.round, 240);
-				setTextIf(sr.ctMax, String(Number(s.ct_max || 0) || '--'));
+				var spPrefix = this.getRangeTotalPrefix() + (mode === 'proxy' ? (' (' + T('common.proxy') + ')') : (mode === 'direct' ? (' (' + T('common.direct') + ')') : ''));
+				var spTotal = mode === 'proxy' ? Number(s.proxy_bytes || sumPrx) : (mode === 'direct' ? Number(s.direct_bytes || sumDir) : Number(s.total_bytes || sumAll));
+				var spCt = mode === 'proxy' ? Number(s.proxy_ct_count != null ? s.proxy_ct_count : (s.ct_count || 0)) : (mode === 'direct' ? Number(s.direct_ct_count != null ? s.direct_ct_count : (s.ct_count || 0)) : Number(s.ct_count || 0));
+				var spWanDn = mode === 'proxy' ? Number(s.proxy_dn_bps || 0) : (mode === 'direct' ? Number(s.direct_dn_bps || 0) : (Number(s.dn_bps) || 0));
+				var spWanUp = mode === 'proxy' ? Number(s.proxy_up_bps || 0) : (mode === 'direct' ? Number(s.direct_up_bps || 0) : (Number(s.up_bps) || 0));
+				setTextIf(sr.prefix, spPrefix);
+				tweenNum(this._tweens, 'sp-total', sr.total, spTotal, fmtBytes, 240);
+				if (sr.ddBps) tweenNum(this._tweens, 'sp-dd-bps', sr.ddBps, Number(s.direct_dn_bps || 0), fmtRate, 240);
+				if (sr.duBps) tweenNum(this._tweens, 'sp-du-bps', sr.duBps, Number(s.direct_up_bps || 0), fmtRate, 240);
+				if (sr.pdBps) tweenNum(this._tweens, 'sp-pd-bps', sr.pdBps, Number(s.proxy_dn_bps || 0), fmtRate, 240);
+				if (sr.puBps) tweenNum(this._tweens, 'sp-pu-bps', sr.puBps, Number(s.proxy_up_bps || 0), fmtRate, 240);
+				tweenNum(this._tweens, 'sp-ct', sr.ct, spCt, Math.round, 240);
+				if (sr.ctMax) setTextIf(sr.ctMax, String(Number(s.ct_max || 0) || '--'));
 				[[sr.segDD, pDD], [sr.segDU, pDU], [sr.segPD, pPD], [sr.segPU, pPU]].forEach(function(p) { if (p[0]) { setStyleIf(p[0], 'width', p[1].toFixed(1) + '%'); setStyleIf(p[0], 'display', p[1] > 0 ? '' : 'none'); } });
-				setTextIf(sr.ddB, fmtBytes(dd)); setTextIf(sr.duB, fmtBytes(du));
-				if (honkOn) { setTextIf(sr.pdB, fmtBytes(pd)); setTextIf(sr.puB, fmtBytes(pu)); }
-				if (sr.wanDn) tweenNum(this._tweens, 'wan-dn', sr.wanDn, Number(s.dn_bps) || 0, fmtRate, 240);
-				if (sr.wanUp) tweenNum(this._tweens, 'wan-up', sr.wanUp, Number(s.up_bps) || 0, fmtRate, 240);
+				if (sr.ddB) setTextIf(sr.ddB, fmtBytes(dd));
+				if (sr.duB) setTextIf(sr.duB, fmtBytes(du));
+				if (sr.pdB) setTextIf(sr.pdB, fmtBytes(pd));
+				if (sr.puB) setTextIf(sr.puB, fmtBytes(pu));
+				if (sr.wanDn) tweenNum(this._tweens, 'wan-dn', sr.wanDn, spWanDn, fmtRate, 240);
+				if (sr.wanUp) tweenNum(this._tweens, 'wan-up', sr.wanUp, spWanUp, fmtRate, 240);
 			}
 		}
 
@@ -1943,7 +1964,11 @@ return view.extend({
 				total: honkOn ? Number(d.total != null ? d.total : (directTot + proxyTot)) : directTot, direct: directTot, proxy: proxyTot,
 				direct_dn: d_dn, direct_up: d_up, proxy_dn: p_dn, proxy_up: p_up,
 				dn_bps: Number(d.dn_bps || (ddBps + pdBps)), up_bps: Number(d.up_bps || (duBps + puBps)),
-				direct_dn_bps: ddBps, direct_up_bps: duBps, proxy_dn_bps: pdBps, proxy_up_bps: puBps, conns: Number(d.conns || 0), rule: d.rule || null
+				direct_dn_bps: ddBps, direct_up_bps: duBps, proxy_dn_bps: pdBps, proxy_up_bps: puBps,
+				conns: Number(d.conns || 0),
+				direct_conns: d.direct_conns != null ? Number(d.direct_conns) : Number(d.conns || 0),
+				proxy_conns: d.proxy_conns != null ? Number(d.proxy_conns) : 0,
+				rule: d.rule || null
 			};
 		});
 		asArr(this.devInv).forEach(function(d) {
@@ -1957,13 +1982,14 @@ return view.extend({
 				ingress: d.ingress || '', ingress_tag: d.ingress_tag || '',
 				name: rawHost || vendor || ip || mac, online: d.online !== false, blocked: !!d.blocked, is_new: !!d.is_new,
 				total: 0, direct: 0, proxy: 0, direct_dn: 0, direct_up: 0, proxy_dn: 0, proxy_up: 0,
-				dn_bps: 0, up_bps: 0, direct_dn_bps: 0, direct_up_bps: 0, proxy_dn_bps: 0, proxy_up_bps: 0, conns: 0, rule: null
+				dn_bps: 0, up_bps: 0, direct_dn_bps: 0, direct_up_bps: 0, proxy_dn_bps: 0, proxy_up_bps: 0,
+				conns: 0, direct_conns: 0, proxy_conns: 0, rule: null
 			});
 		});
 
 		var filtered = enriched.filter(function(d) {
-			if (self.clientsFilter === 'proxy' && !(honkOn && (d.proxy > 0 || (d.proxy_dn_bps + d.proxy_up_bps) > 0))) return false;
-			if (self.clientsFilter === 'direct' && !(d.direct > 0 || (d.direct_dn_bps + d.direct_up_bps) > 0)) return false;
+			if (self.clientsFilter === 'proxy' && !(honkOn && (d.proxy > 0 || (d.proxy_dn_bps + d.proxy_up_bps) > 0 || d.proxy_conns > 0))) return false;
+			if (self.clientsFilter === 'direct' && !(d.direct > 0 || (d.direct_dn_bps + d.direct_up_bps) > 0 || d.direct_conns > 0)) return false;
 			if (self.clientsFilter === 'limits') {
 				var r = d.rule, hasRule = !!(r && r.enabled !== false && ((r.down_mbps || 0) > 0 || (r.up_mbps || 0) > 0 || (r.ct_limit || 0) > 0));
 				if (!d.blocked && !hasRule) return false;
@@ -1971,15 +1997,17 @@ return view.extend({
 			return !q || (((d.name || '') + ' ' + (d.ip || '') + ' ' + (d.mac || '') + ' ' + (d.ingress_tag || '')).toLowerCase().indexOf(q) !== -1);
 		});
 		var sortMode = this.clientsSort || 'total_desc';
+		var sortKey = mode === 'proxy' ? 'proxy' : (mode === 'direct' ? 'direct' : 'total');
 		filtered.sort(function(a, b) {
-			var ra = a.dn_bps + a.up_bps, rb = b.dn_bps + b.up_bps;
-			if (sortMode === 'total_asc') return (a.total - b.total) || (rb - ra);
+			var ra = mode === 'proxy' ? (a.proxy_dn_bps + a.proxy_up_bps) : (mode === 'direct' ? (a.direct_dn_bps + a.direct_up_bps) : (a.dn_bps + a.up_bps));
+			var rb = mode === 'proxy' ? (b.proxy_dn_bps + b.proxy_up_bps) : (mode === 'direct' ? (b.direct_dn_bps + b.direct_up_bps) : (b.dn_bps + b.up_bps));
+			if (sortMode === 'total_asc') return (a[sortKey] - b[sortKey]) || (rb - ra);
 			if (sortMode === 'proxy_desc') return (b.proxy - a.proxy) || (b.total - a.total);
 			if (sortMode === 'proxy_asc') return (a.proxy - b.proxy) || (a.total - b.total);
 			if (sortMode === 'direct_desc') return (b.direct - a.direct) || (b.total - a.total);
 			if (sortMode === 'direct_asc') return (a.direct - b.direct) || (a.total - b.total);
-			if (sortMode === 'live_desc') return (rb - ra) || (b.total - a.total);
-			return (b.total - a.total) || (rb - ra);
+			if (sortMode === 'live_desc') return (rb - ra) || (b[sortKey] - a[sortKey]);
+			return (b[sortKey] - a[sortKey]) || (rb - ra);
 		});
 
 		var shown = filtered.slice(0, cfg.h >= 3 ? 60 : 18);
@@ -1991,7 +2019,7 @@ return view.extend({
 		}
 		listEl._emptySig = '';
 
-		var scaleDim = sortMode.indexOf('proxy_') === 0 ? 'proxy' : (sortMode.indexOf('direct_') === 0 ? 'direct' : 'total'), maxDim = 1;
+		var scaleDim = mode === 'proxy' ? 'proxy' : (mode === 'direct' ? 'direct' : (sortMode.indexOf('proxy_') === 0 ? 'proxy' : (sortMode.indexOf('direct_') === 0 ? 'direct' : 'total'))), maxDim = 1;
 		for (var i = 0; i < shown.length; i++) if (shown[i][scaleDim] > maxDim) maxDim = shown[i][scaleDim];
 		var rangeTag = this.getRangeLabel(), directLbl = T('common.direct'), proxyLbl = T('common.proxy'), offlineLbl = T('common.offline'), idleLbl = Ltxt('空闲 · 0 B/s', 'Idle · 0 B/s');
 		var usedKeys = {}, shownKeys = new Array(shown.length), keepMap = {};
@@ -2013,7 +2041,7 @@ return view.extend({
 		var isHoveringList = !!(listEl.matches && listEl.matches(':hover'));
 		for (var idx = 0; idx < shown.length; idx++) {
 			var key = shownKeys[idx], el = nodeByKey[key] || this._createClientCardEl(key);
-			this._patchClientCardEl(el, key, shown[idx], maxDim, scaleDim, honkOn, rangeTag, directLbl, proxyLbl, offlineLbl, idleLbl);
+			this._patchClientCardEl(el, key, shown[idx], maxDim, scaleDim, honkOn, rangeTag, directLbl, proxyLbl, offlineLbl, idleLbl, mode);
 			if (el.parentNode !== listEl) {
 				if (isHoveringList) listEl.appendChild(el); else listEl.insertBefore(el, listEl.children[idx] || null);
 			} else if (!isHoveringList && listEl.children[idx] !== el) {
@@ -2038,29 +2066,46 @@ return view.extend({
 			barTop: el.querySelector('.client-bar-top'), fillEl: el.querySelector('.luminous-fill'),
 			segDD: el.querySelector('.seg-dd'), segDU: el.querySelector('.seg-du'), segPD: el.querySelector('.seg-pd'), segPU: el.querySelector('.seg-pu'),
 			pillEl: null, pillSig: '', splitMeta: el.querySelector('.client-split-meta'),
-			dirK: qC('dir-k'), dirV: qC('dir-v'), dirSub: qC('dir-sub'), prxItem: qC('prx-item'), prxK: qC('prx-k'), prxV: qC('prx-v'), prxSub: qC('prx-sub'),
+			dirItem: qC('dir-item'), dirK: qC('dir-k'), dirV: qC('dir-v'), dirSub: qC('dir-sub'), prxItem: qC('prx-item'), prxK: qC('prx-k'), prxV: qC('prx-v'), prxSub: qC('prx-sub'),
 			rateWrap: el.querySelector('.client-rate'), rateDot: el.querySelector('.client-state-dot'), rateLive: el.querySelector('.client-rate-live'),
 			rateDn: qC('r-dn'), rateUp: qC('r-up'), rateState: qC('r-state'), totTxt: qC('tot-txt')
 		};
 		return el;
 	},
 
-	_patchClientCardEl: function(el, key, d, maxDim, scaleDim, honkOn, rangeTag, directLbl, proxyLbl, offlineLbl, idleLbl) {
+	_patchClientCardEl: function(el, key, d, maxDim, scaleDim, honkOn, rangeTag, directLbl, proxyLbl, offlineLbl, idleLbl, mode) {
 		var refs = el._refs;
 		el._dev = d;
-		var tot = d.total, proxy = honkOn ? d.proxy : 0, liveBps = d.dn_bps + d.up_bps;
+		mode = mode || 'all';
+		var tot = d.total, proxy = honkOn ? d.proxy : 0;
+		var viewTot = (mode === 'proxy') ? proxy : (mode === 'direct' ? d.direct : tot);
+		var viewConns = (mode === 'proxy') ? d.proxy_conns : (mode === 'direct' ? d.direct_conns : d.conns);
+		var viewDnBps = (mode === 'proxy') ? d.proxy_dn_bps : (mode === 'direct' ? d.direct_dn_bps : d.dn_bps);
+		var viewUpBps = (mode === 'proxy') ? d.proxy_up_bps : (mode === 'direct' ? d.direct_up_bps : d.up_bps);
+		var viewLiveBps = viewDnBps + viewUpBps;
 		var directLive = d.direct_dn_bps + d.direct_up_bps, proxyLive = honkOn ? (d.proxy_dn_bps + d.proxy_up_bps) : 0;
 		var dimVal = d[scaleDim], fillPct = dimVal > 0 ? Math.max(8, Math.min(100, Math.round(dimVal * 100 / maxDim))) : 0;
-		var segSum = d.direct_dn + d.direct_up + (honkOn ? (d.proxy_dn + d.proxy_up) : 0);
-		var pDD = segSum > 0 ? (d.direct_dn * 100 / segSum) : 0, pDU = segSum > 0 ? (d.direct_up * 100 / segSum) : 0;
-		var pPD = (honkOn && segSum > 0) ? (d.proxy_dn * 100 / segSum) : 0, pPU = (honkOn && segSum > 0) ? (d.proxy_up * 100 / segSum) : 0;
-		var isOffline = (d.online === false && liveBps === 0);
-		el.classList.toggle('is-offline', isOffline); el.classList.toggle('is-active', liveBps > 0);
+		var pDD = 0, pDU = 0, pPD = 0, pPU = 0, segSum = 0;
+		if (mode === 'proxy') {
+			segSum = d.proxy_dn + d.proxy_up;
+			if (segSum > 0) { pPD = d.proxy_dn * 100 / segSum; pPU = d.proxy_up * 100 / segSum; }
+		} else if (mode === 'direct') {
+			segSum = d.direct_dn + d.direct_up;
+			if (segSum > 0) { pDD = d.direct_dn * 100 / segSum; pDU = d.direct_up * 100 / segSum; }
+		} else {
+			segSum = d.direct_dn + d.direct_up + (honkOn ? (d.proxy_dn + d.proxy_up) : 0);
+			if (segSum > 0) {
+				pDD = d.direct_dn * 100 / segSum; pDU = d.direct_up * 100 / segSum;
+				if (honkOn) { pPD = d.proxy_dn * 100 / segSum; pPU = d.proxy_up * 100 / segSum; }
+			}
+		}
+		var isOffline = (d.online === false && viewLiveBps === 0);
+		el.classList.toggle('is-offline', isOffline); el.classList.toggle('is-active', viewLiveBps > 0);
 		var dispName = zrpc.stripEmoji(d.name) || d.ip || d.mac;
-		setAttrIf(el, 'title', [dispName, d.ingress_tag, d.ip, d.mac, d.conns + ' CT'].filter(Boolean).join(' · '));
+		setAttrIf(el, 'title', [dispName, d.ingress_tag, d.ip, d.mac, viewConns + ' CT'].filter(Boolean).join(' · '));
 		setAttrIf(el, 'data-open-ip', d.ip || ''); setAttrIf(el, 'data-open-mac', d.mac || '');
 		setAttrIf(el, 'data-total', String(d.total)); setAttrIf(el, 'data-direct', String(d.direct));
-		setAttrIf(el, 'data-proxy', String(proxy)); setAttrIf(el, 'data-live', String(liveBps));
+		setAttrIf(el, 'data-proxy', String(proxy)); setAttrIf(el, 'data-live', String(viewLiveBps));
 
 		var devInfo = this.devInfoFor(d), badgeSig = zicons.resolveDeviceKey(devInfo);
 		if (refs.badgeSig !== badgeSig) {
@@ -2083,7 +2128,7 @@ return view.extend({
 				refs.ingressEl = ingSpan;
 			}
 		}
-		setTextIf(refs.subEl, (d.ip || d.mac || '-') + ' · ' + d.conns + ' CT');
+		setTextIf(refs.subEl, (d.ip || d.mac || '-') + ' · ' + viewConns + ' CT');
 		setStyleIf(refs.fillEl, 'width', fillPct + '%'); setStyleIf(refs.fillEl, 'opacity', fillPct > 0 ? '' : '0');
 		refs.fillEl.classList.toggle('is-blocked', !!d.blocked);
 		[[refs.segDD, pDD], [refs.segDU, pDU], [refs.segPD, pPD], [refs.segPU, pPU]].forEach(function(p) { setStyleIf(p[0], 'width', p[1].toFixed(1) + '%'); setStyleIf(p[0], 'display', p[1] > 0 ? '' : 'none'); });
@@ -2109,21 +2154,26 @@ return view.extend({
 			}
 		}
 
-		setTitleIf(refs.splitMeta, directLbl + ' ' + fmtBytes(d.direct) + ' (↓ ' + fmtBytes(d.direct_dn) + ' · ↑ ' + fmtBytes(d.direct_up) + ')' + (honkOn ? (' · ' + proxyLbl + ' ' + fmtBytes(proxy) + ' (↓ ' + fmtBytes(d.proxy_dn) + ' · ↑ ' + fmtBytes(d.proxy_up) + ')') : ''));
-		setTextIf(refs.dirK, directLbl); setTextIf(refs.dirV, fmtBytes(d.direct)); setTextIf(refs.dirSub, '↓' + fmtBytesCompact(d.direct_dn) + ' ↑' + fmtBytesCompact(d.direct_up));
-		setStyleIf(refs.prxItem, 'display', honkOn ? '' : 'none');
-		if (honkOn) { setTextIf(refs.prxK, proxyLbl); setTextIf(refs.prxV, fmtBytes(proxy)); setTextIf(refs.prxSub, '↓' + fmtBytesCompact(d.proxy_dn) + ' ↑' + fmtBytesCompact(d.proxy_up)); }
+		var showDirItem = mode !== 'proxy', showPrxItem = honkOn && mode !== 'direct';
+		var metaTitleParts = [];
+		if (showDirItem) metaTitleParts.push(directLbl + ' ' + fmtBytes(d.direct) + ' (↓ ' + fmtBytes(d.direct_dn) + ' · ↑ ' + fmtBytes(d.direct_up) + ')');
+		if (showPrxItem) metaTitleParts.push(proxyLbl + ' ' + fmtBytes(proxy) + ' (↓ ' + fmtBytes(d.proxy_dn) + ' · ↑ ' + fmtBytes(d.proxy_up) + ')');
+		setTitleIf(refs.splitMeta, metaTitleParts.join(' · '));
+		setStyleIf(refs.dirItem, 'display', showDirItem ? '' : 'none');
+		if (showDirItem) { setTextIf(refs.dirK, directLbl); setTextIf(refs.dirV, fmtBytes(d.direct)); setTextIf(refs.dirSub, '↓' + fmtBytesCompact(d.direct_dn) + ' ↑' + fmtBytesCompact(d.direct_up)); }
+		setStyleIf(refs.prxItem, 'display', showPrxItem ? '' : 'none');
+		if (showPrxItem) { setTextIf(refs.prxK, proxyLbl); setTextIf(refs.prxV, fmtBytes(proxy)); setTextIf(refs.prxSub, '↓' + fmtBytesCompact(d.proxy_dn) + ' ↑' + fmtBytesCompact(d.proxy_up)); }
 		if (d.blocked) {
 			cancelTween(this._tweens, 'cl-dn:' + key); cancelTween(this._tweens, 'cl-up:' + key);
 			setTitleIf(refs.rateWrap, Ltxt('点击打开设备详情解除断网', 'Click to inspect & unblock'));
 			setClassIf(refs.rateDot, 'client-state-dot is-blocked');
 			setStyleIf(refs.rateLive, 'display', 'none'); setStyleIf(refs.rateState, 'display', '');
 			setClassIf(refs.rateState, 'is-blocked'); setTextIf(refs.rateState, Ltxt('已断网', 'Blocked'));
-		} else if (liveBps > 0) {
-			setTitleIf(refs.rateWrap, (honkOn && (directLive > 0 || proxyLive > 0)) ? (directLbl + ' ' + fmtRate(directLive) + ' · ' + proxyLbl + ' ' + fmtRate(proxyLive)) : '');
+		} else if (viewLiveBps > 0) {
+			setTitleIf(refs.rateWrap, (mode === 'all' && honkOn && (directLive > 0 || proxyLive > 0)) ? (directLbl + ' ' + fmtRate(directLive) + ' · ' + proxyLbl + ' ' + fmtRate(proxyLive)) : '');
 			setClassIf(refs.rateDot, 'client-state-dot is-active'); setStyleIf(refs.rateLive, 'display', ''); setStyleIf(refs.rateState, 'display', 'none');
-			tweenNum(this._tweens, 'cl-dn:' + key, refs.rateDn, d.dn_bps, fmtRate, 240);
-			tweenNum(this._tweens, 'cl-up:' + key, refs.rateUp, d.up_bps, fmtRate, 240);
+			tweenNum(this._tweens, 'cl-dn:' + key, refs.rateDn, viewDnBps, fmtRate, 240);
+			tweenNum(this._tweens, 'cl-up:' + key, refs.rateUp, viewUpBps, fmtRate, 240);
 		} else {
 			cancelTween(this._tweens, 'cl-dn:' + key); cancelTween(this._tweens, 'cl-up:' + key);
 			setTitleIf(refs.rateWrap, '');
@@ -2131,7 +2181,7 @@ return view.extend({
 			setStyleIf(refs.rateLive, 'display', 'none'); setStyleIf(refs.rateState, 'display', '');
 			setClassIf(refs.rateState, isOffline ? 'is-offline' : 'is-idle'); setTextIf(refs.rateState, isOffline ? offlineLbl : idleLbl);
 		}
-		setTextIf(refs.totTxt, rangeTag + ' ' + fmtBytes(tot));
+		setTextIf(refs.totTxt, rangeTag + ' ' + fmtBytes(viewTot));
 	},
 
 	syncUptimeClock: function(sec) {

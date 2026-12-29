@@ -2817,6 +2817,8 @@ impl ZoraDispatcher {
 
         let mut delta_by_ip: HashMap<String, [u64; 4]> = HashMap::new(); // [du, dd, pu, pd]
         let mut conns_by_ip: HashMap<String, u64> = HashMap::new();
+        let mut direct_conns_by_ip: HashMap<String, u64> = HashMap::new();
+        let mut proxy_conns_by_ip: HashMap<String, u64> = HashMap::new();
         let mut seen_4t: HashSet<String> = HashSet::with_capacity(conns_live.len());
         let mut flow_deltas_2s: HashMap<String, (u64, u64)> =
             HashMap::with_capacity(conns_live.len());
@@ -2894,6 +2896,11 @@ impl ZoraDispatcher {
                     String::new()
                 };
                 let is_direct = c.is_direct || is_non_proxy_ob(&c.outbound);
+                if is_direct {
+                    *direct_conns_by_ip.entry(src_ip.clone()).or_insert(0) += 1;
+                } else {
+                    *proxy_conns_by_ip.entry(src_ip.clone()).or_insert(0) += 1;
+                }
                 let mode = if is_direct { "direct" } else { "proxy" };
                 let outbound = if c.outbound.is_empty() {
                     mode.to_string()
@@ -3042,6 +3049,7 @@ impl ZoraDispatcher {
             }
 
             *conns_by_ip.entry(client_ip.clone()).or_insert(0) += 1;
+            *direct_conns_by_ip.entry(client_ip.clone()).or_insert(0) += 1;
             let (ct_domain, ct_app) = {
                 let (up_ct, dn_ct) = if dir_in {
                     (e.rep_bytes, e.orig_bytes)
@@ -3257,6 +3265,8 @@ impl ZoraDispatcher {
             "dt": dt,
             "bps": Value::Object(bps_obj),
             "conns": conns_by_ip,
+            "direct_conns": direct_conns_by_ip,
+            "proxy_conns": proxy_conns_by_ip,
             "capped": capped,
             "ring": ring,
         });
@@ -7071,6 +7081,8 @@ mod tests {
         assert_eq!(ring[0]["bpu"], json!(600));
         assert_eq!(ring[0]["bpd"], json!(1800));
         assert_eq!(live["conns"]["192.168.1.42"], json!(3));
+        assert_eq!(live["direct_conns"]["192.168.1.42"], json!(2));
+        assert_eq!(live["proxy_conns"]["192.168.1.42"], json!(1));
 
         // Unified 2s per-flow rate table must hold exact dt=2 rates for all 3 flows and prune stale entry.
         let rates = disp.flow_rates_2s.lock().unwrap();

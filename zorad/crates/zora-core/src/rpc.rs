@@ -2004,12 +2004,19 @@ impl ZoraDispatcher {
         if !is_hist {
             all_ips.extend(live.bps.keys().cloned());
             all_ips.extend(live.conns.keys().cloned());
+            if let Some(m) = &live.direct_conns {
+                all_ips.extend(m.keys().cloned());
+            }
+            if let Some(m) = &live.proxy_conns {
+                all_ips.extend(m.keys().cloned());
+            }
         }
         all_ips.extend(rule_by_ip.keys().cloned());
 
         let mut rows: Vec<(u64, u64, Value)> = Vec::new();
         let (mut tot_du, mut tot_dd, mut tot_pu, mut tot_pd) = (0u64, 0u64, 0u64, 0u64);
         let (mut tot_du_bps, mut tot_dd_bps, mut tot_pu_bps, mut tot_pd_bps) = (0u64, 0u64, 0u64, 0u64);
+        let (mut tot_direct_conns, mut tot_proxy_conns) = (0u64, 0u64);
         let mut active_hosts = 0usize;
 
         for ip in all_ips {
@@ -2042,6 +2049,21 @@ impl ZoraDispatcher {
             } else {
                 0
             };
+            let (direct_conns, proxy_conns) = if !is_hist {
+                let d = match &live.direct_conns {
+                    Some(m) => m.get(&ip).map(|v| v.0).unwrap_or(0),
+                    None => conns,
+                };
+                let p = match &live.proxy_conns {
+                    Some(m) => m.get(&ip).map(|v| v.0).unwrap_or(0),
+                    None => 0,
+                };
+                (d, p)
+            } else {
+                (0, 0)
+            };
+            tot_direct_conns = tot_direct_conns.saturating_add(direct_conns);
+            tot_proxy_conns = tot_proxy_conns.saturating_add(proxy_conns);
 
             let raw_mac = dev
                 .map(|d| d.mac.as_str())
@@ -2093,6 +2115,8 @@ impl ZoraDispatcher {
                 "direct_up_bps": du_b, "direct_dn_bps": dd_b,
                 "proxy_up_bps": pu_b, "proxy_dn_bps": pd_b,
                 "conns": conns,
+                "direct_conns": direct_conns,
+                "proxy_conns": proxy_conns,
                 "ct_limit": val_u64(rule.and_then(|r| r.get("ct_limit"))),
                 "ct_capped": live.capped.get(&ip).copied().unwrap_or(false),
                 "days": dev_days_map.remove(&ip).unwrap_or_default(),
@@ -2105,6 +2129,14 @@ impl ZoraDispatcher {
         let devices: Vec<Value> = rows.into_iter().map(|(_, _, v)| v).collect();
 
         let lan_info = self.read_lan_info();
+        let ct_count =
+            read_u64_file(Path::new("/proc/sys/net/netfilter/nf_conntrack_count")).unwrap_or(0);
+        let direct_ct_count = if (!is_hist && live.direct_conns.is_some()) || tot_direct_conns > 0 {
+            tot_direct_conns
+        } else {
+            ct_count
+        };
+        let proxy_ct_count = tot_proxy_conns;
         let totals = json!({
             "up_bps": tot_du_bps + tot_pu_bps,
             "dn_bps": tot_dd_bps + tot_pd_bps,
@@ -2124,7 +2156,9 @@ impl ZoraDispatcher {
             "wan_rx": sum_wrx,
             "wan_tx": sum_wtx,
             "active_hosts": active_hosts,
-            "ct_count": read_u64_file(Path::new("/proc/sys/net/netfilter/nf_conntrack_count")).unwrap_or(0),
+            "ct_count": ct_count,
+            "direct_ct_count": direct_ct_count,
+            "proxy_ct_count": proxy_ct_count,
             "ct_max": read_u64_file(Path::new("/proc/sys/net/netfilter/nf_conntrack_max")).unwrap_or(262144),
         });
 
@@ -5690,6 +5724,15 @@ struct TrafficRingSampleSlim {
     bpu: Option<u64>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct LenientU64(u64);
+
+impl<'de> Deserialize<'de> for LenientU64 {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        de_u64_lenient(de).map(Self)
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct TrafficLiveSlim {
     #[serde(default, deserialize_with = "de_u64_lenient")]
@@ -5698,6 +5741,10 @@ struct TrafficLiveSlim {
     bps: HashMap<String, MaybeObj<TrafficBpsSlim>>,
     #[serde(default, deserialize_with = "de_u64_map_or_empty")]
     conns: HashMap<String, u64>,
+    #[serde(default, deserialize_with = "de_opt_map")]
+    direct_conns: Option<HashMap<String, LenientU64>>,
+    #[serde(default, deserialize_with = "de_opt_map")]
+    proxy_conns: Option<HashMap<String, LenientU64>>,
     #[serde(default, deserialize_with = "de_bool_map_or_empty")]
     capped: HashMap<String, bool>,
     #[serde(default, deserialize_with = "de_vec_or_empty")]
@@ -7937,6 +7984,64 @@ mod tests {
         assert!(day0.get("direct_dn").is_none());
         assert!(day0.get("proxy_up").is_none());
         assert!(day0.get("proxy_dn").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_rpc_trafficlive_direct_and_proxy_conns() {
+        let state_td = TestDir::new("tl-conns-state");
+        let tmp_td = TestDir::new("tl-conns-tmp");
+        let sd = state_td.path();
+        let td = tmp_td.path();
+
+        // Case 1: direct_conns & proxy_conns present (including proxy-only and mixed devices).
+        fs::write(
+            td.join("zora-traffic-live.json"),
+            r#"{"ts":1700000100,"dt":2,"bps":{},"conns":{"192.168.1.10":5,"192.168.1.20":4},"direct_conns":{"192.168.1.10":2},"proxy_conns":{"192.168.1.10":3,"192.168.1.20":4},"capped":{},"ring":[]}"#,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(sd, td).await;
+        let tl = RpcDispatcher::dispatch(&disp, "trafficlive", json!({ "range": "today" }))
+            .await
+            .unwrap();
+        let devs = tl["devices"].as_array().unwrap();
+        let d10 = devs.iter().find(|d| d["ip"] == "192.168.1.10").unwrap();
+        assert_eq!(d10["conns"], 5);
+        assert_eq!(d10["direct_conns"], 2);
+        assert_eq!(d10["proxy_conns"], 3);
+
+        let d20 = devs.iter().find(|d| d["ip"] == "192.168.1.20").unwrap();
+        assert_eq!(d20["conns"], 4);
+        assert_eq!(d20["direct_conns"], 0);
+        assert_eq!(d20["proxy_conns"], 4);
+
+        assert_eq!(tl["totals"]["direct_ct_count"], 2);
+        assert_eq!(tl["totals"]["proxy_ct_count"], 7);
+        assert_eq!(tl["summary"]["direct_ct_count"], 2);
+        assert_eq!(tl["summary"]["proxy_ct_count"], 7);
+
+        // Case 2: legacy live_doc omitting direct_conns / proxy_conns falls back to direct=conns, proxy=0.
+        let state_td2 = TestDir::new("tl-conns-legacy-state");
+        let tmp_td2 = TestDir::new("tl-conns-legacy-tmp");
+        fs::write(
+            tmp_td2.path().join("zora-traffic-live.json"),
+            r#"{"ts":1700000100,"dt":2,"bps":{},"conns":{"192.168.1.30":6},"capped":{},"ring":[]}"#,
+        )
+        .unwrap();
+
+        let disp2 = build_test_dispatcher(state_td2.path(), tmp_td2.path()).await;
+        let tl2 = RpcDispatcher::dispatch(&disp2, "trafficlive", json!({ "range": "today" }))
+            .await
+            .unwrap();
+        let devs2 = tl2["devices"].as_array().unwrap();
+        let d30 = devs2.iter().find(|d| d["ip"] == "192.168.1.30").unwrap();
+        assert_eq!(d30["conns"], 6);
+        assert_eq!(d30["direct_conns"], 6);
+        assert_eq!(d30["proxy_conns"], 0);
+        assert_eq!(tl2["totals"]["direct_ct_count"], 6);
+        assert_eq!(tl2["totals"]["proxy_ct_count"], 0);
+        assert_eq!(tl2["summary"]["direct_ct_count"], 6);
+        assert_eq!(tl2["summary"]["proxy_ct_count"], 0);
     }
 
     #[tokio::test]
