@@ -1623,10 +1623,20 @@ impl ZoraDispatcher {
             return err_resp("confirmation required: confirm=yes");
         }
         let target = param_str(params, "target", "").trim().to_ascii_lowercase();
-        let freed = match self.clean_storage_target(&target) {
+        let db_path = self.state_path("history.db");
+        let db_before = crate::history_db::db_total_bytes(&db_path);
+        let mut freed = match self.clean_storage_target(&target) {
             Ok(bytes) => bytes,
             Err(e) => return err_resp(e),
         };
+        let _ = match target.as_str() {
+            "traffic" | "presence" | "appstats" | "devapps" | "history" | "history_db"
+            | "historydb" | "history-db" | "sqlite" => self.clear_history_db_target(&target),
+            "all" => self.clear_history_db_target("history"),
+            _ => 0,
+        };
+        let db_after = crate::history_db::db_total_bytes(&db_path);
+        freed = freed.saturating_add(db_before.saturating_sub(db_after));
         self.cache.clear();
         self.summaries.clear();
         self.snapshots.clear();
@@ -1844,6 +1854,7 @@ impl ZoraDispatcher {
                 wd.join("delta.wal"),
                 wd.join("delta.wal.tmp"),
             ])),
+            "history" | "history_db" | "historydb" | "history-db" | "sqlite" => Ok(0),
             "all" => {
                 let mut total = 0u64;
                 for sub in [
@@ -1936,7 +1947,7 @@ impl ZoraDispatcher {
                     &today,
                     pol.app_days as usize,
                     pol.ledger_days as usize,
-                    crate::state::app_hourly_keep_days(pol.app_days),
+                    self.app_hourly_keep_days(pol.app_days),
                     2000,
                     1500,
                     400,
@@ -2006,6 +2017,7 @@ impl ZoraDispatcher {
             crate::timeslice::prune_archive_dir(&archive_dir, pol.timeslice_archive_days, now);
         }
 
+        self.apply_history_retention(now_unix_secs(), &pol);
         append_evlog(
             &self.cfg.tmp_dir,
             "info",
@@ -2766,6 +2778,7 @@ impl ZoraDispatcher {
             self.invalidate_path(&p);
         }
         self.reset_traffic_ram_state();
+        let _ = self.clear_history_db_target("traffic");
         Ok(())
     }
 }

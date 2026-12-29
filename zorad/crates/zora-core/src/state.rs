@@ -30,6 +30,16 @@ pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 pub fn app_hourly_keep_days(app_days: u64) -> usize {
     app_days.clamp(1, 7) as usize
 }
+
+/// Effective hourly retention when the v4 SQLite history engine is active.
+/// Lifts the legacy 7-day cap up to 90 days; older days fold losslessly to daily.
+pub fn app_hourly_keep_days_with_sqlite(app_days: u64, sqlite_active: bool) -> usize {
+    if sqlite_active {
+        app_days.clamp(1, 90) as usize
+    } else {
+        app_hourly_keep_days(app_days)
+    }
+}
 /// Buffer size for streaming typed JSON reads (never loads multi-MB files into a single `String`).
 const STREAM_BUF_BYTES: usize = 16 * 1024;
 /// Cap on non-feed recent entries retained inside `BlockedIpsSummary` (for `ingressradar`).

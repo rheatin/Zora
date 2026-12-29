@@ -1352,16 +1352,16 @@ fn format_local_hh_and_min(ts: i64) -> (String, String) {
 }
 
 #[derive(Clone, Debug)]
-struct FlowDeltaEvent {
-    dev_ip: String,
-    dst_ip: String,
-    domain: String,
-    app: String,
-    up: u64,
-    dn: u64,
-    is_proxy: bool,
-    outbound: String,
-    node: String,
+pub(crate) struct FlowDeltaEvent {
+    pub(crate) dev_ip: String,
+    pub(crate) dst_ip: String,
+    pub(crate) domain: String,
+    pub(crate) app: String,
+    pub(crate) up: u64,
+    pub(crate) dn: u64,
+    pub(crate) is_proxy: bool,
+    pub(crate) outbound: String,
+    pub(crate) node: String,
 }
 
 fn norm_dest_entry(raw_host: &str, raw_ip: &str) -> Option<(String, String, String)> {
@@ -1722,6 +1722,22 @@ fn appstats_registry() -> &'static Mutex<HashMap<(PathBuf, PathBuf), AppStatsPer
     static REG: OnceLock<Mutex<HashMap<(PathBuf, PathBuf), AppStatsPersistState>>> =
         OnceLock::new();
     REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Read-only snapshot of the in-RAM unflushed unified app/device ledger (if loaded).
+pub(crate) fn appstats_memory_ledger(
+    state_dir: &Path,
+    tmp_dir: &Path,
+) -> Option<crate::app_ledger::AppLedgerDoc> {
+    let key = (state_dir.to_path_buf(), tmp_dir.to_path_buf());
+    let reg = appstats_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let st = reg.get(&key)?;
+    if !st.ledger_loaded && st.ledger.days.is_empty() && st.ledger.day.is_empty() {
+        return None;
+    }
+    Some(st.ledger.clone())
 }
 
 impl ZoraDispatcher {
@@ -4612,6 +4628,7 @@ impl ZoraDispatcher {
             self.flush_live_traffic_snapshot();
         }
         self.flush_appstats_and_devapps(now, force);
+        self.flush_history_db(now, force);
     }
 
     /// Checkpoint `dns_log` and `flow_log` to gzip-compressed `<name>.jsonl.gz` on flash at
@@ -4729,7 +4746,7 @@ impl ZoraDispatcher {
         self.last_timeslice_archive_ts.store(now, Ordering::Relaxed);
     }
 
-    fn record_app_flow_deltas(&self, now: u64, events: &[FlowDeltaEvent]) {
+    pub(crate) fn record_app_flow_deltas(&self, now: u64, events: &[FlowDeltaEvent]) {
         if self.cfg.read_only || events.is_empty() {
             return;
         }
@@ -4740,7 +4757,7 @@ impl ZoraDispatcher {
         let pol = read_storage_policy(&self.cfg.state_dir);
         let app_days = (pol.app_days as usize).max(1);
         let ledger_days = (pol.ledger_days as usize).max(1);
-        let hourly_days = crate::state::app_hourly_keep_days(pol.app_days);
+        let hourly_days = self.app_hourly_keep_days(pol.app_days);
         let today = format_local_day(now as i64);
         let (hh, min_key) = format_local_hh_and_min(now as i64);
         let known = self
@@ -4979,7 +4996,7 @@ impl ZoraDispatcher {
         let pol = read_storage_policy(&self.cfg.state_dir);
         let app_days = (pol.app_days as usize).max(1);
         let ledger_days = (pol.ledger_days as usize).max(1);
-        let hourly_days = crate::state::app_hourly_keep_days(pol.app_days);
+        let hourly_days = self.app_hourly_keep_days(pol.app_days);
         let today = format_local_day(now as i64);
 
         let appstats_tmp = self.tmp_path("zora-appstats.json");
@@ -9627,6 +9644,55 @@ exec sleep 60
         assert_eq!(live2.ts, now);
         assert_eq!(live2.dt, 2);
         assert_eq!(live2.dt_ms, 2000);
+    }
+
+    #[tokio::test]
+    async fn test_history_db_readonly_never_creates_and_storagestatus_reports_wal_files() {
+        let ro_dir = TestDir::new("history-db-readonly");
+        let ro = build_test_dispatcher(&ro_dir, true).await;
+        assert!(!ro_dir.state().join("history.db").exists());
+        let _ = ro.rpc_storagestatus();
+        let _ = ro.rpc_appstats(&json!({"range": "today"}));
+        assert!(
+            !ro_dir.state().join("history.db").exists(),
+            "read_only mode must never create history.db"
+        );
+
+        let dir = TestDir::new("history-db-storage");
+        let disp = build_test_dispatcher(&dir, false).await;
+        assert!(dir.state().join("history.db").exists());
+        // Ensure WAL has a pending frame for truthful multi-file reporting.
+        write_text_atomic(
+            &dir.state().join("nf_conntrack"),
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.42 dst=93.184.216.34 sport=51234 dport=443 packets=10 bytes=1000 src=93.184.216.34 dst=192.168.1.42 sport=443 dport=51234 packets=20 bytes=4000 [ASSURED]\n",
+            0o644,
+        )
+        .unwrap();
+        let _ = disp.honkpoll_with_conns(1_700_000_100, "honk", &[]);
+        write_text_atomic(
+            &dir.tmp().join("nf_conntrack"),
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.42 dst=93.184.216.34 sport=51234 dport=443 packets=15 bytes=2000 src=93.184.216.34 dst=192.168.1.42 sport=443 dport=51234 packets=30 bytes=8000 [ASSURED]\n",
+            0o644,
+        )
+        .unwrap();
+        let _ = disp.honkpoll_with_conns(1_700_000_102, "honk", &[]);
+        disp.flush_history_db(1_700_000_102, true);
+
+        let res = disp.rpc_storagestatus();
+        let item = res["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "history_db")
+            .expect("history_db storage item");
+        let actual: u64 = crate::history_db::history_db_paths(&dir.state())
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        assert!(actual > 0);
+        assert_eq!(item["flash_bytes"], json!(actual));
+        assert_eq!(item["bytes"], json!(actual));
+        assert_eq!(res["flash_total_bytes"].as_u64().unwrap(), actual);
     }
 
 }
