@@ -1548,19 +1548,8 @@ local function collect_app_stats(now)
 	if not idx or #(IDX._apps_summary and IDX._apps_summary.apps or {}) == 0 then return nil end
 	local apps = IDX.CACHED_APPS
 	local dns_ips = load_json_map("/tmp/zora-dns-ips.json", function() return {} end)
-	local appledger = require "zora.app_ledger"
-	local ledger_paths = { app = APPSTAT_FILE, app_tmp = "/tmp/zora-appstats.json", dev = STATE_DIR .. "/devapps.json", dev_tmp = "/tmp/zora-devapps.json" }
-	local today = os.date("%Y-%m-%d", now)
-	local st, ledger_migrated = appledger.load(ledger_paths, today)
-	local counted, proxy_dirty, ledger_entries, group_now_loaded, group_now_map = 0, false, {}, false, nil
-	local function add_host_ledger(map, host, delta, leaf, ob)
-		local e = map[host]
-		if type(e) ~= "table" or type(e.n) ~= "table" or type(e.g) ~= "table" then e = { b = 0, n = {}, g = {} }; map[host] = e end
-		e.b = (e.b or 0) + delta
-		if leaf then e.n[leaf] = (e.n[leaf] or 0) + delta end
-		e.g[ob] = (e.g[ob] or 0) + delta
-	end
-	local function account_flow(dev_ip, remote_ip, proto, dport, host, up_b, dn_b, mode, ob)
+	local counted, devapps_batch, group_now_loaded, group_now_map = 0, {}, false, nil
+	local function account_flow(dev_ip, remote_ip, proto, dport, host, up_b, dn_b, mode, ob, leaf)
 		local ub, db = tonumber(up_b) or 0, tonumber(dn_b) or 0
 		if ub < 0 then ub = 0 end; if db < 0 then db = 0 end
 		local delta = ub + db
@@ -1568,8 +1557,11 @@ local function collect_app_stats(now)
 		local app, conf = classify_flow(apps, proto, dport, remote_ip, host)
 		local aname = app and app.name or "未识别"
 		if app and conf == "high" then learn_app_ip(aname, remote_ip) end
-		local is_proxy = (mode == "proxy")
-		ledger_entries[#ledger_entries + 1] = { ip = dev_ip, app = aname, bytes = delta, up = ub, dn = db, is_proxy = is_proxy, low = (app and conf == "low") or false }
+		devapps_batch[#devapps_batch + 1] = {
+			ip = dev_ip, app = aname, bytes = delta, up = ub, dn = db,
+			host = host or "", dst_ip = remote_ip or "", mode = mode, outbound = ob or "",
+			node = leaf or "", low = (app and conf == "low") or false,
+		}
 		counted = counted + delta
 	end
 
@@ -1583,10 +1575,10 @@ local function collect_app_stats(now)
 		if (not host or host == "") and remote_ip and type(dns_ips[remote_ip]) == "table" then host = dns_ips[remote_ip].h end
 		if (not host or host == "") and remote_ip then local al = IDX.ip_alias(apps, remote_ip); if al ~= "" then host = al end end
 		if delta > 0 and dev_ip then
-			local ob = f.outbound
-			if ob and not IDX.is_non_proxy_ob(ob) then
-				st.proxy = st.proxy or {}; st.proxy[ob] = (st.proxy[ob] or 0) + delta; proxy_dirty = true
-				local leaf = f.chain and f.chain[#f.chain]
+			local ob, leaf = f.outbound, nil
+			local is_proxy_ob = ob and not IDX.is_non_proxy_ob(ob)
+			if is_proxy_ob then
+				leaf = f.chain and f.chain[#f.chain]
 				if not leaf and IDX.proxy and IDX.proxy.fetch_group_now then
 					if not group_now_loaded then
 						group_now_loaded = true
@@ -1596,39 +1588,9 @@ local function collect_app_stats(now)
 					if group_now_map and group_now_map[ob] and group_now_map[ob] ~= "" then leaf = group_now_map[ob] end
 				end
 				if leaf and IDX.is_non_proxy_ob(leaf) then leaf = nil end
-				if leaf then st.node = st.node or {}; st.node[leaf] = (st.node[leaf] or 0) + delta end
-				if host and host ~= "" then st.ph = st.ph or {}; add_host_ledger(st.ph, host, delta, leaf, ob) end
-				st.pdays = type(st.pdays) == "table" and st.pdays or {}
-				local pd = st.pdays[today]
-				if type(pd) ~= "table" then pd = { g = {}, n = {}, h = {} }; st.pdays[today] = pd end
-				pd.g = type(pd.g) == "table" and pd.g or {}; pd.n = type(pd.n) == "table" and pd.n or {}; pd.h = type(pd.h) == "table" and pd.h or {}
-				pd.g[ob] = (pd.g[ob] or 0) + delta; if leaf then pd.n[leaf] = (pd.n[leaf] or 0) + delta end
-				if host and host ~= "" then add_host_ledger(pd.h, host, delta, leaf, ob) end
 			end
 			local dport = f.dst and tonumber(tostring(f.dst):match(":(%d+)$")) or nil
-			account_flow(dev_ip, remote_ip, f.network or "tcp", dport, host, up_b, dn_b, IDX.is_non_proxy_ob(ob) and "direct" or "proxy", ob)
-		end
-	end
-
-	local function trim_top_b(tbl, cap, keep_n)
-		local n = 0; for _ in pairs(tbl) do n = n + 1 end
-		if n <= cap then return tbl, false end
-		local arr, kept = {}, {}
-		for k, v in pairs(tbl) do arr[#arr + 1] = { k = k, b = (type(v) == "table" and tonumber(v.b)) or 0 } end
-		table.sort(arr, function(a, b) return a.b > b.b end)
-		for i = 1, math.min(keep_n, #arr) do kept[arr[i].k] = tbl[arr[i].k] end
-		return kept, true
-	end
-	if type(st.ph) == "table" then local nt, ch = trim_top_b(st.ph, 2000, 1500); if ch then st.ph = nt; proxy_dirty = true end end
-	if type(st.pdays) == "table" then
-		local cur_pd = st.pdays[today]
-		if type(cur_pd) == "table" and type(cur_pd.h) == "table" then
-			local nt, ch = trim_top_b(cur_pd.h, 400, 300); if ch then cur_pd.h = nt; proxy_dirty = true end
-		end
-		local pd_keys, keep_pd = {}, (jsonm and jsonm.load_storage_policy and jsonm.load_storage_policy(STATE_DIR).ledger_days) or 35
-		for d in pairs(st.pdays) do pd_keys[#pd_keys + 1] = d end
-		if #pd_keys > keep_pd then
-			table.sort(pd_keys); for i = 1, #pd_keys - keep_pd do st.pdays[pd_keys[i]] = nil end; proxy_dirty = true
+			account_flow(dev_ip, remote_ip, f.network or "tcp", dport, host, up_b, dn_b, is_proxy_ob and "proxy" or "direct", ob, leaf)
 		end
 	end
 
@@ -1645,23 +1607,37 @@ local function collect_app_stats(now)
 			if dev_ip and (IDX.is_lan_client_ip(dev_ip, now) or IDX.match_ingress(dev_ip, now)) and remote_ip then
 				local host = (type(dns_ips[remote_ip]) == "table" and dns_ips[remote_ip].h) or ""
 				if host == "" then host = IDX.ip_alias(apps, remote_ip) end
-				account_flow(dev_ip, remote_ip, proto, tonumber(dport), host, ub, db, "direct", "direct")
+				account_flow(dev_ip, remote_ip, proto, tonumber(dport), host, ub, db, "direct", "direct", nil)
 			end
 		end
 	end
 
-	if #ledger_entries > 0 then
-		local ip_to_mac = (IDX.presence and IDX.presence.ip_to_mac and IDX.presence.ip_to_mac()) or {}
-		appledger.record_events(st, now, ledger_entries, { ip_to_mac = ip_to_mac, active_min_bytes = 6144 })
-		local pol = (jsonm and jsonm.load_storage_policy and jsonm.load_storage_policy(STATE_DIR)) or {}
-		local app_days = math.max(1, tonumber(pol.app_days) or 7)
-		appledger.apply_retention(st, today, app_days, math.max(1, tonumber(pol.ledger_days) or 35), math.min(7, app_days))
-	end
-	if #ledger_entries > 0 or proxy_dirty or ledger_migrated then appledger.save(ledger_paths, st) end
-	if IDX.appips_dirty then IDX.save_appips(IDX.appips); IDX.appips = nil end
 	local ac = 0
-	local today_day = st.days and st.days[today]
-	if type(today_day) == "table" then for _ in pairs(appledger.day_app_rows(today_day)) do ac = ac + 1 end end
+	if #devapps_batch > 0 and IDX.devapps and IDX.devapps.record_batch then
+		local ok_rb, n_rec, today_apps = pcall(IDX.devapps.record_batch, now, devapps_batch)
+		if ok_rb and type(n_rec) == "number" and type(today_apps) == "number" then ac = today_apps end
+	elseif #devapps_batch > 0 then
+		-- Defensive fallback when zora.devapps is unavailable: lock + throttle flash checkpoints.
+		local appledger = require "zora.app_ledger"
+		local ledger_paths = { app = APPSTAT_FILE, app_tmp = "/tmp/zora-appstats.json", dev = STATE_DIR .. "/devapps.json", dev_tmp = "/tmp/zora-devapps.json" }
+		local today = os.date("%Y-%m-%d", now)
+		local lk = lock_acquire(APPSTAT_FILE, 2)
+		pcall(function()
+			local st, migrated = appledger.load(ledger_paths, today)
+			local ip_to_mac = (IDX.presence and IDX.presence.ip_to_mac and IDX.presence.ip_to_mac()) or {}
+			appledger.record_events(st, now, devapps_batch, { ip_to_mac = ip_to_mac, active_min_bytes = 6144 })
+			local pol = (jsonm and jsonm.load_storage_policy and jsonm.load_storage_policy(STATE_DIR)) or {}
+			local app_days = math.max(1, tonumber(pol.app_days) or 7)
+			appledger.apply_retention(st, today, app_days, math.max(1, tonumber(pol.ledger_days) or 35), math.min(7, app_days))
+			local last_ckpt = tonumber(st.last_ckpt) or 0
+			local need_ckpt = migrated or last_ckpt == 0 or (now - last_ckpt) >= 900 or now < last_ckpt
+			if need_ckpt then st.last_ckpt = now; appledger.save(ledger_paths, st) else appledger.save_tmp(ledger_paths, st) end
+			local today_day = st.days and st.days[today]
+			if type(today_day) == "table" then for _ in pairs(appledger.day_app_rows(today_day)) do ac = ac + 1 end end
+		end)
+		if lk then lock_release(lk) end
+	end
+	if IDX.appips_dirty then IDX.save_appips(IDX.appips); IDX.appips = nil end
 	return { bytes = counted, apps = ac }
 end
 
