@@ -3900,11 +3900,11 @@ impl ZoraDispatcher {
         };
 
         let proxy_active = engine_info.engine != "none";
-        let (proxy_ms, proxy_target) = if engine_info.engine == "honk" {
+        let (proxy_ms, proxy_target) = if proxy_active {
             let (by_name, list, group_now) = self.honk.fetch_nodes_and_groups(&engine_info).await;
             let picked = group_now
                 .values()
-                .find_map(|leaf| by_name.get(leaf))
+                .find_map(|leaf| by_name.get(leaf).filter(|n| n.latency_ms.is_some()))
                 .or_else(|| list.iter().find(|n| n.latency_ms.is_some()));
             match picked {
                 Some(n) => (n.latency_ms.map(round1), n.name.clone()),
@@ -4186,7 +4186,7 @@ impl ZoraDispatcher {
             .unwrap_or("Final");
         let mut out = Vec::new();
         for &(c, delta) in conns_with_delta {
-            if delta == 0 {
+            if delta == 0 || c.is_direct {
                 continue;
             }
             let matched = c.is_final
@@ -7792,6 +7792,8 @@ exec sleep 60
         let c_non_final = mk_conn("nonfinal.example.com", "8.8.8.8", "Proxy", false);
         let c_ipv6_only = mk_conn("", "2001:db8::1", "Final", false);
         let c_zero_delta = mk_conn("zero.example.com", "4.2.2.1", "Final", false);
+        let mut c_direct_final = mk_conn("direct-final.example.com", "1.2.3.4", "Final", true);
+        c_direct_final.is_direct = true;
 
         let deltas = disp.collect_final_watch_deltas(&[
             (&c_final_flag, 1000),
@@ -7800,6 +7802,7 @@ exec sleep 60
             (&c_non_final, 2000),
             (&c_ipv6_only, 300),
             (&c_zero_delta, 0),
+            (&c_direct_final, 4096),
         ]);
         assert_eq!(deltas.len(), 3);
 

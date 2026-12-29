@@ -1300,7 +1300,7 @@ impl ZoraDispatcher {
                 "engine": "none",
                 "range": rng,
                 "show_stale": show_stale,
-                "reason": "未检测到 Honk / OpenClash / sing-box 代理内核，无法采集代理节点与出口组消耗",
+                "reason": "未检测到 Honk / Mihomo / OpenClash / sing-box 代理内核，无法采集代理节点与出口组消耗",
                 "stale_groups": 0,
                 "stale_nodes": 0,
                 "stale_count": 0,
