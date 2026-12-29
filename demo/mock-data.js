@@ -405,7 +405,7 @@
 				return { success: true };
 			case 'featuresget': return { success: true, features: Object.assign({}, FEATURES) };
 			case 'selfcheck': return { success: true, ok: true, running: true, checks: [{ id: 'demo', ok: true, msg: 'Demo mode active' }] };
-			case 'updatecheck': return { success: true, current: '4.1.3', latest: '4.1.3', has_update: false };
+			case 'updatecheck': return { success: true, current: '4.2.0', latest: '4.2.0', has_update: false };
 			case 'updatestatus': return { success: true, state: 'idle' };
 			case 'wgget': return { success: true, running: true, enabled: true, listen_port: 51820, address: '10.66.0.1/24', peers: [{ name: 'Demo-Laptop', pubkey: 'DEMO_PUBKEY_PLACEHOLDER', allowed_ips: '10.66.0.2/32', online: true }] };
 			case 'tunnelsget': return { success: true, running: true, tunnels: [] };

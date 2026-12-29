@@ -791,7 +791,7 @@ return baseclass.extend({
 
 	create: function(opts) {
 		var self = Object.create(this);
-		self.opts = opts || {}; self.section = normalizeSection(opts && opts.section); self.currentVersion = '4.1.3';
+		self.opts = opts || {}; self.section = normalizeSection(opts && opts.section); self.currentVersion = '4.2.0';
 		self.cache = { devices: [], apps: [], wgConfigs: {} };
 		self._ipCatSeq = 0; self._updPollTimer = null; self._geoipPollTimer = null; self._logsPollTimer = null; self._logsSearchTimer = null; self._logsReqSeq = 0;
 		self._logsSubtab = 'events';
@@ -910,7 +910,7 @@ return baseclass.extend({
 				backBtn,
 				E('div', { 'class': 'zora-settings-heading' }, [
 					E('h1', { 'class': 'zora-settings-title' }, L('Zora 设置', 'Zora Settings')),
-					E('p', { 'class': 'zora-settings-sub', id: 'zora-settings-sub' }, 'Zora v' + (this.currentVersion || '4.1.3') + ' · OpenWrt')
+					E('p', { 'class': 'zora-settings-sub', id: 'zora-settings-sub' }, 'Zora v' + (this.currentVersion || '4.2.0') + ' · OpenWrt')
 				])
 			]),
 			this.pillsEl = E('nav', { 'class': 'zora-settings-pills', 'aria-label': L('设置分组', 'Settings sections') }, getSections().map(function(sec) {
@@ -4892,7 +4892,7 @@ return baseclass.extend({
 			if (self.section !== 'system') return;
 			if (res[3] && typeof res[3] === 'object') self.caps = res[3];
 			self.sysData = {
-				update: (self.sysData && self.sysData.update) || { current: self.currentVersion || '4.1.3' },
+				update: (self.sysData && self.sysData.update) || { current: self.currentVersion || '4.2.0' },
 				selfcheck: res[0] || {},
 				storage: res[1] || null,
 				featuresData: res[2] || {}
@@ -5434,7 +5434,7 @@ return baseclass.extend({
 		var s = this.sysData || {};
 		var upd = s.update || {};
 		var updBadge = this.renderUpdateStatusBadge(upd);
-		var curVer = upd.current || this.currentVersion || '4.1.3';
+		var curVer = upd.current || this.currentVersion || '4.2.0';
 		var canUpdate = !!(upd.has_update && upd.latest);
 		var updBody = (typeof upd.body === 'string') ? upd.body.trim() : '';
 		var notesVer = String(upd.latest || curVer).replace(/^[vV]/, '');
