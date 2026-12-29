@@ -3123,9 +3123,9 @@ impl ZoraDispatcher {
                 .flow_rates_2s
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (k4, (du, dd)) in flow_deltas_2s {
+            for (k4, &(du, dd)) in &flow_deltas_2s {
                 rates.insert(
-                    k4,
+                    k4.clone(),
                     FlowRate2s {
                         up_bps: du / dt,
                         dn_bps: dd / dt,
@@ -3387,12 +3387,26 @@ impl ZoraDispatcher {
                 let mut client_apps: HashMap<String, HashMap<String, SliceClientApp>> =
                     HashMap::new();
                 for (k4, meta) in active.iter() {
+                    let (d_up, d_dn) = flow_deltas_2s.get(k4).copied().unwrap_or((0, 0));
                     let (dn_bps, up_bps) = rates
                         .get(k4)
+                        .filter(|r| r.ts == now)
                         .map(|r| (r.dn_bps, r.up_bps))
-                        .unwrap_or((0, 0));
+                        .unwrap_or_else(|| (d_dn / dt, d_up / dt));
+                    // Skip dormant flows (0 B/s and 0 delta bytes in this 2s slice) so idle
+                    // long-lived connections never repeat stale entries across consecutive frames.
+                    if dn_bps == 0 && up_bps == 0 && d_dn == 0 && d_up == 0 {
+                        continue;
+                    }
                     let flow_bps = dn_bps.saturating_add(up_bps);
-                    let flow_bytes = meta.up.saturating_add(meta.dn);
+                    let flow_bytes = {
+                        let exact = d_dn.saturating_add(d_up);
+                        if exact > 0 {
+                            exact
+                        } else {
+                            (flow_bps as f64 * dt as f64).round().max(1.0) as u64
+                        }
+                    };
                     let is_direct = meta.mode.eq_ignore_ascii_case("direct");
                     let target = if !meta.domain.trim().is_empty() {
                         meta.domain.clone()
@@ -3462,14 +3476,33 @@ impl ZoraDispatcher {
                     total_bps,
                 })
                 .collect();
-            let mut clients: Vec<SliceClient> = Vec::with_capacity(delta_by_ip.len().min(64));
+            let mut clients: Vec<SliceClient> =
+                Vec::with_capacity(delta_by_ip.len().max(client_flow_stats.len()).min(64));
             for (ip, d) in &delta_by_ip {
-                let direct_bps = d[0] / dt;
-                let direct_bps = direct_bps.saturating_add(d[1] / dt);
-                let proxy_bps = d[2] / dt;
-                let proxy_bps = proxy_bps.saturating_add(d[3] / dt);
-                let (dn_bps, up_bps, bytes) =
-                    client_flow_stats.get(ip).copied().unwrap_or((0, 0, 0));
+                let direct_bps = (d[0] / dt).saturating_add(d[1] / dt);
+                let proxy_bps = (d[2] / dt).saturating_add(d[3] / dt);
+                let fallback_dn_bps = (d[1] / dt).saturating_add(d[3] / dt);
+                let fallback_up_bps = (d[0] / dt).saturating_add(d[2] / dt);
+                let fallback_bytes = d[0]
+                    .saturating_add(d[1])
+                    .saturating_add(d[2])
+                    .saturating_add(d[3]);
+                let (dn_bps, up_bps, bytes) = match client_flow_stats.get(ip).copied() {
+                    Some((f_dn, f_up, f_bytes)) => (
+                        if f_dn > 0 || f_up > 0 {
+                            f_dn
+                        } else {
+                            fallback_dn_bps
+                        },
+                        if f_dn > 0 || f_up > 0 {
+                            f_up
+                        } else {
+                            fallback_up_bps
+                        },
+                        f_bytes.max(fallback_bytes),
+                    ),
+                    None => (fallback_dn_bps, fallback_up_bps, fallback_bytes),
+                };
                 let mut client_app_list: Vec<SliceClientApp> = client_apps
                     .remove(ip)
                     .map(|m| m.into_values().collect())
@@ -3485,6 +3518,39 @@ impl ZoraDispatcher {
                     ip: ip.clone(),
                     name: ip_names.get(ip).cloned().unwrap_or_default(),
                     total_bps: direct_bps.saturating_add(proxy_bps),
+                    direct_bps,
+                    proxy_bps,
+                    dn_bps,
+                    up_bps,
+                    bytes,
+                    apps: client_app_list,
+                });
+            }
+            for (ip, &(dn_bps, up_bps, bytes)) in &client_flow_stats {
+                if delta_by_ip.contains_key(ip) {
+                    continue;
+                }
+                let mut client_app_list: Vec<SliceClientApp> = client_apps
+                    .remove(ip)
+                    .map(|m| m.into_values().collect())
+                    .unwrap_or_default();
+                let direct_bps: u64 = client_app_list
+                    .iter()
+                    .fold(0u64, |acc, a| acc.saturating_add(a.direct_bps));
+                let proxy_bps: u64 = client_app_list
+                    .iter()
+                    .fold(0u64, |acc, a| acc.saturating_add(a.proxy_bps));
+                client_app_list.sort_by(|a, b| {
+                    b.total_bps
+                        .cmp(&a.total_bps)
+                        .then_with(|| b.bytes.cmp(&a.bytes))
+                        .then_with(|| a.app.cmp(&b.app))
+                });
+                client_app_list.truncate(TOP_CLIENT_APPS);
+                clients.push(SliceClient {
+                    ip: ip.clone(),
+                    name: ip_names.get(ip).cloned().unwrap_or_default(),
+                    total_bps: dn_bps.saturating_add(up_bps),
                     direct_bps,
                     proxy_bps,
                     dn_bps,
@@ -8625,5 +8691,186 @@ exec sleep 60
         // Graceful shutdown (force == true) flushes all remaining sealed frames.
         disp.flush_timeslice_archive_if_due(t0 + 70 * 60 + 3600 + 310, true);
         assert_eq!(disp.minute_slice_ring.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_honkpoll_tick_snapshot_excludes_dormant_flows_and_uses_delta_bytes() {
+        let dir = TestDir::new("honkpoll-timeslice-delta-only");
+        write_json_atomic(
+            &dir.tmp().join("zora-lan.json"),
+            &json!({ "primary_dev": "br-lan", "primary_ip": "192.168.1.1" }),
+            0o644,
+        )
+        .unwrap();
+
+        let mk_honk = |id: &str,
+                       src: &str,
+                       sport: u16,
+                       dst: &str,
+                       domain: &str,
+                       up: u64,
+                       dn: u64,
+                       is_direct: bool| HonkConnection {
+            id: id.to_string(),
+            src_ip: src.to_string(),
+            src_port: sport,
+            dst_ip: dst.to_string(),
+            dst_port: 443,
+            network: "tcp".to_string(),
+            domain: domain.to_string(),
+            outbound: if is_direct {
+                "direct".to_string()
+            } else {
+                "Proxy".to_string()
+            },
+            node: if is_direct {
+                String::new()
+            } else {
+                "HK-01".to_string()
+            },
+            up,
+            dn,
+            is_direct,
+            is_final: false,
+        };
+
+        // Baseline (t0):
+        // - Dormant Apple flow with 344.5 MB lifetime bytes on 192.168.1.50
+        // - Active YouTube Honk flow with 10 MB lifetime bytes on 192.168.1.42
+        // - Active conntrack direct flow with 20 MB lifetime bytes on 192.168.1.42
+        let dormant_cum_dn = 344_500_000u64;
+        write_text_atomic(
+            &dir.tmp().join("nf_conntrack"),
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.42 dst=1.1.1.1 sport=52002 dport=443 packets=1000 bytes=2000000 src=1.1.1.1 dst=192.168.1.42 sport=443 dport=52002 packets=2000 bytes=18000000 [ASSURED]\n",
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(&dir, false).await;
+        let t0 = 1_700_000_400u64;
+        let r1 = disp.honkpoll_with_conns(
+            t0,
+            "honk",
+            &[
+                mk_honk(
+                    "dormant-apple",
+                    "192.168.1.50",
+                    52000,
+                    "17.253.144.10",
+                    "updates.cdn-apple.com",
+                    500_000,
+                    dormant_cum_dn,
+                    true,
+                ),
+                mk_honk(
+                    "active-yt",
+                    "192.168.1.42",
+                    52001,
+                    "142.250.190.78",
+                    "rr1.googlevideo.com",
+                    1_000_000,
+                    9_000_000,
+                    false,
+                ),
+            ],
+        );
+        assert_eq!(r1["success"], json!(true));
+
+        // Warm poll at t0 + 2 (dt = 2):
+        // - Dormant Apple flow: 0 delta bytes (still 344.5 MB cumulative!) -> MUST be excluded!
+        // - Active YouTube Honk flow: +1000 up, +4000 dn -> 5000 delta bytes
+        // - Active conntrack flow: +2000 up, +6000 dn -> 8000 delta bytes
+        write_text_atomic(
+            &dir.tmp().join("nf_conntrack"),
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.42 dst=1.1.1.1 sport=52002 dport=443 packets=1005 bytes=2002000 src=1.1.1.1 dst=192.168.1.42 sport=443 dport=52002 packets=2010 bytes=18006000 [ASSURED]\n",
+            0o644,
+        )
+        .unwrap();
+        let r2 = disp.honkpoll_with_conns(
+            t0 + 2,
+            "honk",
+            &[
+                mk_honk(
+                    "dormant-apple",
+                    "192.168.1.50",
+                    52000,
+                    "17.253.144.10",
+                    "updates.cdn-apple.com",
+                    500_000,
+                    dormant_cum_dn,
+                    true,
+                ),
+                mk_honk(
+                    "active-yt",
+                    "192.168.1.42",
+                    52001,
+                    "142.250.190.78",
+                    "rr1.googlevideo.com",
+                    1_001_000,
+                    9_004_000,
+                    false,
+                ),
+            ],
+        );
+        assert_eq!(r2["success"], json!(true));
+
+        {
+            let ring = disp.snapshot_ring.lock().unwrap();
+            let snap = ring.back().expect("2s TickSnapshot should be recorded");
+            assert_eq!(snap.ts, t0 + 2);
+            // Dormant 344.5 MB flow and its idle client MUST be excluded.
+            assert!(
+                !snap
+                    .flows
+                    .iter()
+                    .any(|f| f.target == "updates.cdn-apple.com" || f.src_ip == "192.168.1.50"),
+                "dormant 0 B/s flow must not appear in TickSnapshot"
+            );
+            assert!(
+                !snap.clients.iter().any(|c| c.ip == "192.168.1.50"),
+                "idle client with only dormant flows must not appear in TickSnapshot"
+            );
+
+            // Exactly the 2 active flows must appear with their true 2s delta bytes (not lifetime MB).
+            assert_eq!(snap.flows.len(), 2);
+            let yt = snap
+                .flows
+                .iter()
+                .find(|f| f.target == "rr1.googlevideo.com")
+                .expect("active Honk flow present");
+            assert_eq!(yt.dn_bps, 2000);
+            assert_eq!(yt.up_bps, 500);
+            assert_eq!(yt.bytes, 5000);
+
+            let ct = snap
+                .flows
+                .iter()
+                .find(|f| f.target == "1.1.1.1")
+                .expect("active conntrack flow present");
+            assert_eq!(ct.dn_bps, 3000);
+            assert_eq!(ct.up_bps, 1000);
+            assert_eq!(ct.bytes, 8000);
+
+            // Active client must reflect exact summed 2s delta bytes (5000 + 8000 = 13000).
+            assert_eq!(snap.clients.len(), 1);
+            let c42 = &snap.clients[0];
+            assert_eq!(c42.ip, "192.168.1.42");
+            assert_eq!(c42.dn_bps, 5000);
+            assert_eq!(c42.up_bps, 1500);
+            assert_eq!(c42.bytes, 13_000);
+            let apps_bytes: u64 = c42.apps.iter().map(|a| a.bytes).sum();
+            assert_eq!(apps_bytes, 13_000);
+        }
+
+        // Meanwhile, active_flows_meta STILL keeps cumulative lifetime bytes for flow_log reaping.
+        {
+            let active = disp.active_flows_meta.lock().unwrap();
+            let dormant_k4 = flow_4tuple_key("192.168.1.50", 52000, "17.253.144.10", 443);
+            let meta = active
+                .get(&dormant_k4)
+                .expect("dormant flow must stay tracked in active_flows_meta");
+            assert_eq!(meta.dn, dormant_cum_dn);
+            assert_eq!(meta.up, 500_000);
+        }
     }
 }

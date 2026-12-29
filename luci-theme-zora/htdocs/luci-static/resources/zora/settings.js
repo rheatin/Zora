@@ -5773,6 +5773,13 @@ return baseclass.extend({
 									'<span class="zora-muted-note">' + esc(L('调低上限后将立即裁剪超出部分，不影响网络转发', 'Lowering limits trims excess data immediately without interrupting LAN')) + '</span>' +
 									'<button type="button" class="btn-tactile is-primary" id="zora-sp-save">' + esc(L('保存策略', 'Save Policy')) + '</button>' +
 								'</div>' +
+							'</div>' +
+							'<div class="zora-st-danger-row">' +
+								'<div class="zora-st-danger-info">' +
+									'<div class="zora-field-label" style="margin:0;">' + esc(L('重置全部流量统计', 'Reset All Traffic Stats')) + '</div>' +
+									'<div class="zora-muted-note">' + esc(L('彻底清空实时曲线、分钟/小时/日历史流量与内存流量缓存；不影响防火墙封禁、设备别名、QoS 或任何配置', 'Permanently wipe live ring, 1m/1h/1d traffic history & tmpfs counters. Firewall rules, aliases, QoS & settings are untouched.')) + '</div>' +
+								'</div>' +
+								'<button type="button" class="btn-ghost is-danger-txt" id="zora-st-traffic-reset" style="flex-shrink:0;">' + esc(L('清空流量统计', 'Reset Traffic')) + '</button>' +
 							'</div>';
 						})() +
 					'</article>' +
@@ -6391,6 +6398,34 @@ return baseclass.extend({
 					});
 				});
 			}
+		}
+
+		var trafficResetBtn = document.getElementById('zora-st-traffic-reset');
+		if (trafficResetBtn) {
+			trafficResetBtn.addEventListener('click', function() {
+				zConfirm(
+					L('实时流量曲线、1 分钟/小时/日历史流量（/etc/zora 与 /tmp）将被全部清零且无法恢复；不影响防火墙封禁、设备别名、QoS 或任何配置。', 'Live traffic ring and 1m/1h/1d traffic history (/etc/zora & /tmp) will be permanently wiped and cannot be recovered. Firewall rules, aliases, QoS & settings are untouched.'),
+					{
+						title: L('确认彻底清空全部流量统计？', 'Permanently reset all traffic stats?'),
+						confirmText: L('确认彻底清空', 'Wipe Traffic Stats'),
+						danger: true
+					}
+				).then(function(ok) {
+					if (!ok) return;
+					trafficResetBtn.disabled = true;
+					return zrpc.callTrafficReset().then(function(res) {
+						if (res && res.success === false) {
+							throw new Error(res.error || L('重置流量统计失败', 'Failed to reset traffic stats'));
+						}
+						toast(L('全部流量统计已重置清零', 'All traffic stats have been reset'), 'ok');
+						return self.refreshStorageCard();
+					}).catch(function(e) {
+						toast((e && e.message) || L('重置流量统计失败', 'Failed to reset traffic stats'), 'danger');
+					}).finally(function() {
+						trafficResetBtn.disabled = false;
+					});
+				});
+			});
 		}
 
 		var bkExport = document.getElementById('zora-bk-export');

@@ -337,7 +337,7 @@ impl MinuteAccumulator {
             acc.proxy_bps_sum = acc.proxy_bps_sum.saturating_add(c.proxy_bps as u128);
             acc.dn_bps_sum = acc.dn_bps_sum.saturating_add(c.dn_bps as u128);
             acc.up_bps_sum = acc.up_bps_sum.saturating_add(c.up_bps as u128);
-            acc.bytes = acc.bytes.max(c.bytes);
+            acc.bytes = acc.bytes.saturating_add(c.bytes);
             for a in &c.apps {
                 let aacc = acc.apps.entry(a.app.clone()).or_default();
                 if aacc.class.is_empty() || (aacc.class == "other" && !a.class.is_empty()) {
@@ -348,7 +348,7 @@ impl MinuteAccumulator {
                 aacc.total_bps_sum = aacc.total_bps_sum.saturating_add(a.total_bps as u128);
                 aacc.direct_bps_sum = aacc.direct_bps_sum.saturating_add(a.direct_bps as u128);
                 aacc.proxy_bps_sum = aacc.proxy_bps_sum.saturating_add(a.proxy_bps as u128);
-                aacc.bytes = aacc.bytes.max(a.bytes);
+                aacc.bytes = aacc.bytes.saturating_add(a.bytes);
                 aacc.is_direct |= a.is_direct;
                 aacc.is_proxy |= a.is_proxy;
                 aacc.flows = aacc.flows.max(a.flows);
@@ -384,7 +384,7 @@ impl MinuteAccumulator {
             acc.is_final |= f.is_final;
             acc.dn_bps_sum = acc.dn_bps_sum.saturating_add(f.dn_bps as u128);
             acc.up_bps_sum = acc.up_bps_sum.saturating_add(f.up_bps as u128);
-            acc.bytes = acc.bytes.max(f.bytes);
+            acc.bytes = acc.bytes.saturating_add(f.bytes);
         }
 
         if let Some(lat) = latency.as_ref() {
@@ -2370,12 +2370,26 @@ mod tests {
         assert_eq!(mring.oldest_ts(), None);
 
         // Two 2s ticks inside minute 1200 (1200..1259)
+        let mut c10_t1 = client("192.168.1.10", 120);
+        c10_t1.bytes = 500;
+        c10_t1.apps = vec![SliceClientApp {
+            app: "YouTube".to_string(),
+            class: "video".to_string(),
+            dn_bps: 100,
+            up_bps: 20,
+            total_bps: 120,
+            bytes: 500,
+            proxy_bps: 120,
+            is_proxy: true,
+            flows: 1,
+            ..SliceClientApp::default()
+        }];
         let rolled1 = mring.record_tick(
             &TickSnapshot {
                 ts: 1202,
                 dn_bps: 100,
                 up_bps: 20,
-                clients: vec![client("192.168.1.10", 120)],
+                clients: vec![c10_t1],
                 apps: vec![SliceApp {
                     app: "YouTube".to_string(),
                     class: "video".to_string(),
@@ -2397,12 +2411,26 @@ mod tests {
         assert_eq!(mring.len(), 0);
         assert_eq!(mring.oldest_ts(), Some(1200));
 
+        let mut c10_t2 = client("192.168.1.10", 360);
+        c10_t2.bytes = 1500;
+        c10_t2.apps = vec![SliceClientApp {
+            app: "YouTube".to_string(),
+            class: "video".to_string(),
+            dn_bps: 300,
+            up_bps: 60,
+            total_bps: 360,
+            bytes: 1500,
+            proxy_bps: 360,
+            is_proxy: true,
+            flows: 1,
+            ..SliceClientApp::default()
+        }];
         let rolled2 = mring.record_tick(
             &TickSnapshot {
                 ts: 1210,
                 dn_bps: 300,
                 up_bps: 60,
-                clients: vec![client("192.168.1.10", 360), client("192.168.1.11", 50)],
+                clients: vec![c10_t2, client("192.168.1.11", 50)],
                 apps: vec![SliceApp {
                     app: "YouTube".to_string(),
                     class: "video".to_string(),
@@ -2422,14 +2450,21 @@ mod tests {
         );
         assert!(!rolled2);
 
-        // Live query before rollover sees averaged in-progress minute
+        // Live query before rollover sees averaged bps and summed true delta bytes across the minute
         let live = mring.query_window(1215, 10).unwrap();
         assert_eq!(live.ts, 1200);
         assert_eq!(live.samples, 2);
         assert_eq!(live.dn_bps, 200);
         assert_eq!(live.up_bps, 40);
         assert_eq!(live.total_clients, 2);
-        assert_eq!(live.flows[0].bytes, 1500);
+        assert_eq!(live.flows[0].bytes, 2000);
+        let c10 = live
+            .clients
+            .iter()
+            .find(|c| c.ip == "192.168.1.10")
+            .unwrap();
+        assert_eq!(c10.bytes, 2000);
+        assert_eq!(c10.apps[0].bytes, 2000);
         let lat = live.latency.unwrap();
         assert_eq!(lat.wan_ms, Some(15.0));
         assert_eq!(lat.dns_ms, Some(5.0));

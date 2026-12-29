@@ -3723,6 +3723,8 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-st-policy-box { display: flex; flex-direction: column; gap: 12px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--hairline); }
 .zora-st-policy-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .zora-st-presets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.zora-st-danger-row { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--hairline); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.zora-st-danger-info { flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 
 /* === Custom Wallpaper Controls, Keyboard Dropdown Highlight & Touch Accessibility === */
 .zora-wp-custom-panel { margin-top: 10px; padding: 12px; border-radius: 14px; background: var(--surface-recessed); border: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 10px; }
@@ -4275,6 +4277,8 @@ html[data-darkmode="true"] .zora-ts-section.zora-ts-hero { padding: 0; border-ra
 .zora-ts-subflow-node { color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }
 .zora-ts-subflow-rate { color: var(--ink-secondary); white-space: nowrap; }
 .zora-ts-subflow-bytes { margin-left: auto; color: var(--ink-secondary); white-space: nowrap; }
+.zora-ts-dev-rate.is-primary-rate, .zora-ts-app-rate.is-primary-rate { color: var(--ink-primary); font-weight: 600; }
+.zora-ts-dev-bytes.is-delta, .zora-ts-app-bytes.is-delta, .zora-ts-subflow-bytes.is-delta { color: var(--ink-muted); font-weight: 500; }
 .zora-ts-subempty { padding: 5px 0; text-align: left; }
 .zora-ts-dev-empty { padding: 4px 2px; text-align: left; }
 .zora-ts-app-card-head { align-items: center; }
@@ -4305,11 +4309,13 @@ html[data-zora-mode="dark"] .zora-ts-dev-card, html[data-darkmode="true"] .zora-
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-ts-empty-guide { background: rgba(255, 255, 255, 0.042); border-color: rgba(255, 255, 255, 0.075); }
 @media (max-width: 560px) {
 	.zora-ts-latency-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-	.zora-ts-dev-head, .zora-ts-app-card-head { flex-direction: column; align-items: flex-start; }
+	.zora-ts-dev-head { flex-direction: column; align-items: flex-start; gap: 4px; }
+	.zora-ts-dev-id { flex: 0 0 auto; width: 100%; }
+	.zora-ts-app-card-head { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 5px 8px; }
 	.zora-ts-dev-stats { justify-content: flex-start; width: 100%; }
 	.zora-ts-app > summary, .zora-ts-app-dev > summary { flex-wrap: wrap; row-gap: 2px; }
-	.zora-ts-app-name { flex: 1 1 100%; white-space: normal; overflow: visible; text-overflow: clip; }
-	.zora-ts-app-card-head .zora-ts-app-name { flex: 1 1 120px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.zora-ts-app-name { flex: 1 1 120px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.zora-ts-app-card-head .zora-ts-app-name { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.zora-ts-app-flows { padding-left: 12px; }
 	.zora-ts-subflow-bytes { margin-left: 0; }
 }
