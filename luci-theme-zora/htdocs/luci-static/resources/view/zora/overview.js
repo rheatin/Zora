@@ -4968,7 +4968,7 @@ return view.extend({
 							(liveBps > 0 ? '<span class="zora-lf-live-dot" aria-hidden="true"></span>' : '') +
 							'<span class="zora-df-target mono" title="' + esc(targetTip) + '">' + esc(target) + '</span>' +
 							'<span class="zora-df-route ' + routeCls + '" title="' + esc(routeTxt) + '">' + esc(routeTxt) + '</span>' +
-							(appTxt ? ('<span class="zora-df-app" title="' + esc(appTxt) + '">' + esc(appTxt) + '</span>') : '') +
+							(appTxt ? ('<span class="zora-df-app" title="' + esc(appTxt) + '">' + zicons.appBadgeHTML(rawApp, String(f.class || ''), 12, 'is-micro') + '<span class="zora-df-app-txt">' + esc(appTxt) + '</span></span>') : '') +
 						'</div>' +
 						'<div class="zora-df-line2 tabular">' + line2Parts.join('<span class="zora-df-sep">&middot;</span>') + '</div>' +
 					'</div>' +
@@ -5518,6 +5518,7 @@ return view.extend({
 		var self = this, res = this._tsLastData || data.res || {}, ts = Number(data.ts) || 0;
 		var winSec = Number(res.window_sec) || Number(data.windowSec) || 30, source = String(res.source || '');
 		var isSnap = source === 'snapshot_2s', isMinute = source === 'minute_ring_1m', isArchive = source === 'archive_1m';
+		var bsec = Number(res && res.bucket_sec) || 60;
 		var badgeHtml = '';
 		if (data.loading) {
 			badgeHtml = '<span class="badge-pill zora-ts-badge is-loading">' + esc(Ltxt('查询中…', 'Querying…')) + '</span>';
@@ -5526,8 +5527,14 @@ return view.extend({
 			var bTxt = isSnap
 				? Ltxt('精确 2s 快照', 'Exact 2s Snapshot')
 				: (isArchive
-					? Tf('ts.src_archive_1m', null, '1 分钟磁盘归档', '1m Disk Archive')
-					: (isMinute ? Tf('ts.src_minute_1m', null, '1 分钟聚合快照', '1m Aggregated Snapshot') : Ltxt('历史日志窗口', 'Historical Window')));
+					? ((bsec > 0 && bsec < 60)
+						? Tf('ts.src_archive_sec', { sec: bsec }, '{sec} 秒磁盘归档', '{sec}s Disk Archive')
+						: Tf('ts.src_archive_1m', null, '1 分钟磁盘归档', '1m Disk Archive'))
+					: (isMinute
+						? ((bsec > 0 && bsec < 60)
+							? Tf('ts.src_agg_sec', { sec: bsec }, '{sec} 秒聚合快照', '{sec}s Aggregated Snapshot')
+							: Tf('ts.src_minute_1m', null, '1 分钟聚合快照', '1m Aggregated Snapshot'))
+						: Ltxt('历史日志窗口', 'Historical Window')));
 			badgeHtml = '<span class="badge-pill zora-ts-badge ' + bCls + '">' + esc(bTxt) + '</span>';
 		}
 		var subParts = [Ltxt('约前后 ' + winSec + ' 秒', 'Around ±' + winSec + 's')];
@@ -5557,13 +5564,26 @@ return view.extend({
 		var viewSegHtml = '<div class="zora-ts-view-seg seg-control zora-mini-seg" id="zora-ts-view-seg" role="tablist" aria-label="' + esc(Ltxt('透视视图', 'Slice View')) + '">' +
 			'<button type="button" class="seg-btn' + (view === 'device' ? ' is-active' : '') + '" role="tab" aria-selected="' + (view === 'device' ? 'true' : 'false') + '" data-ts-view="device">' + esc(Ltxt('按设备', 'By Device')) + '</button>' +
 			'<button type="button" class="seg-btn' + (view === 'app' ? ' is-active' : '') + '" role="tab" aria-selected="' + (view === 'app' ? 'true' : 'false') + '" data-ts-view="app">' + esc(Ltxt('按应用', 'By App')) + '</button></div>';
+		var tsSt = data;
+		var baseTs = Number(((isSnap || isMinute || isArchive) && res.frame_ts != null) ? res.frame_ts : ts) || ts;
+		var stepSec = isSnap ? 2 : ((isMinute || isArchive) ? (bsec || 60) : Math.max(60, Number(res && res.window_sec) || 60));
+		var stepLbl = stepSec < 60 ? (stepSec + 's') : ((stepSec % 60 === 0) ? ((stepSec / 60) + 'm') : (stepSec + 's'));
+		var prevDisabled = data.loading || (baseTs <= stepSec);
+		var nextDisabled = data.loading || (baseTs + stepSec > Math.floor(Date.now() / 1000) + 2);
+		var prevTip = Tf('ts.step_prev', null, '上一帧', 'Previous frame') + ' (-' + stepLbl + ')';
+		var nextTip = Tf('ts.step_next', null, '下一帧', 'Next frame') + ' (+' + stepLbl + ')';
+		var stepGrpHtml = '<div class="zora-ts-step-grp">' +
+			'<button type="button" class="micro-pill is-xs zora-ts-step-btn" id="zora-ts-prev" title="' + esc(prevTip) + '" aria-label="' + esc(prevTip) + '"' + (prevDisabled ? ' disabled' : '') + '>←</button>' +
+			'<span class="zora-ts-step-lbl mono tabular">' + esc(stepLbl) + '</span>' +
+			'<button type="button" class="micro-pill is-xs zora-ts-step-btn" id="zora-ts-next" title="' + esc(nextTip) + '" aria-label="' + esc(nextTip) + '"' + (nextDisabled ? ' disabled' : '') + '>→</button>' +
+			'</div>';
 		var cfgTip = Tf('ts.open_sampling_cfg', null, '调整单分钟采样上限', 'Configure per-minute flow cap');
 		var header = '<div class="zora-ts-head"><div class="zora-ts-head-info"><div class="zora-ts-kicker">' + esc(Ltxt('时刻透视', 'Time Slice')) + '</div><div class="zora-ts-title-row"><div class="zora-ts-title mono tabular">' + esc(fmtSliceTs(ts)) + '</div>' + badgeHtml + '</div><div class="zora-ts-sub">' + esc(subParts.join(' · ')) + '</div>' + retLineHtml + '</div><div class="zora-ts-actions">' +
 			hBtn('btn-ghost is-xs', esc(Ltxt('连接日志', 'Flow Logs')), { 'data-ts-open-logs': 'flows' }) +
 			hBtn('btn-ghost is-xs', esc(Ltxt('DNS 日志', 'DNS Logs')), { 'data-ts-open-logs': 'dns' }) +
 			'<button type="button" class="zora-ts-cfg-btn" id="zora-ts-open-cfg" title="' + esc(cfgTip) + '" aria-label="' + esc(cfgTip) + '">' + SVG_SETTINGS_SM + '</button>' +
 			hBtn('btn-ghost is-sm', esc(T('common.close')), { id: 'zora-ts-close' }) +
-			'</div></div><div class="zora-ts-topbar">' + viewSegHtml + '</div><div id="zora-ts-body" class="zora-ts-body"></div>';
+			'</div></div><div class="zora-ts-topbar">' + viewSegHtml + stepGrpHtml + '</div><div id="zora-ts-body" class="zora-ts-body"></div>';
 
 		box.innerHTML = header;
 		box.querySelectorAll('[data-ts-open-logs]').forEach(function(btn) {
@@ -5572,6 +5592,16 @@ return view.extend({
 				self.closeTimeSliceDrawer(true);
 				window.dispatchEvent(new CustomEvent('zora:open-logs', { detail: { subtab: subtab } }));
 			});
+		});
+		var prevBtn = dom.byId('zora-ts-prev');
+		if (prevBtn) prevBtn.addEventListener('click', function() {
+			if (prevBtn.disabled) return;
+			self.openTimeSliceDrawer(baseTs - stepSec, tsSt.source, Math.max(1, Math.floor(stepSec / 2)));
+		});
+		var nextBtn = dom.byId('zora-ts-next');
+		if (nextBtn) nextBtn.addEventListener('click', function() {
+			if (nextBtn.disabled) return;
+			self.openTimeSliceDrawer(baseTs + stepSec, tsSt.source, Math.max(1, Math.floor(stepSec / 2)));
 		});
 		var cfgBtn = dom.byId('zora-ts-open-cfg');
 		if (cfgBtn) cfgBtn.addEventListener('click', function() {
@@ -5612,8 +5642,13 @@ return view.extend({
 		}
 		var res = this._tsLastData || data.res || {};
 		var source = String(res.source || ''), isSnap = source === 'snapshot_2s', isMinute = source === 'minute_ring_1m', isArchive = source === 'archive_1m';
+		var bsec = Number(res && res.bucket_sec) || 60;
 		var isExactSlice = isSnap || isMinute || isArchive;
-		var deltaTip = isSnap ? Ltxt('本 2 秒增量', '2s delta') : (isExactSlice ? Ltxt('本分钟增量', '1m delta') : '');
+		var deltaTip = isSnap
+			? Ltxt('本 2 秒增量', '2s delta')
+			: (isExactSlice
+				? ((bsec > 0 && bsec < 60) ? Ltxt('本 ' + bsec + ' 秒增量', bsec + 's delta') : Ltxt('本分钟增量', '1m delta'))
+				: '');
 		var fmtSliceBytes = function(v) {
 			var n = Number(v) || 0;
 			if (!isExactSlice) return fmtBytes(n);
