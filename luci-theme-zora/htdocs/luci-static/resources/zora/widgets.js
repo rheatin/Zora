@@ -825,14 +825,45 @@ function normalizeProxyEngineLabel(engineLabel, engine) {
 	return raw;
 }
 
-function isSingboxOldVersion(ver, reason) {
+function isSingboxOldVersion(infoOrVer, reason) {
+	var ver = '';
+	var rsn = '';
+	if (infoOrVer && typeof infoOrVer === 'object') {
+		var adapter = String(infoOrVer.adapter || '').toLowerCase();
+		var eng = String(infoOrVer.proxy_engine || infoOrVer.engine || '').toLowerCase();
+		if (adapter && adapter !== 'singbox_rule_set') return false;
+		if (!adapter && eng && eng !== 'singbox' && eng !== 'sing-box') return false;
+		ver = infoOrVer.singbox_version != null ? infoOrVer.singbox_version : '';
+		rsn = infoOrVer.reason != null ? infoOrVer.reason : (reason || '');
+	} else {
+		ver = infoOrVer != null ? infoOrVer : '';
+		rsn = reason != null ? reason : '';
+	}
 	var s = String(ver || '').trim();
 	var m = s.match(/(\d+)\.(\d+)/);
 	if (m) {
 		var maj = Number(m[1]), min = Number(m[2]);
 		if (isFinite(maj) && isFinite(min)) return (maj < 1) || (maj === 1 && min < 10);
 	}
-	return /1\.10/.test(String(reason || ''));
+	return /(?:<\s*1\.10\b|\bbelow\s+1\.10\b)/i.test(String(rsn || ''));
+}
+
+function resolveAutoDirectModeKey(info) {
+	var d = (info && typeof info === 'object') ? info : {};
+	if (d.writable) return 'dep.autodirect.mode_writable';
+	if (isSingboxOldVersion(d)) return 'dep.autodirect.mode_readonly';
+	if (d.mounted === true) return 'dep.autodirect.mode_readonly';
+	if (d.mounted === false || String(d.mount_hint || '').trim()) return 'dep.autodirect.mode_unmounted';
+	return 'dep.autodirect.mode_readonly';
+}
+
+function resolveAutoDirectModeText(info, engLabel) {
+	var d = (info && typeof info === 'object') ? info : {};
+	var eng = engLabel || normalizeProxyEngineLabel(d.engine_label || d.engine, d.proxy_engine || d.engine);
+	var key = resolveAutoDirectModeKey(d);
+	if (key === 'dep.autodirect.mode_writable') return zi18n.t('dep.autodirect.mode_writable', { engine: eng });
+	if (key === 'dep.autodirect.mode_unmounted') return zi18n.t('dep.autodirect.mode_unmounted', { engine: eng });
+	return zi18n.t('dep.autodirect.mode_readonly', { engine: eng });
 }
 
 function buildAutoDirectDepCaps(baseCaps, d) {
@@ -855,7 +886,7 @@ function buildAutoDirectDepCaps(baseCaps, d) {
 		proxy_engine: ad.engine || baseAd.proxy_engine || base.proxy_engine || '',
 		engine_label: ad.engine_label || baseAd.engine_label || base.proxy_label || ''
 	});
-	if (!mergedAd.engine) mergedAd.engine = mergedAd.engine_label || mergedAd.proxy_engine || '';
+	mergedAd.engine = mergedAd.engine_label || mergedAd.proxy_engine || baseAd.engine || '';
 	return Object.assign({}, base, {
 		autodirect: adWritable,
 		proxy_active: adAvail || !!base.proxy_active,
@@ -982,22 +1013,25 @@ function renderDepGuideHtml(depId, caps, opts) {
 	} else if (id === 'autodirect' && status === 'readonly') {
 		var eng = normalizeProxyEngineLabel(info.engine || info.engine_label || (caps && caps.proxy_label), info.proxy_engine || (caps && caps.proxy_engine));
 		var adAdapter = String(info.adapter || '');
-		var sbOld = adAdapter === 'singbox_rule_set' && isSingboxOldVersion(info.singbox_version, info.reason);
+		var sbOld = isSingboxOldVersion(info);
 		if (sbOld) {
 			title = zi18n.t('dep.autodirect.mode_readonly', { engine: eng });
 			desc = zi18n.t('dep.autodirect.singbox_old', { version: info.singbox_version || '< 1.10' });
+		} else if (info.mounted === true) {
+			title = zi18n.t('dep.autodirect.mode_readonly', { engine: eng });
+			desc = String(info.reason || '').trim() || zi18n.t('dep.autodirect.readonly', { engine: eng });
 		} else if (adAdapter === 'mihomo_rule_provider' && info.mounted === false) {
 			title = zi18n.t('dep.autodirect.mode_unmounted', { engine: eng });
 			desc = zi18n.t('dep.autodirect.unmounted_mihomo', {
 				engine: eng,
 				name: info.provider_name || 'zora-autodirect',
-				path: info.provider_path || '/etc/zora/autodirect.yaml'
+				path: info.provider_path || '/etc/zora/providers/autodirect.yaml'
 			});
 		} else if (adAdapter === 'singbox_rule_set' && info.mounted === false) {
 			title = zi18n.t('dep.autodirect.mode_unmounted', { engine: eng });
 			desc = zi18n.t('dep.autodirect.unmounted_singbox', {
 				name: info.provider_name || 'zora-autodirect',
-				path: info.provider_path || '/etc/zora/autodirect.srs'
+				path: info.provider_path || '/etc/zora/providers/autodirect.json'
 			});
 		} else {
 			title = zi18n.t('dep.autodirect.mode_readonly', { engine: eng });
@@ -1129,6 +1163,10 @@ return baseclass.extend({
 	formatSchedWeekLabel: formatSchedWeekLabel,
 	formatSchedMonthLabel: formatSchedMonthLabel,
 	schedModeOf: schedModeOf,
+	normalizeProxyEngineLabel: normalizeProxyEngineLabel,
+	isSingboxOldVersion: isSingboxOldVersion,
+	resolveAutoDirectModeKey: resolveAutoDirectModeKey,
+	resolveAutoDirectModeText: resolveAutoDirectModeText,
 	getDepStatus: getDepStatus,
 	renderDepGuideHtml: renderDepGuideHtml,
 	bindDepGuideActions: bindDepGuideActions,
@@ -3021,21 +3059,20 @@ return baseclass.extend({
 		}
 
 		var engLabel = normalizeProxyEngineLabel(d.engine_label, d.engine);
+		var adEffCaps = buildAutoDirectDepCaps((this.ov && this.ov.capabilities) || {}, d);
+		var adDep = (adEffCaps.deps && adEffCaps.deps.autodirect) || d;
+		var adModeKey = resolveAutoDirectModeKey(adDep);
 		if (modeEl) {
 			var nextCls = !d.available ? 'badge-pill' : (d.writable ? 'badge-pill is-ok' : 'badge-pill is-warn');
 			var nextTxt = !d.available
 				? (en ? 'Disabled' : '未启用')
-				: (d.writable
-					? zi18n.t('dep.autodirect.mode_writable', { engine: engLabel })
-					: ((d.mount_hint || d.mounted === false)
-						? zi18n.t('dep.autodirect.mode_unmounted', { engine: engLabel })
-						: zi18n.t('dep.autodirect.mode_readonly', { engine: engLabel })));
+				: resolveAutoDirectModeText(adDep, engLabel);
 			if (modeEl.className !== nextCls) modeEl.className = nextCls;
 			if (modeEl.textContent !== nextTxt) modeEl.textContent = nextTxt;
 		}
-		var roTitle = (d.mount_hint || d.mounted === false)
+		var roTitle = adModeKey === 'dep.autodirect.mode_unmounted'
 			? zi18n.t('dep.autodirect.mode_unmounted', { engine: engLabel })
-			: (d.reason || zi18n.t('dep.autodirect.readonly', { engine: engLabel }));
+			: (adDep.reason || zi18n.t('dep.autodirect.readonly', { engine: engLabel }));
 		if (toggleBtn) {
 			var adOn = !!d.enabled, runHr = (typeof d.run_hour === 'number' && !isNaN(d.run_hour)) ? d.run_hour : 2, hrStr = pad2(runHr) + ':00';
 			toggleBtn.hidden = !d.available; toggleBtn.disabled = !(d.available && d.writable);
@@ -3062,7 +3099,6 @@ return baseclass.extend({
 			if (dryBtn._adDrySig !== drySig || !dryBtn.childNodes.length) { dryBtn.innerHTML = dryBusy ? SVG_SPINNER : SVG_PROBE; dryBtn._adDrySig = drySig; }
 		}
 		if (!d.available) {
-			var adEffCaps = buildAutoDirectDepCaps((this.ov && this.ov.capabilities) || {}, d);
 			var adDepSt = getDepStatus('autodirect', adEffCaps);
 			var adDepSig = adDepSt.status + ':' + ((adDepSt.info && (adDepSt.info.has_jq === false || adDepSt.info.no_jq)) ? 'nojq' : '') + ':' + ((adDepSt.info && adDepSt.info.engine) || '');
 			if (safeHtmlPatch(box, '_adSig', 'inactive:' + lang + ':' + adDepSig, function() {
@@ -3204,8 +3240,7 @@ return baseclass.extend({
 			}
 			var roBanner = '';
 			if (!writable) {
-				var roEffCaps = buildAutoDirectDepCaps((self.ov && self.ov.capabilities) || {}, d);
-				roBanner = renderDepGuideHtml('autodirect', roEffCaps, { compact: true });
+				roBanner = renderDepGuideHtml('autodirect', adEffCaps, { compact: true });
 			}
 			return statusBanner + roBanner + summaryHtml + dryHtml + candHtml + priHtml;
 		}, ['.zora-ad-dry-pre']);
