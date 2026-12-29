@@ -420,6 +420,107 @@ function H.probe_shell_caps(force)
 	return res
 end
 
+function H.any_file(paths)
+	for i = 1, #paths do
+		if fs.access(paths[i]) ~= nil then return true end
+	end
+	return false
+end
+
+function H.build_caps_deps(p, sc, autodirect, dns_learn, domain_log, t_snap)
+	local p_run = (p.engine ~= "none")
+	local p_inst = p_run or H.any_file({
+		"/etc/init.d/honk", "/usr/bin/honk",
+		"/etc/init.d/openclash",
+		"/usr/bin/sing-box", "/etc/init.d/sing-box",
+		"/etc/init.d/homeproxy", "/etc/init.d/mihomo", "/etc/init.d/nikki",
+	})
+	local q_run = (sc.qosmate and true or false)
+	local q_inst = q_run or H.any_file({ "/etc/init.d/qosmate", "/etc/config/qosmate", "/etc/qosmate.sh" })
+	local l_run = (sc.lucky and true or false)
+	local l_inst = l_run or H.any_file({ "/etc/init.d/lucky", "/usr/bin/lucky", "/etc/config/lucky" })
+	local has_ad_script = (fs.access("/usr/sbin/zora-autodirect") ~= nil)
+	local has_jq = H.any_file({ "/usr/bin/jq", "/bin/jq" })
+	local has_dl_script = (fs.access("/usr/sbin/zora-dnslearn") ~= nil)
+	local geo_v4 = H.any_file({
+		"/etc/zora/ipdb/ip2region_v4.xdb",
+		"/etc/zora/ipdb/custom_v4.xdb",
+		"/etc/config/lucky.daji/ipdb/ip2region_v4.xdb",
+		"/usr/share/ip2region/ip2region_v4.xdb",
+		"/etc/ip2region/ip2region_v4.xdb",
+	})
+	local geo_v6 = H.any_file({
+		"/etc/zora/ipdb/ip2region_v6.xdb",
+		"/etc/zora/ipdb/custom_v6.xdb",
+		"/etc/config/lucky.daji/ipdb/ip2region_v6.xdb",
+		"/usr/share/ip2region/ip2region_v6.xdb",
+		"/etc/ip2region/ip2region_v6.xdb",
+	})
+	local wg_run, wg_inst, wg_eng = false, (sc.wg_home and true or false), ""
+	if type(t_snap) == "table" and type(t_snap.providers) == "table" then
+		for _, pr in ipairs(t_snap.providers) do
+			if type(pr) == "table" and pr.id == "wireguard" then
+				wg_run = pr.running and true or false
+				wg_inst = wg_inst or (pr.installed and true or false)
+				wg_eng = tostring(pr.engine or "")
+				break
+			end
+		end
+	end
+	if not wg_run then
+		wg_run = (fs.access("/sys/class/net/wg0") ~= nil)
+			or (H.proc_running_name("wireguard-go") and true or false)
+			or ((fs.access("/etc/wg-home/config.json") ~= nil) and (H.proc_running_name("sing-box") and true or false))
+	end
+	wg_inst = wg_inst or wg_run or H.any_file({
+		"/usr/bin/wg", "/usr/bin/wireguard-go",
+		"/etc/init.d/wg-go", "/etc/init.d/wg-home",
+		"/etc/wg-home/wg0.conf", "/etc/wg-home/config.json",
+	})
+	local dm_run = H.proc_running_name("dnsmasq") and true or false
+	local dm_inst = dm_run or H.any_file({ "/etc/init.d/dnsmasq", "/usr/sbin/dnsmasq" })
+	local st3 = function(run, inst) return run and "running" or (inst and "stopped" or "missing") end
+	local ad_st = (p.engine == "honk" and has_ad_script and has_jq) and "running"
+		or ((p_run and p.engine ~= "honk") and "readonly" or "missing")
+	return {
+		proxy = {
+			status = st3(p_run, p_inst),
+			engine = p.engine,
+			label = p.label,
+		},
+		qosmate = {
+			status = st3(q_run, q_inst),
+		},
+		wg = {
+			status = st3(wg_run, wg_inst),
+			engine = wg_eng,
+		},
+		dns_learn = {
+			status = st3(dns_learn and true or false, sc.has_tcpdump and has_dl_script),
+			backend = (sc.has_tcpdump and has_dl_script) and "tcpdump" or "none",
+			tcpdump_installed = sc.has_tcpdump and true or false,
+		},
+		autodirect = {
+			status = ad_st,
+			script_installed = has_ad_script,
+			jq_installed = has_jq,
+			proxy_engine = p.engine,
+		},
+		geoip = {
+			status = (geo_v4 or geo_v6) and "running" or "missing",
+			v4 = geo_v4,
+			v6 = geo_v6,
+		},
+		lucky = {
+			status = st3(l_run, l_inst),
+		},
+		dnsmasq = {
+			status = st3(dm_run, dm_inst),
+			logqueries = domain_log and true or false,
+		},
+	}
+end
+
 function M.capabilities(force)
 	if not force and H.snap and H.snap.caps then return H.snap.caps end
 	local p, sc = get_proxy().detect(force), H.probe_shell_caps(force)
@@ -448,16 +549,18 @@ function M.capabilities(force)
 			end
 		end
 	end
+	local domain_log = (H.uci_get_path("dhcp.@dnsmasq[0].logqueries") == "1")
 	local mem_mb = H.read_mem_mb()
 	local res = {
 		proxy_engine = p.engine, proxy_label = p.label, proxy_active = (p.engine ~= "none"),
 		autodirect = autodirect, autodirect_reason = autodirect_reason,
 		dns_learn = dns_learn, dns_learn_reason = dns_learn_reason,
-		domain_log = (H.uci_get_path("dhcp.@dnsmasq[0].logqueries") == "1"),
+		domain_log = domain_log,
 		qosmate = sc.qosmate and true or false, wg_home = sc.wg_home and true or false,
 		lucky = sc.lucky and true or false, tunnels = tunnels, features = feat, mem_total_mb = mem_mb,
 		recommend_full = (feat and feat.profile == "light" and mem_mb >= 512) and true or false,
 	}
+	res.deps = H.build_caps_deps(p, sc, autodirect, dns_learn, domain_log, t_snap)
 	if H.snap then H.snap.caps = res end
 	return res
 end

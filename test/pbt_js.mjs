@@ -2196,11 +2196,11 @@ check('P6.21 Batch 1 UX acceptance: mobile icon targets, confirms, Topology sect
 	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 
-	// #1 Mobile/coarse icon tap targets + visible boundaries + >=6px row gap.
-	const touchRe = /@media \(hover: none\), \(pointer: coarse\)\s*\{[\s\S]*?\.zora-act-ico\s*\{[^}]*width:\s*36px[^}]*height:\s*36px[^}]*min-width:\s*36px[^}]*min-height:\s*36px[^}]*background:\s*var\(--surface-recessed\)[^}]*border-color:\s*var\(--hairline\)/;
-	const mobRe = /@media \(max-width: 760px\)\s*\{[\s\S]*?\.zora-act-ico\s*\{[^}]*width:\s*36px[^}]*height:\s*36px[^}]*min-width:\s*36px[^}]*min-height:\s*36px[^}]*background:\s*var\(--surface-recessed\)[^}]*border-color:\s*var\(--hairline\)/;
-	assert.ok(touchRe.test(css), 'coarse-pointer icon buttons must be >=36x36 with recessed bg + hairline border');
-	assert.ok(mobRe.test(css), 'narrow-mobile icon buttons must be >=36x36 with recessed bg + hairline border');
+	// #1 Mobile/coarse icon tap targets: sleek borderless 24x24 visual + invisible 36x36 ::after touch hit area + >=6px row gap.
+	const touchRe = /@media \(hover: none\), \(pointer: coarse\)\s*\{[\s\S]*?\.zora-act-ico\s*\{[^}]*border-radius:\s*999px[^}]*background:\s*transparent[^}]*border:\s*0[\s\S]*?\.zora-act-ico::after\s*\{[^}]*inset:\s*-6px/;
+	const mobRe = /@media \(max-width: 760px\)\s*\{[\s\S]*?\.zora-act-ico\s*\{[^}]*border-radius:\s*999px[^}]*background:\s*transparent[^}]*border:\s*0[\s\S]*?\.zora-act-ico::after\s*\{[^}]*inset:\s*-6px/;
+	assert.ok(touchRe.test(css), 'coarse-pointer icon buttons must be borderless transparent circle with -6px invisible touch target');
+	assert.ok(mobRe.test(css), 'narrow-mobile icon buttons must be borderless transparent circle with -6px invisible touch target');
 	assert.ok(/\.zora-lf-acts\s*\{\s*gap:\s*6px\s*!important/.test(css) && /\.zora-lf-line2\s*\{\s*gap:\s*6px\s*!important/.test(css), 'icon action row gap must be >=6px on touch/mobile');
 	assert.ok(widgetsSrc.includes('class="zora-lf-acts" style="flex-shrink:0;"') && !widgetsSrc.includes('class="zora-lf-acts" style="gap:2px'), 'Flows icon row must not force 2px inline gap');
 
@@ -2384,10 +2384,14 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(/\.zora-ts-route-pill\.is-direct\s*\{[^}]*var\(--direct-down\)/.test(css) && /\.zora-ts-route-pill\.is-proxy\s*\{[^}]*var\(--proxy-down\)/.test(css) && /\.zora-ts-route-pill\.is-mixed\s*\{/.test(css), 'route pill semantic CSS missing');
 	assert.ok(/@media \(max-width: 560px\)\s*\{[\s\S]*?\.zora-ts-dev-head[\s\S]*?\.zora-ts-app-flows/.test(css), '<=560px mobile wrapping CSS missing');
 	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-ts-dev-card\s*\{/.test(css), 'hierarchical cards need dark theme styling');
-	// Backend hierarchical schema + history nesting assertions.
+	// Backend hierarchical schema + history nesting + 1m ring / disk archive assertions.
 	const timesliceSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/timeslice.rs'), 'utf8');
 	const schedulerSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/scheduler.rs'), 'utf8');
-	assert.ok(timesliceSrc.includes('pub const TOP_CLIENT_APPS: usize = 5;') && timesliceSrc.includes('pub const TOP_FLOWS: usize = 25;'), 'TOP_CLIENT_APPS=5 / TOP_FLOWS=25 missing');
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	assert.ok(timesliceSrc.includes('pub const TOP_CLIENT_APPS: usize = 8;') && timesliceSrc.includes('pub const TOP_FLOWS: usize = 50;'), 'TOP_CLIENT_APPS=8 / TOP_FLOWS=50 missing');
+	assert.ok(timesliceSrc.includes('pub struct MinuteSliceRing'), 'MinuteSliceRing missing in timeslice.rs');
+	assert.ok(settingsSrc.includes('timeslice_archive_days') && settingsSrc.includes('zora-sp-ts-archive') && settingsSrc.includes('timeslice_archive'), 'timeslice_archive_days UI/storage wiring missing in settings.js');
+	assert.ok(overviewSrc.includes("source === 'archive_1m'") && overviewSrc.includes('ret.archive_oldest_ts') && overviewSrc.includes('ret.archive_days') && /\.zora-ts-badge\.is-archive\s*\{/.test(css), 'archive_1m drawer badge/retention support missing');
 	assert.ok(timesliceSrc.includes('pub struct SliceClientApp') && timesliceSrc.includes('pub apps: Vec<SliceClientApp>') && timesliceSrc.includes('pub dn_bps: u64') && timesliceSrc.includes('pub up_bps: u64') && timesliceSrc.includes('pub bytes: u64'), 'SliceClientApp / SliceClient nested fields missing');
 	assert.ok(timesliceSrc.includes('test_record_tick_snapshot_sorts_and_caps_client_apps') && timesliceSrc.includes('test_history_window_builds_nested_client_apps_with_routes'), 'Rust nested timeslice tests missing');
 	assert.ok(schedulerSrc.includes('SliceClientApp') && schedulerSrc.includes('TOP_CLIENT_APPS') && schedulerSrc.includes('client_apps'), 'scheduler per-device app aggregation missing');
@@ -2706,8 +2710,8 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 	assert.equal(cm.hexToHsv('bad').v, 0, 'invalid hex must safely return zero HSV');
 
 	// 6) Rust PREF_KEYS + strict validators + tests.
-	assert.ok(rpcRust.includes('"palette",') && rpcRust.includes('"palette_custom",') && rpcRust.includes('"iface_colors",'), 'PREF_KEYS must export palette keys');
-	assert.ok(rpcRust.includes('const PREF_KEYS: [&str; 16]'), 'PREF_KEYS length must be 16');
+	assert.ok(rpcRust.includes('"palette",') && rpcRust.includes('"palette_custom",') && rpcRust.includes('"iface_colors",') && rpcRust.includes('"site_probes",') && rpcRust.includes('"stun_servers",'), 'PREF_KEYS must export palette keys, site_probes, and stun_servers');
+	assert.ok(rpcRust.includes('const PREF_KEYS: [&str; 18]'), 'PREF_KEYS length must be 18');
 	assert.ok(rpcRust.includes('fn is_hex_rgb(s: &str) -> bool') && rpcRust.includes('obj.len() > 32') && rpcRust.includes('"invalid palette_custom"') && rpcRust.includes('"invalid iface_colors"'), 'Rust validation for palette_custom/iface_colors missing');
 	assert.ok(rpcRust.includes('test_prefsset_palette_custom_and_iface_colors_validation'), 'Rust palette validation test missing');
 });

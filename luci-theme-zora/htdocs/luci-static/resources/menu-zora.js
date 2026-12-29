@@ -126,12 +126,14 @@ var _zoraSyncAllSegs = function() {}, _zoraEnhanceSelects = function() {}, _zora
 function initAutoHideScrollbars() {
 	if (window.__zoraScrollInit) return _zoraSyncScrollFades;
 	window.__zoraScrollInit = true;
-	var SEL = '.bento-body, .zora-ut-scroll, .zora-dh-axis, .ztd-dev-list, .zora-scroll-table, .zora-evlog-list, .zora-gd-dev-list, .zora-menu-grid, .cmd-results, .zora-cls-combo-list, .zora-upd-notes, .zora-cselect-list, .zora-check-grid, .zora-sig-list';
+	var SEL = '.bento-body, .zora-ut-scroll, .zora-dh-axis, .zora-df-list, .ztd-dev-list, .zora-scroll-table, .zora-evlog-list, .zora-gd-dev-list, .zora-ad-excl-list, .zora-qos-flows-wrap, .zora-menu-grid, .cmd-results, .zora-cls-combo-list, .zora-upd-notes, .zora-cselect-list, .zora-check-grid, .zora-sig-list, .active-clients-list, .zora-ing-scroll, .zora-ad-dry-pre, .zora-ipick-body, .zora-wg-conf-pre';
 	var timers = new WeakMap(), heldEls = new Set(), lastUserScrollAt = 0, pointerDown = false, fadeRafId = 0, fadeResizeTimer = 0;
+	var observedEls = (typeof WeakSet === 'function') ? new WeakSet() : null, ro = null;
 	var SCROLL_KEYS = { ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1, PageUp: 1, PageDown: 1, Home: 1, End: 1, ' ': 1, Spacebar: 1 };
 
 	var updateScrollFade = function(el) {
 		if (!el || el.nodeType !== 1 || !el.matches || !el.matches(SEL)) return;
+		if (ro && observedEls && !observedEls.has(el)) { observedEls.add(el); ro.observe(el); }
 		var maxS = el.scrollHeight - el.clientHeight, canUp = maxS > 4 && el.scrollTop > 3;
 		var canDown = maxS > 4 && (el.scrollTop + el.clientHeight) < (el.scrollHeight - 3);
 		if (el.classList.contains('has-scroll-top') !== canUp) el.classList.toggle('has-scroll-top', canUp);
@@ -146,6 +148,9 @@ function initAutoHideScrollbars() {
 	var scheduleFadeSync = function() {
 		if (!fadeRafId) fadeRafId = requestAnimationFrame(function() { fadeRafId = 0; syncAllScrollFades(); });
 	};
+	if (typeof ResizeObserver === 'function' && observedEls) {
+		ro = new ResizeObserver(function() { scheduleFadeSync(); });
+	}
 	_zoraSyncScrollFades = syncAllScrollFades;
 	if (window.ZoraShell) window.ZoraShell.syncScrollFades = syncAllScrollFades;
 
@@ -179,6 +184,16 @@ function initAutoHideScrollbars() {
 		heldEls.delete(el);
 		scheduleHide(el);
 	}, { capture: true, passive: true });
+	document.addEventListener('toggle', function(e) {
+		var t = e.target;
+		if (!t || t.nodeType !== 1) return;
+		if ((t.matches && t.matches(SEL)) || (t.closest && t.closest(SEL))) scheduleFadeSync();
+	}, true);
+	document.addEventListener('transitionend', function(e) {
+		if (e.propertyName !== 'grid-template-rows') return;
+		var t = e.target;
+		if (t && t.nodeType === 1 && t.closest && t.closest(SEL)) scheduleFadeSync();
+	}, true);
 
 	syncAllScrollFades(); scheduleFadeSync();
 	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scheduleFadeSync, { once: true });
@@ -1213,8 +1228,8 @@ return baseclass.extend({
 		};
 		stopAlive = function() { if (self._tipAliveTimer) { clearInterval(self._tipAliveTimer); self._tipAliveTimer = 0; } };
 		hideTip = function() {
-			clearTimeout(self.tipTimer); stopAlive(); self._tipTarget = null; self._tipShownKey = '';
-			tipEl.classList.remove('is-visible', 'is-below');
+			clearTimeout(self.tipTimer); stopAlive(); self._tipTarget = null; self._tipAnchorEl = null; self._tipShownKey = '';
+			tipEl.classList.remove('is-visible', 'is-below', 'is-locked');
 		};
 		showFor = function(btn) {
 			if (!btn || !btn.isConnected) { hideTip(); return; }
@@ -1235,14 +1250,19 @@ return baseclass.extend({
 			} else {
 				tipEl.textContent = text;
 			}
-			var r = btn.getBoundingClientRect();
+			var anchorSel = btn.getAttribute && btn.getAttribute('data-tip-anchor');
+			var anchorEl = (anchorSel && btn.closest) ? (btn.closest(anchorSel) || btn) : btn;
+			var sameAnchor = !!(self._tipAnchorEl && self._tipAnchorEl === anchorEl && tipEl.classList.contains('is-visible'));
+			var r = anchorEl.getBoundingClientRect();
 			var tipW = tipEl.offsetWidth || 120, tipH = tipEl.offsetHeight || 32;
 			var below = (r.top - tipH - 12) < 10;
+			tipEl.classList.toggle('is-locked', sameAnchor);
 			tipEl.classList.toggle('is-below', below);
 			tipEl.style.left = Math.round(Math.min(window.innerWidth - tipW / 2 - 12, Math.max(tipW / 2 + 12, r.left + r.width / 2))) + 'px';
 			tipEl.style.top = Math.round(below ? Math.min(window.innerHeight - tipH - 10, r.bottom + 10) : Math.max(12, r.top - 10)) + 'px';
-			tipEl.classList.toggle('is-instant', self.tipIsWarm);
+			tipEl.classList.toggle('is-instant', self.tipIsWarm && !sameAnchor);
 			tipEl.classList.add('is-visible');
+			self._tipAnchorEl = anchorEl;
 			self.tipIsWarm = true; clearTimeout(self.tipWarmTimer);
 			stopAlive();
 			self._tipAliveTimer = setInterval(function() {
