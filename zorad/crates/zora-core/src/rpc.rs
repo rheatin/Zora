@@ -141,6 +141,10 @@ pub struct ZoraDispatcher {
     pub(crate) honk_pending_legacy_cleaned: AtomicBool,
     /// Pure-RAM honkpoll state: seen/ct/wan baselines + live rates/ring.
     pub(crate) traffic_ram: Mutex<TrafficRamState>,
+    /// Long-term SQLite WAL history engine (None in --read-only when no DB exists).
+    pub(crate) history_db: Arc<Mutex<Option<crate::history_db::HistoryDb>>>,
+    /// Monotonic epoch seconds of the last history.db batched checkpoint.
+    pub(crate) last_history_db_flush_ts: AtomicU64,
     /// Async serializer preventing overlapping `rpc_honkpoll` executions from racing on RAM baselines.
     pub(crate) honkpoll_lock: tokio::sync::Mutex<()>,
     /// Monotonic milliseconds of the last active 1s live-sampling demand.
@@ -211,6 +215,22 @@ impl ZoraDispatcher {
         {
             traffic_ram.live = live;
         }
+        let mut history_db = None;
+        let history_path = cfg.state_dir.join(crate::history_db::HISTORY_DB_FILE);
+        if !cfg.read_only {
+            match crate::history_db::HistoryDb::open_writable(&history_path) {
+                Ok(mut db) => {
+                    if let Err(e) = db.import_json_if_needed(&cfg.state_dir, &cfg.tmp_dir, now_sec)
+                    {
+                        warn!(error = %e, "history.db JSON import failed");
+                    }
+                    history_db = Some(db);
+                }
+                Err(e) => warn!(error = %e, "history.db open failed"),
+            }
+        } else if history_path.is_file() {
+            history_db = crate::history_db::HistoryDb::open_read_only_existing(&history_path);
+        }
         Self {
             cfg,
             cache,
@@ -242,6 +262,8 @@ impl ZoraDispatcher {
             last_timeslice_archive_ts: AtomicU64::new(0),
             honk_pending_legacy_cleaned: AtomicBool::new(false),
             traffic_ram: Mutex::new(traffic_ram),
+            history_db: Arc::new(Mutex::new(history_db)),
+            last_history_db_flush_ts: AtomicU64::new(now_sec),
             honkpoll_lock: tokio::sync::Mutex::new(()),
             last_1s_demand_ms: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -429,6 +451,203 @@ impl ZoraDispatcher {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// True when the SQLite history engine is available (writable, or read-only existing DB).
+    pub(crate) fn history_db_active(&self) -> bool {
+        self.history_db
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Effective app hourly retention: lifted to 90 days when SQLite history is active.
+    pub(crate) fn app_hourly_keep_days(&self, app_days: u64) -> usize {
+        crate::state::app_hourly_keep_days_with_sqlite(app_days, self.history_db_active())
+    }
+
+    /// Flush pending telemetry to SQLite in one batched transaction (unit-test sync helper).
+    #[cfg(test)]
+    pub(crate) fn flush_history_db(&self, now: u64, force: bool) {
+        if self.cfg.read_only {
+            return;
+        }
+        let last = self.last_history_db_flush_ts.load(Ordering::Acquire);
+        if !force && last > 0 && now.saturating_sub(last) < 900 {
+            return;
+        }
+        let policy = crate::state::read_storage_policy(&self.cfg.state_dir);
+        let mut guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = guard.as_mut() {
+            match db.flush_checkpoint(&self.cfg.state_dir, &self.cfg.tmp_dir, now, &policy, force) {
+                Ok(()) => {
+                    self.last_history_db_flush_ts
+                        .store(now.max(1), Ordering::Release);
+                }
+                Err(e) => warn!(error = %e, "history.db checkpoint failed"),
+            }
+        }
+    }
+
+    /// Offload batched SQLite checkpoint (and shutdown TRUNCATE + incremental_vacuum)
+    /// to Tokio's blocking pool so the 2-thread async worker pool never stalls.
+    pub(crate) async fn flush_history_db_async(&self, now: u64, force: bool) {
+        if self.cfg.read_only {
+            return;
+        }
+        let last = self.last_history_db_flush_ts.load(Ordering::Acquire);
+        if !force && last > 0 && now.saturating_sub(last) < 900 {
+            return;
+        }
+        let db_arc = Arc::clone(&self.history_db);
+        let state_dir = self.cfg.state_dir.clone();
+        let tmp_dir = self.cfg.tmp_dir.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let policy = crate::state::read_storage_policy(&state_dir);
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.flush_checkpoint(&state_dir, &tmp_dir, now, &policy, force)
+                    .map(|()| true)
+            } else {
+                Ok(false)
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(true)) => {
+                self.last_history_db_flush_ts
+                    .store(now.max(1), Ordering::Release);
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!(error = %e, "history.db checkpoint failed"),
+            Err(e) => warn!(error = %e, "history.db checkpoint blocking task failed"),
+        }
+    }
+
+    /// Offload SQLite retention pruning + incremental_vacuum to Tokio's blocking pool.
+    pub(crate) async fn apply_history_db_retention_async(
+        &self,
+        now: u64,
+        policy: crate::state::StoragePolicy,
+    ) {
+        if self.cfg.read_only {
+            return;
+        }
+        let db_arc = Arc::clone(&self.history_db);
+        let res = tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.apply_retention(now, &policy)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, "history.db retention failed"),
+            Err(e) => warn!(error = %e, "history.db retention blocking task failed"),
+        }
+    }
+
+    /// Offload SQLite table clear + WAL TRUNCATE + VACUUM to Tokio's blocking pool.
+    pub(crate) async fn clear_history_db_target_async(&self, target: &str) -> u64 {
+        if self.cfg.read_only {
+            return 0;
+        }
+        let db_arc = Arc::clone(&self.history_db);
+        let target = target.to_string();
+        match tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.clear_target(&target).unwrap_or(0)
+            } else {
+                0
+            }
+        })
+        .await
+        {
+            Ok(freed) => freed,
+            Err(e) => {
+                warn!(error = %e, "history.db clear blocking task failed");
+                0
+            }
+        }
+    }
+
+    pub(crate) fn history_delete_app(&self, name: &str) {
+        if self.cfg.read_only || name.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = guard.as_mut() {
+            if let Err(e) = db.delete_app(name) {
+                warn!(error = %e, app = name, "history.db delete_app failed");
+            }
+        }
+    }
+
+    pub(crate) fn history_rename_app(&self, old: &str, new: &str) {
+        if self.cfg.read_only || old.is_empty() || new.is_empty() || old == new {
+            return;
+        }
+        let mut guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = guard.as_mut() {
+            if let Err(e) = db.rename_app(old, new) {
+                warn!(error = %e, old, new, "history.db rename_app failed");
+            }
+        }
+    }
+
+    /// Load the hot JSON ledger and seamlessly merge SQLite historical days/ranges without
+    /// double-counting overlapping day/hour/row keys (JSON/hot wins for each exact key).
+    pub(crate) fn load_ledger_merged_range(
+        &self,
+        today: &str,
+        start_day: Option<&str>,
+        end_day: Option<&str>,
+    ) -> crate::app_ledger::AppLedgerDoc {
+        let (mut ledger, _) = crate::app_ledger::load_ledger(
+            &self.tmp_path("zora-appstats.json"),
+            &self.state_path("appstats.json"),
+            &self.tmp_path("zora-devapps.json"),
+            &self.state_path("devapps.json"),
+            today,
+        );
+        if let Some(mem) =
+            crate::scheduler::appstats_memory_ledger(&self.cfg.state_dir, &self.cfg.tmp_dir)
+        {
+            crate::history_db::merge_hot_ledger(&mut ledger, mem);
+        }
+        let guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = guard.as_ref() {
+            let db_doc = db.load_app_ledger_range(start_day, end_day);
+            crate::history_db::merge_ledger_history(&mut ledger, db_doc);
+        }
+        ledger
+    }
+
+    pub(crate) fn history_db_distinct_days(&self) -> Vec<String> {
+        let guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|db| db.distinct_app_days())
+            .unwrap_or_default()
     }
 
     /// Synchronously flush dirty kernel eBPF IP counters and DNS samples to the Delta WAL.
@@ -1118,12 +1337,9 @@ impl ZoraDispatcher {
             "knownadd" => Ok(self.rpc_knownadd(&params)),
             "evlogclear" => Ok(self.rpc_evlogclear()),
             "evlogdebug" => Ok(self.rpc_evlogdebug(&params)),
-            "storageclean" => Ok(self.rpc_storageclean(&params)),
-            "storagepolicyset" => Ok(self.rpc_storagepolicyset(&params)),
             "importconfig" => Ok(self.rpc_importconfig(&params)),
             "importfile" => Ok(self.rpc_importfile(&params)),
             "wallpaperupload" => Ok(self.rpc_wallpaperupload(&params)),
-            "trafficreset" => Ok(self.rpc_trafficreset()),
             // M3A Notify / Alerts / Auto-Ban / Trusted Proxies (sync)
             "notifyadd" => Ok(self.rpc_notifyadd(&params)),
             "notifydel" => Ok(self.rpc_notifydel(&params)),
@@ -1164,6 +1380,9 @@ impl ZoraDispatcher {
         match method {
             // M3A async
             "featuresset" => Box::pin(async move { Ok(self.rpc_featuresset(&params).await) }),
+            "storageclean" => Box::pin(async move { Ok(self.rpc_storageclean(&params).await) }),
+            "storagepolicyset" => Box::pin(async move { Ok(self.rpc_storagepolicyset(&params).await) }),
+            "trafficreset" => Box::pin(async move { Ok(self.rpc_trafficreset().await) }),
             "wallpaperrefresh" => Box::pin(async move { Ok(self.rpc_wallpaperrefresh(&params).await) }),
             "updateapply" => Box::pin(async move { Ok(self.rpc_updateapply(&params).await) }),
             "notifytest" => Box::pin(async move { Ok(self.rpc_notifytest(&params).await) }),
@@ -2030,11 +2249,53 @@ impl ZoraDispatcher {
             .or_else(|| (!end_at.is_empty()).then(|| end_at.parse::<i64>().ok()).flatten());
 
         let live = self.current_live_traffic();
-        let hist: TrafficHistSlim =
+        let mut hist: TrafficHistSlim =
             read_json_typed::<TrafficHistSlim>(&self.tmp_path("zora-traffic-hist.json"))
                 .filter(|h| h.hours.is_some() || h.days.is_some())
                 .or_else(|| read_json_typed(&self.state_path("traffic_history.json")))
                 .unwrap_or_default();
+        {
+            let guard = self
+                .history_db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_ref() {
+                let db_hours = db.load_traffic_hours();
+                if !db_hours.is_empty() {
+                    let hours = hist.hours.get_or_insert_with(HashMap::new);
+                    for row in db_hours {
+                        hours.entry(row.key).or_insert(MaybeObj(Some(
+                            TrafficBucketSlim {
+                                dd: row.dd,
+                                du: row.du,
+                                pd: row.pd,
+                                pu: row.pu,
+                                wrx: row.wrx,
+                                wtx: row.wtx,
+                                dev: row.dev,
+                            },
+                        )));
+                    }
+                }
+                let db_days = db.load_traffic_days();
+                if !db_days.is_empty() {
+                    let days = hist.days.get_or_insert_with(HashMap::new);
+                    for row in db_days {
+                        days.entry(row.key).or_insert(MaybeObj(Some(
+                            TrafficBucketSlim {
+                                dd: row.dd,
+                                du: row.du,
+                                pd: row.pd,
+                                pu: row.pu,
+                                wrx: row.wrx,
+                                wtx: row.wtx,
+                                dev: row.dev,
+                            },
+                        )));
+                    }
+                }
+            }
+        }
         let limits = self.cache.load_object_or_empty(&self.state_path("limits.json"));
         let names = self.load_normalized_names();
         let known = self.cache.load_object_or_empty(&self.state_path("known_devices.json"));
@@ -3302,20 +3563,99 @@ impl ZoraDispatcher {
                 .filter(|h| h.hours.is_some())
                 .or_else(|| read_json_typed(&self.state_path("traffic_history.json")));
         let mut bytes_by_ip: HashMap<String, u64> = HashMap::new();
+        let mut candidate_hours: HashSet<String> = HashSet::new();
+        let mut seen_h = HashSet::new();
+        for h in 0..=24 {
+            let hkey = format_local_hour(now as i64 - h * 3600);
+            if seen_h.insert(hkey.clone()) {
+                candidate_hours.insert(hkey.clone());
+            }
+        }
+        let mut json_hour_keys: HashSet<String> = HashSet::new();
         if let Some(hours) = hist.as_ref().and_then(|h| h.hours.as_ref()) {
-            let mut seen_h = HashSet::new();
-            for h in 0..=24 {
-                let hkey = format_local_hour(now as i64 - h * 3600);
-                if seen_h.insert(hkey.clone()) {
-                    if let Some(hb) = hours.get(&hkey).and_then(|m| m.0.as_ref()) {
-                        for (ip, arr) in &hb.dev {
-                            let s: u64 = arr.iter().copied().sum();
-                            *bytes_by_ip.entry(ip.clone()).or_insert(0) += s;
-                        }
+            for hkey in &candidate_hours {
+                if let Some(hb) = hours.get(hkey).and_then(|m| m.0.as_ref()) {
+                    json_hour_keys.insert(hkey.clone());
+                    for (ip, arr) in &hb.dev {
+                        let s: u64 = arr.iter().copied().sum();
+                        *bytes_by_ip.entry(ip.clone()).or_insert(0) += s;
                     }
                 }
             }
         }
+        {
+            let guard = self
+                .history_db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_ref() {
+                let min_hour = format_local_hour(now as i64 - 24 * 3600);
+                for row in db.load_traffic_hours_since(&min_hour) {
+                    if !candidate_hours.contains(&row.key)
+                        || json_hour_keys.contains(&row.key)
+                    {
+                        continue;
+                    }
+                    for (ip, arr) in &row.dev {
+                        let s: u64 = arr.iter().copied().sum();
+                        *bytes_by_ip.entry(ip.clone()).or_insert(0) += s;
+                    }
+                }
+            }
+        }
+
+        let mut merged_events: Vec<PresenceEventSlim> = doc.events.clone();
+        {
+            let mut seen_ev: HashSet<String> = merged_events
+                .iter()
+                .map(|ev| {
+                    format!(
+                        "{}|{}|{}|{}|{}|{}|{}|{}",
+                        ev.ts,
+                        ev.kind.as_deref().unwrap_or(""),
+                        ev.mac,
+                        ev.ip,
+                        ev.name,
+                        ev.vendor,
+                        ev.duration_s,
+                        ev.inferred
+                    )
+                })
+                .collect();
+            let guard = self
+                .history_db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_ref() {
+                for ev in db.load_presence_events(None, 300) {
+                    let key = format!(
+                        "{}|{}|{}|{}|{}|{}|{}|{}",
+                        ev.ts,
+                        ev.kind,
+                        ev.mac,
+                        ev.ip,
+                        ev.name,
+                        ev.vendor,
+                        ev.duration_s,
+                        ev.inferred
+                    );
+                    if seen_ev.insert(key) {
+                        merged_events.push(PresenceEventSlim {
+                            ts: ev.ts,
+                            kind: Some(ev.kind),
+                            mac: ev.mac,
+                            ip: ev.ip,
+                            name: ev.name,
+                            vendor: ev.vendor,
+                            duration_s: ev.duration_s,
+                            inferred: ev.inferred,
+                        });
+                    }
+                }
+            }
+        }
+        merged_events.sort_by_key(|e| Reverse(e.ts));
+        merged_events.truncate(300);
 
         let ev_cutoff = now.saturating_sub(86400);
         let devs_obj = doc.devs.as_ref();
@@ -3386,7 +3726,7 @@ impl ZoraDispatcher {
         let mut events_out: Vec<Value> = Vec::new();
         let mut ev_count_by_mac: HashMap<String, usize> = HashMap::new();
         let mut events_24h: usize = 0;
-        for ev in &doc.events {
+        for ev in &merged_events {
             let emac = normalize_mac(&ev.mac).unwrap_or_else(|| ev.mac.clone());
             if suppressed_ghost_macs.contains(&emac) {
                 continue;
@@ -5979,7 +6319,7 @@ pub(crate) struct PresenceDevFull {
     pub(crate) slots: HashMap<String, u64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct PresenceEventSlim {
     #[serde(default, deserialize_with = "de_u64_lenient")]
     pub(crate) ts: u64,
@@ -7707,6 +8047,8 @@ mod tests {
         )
         .unwrap();
 
+        let rw_disp = build_test_dispatcher_with_read_only(sd, td, false).await;
+        rw_disp.flush_history_db(now_unix_secs(), true);
         let state_before = snapshot_tree(sd);
         let tmp_before = snapshot_tree(td);
 
@@ -7836,7 +8178,6 @@ mod tests {
         assert_eq!(blocked_err.code, 403);
 
         // 12. Shadow --read-only enforcement across schema, HTTP RpcDispatcher, UbusHandler, and dispatch_rpc
-        let rw_disp = build_test_dispatcher_with_read_only(sd, td, false).await;
         assert_eq!(RpcDispatcher::schema(&rw_disp)["read_only"], false);
         assert_eq!(RpcDispatcher::schema(&disp)["read_only"], true);
 
@@ -8488,9 +8829,9 @@ mod tests {
         let sd = state_td.path();
         let td = tmp_td.path();
         fs::write(sd.join("version"), "3.10.1\n").unwrap();
-        let before = snapshot_tree(sd);
 
-        let disp = build_test_dispatcher(sd, td).await;
+        let disp = build_test_dispatcher_with_read_only(sd, td, true).await;
+        let before = snapshot_tree(sd);
         // Pre-seed bounded in-memory caches for network-probing RPCs so the test stays 100% offline.
         if let Ok(mut g) = disp.stun_cache.lock() {
             *g = Some((
