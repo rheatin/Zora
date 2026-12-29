@@ -24,6 +24,12 @@ local PROXY_BINS = {
 	clash = true, mihomo = true, clash_meta = true, ["clash-meta"] = true,
 }
 
+local P = {
+	GROUP_SKIP = { DIRECT = true, REJECT = true, ["REJECT-DROP"] = true, PASS = true, ["PASS-RULE"] = true, COMPATIBLE = true, GLOBAL = true },
+	CLASH_GROUP_TYPES = { Selector = true, URLTest = true, Fallback = true, LoadBalance = true, Relay = true },
+	cfg_seq = 0,
+}
+
 local function trim(s) if D.trim then return D.trim(s) end return util and util.trim(s) or (tostring(s or ""):match("^%s*(.-)%s*$")) end
 local function shq(v) if D.shq then return D.shq(v) end return util and util.shq(v) or jsonm.shq(v) end
 local function read_all(p)
@@ -63,8 +69,33 @@ local function auth_headers(secret, extra)
 	return h
 end
 
-local function curl_auth_arg(secret)
-	return (secret and secret ~= "") and ("-H " .. shq("Authorization: Bearer " .. secret) .. " ") or ""
+function P.write_curl_auth_cfg(secret)
+	if type(secret) ~= "string" or secret == "" then return "", nil end
+	P.cfg_seq = (P.cfg_seq or 0) + 1
+	local pid = tostring((nixio and nixio.getpid) and nixio.getpid() or 0)
+	local cfg_path = "/tmp/zora-proxy-auth." .. pid .. "." .. tostring(P.cfg_seq) .. ".cfg"
+	local esc = secret:gsub("[\r\n%z]", ""):gsub("\\", "\\\\"):gsub('"', '\\"')
+	local line = 'header = "Authorization: Bearer ' .. esc .. '"\n'
+	os.remove(cfg_path)
+	local ok_o, fd = pcall(function() return nixio and nixio.open and nixio.open(cfg_path, "w", 384) end)
+	if ok_o and fd then
+		local ok_w = pcall(function()
+			if fd.writeall then fd:writeall(line) else fd:write(line) end
+			fd:close()
+		end)
+		if ok_w then return "-K " .. shq(cfg_path) .. " ", cfg_path end
+		pcall(function() fd:close() end)
+		os.remove(cfg_path)
+	end
+	local f0 = io.open(cfg_path, "wb")
+	if not f0 then return "", nil end
+	f0:close()
+	local ok_c, ch_r = pcall(fs.chmod, cfg_path, "600")
+	if not ok_c or not ch_r then os.execute("chmod 600 " .. shq(cfg_path) .. " >/dev/null 2>&1") end
+	local f = io.open(cfg_path, "wb")
+	if not f then os.remove(cfg_path); return "", nil end
+	f:write(line); f:close()
+	return "-K " .. shq(cfg_path) .. " ", cfg_path
 end
 
 local function local_http(method, url, headers, body, timeout)
@@ -159,9 +190,12 @@ M.url_encode = url_encode
 local function http_code(url, secret, timeout)
 	local resp, code, used = local_http("GET", url, auth_headers(secret), nil, tonumber(timeout) or 1)
 	if used then return (resp == nil) and "000" or status_code_str(code) end
+	local auth_arg, auth_cfg = P.write_curl_auth_cfg(secret)
 	local cmd = string.format("curl -s -m %d %s-o /dev/null -w '%%{http_code}' %s 2>/dev/null",
-		tonumber(timeout) or 1, curl_auth_arg(secret), shq(url))
-	return (trim(exec_cmd(cmd) or "")):match("^(%d%d%d)$") or "000"
+		tonumber(timeout) or 1, auth_arg, shq(url))
+	local out = exec_cmd(cmd) or ""
+	if auth_cfg then os.remove(auth_cfg) end
+	return (trim(out)):match("^(%d%d%d)$") or "000"
 end
 
 local function parse_json_table(raw)
@@ -181,8 +215,10 @@ local function fetch_json(url, secret, timeout)
 			doc = parse_json_table(resp)
 		else
 			local tmp = "/tmp/zora-proxy-fetch." .. tostring(nixio.getpid()) .. ".json"
+			local auth_arg, auth_cfg = P.write_curl_auth_cfg(secret)
 			os.execute(string.format("curl -s -m %d %s%s -o %s 2>/dev/null",
-				tonumber(timeout) or 3, curl_auth_arg(secret), shq(url), shq(tmp)))
+				tonumber(timeout) or 3, auth_arg, shq(url), shq(tmp)))
+			if auth_cfg then os.remove(auth_cfg) end
 			doc = parse_json_table(read_all(tmp) or "")
 			os.remove(tmp)
 		end
@@ -201,8 +237,10 @@ local function put_json(url, secret, body_tbl, timeout)
 	local bf = io.open(body_tmp, "w")
 	if not bf then return "000", "write temp request failed" end
 	bf:write(payload); bf:close()
+	local auth_arg, auth_cfg = P.write_curl_auth_cfg(secret)
 	os.execute(string.format("curl -s -m %d -X PUT -H 'Content-Type: application/json' %s--data-binary @%s %s -o %s -w '%%{http_code}' > %s 2>/dev/null",
-		tonumber(timeout) or 3, curl_auth_arg(secret), shq(body_tmp), shq(url), shq(out_tmp), shq(code_tmp)))
+		tonumber(timeout) or 3, auth_arg, shq(body_tmp), shq(url), shq(out_tmp), shq(code_tmp)))
+	if auth_cfg then os.remove(auth_cfg) end
 	local cstr = trim(read_all(code_tmp) or ""):match("^(%d%d%d)$") or "000"
 	local rstr = trim(read_all(out_tmp) or "")
 	os.remove(body_tmp); os.remove(out_tmp); os.remove(code_tmp)
@@ -279,11 +317,6 @@ local function normalize_ctrl(ctrl)
 	elseif ctrl:sub(1, 5) == "[::]:" then ctrl = "127.0.0.1:" .. ctrl:sub(6) end
 	return ctrl:match("^[%w%.%-:%[%]]+$") and ctrl or ""
 end
-
-local P = {
-	GROUP_SKIP = { DIRECT = true, REJECT = true, ["REJECT-DROP"] = true, PASS = true, ["PASS-RULE"] = true, COMPATIBLE = true, GLOBAL = true },
-	CLASH_GROUP_TYPES = { Selector = true, URLTest = true, Fallback = true, LoadBalance = true, Relay = true },
-}
 
 function P.split_cmdline(raw)
 	local argv = {}
@@ -447,19 +480,63 @@ function P.read_mihomo_ctrl(argvs)
 	return "127.0.0.1:9090", "", fallback_path
 end
 
+function P.extract_flag_args(argv, flags)
+	local out = {}
+	if type(argv) ~= "table" or type(flags) ~= "table" then return out end
+	local i = 1
+	while i <= #argv do
+		local a = argv[i]
+		for _, flag in ipairs(flags) do
+			local eq = flag .. "="
+			if a == flag and argv[i + 1] and argv[i + 1] ~= "" then
+				out[#out + 1] = argv[i + 1]
+				i = i + 1
+				break
+			elseif a:sub(1, #eq) == eq then
+				local v = a:sub(#eq + 1)
+				if v ~= "" then out[#out + 1] = v end
+				break
+			end
+		end
+		i = i + 1
+	end
+	return out
+end
+
 function P.singbox_config_candidates()
 	local paths, seen = {}, {}
 	local function add(p)
-		if type(p) == "string" and p ~= "" and not p:find("wg-home", 1, true) and not seen[p] then
+		if type(p) == "string" and p ~= "" and not p:lower():find("wg-home", 1, true) and not seen[p] then
 			seen[p] = true; paths[#paths + 1] = p
 		end
 	end
+	local function add_dir(cd)
+		if type(cd) ~= "string" or cd == "" then return end
+		local dir = cd:gsub("/+$", "")
+		if dir == "" or dir:lower():find("wg-home", 1, true) then return end
+		add(dir .. "/config.json")
+		if fs and type(fs.dir) == "function" then
+			local ok_d, iter = pcall(fs.dir, dir)
+			if ok_d and iter then
+				local jfiles = {}
+				for entry in iter do
+					if type(entry) == "string" and entry ~= "config.json" and entry:match("%.json$") then
+						jfiles[#jfiles + 1] = entry
+					end
+				end
+				table.sort(jfiles)
+				for _, jf in ipairs(jfiles) do add(dir .. "/" .. jf) end
+			end
+		end
+	end
 	for _, proc in ipairs(P.find_proc_argvs("sing-box")) do
-		if not proc.cmd:find("wg-home", 1, true) then
-			local cp = P.extract_flag_arg(proc.argv, "-c") or P.extract_flag_arg(proc.argv, "--config")
-			if cp then add(cp) end
-			local cd = P.extract_flag_arg(proc.argv, "-C") or P.extract_flag_arg(proc.argv, "--config-directory")
-			if cd then add(cd:gsub("/+$", "") .. "/config.json") end
+		if not proc.cmd:lower():find("wg-home", 1, true) then
+			for _, cp in ipairs(P.extract_flag_args(proc.argv, { "-c", "--config" })) do
+				add(cp)
+			end
+			for _, cd in ipairs(P.extract_flag_args(proc.argv, { "-C", "--config-directory" })) do
+				add_dir(cd)
+			end
 		end
 	end
 	add("/etc/sing-box/config.json")
@@ -496,6 +573,7 @@ local function read_singbox_ctrl()
 	return "127.0.0.1:9090", "", fallback_path
 end
 
+M.singbox_config_candidates = P.singbox_config_candidates
 M.find_singbox_config = P.find_singbox_config
 M.find_mihomo_config = P.find_mihomo_config
 
@@ -908,8 +986,10 @@ function M.probe_proxy_latency(info)
 		raw = type(lresp) == "string" and lresp or ""
 	else
 		local tmp = "/tmp/zora-proxy-lat." .. tostring(nixio.getpid()) .. ".json"
+		local auth_arg, auth_cfg = P.write_curl_auth_cfg(info.secret)
 		local stat = trim(exec_cmd(string.format("curl -s -m 2 %s%s -o %s -w '%%{http_code} %%{time_total}' 2>/dev/null",
-			curl_auth_arg(info.secret), shq(target), shq(tmp))) or "")
+			auth_arg, shq(target), shq(tmp))) or "")
+		if auth_cfg then os.remove(auth_cfg) end
 		raw = read_all(tmp) or ""; os.remove(tmp)
 		local tstr; code, tstr = stat:match("^(%d%d%d)%s+([%d%.]+)$")
 		if not code or code == "000" then return ret(nil, "代理 API 无响应") end

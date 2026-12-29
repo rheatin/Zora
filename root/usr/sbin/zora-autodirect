@@ -6,7 +6,7 @@ echo 800 > /proc/$$/oom_score_adj 2>/dev/null || true
 
 CFG=/etc/zora/autodirect.json; STATE=/etc/zora/autodirect_state.json; LOG=/etc/zora/autodirect.log
 FINAL_SEEN=/etc/zora/final_seen.json; SECRET_FILE=/etc/zora/honk_secret.txt; PRI_FILE=/etc/zora/autodirect-priority.txt
-PROXY_CACHE=/tmp/zora-proxy-engine.json
+PROXY_CACHE=/tmp/zora-proxy-engine.json; PROVIDERS_ROOT=/etc/zora/providers
 API=http://127.0.0.1:9527; SOURCE_GROUP=Final; TARGET_GROUP=AutoDirect; GROUP=$TARGET_GROUP; LOCK=/var/run/zora-autodirect.lock
 MAX_NEW=40; RETEST_MAX=10; RETRY_DAYS=7; TLS_MAX=5; PROBE_TIMEOUT=12; SRC_ID=""; SECRET=""; SNEW=""; LOCK_HELD=0
 CFG_PROVIDER_NAME=""; CFG_PROVIDER_PATH=""
@@ -143,31 +143,139 @@ load_secret() {
 	SECRET=$s
 	[ -n "$SECRET" ]
 }
-api() { curl -s --max-time 20 -H "Authorization: Bearer $SECRET" "$@"; }
+json_escape() {
+	LC_ALL=C ZORA_JE=$1 awk '
+		BEGIN {
+			for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+			ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"
+			ctrl["\n"] = "\\n"; ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"
+			s = ENVIRON["ZORA_JE"]
+			out = ""
+			n = length(s)
+			for (i = 1; i <= n; i++) {
+				c = substr(s, i, 1)
+				if (c == "\\")      out = out "\\\\"
+				else if (c == "\"") out = out "\\\""
+				else if (c in ctrl) out = out ctrl[c]
+				else                out = out c
+			}
+			printf "%s", out
+		}
+	'
+}
+curl_escape_cfg() {
+	LC_ALL=C ZORA_CE=$1 awk '
+		BEGIN {
+			s = ENVIRON["ZORA_CE"]
+			gsub(/[\r\n]/, "", s)
+			gsub(/\\/, "\\\\", s)
+			gsub(/"/, "\\\"", s)
+			printf "%s", s
+		}
+	'
+}
+curl_with_auth() {
+	local sec=$1
+	shift
+	if [ -n "$sec" ]; then
+		local esc
+		esc=$(curl_escape_cfg "$sec")
+		printf 'header = "Authorization: Bearer %s"\n' "$esc" | curl -K - "$@"
+	else
+		curl "$@"
+	fi
+}
+api() { curl_with_auth "$SECRET" -s --max-time 20 "$@"; }
 hdr_etag() { sed -n 's/^[Ee]tag:[[:space:]]*//p' "$1" | tr -d '\r' | head -1; }
 
 # ---- multi-engine adapter helpers (mihomo / openclash / sing-box) ---------
 
 url_encode() { jq -rn --arg s "$1" '$s | @uri'; }
-clash_api() {
-	if [ -n "$CLASH_SECRET" ]; then
-		curl -s --max-time 20 -H "Authorization: Bearer $CLASH_SECRET" "$@"
-	else
-		curl -s --max-time 20 "$@"
-	fi
-}
+clash_api() { curl_with_auth "$CLASH_SECRET" -s --max-time 20 "$@"; }
 http_alive_code() {
 	local code=$1
 	[ "$code" = "200" ] || [ "$code" = "401" ] || [ "$code" = "403" ]
 }
 probe_http_alive() {
 	local url=$1 sec=$2 code
-	if [ -n "$sec" ]; then
-		code=$(curl -s --max-time 2 -H "Authorization: Bearer $sec" -o /dev/null -w '%{http_code}' "$url" 2>/dev/null)
-	else
-		code=$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null)
-	fi
+	code=$(curl_with_auth "$sec" -s --max-time 2 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null)
 	http_alive_code "$code"
+}
+valid_provider_path() {
+	local p=$1 root=${PROVIDERS_ROOT:-/etc/zora/providers} rel ctrl_cnt root_real cur anc real preal
+	[ -n "$p" ] && [ "${#p}" -le 256 ] || return 1
+	case "$p" in
+		"$root"/*) ;;
+		*) return 1 ;;
+	esac
+	rel=${p#"$root"/}
+	[ -n "$rel" ] || return 1
+	case "$rel" in */) return 1 ;; esac
+	case "$p" in
+		*..*) return 1 ;;
+		*' '*|*'	'*|*'"'*|*"'"*|*'\'*|*';'*|*'|'*|*'$'*|*'`'*|*'{'*|*'}'*) return 1 ;;
+	esac
+	ctrl_cnt=$(printf '%s' "$p" | LC_ALL=C tr -cd '\000-\037\177' | wc -c)
+	[ "${ctrl_cnt:-1}" -eq 0 ] || return 1
+	if [ -e "$root" ] || [ -L "$root" ]; then
+		[ ! -L "$root" ] && [ -d "$root" ] || return 1
+		root_real=$(readlink -f "$root" 2>/dev/null) || return 1
+		[ "$root_real" = "$root" ] || return 1
+	fi
+	cur=$(dirname "$p")
+	anc=""
+	while [ "$cur" != "$root" ] && [ "$cur" != "/" ] && [ "$cur" != "." ]; do
+		if [ -L "$cur" ]; then return 1; fi
+		if [ -e "$cur" ]; then
+			[ -d "$cur" ] || return 1
+			[ -z "$anc" ] && anc=$cur
+		fi
+		cur=$(dirname "$cur")
+	done
+	if [ -e "$p" ] || [ -L "$p" ]; then
+		[ ! -L "$p" ] && [ -f "$p" ] || return 1
+		real=$(readlink -f "$p" 2>/dev/null) || return 1
+		case "$real" in
+			"$root"/*) ;;
+			*) return 1 ;;
+		esac
+	else
+		[ -z "$anc" ] && [ -e "$root" ] && anc=$root
+		if [ -n "$anc" ]; then
+			[ ! -L "$anc" ] && [ -d "$anc" ] || return 1
+			preal=$(readlink -f "$anc" 2>/dev/null) || return 1
+			case "$preal" in
+				"$root"|"$root"/*) ;;
+				*) return 1 ;;
+			esac
+		fi
+	fi
+	return 0
+}
+normalize_mihomo_behavior() {
+	local b
+	b=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+	case "$b" in
+		domain|classical) printf '%s' "$b"; return 0 ;;
+		*) return 1 ;;
+	esac
+}
+normalize_mihomo_format() {
+	local raw_fmt=$1 path=$2 f p_low
+	p_low=$(printf '%s' "$path" | tr 'A-Z' 'a-z')
+	case "$p_low" in *.mrs) return 1 ;; esac
+	f=$(printf '%s' "$raw_fmt" | tr 'A-Z' 'a-z')
+	case "$f" in
+		yaml|yml|yamlrule) printf 'yaml'; return 0 ;;
+		text|textrule)     printf 'text'; return 0 ;;
+		"")
+			case "$p_low" in
+				*.yaml|*.yml) printf 'yaml'; return 0 ;;
+				*.txt|*.list) printf 'text'; return 0 ;;
+				*) return 1 ;;
+			esac ;;
+		*) return 1 ;;
+	esac
 }
 normalize_ctrl() {
 	local c
@@ -246,7 +354,15 @@ version_ge_1_10() {
 	case "$min" in ''|*[!0-9]*) return 1 ;; esac
 	[ "$maj" -gt 1 ] || { [ "$maj" -eq 1 ] && [ "$min" -ge 10 ]; }
 }
-find_proc_flag_config() {
+emit_singbox_dir_cfgs() {
+	local dirf=${1%/} jf
+	[ -n "$dirf" ] && [ -d "$dirf" ] || return 0
+	[ -f "$dirf/config.json" ] && printf '%s/config.json\n' "$dirf"
+	for jf in "$dirf"/*.json; do
+		[ -f "$jf" ] && [ "$jf" != "$dirf/config.json" ] && printf '%s\n' "$jf"
+	done | sort
+}
+find_proc_flag_configs() {
 	local pname=$1 skip_sub=$2 flag1=$3 flag2=$4 p cmd prev arg dirf
 	for p in /proc/[0-9]*/cmdline; do
 		[ -r "$p" ] || continue
@@ -261,25 +377,29 @@ find_proc_flag_config() {
 		fi
 		prev=""
 		printf '%s\n' "$cmd" | while IFS= read -r arg; do
-			if [ "$prev" = "$flag1" ]; then
-				printf '%s\n' "$arg"; break
-			elif [ -n "$flag2" ] && [ "$prev" = "$flag2" ]; then
+			if [ "$prev" = "$flag1" ] || { [ "$pname" = "sing-box" ] && [ "$prev" = "--config" ]; }; then
+				printf '%s\n' "$arg"
+			elif { [ -n "$flag2" ] && [ "$prev" = "$flag2" ]; } || { [ "$pname" = "sing-box" ] && [ "$prev" = "--config-directory" ]; }; then
 				dirf=${arg%/}
 				if [ "$pname" = "sing-box" ]; then
-					printf '%s/config.json\n' "$dirf"
+					emit_singbox_dir_cfgs "$dirf"
 				elif [ -f "$dirf/config.yaml" ]; then
 					printf '%s/config.yaml\n' "$dirf"
 				else
 					printf '%s/config.yml\n' "$dirf"
 				fi
-				break
 			fi
 			case "$arg" in
-				"$flag1"=*) printf '%s\n' "${arg#"$flag1"=}"; break ;;
+				"$flag1"=*) printf '%s\n' "${arg#"$flag1"=}" ;;
+				--config=*) [ "$pname" = "sing-box" ] && printf '%s\n' "${arg#--config=}" ;;
+				-C=*|--config-directory=*) [ "$pname" = "sing-box" ] && emit_singbox_dir_cfgs "${arg#*=}" ;;
 			esac
 			prev=$arg
 		done
-	done | head -1
+	done
+}
+find_proc_flag_config() {
+	find_proc_flag_configs "$@" | head -1
 }
 proc_has_cmdline() {
 	local pname=$1 want_sub=$2 p cmd a0 base
@@ -294,10 +414,23 @@ proc_has_cmdline() {
 	return 1
 }
 build_mihomo_mount_hint() {
-	printf '# Mihomo v1.19+: set SAFE_PATHS=/etc/zora/providers (or place file under Mihomo home dir)\nrule-providers:\n  %s:\n    type: file\n    behavior: domain\n    format: yaml\n    path: %s\n\nrules:\n  - RULE-SET,%s,DIRECT' "$1" "$2" "$1"
+	printf '# Mihomo v1.19+: set SAFE_PATHS=/etc/zora/providers\nrule-providers:\n  %s:\n    type: file\n    behavior: domain\n    format: yaml\n    path: %s\n\nrules:\n  - RULE-SET,%s,DIRECT' "$1" "$2" "$1"
 }
 build_singbox_mount_hint() {
-	printf '{\n  "route": {\n    "rule_set": [\n      {\n        "type": "local",\n        "tag": "%s",\n        "format": "source",\n        "path": "%s"\n      }\n    ],\n    "rules": [\n      {\n        "rule_set": "%s",\n        "outbound": "direct"\n      }\n    ]\n  }\n}' "$1" "$2" "$1"
+	local tag=$1 path=$2
+	if command -v jq >/dev/null 2>&1; then
+		jq -n --arg tag "$tag" --arg path "$path" '{
+			route: {
+				rule_set: [{type: "local", tag: $tag, format: "source", path: $path}],
+				rules: [{rule_set: $tag, outbound: "direct"}]
+			}
+		}'
+	else
+		local etag epath
+		etag=$(json_escape "$tag")
+		epath=$(json_escape "$path")
+		printf '{\n  "route": {\n    "rule_set": [\n      {\n        "type": "local",\n        "tag": "%s",\n        "format": "source",\n        "path": "%s"\n      }\n    ],\n    "rules": [\n      {\n        "rule_set": "%s",\n        "outbound": "direct"\n      }\n    ]\n  }\n}' "$etag" "$epath" "$etag"
+	fi
 }
 discover_singbox_cfg() {
 	local c=""
@@ -423,6 +556,35 @@ detect_engine_and_api() {
 	return 1
 }
 
+evaluate_mihomo_provider() {
+	local m_name=$1 m_beh=$2 m_fmt=$3 m_path=$4 norm_beh norm_fmt disp_beh disp_fmt
+	MOUNTED=1
+	PROVIDER_NAME=$m_name
+	PROVIDER_PATH=$m_path
+	norm_beh=$(normalize_mihomo_behavior "$m_beh") || norm_beh=""
+	norm_fmt=$(normalize_mihomo_format "$m_fmt" "$PROVIDER_PATH") || norm_fmt=""
+	if [ -z "$norm_beh" ] || [ -z "$norm_fmt" ]; then
+		disp_beh=${norm_beh:-${m_beh:-unknown}}
+		disp_fmt=${norm_fmt:-${m_fmt:-unknown}}
+		case "$(printf '%s' "$PROVIDER_PATH" | tr 'A-Z' 'a-z')" in *.mrs) [ -z "$m_fmt" ] && disp_fmt=.mrs ;; esac
+		PROVIDER_BEHAVIOR=$disp_beh
+		PROVIDER_FORMAT=$disp_fmt
+		WRITABLE=0
+		ADAPTER_REASON="Unsupported Mihomo rule-provider behavior/format (behavior=$disp_beh, format=$disp_fmt); only behavior=domain|classical and format=yaml|text are supported"
+		return 0
+	fi
+	PROVIDER_BEHAVIOR=$norm_beh
+	PROVIDER_FORMAT=$norm_fmt
+	if ! valid_provider_path "$PROVIDER_PATH"; then
+		WRITABLE=0
+		ADAPTER_REASON="Provider path '$PROVIDER_PATH' is invalid or outside ${PROVIDERS_ROOT:-/etc/zora/providers}/ (or is a symlink); move the provider file under ${PROVIDERS_ROOT:-/etc/zora/providers}/"
+		return 0
+	fi
+	WRITABLE=1
+	ADAPTER_REASON=""
+	return 0
+}
+
 detect_adapter() {
 	ADAPTER=none; MOUNTED=0; WRITABLE=0; PROVIDER_NAME=""; PROVIDER_PATH=""; PROVIDER_BEHAVIOR=domain; PROVIDER_FORMAT=""
 	MOUNT_HINT=""; ADAPTER_REASON=""; SINGBOX_VERSION=""
@@ -451,7 +613,10 @@ detect_adapter() {
 	local want=${CFG_PROVIDER_NAME:-zora-autodirect}
 	if [ "$ENGINE" = "mihomo" ] || [ "$ENGINE" = "openclash" ]; then
 		ADAPTER=mihomo_rule_provider
-		local def_path=${CFG_PROVIDER_PATH:-/etc/zora/providers/autodirect.yaml}
+		local def_path="${PROVIDERS_ROOT:-/etc/zora/providers}/autodirect.yaml"
+		if [ -n "$CFG_PROVIDER_PATH" ] && valid_provider_path "$CFG_PROVIDER_PATH"; then
+			def_path=$CFG_PROVIDER_PATH
+		fi
 		clash_api "$CLASH_API/providers/rules" > "$WORK/providers.json" 2>/dev/null || true
 		local match_line=""
 		if jq -e '.providers | type == "object"' "$WORK/providers.json" >/dev/null 2>&1; then
@@ -461,23 +626,19 @@ detect_adapter() {
 				(
 					($files | map(select(.key == $w or (.key | ascii_downcase) == $wl)) | .[0])
 					// ($files | map(select((.key | ascii_downcase) as $k | $k == "zora-autodirect" or $k == "zora_autodirect" or $k == "autodirect")) | .[0])
-				) | if . != null then "\(.key)\t\(.value.behavior // "domain" | ascii_downcase)\t\(.value.format // "yaml" | ascii_downcase)\t\(.value.path // "")" else empty end
+				) | if . != null then "\(.key)\t\(.value.behavior // "" | ascii_downcase)\t\(.value.format // "" | ascii_downcase)\t\(.value.path // "")" else empty end
 			' "$WORK/providers.json" 2>/dev/null)
 		fi
 		if [ -n "$match_line" ]; then
-			local m_name m_beh m_fmt m_path
+			local m_name m_beh m_fmt m_path resolved_path=""
 			m_name=$(printf '%s' "$match_line" | awk -F '\t' '{print $1}')
 			m_beh=$(printf '%s' "$match_line" | awk -F '\t' '{print $2}')
 			m_fmt=$(printf '%s' "$match_line" | awk -F '\t' '{print $3}')
 			m_path=$(printf '%s' "$match_line" | awk -F '\t' '{print $4}')
-			MOUNTED=1; WRITABLE=1
-			PROVIDER_NAME=$m_name
-			PROVIDER_BEHAVIOR=${m_beh:-domain}
-			PROVIDER_FORMAT=${m_fmt:-yaml}
 			if [ -n "$CFG_PROVIDER_PATH" ]; then
-				PROVIDER_PATH=$CFG_PROVIDER_PATH
+				resolved_path=$CFG_PROVIDER_PATH
 			elif [ -n "$m_path" ]; then
-				PROVIDER_PATH=$m_path
+				resolved_path=$m_path
 			else
 				[ -n "$MIHOMO_CFG" ] || discover_mihomo_cfg || true
 				local yp="" cf
@@ -486,8 +647,9 @@ detect_adapter() {
 					yp=$(find_yaml_provider_path "$cf" "$m_name")
 					[ -n "$yp" ] && break
 				done
-				PROVIDER_PATH=${yp:-/etc/zora/providers/autodirect.yaml}
+				resolved_path=${yp:-${PROVIDERS_ROOT:-/etc/zora/providers}/autodirect.yaml}
 			fi
+			evaluate_mihomo_provider "$m_name" "$m_beh" "$m_fmt" "$resolved_path"
 		else
 			MOUNTED=0; WRITABLE=0
 			PROVIDER_NAME=$want; PROVIDER_PATH=$def_path; PROVIDER_FORMAT=yaml
@@ -499,7 +661,10 @@ detect_adapter() {
 
 	if [ "$ENGINE" = "singbox" ]; then
 		ADAPTER=singbox_rule_set
-		local def_path=${CFG_PROVIDER_PATH:-/etc/zora/providers/autodirect.json}
+		local def_path="${PROVIDERS_ROOT:-/etc/zora/providers}/autodirect.json"
+		if [ -n "$CFG_PROVIDER_PATH" ] && valid_provider_path "$CFG_PROVIDER_PATH"; then
+			def_path=$CFG_PROVIDER_PATH
+		fi
 		local vdoc
 		vdoc=$(clash_api "$CLASH_API/version" 2>/dev/null)
 		if [ -n "$vdoc" ]; then
@@ -510,7 +675,12 @@ detect_adapter() {
 		fi
 		[ -n "$SINGBOX_CFG" ] && [ -f "$SINGBOX_CFG" ] || discover_singbox_cfg || true
 		local rs_line="" cf
-		for cf in "$SINGBOX_CFG" /etc/sing-box/config.json /var/run/homeproxy/sing-box-c.json /var/run/sing-box/config.json; do
+		{
+			[ -n "$SINGBOX_CFG" ] && printf '%s\n' "$SINGBOX_CFG"
+			find_proc_flag_configs sing-box wg-home -c -C
+			printf '%s\n' /etc/sing-box/config.json /var/run/homeproxy/sing-box-c.json /var/run/sing-box/config.json
+		} > "$WORK/sb-cfgs.txt"
+		while IFS= read -r cf; do
 			[ -n "$cf" ] && [ -f "$cf" ] || continue
 			rs_line=$(jq -r --arg w "$want" '
 				($w | ascii_downcase) as $wl |
@@ -521,7 +691,7 @@ detect_adapter() {
 				) | if . != null then "\(.tag // "")\t\(.path // "")\t\(.format // "" | ascii_downcase)" else empty end
 			' "$cf" 2>/dev/null)
 			if [ -n "$rs_line" ]; then SINGBOX_CFG=$cf; break; fi
-		done
+		done < "$WORK/sb-cfgs.txt"
 		local ver_ok=0
 		version_ge_1_10 "$SINGBOX_VERSION" && ver_ok=1
 		local hint; hint=$(build_singbox_mount_hint "$want" "$def_path")
@@ -530,13 +700,13 @@ detect_adapter() {
 			if [ -n "$rs_line" ]; then
 				MOUNTED=1
 				PROVIDER_NAME=$(printf '%s' "$rs_line" | awk -F '\t' '{print $1}')
-				PROVIDER_PATH=$(printf '%s' "$rs_line" | awk -F '\t' '{print $2}')
+				PROVIDER_PATH=${CFG_PROVIDER_PATH:-$(printf '%s' "$rs_line" | awk -F '\t' '{print $2}')}
 				PROVIDER_FORMAT=$(printf '%s' "$rs_line" | awk -F '\t' '{print $3}')
 				[ -z "$PROVIDER_FORMAT" ] && { case "$PROVIDER_PATH" in *.srs) PROVIDER_FORMAT=binary ;; *) PROVIDER_FORMAT=source ;; esac; }
 			else
 				MOUNTED=0; PROVIDER_NAME=$want; PROVIDER_PATH=$def_path; PROVIDER_FORMAT=source; MOUNT_HINT=$hint
 			fi
-			ADAPTER_REASON="sing-box 版本 $SINGBOX_VERSION 低于 1.10，不支持本地 rule_set 自动热重载（fsnotify）"
+			ADAPTER_REASON="sing-box $SINGBOX_VERSION < 1.10 does not support fsnotify auto-reload for local rule_set; upgrade to >= 1.10"
 		elif [ -n "$rs_line" ]; then
 			local r_tag r_path r_fmt
 			r_tag=$(printf '%s' "$rs_line" | awk -F '\t' '{print $1}')
@@ -548,7 +718,9 @@ detect_adapter() {
 			if [ -n "$r_fmt" ]; then PROVIDER_FORMAT=$r_fmt
 			else case "$PROVIDER_PATH" in *.srs) PROVIDER_FORMAT=binary ;; *) PROVIDER_FORMAT=source ;; esac; fi
 			if [ "$ver_ok" != "1" ]; then
-				WRITABLE=0; ADAPTER_REASON="无法确认 sing-box 版本（需要 >= 1.10 以支持本地 rule_set 热重载）"
+				WRITABLE=0; ADAPTER_REASON="Unable to determine sing-box version; sing-box >= 1.10 is required for fsnotify auto-reload of local rule_set"
+			elif ! valid_provider_path "$PROVIDER_PATH"; then
+				WRITABLE=0; ADAPTER_REASON="Provider path '$PROVIDER_PATH' is invalid or outside ${PROVIDERS_ROOT:-/etc/zora/providers}/ (or is a symlink); move the rule_set file under ${PROVIDERS_ROOT:-/etc/zora/providers}/"
 			elif [ "$PROVIDER_FORMAT" = "binary" ] && ! command -v sing-box >/dev/null 2>&1; then
 				WRITABLE=0; ADAPTER_REASON="未找到 sing-box 可执行文件，无法编译 .srs 二进制规则集"
 			else
@@ -582,7 +754,7 @@ read_current_members() {
 		return 0
 	fi
 	if [ "$ADAPTER" = "mihomo_rule_provider" ]; then
-		if [ -n "$PROVIDER_PATH" ] && [ -f "$PROVIDER_PATH" ]; then
+		if valid_provider_path "$PROVIDER_PATH" && [ -f "$PROVIDER_PATH" ]; then
 			awk -v grp="$GROUP" '
 				{
 					sub(/\r$/, "")
@@ -620,7 +792,7 @@ read_current_members() {
 		return 0
 	fi
 	if [ "$ADAPTER" = "singbox_rule_set" ]; then
-		if [ "$PROVIDER_FORMAT" != "binary" ] && [ -n "$PROVIDER_PATH" ] && [ -f "$PROVIDER_PATH" ] && jq -e '.rules | type == "array"' "$PROVIDER_PATH" >/dev/null 2>&1; then
+		if [ "$PROVIDER_FORMAT" != "binary" ] && valid_provider_path "$PROVIDER_PATH" && [ -f "$PROVIDER_PATH" ] && jq -e '.rules | type == "array"' "$PROVIDER_PATH" >/dev/null 2>&1; then
 			jq -r --arg grp "$GROUP" '
 				(.rules // [])[] |
 				(
@@ -647,6 +819,25 @@ reload_mihomo_provider() {
 }
 
 write_mihomo_provider_file() {
+	if ! valid_provider_path "$PROVIDER_PATH"; then
+		LAST_ERROR="refused: invalid or unsafe provider path '$PROVIDER_PATH'"
+		log "ERROR $LAST_ERROR"
+		return 1
+	fi
+	case "$PROVIDER_BEHAVIOR" in
+		domain|classical) ;;
+		*)
+			LAST_ERROR="refused: unsupported Mihomo rule-provider behavior '$PROVIDER_BEHAVIOR'"
+			log "ERROR $LAST_ERROR"
+			return 1 ;;
+	esac
+	case "$PROVIDER_FORMAT" in
+		yaml|text) ;;
+		*)
+			LAST_ERROR="refused: unsupported Mihomo rule-provider format '$PROVIDER_FORMAT'"
+			log "ERROR $LAST_ERROR"
+			return 1 ;;
+	esac
 	local block_file=$1 tmp_out="${PROVIDER_PATH}.tmp.$$" mline rule
 	mkdir -p "$(dirname "$PROVIDER_PATH")" || return 1
 	: > "$WORK/mh-items.txt"
@@ -689,6 +880,11 @@ write_mihomo_provider_file() {
 }
 
 write_singbox_ruleset_file() {
+	if ! valid_provider_path "$PROVIDER_PATH"; then
+		LAST_ERROR="refused: invalid or unsafe provider path '$PROVIDER_PATH'"
+		log "ERROR $LAST_ERROR"
+		return 1
+	fi
 	local block_file=$1 tmp_out="${PROVIDER_PATH}.tmp.$$" mline rule
 	mkdir -p "$(dirname "$PROVIDER_PATH")" || return 1
 	: > "$WORK/sb-dom.txt"; : > "$WORK/sb-suf.txt"; : > "$WORK/sb-ip.txt"
@@ -755,10 +951,10 @@ put_source() {
 	jq -n --rawfile c "$1" '{content:$c}' > "$WORK/body.json" || return 1
 	jq -n --arg id "$SRC_ID" --rawfile c "$1" '{mode:"full", sources:[{id:$id, content:$c}]}' > "$WORK/vbody.json" || return 1
 	local v out op new_etag i=0 st
-	v=$(api -X POST -H 'Content-Type: application/json' --data @"$WORK/vbody.json" "$API/api/v1/config/validate" | jq -r '.valid // false' 2>/dev/null)
+	v=$(api -X POST -H 'Content-Type: application/json' --data-binary "@$WORK/vbody.json" "$API/api/v1/config/validate" | jq -r '.valid // false' 2>/dev/null)
 	[ "$v" = "true" ] || { log "ERROR validate failed for new source, not applying"; return 1; }
 	[ -n "$ETAG" ] || { log "ERROR missing read-time ETAG"; return 1; }
-	out=$(api -D "$WORK/put_h.txt" -X PUT -H 'Content-Type: application/json' -H "If-Match: $ETAG" --data @"$WORK/body.json" "$API/api/v1/config/sources/$SRC_ID")
+	out=$(api -D "$WORK/put_h.txt" -X PUT -H 'Content-Type: application/json' -H "If-Match: $ETAG" --data-binary "@$WORK/body.json" "$API/api/v1/config/sources/$SRC_ID")
 	op=$(echo "$out" | jq -r '.operation_id // empty' 2>/dev/null)
 	if [ -z "$op" ]; then
 		case "$out" in
@@ -787,6 +983,11 @@ put_source() {
 restore_source() {
 	NEED_RESTORE=0
 	if [ "$ADAPTER" = "mihomo_rule_provider" ]; then
+		if ! valid_provider_path "$PROVIDER_PATH"; then
+			LAST_ERROR="refused restore: invalid or unsafe provider path '$PROVIDER_PATH'"
+			log "ERROR $LAST_ERROR"
+			return 1
+		fi
 		log "WARN restoring pre-run mihomo rule-provider $PROVIDER_PATH"
 		local tmp_out="${PROVIDER_PATH}.tmp.$$"
 		mkdir -p "$(dirname "$PROVIDER_PATH")" 2>/dev/null || true
@@ -805,6 +1006,11 @@ restore_source() {
 		return 0
 	fi
 	if [ "$ADAPTER" = "singbox_rule_set" ]; then
+		if ! valid_provider_path "$PROVIDER_PATH"; then
+			LAST_ERROR="refused restore: invalid or unsafe provider path '$PROVIDER_PATH'"
+			log "ERROR $LAST_ERROR"
+			return 1
+		fi
 		log "WARN restoring pre-run sing-box rule_set $PROVIDER_PATH"
 		local tmp_out="${PROVIDER_PATH}.tmp.$$"
 		mkdir -p "$(dirname "$PROVIDER_PATH")" 2>/dev/null || true
@@ -916,6 +1122,10 @@ prepare_session() {
 	if [ "$ADAPTER" = "mihomo_rule_provider" ] || [ "$ADAPTER" = "singbox_rule_set" ]; then
 		if [ "$WRITABLE" != "1" ]; then
 			LAST_ERROR=${ADAPTER_REASON:-"autodirect adapter '$ADAPTER' is not writable"}
+			log "ERROR $LAST_ERROR"; return 1
+		fi
+		if ! valid_provider_path "$PROVIDER_PATH"; then
+			LAST_ERROR="refused: invalid or unsafe provider path '$PROVIDER_PATH'"
 			log "ERROR $LAST_ERROR"; return 1
 		fi
 		acquire_lock || { log "INFO another run holds the lock, skipping"; return 2; }
@@ -1388,8 +1598,16 @@ show_status() {
 			--arg singbox_version "$SINGBOX_VERSION" \
 			'{engine:$engine,adapter:$adapter,writable:$writable,mounted:$mounted,provider_name:$provider_name,provider_path:$provider_path,provider_format:$provider_format,mount_hint:$mount_hint,reason:$reason,singbox_version:$singbox_version}'
 	else
-		printf '{"engine":"%s","adapter":"%s","writable":%s,"mounted":%s,"provider_name":"%s","provider_path":"%s","provider_format":"%s","mount_hint":"","reason":"%s","singbox_version":"%s"}\n' \
-			"$ENGINE" "$ADAPTER" "$w_bool" "$m_bool" "$PROVIDER_NAME" "$PROVIDER_PATH" "$PROVIDER_FORMAT" "$ADAPTER_REASON" "$SINGBOX_VERSION"
+		printf '{"engine":"%s","adapter":"%s","writable":%s,"mounted":%s,"provider_name":"%s","provider_path":"%s","provider_format":"%s","mount_hint":"%s","reason":"%s","singbox_version":"%s"}\n' \
+			"$(json_escape "$ENGINE")" \
+			"$(json_escape "$ADAPTER")" \
+			"$w_bool" "$m_bool" \
+			"$(json_escape "$PROVIDER_NAME")" \
+			"$(json_escape "$PROVIDER_PATH")" \
+			"$(json_escape "$PROVIDER_FORMAT")" \
+			"$(json_escape "$MOUNT_HINT")" \
+			"$(json_escape "$ADAPTER_REASON")" \
+			"$(json_escape "$SINGBOX_VERSION")"
 	fi
 }
 

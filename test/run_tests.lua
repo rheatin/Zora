@@ -501,7 +501,7 @@ do
 		and proxym.select_node({ engine = "openclash", clash_api = "http://127.0.0.1:9090" }, "Proxy", "bad\nnode") == false
 		and proxym.select_node({ engine = "none" }, "Proxy", "HK-01") == false)
 
-	local cap_cmd, cap_body, mcode, mresp = "", "", "204", ""
+	local cap_cmd, cap_body, cap_auth, mcode, mresp = "", "", "", "204", ""
 	proxym.setup({
 		read_all = function(p)
 			if p:find("zora-proxy-code.", 1, true) then return mcode end
@@ -515,26 +515,29 @@ do
 			cap_cmd = s
 			local bf = s:match("%-%-data%-binary%s+@'([^']+)'")
 			if bf then cap_body = read_all(bf) or "" end
+			local kf = s:match("%-K%s+'([^']+)'")
+			cap_auth = kf and (read_all(kf) or "") or ""
 		end
 		return 0
 	end
-	local cl_ok, cl_msg, cl_fail, cl_err, cmd1, body1
+	local cl_ok, cl_msg, cl_fail, cl_err, cmd1, body1, auth1
 	with_exec(put_capture, function()
 		cl_ok, cl_msg = proxym.select_node({ engine = "openclash", clash_api = "http://127.0.0.1:9090", secret = "tok123" }, "My Group/1", "HK-01")
-		cmd1, body1 = cap_cmd, cap_body
+		cmd1, body1, auth1 = cap_cmd, cap_body, cap_auth
 		mcode, mresp = "400", '{"message":"Selector update error"}'
 		cl_fail, cl_err = proxym.select_node({ engine = "singbox", clash_api = "http://127.0.0.1:9090", secret = "" }, "Proxy", "MissingNode")
 	end)
 	local pb1 = jsonc.parse(body1)
-	check("proxy select_node sends Clash API PUT with encoded group & JSON body",
+	check("proxy select_node sends Clash API PUT with encoded group, -K auth cfg & JSON body",
 		cl_ok == true and cl_msg == "ok" and cmd1:find("-X PUT", 1, true) ~= nil
 		and cmd1:find("/proxies/My%20Group%2F1", 1, true) ~= nil
-		and cmd1:find("Authorization: Bearer tok123", 1, true) ~= nil
+		and cmd1:find("tok123", 1, true) == nil
+		and auth1:find("Authorization: Bearer tok123", 1, true) ~= nil
 		and type(pb1) == "table" and pb1.name == "HK-01")
 	check("proxy select_node surfaces Clash API 400 error message", cl_fail == false and cl_err == "Selector update error")
 
 	local hf_idx, hf_list = 0, { honk_nodes, honk_groups }
-	cap_cmd, cap_body = "", ""
+	cap_cmd, cap_body, cap_auth = "", "", ""
 	proxym.setup({
 		read_all = function(p)
 			if p:find("zora-proxy-code.", 1, true) then return "200" end
@@ -553,9 +556,46 @@ do
 	local phb = jsonc.parse(cap_body)
 	check("proxy select_node sends Honk native PUT /api/v1/groups/{id}/selection",
 		hk_ok == true and hk_msg == "ok" and cap_cmd:find("/api/v1/groups/g-polaris/selection", 1, true) ~= nil
+		and cap_cmd:find("hsec", 1, true) == nil
+		and cap_auth:find("Authorization: Bearer hsec", 1, true) ~= nil
 		and type(phb) == "table" and phb.member_id == "n-sg" and phb.network == "both")
 	check("proxy fetch_group_now resolves Honk group_now recursively",
 		type(gnow) == "table" and gnow["Polaris"] == "acck_tyo" and gnow["Google"] == "acck_tyo" and gnow["auto"] == "🇸🇬 新加坡01")
+
+	-- 5d. Multi-engine Auto-Direct parity: proxy/modules exports, H.valid_provider_path & zora-autodirect static guards
+	check("proxy.lua & modules.lua expose multi-engine Auto-Direct helpers and autodirectstatus",
+		type(proxym.singbox_config_candidates) == "function"
+		and type(proxym.fetch_group_names) == "function"
+		and type(proxym.fetch_clash_rule_providers) == "function"
+		and type(proxym.fetch_clash_version) == "function"
+		and type(modm.autodirectstatus) == "function")
+
+	local mod_src = read_all("./root/usr/lib/lua/zora/modules.lua") or read_all("/usr/lib/lua/zora/modules.lua") or ""
+	check("modules.lua defines H.valid_provider_path scoped to /etc/zora/providers",
+		mod_src:find("function H.valid_provider_path(", 1, true) ~= nil
+		and mod_src:find('H.PROVIDERS_ROOT or "/etc/zora/providers"', 1, true) ~= nil)
+
+	with_tmpdir(function(adp_dir)
+		modm.setup(make_mock_deps(adp_dir))
+		local bad1 = modm.autodirectact("set_config", jsonc.stringify({ provider_path = "/etc/passwd" }))
+		local bad2 = modm.autodirectact("set_config", jsonc.stringify({ provider_path = "/etc/zora/providers/../passwd" }))
+		local bad3 = modm.autodirectact("set_config", jsonc.stringify({ provider_path = "/etc/zora/providers/bad path.yaml" }))
+		local good1 = modm.autodirectact("set_config", jsonc.stringify({ provider_path = "/etc/zora/providers/test-autodirect.yaml" }))
+		check("H.valid_provider_path rejects out-of-root/traversal/unsafe paths and accepts /etc/zora/providers/*",
+			bad1.success == false and bad2.success == false and bad3.success == false
+			and good1.success == true and good1.config and good1.config.provider_path == "/etc/zora/providers/test-autodirect.yaml")
+	end)
+
+	local ad_src = read_all("./root/usr/sbin/zora-autodirect") or read_all("/usr/sbin/zora-autodirect") or ""
+	check("zora-autodirect passes auth via curl -K - (no argv secret), enforces valid_provider_path/PROVIDERS_ROOT and strict behavior/format checks",
+		ad_src ~= ""
+		and ad_src:find('-H "Authorization: Bearer', 1, true) == nil
+		and ad_src:find("-H 'Authorization: Bearer", 1, true) == nil
+		and ad_src:find("curl -K -", 1, true) ~= nil
+		and ad_src:find("valid_provider_path()", 1, true) ~= nil
+		and ad_src:find("PROVIDERS_ROOT=/etc/zora/providers", 1, true) ~= nil
+		and ad_src:find("normalize_mihomo_behavior", 1, true) ~= nil
+		and ad_src:find("normalize_mihomo_format", 1, true) ~= nil)
 end
 
 -- ---------- 6. zora.modules ----------

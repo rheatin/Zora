@@ -501,16 +501,83 @@ function H.find_yaml_provider_path(p_info, prov_name)
 	return ""
 end
 
+function H.json_quote_str(s)
+	local ok_j, enc = pcall(jsonc.stringify, tostring(s or ""))
+	if ok_j and type(enc) == "string" and enc:sub(1, 1) == '"' and enc:sub(-1) == '"' then
+		return enc
+	end
+	local esc = tostring(s or ""):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\b", "\\b"):gsub("\f", "\\f"):gsub("\n", "\\n"):gsub("\r", "\\r"):gsub("\t", "\\t"):gsub("[%c]", function(c)
+		return string.format("\\u%04x", string.byte(c))
+	end)
+	return '"' .. esc .. '"'
+end
+
+function H.write_curl_auth_cfg(secret)
+	if type(secret) ~= "string" or secret == "" then return "", nil end
+	H.curl_cfg_seq = (H.curl_cfg_seq or 0) + 1
+	local pid = tostring((nixio and nixio.getpid) and nixio.getpid() or 0)
+	local cfg_path = "/tmp/zora-mod-auth." .. pid .. "." .. tostring(H.curl_cfg_seq) .. ".cfg"
+	local esc = secret:gsub("[\r\n%z]", ""):gsub("\\", "\\\\"):gsub('"', '\\"')
+	local line = 'header = "Authorization: Bearer ' .. esc .. '"\n'
+	os.remove(cfg_path)
+	local ok_o, fd = pcall(function() return nixio and nixio.open and nixio.open(cfg_path, "w", 384) end)
+	if ok_o and fd then
+		local ok_w = pcall(function()
+			if fd.writeall then fd:writeall(line) else fd:write(line) end
+			fd:close()
+		end)
+		if ok_w then return "-K " .. shq(cfg_path) .. " ", cfg_path end
+		pcall(function() fd:close() end)
+		os.remove(cfg_path)
+	end
+	local f0 = io.open(cfg_path, "wb")
+	if not f0 then return "", nil end
+	f0:close()
+	local ok_c, ch_r = pcall(fs.chmod, cfg_path, "600")
+	if not ok_c or not ch_r then os.execute("chmod 600 " .. shq(cfg_path) .. " >/dev/null 2>&1") end
+	local f = io.open(cfg_path, "wb")
+	if not f then os.remove(cfg_path); return "", nil end
+	f:write(line); f:close()
+	return "-K " .. shq(cfg_path) .. " ", cfg_path
+end
+
+function H.normalize_mihomo_behavior(beh)
+	local b = trim(tostring(beh or "")):lower()
+	if b == "domain" or b == "classical" then return b end
+	return nil, b
+end
+
+function H.normalize_mihomo_format(fmt, path)
+	local p_low = trim(tostring(path or "")):lower()
+	if p_low:match("%.mrs$") then
+		local rf = trim(tostring(fmt or "")):lower()
+		return nil, (rf ~= "" and rf or ".mrs")
+	end
+	local f = trim(tostring(fmt or "")):lower()
+	if f == "yaml" or f == "yml" or f == "yamlrule" then return "yaml" end
+	if f == "text" or f == "textrule" then return "text" end
+	if f == "" then
+		if p_low:match("%.yaml$") or p_low:match("%.yml$") then return "yaml" end
+		if p_low:match("%.txt$") or p_low:match("%.list$") then return "text" end
+		return nil, "unknown"
+	end
+	return nil, f
+end
+
 function H.find_singbox_rule_set(p_info, want_name)
 	local pm = get_proxy()
 	local cands, seen = {}, {}
 	local function add(p)
-		if type(p) == "string" and p ~= "" and not p:find("wg-home", 1, true) and not seen[p] then
+		if type(p) == "string" and p ~= "" and not p:lower():find("wg-home", 1, true) and not seen[p] then
 			seen[p] = true; cands[#cands + 1] = p
 		end
 	end
 	if type(p_info) == "table" and type(p_info.config_path) == "string" then add(p_info.config_path) end
-	if pm and type(pm.find_singbox_config) == "function" then add(pm.find_singbox_config()) end
+	if pm and type(pm.singbox_config_candidates) == "function" then
+		for _, cp in ipairs(pm.singbox_config_candidates() or {}) do add(cp) end
+	elseif pm and type(pm.find_singbox_config) == "function" then
+		add(pm.find_singbox_config())
+	end
 	add("/etc/sing-box/config.json")
 	add("/var/run/homeproxy/sing-box-c.json")
 	add("/var/run/sing-box/config.json")
@@ -560,7 +627,9 @@ function H.probe_autodirect_adapter(p_info)
 
 	local has_ad_script = (fs.access("/usr/sbin/zora-autodirect") ~= nil)
 	local has_jq = H.has_jq()
-	local ad_cfg = H.norm_autodirect_cfg(H.cached_json(sdir() .. "/autodirect.json", empty_tbl))
+	local ad_raw = H.cached_json(sdir() .. "/autodirect.json", empty_tbl)
+	local ad_cfg = H.norm_autodirect_cfg(ad_raw)
+	local raw_cfg_path = (type(ad_raw) == "table" and type(ad_raw.provider_path) == "string") and trim(ad_raw.provider_path) or ""
 	local res = {
 		engine = eng,
 		engine_label = lbl,
@@ -612,16 +681,26 @@ function H.probe_autodirect_adapter(p_info)
 		if matched_name and matched_prov then
 			res.mounted = true
 			res.provider_name = matched_name
-			local fmt = trim(tostring(matched_prov.format or "")):lower()
-			res.provider_format = (fmt ~= "") and fmt or "yaml"
-			local rpath = (type(ad_cfg.provider_path) == "string" and ad_cfg.provider_path ~= "") and ad_cfg.provider_path
-				or trim(tostring(matched_prov.path or ""))
+			local rpath = (raw_cfg_path ~= "") and raw_cfg_path or trim(tostring(matched_prov.path or ""))
 			if rpath == "" then rpath = H.find_yaml_provider_path(p_info, matched_name) end
 			if rpath == "" then rpath = "/etc/zora/providers/autodirect.yaml" end
 			res.provider_path = rpath
-			res.writable = (has_ad_script and has_jq) and true or false
-			if not has_ad_script then res.reason = "未安装 /usr/sbin/zora-autodirect"
-			elseif not has_jq then res.reason = "未安装 jq，AutoDirect 无法自动写入规则" end
+			local beh_ok, beh_raw = H.normalize_mihomo_behavior(matched_prov.behavior)
+			local fmt_ok, fmt_raw = H.normalize_mihomo_format(matched_prov.format, rpath)
+			res.provider_format = fmt_ok or fmt_raw or ""
+			if not beh_ok or not fmt_ok then
+				local db = beh_ok or ((beh_raw and beh_raw ~= "") and beh_raw or "unknown")
+				local df = fmt_ok or ((fmt_raw and fmt_raw ~= "") and fmt_raw or "unknown")
+				res.writable = false
+				res.reason = "Unsupported Mihomo rule-provider behavior/format (behavior=" .. db .. ", format=" .. df .. "); only behavior=domain|classical and format=yaml|text are supported"
+			elseif not H.valid_provider_path(rpath) then
+				res.writable = false
+				res.reason = "Provider path '" .. rpath .. "' is invalid or outside /etc/zora/providers/ (or is a symlink); move the provider file under /etc/zora/providers/"
+			else
+				res.writable = (has_ad_script and has_jq) and true or false
+				if not has_ad_script then res.reason = "未安装 /usr/sbin/zora-autodirect"
+				elseif not has_jq then res.reason = "未安装 jq，AutoDirect 无法自动写入规则" end
+			end
 		else
 			res.mounted = false
 			res.writable = false
@@ -629,7 +708,7 @@ function H.probe_autodirect_adapter(p_info)
 			res.provider_path = def_path
 			res.provider_format = "yaml"
 			res.mount_hint = table.concat({
-				"# Mihomo v1.19+: set SAFE_PATHS=/etc/zora/providers (or place file under Mihomo home dir)",
+				"# Mihomo v1.19+: set SAFE_PATHS=/etc/zora/providers",
 				"rule-providers:",
 				"  " .. want_name .. ":",
 				"    type: file",
@@ -661,20 +740,22 @@ function H.probe_autodirect_adapter(p_info)
 		res.singbox_version = sv
 		local ver_ok = H.parse_semver_ge_1_10(sv)
 		local rs = H.find_singbox_rule_set(p_info, want_name)
+		local q_name = H.json_quote_str(want_name)
+		local q_path = H.json_quote_str(def_path)
 		local hint = table.concat({
 			"{",
 			'  "route": {',
 			'    "rule_set": [',
 			"      {",
 			'        "type": "local",',
-			'        "tag": "' .. want_name .. '",',
+			'        "tag": ' .. q_name .. ",",
 			'        "format": "source",',
-			'        "path": "' .. def_path .. '"',
+			'        "path": ' .. q_path,
 			"      }",
 			"    ],",
 			'    "rules": [',
 			"      {",
-			'        "rule_set": "' .. want_name .. '",',
+			'        "rule_set": ' .. q_name .. ",",
 			'        "outbound": "direct"',
 			"      }",
 			"    ]",
@@ -685,19 +766,21 @@ function H.probe_autodirect_adapter(p_info)
 			res.mounted = (rs ~= nil)
 			res.writable = false
 			res.provider_name = (rs and rs.tag ~= "" and rs.tag) or want_name
-			res.provider_path = (rs and rs.path ~= "" and rs.path) or def_path
+			res.provider_path = (raw_cfg_path ~= "") and raw_cfg_path or ((rs and rs.path ~= "" and rs.path) or def_path)
 			res.provider_format = (rs and rs.format ~= "" and rs.format) or "source"
 			res.mount_hint = rs and "" or hint
-			res.reason = "sing-box 版本 " .. sv .. " 低于 1.10，不支持本地 rule_set 自动热重载（fsnotify），当前仅提供兜底观测"
+			res.reason = "sing-box " .. sv .. " < 1.10 does not support fsnotify auto-reload for local rule_set; upgrade to >= 1.10"
 		elseif rs then
 			res.mounted = true
 			res.provider_name = (rs.tag ~= "" and rs.tag) or want_name
-			res.provider_path = (type(ad_cfg.provider_path) == "string" and ad_cfg.provider_path ~= "") and ad_cfg.provider_path
-				or ((rs.path ~= "" and rs.path) or def_path)
+			res.provider_path = (raw_cfg_path ~= "") and raw_cfg_path or ((rs.path ~= "" and rs.path) or def_path)
 			res.provider_format = (rs.format ~= "" and rs.format) or (res.provider_path:match("%.srs$") and "binary" or "source")
-			if sv == "" then
+			if sv == "" or not ver_ok then
 				res.writable = false
-				res.reason = "无法确认 sing-box 版本（需要 >= 1.10 以支持本地 rule_set 自动热重载）"
+				res.reason = "Unable to determine sing-box version; sing-box >= 1.10 is required for fsnotify auto-reload of local rule_set"
+			elseif not H.valid_provider_path(res.provider_path) then
+				res.writable = false
+				res.reason = "Provider path '" .. res.provider_path .. "' is invalid or outside /etc/zora/providers/ (or is a symlink); move the rule_set file under /etc/zora/providers/"
 			elseif res.provider_format == "binary" and not H.any_file({ "/usr/bin/sing-box", "/usr/sbin/sing-box", "/usr/local/bin/sing-box" }) then
 				res.writable = false
 				res.reason = "未找到 sing-box 可执行文件，无法编译 .srs 二进制规则集"
@@ -1238,14 +1321,53 @@ function H.norm_autodirect_exclude(v)
 	return out
 end
 function H.valid_provider_name(v)
-	return type(v) == "string" and v ~= "" and #v <= 64 and v:match("^[%w%.%-%_]+$") ~= nil
+	return type(v) == "string" and #v >= 1 and #v <= 64 and v:match("^[A-Za-z0-9%.%_%-]+$") ~= nil
 end
 function H.valid_provider_path(v)
-	return type(v) == "string" and v ~= "" and #v <= 256 and v:sub(1, 1) == "/"
-		and not v:find("..", 1, true) and not v:find("[%s%c\"';{}]")
+	if type(v) ~= "string" or v == "" or #v > 256 then return false end
+	local root = H.PROVIDERS_ROOT or "/etc/zora/providers"
+	local prefix = root .. "/"
+	if v:sub(1, #prefix) ~= prefix then return false end
+	local rel = v:sub(#prefix + 1)
+	if rel == "" or rel:sub(-1) == "/" then return false end
+	if v:find("..", 1, true) then return false end
+	if v:find("[%s%c\"'\\;|$`{}]") or v:find("%z") then return false end
+	if fs and type(fs.lstat) == "function" then
+		local rst = fs.lstat(root)
+		if type(rst) == "table" then
+			if rst.type == "lnk" or rst.type ~= "dir" then return false end
+			if type(fs.realpath) == "function" then
+				local rreal = fs.realpath(root)
+				if not rreal or rreal ~= root then return false end
+			end
+		end
+		local cur = v:match("^(.+)/[^/]+$")
+		local nearest = nil
+		while cur and cur ~= root and #cur > #root do
+			local cst = fs.lstat(cur)
+			if type(cst) == "table" then
+				if cst.type == "lnk" or cst.type ~= "dir" then return false end
+				if not nearest then nearest = cur end
+			end
+			cur = cur:match("^(.+)/[^/]+$")
+		end
+		if not nearest and type(rst) == "table" then nearest = root end
+		local tst = fs.lstat(v)
+		if type(tst) == "table" then
+			if tst.type == "lnk" or tst.type ~= "reg" then return false end
+			if type(fs.realpath) == "function" then
+				local treal = fs.realpath(v)
+				if not treal or treal:sub(1, #prefix) ~= prefix then return false end
+			end
+		elseif nearest and type(fs.realpath) == "function" then
+			local preal = fs.realpath(nearest)
+			if not preal or (preal ~= root and preal:sub(1, #prefix) ~= prefix) then return false end
+		end
+	end
+	return true
 end
 function H.valid_probe_domain(t)
-	return H.valid_domain_token(t) and t:find(".", 1, true) ~= nil and t:match("^%d+%.%d+%.%d+%.%d+$") == nil
+	return H.valid_domain_token(t) and t:find(".", 1, true) ~= nil and t:match("^[%d%.]+$") == nil
 end
 function H.norm_autodirect_cfg(raw)
 	if type(raw) ~= "table" then raw = {} end
@@ -1325,8 +1447,9 @@ function H.honk_group_names(caps)
 		end
 	end
 	if raw == nil then
-		local hdr = sec ~= "" and ("-H " .. shq("Authorization: Bearer " .. sec) .. " ") or ""
-		raw = H.exec("curl -s --max-time 2 " .. hdr .. shq(api .. "/api/v1/groups") .. " 2>/dev/null") or ""
+		local auth_arg, auth_cfg = H.write_curl_auth_cfg(sec)
+		raw = H.exec("curl -s --max-time 2 " .. auth_arg .. shq(api .. "/api/v1/groups") .. " 2>/dev/null") or ""
+		if auth_cfg then os.remove(auth_cfg) end
 	end
 	local doc = nil
 	if raw ~= "" then
@@ -1598,6 +1721,51 @@ function M.autodirectact(action, target, group)
 		return ok({ action = "ignore", target = target })
 	end
 
+	if action == "route_to" then
+		target = trim(target or ""):lower()
+		if not H.valid_probe_domain(target) then return err("invalid domain target") end
+		local grp = trim(tostring(group or ""))
+		if grp == "" or #grp > 128 or grp:find("[%c]") or grp:find("%z") then return err("invalid group") end
+		local p_info = get_proxy().detect(false)
+		local eng = (type(p_info) == "table" and type(p_info.engine) == "string" and p_info.engine ~= "") and p_info.engine or "none"
+		local lbl = (type(p_info) == "table" and type(p_info.label) == "string" and p_info.label ~= "") and p_info.label or eng
+		local ad_cfg = H.norm_autodirect_cfg(H.cached_json(sd .. "/autodirect.json", empty_tbl))
+		local tgrp = ad_cfg.target_group or "AutoDirect"
+		if grp == tgrp or (eng ~= "honk" and eng ~= "none" and grp:lower() == "direct") then
+			local adapter = H.probe_autodirect_adapter(p_info)
+			if not adapter.writable then
+				return err((adapter.reason and adapter.reason ~= "") and adapter.reason or "AutoDirect 不可用")
+			end
+			local parsed, aerr = H.run_autodirect_json("add", target)
+			if not parsed then return err(aerr) end
+			if jsonm and jsonm.invalidate_cache then jsonm.invalidate_cache(sd .. "/autodirect_state.json") end
+			local dequeued = H.cleanup_autodirect_candidate(sd, target)
+			local mpath = sd .. "/manual_routes.json"
+			if fs.access(mpath) ~= nil then
+				local mlk = jsonm.lock(mpath, 3)
+				if mlk then
+					local mr = load_json_map(mpath, empty_tbl)
+					if mr[target] ~= nil then mr[target] = nil; save_json_map(mpath, mr); chmod_644(mpath) end
+					jsonm.unlock(mlk)
+				end
+			end
+			return ok({
+				action = "route_to",
+				group = grp,
+				target = (type(parsed.target) == "string" and parsed.target ~= "") and parsed.target or target,
+				rule = tostring(parsed.rule or ""),
+				already_member = parsed.already_member == true,
+				dequeued = dequeued,
+			})
+		end
+		if eng ~= "honk" and eng ~= "none" then
+			return err(lbl .. " 暂仅支持分流至直连（AutoDirect / DIRECT），不支持自定义规则组 '" .. grp .. "'")
+		end
+		if not grp:match("^[A-Za-z0-9_%-]+$") then return err("invalid group") end
+		if eng == "none" then return err("未检测到代理内核") end
+		return err("当前 Lua 回退后端暂不支持 Honk 自定义规则组 '" .. grp .. "' 的手动分流，请使用 zorad 或分流至 " .. tgrp)
+	end
+
 	local p_info = get_proxy().detect(false)
 	local adapter = H.probe_autodirect_adapter(p_info)
 	if not adapter.writable then
@@ -1641,39 +1809,6 @@ function M.autodirectact(action, target, group)
 			already_member = parsed.already_member == true,
 			dequeued = dequeued,
 		})
-	end
-	if action == "route_to" then
-		target = trim(target or ""):lower()
-		if not H.valid_probe_domain(target) then return err("invalid domain target") end
-		local grp = trim(tostring(group or ""))
-		if grp ~= "" and (#grp > 128 or grp:find("[\r\n%z]")) then return err("invalid group") end
-		local ad_cfg = H.norm_autodirect_cfg(H.cached_json(sd .. "/autodirect.json", empty_tbl))
-		local tgrp = ad_cfg.target_group or "AutoDirect"
-		local glow = grp:lower()
-		if grp == "" or grp == tgrp or glow == "direct" or glow == "autodirect" then
-			local parsed, aerr = H.run_autodirect_json("add", target)
-			if not parsed then return err(aerr) end
-			if jsonm and jsonm.invalidate_cache then jsonm.invalidate_cache(sd .. "/autodirect_state.json") end
-			local dequeued = H.cleanup_autodirect_candidate(sd, target)
-			local mpath = sd .. "/manual_routes.json"
-			if fs.access(mpath) ~= nil then
-				local mlk = jsonm.lock(mpath, 3)
-				if mlk then
-					local mr = load_json_map(mpath, empty_tbl)
-					if mr[target] ~= nil then mr[target] = nil; save_json_map(mpath, mr); chmod_644(mpath) end
-					jsonm.unlock(mlk)
-				end
-			end
-			return ok({
-				action = "route_to",
-				group = (grp ~= "") and grp or tgrp,
-				target = (type(parsed.target) == "string" and parsed.target ~= "") and parsed.target or target,
-				rule = tostring(parsed.rule or ""),
-				already_member = parsed.already_member == true,
-				dequeued = dequeued,
-			})
-		end
-		return err("当前内核（" .. tostring(adapter.engine_label or adapter.engine) .. "）的零重启模式仅支持直连分流（" .. tgrp .. " / DIRECT）")
 	end
 	if action == "run" then
 		if H.is_autodirect_running() then return err("AutoDirect 正在运行中，请稍候") end
