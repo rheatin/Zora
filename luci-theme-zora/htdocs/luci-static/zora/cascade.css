@@ -1794,6 +1794,7 @@ html[data-zora-mode="dark"] #view div[style]:not([id^="zora-"]):not([class*="zor
 .zora-tooltip { position: fixed; z-index: 950; display: flex; flex-direction: column; gap: 2px; max-width: min(300px, calc(100vw - 24px)); padding: 7px 11px; border-radius: 12px; font-size: var(--fs-xs); font-weight: 500; line-height: 1.45; text-align: left; white-space: pre-line; word-break: break-word; color: var(--ink-primary); background: rgba(255, 255, 255, 0.97); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid var(--hairline-strong); box-shadow: inset 0 1px 0 var(--rim-top), var(--overlay-shadow); pointer-events: none; opacity: 0; transform: translate(-50%, calc(-100% + 5px)) scale(0.96); transition: opacity 140ms var(--ease-apple), transform 160ms var(--ease-apple); }
 .zora-tooltip.is-below { transform: translate(-50%, -5px) scale(0.96); }
 .zora-tooltip.is-instant { transition-duration: 30ms; }
+.zora-tooltip.is-locked { transition: none !important; }
 .zora-tooltip.is-visible { opacity: 1; transform: translate(-50%, -100%) scale(1); }
 .zora-tooltip.is-below.is-visible { opacity: 1; transform: translate(-50%, 0) scale(1); }
 .zora-tip-main { line-height: 1.45; white-space: pre-line; }
@@ -2239,7 +2240,8 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 .zora-wp-site-name { font-size: 11px; font-weight: 500; line-height: 1.15; color: var(--ink-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .zora-wp-sites.is-drawer .zora-wp-site-name { font-size: var(--fs-xs); }
 .zora-wp-ticks { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 2px; width: 100%; height: 5px; }
-.zora-wp-tick { display: block; width: 100%; height: 5px; border-radius: 1.5px; background: rgba(128, 128, 128, 0.14); transition: transform 120ms var(--ease-out), opacity 120ms var(--ease-out); }
+.zora-wp-tick { position: relative; display: block; width: 100%; height: 5px; border-radius: 1.5px; background: rgba(128, 128, 128, 0.14); transition: transform 120ms var(--ease-out), opacity 120ms var(--ease-out); }
+.zora-wp-tick:not(.is-empty)::before { content: ""; position: absolute; inset: -4px -1.5px; }
 .zora-wp-tick.is-empty { background: rgba(128, 128, 128, 0.14); pointer-events: none; }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-wp-tick.is-empty { background: rgba(255, 255, 255, 0.08); }
 .zora-wp-tick.is-ok { background: var(--ok); }

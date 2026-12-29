@@ -1088,7 +1088,11 @@ return baseclass.extend({
 				var h = hist[i];
 				var tCls = wpTickGradeCls(h.ok, h.ms);
 				var tVal = (h.ok && h.ms != null) ? (Math.round(h.ms) + 'ms') : (en ? 'Timeout' : '超时');
-				slots.push('<span class="zora-wp-tick ' + tCls + '" data-tip="' + esc(fmtClockHMS(h.ts) + ' · ' + tVal) + '"></span>');
+				var tGrade = (!h.ok || h.ms == null || !isFinite(Number(h.ms))) ? (en ? 'Unreachable' : '不可达')
+					: (tCls === 'is-ok' ? (en ? 'Good' : '良好') : (tCls === 'is-warn' ? (en ? 'Fair' : '一般') : (en ? 'High' : '偏高')));
+				var tMain = name + ' · ' + fmtClockHMS(h.ts);
+				var tSub = tVal + ' · ' + tGrade + (en ? ' · Click to re-probe' : ' · 点击单独重测');
+				slots.push('<span class="zora-wp-tick ' + tCls + '" data-tip="' + esc(tMain) + '" data-tip-sub="' + esc(tSub) + '" data-tip-anchor=".zora-wp-site"></span>');
 			} else if (i === 0 && !hist.length && (st.state === 'idle' || st.state === 'probing')) {
 				slots.push('<span class="zora-wp-tick is-pending" aria-hidden="true"></span>');
 			} else {

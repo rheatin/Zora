@@ -1213,8 +1213,8 @@ return baseclass.extend({
 		};
 		stopAlive = function() { if (self._tipAliveTimer) { clearInterval(self._tipAliveTimer); self._tipAliveTimer = 0; } };
 		hideTip = function() {
-			clearTimeout(self.tipTimer); stopAlive(); self._tipTarget = null; self._tipShownKey = '';
-			tipEl.classList.remove('is-visible', 'is-below');
+			clearTimeout(self.tipTimer); stopAlive(); self._tipTarget = null; self._tipAnchorEl = null; self._tipShownKey = '';
+			tipEl.classList.remove('is-visible', 'is-below', 'is-locked');
 		};
 		showFor = function(btn) {
 			if (!btn || !btn.isConnected) { hideTip(); return; }
@@ -1235,14 +1235,19 @@ return baseclass.extend({
 			} else {
 				tipEl.textContent = text;
 			}
-			var r = btn.getBoundingClientRect();
+			var anchorSel = btn.getAttribute && btn.getAttribute('data-tip-anchor');
+			var anchorEl = (anchorSel && btn.closest) ? (btn.closest(anchorSel) || btn) : btn;
+			var sameAnchor = !!(self._tipAnchorEl && self._tipAnchorEl === anchorEl && tipEl.classList.contains('is-visible'));
+			var r = anchorEl.getBoundingClientRect();
 			var tipW = tipEl.offsetWidth || 120, tipH = tipEl.offsetHeight || 32;
 			var below = (r.top - tipH - 12) < 10;
+			tipEl.classList.toggle('is-locked', sameAnchor);
 			tipEl.classList.toggle('is-below', below);
 			tipEl.style.left = Math.round(Math.min(window.innerWidth - tipW / 2 - 12, Math.max(tipW / 2 + 12, r.left + r.width / 2))) + 'px';
 			tipEl.style.top = Math.round(below ? Math.min(window.innerHeight - tipH - 10, r.bottom + 10) : Math.max(12, r.top - 10)) + 'px';
-			tipEl.classList.toggle('is-instant', self.tipIsWarm);
+			tipEl.classList.toggle('is-instant', self.tipIsWarm && !sameAnchor);
 			tipEl.classList.add('is-visible');
+			self._tipAnchorEl = anchorEl;
 			self.tipIsWarm = true; clearTimeout(self.tipWarmTimer);
 			stopAlive();
 			self._tipAliveTimer = setInterval(function() {
