@@ -1,6 +1,6 @@
 # Zora Static Live Demo（Cloudflare Workers）
 
-在线访问：[**https://zora-demo.smoong10.workers.dev/**](https://zora-demo.smoong10.workers.dev/)
+在线访问：[**https://zora-demo.rheatin.workers.dev/**](https://zora-demo.rheatin.workers.dev/)
 
 基于**零改动**的 `luci-theme-zora` 原版前端资源，通过轻量级 LuCI 运行时垫片（`luci-shim.js`）与全脱敏模拟数据（`mock-data.js`），零成本部署在 Cloudflare Workers Static Assets 作为在线交互演示站。
 
@@ -24,7 +24,7 @@ python3 -m http.server 8787 --directory demo/dist
 | Build command | `sh demo/build.sh` |
 | Deploy command | `npx wrangler deploy --assets=demo/dist --name=zora-demo --compatibility-date=2026-12-01` |
 
-无需安装额外 npm 依赖。每次发布合入或推送至 `main` 分支后，Cloudflare Workers Builds 会自动运行 `sh demo/build.sh` 并更新 [zora-demo.smoong10.workers.dev](https://zora-demo.smoong10.workers.dev/)，始终与 `luci-theme-zora` 真实界面保持同步。
+无需安装额外 npm 依赖。每次发布合入或推送至 `main` 分支后，Cloudflare Workers Builds 会自动运行 `sh demo/build.sh` 并更新 [zora-demo.rheatin.workers.dev](https://zora-demo.rheatin.workers.dev/)，始终与 `luci-theme-zora` 真实界面保持同步。
 
 ## 文件说明
 
