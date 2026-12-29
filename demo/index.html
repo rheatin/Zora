@@ -24,6 +24,36 @@
 					r.setAttribute('data-zora-lang-pref', lp);
 					r.setAttribute('data-zora-lang', lang);
 					r.lang = lang === 'en' ? 'en' : 'zh-CN';
+					if (!localStorage.getItem('zora_demo_v2_qos')) {
+						var existingBento = null;
+						try { existingBento = JSON.parse(localStorage.getItem('zora_bento_v5') || 'null'); } catch (_e2) {}
+						if (Array.isArray(existingBento) && existingBento.length) {
+							var hasQos = false;
+							for (var bi = 0; bi < existingBento.length; bi++) {
+								if (existingBento[bi] && existingBento[bi].id === 'qos') { existingBento[bi].visible = true; existingBento[bi].w = 12; hasQos = true; }
+							}
+							if (!hasQos) existingBento.push({ id: 'qos', w: 12, h: 2, visible: true });
+							localStorage.setItem('zora_bento_v5', JSON.stringify(existingBento));
+						} else {
+							localStorage.setItem('zora_bento_v5', JSON.stringify([
+								{ id: 'clients', w: 8, h: 2, visible: true },
+								{ id: 'orb', w: 4, h: 2, visible: true },
+								{ id: 'live_chart', w: 6, h: 2, visible: true },
+								{ id: 'proxy_map', w: 6, h: 2, visible: true },
+								{ id: 'device_timeline', w: 6, h: 2, visible: true },
+								{ id: 'trend', w: 6, h: 2, visible: true },
+								{ id: 'wan_pulse', w: 6, h: 2, visible: true },
+								{ id: 'apps', w: 6, h: 2, visible: true },
+								{ id: 'live_flows', w: 6, h: 2, visible: true },
+								{ id: 'autodirect', w: 6, h: 2, visible: true },
+								{ id: 'events', w: 4, h: 2, visible: true },
+								{ id: 'dns_radar', w: 4, h: 2, visible: true },
+								{ id: 'groups_curfew', w: 4, h: 2, visible: true },
+								{ id: 'qos', w: 12, h: 2, visible: true }
+							]));
+						}
+						localStorage.setItem('zora_demo_v2_qos', '1');
+					}
 				} catch (_e) {}
 			})();
 		</script>
@@ -79,7 +109,7 @@
 					<span class="zora-footer-sep" aria-hidden="true">·</span>
 					<a href="https://github.com/rheatin/zora/blob/main/docs/api.md" target="_blank" rel="noreferrer">Core API</a>
 					<span class="zora-footer-sep" aria-hidden="true">·</span>
-					<span>Cloudflare Pages</span>
+					<span>Cloudflare Workers</span>
 				</span>
 				<ul class="breadcrumb pull-right" id="modemenu" style="display:none"></ul>
 			</footer>

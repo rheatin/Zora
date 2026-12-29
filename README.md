@@ -10,6 +10,7 @@
 </p>
 
 <p>
+  <a href="https://zora-demo.smoong10.workers.dev/"><img src="https://img.shields.io/badge/Live%20Demo-Cloudflare-F38020?style=flat-square" alt="Live Demo" /></a>
   <a href="https://github.com/rheatin/Zora/releases/latest"><img src="https://img.shields.io/github/v/release/rheatin/Zora?style=flat-square&color=2563EB" alt="Latest Release" /></a>
   <a href="https://github.com/rheatin/Zora/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/rheatin/Zora/build.yml?style=flat-square&label=Build%20%26%20Release" alt="Build and Release CI" /></a>
   <a href="https://github.com/rheatin/Zora/actions/workflows/v4-build.yml"><img src="https://img.shields.io/github/actions/workflow/status/rheatin/Zora/v4-build.yml?style=flat-square&label=v4%20Rust%2FeBPF" alt="v4 Rust/eBPF CI" /></a>
@@ -28,7 +29,7 @@
   <a href="#benchmark">实机基准 · Benchmarks</a> ·
   <a href="#cli">诊断与测试 · CLI &amp; Tests</a> ·
   <a href="docs/api.md">API (165 RPCs)</a> ·
-  <a href="demo/README.md">演示 · Demo</a>
+  <a href="https://zora-demo.smoong10.workers.dev/">在线演示 · Live Demo</a>
 </p>
 
 <br />
@@ -485,10 +486,12 @@ lua5.1 test/run_tests.lua
 PBT_RUNS=80 lua5.1 test/pbt_lua.lua
 ```
 
-### 本地交互式演示 · Local Interactive Demo
+### 在线与本地交互式演示 · Live &amp; Local Interactive Demo
 
-零路由器即可在浏览器体验完整 Liquid Glass UI（亦支持部署至 Cloudflare Pages，详见 [`demo/README.md`](demo/README.md)）：
-Preview the full Liquid Glass UI locally without a router (also deployable to Cloudflare Pages; see [`demo/README.md`](demo/README.md)):
+- **在线演示 / Live Demo**：[**zora-demo.smoong10.workers.dev**](https://zora-demo.smoong10.workers.dev/)（部署于 Cloudflare Workers Static Assets，随 `main` 分支自动构建更新，数据 100% 脱敏且仅在浏览器内存生效）
+
+零路由器亦可在本地体验完整 Liquid Glass UI（详见 [`demo/README.md`](demo/README.md)）：
+Preview the full Liquid Glass UI locally without a router (see [`demo/README.md`](demo/README.md)):
 
 ```sh
 sh demo/build.sh
@@ -503,7 +506,7 @@ python3 -m http.server 8787 --directory demo/dist
 
 - [`docs/api.md`](docs/api.md) — **165 个 `zora.core` RPC 完整接口文档** / Full 165-RPC API reference (`ubus` + `:9530` External Panel API)
 - [`docs/v4-architecture.md`](docs/v4-architecture.md) — **Zora v4（Pure Rust + CO-RE eBPF）双传输架构与安全模型** / v4 Dual-transport architecture &amp; security model
-- [`demo/README.md`](demo/README.md) — **Cloudflare Pages 与本地静态演示构建说明** / Cloudflare Pages &amp; local demo guide
+- [`demo/README.md`](demo/README.md) — **Cloudflare 在线演示（[zora-demo.smoong10.workers.dev](https://zora-demo.smoong10.workers.dev/)）与本地构建说明** / Cloudflare live demo &amp; local build guide
 - [`GLOSSARY.md`](GLOSSARY.md) — **领域术语表** / Domain glossary &amp; terminology conventions
 - [`ADR-0001: Zero-React Hybrid LuCI Theme Shell`](docs/adr/0001-zero-react-hybrid-luci-theme-shell.md) — 零构建混合 LuCI 主题壳架构决策
 - [`ADR-0002: Two-Package Capability-Adaptive Architecture`](docs/adr/0002-two-package-capability-adaptive-architecture.md) — 双包能力自适应架构决策

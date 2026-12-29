@@ -1,6 +1,8 @@
-# Zora Static Live Demo（Cloudflare Pages）
+# Zora Static Live Demo（Cloudflare Workers）
 
-基于**零改动**的 `luci-theme-zora` 原版前端资源，通过轻量级 LuCI 运行时垫片（`luci-shim.js`）与全脱敏模拟数据（`mock-data.js`），可零成本部署到 Cloudflare Pages 作为在线交互演示站。
+在线访问：[**https://zora-demo.smoong10.workers.dev/**](https://zora-demo.smoong10.workers.dev/)
+
+基于**零改动**的 `luci-theme-zora` 原版前端资源，通过轻量级 LuCI 运行时垫片（`luci-shim.js`）与全脱敏模拟数据（`mock-data.js`），零成本部署在 Cloudflare Workers Static Assets 作为在线交互演示站。
 
 > 所有设备名、IP、MAC、域名、节点与审计日志均为纯虚构脱敏数据；任何写操作（改名、限速、封禁、切换主题/语言）仅在浏览器内存中生效，不会连接任何真实路由器。
 
@@ -12,17 +14,17 @@ python3 -m http.server 8787 --directory demo/dist
 # 打开 http://127.0.0.1:8787/
 ```
 
-## Cloudflare Pages 部署设置
+## Cloudflare Workers 部署设置
 
-在 Cloudflare Dashboard → **Workers & Pages → Create → Pages → Connect to Git** 选择本仓库后：
+在 Cloudflare Dashboard → **Workers & Pages → Create → Workers → Connect to Git** 选择 `rheatin/Zora` 后：
 
 | 配置项 | 填写值 |
 | --- | --- |
-| Framework preset | `None` |
+| Branch | `main` |
 | Build command | `sh demo/build.sh` |
-| Build output directory | `demo/dist` |
+| Deploy command | `npx wrangler deploy --assets=demo/dist --name=zora-demo --compatibility-date=2026-12-01` |
 
-无需安装 Node.js 或任何 npm 依赖。每次推送代码后 Cloudflare Pages 会自动重新发布，始终与 `luci-theme-zora` 真实界面保持同步。
+无需安装额外 npm 依赖。每次发布合入或推送至 `main` 分支后，Cloudflare Workers Builds 会自动运行 `sh demo/build.sh` 并更新 [zora-demo.smoong10.workers.dev](https://zora-demo.smoong10.workers.dev/)，始终与 `luci-theme-zora` 真实界面保持同步。
 
 ## 文件说明
 
