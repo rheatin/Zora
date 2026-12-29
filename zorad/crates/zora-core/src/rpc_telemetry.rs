@@ -3833,6 +3833,12 @@ mod tests {
         let r1d = disp.rpc_trafficseries(&json!({"span": "90d"}));
         assert_eq!(r1d["resolution"], "1d");
         assert_eq!(r1d["totals"]["dd"], 6234);
+
+        // rpc_trafficlive historical range also falls back to SQLite days when JSON is gone.
+        let tl = disp.build_trafficlive(&json!({"range": "7d"}));
+        let daily = tl["daily"].as_array().unwrap();
+        assert!(daily.iter().any(|d| d["day"] == today && d["dd"] == 1234));
+        assert!(daily.iter().any(|d| d["day"] == yday && d["dd"] == 5000));
     }
 
 }

@@ -122,6 +122,13 @@ CREATE TABLE IF NOT EXISTS presence_events (
     inferred INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_presence_events_ts ON presence_events(ts DESC);
+DELETE FROM presence_events
+ WHERE id NOT IN (
+   SELECT MIN(id) FROM presence_events
+   GROUP BY ts, kind, mac, ip, name, vendor, duration_s, inferred
+ );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_presence_events_uniq
+  ON presence_events(ts, kind, mac, ip, name, vendor, duration_s, inferred);
 "#;
 
 #[derive(Debug, Clone, Default)]
@@ -200,7 +207,14 @@ impl HistoryDb {
             return None;
         }
         let raw = path.to_string_lossy().replace('?', "%3F").replace('#', "%23");
-        let uri = format!("file:{raw}?immutable=1");
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let wal_uncheckpointed = fs::metadata(&wal).map(|m| m.len() > 0).unwrap_or(false);
+        let uri = if wal_uncheckpointed {
+            // Active/uncheckpointed WAL: read through SQLite's WAL index instead of immutable.
+            format!("file:{raw}?mode=ro")
+        } else {
+            format!("file:{raw}?immutable=1")
+        };
         let conn = Connection::open_with_flags(
             &uri,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
@@ -453,6 +467,95 @@ impl HistoryDb {
         Ok(before.saturating_sub(after))
     }
 
+    /// Remove an app name from all long-term app history tables transactionally.
+    pub(crate) fn delete_app(&mut self, name: &str) -> Result<(), String> {
+        if !self.writable || name.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("history.db delete_app begin failed: {e}"))?;
+        for table in ["app_hourly", "app_daily", "app_lasts", "app_low"] {
+            let sql = format!("DELETE FROM {table} WHERE app = ?1");
+            tx.execute(&sql, params![name])
+                .map_err(|e| format!("delete_app {table} failed: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("history.db delete_app commit failed: {e}"))?;
+        self.chmod_files();
+        Ok(())
+    }
+
+    /// Rename an app throughout long-term history, merging colliding rows additively
+    /// with v4 minute caps (hour <= 60, day <= 1440), MAX last_ts, and additive low bytes.
+    pub(crate) fn rename_app(&mut self, old: &str, new: &str) -> Result<(), String> {
+        if !self.writable || old.is_empty() || new.is_empty() || old == new {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("history.db rename_app begin failed: {e}"))?;
+        tx.execute(
+            "INSERT INTO app_hourly(day_key, hour, dev_key, app, b, u, d, dd, du, pd, pu, m)
+             SELECT day_key, hour, dev_key, ?2, b, u, d, dd, du, pd, pu, MIN(60, m)
+             FROM app_hourly WHERE app = ?1
+             ON CONFLICT(day_key, hour, dev_key, app) DO UPDATE SET
+               b=app_hourly.b + excluded.b,
+               u=app_hourly.u + excluded.u,
+               d=app_hourly.d + excluded.d,
+               dd=app_hourly.dd + excluded.dd,
+               du=app_hourly.du + excluded.du,
+               pd=app_hourly.pd + excluded.pd,
+               pu=app_hourly.pu + excluded.pu,
+               m=MIN(60, app_hourly.m + excluded.m)",
+            params![old, new],
+        )
+        .map_err(|e| format!("rename_app app_hourly failed: {e}"))?;
+        tx.execute(
+            "INSERT INTO app_daily(day_key, dev_key, app, b, u, d, dd, du, pd, pu, m)
+             SELECT day_key, dev_key, ?2, b, u, d, dd, du, pd, pu, MIN(1440, m)
+             FROM app_daily WHERE app = ?1
+             ON CONFLICT(day_key, dev_key, app) DO UPDATE SET
+               b=app_daily.b + excluded.b,
+               u=app_daily.u + excluded.u,
+               d=app_daily.d + excluded.d,
+               dd=app_daily.dd + excluded.dd,
+               du=app_daily.du + excluded.du,
+               pd=app_daily.pd + excluded.pd,
+               pu=app_daily.pu + excluded.pu,
+               m=MIN(1440, app_daily.m + excluded.m)",
+            params![old, new],
+        )
+        .map_err(|e| format!("rename_app app_daily failed: {e}"))?;
+        tx.execute(
+            "INSERT INTO app_lasts(day_key, dev_key, app, last_ts)
+             SELECT day_key, dev_key, ?2, last_ts FROM app_lasts WHERE app = ?1
+             ON CONFLICT(day_key, dev_key, app) DO UPDATE SET
+               last_ts=MAX(app_lasts.last_ts, excluded.last_ts)",
+            params![old, new],
+        )
+        .map_err(|e| format!("rename_app app_lasts failed: {e}"))?;
+        tx.execute(
+            "INSERT INTO app_low(day_key, app, bytes)
+             SELECT day_key, ?2, bytes FROM app_low WHERE app = ?1
+             ON CONFLICT(day_key, app) DO UPDATE SET
+               bytes=app_low.bytes + excluded.bytes",
+            params![old, new],
+        )
+        .map_err(|e| format!("rename_app app_low failed: {e}"))?;
+        for table in ["app_hourly", "app_daily", "app_lasts", "app_low"] {
+            let sql = format!("DELETE FROM {table} WHERE app = ?1");
+            tx.execute(&sql, params![old])
+                .map_err(|e| format!("rename_app delete {table} failed: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("history.db rename_app commit failed: {e}"))?;
+        self.chmod_files();
+        Ok(())
+    }
+
     pub(crate) fn load_traffic_mins(&self) -> Vec<TrafficMinDbRow> {
         let mut out = Vec::new();
         let Ok(mut stmt) =
@@ -481,22 +584,37 @@ impl HistoryDb {
     }
 
     pub(crate) fn load_traffic_hours(&self) -> Vec<TrafficBucketDbRow> {
-        self.load_traffic_buckets("traffic_1h", "hour_key")
+        self.load_traffic_buckets("traffic_1h", "hour_key", None)
+    }
+
+    pub(crate) fn load_traffic_hours_since(&self, min_hour_key: &str) -> Vec<TrafficBucketDbRow> {
+        self.load_traffic_buckets("traffic_1h", "hour_key", Some(min_hour_key))
     }
 
     pub(crate) fn load_traffic_days(&self) -> Vec<TrafficBucketDbRow> {
-        self.load_traffic_buckets("traffic_1d", "day_key")
+        self.load_traffic_buckets("traffic_1d", "day_key", None)
     }
 
-    fn load_traffic_buckets(&self, table: &str, key_col: &str) -> Vec<TrafficBucketDbRow> {
+    fn load_traffic_buckets(
+        &self,
+        table: &str,
+        key_col: &str,
+        min_key: Option<&str>,
+    ) -> Vec<TrafficBucketDbRow> {
         let mut out = Vec::new();
-        let sql = format!(
-            "SELECT {key_col}, dd, du, pd, pu, wrx, wtx, dev FROM {table} ORDER BY {key_col} ASC"
-        );
+        let sql = if min_key.is_some() {
+            format!(
+                "SELECT {key_col}, dd, du, pd, pu, wrx, wtx, dev FROM {table} WHERE {key_col} >= ?1 ORDER BY {key_col} ASC"
+            )
+        } else {
+            format!(
+                "SELECT {key_col}, dd, du, pd, pu, wrx, wtx, dev FROM {table} ORDER BY {key_col} ASC"
+            )
+        };
         let Ok(mut stmt) = self.conn.prepare(&sql) else {
             return out;
         };
-        let Ok(rows) = stmt.query_map([], |r| {
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<TrafficBucketDbRow> {
             let dev: String = r.get::<_, String>(7)?;
             let dev: HashMap<String, [u64; 4]> =
                 serde_json::from_str(&dev).unwrap_or_default();
@@ -510,11 +628,17 @@ impl HistoryDb {
                 wtx: r.get::<_, i64>(6)?.max(0) as u64,
                 dev,
             })
-        }) else {
-            return out;
         };
-        for row in rows.flatten() {
-            out.push(row);
+        if let Some(min_key) = min_key {
+            let Ok(rows) = stmt.query_map(params![min_key], map_row) else {
+                return out;
+            };
+            out.extend(rows.flatten());
+        } else {
+            let Ok(rows) = stmt.query_map([], map_row) else {
+                return out;
+            };
+            out.extend(rows.flatten());
         }
         out
     }
@@ -573,15 +697,14 @@ impl HistoryDb {
             ..AppLedgerDoc::default()
         };
         let mut days: BTreeMap<String, AppLedgerDay> = BTreeMap::new();
-        let in_range = |day: &str| -> bool {
-            start_day.is_none_or(|s| day >= s) && end_day.is_none_or(|e| day <= e)
-        };
+        let range_sql = "WHERE (?1 IS NULL OR day_key >= ?1) AND (?2 IS NULL OR day_key <= ?2)";
 
         // Devices
-        if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT day_key, dev_key, ip, mac FROM ledger_devices ORDER BY day_key, dev_key",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        let sql = format!(
+            "SELECT day_key, dev_key, ip, mac FROM ledger_devices {range_sql} ORDER BY day_key, dev_key"
+        );
+        if let Ok(mut stmt) = self.conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(params![start_day, end_day], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -590,9 +713,6 @@ impl HistoryDb {
                 ))
             }) {
                 for (dk, dev_key, ip, mac) in rows.flatten() {
-                    if !in_range(&dk) {
-                        continue;
-                    }
                     days.entry(dk)
                         .or_default()
                         .devs
@@ -601,10 +721,11 @@ impl HistoryDb {
             }
         }
         // Lasts
-        if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT day_key, dev_key, app, last_ts FROM app_lasts ORDER BY day_key",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        let sql = format!(
+            "SELECT day_key, dev_key, app, last_ts FROM app_lasts {range_sql} ORDER BY day_key"
+        );
+        if let Ok(mut stmt) = self.conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(params![start_day, end_day], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -613,9 +734,6 @@ impl HistoryDb {
                 ))
             }) {
                 for (dk, dev_key, app, last_ts) in rows.flatten() {
-                    if !in_range(&dk) {
-                        continue;
-                    }
                     days.entry(dk)
                         .or_default()
                         .lasts
@@ -626,11 +744,10 @@ impl HistoryDb {
             }
         }
         // Low legacy bytes
-        if let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT day_key, app, bytes FROM app_low ORDER BY day_key")
-        {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        let sql =
+            format!("SELECT day_key, app, bytes FROM app_low {range_sql} ORDER BY day_key");
+        if let Ok(mut stmt) = self.conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(params![start_day, end_day], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -638,18 +755,16 @@ impl HistoryDb {
                 ))
             }) {
                 for (dk, app, bytes) in rows.flatten() {
-                    if !in_range(&dk) {
-                        continue;
-                    }
                     days.entry(dk).or_default().low.insert(app, bytes);
                 }
             }
         }
         // Hourly rows
-        if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT day_key, hour, dev_key, app, b, u, d, dd, du, pd, pu, m FROM app_hourly ORDER BY day_key, hour",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        let sql = format!(
+            "SELECT day_key, hour, dev_key, app, b, u, d, dd, du, pd, pu, m FROM app_hourly {range_sql} ORDER BY day_key, hour"
+        );
+        if let Ok(mut stmt) = self.conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(params![start_day, end_day], |r| {
                 let row = AppRow {
                     b: r.get::<_, i64>(4)?.max(0) as u64,
                     u: r.get::<_, i64>(5)?.max(0) as u64,
@@ -669,7 +784,7 @@ impl HistoryDb {
                 ))
             }) {
                 for (dk, hour, dev_key, app, row) in rows.flatten() {
-                    if !in_range(&dk) || row.is_zero() {
+                    if row.is_zero() {
                         continue;
                     }
                     days.entry(dk)
@@ -684,10 +799,11 @@ impl HistoryDb {
             }
         }
         // Daily rows
-        if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT day_key, dev_key, app, b, u, d, dd, du, pd, pu, m FROM app_daily ORDER BY day_key",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        let sql = format!(
+            "SELECT day_key, dev_key, app, b, u, d, dd, du, pd, pu, m FROM app_daily {range_sql} ORDER BY day_key"
+        );
+        if let Ok(mut stmt) = self.conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(params![start_day, end_day], |r| {
                 let row = AppRow {
                     b: r.get::<_, i64>(3)?.max(0) as u64,
                     u: r.get::<_, i64>(4)?.max(0) as u64,
@@ -706,7 +822,7 @@ impl HistoryDb {
                 ))
             }) {
                 for (dk, dev_key, app, row) in rows.flatten() {
-                    if !in_range(&dk) || row.is_zero() {
+                    if row.is_zero() {
                         continue;
                     }
                     days.entry(dk)
@@ -1236,13 +1352,8 @@ fn write_ledger_day(
 
 fn insert_presence_event(tx: &Transaction<'_>, ev: &PresenceEventDbRow) -> Result<(), String> {
     tx.execute(
-        "INSERT INTO presence_events(ts, kind, mac, ip, name, vendor, duration_s, inferred)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
-         WHERE NOT EXISTS (
-           SELECT 1 FROM presence_events
-           WHERE ts = ?1 AND kind = ?2 AND mac = ?3 AND ip = ?4
-             AND name = ?5 AND vendor = ?6 AND duration_s = ?7 AND inferred = ?8
-         )",
+        "INSERT OR IGNORE INTO presence_events(ts, kind, mac, ip, name, vendor, duration_s, inferred)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             to_i64(ev.ts),
             &ev.kind,
@@ -1330,7 +1441,7 @@ fn prune_history(
                  SELECT day_key, dev_key, app,
                         COALESCE(SUM(b),0), COALESCE(SUM(u),0), COALESCE(SUM(d),0),
                         COALESCE(SUM(dd),0), COALESCE(SUM(du),0), COALESCE(SUM(pd),0),
-                        COALESCE(SUM(pu),0), COALESCE(SUM(m),0)
+                        COALESCE(SUM(pu),0), MIN(1440, COALESCE(SUM(m), 0))
                  FROM app_hourly WHERE day_key < ?1
                  GROUP BY day_key, dev_key, app
                  ON CONFLICT(day_key, dev_key, app) DO UPDATE SET
@@ -1831,6 +1942,50 @@ mod tests {
         drop(ro);
         let after = snapshot(&path);
         assert_eq!(before, after, "read-only open/query must not mutate db/wal/shm files");
+    }
+
+    #[test]
+    fn test_presence_flush_idempotent_and_fold_minutes_clamped_1440() {
+        let dir = TempRoot::new("presence-fold");
+        let now = 1_700_000_000u64;
+        let today = format_local_day(now as i64);
+        write_json(
+            &dir.tmp().join("zora-presence.json"),
+            &json!({
+                "events": [
+                    { "ts": now - 10, "kind": "online", "mac": "aa:bb:cc:dd:ee:01", "ip": "192.168.1.10", "name": "Laptop", "vendor": "", "duration_s": 0, "inferred": false },
+                    { "ts": now - 20, "kind": "offline", "mac": "aa:bb:cc:dd:ee:01", "ip": "192.168.1.10", "name": "Laptop", "vendor": "", "duration_s": 60, "inferred": false }
+                ]
+            }),
+        );
+        let mut db = HistoryDb::open_writable(&dir.state().join(HISTORY_DB_FILE)).unwrap();
+        let policy = StoragePolicy {
+            app_days: 180,
+            ..StoragePolicy::default()
+        };
+        db.flush_checkpoint(dir.state(), dir.tmp(), now, &policy, true)
+            .unwrap();
+        db.flush_checkpoint(dir.state(), dir.tmp(), now, &policy, true)
+            .unwrap();
+        assert_eq!(db.load_presence_events(None, 10).len(), 2);
+
+        // Old day with two hourly rows totaling 1800 minutes must fold to daily m=1440.
+        let old_day = crate::app_ledger::shift_day(&today, 100).unwrap();
+        for (hour, m) in [("09", 900i64), ("10", 900i64)] {
+            db.conn
+                .execute(
+                    "INSERT INTO app_hourly(day_key, hour, dev_key, app, b, u, d, dd, du, pd, pu, m)
+                     VALUES(?1, ?2, 'aa:bb:cc:dd:ee:01', 'M', 100, 10, 90, 90, 10, 0, 0, ?3)",
+                    params![old_day, hour, m],
+                )
+                .unwrap();
+        }
+        db.apply_retention(now, &policy).unwrap();
+        let ledger = db.load_app_ledger_range(Some(&old_day), Some(&old_day));
+        let day = &ledger.days[&old_day];
+        assert!(!day.is_hourly());
+        assert_eq!(day.app_rows()["M"].m, 1440);
+        assert_eq!(day.app_rows()["M"].b, 200);
     }
 
 }

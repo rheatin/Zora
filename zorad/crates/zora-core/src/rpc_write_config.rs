@@ -4347,4 +4347,135 @@ mod tests {
         assert_eq!(disp.snapshot_2s_cap.load(Ordering::Relaxed), 1800);
         assert_eq!(disp.minute_slice_ring.lock().unwrap().bucket_sec(), 60);
     }
+    #[tokio::test]
+    async fn test_storageclean_and_trafficreset_clear_history_db_tables() {
+        let td = TestDir::new("historyclean");
+        let now = now_unix_secs();
+        let today = crate::state::format_local_day(now as i64);
+        let hour = crate::state::format_local_hour(now as i64);
+        let min_ts = ((now / 60) * 60) as i64;
+        let mac = "aa:bb:cc:dd:ee:01";
+        let appstats = json!({
+            "v": 2, "day": today, "updated": now,
+            "days": {
+                today.clone(): {
+                    "devs": { mac: { "ip": "192.168.1.10", "mac": mac } },
+                    "hours": {
+                        "09": { mac: { "AppX": { "b": 400, "u": 40, "d": 360, "dd": 360, "du": 40, "pd": 0, "pu": 0, "m": 1 } } }
+                    }
+                }
+            },
+            "proxy": {}, "node": {}, "ph": {}, "pdays": {},
+            "_min": { "key": "", "k": 0, "devs": {} }
+        });
+        write_json_atomic(&td.state_dir().join("appstats.json"), &appstats, 0o644).unwrap();
+        write_json_atomic(
+            &td.state_dir().join("traffic_mins.json"),
+            &json!({ "v": 1, "last_flush": now, "pts": [[min_ts, 111, 11, 22, 2]] }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &td.state_dir().join("traffic_history.json"),
+            &json!({
+                "hours": { hour.clone(): { "dd": 111, "du": 11, "pd": 22, "pu": 2 } },
+                "days": { today.clone(): { "dd": 111, "du": 11, "pd": 22, "pu": 2 } }
+            }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &td.state_dir().join("presence.json"),
+            &json!({
+                "events": [{ "ts": now - 10, "kind": "online", "mac": mac, "ip": "192.168.1.10", "name": "Laptop", "vendor": "", "duration_s": 0, "inferred": false }]
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_dispatcher(&td, false).await;
+        let counts = || {
+            let guard = disp.history_db.lock().unwrap();
+            let db = guard.as_ref().expect("history db");
+            (
+                db.load_traffic_mins().len(),
+                db.load_traffic_hours().len(),
+                db.load_traffic_days().len(),
+                db.load_app_ledger_range(None, None).days.len(),
+                db.load_presence_events(None, 100).len(),
+            )
+        };
+        assert_eq!(counts(), (1, 1, 1, 1, 1));
+
+        let cl_traffic = disp.rpc_storageclean(&json!({"target": "traffic", "confirm": "yes"}));
+        assert_eq!(cl_traffic["success"], true);
+        assert_eq!(counts(), (0, 0, 0, 1, 1));
+
+        let cl_app = disp.rpc_storageclean(&json!({"target": "appstats", "confirm": "yes"}));
+        assert_eq!(cl_app["success"], true);
+        assert_eq!(counts(), (0, 0, 0, 0, 1));
+
+        let cl_pres = disp.rpc_storageclean(&json!({"target": "presence", "confirm": "yes"}));
+        assert_eq!(cl_pres["success"], true);
+        assert_eq!(counts(), (0, 0, 0, 0, 0));
+
+        // Re-seed all history via tmpfs JSON + checkpoint, then storageclean(all) must clear DB.
+        write_json_atomic(
+            &td.tmp_dir().join("zora-traffic-mins.json"),
+            &json!({ "v": 1, "last_flush": now, "pts": [[min_ts, 333, 33, 66, 6]] }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &td.tmp_dir().join("zora-traffic-hist.json"),
+            &json!({
+                "hours": { hour.clone(): { "dd": 333, "du": 33, "pd": 66, "pu": 6 } },
+                "days": { today.clone(): { "dd": 333, "du": 33, "pd": 66, "pu": 6 } }
+            }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(&td.tmp_dir().join("zora-appstats.json"), &appstats, 0o644).unwrap();
+        write_json_atomic(
+            &td.tmp_dir().join("zora-presence.json"),
+            &json!({
+                "events": [{ "ts": now - 5, "kind": "online", "mac": mac, "ip": "192.168.1.10", "name": "Laptop", "vendor": "", "duration_s": 0, "inferred": false }]
+            }),
+            0o644,
+        )
+        .unwrap();
+        disp.flush_history_db(now, true);
+        assert_eq!(counts(), (1, 1, 1, 1, 1));
+
+        let cl_all = disp.rpc_storageclean(&json!({"target": "all", "confirm": "yes"}));
+        assert_eq!(cl_all["success"], true);
+        assert_eq!(counts(), (0, 0, 0, 0, 0));
+
+        // Re-seed traffic then trafficreset must clear DB traffic tables (no resurrection).
+        write_json_atomic(
+            &td.tmp_dir().join("zora-traffic-mins.json"),
+            &json!({ "v": 1, "last_flush": now, "pts": [[min_ts, 444, 44, 88, 8]] }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &td.tmp_dir().join("zora-traffic-hist.json"),
+            &json!({
+                "hours": { hour.clone(): { "dd": 444, "du": 44, "pd": 88, "pu": 8 } },
+                "days": { today.clone(): { "dd": 444, "du": 44, "pd": 88, "pu": 8 } }
+            }),
+            0o644,
+        )
+        .unwrap();
+        disp.flush_history_db(now, true);
+        let (m, h, d, _, _) = counts();
+        assert!(m > 0 && h > 0 && d > 0);
+        let reset = disp.rpc_trafficreset();
+        assert_eq!(reset["success"], true);
+        let (m, h, d, _, _) = counts();
+        assert_eq!((m, h, d), (0, 0, 0));
+        let series = disp.rpc_trafficseries(&json!({"span": "7d"}));
+        assert_eq!(series["totals"]["dd"], json!(0));
+    }
+
 }

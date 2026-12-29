@@ -517,6 +517,36 @@ impl ZoraDispatcher {
         0
     }
 
+    pub(crate) fn history_delete_app(&self, name: &str) {
+        if self.cfg.read_only || name.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = guard.as_mut() {
+            if let Err(e) = db.delete_app(name) {
+                warn!(error = %e, app = name, "history.db delete_app failed");
+            }
+        }
+    }
+
+    pub(crate) fn history_rename_app(&self, old: &str, new: &str) {
+        if self.cfg.read_only || old.is_empty() || new.is_empty() || old == new {
+            return;
+        }
+        let mut guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = guard.as_mut() {
+            if let Err(e) = db.rename_app(old, new) {
+                warn!(error = %e, old, new, "history.db rename_app failed");
+            }
+        }
+    }
+
     /// Load the hot JSON ledger and seamlessly merge SQLite historical days/ranges without
     /// double-counting overlapping day/hour/row keys (JSON/hot wins for each exact key).
     pub(crate) fn load_ledger_merged_range(
@@ -2148,11 +2178,53 @@ impl ZoraDispatcher {
             .or_else(|| (!end_at.is_empty()).then(|| end_at.parse::<i64>().ok()).flatten());
 
         let live = self.current_live_traffic();
-        let hist: TrafficHistSlim =
+        let mut hist: TrafficHistSlim =
             read_json_typed::<TrafficHistSlim>(&self.tmp_path("zora-traffic-hist.json"))
                 .filter(|h| h.hours.is_some() || h.days.is_some())
                 .or_else(|| read_json_typed(&self.state_path("traffic_history.json")))
                 .unwrap_or_default();
+        {
+            let guard = self
+                .history_db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_ref() {
+                let db_hours = db.load_traffic_hours();
+                if !db_hours.is_empty() {
+                    let hours = hist.hours.get_or_insert_with(HashMap::new);
+                    for row in db_hours {
+                        hours.entry(row.key).or_insert(MaybeObj(Some(
+                            TrafficBucketSlim {
+                                dd: row.dd,
+                                du: row.du,
+                                pd: row.pd,
+                                pu: row.pu,
+                                wrx: row.wrx,
+                                wtx: row.wtx,
+                                dev: row.dev,
+                            },
+                        )));
+                    }
+                }
+                let db_days = db.load_traffic_days();
+                if !db_days.is_empty() {
+                    let days = hist.days.get_or_insert_with(HashMap::new);
+                    for row in db_days {
+                        days.entry(row.key).or_insert(MaybeObj(Some(
+                            TrafficBucketSlim {
+                                dd: row.dd,
+                                du: row.du,
+                                pd: row.pd,
+                                pu: row.pu,
+                                wrx: row.wrx,
+                                wtx: row.wtx,
+                                dev: row.dev,
+                            },
+                        )));
+                    }
+                }
+            }
+        }
         let limits = self.cache.load_object_or_empty(&self.state_path("limits.json"));
         let names = self.load_normalized_names();
         let known = self.cache.load_object_or_empty(&self.state_path("known_devices.json"));
@@ -3446,7 +3518,8 @@ impl ZoraDispatcher {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(db) = guard.as_ref() {
-                for row in db.load_traffic_hours() {
+                let min_hour = format_local_hour(now as i64 - 24 * 3600);
+                for row in db.load_traffic_hours_since(&min_hour) {
                     if !candidate_hours.contains(&row.key)
                         || json_hour_keys.contains(&row.key)
                     {
@@ -7904,6 +7977,7 @@ mod tests {
         .unwrap();
 
         let rw_disp = build_test_dispatcher_with_read_only(sd, td, false).await;
+        rw_disp.flush_history_db(now_unix_secs(), true);
         let state_before = snapshot_tree(sd);
         let tmp_before = snapshot_tree(td);
 
