@@ -126,12 +126,14 @@ var _zoraSyncAllSegs = function() {}, _zoraEnhanceSelects = function() {}, _zora
 function initAutoHideScrollbars() {
 	if (window.__zoraScrollInit) return _zoraSyncScrollFades;
 	window.__zoraScrollInit = true;
-	var SEL = '.bento-body, .zora-ut-scroll, .zora-dh-axis, .zora-df-list, .ztd-dev-list, .zora-scroll-table, .zora-evlog-list, .zora-gd-dev-list, .zora-ad-excl-list, .zora-qos-flows-wrap, .zora-menu-grid, .cmd-results, .zora-cls-combo-list, .zora-upd-notes, .zora-cselect-list, .zora-check-grid, .zora-sig-list';
+	var SEL = '.bento-body, .zora-ut-scroll, .zora-dh-axis, .zora-df-list, .ztd-dev-list, .zora-scroll-table, .zora-evlog-list, .zora-gd-dev-list, .zora-ad-excl-list, .zora-qos-flows-wrap, .zora-menu-grid, .cmd-results, .zora-cls-combo-list, .zora-upd-notes, .zora-cselect-list, .zora-check-grid, .zora-sig-list, .active-clients-list, .zora-ing-scroll, .zora-ad-dry-pre, .zora-ipick-body, .zora-wg-conf-pre';
 	var timers = new WeakMap(), heldEls = new Set(), lastUserScrollAt = 0, pointerDown = false, fadeRafId = 0, fadeResizeTimer = 0;
+	var observedEls = (typeof WeakSet === 'function') ? new WeakSet() : null, ro = null;
 	var SCROLL_KEYS = { ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1, PageUp: 1, PageDown: 1, Home: 1, End: 1, ' ': 1, Spacebar: 1 };
 
 	var updateScrollFade = function(el) {
 		if (!el || el.nodeType !== 1 || !el.matches || !el.matches(SEL)) return;
+		if (ro && observedEls && !observedEls.has(el)) { observedEls.add(el); ro.observe(el); }
 		var maxS = el.scrollHeight - el.clientHeight, canUp = maxS > 4 && el.scrollTop > 3;
 		var canDown = maxS > 4 && (el.scrollTop + el.clientHeight) < (el.scrollHeight - 3);
 		if (el.classList.contains('has-scroll-top') !== canUp) el.classList.toggle('has-scroll-top', canUp);
@@ -146,6 +148,9 @@ function initAutoHideScrollbars() {
 	var scheduleFadeSync = function() {
 		if (!fadeRafId) fadeRafId = requestAnimationFrame(function() { fadeRafId = 0; syncAllScrollFades(); });
 	};
+	if (typeof ResizeObserver === 'function' && observedEls) {
+		ro = new ResizeObserver(function() { scheduleFadeSync(); });
+	}
 	_zoraSyncScrollFades = syncAllScrollFades;
 	if (window.ZoraShell) window.ZoraShell.syncScrollFades = syncAllScrollFades;
 
@@ -179,6 +184,16 @@ function initAutoHideScrollbars() {
 		heldEls.delete(el);
 		scheduleHide(el);
 	}, { capture: true, passive: true });
+	document.addEventListener('toggle', function(e) {
+		var t = e.target;
+		if (!t || t.nodeType !== 1) return;
+		if ((t.matches && t.matches(SEL)) || (t.closest && t.closest(SEL))) scheduleFadeSync();
+	}, true);
+	document.addEventListener('transitionend', function(e) {
+		if (e.propertyName !== 'grid-template-rows') return;
+		var t = e.target;
+		if (t && t.nodeType === 1 && t.closest && t.closest(SEL)) scheduleFadeSync();
+	}, true);
 
 	syncAllScrollFades(); scheduleFadeSync();
 	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scheduleFadeSync, { once: true });
