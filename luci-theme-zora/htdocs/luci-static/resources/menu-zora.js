@@ -1926,7 +1926,7 @@ return baseclass.extend({
 			}
 		}
 		['zora-menu-drawer', 'zora-studio-modal'].forEach(function(id) { var el = byId(id); if (el) el.classList.remove('is-open'); });
-		['zora-svc-popover', 'zora-range-popover', 'zora-wg-modal', 'zora-update-modal'].forEach(function(id) { var el = byId(id); if (el) self.dismissDynamicOverlay(el); });
+		['zora-svc-popover', 'zora-range-popover', 'zora-dt-range-popover', 'zora-apps-cal-pop', 'zora-wg-modal', 'zora-update-modal'].forEach(function(id) { var el = byId(id); if (el) self.dismissDynamicOverlay(el); });
 		document.body.classList.remove('zora-overlay-lock'); this.syncActiveNav();
 		window.dispatchEvent(new CustomEvent('zora:overlays-close'));
 	},

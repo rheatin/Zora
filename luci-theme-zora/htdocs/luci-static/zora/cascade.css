@@ -3047,15 +3047,6 @@ html[data-zora-mode="dark"] .zora-pm-drill-item, html[data-darkmode="true"] .zor
 .zora-ut-match { color: var(--accent); font-weight: 600; white-space: nowrap; }
 .zora-ut-controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .zora-ut-controls .micro-pill.zora-range-trigger { height: var(--ctrl-h-xs); min-height: var(--ctrl-h-xs); font-size: var(--fs-xs); padding: 0 8px 0 9px; flex-shrink: 0; }
-.zora-ut-range-pop { position: fixed; z-index: 930; width: 176px; padding: 5px; border-radius: 12px; display: flex; flex-direction: column; gap: 1px; opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(-4px) scale(0.98); transform-origin: top right; transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out), visibility 0s linear 140ms; max-height: min(320px, 60vh); overflow-y: auto; }
-.zora-ut-range-pop.is-open { opacity: 1; visibility: visible; pointer-events: auto; transform: translateY(0) scale(1); transition: opacity 160ms var(--ease-apple), transform 160ms var(--ease-apple), visibility 0s linear 0s; }
-.zora-ut-range-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; border: 0; background: transparent; color: var(--ink-primary); font-size: var(--fs-xs); font-weight: 500; padding: 6px 9px; border-radius: 8px; cursor: pointer; text-align: left; }
-.zora-ut-range-item:hover { background: var(--surface-recessed-hover); }
-.zora-ut-range-item.is-active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.zora-ut-range-item.is-empty { color: var(--ink-muted); }
-.zora-ut-range-cnt { color: var(--ink-muted); font-size: 11px; font-weight: 500; }
-.zora-ut-range-item.is-active .zora-ut-range-cnt { color: var(--accent); }
-.zora-ut-range-sep { height: 1px; background: var(--hairline); margin: 4px 6px; flex-shrink: 0; }
 .zora-ut-search-wrap { position: relative; width: 116px; flex-shrink: 0; display: flex; align-items: center; }
 .zora-ut-search-ico { position: absolute; left: 8px; color: var(--ink-muted); pointer-events: none; }
 .zora-ut-search { width: 100%; height: var(--ctrl-h-xs); padding: 0 7px 0 24px; border-radius: 7px; border: 1px solid var(--hairline); background: var(--surface-recessed); box-shadow: var(--well-shadow); color: var(--ink-primary); font-size: var(--fs-xs); outline: none; transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out); }
