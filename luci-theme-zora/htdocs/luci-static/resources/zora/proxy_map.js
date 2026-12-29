@@ -1224,7 +1224,7 @@ return baseclass.extend({
 			var emptySig = (model && model.engine === 'none') ? ('inactive-none:' + lang) : ('loading:' + lang);
 			if (this._lastLedgerSig === emptySig && body.childNodes.length > 0) return;
 			body.innerHTML = (model && model.engine === 'none')
-				? inactiveCard(en ? 'No Honk / OpenClash / sing-box engine detected' : '未检测到 Honk / OpenClash / sing-box 代理内核，无法采集代理节点与出口组消耗')
+				? inactiveCard(en ? 'No Honk / Mihomo / OpenClash / sing-box engine detected' : '未检测到 Honk / Mihomo / OpenClash / sing-box 代理内核，无法采集代理节点与出口组消耗')
 				: '<div class="zora-empty-state">' + esc(zi18n.t('common.loading')) + '</div>';
 			this._lastLedgerSig = emptySig; return;
 		}

@@ -383,7 +383,7 @@ function getCheckNames() {
 		appstats:    L('应用统计调度周期 (tick)', 'App Stats Scheduler (tick)'),
 		autoprot:    L('登录防爆破自动封禁', 'Login Brute-Force Auto-Ban'),
 		luci_realip: L('LuCI 真实客户端 IP 透传', 'LuCI Real Client IP Forwarding'),
-		proxyengine: L('代理分流引擎 (honk / OpenClash / sing-box)', 'Proxy Engine (honk / OpenClash / sing-box)'),
+		proxyengine: L('代理分流引擎 (Honk / Mihomo / OpenClash / sing-box)', 'Proxy Engine (Honk / Mihomo / OpenClash / sing-box)'),
 		qosmate:     L('QoSmate HFSC + CAKE 队列', 'QoSmate HFSC + CAKE Queue'),
 		dnsmasq:     L('Dnsmasq DNS 与 DNSSEC 代理', 'Dnsmasq DNS & DNSSEC Proxy')
 	};
@@ -3967,8 +3967,17 @@ return baseclass.extend({
 				return '<option value="' + esc(g) + '"' + (g === curStr ? ' selected' : '') + '>' + esc(g) + '</option>';
 			}).join('');
 		};
+		var adEngRaw = String(ad.engine_label || ad.engine || '').trim();
+		var adEngLow = adEngRaw.toLowerCase();
+		var adEngLabel = !adEngRaw ? 'Proxy' : (adEngLow === 'honk' ? 'Honk' : (adEngLow === 'mihomo' ? 'Mihomo' : (adEngLow === 'openclash' ? 'OpenClash' : (adEngLow === 'nikki' ? 'Nikki' : ((adEngLow === 'singbox' || adEngLow === 'sing-box') ? 'sing-box' : adEngRaw)))));
 		var adModeCls = adWritable ? 'is-ok' : (adAvail ? 'is-warn' : '');
-		var adModeTxt = adWritable ? L('Honk · 可写', 'Honk · Writable') : (adAvail ? L('只读', 'Read-only') : L('未安装', 'Not Installed'));
+		var adModeTxt = adWritable
+			? zi18n.t('dep.autodirect.mode_writable', { engine: adEngLabel })
+			: (adAvail
+				? ((ad.mount_hint || ad.mounted === false)
+					? zi18n.t('dep.autodirect.mode_unmounted', { engine: adEngLabel })
+					: zi18n.t('dep.autodirect.mode_readonly', { engine: adEngLabel }))
+				: L('未安装', 'Not Installed'));
 		var adHourOpts = '';
 		for (var ah = 0; ah < 24; ah++) {
 			var ahLabel = (ah < 10 ? '0' : '') + ah + ':00';
@@ -4035,19 +4044,49 @@ return baseclass.extend({
 			{ k: 'health', t: L('系统健康', 'System Health'), fb: false }
 		];
 		var adBaseCaps = this.getCaps();
-		var adEffCaps = (adBaseCaps.deps && adBaseCaps.deps.autodirect) ? adBaseCaps : Object.assign({}, adBaseCaps, {
+		var adBaseDeps = (adBaseCaps.deps && typeof adBaseCaps.deps === 'object') ? adBaseCaps.deps : {};
+		var adBaseDep = (adBaseDeps.autodirect && typeof adBaseDeps.autodirect === 'object') ? adBaseDeps.autodirect : {};
+		var adMergedDep = Object.assign({}, adBaseDep, {
+			status: adWritable ? 'running' : (adAvail ? 'readonly' : (adBaseDep.status || 'missing')),
+			writable: adWritable,
+			mounted: typeof ad.mounted === 'boolean' ? ad.mounted : adBaseDep.mounted,
+			adapter: ad.adapter != null ? ad.adapter : (adBaseDep.adapter || ''),
+			provider_name: ad.provider_name != null ? ad.provider_name : (adBaseDep.provider_name || ''),
+			provider_path: ad.provider_path != null ? ad.provider_path : (adBaseDep.provider_path || ''),
+			mount_hint: ad.mount_hint != null ? ad.mount_hint : (adBaseDep.mount_hint || ''),
+			reason: ad.reason != null ? ad.reason : (adBaseDep.reason || adBaseCaps.autodirect_reason || ''),
+			singbox_version: ad.singbox_version != null ? ad.singbox_version : (adBaseDep.singbox_version || ''),
+			proxy_engine: ad.engine || adBaseDep.proxy_engine || adBaseCaps.proxy_engine || '',
+			engine_label: ad.engine_label || adBaseDep.engine_label || adBaseCaps.proxy_label || ''
+		});
+		if (!adMergedDep.engine) adMergedDep.engine = adMergedDep.engine_label || adMergedDep.proxy_engine || '';
+		var adEffCaps = Object.assign({}, adBaseCaps, {
 			autodirect: adWritable,
 			proxy_active: adAvail || !!adBaseCaps.proxy_active,
-			proxy_engine: ad.engine || adBaseCaps.proxy_engine || (adAvail ? '' : 'none'),
-			proxy_label: ad.engine_label || adBaseCaps.proxy_label || '',
-			autodirect_reason: ad.reason || adBaseCaps.autodirect_reason || ''
+			proxy_engine: adMergedDep.proxy_engine || (adAvail ? '' : 'none'),
+			proxy_label: adMergedDep.engine_label || adBaseCaps.proxy_label || '',
+			autodirect_reason: adMergedDep.reason || '',
+			deps: Object.assign({}, adBaseDeps, { autodirect: adMergedDep })
 		});
 		var adDepSt = (zwidgets && typeof zwidgets.getDepStatus === 'function')
 			? zwidgets.getDepStatus('autodirect', adEffCaps)
-			: { status: adWritable ? 'running' : (adAvail ? 'readonly' : 'missing'), info: {} };
-		var adDepHtml = (adDepSt.status !== 'running' && zwidgets && typeof zwidgets.renderDepGuideHtml === 'function')
+			: { status: adWritable ? 'running' : (adAvail ? 'readonly' : 'missing'), info: adMergedDep };
+		var adDepHtml = (!adWritable && adDepSt.status !== 'running' && zwidgets && typeof zwidgets.renderDepGuideHtml === 'function')
 			? zwidgets.renderDepGuideHtml('autodirect', adEffCaps)
 			: '';
+		var adAdapter = String(adMergedDep.adapter || '');
+		var adAdapterHtml = '';
+		if (adAdapter === 'mihomo_rule_provider' || adAdapter === 'singbox_rule_set') {
+			var adapterLabel = adAdapter === 'mihomo_rule_provider' ? 'mihomo rule-provider' : 'sing-box rule_set';
+			var provName = String(adMergedDep.provider_name || '').trim();
+			var provPath = String(adMergedDep.provider_path || '').trim();
+			var adapterBits = [adapterLabel];
+			if (provName) adapterBits.push(provName);
+			if (provPath) adapterBits.push(provPath);
+			adAdapterHtml = '<div class="zora-muted-note mono zora-ad-set-summary" id="zora-ad-set-adapter">' +
+				esc(L('规则适配器', 'Adapter')) + ': ' + esc(adapterBits.join(' · ')) +
+			'</div>';
+		}
 		var adDisAttr = adAvail ? '' : ' disabled';
 
 		var adNotifyBits = [];
@@ -4155,6 +4194,7 @@ return baseclass.extend({
 						'</div>' +
 						'<div class="zora-set-stack">' +
 							adDepHtml +
+							adAdapterHtml +
 							adFailHtml +
 							'<div class="zora-form-grid-2 zora-ad-set-grid">' +
 								'<label class="zora-field"><span>' + esc(L('来源分组 (兜底代理)', 'Source Group (Fallback Proxy)')) + '</span><select class="zora-select" id="zora-ad-set-src"' + adDisAttr + '>' + adGroupOptsHtml(adGroups, adSrcGrp) + '</select></label>' +
