@@ -2103,6 +2103,109 @@ pub(crate) fn extract_cmdline_flag_value(cmdline: &str, flag: &str) -> Option<St
     None
 }
 
+fn push_unique_path(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, p: PathBuf) {
+    if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+        out.push(p);
+    }
+}
+
+fn push_singbox_config_dir(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: &Path) {
+    push_unique_path(out, seen, dir.join("config.json"));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut extras: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+            .collect();
+        extras.sort();
+        for p in extras {
+            push_unique_path(out, seen, p);
+        }
+    }
+}
+
+pub(crate) fn is_non_wghome_singbox_proc(p: &ProcEntry) -> bool {
+    proc_matches_name(p, "sing-box") && !p.cmdline.to_ascii_lowercase().contains("wg-home")
+}
+
+/// Extract sing-box config file paths from a single process cmdline.
+/// Skips `wg-home` WireGuard sing-box processes (case-insensitive) and parses both
+/// `-c`/`--config` files and `-C`/`--config-directory` directories (`<dir>/config.json`
+/// first, then sorted `*.json` files inside `<dir>`).
+pub(crate) fn extract_singbox_config_paths_from_cmdline(cmdline: &str) -> Vec<PathBuf> {
+    if cmdline.to_ascii_lowercase().contains("wg-home") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut tokens = cmdline.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok == "-c" || tok == "--config" {
+            if let Some(next) = tokens.next() {
+                if !next.is_empty() && !next.starts_with('-') {
+                    push_unique_path(&mut out, &mut seen, PathBuf::from(next));
+                }
+            }
+        } else if let Some(rest) = tok
+            .strip_prefix("-c=")
+            .or_else(|| tok.strip_prefix("--config="))
+        {
+            if !rest.is_empty() {
+                push_unique_path(&mut out, &mut seen, PathBuf::from(rest));
+            }
+        } else if tok == "-C" || tok == "--config-directory" {
+            if let Some(next) = tokens.next() {
+                if !next.is_empty() && !next.starts_with('-') {
+                    push_singbox_config_dir(&mut out, &mut seen, Path::new(next));
+                }
+            }
+        } else if let Some(rest) = tok
+            .strip_prefix("-C=")
+            .or_else(|| tok.strip_prefix("--config-directory="))
+        {
+            if !rest.is_empty() {
+                push_singbox_config_dir(&mut out, &mut seen, Path::new(rest));
+            }
+        }
+    }
+    out
+}
+
+/// Extract sing-box config file paths from running non-`wg-home` `sing-box` processes.
+pub(crate) fn extract_singbox_config_paths_from_procs(procs: &[ProcEntry]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for p in procs {
+        if !is_non_wghome_singbox_proc(p) {
+            continue;
+        }
+        for path in extract_singbox_config_paths_from_cmdline(&p.cmdline) {
+            push_unique_path(&mut out, &mut seen, path);
+        }
+    }
+    out
+}
+
+/// Return ordered sing-box config candidates:
+/// running non-`wg-home` `sing-box` cmdline configs -> `/etc/sing-box/config.json`
+/// -> `/var/run/homeproxy/sing-box-c.json` -> `/var/run/sing-box/config.json`.
+pub(crate) fn singbox_config_candidates(procs: &[ProcEntry]) -> Vec<PathBuf> {
+    let mut out = extract_singbox_config_paths_from_procs(procs);
+    let mut seen: HashSet<PathBuf> = out.iter().cloned().collect();
+    for default_path in [
+        "/etc/sing-box/config.json",
+        "/var/run/homeproxy/sing-box-c.json",
+        "/var/run/sing-box/config.json",
+    ] {
+        push_unique_path(&mut out, &mut seen, PathBuf::from(default_path));
+    }
+    out
+}
+
 fn read_uci_any_option(config_path: &Path, option_name: &str) -> Option<String> {
     let raw = read_string_bounded(config_path, 128 * 1024)?;
     for raw_line in raw.lines() {
@@ -2334,10 +2437,10 @@ fn collect_non_honk_candidates(procs: &[ProcEntry]) -> Vec<EngineCandidate> {
         push_unique_candidate(&mut out, &mut seen, "mihomo", "Mihomo", addr, sec, false);
     }
 
-    // 4. sing-box / HomeProxy
+    // 4. sing-box / HomeProxy (exclude wg-home WireGuard sing-box instance)
     let sb_procs: Vec<&ProcEntry> = procs
         .iter()
-        .filter(|p| proc_matches_name(p, "sing-box"))
+        .filter(|p| is_non_wghome_singbox_proc(p))
         .collect();
     let hp_uci = Path::new("/etc/config/homeproxy");
     let hp_port = parse_valid_port(
@@ -2349,15 +2452,7 @@ fn collect_non_honk_candidates(procs: &[ProcEntry]) -> Vec<EngineCandidate> {
         .or_else(|| read_uci_any_option(hp_uci, "clash_api_secret"))
         .unwrap_or_default();
 
-    let mut sb_cfg_paths: Vec<PathBuf> = Vec::new();
-    for p in &sb_procs {
-        if let Some(c) = extract_cmdline_flag_value(&p.cmdline, "-c") {
-            sb_cfg_paths.push(PathBuf::from(c));
-        }
-    }
-    sb_cfg_paths.push(PathBuf::from("/etc/sing-box/config.json"));
-    sb_cfg_paths.push(PathBuf::from("/var/run/homeproxy/sing-box-c.json"));
-    sb_cfg_paths.push(PathBuf::from("/var/run/sing-box/config.json"));
+    let sb_cfg_paths = singbox_config_candidates(procs);
 
     let mut sb_found = None;
     for cp in sb_cfg_paths {
@@ -3181,5 +3276,92 @@ proxies:
         assert_eq!(fallback.secret, "wrong");
 
         auth_srv.await.unwrap();
+    }
+
+    #[test]
+    fn singbox_config_path_extraction_skips_wghome_and_parses_all_flags() {
+        let mk_proc = |pid: u32, comm: &str, cmdline: &str| ProcEntry {
+            pid,
+            ppid: 1,
+            comm: comm.to_string(),
+            cmdline: cmdline.to_string(),
+        };
+
+        // wg-home sing-box instances must be skipped (case-insensitive)
+        let wg_proc = mk_proc(10, "sing-box", "/usr/bin/sing-box run -c /etc/wg-home/config.json");
+        let wg_proc_upper = mk_proc(11, "sing-box", "/usr/bin/sing-box run --config=/etc/WG-HOME/cfg.json");
+        assert!(!is_non_wghome_singbox_proc(&wg_proc));
+        assert!(!is_non_wghome_singbox_proc(&wg_proc_upper));
+        assert!(extract_singbox_config_paths_from_cmdline(&wg_proc.cmdline).is_empty());
+        assert!(extract_singbox_config_paths_from_procs(&[wg_proc.clone(), wg_proc_upper.clone()]).is_empty());
+
+        // -c, -c=, --config, --config=
+        assert_eq!(
+            extract_singbox_config_paths_from_cmdline(
+                "/usr/bin/sing-box run -c /etc/sb/one.json --config=/etc/sb/two.json --config /etc/sb/three.json -c=/etc/sb/four.json"
+            ),
+            vec![
+                PathBuf::from("/etc/sb/one.json"),
+                PathBuf::from("/etc/sb/two.json"),
+                PathBuf::from("/etc/sb/three.json"),
+                PathBuf::from("/etc/sb/four.json"),
+            ]
+        );
+
+        // -C / --config-directory / --config-directory=: <dir>/config.json first, then sorted *.json
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zora-honk-sb-cfgdir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("z_last.json"), "{}").unwrap();
+        std::fs::write(tmp_dir.join("a_first.json"), "{}").unwrap();
+        std::fs::write(tmp_dir.join("config.json"), "{}").unwrap();
+        std::fs::write(tmp_dir.join("ignore.txt"), "text").unwrap();
+
+        let dir_str = tmp_dir.to_string_lossy().to_string();
+        let from_short = extract_singbox_config_paths_from_cmdline(&format!(
+            "/usr/bin/sing-box run -C {dir_str}"
+        ));
+        assert_eq!(
+            from_short,
+            vec![
+                tmp_dir.join("config.json"),
+                tmp_dir.join("a_first.json"),
+                tmp_dir.join("z_last.json"),
+            ]
+        );
+
+        let from_long_eq = extract_singbox_config_paths_from_cmdline(&format!(
+            "/usr/bin/sing-box run --config-directory={dir_str}"
+        ));
+        assert_eq!(from_long_eq, from_short);
+
+        let from_long_sp = extract_singbox_config_paths_from_cmdline(&format!(
+            "/usr/bin/sing-box run --config-directory {dir_str}"
+        ));
+        assert_eq!(from_long_sp, from_short);
+
+        // Candidate ordering: running non-wg-home cmdline configs -> /etc/sing-box/config.json
+        // -> /var/run/homeproxy/sing-box-c.json -> /var/run/sing-box/config.json
+        let proxy_proc = mk_proc(
+            20,
+            "sing-box",
+            "/usr/bin/sing-box run -c /custom/sb.json --config-directory /nonexistent/sb.d",
+        );
+        let cands = singbox_config_candidates(&[wg_proc, proxy_proc]);
+        assert_eq!(
+            cands,
+            vec![
+                PathBuf::from("/custom/sb.json"),
+                PathBuf::from("/nonexistent/sb.d/config.json"),
+                PathBuf::from("/etc/sing-box/config.json"),
+                PathBuf::from("/var/run/homeproxy/sing-box-c.json"),
+                PathBuf::from("/var/run/sing-box/config.json"),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -604,13 +604,13 @@ impl ZoraDispatcher {
                     let trimmed = pps.trim();
                     if trimmed.is_empty() {
                         raw.remove("provider_path");
-                    } else if valid_provider_path(trimmed) {
-                        raw.insert(
-                            "provider_path".to_string(),
-                            Value::String(trimmed.to_string()),
-                        );
                     } else {
-                        return err_running("invalid provider_path");
+                        match crate::rpc_policy::validate_provider_path_on_disk(trimmed) {
+                            Ok(valid) => {
+                                raw.insert("provider_path".to_string(), Value::String(valid));
+                            }
+                            Err(msg) => return err_running(format!("invalid provider_path: {msg}")),
+                        }
                     }
                 }
 
@@ -930,7 +930,10 @@ impl ZoraDispatcher {
                     return err_running("invalid domain target");
                 }
                 let group = param_str(params, "group", "").trim().to_string();
-                if group.is_empty() || group.len() > 128 || has_ctrl_line_chars(&group) {
+                if group.is_empty()
+                    || group.len() > 128
+                    || group.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
                     return err_running("invalid group");
                 }
                 let engine = self.honk.detect_engine().await;
@@ -941,7 +944,9 @@ impl ZoraDispatcher {
                     .and_then(Value::as_str)
                     .unwrap_or("AutoDirect");
                 if group == target_group
-                    || (engine.engine != "honk" && group.eq_ignore_ascii_case("direct"))
+                    || (engine.engine != "honk"
+                        && engine.engine != "none"
+                        && group.eq_ignore_ascii_case("direct"))
                 {
                     let mut res = self.add_autodirect_member(&target).await;
                     if res.get("success").and_then(Value::as_bool) == Some(true) {
@@ -3246,15 +3251,10 @@ impl ZoraDispatcher {
 fn valid_provider_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
+        && s != "."
+        && s != ".."
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-fn valid_provider_path(s: &str) -> bool {
-    s.starts_with('/')
-        && s.len() <= 256
-        && !s.contains("..")
-        && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
 pub(crate) fn normalize_autodirect_cfg(raw: &Map<String, Value>) -> Value {
@@ -3315,7 +3315,7 @@ pub(crate) fn normalize_autodirect_cfg(raw: &Map<String, Value>) -> Value {
         .get("provider_path")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| valid_provider_path(s))
+        .filter(|s| crate::rpc_policy::valid_provider_path(s))
     {
         obj.insert("provider_path".to_string(), Value::String(pp.to_string()));
     }
@@ -4998,5 +4998,146 @@ mod tests {
         install_binary_atomic(&src, &dst, 0o644).unwrap();
         assert!(!src.exists());
         assert!(dst.exists());
+    }
+
+    #[tokio::test]
+    async fn test_autodirect_provider_config_hardening_and_route_to_parity() {
+        let sd = TestDir::new("ad-hardening-state");
+        let td = TestDir::new("ad-hardening-tmp");
+        let disp = make_dispatcher(sd.path(), td.path(), false).await;
+
+        // 1. set_config rejects provider_path outside /etc/zora/providers/ or with bad chars
+        for bad_path in [
+            "/etc/passwd",
+            "/etc/mihomo/providers/autodirect.yaml",
+            "/etc/zora/providers/../passwd",
+            "/etc/zora/providers/./autodirect.yaml",
+            "/etc/zora/providers/",
+            "autodirect.yaml",
+            "/etc/zora/providers/a\"b.yaml",
+            "/etc/zora/providers/a\\b.yaml",
+            "/etc/zora/providers/a;id.yaml",
+            "/etc/zora/providers/a$x.yaml",
+            "/etc/zora/providers/a b.yaml",
+        ] {
+            let res = disp
+                .rpc_autodirectact(&json!({
+                    "action": "set_config",
+                    "target": { "provider_path": bad_path }
+                }))
+                .await;
+            assert_eq!(
+                res["success"], false,
+                "set_config must reject provider_path={bad_path:?}"
+            );
+        }
+
+        // 2. set_config rejects invalid provider_name
+        let long_name = "a".repeat(65);
+        for bad_name in ["bad name", "a/b", "..", ".", "a;id", "a\"b", long_name.as_str()] {
+            let res = disp
+                .rpc_autodirectact(&json!({
+                    "action": "set_config",
+                    "target": { "provider_name": bad_name }
+                }))
+                .await;
+            assert_eq!(
+                res["success"], false,
+                "set_config must reject provider_name={bad_name:?}"
+            );
+        }
+
+        // 3. normalize_autodirect_cfg strips invalid provider_path & provider_name
+        let mut raw_bad = Map::new();
+        raw_bad.insert("provider_path".to_string(), json!("/etc/passwd"));
+        raw_bad.insert("provider_name".to_string(), json!("bad/name"));
+        let norm_bad = normalize_autodirect_cfg(&raw_bad);
+        assert!(norm_bad.get("provider_path").is_none());
+        assert!(norm_bad.get("provider_name").is_none());
+
+        let mut raw_ok = Map::new();
+        raw_ok.insert(
+            "provider_path".to_string(),
+            json!("/etc/zora/providers/custom.yaml"),
+        );
+        raw_ok.insert("provider_name".to_string(), json!("zora_custom.1"));
+        let norm_ok = normalize_autodirect_cfg(&raw_ok);
+        assert_eq!(
+            norm_ok["provider_path"],
+            "/etc/zora/providers/custom.yaml"
+        );
+        assert_eq!(norm_ok["provider_name"], "zora_custom.1");
+
+        // 4. route_to parity when engine == "none"
+        let long_grp = "g".repeat(129);
+        for bad_grp in ["", "Dev\x07", "Dev\t1", "Dev\x7f", "Proxy Group", long_grp.as_str()] {
+            let res = disp
+                .rpc_autodirectact(&json!({
+                    "action": "route_to",
+                    "target": "ok.example.com",
+                    "group": bad_grp
+                }))
+                .await;
+            assert_eq!(res["success"], false, "group={bad_grp:?} must fail");
+            assert_eq!(res["error"], "invalid group", "group={bad_grp:?}");
+        }
+
+        // engine == "none" with group == "DIRECT" must NOT delegate to add_autodirect_member
+        let none_direct = disp
+            .rpc_autodirectact(&json!({
+                "action": "route_to",
+                "target": "ok.example.com",
+                "group": "DIRECT"
+            }))
+            .await;
+        assert_eq!(none_direct["success"], false);
+        assert_eq!(none_direct["error"], "未检测到代理内核");
+
+        // 5. route_to parity for Mihomo and sing-box
+        for (engine, label) in [("mihomo", "Mihomo"), ("singbox", "sing-box")] {
+            fs::write(
+                td.path().join("zora-proxy-engine.json"),
+                json!({
+                    "engine": engine,
+                    "label": label,
+                    "api": "http://127.0.0.1:9",
+                    "clash_api": "http://127.0.0.1:9"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            disp.invalidate_path(&td.path().join("zora-proxy-engine.json"));
+
+            // Space/UTF-8 custom groups return friendly non-Honk error (not "invalid group")
+            for custom_grp in ["Proxy Group", "🚀 节点选择", "Streaming"] {
+                let res = disp
+                    .rpc_autodirectact(&json!({
+                        "action": "route_to",
+                        "target": "ok.example.com",
+                        "group": custom_grp
+                    }))
+                    .await;
+                assert_eq!(res["success"], false);
+                let err = res["error"].as_str().unwrap_or("");
+                assert!(
+                    err.contains(label) && err.contains(custom_grp),
+                    "expected friendly {label} error for {custom_grp:?}, got: {err}"
+                );
+            }
+
+            // group == "DIRECT" / "direct" delegates to add_autodirect_member (not custom-group error)
+            let direct_res = disp
+                .rpc_autodirectact(&json!({
+                    "action": "route_to",
+                    "target": "ok.example.com",
+                    "group": "direct"
+                }))
+                .await;
+            let direct_err = direct_res["error"].as_str().unwrap_or("");
+            assert!(
+                !direct_err.contains("不支持自定义规则组"),
+                "{engine} direct must delegate to add_autodirect_member, got: {direct_res}"
+            );
+        }
     }
 }
