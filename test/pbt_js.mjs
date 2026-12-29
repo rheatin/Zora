@@ -3508,6 +3508,97 @@ check('P6.33 Apps header custom-hour guard: preset week with folded history neve
 	assert.equal(note.textContent, 'apps.hour_fallback_note', 'custom hourly range with daily-only data must show hour-filter-ignored note');
 });
 
+check('P6.34 Recalibrated x86_64-musl SQLite + 1s RAM/Flash budget calculator & history_db storage metadata', () => {
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
+
+	// 1) Storage item metadata for history_db + refreshStorageCard re-sync + 1s/2s RAM split copy
+	assert.ok(
+		settingsSrc.includes("history_db: 'history_db'") &&
+		settingsSrc.includes("L('SQLite 历史库', 'SQLite History DB')") &&
+		settingsSrc.includes('90 天小时级') && settingsSrc.includes('90d hourly'),
+		'settings.js must register history_db in STORAGE_ALIASES and getStorageItemMeta'
+	);
+	assert.ok(
+		/refreshStorageCard:\s*function\(\)[\s\S]{0,650}self\._syncTs1mEst\(\)/.test(settingsSrc) &&
+		settingsSrc.includes('self._syncTs1mEst = syncTs1mEst;'),
+		'settings.js refreshStorageCard must re-trigger syncTs1mEst after storage status refreshes'
+	);
+	assert.ok(
+		i18nSrc.includes('1s/2s {m2s}'),
+		'i18n.js st.ts_calc_ram_split should label the ring as 1s/2s {m2s}'
+	);
+
+	// 2) Extract actual calcPolicyBudget from settings.js and run numerical assertions in Node
+	const startSig = '\t\t\tvar calcPolicyBudget = function(p) {';
+	const endSig = '\t\t\tvar getRouterRamMb = function() {';
+	const start = settingsSrc.indexOf(startSig);
+	const end = settingsSrc.indexOf(endSig, start);
+	assert.ok(start > 0 && end > start, 'calcPolicyBudget must be cleanly extractable from settings.js');
+	const fnSrc = settingsSrc.slice(start, end);
+	const normBsec = (v) => {
+		const n = (v != null && Number.isFinite(Number(v))) ? Number(v) : 60;
+		return n <= 20 ? 10 : (n <= 45 ? 30 : 60);
+	};
+	const calcPolicyBudget = new Function('normBsec', 'getBudgetCaps', `${fnSrc}\nreturn calcPolicyBudget;`)(
+		normBsec,
+		() => ({ hasSqlite: true, has1s: true })
+	);
+
+	// Empirical PVE CT 102 x86_64-musl (mallocng) measured presets (MiB)
+	const baseLogs = { ld: 35, dh: 30, wp: 7, kb: 256, ev: 800, dl: 2000, fl: 2000, ts2s: 5, bsec: 60, tsH: 24, tsF: 50, tsA: 0 };
+	const presets = [
+		{ name: 'default_7d',     p: { ...baseLogs, '1m': 7,  '1h': 30,  '1d': 90,  app: 7,   pr: 7   }, sqliteMeas: 3.20,  jsonMeas: 2.19 },
+		{ name: 'balanced_30d',   p: { ...baseLogs, '1m': 30, '1h': 30,  '1d': 90,  app: 30,  pr: 30  }, sqliteMeas: 8.81,  jsonMeas: 6.60 },
+		{ name: 'halfyear_180d',  p: { ...baseLogs, '1m': 30, '1h': 180, '1d': 365, app: 180, pr: 180 }, sqliteMeas: 31.26, jsonMeas: 21.47 },
+		{ name: 'year_365d',      p: { ...baseLogs, '1m': 30, '1h': 365, '1d': 365, app: 365, pr: 365 }, sqliteMeas: 47.39, jsonMeas: 31.91 },
+		{ name: 'year_ui_preset', p: { ...baseLogs, '1m': 60, '1h': 365, '1d': 730, app: 365, pr: 365 }, sqliteMeas: 49.19, jsonMeas: 34.09 }
+	];
+	for (const c of presets) {
+		const r = calcPolicyBudget(c.p, { hasSqlite: true, has1s: true });
+		const sqErr = Math.abs(r.sqliteFlash - c.sqliteMeas) / c.sqliteMeas;
+		const jsErr = Math.abs(r.jsonFlash - c.jsonMeas) / c.jsonMeas;
+		const totMeas = c.sqliteMeas + c.jsonMeas;
+		const totEst = r.sqliteFlash + r.jsonFlash;
+		const totErr = Math.abs(totEst - totMeas) / totMeas;
+		assert.ok(sqErr <= 0.03, `${c.name} sqliteFlash ${r.sqliteFlash.toFixed(2)} vs measured ${c.sqliteMeas} exceeded 3% (${(sqErr * 100).toFixed(2)}%)`);
+		assert.ok(jsErr <= 0.03, `${c.name} jsonFlash ${r.jsonFlash.toFixed(2)} vs measured ${c.jsonMeas} exceeded 3% (${(jsErr * 100).toFixed(2)}%)`);
+		assert.ok(totErr <= 0.03, `${c.name} total SQLite+JSON flash ${totEst.toFixed(2)} vs measured ${totMeas.toFixed(2)} exceeded 3% (${(totErr * 100).toFixed(2)}%)`);
+		assert.equal(r.hasSqlite, true);
+		assert.equal(r.has1s, true);
+		assert.equal(r.genDisk, r.genFlash);
+		assert.equal(r.ram2s, r.ram2sTyp);
+		assert.equal(r.ramAgg, r.ramAggTyp);
+	}
+
+	// 3) 90d hourly fold inflection: app_days > 90 marginal daily growth drops by >= 3.5x vs <= 90
+	const p89 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 89, pr: 7 }, { hasSqlite: true, has1s: true });
+	const p90 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 90, pr: 7 }, { hasSqlite: true, has1s: true });
+	const p91 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 91, pr: 7 }, { hasSqlite: true, has1s: true });
+	const dPre = p90.genFlash - p89.genFlash;
+	const dPost = p91.genFlash - p90.genFlash;
+	assert.ok(dPre / dPost >= 3.5, `expected >= 3.5x drop in marginal daily flash after 90d fold, got ${(dPre / dPost).toFixed(2)}x`);
+	assert.ok((p90.sqliteFlash - p89.sqliteFlash) / (p91.sqliteFlash - p90.sqliteFlash) >= 3.5, 'SQLite marginal daily growth must drop >= 3.5x after 90d');
+
+	// 4) On-demand 1s sampling doubles peak 1s/2s ring RAM exactly (2.0x)
+	const p1sOn = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, ts2s: 15, tsF: 100 }, { hasSqlite: true, has1s: true });
+	const p1sOff = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, ts2s: 15, tsF: 100 }, { hasSqlite: true, has1s: false });
+	assert.ok(Math.abs((p1sOn.ram2sPeak / p1sOff.ram2sPeak) - 2.0) < 1e-9, `expected exact 2.0x ram2sPeak with has1s=true, got ${p1sOn.ram2sPeak / p1sOff.ram2sPeak}`);
+	assert.equal(p1sOn.ram2sTyp, p1sOff.ram2sTyp, 'steady 2s background ram2sTyp must stay identical regardless of 1s peak ceiling');
+
+	// 5) Steady genRam with SQLite stays bounded (< 10 MB) even at year_365d due to PRAGMA cache_size=-2000
+	const yr = calcPolicyBudget(presets[3].p, { hasSqlite: true, has1s: true });
+	assert.ok(yr.genRam > 0 && yr.genRam < 10, `expected bounded steady genRam < 10 MB at year_365d, got ${yr.genRam.toFixed(2)} MB`);
+	assert.ok(Math.abs((yr.genRamPeak - yr.genRam) - 1.48) < 1e-9, `expected TrafficRamState surge delta 1.48 MB, got ${(yr.genRamPeak - yr.genRam).toFixed(4)}`);
+
+	// 6) v3 Lua fallback (!hasSqlite): sqliteFlash === 0 and 7d app_hourly fold
+	const v3d7 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 }, { hasSqlite: false, has1s: false });
+	const v3d6 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 6, pr: 7 }, { hasSqlite: false, has1s: false });
+	const v3d8 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 8, pr: 7 }, { hasSqlite: false, has1s: false });
+	assert.equal(v3d7.sqliteFlash, 0, 'v3 Lua fallback must report 0 sqliteFlash');
+	assert.ok((v3d7.jsonFlash - v3d6.jsonFlash) / (v3d8.jsonFlash - v3d7.jsonFlash) >= 3.5, 'v3 Lua fallback must fold app_hourly at 7d');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================
