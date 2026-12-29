@@ -752,19 +752,6 @@ fn trim_text_log_cap(path: &Path, max_lines: usize, max_bytes: usize) -> bool {
     write_text_atomic(path, &content, 0o600).is_ok()
 }
 
-fn prune_oldest_object_keys(obj: &mut Map<String, Value>, max_keep: usize) -> bool {
-    if obj.len() <= max_keep {
-        return false;
-    }
-    let mut keys: Vec<String> = obj.keys().cloned().collect();
-    keys.sort();
-    let remove_n = keys.len().saturating_sub(max_keep);
-    for k in keys.into_iter().take(remove_n) {
-        obj.remove(&k);
-    }
-    true
-}
-
 fn validate_import_data(data: &mut Map<String, Value>) -> Result<(), String> {
     // Validate blocked (MAC -> object)
     if let Some(val) = data.get("blocked").cloned() {
@@ -1701,11 +1688,31 @@ impl ZoraDispatcher {
                 td.join("zora-presence.json"),
                 sd.join("presence.json"),
             ])),
-            "devapps" => Ok(self.remove_paths_counting(&[
-                td.join("zora-devapps.json"),
-                td.join("zora-app-dests.json"),
-                sd.join("devapps.json"),
-            ])),
+            "devapps" => {
+                let appstat = sd.join("appstats.json");
+                let appstat_tmp = td.join("zora-appstats.json");
+                let dev_tmp = td.join("zora-devapps.json");
+                let dev_ckpt = sd.join("devapps.json");
+                let dest_tmp = td.join("zora-app-dests.json");
+                let before = stat_file_bytes(&appstat)
+                    .saturating_add(stat_file_bytes(&appstat_tmp))
+                    .saturating_add(stat_file_bytes(&dev_tmp))
+                    .saturating_add(stat_file_bytes(&dev_ckpt))
+                    .saturating_add(stat_file_bytes(&dest_tmp));
+                let had_ledger = appstat.exists()
+                    || appstat_tmp.exists()
+                    || dev_tmp.exists()
+                    || dev_ckpt.exists();
+                let today = crate::state::format_local_day(now_unix_secs() as i64);
+                let _ = self.mutate_app_ledger(&today, |ledger| {
+                    let ch = ledger.clear_app_data();
+                    Ok((ch, ch || had_ledger))
+                });
+                let _ = fs::remove_file(&dest_tmp);
+                self.invalidate_path(&dest_tmp);
+                let after = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
+                Ok(before.saturating_sub(after))
+            }
             "loginlog" => Ok(self.truncate_paths_counting(&[
                 sd.join("login.log"),
                 sd.join("block-audit.log"),
@@ -1785,18 +1792,18 @@ impl ZoraDispatcher {
                 let appstat = sd.join("appstats.json");
                 let appstat_tmp = td.join("zora-appstats.json");
                 let before = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
-                if appstat.exists() || appstat_tmp.exists() {
-                    let mut st = read_json_object_fresh(&self.appstats_read_path());
-                    st.remove("proxy");
-                    st.remove("node");
-                    st.remove("ph");
-                    st.remove("pdays");
-                    write_json_atomic(&appstat, &Value::Object(st), 0o644)
-                        .map_err(|e| format!("cannot save appstats: {e}"))?;
-                    let _ = fs::remove_file(&appstat_tmp);
-                    self.invalidate_path(&appstat);
-                    self.invalidate_path(&appstat_tmp);
-                }
+                let today = crate::state::format_local_day(now_unix_secs() as i64);
+                self.mutate_app_ledger(&today, |ledger| {
+                    let ch = !ledger.proxy.is_empty()
+                        || !ledger.node.is_empty()
+                        || !ledger.ph.is_empty()
+                        || !ledger.pdays.is_empty();
+                    ledger.proxy.clear();
+                    ledger.node.clear();
+                    ledger.ph.clear();
+                    ledger.pdays.clear();
+                    Ok((ch, ch))
+                })?;
                 let after = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
                 Ok(before.saturating_sub(after))
             }
@@ -1804,29 +1811,36 @@ impl ZoraDispatcher {
                 let appstat = sd.join("appstats.json");
                 let appstat_tmp = td.join("zora-appstats.json");
                 let appips = sd.join("app_ips.json");
+                let dev_tmp = td.join("zora-devapps.json");
+                let dev_ckpt = sd.join("devapps.json");
+                let dest_tmp = td.join("zora-app-dests.json");
                 let before = stat_file_bytes(&appstat)
                     .saturating_add(stat_file_bytes(&appstat_tmp))
-                    .saturating_add(stat_file_bytes(&appips));
-                let mut st = read_json_object_fresh(&self.appstats_read_path());
-                // Preserve proxy ledger fields (proxy, node, ph, pdays)
-                for k in [
-                    "apps", "dev", "hist", "apps_up", "apps_dn", "dev_up", "dev_dn", "apps_4w",
-                    "dev_4w",
-                ] {
-                    st.insert(k.to_string(), json!({}));
-                }
-                st.remove("low");
-                write_json_atomic(&appstat, &Value::Object(st), 0o644)
-                    .map_err(|e| format!("cannot save appstats: {e}"))?;
-                let _ = fs::remove_file(&appstat_tmp);
+                    .saturating_add(stat_file_bytes(&appips))
+                    .saturating_add(stat_file_bytes(&dev_tmp))
+                    .saturating_add(stat_file_bytes(&dev_ckpt))
+                    .saturating_add(stat_file_bytes(&dest_tmp));
+                let had_ledger = appstat.exists()
+                    || appstat_tmp.exists()
+                    || dev_tmp.exists()
+                    || dev_ckpt.exists();
+                let today = crate::state::format_local_day(now_unix_secs() as i64);
+                self.mutate_app_ledger(&today, |ledger| {
+                    // Preserve proxy ledger fields (proxy, node, ph, pdays) only.
+                    let ch = ledger.clear_app_data();
+                    Ok((ch, ch || had_ledger))
+                })?;
+                let _ = fs::remove_file(&dest_tmp);
+                self.invalidate_path(&dest_tmp);
                 write_json_atomic(&appips, &json!({}), 0o644)
                     .map_err(|e| format!("cannot save app_ips: {e}"))?;
-                self.invalidate_path(&appstat);
-                self.invalidate_path(&appstat_tmp);
                 self.invalidate_path(&appips);
                 let after = stat_file_bytes(&appstat)
                     .saturating_add(stat_file_bytes(&appstat_tmp))
-                    .saturating_add(stat_file_bytes(&appips));
+                    .saturating_add(stat_file_bytes(&appips))
+                    .saturating_add(stat_file_bytes(&dev_tmp))
+                    .saturating_add(stat_file_bytes(&dev_ckpt))
+                    .saturating_add(stat_file_bytes(&dest_tmp));
                 Ok(before.saturating_sub(after))
             }
             "timeslice_archive" | "timeslice-archive" => {
@@ -1924,26 +1938,24 @@ impl ZoraDispatcher {
 
         // Apply immediate retention pruning where applicable
         let mut warnings: Vec<&'static str> = Vec::new();
-        let appstat_path = self.state_path("appstats.json");
-        let appstat_tmp = self.tmp_path("zora-appstats.json");
-        if appstat_path.exists() || appstat_tmp.exists() {
-            let mut st = read_json_object_fresh(&self.appstats_read_path());
-            let mut changed = false;
-            if let Some(Value::Object(pdays)) = st.get_mut("pdays") {
-                changed |= prune_oldest_object_keys(pdays, pol.ledger_days as usize);
-            }
-            if let Some(Value::Object(hist)) = st.get_mut("hist") {
-                changed |= prune_oldest_object_keys(hist, pol.app_days as usize);
-            }
-            if changed {
-                if write_json_atomic(&appstat_path, &Value::Object(st), 0o644).is_err() {
-                    warnings.push("appstat");
-                } else {
-                    let _ = fs::remove_file(&appstat_tmp);
-                    self.invalidate_path(&appstat_path);
-                    self.invalidate_path(&appstat_tmp);
-                }
-            }
+        let today = crate::state::format_local_day(now_unix_secs() as i64);
+        if self
+            .mutate_app_ledger(&today, |ledger| {
+                let retention = ledger.apply_retention(
+                    &today,
+                    pol.app_days as usize,
+                    pol.ledger_days as usize,
+                    crate::state::app_hourly_keep_days(pol.app_days),
+                    2000,
+                    1500,
+                    400,
+                    300,
+                );
+                Ok((retention, retention))
+            })
+            .is_err()
+        {
+            warnings.push("appstat");
         }
 
         let cap_bytes = (pol.log_max_kb as usize).saturating_mul(1024);
@@ -3658,7 +3670,12 @@ mod tests {
                 "apps": {"YouTube": 500},
                 "proxy": {"Proxy": 900},
                 "pdays": {"2026-01-01": {}, "2026-01-02": {}, "2026-01-03": {}, "2026-01-04": {}, "2026-01-05": {}, "2026-01-06": {}, "2026-01-07": {}, "2026-01-08": {}},
-                "hist": {"2026-01-01": {}, "2026-01-02": {}, "2026-01-03": {}, "2026-01-04": {}}
+                "hist": {
+                    "2026-01-01": {"apps": {"A": 1}, "dev": {"192.168.1.2": {"A": 1}}},
+                    "2026-01-02": {"apps": {"A": 1}, "dev": {"192.168.1.2": {"A": 1}}},
+                    "2026-01-03": {"apps": {"A": 1}, "dev": {"192.168.1.2": {"A": 1}}},
+                    "2026-01-04": {"apps": {"A": 1}, "dev": {"192.168.1.2": {"A": 1}}}
+                }
             }),
             0o644,
         )
@@ -3683,17 +3700,18 @@ mod tests {
         assert_eq!(pol_res["success"], true);
         assert_eq!(pol_res["policy"]["app_days"], 3); // clamped to min 3
         assert_eq!(pol_res["policy"]["log_max_kb"], 16384); // clamped to max 16384
-        // Verify appstats.json pdays pruned to 7 and hist pruned to 3
+        // Verify unified ledger migrated, pdays pruned to 7, days pruned to 3
         let st_after_pol = read_json_object_fresh(&disp.state_path("appstats.json"));
+        assert_eq!(st_after_pol["v"], json!(2));
         assert_eq!(st_after_pol["pdays"].as_object().unwrap().len(), 7);
-        assert_eq!(st_after_pol["hist"].as_object().unwrap().len(), 3);
+        assert_eq!(st_after_pol["days"].as_object().unwrap().len(), 3);
 
         // Clean appstats preserves proxyledger
         let cl_app =
             disp.rpc_storageclean(&json!({"target": "appstats", "confirm": "yes"}));
         assert_eq!(cl_app["success"], true);
         let st_after_app = read_json_object_fresh(&disp.state_path("appstats.json"));
-        assert!(st_after_app["apps"].as_object().unwrap().is_empty());
+        assert!(st_after_app["days"].as_object().unwrap().is_empty());
         assert_eq!(st_after_app["proxy"]["Proxy"], 900);
 
         // Clean wal specifically

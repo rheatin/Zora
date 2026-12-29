@@ -781,7 +781,7 @@ return view.extend({
 						}
 					} else self.capabilities = snapRes;
 				}
-				if (appsIdx >= 0) self.appStats = res[appsIdx] || {};
+				if (appsIdx >= 0) { self.appStats = res[appsIdx] || {}; self.updateAppsHeader(); }
 				if (qosListIdx >= 0) self.qosRules = (res[qosListIdx] && res[qosListIdx].rules) || [];
 				if (logsIdx >= 0) self.logEntries = (res[logsIdx] && res[logsIdx].entries) || [];
 				if (tagIdx >= 0) self.tagData = res[tagIdx] || {};
@@ -1628,7 +1628,7 @@ return view.extend({
 			});
 			return E('div', { 'class': 'bento-inner' }, [
 				E('div', { 'class': 'card-head' }, [
-					E('div', { 'class': 'card-head-left' }, [E('h2', { 'class': 'card-title' }, meta.title)]),
+					E('div', { 'class': 'card-head-left' }, [E('h2', { 'class': 'card-title' }, meta.title), E('span', { 'class': 'zora-muted-note', 'id': 'zora-apps-hour-note', 'hidden': 'hidden' })]),
 					E('div', { 'class': 'card-head-right' }, [
 						E('div', { 'class': 'seg-control zora-mini-seg' }, [{ k: 'app', l: T('apps.mode_app') }, { k: 'device', l: T('apps.mode_device') }].map(function(o) {
 							return E('button', { 'type': 'button', 'class': 'seg-btn' + (self.appsViewMode === o.k ? ' is-active' : ''), 'data-app-mode': o.k, 'click': function() { self.appsViewMode = o.k; self.updateAppsHeader(); self.updateAppsCard(); } }, o.l);
@@ -2631,6 +2631,22 @@ return view.extend({
 				if (!m) return String(ymd || '');
 				return en ? (['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(m[2]) - 1] + ' ' + Number(m[3])) : (Number(m[2]) + '月' + Number(m[3]) + '日');
 			};
+			var parseK = function(raw) {
+				var m = /^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}))?$/.exec(String(raw || '').trim());
+				return m ? { ymd: m[1] + '-' + m[2] + '-' + m[3], hr: m[4] != null ? m[4] : null } : null;
+			};
+			var sK = parseK(this.appsCustomStart), eK = parseK(this.appsCustomEnd);
+			if (sK && eK && (sK.hr != null || eK.hr != null)) {
+				var fullDay = sK.hr === '00' && eK.hr === '23';
+				if (!fullDay) {
+					if (sK.ymd === eK.ymd) {
+						if (sK.hr === eK.hr) return fmtMd(sK.ymd) + ' ' + sK.hr + (en ? ':00' : '时');
+						return fmtMd(sK.ymd) + ' ' + (sK.hr || '00') + '–' + (eK.hr || '23');
+					}
+					return fmtMd(sK.ymd) + ' ' + (sK.hr || '00') + '–' + fmtMd(eK.ymd) + ' ' + (eK.hr || '23');
+				}
+				return sK.ymd === eK.ymd ? fmtMd(sK.ymd) : (fmtMd(sK.ymd) + '–' + fmtMd(eK.ymd));
+			}
 			return this.appsCustomStart === this.appsCustomEnd ? fmtMd(this.appsCustomStart) : (fmtMd(this.appsCustomStart) + '–' + fmtMd(this.appsCustomEnd));
 		}
 		return T('range.today');
@@ -2641,7 +2657,7 @@ return view.extend({
 		var call = (range === 'custom' && startDate && endDate) ? zrpc.callAppStats('custom', startDate, endDate) : zrpc.callAppStats(range);
 		return Promise.all([safeCall(call), safeCall(zrpc.callQosList())]).then(function(r) {
 			if (aSeq !== self._appsReqSeq) return;
-			self.appStats = r[0] || {}; self.qosRules = (r[1] && r[1].rules) || []; self.updateAppsCard();
+			self.appStats = r[0] || {}; self.qosRules = (r[1] && r[1].rules) || []; self.updateAppsHeader(); self.updateAppsCard();
 		});
 	},
 
@@ -2659,7 +2675,7 @@ return view.extend({
 		pop.innerHTML =
 			'<div class="sheet-grabber" aria-hidden="true"></div>' +
 			'<div class="zora-range-pop-head"><div><div class="zora-range-pop-title">' + esc(en ? 'Time Range' : '时间范围选择') +
-			'</div><div class="zora-overlay-sub">' + esc(en ? 'Filter app and per-device traffic rankings' : '筛选应用与终端应用流量排行') +
+			'</div><div class="zora-overlay-sub">' + esc(en ? 'Filter app and per-device traffic by date and hour' : '按日期与小时筛选应用与终端流量排行') +
 			'</div></div>' + hBtn('btn-ghost is-sm', esc(T('common.close')), { id: 'zora-apps-cal-close' }) + '</div>' +
 			'<div id="zora-apps-cal-host"></div>';
 		var closePop = function() {
@@ -2674,10 +2690,19 @@ return view.extend({
 		asArr(this.appStats && this.appStats.avail_days).forEach(function(d) {
 			if (d) activeDays[String(d).slice(0, 10)] = true;
 		});
+		var parseKey = function(raw) {
+			var m = /^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}))?/.exec(String(raw || '').trim());
+			return m ? { ymd: m[1] + '-' + m[2] + '-' + m[3], hr: m[4] != null ? Number(m[4]) : null } : null;
+		};
 		var nowD = new Date(), curRange = this.appsRange || 'today';
 		var startDate = zui.fmtYmd(nowD), endDate = startDate;
+		var startHour = 0, endHour = 23;
 		if (curRange === 'custom' && this.appsCustomStart && this.appsCustomEnd) {
-			startDate = this.appsCustomStart; endDate = this.appsCustomEnd;
+			var sP = parseKey(this.appsCustomStart), eP = parseKey(this.appsCustomEnd);
+			startDate = (sP && sP.ymd) || this.appsCustomStart;
+			endDate = (eP && eP.ymd) || this.appsCustomEnd;
+			if (sP && sP.hr != null) startHour = Math.max(0, Math.min(23, sP.hr));
+			if (eP && eP.hr != null) endHour = Math.max(0, Math.min(23, eP.hr));
 		} else if (curRange === 'yesterday') {
 			startDate = zui.fmtYmd(new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate() - 1));
 			endDate = startDate;
@@ -2694,8 +2719,10 @@ return view.extend({
 			activePreset: curRange,
 			startDate: startDate,
 			endDate: endDate,
+			startHour: startHour,
+			endHour: endHour,
 			activeDays: activeDays,
-			showHours: false,
+			showHours: true,
 			applyLabel: en ? 'Apply' : '查看',
 			onCancel: closePop,
 			onPreset: function(k) {
@@ -2703,12 +2730,15 @@ return view.extend({
 				self._fetchAppsForRange(k);
 			},
 			onApply: function(res) {
-				self.appsCustomStart = res.startDate; self.appsCustomEnd = res.endDate;
+				var fullDay = (res.startHour === 0 && res.endHour === 23);
+				var sKey = fullDay ? res.startDate : (res.startKey || res.startDate);
+				var eKey = fullDay ? res.endDate : (res.endKey || res.endDate);
+				self.appsCustomStart = sKey; self.appsCustomEnd = eKey;
 				self.appsRange = 'custom'; closePop(); self.updateAppsHeader();
-				self._fetchAppsForRange('custom', res.startDate, res.endDate);
+				self._fetchAppsForRange('custom', sKey, eKey);
 			}
 		});
-		positionAnchoredPopover(pop, anchor, 468, 360);
+		positionAnchoredPopover(pop, anchor, 468, 390);
 		if (window.ZoraShell && window.ZoraShell.bindSheetSwipe) window.ZoraShell.bindSheetSwipe(pop, closePop);
 		void pop.offsetWidth; pop.classList.add('is-open');
 		pop.querySelector('#zora-apps-cal-close').addEventListener('click', closePop);
@@ -2718,12 +2748,25 @@ return view.extend({
 		if (!this.cardEls.apps) return;
 		this.cardEls.apps.querySelectorAll('[data-app-mode]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-app-mode') === this.appsViewMode); }, this);
 		var rngBtn = this.cardEls.apps.querySelector('#zora-apps-range-btn');
+		var st = this.appStats || {};
+		var customHour = this.appsRange === 'custom' && (/\s+\d{2}$/.test(String(this.appsCustomStart || '')) || /\s+\d{2}$/.test(String(this.appsCustomEnd || '')));
+		var fallbackDaily = !!st.fallback_daily_only || (customHour && st.hourly_available === false);
+		var dailyOnly = st.hourly_available === false;
+		var noteEl = this.cardEls.apps.querySelector('#zora-apps-hour-note');
+		if (noteEl) {
+			var noteTxt = fallbackDaily ? zi18n.t('apps.hour_fallback_note') : (dailyOnly ? zi18n.t('apps.daily_only_note') : '');
+			noteEl.textContent = noteTxt;
+			noteEl.hidden = !noteTxt;
+			noteEl.title = noteTxt ? zi18n.t('apps.daily_only_tip') : '';
+		}
 		if (rngBtn) {
 			var isCustom = (this.appsRange === 'custom' && this.appsCustomStart && this.appsCustomEnd);
 			var lbl = rngBtn.querySelector('.zora-range-trigger-lbl');
 			if (lbl) lbl.textContent = this.getAppsRangeLabel();
 			rngBtn.classList.toggle('is-active', !!isCustom);
 			var tip = isCustom ? (this.appsCustomStart + ' ~ ' + this.appsCustomEnd) : Ltxt('选择应用统计时间范围', 'Select app stats time range');
+			if (fallbackDaily) tip += ' · ' + zi18n.t('apps.hour_fallback_note');
+			else if (dailyOnly) tip += ' · ' + zi18n.t('apps.daily_only_note');
 			rngBtn.title = tip; rngBtn.setAttribute('aria-label', tip);
 		}
 	},

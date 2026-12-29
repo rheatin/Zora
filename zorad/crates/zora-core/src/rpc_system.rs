@@ -2427,8 +2427,6 @@ impl ZoraDispatcher {
         ];
         let presence_flash = vec![sd.join("presence.json")];
         let presence_tmpfs = vec![td.join("zora-presence.json")];
-        let devapps_flash = vec![sd.join("devapps.json")];
-        let devapps_tmpfs = vec![td.join("zora-devapps.json"), td.join("zora-app-dests.json")];
         let loginlog_flash = vec![sd.join("login.log"), sd.join("block-audit.log")];
         let evlog_tmpfs = vec![td.join("zora-events.log")];
         let dnshits_flash = vec![sd.join("dnshits.json")];
@@ -2567,7 +2565,7 @@ impl ZoraDispatcher {
 
         // 3. appstats
         let appstats_files = vec![appstat, appips];
-        let appstats_tmpfs = vec![td.join("zora-appstats.json")];
+        let appstats_tmpfs = vec![td.join("zora-appstats.json"), td.join("zora-app-dests.json")];
         push_item(
             &mut items,
             "appstats",
@@ -2589,20 +2587,6 @@ impl ZoraDispatcher {
             Some(&presence_flash),
             Some(&presence_tmpfs),
             format!("25h slots · 300 events · {}d offline", pol.presence_days),
-            None,
-            false,
-            &mut seen_flash,
-            &mut seen_tmpfs,
-        );
-
-        // 5. devapps
-        push_item(
-            &mut items,
-            "devapps",
-            "flash+tmpfs",
-            Some(&devapps_flash),
-            Some(&devapps_tmpfs),
-            format!("{}d rolling", pol.app_days),
             None,
             false,
             &mut seen_flash,
