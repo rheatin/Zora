@@ -47,7 +47,7 @@ const EXPORT_MAX_TOTAL_BYTES: u64 = 900 * 1024;
 
 /// In-memory cache TTLs (strictly RAM-only, never persisted to disk).
 const STUN_CACHE_TTL: Duration = Duration::from_secs(60);
-const UPDATE_CACHE_TTL: Duration = Duration::from_secs(900);
+const UPDATE_CACHE_TTL: Duration = Duration::from_secs(7200);
 
 const GITHUB_RELEASE_API: &str = "https://api.github.com/repos/rheatin/Zora/releases/latest";
 const GITHUB_RELEASE_WEB: &str = "https://github.com/rheatin/Zora/releases/latest";
@@ -1427,6 +1427,476 @@ fn parse_release_redirect_response(cur: &str, now: u64, redirect_line: &str) -> 
     }
 
     None
+}
+
+const RELEASE_NOTES_MAX_SCAN_BYTES: usize = 512 * 1024;
+const RELEASE_NOTES_MAX_BYTES: usize = 4000;
+
+fn find_html_tag_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let limit = bytes.len().min(start.saturating_add(4096));
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < limit {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    // Fallback to unquoted `>` in case of an unclosed quote inside malformed HTML.
+    s[start..limit].find('>').map(|rel| start + rel)
+}
+
+fn is_self_closing_tag_inner(inner: &[u8]) -> bool {
+    inner
+        .iter()
+        .rev()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'/')
+}
+
+fn is_opening_div_tag(slice: &[u8]) -> bool {
+    slice.len() >= 5
+        && slice[0] == b'<'
+        && slice[1..4].eq_ignore_ascii_case(b"div")
+        && (slice[4].is_ascii_whitespace() || slice[4] == b'>' || slice[4] == b'/')
+}
+
+fn is_closing_div_tag(slice: &[u8]) -> bool {
+    slice.len() >= 6
+        && slice[0] == b'<'
+        && slice[1] == b'/'
+        && slice[2..5].eq_ignore_ascii_case(b"div")
+        && (slice[5].is_ascii_whitespace() || slice[5] == b'>')
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn tag_has_markdown_body_class(attrs: &str) -> bool {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let attr_name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            let slice = &attrs[val_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            slice
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            &attrs[val_start..i]
+        };
+        if attr_name.eq_ignore_ascii_case("class") && contains_ascii_ci(val, "markdown-body") {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_markdown_body_open_tag(html: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rel_lt = html[pos..].find('<')?;
+        let lt = pos + rel_lt;
+        if bytes[lt..].starts_with(b"<!--") {
+            let end = html[lt + 4..].find("-->")?;
+            pos = lt + 4 + end + 3;
+            continue;
+        }
+        if is_opening_div_tag(&bytes[lt..]) {
+            let gt = find_html_tag_end(html, lt + 4)?;
+            let inner = &html[lt + 4..gt];
+            if !is_self_closing_tag_inner(inner.as_bytes()) && tag_has_markdown_body_class(inner) {
+                return Some(gt + 1);
+            }
+            pos = gt + 1;
+        } else {
+            pos = lt + 1;
+        }
+    }
+    None
+}
+
+fn extract_markdown_body_block(html: &str) -> Option<&str> {
+    let body_start = find_markdown_body_open_tag(html)?;
+    let mut scan_limit = html
+        .len()
+        .min(body_start.saturating_add(RELEASE_NOTES_MAX_SCAN_BYTES));
+    while scan_limit > body_start && !html.is_char_boundary(scan_limit) {
+        scan_limit -= 1;
+    }
+    let bytes = html.as_bytes();
+    let mut depth = 1usize;
+    let mut pos = body_start;
+    let mut first_close_div: Option<usize> = None;
+
+    while pos < scan_limit {
+        let Some(rel_lt) = html[pos..scan_limit].find('<') else {
+            break;
+        };
+        let lt = pos + rel_lt;
+        if bytes[lt..scan_limit].starts_with(b"<!--") {
+            let Some(end) = html[lt + 4..scan_limit].find("-->") else {
+                break;
+            };
+            pos = lt + 4 + end + 3;
+            continue;
+        }
+        if is_closing_div_tag(&bytes[lt..scan_limit]) {
+            if first_close_div.is_none() {
+                first_close_div = Some(lt);
+            }
+            depth -= 1;
+            if depth == 0 {
+                return Some(&html[body_start..lt]);
+            }
+            let Some(rel_gt) = html[lt + 5..scan_limit].find('>') else {
+                break;
+            };
+            pos = lt + 5 + rel_gt + 1;
+        } else if is_opening_div_tag(&bytes[lt..scan_limit]) {
+            let Some(gt) = find_html_tag_end(&html[..scan_limit], lt + 4) else {
+                break;
+            };
+            if !is_self_closing_tag_inner(&bytes[lt + 4..gt]) {
+                depth += 1;
+            }
+            pos = gt + 1;
+        } else {
+            pos = lt + 1;
+        }
+    }
+
+    first_close_div.map(|end| &html[body_start..end])
+}
+
+fn strip_html_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0usize;
+    while let Some(rel_start) = s[pos..].find("<!--") {
+        let start = pos + rel_start;
+        out.push_str(&s[pos..start]);
+        let after_open = start + 4;
+        if let Some(rel_end) = s[after_open..].find("-->") {
+            pos = after_open + rel_end + 3;
+        } else {
+            return out;
+        }
+    }
+    out.push_str(&s[pos..]);
+    out
+}
+
+fn convert_html_tags_to_markdown(block: &str) -> String {
+    let normalized = block.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned = strip_html_comments(&normalized);
+    let bytes = cleaned.as_bytes();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let Some(gt) = find_html_tag_end(&cleaned, i + 1) else {
+            i += 1;
+            continue;
+        };
+        let inner = cleaned[i + 1..gt].trim_start();
+        let Some(&first) = inner.as_bytes().first() else {
+            i += 1;
+            continue;
+        };
+        if !(first.is_ascii_alphabetic() || matches!(first, b'/' | b'!' | b'?')) {
+            i += 1;
+            continue;
+        }
+
+        out.push_str(&cleaned[chunk_start..i]);
+        let (is_closing, rest) = if let Some(r) = inner.strip_prefix('/') {
+            (true, r.trim_start())
+        } else {
+            (false, inner)
+        };
+        let name_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        let tag_name = &rest[..name_len];
+        let after_name = rest.as_bytes().get(name_len).copied();
+        let valid_boundary = matches!(after_name, None | Some(b'/' | b'>'))
+            || after_name.is_some_and(|b| b.is_ascii_whitespace());
+
+        let mut next_i = gt + 1;
+        if valid_boundary {
+            if !is_closing {
+                if tag_name.eq_ignore_ascii_case("br") {
+                    out.push('\n');
+                } else if tag_name.eq_ignore_ascii_case("h1")
+                    || tag_name.eq_ignore_ascii_case("h2")
+                    || tag_name.eq_ignore_ascii_case("h3")
+                    || tag_name.eq_ignore_ascii_case("h4")
+                {
+                    out.push_str("\n### ");
+                    while next_i < bytes.len() && matches!(bytes[next_i], b' ' | b'\t' | b'\n') {
+                        next_i += 1;
+                    }
+                } else if tag_name.eq_ignore_ascii_case("code") {
+                    out.push('`');
+                } else if tag_name.eq_ignore_ascii_case("strong")
+                    || tag_name.eq_ignore_ascii_case("b")
+                {
+                    out.push_str("**");
+                } else if tag_name.eq_ignore_ascii_case("li") {
+                    out.push_str("\n- ");
+                    while next_i < bytes.len() && matches!(bytes[next_i], b' ' | b'\t' | b'\n') {
+                        next_i += 1;
+                    }
+                }
+            } else if tag_name.eq_ignore_ascii_case("p")
+                || tag_name.eq_ignore_ascii_case("li")
+                || tag_name.eq_ignore_ascii_case("div")
+                || tag_name.eq_ignore_ascii_case("h1")
+                || tag_name.eq_ignore_ascii_case("h2")
+                || tag_name.eq_ignore_ascii_case("h3")
+                || tag_name.eq_ignore_ascii_case("h4")
+                || tag_name.eq_ignore_ascii_case("h5")
+                || tag_name.eq_ignore_ascii_case("h6")
+            {
+                out.push('\n');
+            } else if tag_name.eq_ignore_ascii_case("code") {
+                out.push('`');
+            } else if tag_name.eq_ignore_ascii_case("strong") || tag_name.eq_ignore_ascii_case("b")
+            {
+                out.push_str("**");
+            }
+        }
+        i = next_i;
+        chunk_start = next_i;
+    }
+
+    out.push_str(&cleaned[chunk_start..]);
+    out
+}
+
+fn decode_html_entities(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        let max_semi = (i + 13).min(bytes.len());
+        let Some(semi) = (i + 1..max_semi).find(|&j| bytes[j] == b';') else {
+            i += 1;
+            continue;
+        };
+        let entity = &s[i + 1..semi];
+        if entity.is_empty()
+            || !entity
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'#')
+        {
+            i += 1;
+            continue;
+        }
+
+        let decoded_char = if let Some(hex) = entity
+            .strip_prefix("#x")
+            .or_else(|| entity.strip_prefix("#X"))
+        {
+            u32::from_str_radix(hex, 16)
+                .ok()
+                .filter(|&c| c != 0)
+                .and_then(char::from_u32)
+        } else if let Some(dec) = entity.strip_prefix('#') {
+            dec.parse::<u32>()
+                .ok()
+                .filter(|&c| c != 0)
+                .and_then(char::from_u32)
+        } else {
+            None
+        };
+
+        let decoded_str = if decoded_char.is_some() {
+            None
+        } else if entity.eq_ignore_ascii_case("amp") {
+            Some("&")
+        } else if entity.eq_ignore_ascii_case("lt") {
+            Some("<")
+        } else if entity.eq_ignore_ascii_case("gt") {
+            Some(">")
+        } else if entity.eq_ignore_ascii_case("quot") {
+            Some("\"")
+        } else if entity.eq_ignore_ascii_case("apos") {
+            Some("'")
+        } else if entity.eq_ignore_ascii_case("nbsp") {
+            Some(" ")
+        } else if entity.eq_ignore_ascii_case("mdash") {
+            Some("\u{2014}")
+        } else if entity.eq_ignore_ascii_case("ndash") {
+            Some("\u{2013}")
+        } else if entity.eq_ignore_ascii_case("middot") {
+            Some("\u{00B7}")
+        } else {
+            None
+        };
+
+        if let Some(ch) = decoded_char {
+            out.push_str(&s[chunk_start..i]);
+            out.push(ch);
+            i = semi + 1;
+            chunk_start = i;
+        } else if let Some(rep) = decoded_str {
+            out.push_str(&s[chunk_start..i]);
+            out.push_str(rep);
+            i = semi + 1;
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+
+    out.push_str(&s[chunk_start..]);
+    out
+}
+
+/// Extract and convert GitHub release page HTML (`<div class="...markdown-body...">`)
+/// into clean Markdown release notes (mirrors v3 Lua `extract_markdown_body`).
+fn extract_release_notes_from_html(html: &str) -> String {
+    let Some(block) = extract_markdown_body_block(html) else {
+        return String::new();
+    };
+    if block.is_empty() {
+        return String::new();
+    }
+
+    let md = convert_html_tags_to_markdown(block);
+    let decoded = decode_html_entities(&md);
+
+    let mut lines: Vec<&str> = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in decoded.split('\n') {
+        let l = raw_line.trim_matches([' ', '\t']);
+        if l.is_empty() {
+            if !lines.is_empty() && !prev_blank {
+                lines.push("");
+                prev_blank = true;
+            }
+        } else {
+            if prev_blank
+                && l.starts_with("- ")
+                && lines.len() >= 2
+                && (lines[lines.len() - 2].starts_with("- ")
+                    || lines[lines.len() - 2].starts_with("### "))
+            {
+                lines.pop();
+            }
+            lines.push(l);
+            prev_blank = false;
+        }
+    }
+    while matches!(lines.last(), Some(&"")) {
+        lines.pop();
+    }
+    let out = lines.join("\n");
+    utf8_trunc(&out, RELEASE_NOTES_MAX_BYTES).to_string()
+}
+
+fn is_valid_github_release_url(html_url: &str) -> bool {
+    html_url.starts_with("https://github.com/")
+        && !html_url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        && !html_url.chars().any(char::is_whitespace)
+}
+
+/// Fetch a GitHub release tag HTML page and extract its Markdown release notes
+/// when the GitHub REST API is rate-limited (403/429).
+async fn fetch_release_notes_html(html_url: &str) -> String {
+    if !is_valid_github_release_url(html_url) {
+        return String::new();
+    }
+    let fut = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "1048576",
+            "-H",
+            "User-Agent: Mozilla/5.0",
+            html_url,
+        ])
+        .output();
+    match timeout(Duration::from_secs(12), fut).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let html = String::from_utf8_lossy(&out.stdout);
+            extract_release_notes_from_html(&html)
+        }
+        _ => String::new(),
+    }
 }
 
 /// Pure RFC 5389 STUN Binding Success Response parser for deterministic offline testing.
@@ -4457,7 +4927,21 @@ impl ZoraDispatcher {
                 Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
                 _ => String::new(),
             };
-            if let Some(res) = parse_release_redirect_response(&cur, now, &rline) {
+            if let Some(mut res) = parse_release_redirect_response(&cur, now, &rline) {
+                if res.get("status").and_then(|v| v.as_str()) != Some("no_release") {
+                    if let Some(html_url) = res
+                        .get("html_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                    {
+                        let body = fetch_release_notes_html(&html_url).await;
+                        if !body.is_empty() {
+                            if let Some(obj) = res.as_object_mut() {
+                                obj.insert("body".to_string(), Value::String(body));
+                            }
+                        }
+                    }
+                }
                 if let Ok(mut guard) = self.update_cache.lock() {
                     *guard = Some((Instant::now(), res.clone()));
                 }
@@ -5538,6 +6022,67 @@ mod tests {
         )
         .is_none());
         assert!(parse_release_redirect_response("4.1.3", now, "302 not-a-url").is_none());
+    }
+
+    #[test]
+    fn test_extract_release_notes_from_github_html() {
+        // 1. Nested markdown-heading div + inline tags + HTML entities
+        let html = concat!(
+            "<html><body><div data-class=\"markdown-body\">wrong</div>",
+            "<div data-pjax=\"true\" class=\"markdown-body my-3\">",
+            "<div class=\"markdown-heading\"><h3>Features</h3></div>",
+            "<ul><li><strong>[zorad]</strong> <code>appstats</code> &amp; &quot;fast&quot; &#39;notes&#39;</li></ul>",
+            "</div><div>trailing outside</div></body></html>"
+        );
+        assert_eq!(
+            extract_release_notes_from_html(html),
+            "### Features\n- **[zorad]** `appstats` & \"fast\" 'notes'"
+        );
+
+        // 2. Comments, multiple sections, consecutive bullets, paragraphs, <br/>, named & numeric entities
+        let rich = concat!(
+            "<DIV CLASS='release-notes markdown-body'>\n",
+            "<!-- internal comment </div> -->\n",
+            "<div class=\"markdown-heading\"><h2>\n  What&apos;s New\n</h2></div>\n",
+            "<ul>\n",
+            "<li><b>Core</b>: A &mdash; B &ndash; C &middot; D&nbsp;</li>\n",
+            "<li>Unicode &#65; &#x27;ok&#x27; &lt;tag&gt;</li>\n",
+            "</ul>\n",
+            "<p>Line 1<br/>Line 2</p>\n",
+            "<p>Second paragraph</p>\n",
+            "</DIV>"
+        );
+        assert_eq!(
+            extract_release_notes_from_html(rich),
+            "### What's New\n- **Core**: A \u{2014} B \u{2013} C \u{00B7} D\n- Unicode A 'ok' <tag>\n\nLine 1\nLine 2\n\nSecond paragraph"
+        );
+
+        // 3. Missing markdown-body -> empty string
+        assert_eq!(
+            extract_release_notes_from_html("<html><body><div>no notes</div></body></html>"),
+            ""
+        );
+
+        // 4. UTF-8 truncation at 4000 bytes never splits a multi-byte char
+        let long_cjk = format!(
+            "<div class=\"markdown-body\"><p>{}</p></div>",
+            "更".repeat(2000)
+        );
+        let trunc = extract_release_notes_from_html(&long_cjk);
+        assert!((3997..=4000).contains(&trunc.len()));
+
+        // 5. URL validation blocks non-GitHub hosts, whitespace, and control chars
+        assert!(is_valid_github_release_url(
+            "https://github.com/rheatin/Zora/releases/tag/v4.2.0"
+        ));
+        assert!(!is_valid_github_release_url("http://github.com/rheatin/Zora"));
+        assert!(!is_valid_github_release_url("https://evil.example/releases"));
+        assert!(!is_valid_github_release_url(
+            "https://github.com/rheatin/Zora --output /tmp/x"
+        ));
+        assert!(!is_valid_github_release_url(
+            "https://github.com/rheatin/Zora\nfoo"
+        ));
     }
 
     #[tokio::test]
