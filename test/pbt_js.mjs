@@ -2196,11 +2196,11 @@ check('P6.21 Batch 1 UX acceptance: mobile icon targets, confirms, Topology sect
 	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 
-	// #1 Mobile/coarse icon tap targets + visible boundaries + >=6px row gap.
-	const touchRe = /@media \(hover: none\), \(pointer: coarse\)\s*\{[\s\S]*?\.zora-act-ico\s*\{[^}]*width:\s*36px[^}]*height:\s*36px[^}]*min-width:\s*36px[^}]*min-height:\s*36px[^}]*background:\s*var\(--surface-recessed\)[^}]*border-color:\s*var\(--hairline\)/;
-	const mobRe = /@media \(max-width: 760px\)\s*\{[\s\S]*?\.zora-act-ico\s*\{[^}]*width:\s*36px[^}]*height:\s*36px[^}]*min-width:\s*36px[^}]*min-height:\s*36px[^}]*background:\s*var\(--surface-recessed\)[^}]*border-color:\s*var\(--hairline\)/;
-	assert.ok(touchRe.test(css), 'coarse-pointer icon buttons must be >=36x36 with recessed bg + hairline border');
-	assert.ok(mobRe.test(css), 'narrow-mobile icon buttons must be >=36x36 with recessed bg + hairline border');
+	// #1 Mobile/coarse icon tap targets: sleek borderless 24x24 visual + invisible 36x36 ::after touch hit area + >=6px row gap.
+	const touchRe = /@media \(hover: none\), \(pointer: coarse\)\s*\{[\s\S]*?\.zora-act-ico\s*\{[^}]*border-radius:\s*999px[^}]*background:\s*transparent[^}]*border:\s*0[\s\S]*?\.zora-act-ico::after\s*\{[^}]*inset:\s*-6px/;
+	const mobRe = /@media \(max-width: 760px\)\s*\{[\s\S]*?\.zora-act-ico\s*\{[^}]*border-radius:\s*999px[^}]*background:\s*transparent[^}]*border:\s*0[\s\S]*?\.zora-act-ico::after\s*\{[^}]*inset:\s*-6px/;
+	assert.ok(touchRe.test(css), 'coarse-pointer icon buttons must be borderless transparent circle with -6px invisible touch target');
+	assert.ok(mobRe.test(css), 'narrow-mobile icon buttons must be borderless transparent circle with -6px invisible touch target');
 	assert.ok(/\.zora-lf-acts\s*\{\s*gap:\s*6px\s*!important/.test(css) && /\.zora-lf-line2\s*\{\s*gap:\s*6px\s*!important/.test(css), 'icon action row gap must be >=6px on touch/mobile');
 	assert.ok(widgetsSrc.includes('class="zora-lf-acts" style="flex-shrink:0;"') && !widgetsSrc.includes('class="zora-lf-acts" style="gap:2px'), 'Flows icon row must not force 2px inline gap');
 
