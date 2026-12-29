@@ -1823,9 +1823,13 @@ impl ZoraDispatcher {
                 let appips = sd.join("app_ips.json");
                 let dev_tmp = td.join("zora-devapps.json");
                 let dev_ckpt = sd.join("devapps.json");
+                let dest_tmp = td.join("zora-app-dests.json");
                 let before = stat_file_bytes(&appstat)
                     .saturating_add(stat_file_bytes(&appstat_tmp))
-                    .saturating_add(stat_file_bytes(&appips));
+                    .saturating_add(stat_file_bytes(&appips))
+                    .saturating_add(stat_file_bytes(&dev_tmp))
+                    .saturating_add(stat_file_bytes(&dev_ckpt))
+                    .saturating_add(stat_file_bytes(&dest_tmp));
                 let had_ledger = appstat.exists()
                     || appstat_tmp.exists()
                     || dev_tmp.exists()
@@ -1836,12 +1840,17 @@ impl ZoraDispatcher {
                     let ch = ledger.clear_app_data();
                     Ok((ch, ch || had_ledger))
                 })?;
+                let _ = fs::remove_file(&dest_tmp);
+                self.invalidate_path(&dest_tmp);
                 write_json_atomic(&appips, &json!({}), 0o644)
                     .map_err(|e| format!("cannot save app_ips: {e}"))?;
                 self.invalidate_path(&appips);
                 let after = stat_file_bytes(&appstat)
                     .saturating_add(stat_file_bytes(&appstat_tmp))
-                    .saturating_add(stat_file_bytes(&appips));
+                    .saturating_add(stat_file_bytes(&appips))
+                    .saturating_add(stat_file_bytes(&dev_tmp))
+                    .saturating_add(stat_file_bytes(&dev_ckpt))
+                    .saturating_add(stat_file_bytes(&dest_tmp));
                 Ok(before.saturating_sub(after))
             }
             "timeslice_archive" | "timeslice-archive" => {
@@ -1995,7 +2004,9 @@ impl ZoraDispatcher {
         let new_2s_cap = snapshot_2s_cap(pol.timeslice_2s_minutes);
         self.snapshot_2s_cap.store(new_2s_cap, Ordering::Relaxed);
         if let Ok(mut g) = self.snapshot_ring.lock() {
-            crate::timeslice::resize_snapshot_ring(&mut g, new_2s_cap);
+            let max_frames = new_2s_cap.saturating_mul(2);
+            let retain_secs = new_2s_cap.saturating_mul(2) as u64;
+            crate::timeslice::resize_snapshot_ring_with_window(&mut g, max_frames, retain_secs);
         }
 
         let eff_frames = crate::timeslice::effective_minute_ring_cap_for_bucket(
@@ -4294,8 +4305,9 @@ mod tests {
             assert_eq!(mring.len(), 0);
         }
 
-        // Shrink 2s ring back to 5m (clamped from 1 -> 5 => 150 frames) and switch bucket 10s -> 30s (input 25 snaps to 30):
-        // must immediately trim snapshot_ring to 150 and seal the in-progress 10s frame without restart!
+        // Shrink 2s ring back to 5m (clamped from 1 -> 5 => 150 2s cap, 300s retain window, 300 1s ceiling)
+        // and switch bucket 10s -> 30s (input 25 snaps to 30):
+        // must immediately evict frames older than 300s from newest frame and seal the in-progress 10s frame without restart!
         let res2 = disp.rpc_storagepolicyset(&json!({
             "payload": {
                 "timeslice_2s_minutes": 1,
@@ -4308,8 +4320,10 @@ mod tests {
         assert_eq!(disp.snapshot_2s_cap.load(Ordering::Relaxed), 150);
         {
             let sring = disp.snapshot_ring.lock().unwrap();
-            assert_eq!(sring.len(), 150);
-            assert_eq!(sring.front().map(|f| f.ts), Some(10_000 + 150 * 2));
+            // Newest ts = 10_598, cutoff = 10_298 -> keeps inclusive 300s span [10_298..=10_598] = 151 2s frames.
+            assert_eq!(sring.len(), 151);
+            assert_eq!(sring.front().map(|f| f.ts), Some(10_000 + 149 * 2));
+            assert_eq!(sring.back().map(|f| f.ts), Some(10_000 + 299 * 2));
         }
         {
             let mring = disp.minute_slice_ring.lock().unwrap();
@@ -4322,7 +4336,7 @@ mod tests {
         }
         assert_eq!(res2["storage"]["timeslice_1m"]["bucket_sec"], 30);
         assert_eq!(res2["storage"]["timeslice_1m"]["snapshot_2s_minutes"], 5);
-        assert_eq!(res2["storage"]["timeslice_1m"]["snapshot_2s_frames"], 150);
+        assert_eq!(res2["storage"]["timeslice_1m"]["snapshot_2s_frames"], 151);
 
         // Verify rpc_snapshotslice reflects live bucket_sec and snapshot_2s_minutes
         let slice = disp
@@ -4347,6 +4361,7 @@ mod tests {
         assert_eq!(disp.snapshot_2s_cap.load(Ordering::Relaxed), 1800);
         assert_eq!(disp.minute_slice_ring.lock().unwrap().bucket_sec(), 60);
     }
+
     #[tokio::test]
     async fn test_storageclean_and_trafficreset_clear_history_db_tables() {
         let td = TestDir::new("historyclean");
@@ -4478,4 +4493,77 @@ mod tests {
         assert_eq!(series["totals"]["dd"], json!(0));
     }
 
+    #[tokio::test]
+    async fn test_storagepolicyset_preserves_1s_frames_within_window_and_trims_older() {
+        let td = TestDir::new("storagepolicyset_1s_window");
+        let disp = build_dispatcher(&td, false).await;
+
+        // Expand to 15m (450 2s cap -> 900 1s ceiling, 900s window) and seed 400 1s frames.
+        let res_expand = disp.rpc_storagepolicyset(&json!({
+            "payload": { "timeslice_2s_minutes": 15 }
+        }));
+        assert_eq!(res_expand["success"], true);
+        {
+            let mut sring = disp.snapshot_ring.lock().unwrap();
+            for i in 0..400u64 {
+                crate::timeslice::record_tick_snapshot_with_limits_and_window(
+                    &mut sring,
+                    crate::timeslice::TickSnapshot {
+                        ts: 20_000 + i,
+                        dt_ms: 1000,
+                        dn_bytes: 1000,
+                        dn_bps: 1000,
+                        ..crate::timeslice::TickSnapshot::default()
+                    },
+                    900,
+                    50,
+                    900,
+                );
+            }
+            assert_eq!(sring.len(), 400);
+        }
+
+        // Shrink policy to 5m (new_2s_cap = 150, 2x ceiling = 300, retain_secs = 300).
+        // Must trim frames older than retain_secs while preserving all 300 1s frames within 5m
+        // instead of cutting the window in half to 150 frames.
+        let res_shrink = disp.rpc_storagepolicyset(&json!({
+            "payload": { "timeslice_2s_minutes": 5 }
+        }));
+        assert_eq!(res_shrink["success"], true);
+        assert_eq!(disp.snapshot_2s_cap.load(Ordering::Relaxed), 150);
+        {
+            let sring = disp.snapshot_ring.lock().unwrap();
+            assert_eq!(sring.len(), 300);
+            assert_eq!(sring.front().map(|f| f.ts), Some(20_100));
+            assert_eq!(sring.back().map(|f| f.ts), Some(20_399));
+        }
+
+        // Also verify sparse frames older than retain_secs are evicted even when count < 2 * new_2s_cap.
+        {
+            let mut sring = disp.snapshot_ring.lock().unwrap();
+            sring.clear();
+            // 100 frames at 10s spacing spanning 990s (well below 300-frame ceiling).
+            for i in 0..100u64 {
+                sring.push_back(crate::timeslice::TickSnapshot {
+                    ts: 30_000 + i * 10,
+                    dt_ms: 2000,
+                    dn_bytes: 200,
+                    dn_bps: 100,
+                    ..crate::timeslice::TickSnapshot::default()
+                });
+            }
+            assert_eq!(sring.len(), 100);
+        }
+        let res_sparse = disp.rpc_storagepolicyset(&json!({
+            "payload": { "timeslice_2s_minutes": 5 }
+        }));
+        assert_eq!(res_sparse["success"], true);
+        {
+            let sring = disp.snapshot_ring.lock().unwrap();
+            // newest = 30_990, cutoff = 30_690 -> keeps [30_690..=30_990] = 31 frames
+            assert_eq!(sring.len(), 31);
+            assert_eq!(sring.front().map(|f| f.ts), Some(30_690));
+            assert_eq!(sring.back().map(|f| f.ts), Some(30_990));
+        }
+    }
 }

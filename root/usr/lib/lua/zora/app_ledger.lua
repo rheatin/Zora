@@ -48,7 +48,8 @@ local function parse_bound(raw)
 end
 
 local function shift_day(day, back)
-	local y, mo, d = day:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+	local y, mo, d = tostring(day or ""):match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+	if not y then return day end
 	local ts = os.time({ year = tonumber(y), month = tonumber(mo), day = tonumber(d), hour = 12, min = 0, sec = 0 })
 	if not ts then return day end
 	return os.date("%Y-%m-%d", ts - math.floor(tonumber(back) or 0) * 86400)
@@ -544,11 +545,32 @@ function M.save_tmp(paths, doc)
 	return jsonm.save(p, doc) ~= false
 end
 
+local NON_PROXY_OB = { [""] = true, direct = true, d1rect = true, autodirect = true, block = true, reject = true, dns = true, pass = true }
+local function is_non_proxy_ob(ob) return NON_PROXY_OB[trim(ob):lower()] == true end
+
+local function add_host_ledger(map, host, delta, leaf, ob)
+	local e = map[host]
+	if type(e) ~= "table" or type(e.n) ~= "table" or type(e.g) ~= "table" then e = { b = 0, n = {}, g = {} }; map[host] = e end
+	e.b = num(e.b) + delta
+	if leaf then e.n[leaf] = num(e.n[leaf]) + delta end
+	e.g[ob] = num(e.g[ob]) + delta
+end
+
+local function trim_top_b(tbl, cap, keep_n)
+	local n = 0; for _ in pairs(tbl) do n = n + 1 end
+	if n <= cap then return tbl, false end
+	local arr, kept = {}, {}
+	for k, v in pairs(tbl) do arr[#arr + 1] = { k = k, b = (type(v) == "table" and num(v.b)) or 0 } end
+	table.sort(arr, function(a, b) return a.b > b.b end)
+	for i = 1, math.min(keep_n, #arr) do kept[arr[i].k] = tbl[arr[i].k] end
+	return kept, true
+end
+
 local function step_back_minutes(cur, prev, key, prev_key)
 	return (prev > 0 and cur < prev) or (prev == 0 and prev_key ~= "" and key < prev_key)
 end
 
--- entries: { { ip=..., mac=..., app=..., up=..., dn=..., bytes=..., is_proxy=bool } }
+-- entries: { { ip=..., mac=..., app=..., up=..., dn=..., bytes=..., is_proxy=bool, outbound=..., node=..., host=... } }
 function M.record_events(doc, now, entries, opts)
 	opts = opts or {}
 	if type(entries) ~= "table" or #entries == 0 then return 0 end
@@ -615,6 +637,31 @@ function M.record_events(doc, now, entries, opts)
 			if is_proxy then
 				row.pd = num(row.pd) + dn
 				row.pu = num(row.pu) + up
+				local ob = trim(type(e.outbound) == "string" and e.outbound or "")
+				if ob ~= "" and not is_non_proxy_ob(ob) then
+					doc.proxy = type(doc.proxy) == "table" and doc.proxy or {}
+					doc.proxy[ob] = num(doc.proxy[ob]) + bytes
+					local leaf = trim(type(e.node) == "string" and e.node or (type(e.leaf) == "string" and e.leaf or ""))
+					if leaf == "" or is_non_proxy_ob(leaf) then leaf = nil end
+					if leaf then
+						doc.node = type(doc.node) == "table" and doc.node or {}
+						doc.node[leaf] = num(doc.node[leaf]) + bytes
+					end
+					local host = trim(type(e.host) == "string" and e.host or (type(e.domain) == "string" and e.domain or ""))
+					if host ~= "" then
+						doc.ph = type(doc.ph) == "table" and doc.ph or {}
+						add_host_ledger(doc.ph, host, bytes, leaf, ob)
+					end
+					doc.pdays = type(doc.pdays) == "table" and doc.pdays or {}
+					local pd = doc.pdays[today]
+					if type(pd) ~= "table" then pd = { g = {}, n = {}, h = {} }; doc.pdays[today] = pd end
+					pd.g = type(pd.g) == "table" and pd.g or {}
+					pd.n = type(pd.n) == "table" and pd.n or {}
+					pd.h = type(pd.h) == "table" and pd.h or {}
+					pd.g[ob] = num(pd.g[ob]) + bytes
+					if leaf then pd.n[leaf] = num(pd.n[leaf]) + bytes end
+					if host ~= "" then add_host_ledger(pd.h, host, bytes, leaf, ob) end
+				end
 			else
 				row.dd = num(row.dd) + dn
 				row.du = num(row.du) + up
@@ -656,7 +703,16 @@ function M.apply_retention(doc, today, app_days, ledger_days, hourly_days)
 			for i = 1, #keys - app_days do doc.days[keys[i]] = nil; changed = true end
 		end
 	end
+	if type(doc.ph) == "table" then
+		local nt, ch = trim_top_b(doc.ph, 2000, 1500)
+		if ch then doc.ph = nt; changed = true end
+	end
 	if type(doc.pdays) == "table" then
+		local cur_pd = doc.pdays[today]
+		if type(cur_pd) == "table" and type(cur_pd.h) == "table" then
+			local nt, ch = trim_top_b(cur_pd.h, 400, 300)
+			if ch then cur_pd.h = nt; changed = true end
+		end
 		local pkeys = {}
 		for dk in pairs(doc.pdays) do pkeys[#pkeys + 1] = dk end
 		if #pkeys > ledger_days then
@@ -979,12 +1035,21 @@ function M.query_appstats(doc, range_raw, start_raw, end_raw, now, ctx)
 	for devk, amap in pairs(agg_dev) do
 		local id = identity[devk] or {}
 		local ip = trim(id.ip or "")
-		local mac = norm_mac(id.mac)
+		local key_mac = norm_mac(id.mac)
 		if ip == "" and not tostring(devk):find(":", 1, true) then ip = devk end
-		if not mac and tostring(devk):find(":", 1, true) then mac = norm_mac(devk) end
-		if ip == "" and mac and mac2ip[mac] then ip = mac2ip[mac] end
-		if mac == nil and ip ~= "" and ip2mac[ip] then mac = ip2mac[ip] end
-		local d = (ip ~= "" and dev_by_ip[ip]) or (mac and dev_by_mac[mac]) or nil
+		if not key_mac and tostring(devk):find(":", 1, true) then key_mac = norm_mac(devk) end
+		if ip == "" and key_mac and mac2ip[key_mac] then ip = mac2ip[key_mac] end
+		local mac, d
+		if key_mac then
+			-- Ledger key carries an authoritative MAC: prefer dev_by_mac and never
+			-- overwrite it with another device currently holding `ip` after DHCP reuse.
+			mac = key_mac
+			d = dev_by_mac[mac] or nil
+		else
+			d = (ip ~= "" and dev_by_ip[ip]) or nil
+			mac = (d and norm_mac(d.mac)) or (ip ~= "" and ip2mac[ip]) or nil
+			if not d and mac then d = dev_by_mac[mac] end
+		end
 		local custom = mac and custom_names[mac] or nil
 		local host = d and type(d.host) == "string" and d.host ~= "" and d.host or nil
 		local vendor = d and type(d.vendor) == "string" and d.vendor ~= "" and d.vendor or nil

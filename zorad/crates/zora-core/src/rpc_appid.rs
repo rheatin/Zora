@@ -1424,27 +1424,28 @@ impl ZoraDispatcher {
                     }
                 }
             }
-            let d = lookup.as_ref().and_then(|l| l.dev_by_ip(&ip));
-            let d_mac = d
-                .and_then(|x| normalize_mac(&x.mac))
-                .or_else(|| key_mac.clone())
-                .or_else(|| lookup.as_ref().and_then(|l| l.ip_to_mac.get(&ip).cloned()));
-            let d_by_mac = d_mac
-                .as_deref()
-                .and_then(|m| lookup.as_ref().and_then(|l| l.dev_by_mac(m)));
+            let (d, d_mac) = if let Some(km) = key_mac.clone() {
+                // Ledger key carries an authoritative MAC: prefer dev_by_mac and never
+                // overwrite it with another device currently holding `ip` after DHCP reuse.
+                let dm = lookup.as_ref().and_then(|l| l.dev_by_mac(&km));
+                (dm, Some(km))
+            } else {
+                let di = lookup.as_ref().and_then(|l| l.dev_by_ip(&ip));
+                let resolved_mac = di
+                    .and_then(|x| normalize_mac(&x.mac))
+                    .or_else(|| lookup.as_ref().and_then(|l| l.ip_to_mac.get(&ip).cloned()));
+                let dm = resolved_mac
+                    .as_deref()
+                    .and_then(|m| lookup.as_ref().and_then(|l| l.dev_by_mac(m)));
+                (di.or(dm), resolved_mac)
+            };
             let custom = d_mac
                 .as_deref()
                 .and_then(|m| lookup.as_ref().and_then(|l| l.custom_names.get(m)))
                 .filter(|s| !s.is_empty())
                 .cloned();
-            let d_host = d
-                .or(d_by_mac)
-                .map(|x| x.host.as_str())
-                .filter(|s| !s.is_empty());
-            let d_vendor = d
-                .or(d_by_mac)
-                .map(|x| x.vendor.as_str())
-                .filter(|s| !s.is_empty());
+            let d_host = d.map(|x| x.host.as_str()).filter(|s| !s.is_empty());
+            let d_vendor = d.map(|x| x.vendor.as_str()).filter(|s| !s.is_empty());
             let d_name = custom
                 .or_else(|| d_host.map(str::to_string))
                 .or_else(|| d_vendor.map(str::to_string))
@@ -3813,6 +3814,7 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
     }
+
     #[tokio::test]
     async fn test_rpc_appstats_db_merge_no_double_count_and_90d_hourly_range() {
         let (root, state, tmp) = temp_dirs("db-merge");
@@ -3929,4 +3931,87 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn test_rpc_appstats_dhcp_ip_reuse_prefers_ledger_mac() {
+        let (root, state, tmp) = temp_dirs("appstats-dhcp-mac-priority");
+        let now = now_unix_secs();
+        let today = format_local_day(now as i64);
+        let yday = format_local_day(now as i64 - 86_400);
+        let two_days_ago = format_local_day(now as i64 - 2 * 86_400);
+        let mac_a = "aa:aa:aa:aa:aa:01";
+        let mac_b = "bb:bb:bb:bb:bb:02";
+        let mac_c = "cc:cc:cc:cc:cc:03";
+        let doc = json!({
+            "v": 2, "day": today, "updated": now,
+            "days": {
+                (two_days_ago.clone()): {
+                    "devs": { (mac_c): { "ip": "192.168.1.50", "mac": mac_c } },
+                    "hours": {
+                        "09": { (mac_c): { "AppC": { "b": 500, "u": 50, "d": 450, "du": 50, "dd": 450 } } }
+                    }
+                },
+                (yday.clone()): {
+                    "devs": { (mac_a): { "ip": "192.168.1.50", "mac": mac_a } },
+                    "hours": {
+                        "10": { (mac_a): { "AppA": { "b": 1000, "u": 100, "d": 900, "du": 100, "dd": 900 } } }
+                    }
+                },
+                (today.clone()): {
+                    "devs": { (mac_b): { "ip": "192.168.1.50", "mac": mac_b } },
+                    "hours": {
+                        "11": { (mac_b): { "AppB": { "b": 2000, "u": 200, "d": 1800, "du": 200, "dd": 1800 } } }
+                    }
+                }
+            },
+            "proxy": {}, "node": {}, "ph": {}, "pdays": {},
+            "_min": { "key": "", "k": 0, "devs": {} }
+        });
+        fs::write(state.join("appstats.json"), doc.to_string()).unwrap();
+        fs::write(
+            state.join("names.json"),
+            json!({ (mac_a): "AlicePhone", (mac_b): "BobLaptop" }).to_string(),
+        )
+        .unwrap();
+        // Device B currently owns 192.168.1.50 in DHCP leases & ARP.
+        fs::write(
+            tmp.join("dhcp.leases"),
+            format!("{} {} 192.168.1.50 bob-host *\n", now + 3600, mac_b),
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("arp"),
+            format!(
+                "IP address HW type Flags HW address Mask Device\n192.168.1.50 0x1 0x2 {} * br-lan\n",
+                mac_b
+            ),
+        )
+        .unwrap();
+        let disp = make_dispatcher(&state, &tmp).await;
+
+        let res = disp.rpc_appstats(&json!({"range": "week", "detail": "1"}));
+        assert_eq!(res["success"], true);
+        assert_app_dev_conservation(&res);
+
+        let devs = res["dev"].as_array().unwrap();
+        assert_eq!(devs.len(), 3);
+        let row_a = devs.iter().find(|d| d["mac"] == mac_a).expect("row A must keep mac_a");
+        let row_b = devs.iter().find(|d| d["mac"] == mac_b).expect("row B must keep mac_b");
+        let row_c = devs.iter().find(|d| d["mac"] == mac_c).expect("row C must keep mac_c");
+        assert_eq!(row_a["name"], "AlicePhone");
+        assert_eq!(row_a["bytes"], 1000);
+        assert_eq!(row_b["name"], "BobLaptop");
+        assert_eq!(row_b["bytes"], 2000);
+        // Offline device C without a custom name must NOT inherit Bob's hostname or alias.
+        assert_eq!(row_c["name"], mac_c);
+        assert_eq!(row_c["bytes"], 500);
+
+        let pa = res["per_app"].as_object().unwrap();
+        assert_eq!(pa["AppA"][0]["mac"], mac_a);
+        assert_eq!(pa["AppA"][0]["name"], "AlicePhone");
+        assert_eq!(pa["AppB"][0]["mac"], mac_b);
+        assert_eq!(pa["AppB"][0]["name"], "BobLaptop");
+        assert_eq!(pa["AppC"][0]["mac"], mac_c);
+        assert_eq!(pa["AppC"][0]["name"], mac_c);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -1040,7 +1040,8 @@ return baseclass.extend({
 			if (typeof zrpc.callCapabilities === 'function') {
 				var self = this;
 				zrpc.safeCall(zrpc.callCapabilities()).then(function(caps) {
-					var ok = !!(caps && caps.supports_1s_sampling === true);
+					if (!caps || typeof caps !== 'object' || !Object.keys(caps).length) return;
+					var ok = caps.supports_1s_sampling === true;
 					if (typeof zrpc.setLive1sSupport === 'function') zrpc.setLive1sSupport(ok);
 					self._supports1s = ok;
 					self.applyLive1sSupportUI(ok);

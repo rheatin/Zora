@@ -145,6 +145,8 @@ pub struct ZoraDispatcher {
     pub(crate) history_db: Mutex<Option<crate::history_db::HistoryDb>>,
     /// Monotonic epoch seconds of the last history.db batched checkpoint.
     pub(crate) last_history_db_flush_ts: AtomicU64,
+    /// Async serializer preventing overlapping `rpc_honkpoll` executions from racing on RAM baselines.
+    pub(crate) honkpoll_lock: tokio::sync::Mutex<()>,
     /// Monotonic milliseconds of the last active 1s live-sampling demand.
     pub(crate) last_1s_demand_ms: AtomicU64,
     /// Monotonic anchor for sub-second sample dt and demand TTL math.
@@ -262,6 +264,7 @@ impl ZoraDispatcher {
             traffic_ram: Mutex::new(traffic_ram),
             history_db: Mutex::new(history_db),
             last_history_db_flush_ts: AtomicU64::new(now_sec),
+            honkpoll_lock: tokio::sync::Mutex::new(()),
             last_1s_demand_ms: AtomicU64::new(0),
             started_at: Instant::now(),
         }
@@ -692,6 +695,16 @@ impl ZoraDispatcher {
                 .unwrap_or_else(|e| e.into_inner());
             g.stat_key = None;
             g.snapshot = Arc::new(BlockedDomainsSnapshot::default());
+            {
+                let mut ring = self
+                    .snapshot_ring
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                crate::timeslice::resize_snapshot_ring(
+                    &mut ring,
+                    crate::timeslice::SNAPSHOT_RING_CAP,
+                );
+            }
         }
         let pressure = memory_pressure_label_for_limits(rss_kb, soft_limit_kb, hard_limit_kb);
         if !self.cfg.read_only {
@@ -8578,6 +8591,20 @@ mod tests {
         let disp = build_test_dispatcher(sd, td).await;
         let snap = disp.load_blocked_domains_snapshot();
         assert_eq!(snap.blocked.len(), 1);
+        // Seed >150 snapshot frames (e.g. expanded 1s ring) to verify only hard watermark trims it.
+        {
+            let mut sring = disp.snapshot_ring.lock().unwrap();
+            for i in 0..260u64 {
+                sring.push_back(crate::timeslice::TickSnapshot {
+                    ts: 10_000 + i,
+                    dt_ms: 1000,
+                    dn_bytes: 100,
+                    dn_bps: 100,
+                    ..crate::timeslice::TickSnapshot::default()
+                });
+            }
+            assert_eq!(sring.len(), 260);
+        }
 
         let evlog_path = td.join("zora-events.log");
         let evlog_lines = || -> usize {
@@ -8607,6 +8634,7 @@ mod tests {
             assert!(guard.stat_key.is_some());
             assert_eq!(guard.snapshot.blocked.len(), 1);
         }
+        assert_eq!(disp.snapshot_ring.lock().unwrap().len(), 260);
 
         // Within 120s soft cooldown -> skipped, no additional evlog spam.
         assert!(!disp.enforce_memory_watermark_for_limits(soft_2g + 4096, soft_2g, hard_2g, 2055));
@@ -8621,7 +8649,8 @@ mod tests {
             assert!(guard.stat_key.is_some());
         }
 
-        // Crossing hard watermark (>245 MiB) enforces 60s hard cooldown, then evicts blocked cache.
+        // Crossing hard watermark (>245 MiB) enforces 60s hard cooldown, then evicts blocked cache
+        // and trims snapshot_ring down to SNAPSHOT_RING_CAP (150 frames).
         assert!(!disp.enforce_memory_watermark_for_limits(hard_2g + 512, soft_2g, hard_2g, 2179));
         assert_eq!(evlog_lines(), 2);
         assert!(disp.enforce_memory_watermark_for_limits(hard_2g + 512, soft_2g, hard_2g, 2180));
@@ -8630,6 +8659,12 @@ mod tests {
             let guard = disp.blocked_domains_cache.lock().unwrap();
             assert!(guard.stat_key.is_none());
             assert!(guard.snapshot.blocked.is_empty());
+        }
+        {
+            let sring = disp.snapshot_ring.lock().unwrap();
+            assert_eq!(sring.len(), crate::timeslice::SNAPSHOT_RING_CAP);
+            assert_eq!(sring.front().map(|f| f.ts), Some(10_000 + 110));
+            assert_eq!(sring.back().map(|f| f.ts), Some(10_000 + 259));
         }
 
         // 256/512 MB router tier: soft = 96 MiB, hard = 128 MiB.

@@ -232,13 +232,18 @@ function M.seed_presets(d, migrate_files)
 
 	if migrate_files and next(rename_map) ~= nil then
 		if D.APPSTAT_FILE then
-			local now = (D.now_fn and D.now_fn()) or os.time()
-			local doc, paths = load_ledger(now)
-			local ch = false
-			for old, new in pairs(rename_map) do
-				if old ~= new and appledger.rename_app(doc, old, new) then ch = true end
-			end
-			if ch then appledger.save(paths, doc) end
+			local lk = jsonm.lock(D.APPSTAT_FILE, 2)
+			local ok_m, err_m = pcall(function()
+				local now = (D.now_fn and D.now_fn()) or os.time()
+				local doc, paths = load_ledger(now)
+				local ch = false
+				for old, new in pairs(rename_map) do
+					if old ~= new and appledger.rename_app(doc, old, new) then ch = true end
+				end
+				if ch then appledger.save(paths, doc) end
+			end)
+			if lk then jsonm.unlock(lk) end
+			if not ok_m then error(err_m, 0) end
 		end
 		if D.APPIPS_FILE then
 			local ips, moves, ip_ch = D.load_json_map(D.APPIPS_FILE, function() return {} end), {}, false
@@ -633,9 +638,14 @@ function M.appdel(id, confirm)
 			end
 		end
 		if D.APPSTAT_FILE then
-			local now = (D.now_fn and D.now_fn()) or os.time()
-			local doc, paths = load_ledger(now)
-			if appledger.delete_app(doc, del_name) then appledger.save(paths, doc) end
+			local lk = jsonm.lock(D.APPSTAT_FILE, 2)
+			local ok_d, err_d = pcall(function()
+				local now = (D.now_fn and D.now_fn()) or os.time()
+				local doc, paths = load_ledger(now)
+				if appledger.delete_app(doc, del_name) then appledger.save(paths, doc) end
+			end)
+			if lk then jsonm.unlock(lk) end
+			if not ok_d then error(err_d, 0) end
 		end
 	end
 	return D.ok({})

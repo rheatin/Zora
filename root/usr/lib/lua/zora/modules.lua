@@ -3806,7 +3806,6 @@ function M.storageclean(target, confirm)
 	local specs = {
 		traffic = { lists = { sp.traffic_flash, sp.traffic_tmpfs }, hook = D.traffic_reset },
 		presence = { lists = { sp.presence_tmpfs, sp.presence_flash } },
-		devapps = { lists = { sp.devapps_tmpfs, sp.devapps_flash } },
 		loginlog = { lists = { sp.loginlog_flash }, trunc = true },
 		evlog = { lists = { sp.evlog_tmpfs }, hook = D.evlog_clear, trunc = true },
 		dnshits = { lists = { sp.dnshits_flash, sp.dnshits_tmpfs }, hook = D.dnshits_clear, pcall_hook = true },
@@ -3829,28 +3828,54 @@ function M.storageclean(target, confirm)
 		local b1, r = H.stat_file_bytes(sp.appstat), M.proxyledgerprune("all")
 		if is_fail(r) then return r end
 		return cleaned_res(b1 - H.stat_file_bytes(sp.appstat))
-	elseif target == "appstats" then
-		local b1 = H.stat_file_bytes(sp.appstat) + H.stat_file_bytes(sp.appips)
-		local lk = jsonm.lock(sp.appstat, 5); if not lk then return err("busy") end
-		local ok_al, al = pcall(require, "zora.app_ledger")
-		local saved = false
-		if ok_al and al then
-			local today = os.date("%Y-%m-%d", (D.now_fn and D.now_fn()) or os.time())
-			local paths = { app = sp.appstat, app_tmp = sp.td .. "/zora-appstats.json", dev = sp.sd .. "/devapps.json", dev_tmp = sp.td .. "/zora-devapps.json" }
-			local doc = al.load(paths, today)
-			al.clear_app_data(doc)
-			saved = al.save(paths, doc)
-		else
-			local st = load_json_map(sp.appstat, empty_tbl)
-			st.apps, st.dev, st.low, st.hist = {}, {}, nil, {} -- preserve proxy ledger fields
-			st.apps_up, st.apps_dn, st.dev_up, st.dev_dn = {}, {}, {}, {}
-			st.apps_4w, st.dev_4w = {}, {}
-			saved = save_json_map(sp.appstat, st)
+	elseif target == "devapps" or target == "appstats" then
+		local app_tmp = D.APPSTAT_TMP or (sp.td .. "/zora-appstats.json")
+		local dest_tmp = D.DESTS_TMP or (sp.td .. "/zora-app-dests.json")
+		local dev_ckpt = D.DEVAPPS_FILE or (sp.sd .. "/devapps.json")
+		local dev_tmp = D.DEVAPPS_TMP or (sp.td .. "/zora-devapps.json")
+		local is_appstats = (target == "appstats")
+		local function sum_ledger_bytes()
+			local tot = H.stat_file_bytes(sp.appstat) + H.stat_file_bytes(app_tmp)
+				+ H.stat_file_bytes(dev_ckpt) + H.stat_file_bytes(dev_tmp) + H.stat_file_bytes(dest_tmp)
+			if is_appstats then tot = tot + H.stat_file_bytes(sp.appips) end
+			return tot
 		end
-		jsonm.unlock(lk)
-		if not saved then return err("cannot save appstats") end
-		save_json_map(sp.appips, {}); if D.invalidate_idx then pcall(D.invalidate_idx) end
-		return cleaned_res(b1 - (H.stat_file_bytes(sp.appstat) + H.stat_file_bytes(sp.appips)))
+		local b1 = sum_ledger_bytes()
+		local _, ex_a = H.stat_file_bytes(sp.appstat)
+		local _, ex_at = H.stat_file_bytes(app_tmp)
+		local _, ex_d = H.stat_file_bytes(dev_ckpt)
+		local _, ex_dt = H.stat_file_bytes(dev_tmp)
+		local had_ledger = ex_a or ex_at or ex_d or ex_dt
+		if is_appstats or had_ledger then
+			local lk = jsonm.lock(sp.appstat, 5); if not lk then return err("busy") end
+			local ok_al, al = pcall(require, "zora.app_ledger")
+			local ok_c, saved = pcall(function()
+				if ok_al and al then
+					local today = os.date("%Y-%m-%d", (D.now_fn and D.now_fn()) or os.time())
+					local paths = { app = sp.appstat, app_tmp = app_tmp, dev = dev_ckpt, dev_tmp = dev_tmp }
+					local doc = al.load(paths, today)
+					al.clear_app_data(doc)
+					return al.save(paths, doc)
+				else
+					local st = load_json_map(sp.appstat, empty_tbl)
+					st.apps, st.dev, st.low, st.hist = {}, {}, nil, {} -- preserve proxy ledger fields
+					st.apps_up, st.apps_dn, st.dev_up, st.dev_dn = {}, {}, {}, {}
+					st.apps_4w, st.dev_4w = {}, {}
+					local s_ok = save_json_map(sp.appstat, st)
+					os.remove(app_tmp)
+					return s_ok
+				end
+			end)
+			jsonm.unlock(lk)
+			if not ok_c or not saved then return err("cannot save appstats") end
+		end
+		apply_files(sp.devapps_tmpfs, false)
+		apply_files(sp.devapps_flash, false)
+		os.remove(dest_tmp)
+		if is_appstats then
+			save_json_map(sp.appips, {}); if D.invalidate_idx then pcall(D.invalidate_idx) end
+		end
+		return cleaned_res(b1 - sum_ledger_bytes())
 	end
 	return err("invalid target: " .. target)
 end
