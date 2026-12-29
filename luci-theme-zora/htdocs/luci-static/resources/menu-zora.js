@@ -126,7 +126,7 @@ var _zoraSyncAllSegs = function() {}, _zoraEnhanceSelects = function() {}, _zora
 function initAutoHideScrollbars() {
 	if (window.__zoraScrollInit) return _zoraSyncScrollFades;
 	window.__zoraScrollInit = true;
-	var SEL = '.bento-body, .zora-ut-scroll, .zora-dh-axis, .ztd-dev-list, .zora-scroll-table, .zora-evlog-list, .zora-gd-dev-list, .zora-menu-grid, .cmd-results, .zora-cls-combo-list, .zora-upd-notes, .zora-cselect-list, .zora-check-grid, .zora-sig-list';
+	var SEL = '.bento-body, .zora-ut-scroll, .zora-dh-axis, .zora-df-list, .ztd-dev-list, .zora-scroll-table, .zora-evlog-list, .zora-gd-dev-list, .zora-ad-excl-list, .zora-qos-flows-wrap, .zora-menu-grid, .cmd-results, .zora-cls-combo-list, .zora-upd-notes, .zora-cselect-list, .zora-check-grid, .zora-sig-list';
 	var timers = new WeakMap(), heldEls = new Set(), lastUserScrollAt = 0, pointerDown = false, fadeRafId = 0, fadeResizeTimer = 0;
 	var SCROLL_KEYS = { ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1, PageUp: 1, PageDown: 1, Home: 1, End: 1, ' ': 1, Spacebar: 1 };
 
