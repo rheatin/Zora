@@ -1522,12 +1522,48 @@ impl SummaryCache {
     }
 }
 
-// ---------- Memory Credibility Watermarks (24 MiB soft / 48 MiB hard) ----------
+// ---------- Memory Credibility Watermarks ----------
 
-/// Soft daemon RSS watermark (24 MiB): triggers WAL flush and non-essential cache eviction.
+/// Legacy baseline soft daemon RSS watermark (24 MiB) kept for backwards-compatible exports.
 pub const SOFT_MEMORY_LIMIT_KB: u64 = 24_576;
-/// Hard daemon RSS watermark (48 MiB): marks memory pressure as `"hard"`.
+/// Legacy baseline hard daemon RSS watermark (48 MiB) kept for backwards-compatible exports.
 pub const HARD_MEMORY_LIMIT_KB: u64 = 49_152;
+
+/// Adaptive soft RSS watermark bounds in MiB (`(MemTotal_MB * 8 / 100).clamp(96, 160)`).
+pub const ADAPTIVE_SOFT_MEMORY_MIN_MB: u64 = 96;
+pub const ADAPTIVE_SOFT_MEMORY_MAX_MB: u64 = 160;
+/// Adaptive hard RSS watermark bounds in MiB (`(MemTotal_MB * 12 / 100).clamp(128, 256)`).
+pub const ADAPTIVE_HARD_MEMORY_MIN_MB: u64 = 128;
+pub const ADAPTIVE_HARD_MEMORY_MAX_MB: u64 = 256;
+/// Hysteresis re-arm ratio (90% of soft limit) to prevent boundary oscillation.
+pub const WATERMARK_HYSTERESIS_REARM_PCT: u64 = 90;
+
+/// Compute adaptive `(soft_limit_kb, hard_limit_kb)` daemon RSS watermarks from host `MemTotal`
+/// (in MiB):
+/// - `soft_mb = (total_mb * 8 / 100).clamp(96, 160)`
+/// - `hard_mb = (total_mb * 12 / 100).clamp(128, 256)`
+///
+/// Examples:
+/// - 256..=1024 MiB -> `(96 MiB, 128 MiB)`
+/// - 2048 MiB       -> `(160 MiB, 245 MiB)` (avoids thrashing at normal 61–90 MiB idle RSS)
+/// - 4096 MiB       -> `(160 MiB, 256 MiB)`
+pub fn adaptive_memory_limits_for_mem_mb(total_mb: u64) -> (u64, u64) {
+    let soft_mb = (total_mb.saturating_mul(8) / 100)
+        .clamp(ADAPTIVE_SOFT_MEMORY_MIN_MB, ADAPTIVE_SOFT_MEMORY_MAX_MB);
+    let hard_mb = (total_mb.saturating_mul(12) / 100)
+        .clamp(ADAPTIVE_HARD_MEMORY_MIN_MB, ADAPTIVE_HARD_MEMORY_MAX_MB);
+    (soft_mb * 1024, hard_mb * 1024)
+}
+
+/// Read host `MemTotal` from `/proc/meminfo` and return adaptive `(soft_limit_kb, hard_limit_kb)`.
+pub fn adaptive_memory_limits_kb() -> (u64, u64) {
+    adaptive_memory_limits_for_mem_mb(read_meminfo().total_mb)
+}
+
+/// Hysteresis re-arm RSS threshold (90% of `soft_limit_kb`) below which a soft pressure state clears.
+pub fn adaptive_memory_rearm_kb(soft_limit_kb: u64) -> u64 {
+    soft_limit_kb.saturating_mul(WATERMARK_HYSTERESIS_REARM_PCT) / 100
+}
 
 /// Kernel telemetry truncation indicators exposed in `ebpfstats` and `syshealth`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1552,14 +1588,24 @@ pub struct MemoryCredibility {
     pub truncated: TelemetryTruncation,
 }
 
-pub fn memory_pressure_label(rss_kb: u64) -> &'static str {
-    if rss_kb > HARD_MEMORY_LIMIT_KB {
+/// Classify daemon RSS pressure against explicit `(soft_limit_kb, hard_limit_kb)` thresholds.
+pub fn memory_pressure_label_for_limits(
+    rss_kb: u64,
+    soft_limit_kb: u64,
+    hard_limit_kb: u64,
+) -> &'static str {
+    if rss_kb > hard_limit_kb {
         "hard"
-    } else if rss_kb > SOFT_MEMORY_LIMIT_KB {
+    } else if rss_kb > soft_limit_kb {
         "soft"
     } else {
         "normal"
     }
+}
+
+pub fn memory_pressure_label(rss_kb: u64) -> &'static str {
+    let (soft_kb, hard_kb) = adaptive_memory_limits_kb();
+    memory_pressure_label_for_limits(rss_kb, soft_kb, hard_kb)
 }
 
 pub fn parse_proc_status_memory_kb(raw: &str) -> (u64, u64) {
@@ -3781,5 +3827,38 @@ DISTRIB_DESCRIPTION='OpenWrt 25.12.6 r29000-abcdef'
         assert_eq!(calc_storage_pct(1, 3), 33.3);
         assert_eq!(calc_storage_pct(2, 3), 66.7);
         assert_eq!(calc_storage_pct(1235, 10000), 12.4);
+    }
+
+    #[test]
+    fn test_adaptive_memory_limits_across_router_ram_tiers() {
+        // Fallback / small routers clamp to (96 MiB, 128 MiB).
+        assert_eq!(adaptive_memory_limits_for_mem_mb(0), (96 * 1024, 128 * 1024));
+        assert_eq!(adaptive_memory_limits_for_mem_mb(256), (96 * 1024, 128 * 1024));
+        assert_eq!(adaptive_memory_limits_for_mem_mb(512), (96 * 1024, 128 * 1024));
+        assert_eq!(adaptive_memory_limits_for_mem_mb(1024), (96 * 1024, 128 * 1024));
+
+        // Mid-tier 1.5 GB scales linearly within bounds: 122 MiB soft, 184 MiB hard.
+        assert_eq!(
+            adaptive_memory_limits_for_mem_mb(1536),
+            (122 * 1024, 184 * 1024)
+        );
+
+        // 2 GB target router: soft=160 MiB, hard=245 MiB -> 0 watermark hits at 61-90 MiB idle.
+        let (soft_2g, hard_2g) = adaptive_memory_limits_for_mem_mb(2048);
+        assert_eq!(soft_2g, 160 * 1024);
+        assert_eq!(hard_2g, 245 * 1024);
+        assert_eq!(memory_pressure_label_for_limits(61_200, soft_2g, hard_2g), "normal");
+        assert_eq!(memory_pressure_label_for_limits(90_000, soft_2g, hard_2g), "normal");
+        assert_eq!(memory_pressure_label_for_limits(soft_2g, soft_2g, hard_2g), "normal");
+        assert_eq!(memory_pressure_label_for_limits(soft_2g + 1, soft_2g, hard_2g), "soft");
+        assert_eq!(memory_pressure_label_for_limits(hard_2g, soft_2g, hard_2g), "soft");
+        assert_eq!(memory_pressure_label_for_limits(hard_2g + 1, soft_2g, hard_2g), "hard");
+        assert_eq!(adaptive_memory_rearm_kb(soft_2g), 144 * 1024);
+
+        // 4 GB+ router clamps cleanly at (160 MiB, 256 MiB).
+        assert_eq!(
+            adaptive_memory_limits_for_mem_mb(4096),
+            (160 * 1024, 256 * 1024)
+        );
     }
 }

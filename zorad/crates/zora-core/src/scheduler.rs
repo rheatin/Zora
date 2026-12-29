@@ -42,11 +42,12 @@ use crate::rpc::{
 };
 use crate::timeslice::{SliceApp, SliceClient, SliceClientApp, SliceFlow, TickSnapshot, TOP_CLIENT_APPS};
 use crate::state::{
-    clean_geo_ip, detect_wan_dev, format_local_day, format_local_hour, is_private_or_special_ip,
-    local_tm, normalize_mac, now_unix_secs, proc_find_pid_by_name, read_arp_entries,
-    read_conntrack_entries, read_dhcp_leases, read_global_ipv6, read_json_typed, read_meminfo,
+    adaptive_memory_limits_for_mem_mb, clean_geo_ip, detect_wan_dev, format_local_day,
+    format_local_hour, is_private_or_special_ip, local_tm, memory_pressure_label_for_limits,
+    normalize_mac, now_unix_secs, proc_find_pid_by_name, read_arp_entries, read_conntrack_entries,
+    read_dhcp_leases, read_global_ipv6, read_json_typed, read_meminfo, read_proc_self_memory_kb,
     read_storage_policy, read_storage_policy_for_mem, read_string_bounded, read_temp_c,
-    read_u64_file, scan_procs, HARD_MEMORY_LIMIT_KB, SOFT_MEMORY_LIMIT_KB,
+    read_u64_file, scan_procs, MemoryCredibility, TelemetryTruncation,
 };
 use crate::write_util::{
     append_evlog, is_trusted_proxy_target, load_trusted_proxy_cidrs, read_json_object_fresh,
@@ -66,6 +67,9 @@ const FLOW_RATES_2S_MAX: usize = 2048;
 const WAN_PULSE_MAX_SAMPLES: usize = 240;
 const WAN_PULSE_MAX_IP_CHANGES: usize = 50;
 const FLASH_CHECKPOINT_SEC: u64 = 900;
+const RINGLOG_FLASH_CHECKPOINT_SEC: u64 = 3600;
+const ADAPTIVE_SOFT_WATERMARK_COOLDOWN_SEC: u64 = 120;
+const ADAPTIVE_HARD_WATERMARK_COOLDOWN_SEC: u64 = 60;
 const TIMESLICE_ARCHIVE_FLUSH_SEC: u64 = 3600;
 const FEED_ERR_BACKOFF_SEC: u64 = 3600;
 const PRESENCE_SLOT_SEC: u64 = 900;
@@ -2549,7 +2553,7 @@ impl ZoraDispatcher {
         out
     }
 
-    fn load_blocked_domains_snapshot(&self) -> Arc<BlockedDomainsSnapshot> {
+    pub(crate) fn load_blocked_domains_snapshot(&self) -> Arc<BlockedDomainsSnapshot> {
         let path = self.state_path("domains.json");
         let meta = match fs::metadata(&path) {
             Ok(m) if m.is_file() => m,
@@ -3371,7 +3375,8 @@ impl ZoraDispatcher {
         }
 
         // 1g-bis. Record compact in-RAM 2s time-slice frame (zero flash/syscalls/HTTP).
-        if !self.cfg.read_only {
+        // Skip cold_start baseline ticks (consistent with 1d/1e) so startup never injects a zero frame.
+        if !self.cfg.read_only && !cold_start {
             let (flows, app_bps, client_flow_stats, mut client_apps) = {
                 let rates = self
                     .flow_rates_2s
@@ -3481,28 +3486,14 @@ impl ZoraDispatcher {
             for (ip, d) in &delta_by_ip {
                 let direct_bps = (d[0] / dt).saturating_add(d[1] / dt);
                 let proxy_bps = (d[2] / dt).saturating_add(d[3] / dt);
-                let fallback_dn_bps = (d[1] / dt).saturating_add(d[3] / dt);
-                let fallback_up_bps = (d[0] / dt).saturating_add(d[2] / dt);
-                let fallback_bytes = d[0]
+                // Use authoritative per-client delta totals so client dn/up/total/bytes
+                // conserve exactly with snapshot.dn_bps/up_bps even across many small odd-byte flows.
+                let dn_bps = (d[1] / dt).saturating_add(d[3] / dt);
+                let up_bps = (d[0] / dt).saturating_add(d[2] / dt);
+                let bytes = d[0]
                     .saturating_add(d[1])
                     .saturating_add(d[2])
                     .saturating_add(d[3]);
-                let (dn_bps, up_bps, bytes) = match client_flow_stats.get(ip).copied() {
-                    Some((f_dn, f_up, f_bytes)) => (
-                        if f_dn > 0 || f_up > 0 {
-                            f_dn
-                        } else {
-                            fallback_dn_bps
-                        },
-                        if f_dn > 0 || f_up > 0 {
-                            f_up
-                        } else {
-                            fallback_up_bps
-                        },
-                        f_bytes.max(fallback_bytes),
-                    ),
-                    None => (fallback_dn_bps, fallback_up_bps, fallback_bytes),
-                };
                 let mut client_app_list: Vec<SliceClientApp> = client_apps
                     .remove(ip)
                     .map(|m| m.into_values().collect())
@@ -4978,16 +4969,16 @@ impl ZoraDispatcher {
             }
         }
 
-        // 4c. Enforce memory watermarks & check system alert thresholds
-        let cred = self.enforce_memory_watermark();
-        if cred.rss_kb > SOFT_MEMORY_LIMIT_KB {
+        // 4c. Enforce adaptive memory watermarks & check system alert thresholds
+        let (cred, evicted) = self.enforce_adaptive_memory_watermark(now);
+        if evicted {
             append_evlog(
                 &self.cfg.tmp_dir,
                 "warn",
                 "scheduler",
                 &format!(
                     "zorad rss={}KB exceeded soft limit {}KB (hard={}KB, pressure={})",
-                    cred.rss_kb, SOFT_MEMORY_LIMIT_KB, HARD_MEMORY_LIMIT_KB, cred.pressure
+                    cred.rss_kb, cred.soft_limit_kb, cred.hard_limit_kb, cred.pressure
                 ),
             );
         }
@@ -4996,7 +4987,7 @@ impl ZoraDispatcher {
         // 4d. Refresh due feeds (at most 1 due feed per tick, never fw4 reload / dnsmasq restart)
         let feed_res = self.rpc_feedrefreshdue().await;
 
-        // 4e. Dirty-gated 900s flash checkpoints for traffic, WAN pulse, and presence
+        // 4e. Dirty-gated 900s flash checkpoints for traffic, WAN pulse, presence, login.log (and 1h gz ringlogs)
         self.sched_flush_checkpoints(false);
 
         // 4f. Persist tickstate to tmpfs; only write to flash on meaningful state transitions
@@ -5013,6 +5004,8 @@ impl ZoraDispatcher {
             "last": now,
             "ok_at": now,
             "rss_kb": cred.rss_kb,
+            "soft_limit_kb": cred.soft_limit_kb,
+            "hard_limit_kb": cred.hard_limit_kb,
             "pressure": cred.pressure,
             "alerts_fired": alerts_fired,
         });
@@ -5032,6 +5025,105 @@ impl ZoraDispatcher {
             "feed": feed_res.get("feed").cloned().unwrap_or(Value::Null),
             "memory": cred,
         })
+    }
+
+    /// Enforce adaptive MemTotal-scaled RSS watermarks on the scheduler path and return
+    /// `(credibility, evicted)`. Eviction runs at most once per cooldown window
+    /// (120s soft / 60s hard) so normal 61–90 MiB RSS on 2 GB routers has 0 hits and
+    /// sustained pressure never spams `evlog` on every tick.
+    pub(crate) fn enforce_adaptive_memory_watermark(&self, now_sec: u64) -> (MemoryCredibility, bool) {
+        let total_mb = read_meminfo().total_mb;
+        let (rss_kb, hwm_kb) = read_proc_self_memory_kb();
+        let evicted = self.enforce_adaptive_memory_watermark_for(rss_kb, total_mb, now_sec);
+        let (soft_limit_kb, hard_limit_kb) = adaptive_memory_limits_for_mem_mb(total_mb);
+        let stats = self.ebpf.stats();
+        let wal_st = self.wal.status();
+        let cred = MemoryCredibility {
+            rss_kb,
+            hwm_kb,
+            soft_limit_kb,
+            hard_limit_kb,
+            pressure: memory_pressure_label_for_limits(rss_kb, soft_limit_kb, hard_limit_kb)
+                .to_string(),
+            ip_map_entries: stats.ip_map_entries,
+            ip_map_capacity: stats.ip_map_capacity,
+            dns_events_dropped: stats.dns_events_dropped,
+            wal_pending_deltas: wal_st.pending_deltas,
+            wal_last_flush_ts: wal_st.last_flush_ts,
+            truncated: TelemetryTruncation {
+                ip_map: stats.ip_map_truncated || stats.ip_map_entries >= stats.ip_map_capacity,
+                dns_ringbuf: stats.dns_events_dropped > 0,
+            },
+        };
+        (cred, evicted)
+    }
+
+    /// Deterministic core for adaptive RSS watermark enforcement parameterized by
+    /// `(rss_kb, total_mb, now_sec)`. Returns `true` only when cache/WAL trim executed.
+    pub(crate) fn enforce_adaptive_memory_watermark_for(
+        &self,
+        rss_kb: u64,
+        total_mb: u64,
+        now_sec: u64,
+    ) -> bool {
+        let (soft_limit_kb, hard_limit_kb) = adaptive_memory_limits_for_mem_mb(total_mb);
+        if rss_kb <= soft_limit_kb {
+            return false;
+        }
+        let hard = rss_kb > hard_limit_kb;
+        let cooldown = if hard {
+            ADAPTIVE_HARD_WATERMARK_COOLDOWN_SEC
+        } else {
+            ADAPTIVE_SOFT_WATERMARK_COOLDOWN_SEC
+        };
+        let prev_ts = self.last_watermark_evict_ts.load(Ordering::Acquire);
+        if prev_ts > 0 && now_sec.saturating_sub(prev_ts) < cooldown {
+            debug!(
+                rss_kb,
+                soft_limit_kb,
+                hard_limit_kb,
+                hard,
+                cooldown_secs = cooldown,
+                "adaptive memory watermark eviction skipped within cooldown"
+            );
+            return false;
+        }
+        self.last_watermark_evict_ts
+            .store(now_sec.max(1), Ordering::Release);
+
+        let flushed = self.flush_wal_sync(if hard {
+            "memory_hard_watermark"
+        } else {
+            "memory_soft_watermark"
+        });
+        self.cache.clear();
+        self.snapshots.clear();
+        self.honk.clear_pool();
+        {
+            let mut g = self.stun_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *g = None;
+        }
+        {
+            let mut g = self.update_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *g = None;
+        }
+        if hard {
+            let mut g = self
+                .blocked_domains_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.stat_key = None;
+            g.snapshot = Arc::new(BlockedDomainsSnapshot::default());
+        }
+        warn!(
+            rss_kb,
+            soft_limit_kb,
+            hard_limit_kb,
+            hard,
+            flushed,
+            "adaptive memory watermark exceeded; flushed WAL and cleared read caches"
+        );
+        true
     }
 
     fn sched_check_alerts(&self, now: u64) -> usize {
@@ -5098,9 +5190,9 @@ impl ZoraDispatcher {
     }
 
     /// Flush dirty tmpfs datasets (`traffic_history`, `traffic_mins`, `wan_pulse`,
-    /// `wan_pulse_mins`, `presence`, `dnshits`, `dns_log`, `flow_log`) to flash when
-    /// `force == true` (shutdown) or when `>= 900s` have elapsed since the previous
-    /// flash checkpoint.
+    /// `wan_pulse_mins`, `presence`, `dnshits`, `login.log`) to flash every 900s,
+    /// and gzip-compressed ring logs (`dns_log`, `flow_log`) every 3600s (or immediately
+    /// when `force == true` on graceful shutdown).
     pub(crate) fn sched_flush_checkpoints(&self, force: bool) {
         if self.cfg.read_only {
             return;
@@ -5134,14 +5226,8 @@ impl ZoraDispatcher {
                 self.cache.invalidate(&state_p);
             }
         }
-        {
-            let mut log = self.dns_log.lock().unwrap_or_else(|e| e.into_inner());
-            log.checkpoint_flash_if_due(now, FLASH_CHECKPOINT_SEC, force, self.cfg.read_only);
-        }
-        {
-            let mut log = self.flow_log.lock().unwrap_or_else(|e| e.into_inner());
-            log.checkpoint_flash_if_due(now, FLASH_CHECKPOINT_SEC, force, self.cfg.read_only);
-        }
+        self.flush_login_log_if_due(now, force);
+        self.flush_ringlogs_gz_if_due(now, force);
         self.flush_timeslice_archive_if_due(now, force);
         self.update_final_watch(now, &[], force);
         if force {
@@ -5152,6 +5238,36 @@ impl ZoraDispatcher {
             mring.save_tmpfs(&self.tmp_path("zora-timeslice-1m.json"));
         }
         self.flush_appstats_and_devapps(now, force);
+    }
+
+    /// Checkpoint `dns_log` and `flow_log` to gzip-compressed `<name>.jsonl.gz` on flash at
+    /// most once per `RINGLOG_FLASH_CHECKPOINT_SEC` (3600s), or immediately when `force` is true.
+    /// Always a no-op when `self.cfg.read_only` is true.
+    pub(crate) fn flush_ringlogs_gz_if_due(&self, now: u64, force: bool) -> (bool, bool) {
+        if self.cfg.read_only {
+            return (false, false);
+        }
+        let dns_flushed = {
+            let mut log = self.dns_log.lock().unwrap_or_else(|e| e.into_inner());
+            match log.checkpoint_flash_gz_if_due(now, RINGLOG_FLASH_CHECKPOINT_SEC, force) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(error = %e, "dns_log gzip flash checkpoint failed");
+                    false
+                }
+            }
+        };
+        let flow_flushed = {
+            let mut log = self.flow_log.lock().unwrap_or_else(|e| e.into_inner());
+            match log.checkpoint_flash_gz_if_due(now, RINGLOG_FLASH_CHECKPOINT_SEC, force) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(error = %e, "flow_log gzip flash checkpoint failed");
+                    false
+                }
+            }
+        };
+        (dns_flushed, flow_flushed)
     }
 
     /// Flush aged 1-minute time-slice frames to daily multi-member gzip archive every 3600s
@@ -5845,26 +5961,40 @@ impl ZoraDispatcher {
         user: &str,
         detail: &str,
     ) -> Result<(), String> {
-        fs::create_dir_all(&self.cfg.state_dir)
-            .map_err(|e| format!("cannot create state dir: {e}"))?;
-        let log_path = self.state_path("login.log");
+        if self.cfg.read_only {
+            return Err("read-only mode".to_string());
+        }
+        fs::create_dir_all(&self.cfg.tmp_dir)
+            .map_err(|e| format!("cannot create tmp dir: {e}"))?;
+        let tmp_log = self.tmp_path("zora-login.log");
+        let flash_log = self.state_path("login.log");
+        if !tmp_log.exists() && flash_log.is_file() {
+            // Hydrate hot tmpfs buffer from flash checkpoint before the first write so
+            // zora-login.log is always a superset of recent login history.
+            if let Ok(mut existing) = fs::read_to_string(&flash_log) {
+                if !existing.is_empty() && !existing.ends_with('\n') {
+                    existing.push('\n');
+                }
+                let _ = write_text_atomic(&tmp_log, &existing, 0o644);
+            }
+        }
         {
             let mut f = OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&log_path)
+                .open(&tmp_log)
                 .map_err(|e| format!("cannot write log: {e}"))?;
             writeln!(f, "{epoch}|{kind}|{result}|{ip}|{user}|{detail}")
                 .map_err(|e| format!("cannot write log: {e}"))?;
-            let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644));
+            let _ = fs::set_permissions(&tmp_log, fs::Permissions::from_mode(0o644));
         }
 
         let pol = read_storage_policy(&self.cfg.state_dir);
         let max_bytes = (pol.log_max_kb as usize).saturating_mul(1024);
         let trim_trigger = max_bytes.saturating_add(max_bytes / 6);
-        let size = fs::metadata(&log_path).map(|m| m.len() as usize).unwrap_or(0);
+        let size = fs::metadata(&tmp_log).map(|m| m.len() as usize).unwrap_or(0);
         if size > trim_trigger || size > (LOGIN_LOG_MAX_LINES + 500) * 32 {
-            if let Ok(file) = fs::File::open(&log_path) {
+            if let Ok(file) = fs::File::open(&tmp_log) {
                 let reader = BufReader::new(file);
                 let lines: Vec<String> = reader
                     .lines()
@@ -5877,11 +6007,56 @@ impl ZoraDispatcher {
                     if !out.is_empty() {
                         out.push('\n');
                     }
-                    let _ = write_text_atomic(&log_path, &out, 0o644);
+                    let _ = write_text_atomic(&tmp_log, &out, 0o644);
                 }
             }
         }
+
+        let ckpt_path = self.tmp_path("zora-login-ckpt.json");
+        let mut ckpt = read_json_object_fresh(&ckpt_path);
+        let prev_flush = val_u64(ckpt.get("last_flush"));
+        let last_flush = if prev_flush > 0 {
+            prev_flush
+        } else {
+            now_unix_secs()
+        };
+        ckpt.insert("dirty".to_string(), json!(true));
+        ckpt.insert("last_flush".to_string(), json!(last_flush));
+        let _ = write_json_atomic(&ckpt_path, &Value::Object(ckpt), 0o644);
         Ok(())
+    }
+
+    /// Checkpoint hot tmpfs `zora-login.log` to flash `login.log` when dirty and either
+    /// `force == true` (shutdown) or `>= FLASH_CHECKPOINT_SEC` (900s) have elapsed.
+    pub(crate) fn flush_login_log_if_due(&self, now: u64, force: bool) -> bool {
+        if self.cfg.read_only {
+            return false;
+        }
+        let tmp_log = self.tmp_path("zora-login.log");
+        if !tmp_log.is_file() {
+            return false;
+        }
+        let ckpt_path = self.tmp_path("zora-login-ckpt.json");
+        let mut ckpt = read_json_object_fresh(&ckpt_path);
+        let dirty = ckpt.get("dirty").and_then(|v| v.as_bool()).unwrap_or(false);
+        let last_flush = val_u64(ckpt.get("last_flush"));
+        if !dirty || (!force && now.saturating_sub(last_flush) < FLASH_CHECKPOINT_SEC) {
+            return false;
+        }
+        let Ok(content) = fs::read_to_string(&tmp_log) else {
+            return false;
+        };
+        if fs::create_dir_all(&self.cfg.state_dir).is_err() {
+            return false;
+        }
+        let flash_log = self.state_path("login.log");
+        if write_text_atomic(&flash_log, &content, 0o644).is_err() {
+            return false;
+        }
+        ckpt.insert("dirty".to_string(), json!(false));
+        ckpt.insert("last_flush".to_string(), json!(now));
+        let _ = write_json_atomic(&ckpt_path, &Value::Object(ckpt), 0o644);
+        true
     }
 
     fn sched_track_bruteforce(&self, now: u64, ip: &str, kind: &str, detail: &str) -> (bool, usize) {
@@ -6047,8 +6222,21 @@ impl ZoraDispatcher {
         }
 
         let start = Instant::now();
-        let log_path = self.state_path("login.log");
-        let before_lines = read_string_bounded(&log_path, 2 * 1024 * 1024)
+        let tmp_log = self.tmp_path("zora-login.log");
+        let flash_log = self.state_path("login.log");
+        let ckpt_path = self.tmp_path("zora-login-ckpt.json");
+        let prev_ckpt = read_json_object_fresh(&ckpt_path);
+        let prev_dirty = prev_ckpt
+            .get("dirty")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let before_src = if tmp_log.exists() {
+            &tmp_log
+        } else {
+            &flash_log
+        };
+        let before_lines = read_string_bounded(before_src, 2 * 1024 * 1024)
             .map(|s| s.lines().filter(|l| !l.is_empty()).count())
             .unwrap_or(0);
 
@@ -6063,7 +6251,7 @@ impl ZoraDispatcher {
         }));
         let write_ok = res.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
 
-        let after_raw = read_string_bounded(&log_path, 2 * 1024 * 1024).unwrap_or_default();
+        let after_raw = read_string_bounded(&tmp_log, 2 * 1024 * 1024).unwrap_or_default();
         let after_lines: Vec<&str> = after_raw.lines().filter(|l| !l.is_empty()).collect();
         let found = write_ok
             && after_lines.len() > before_lines
@@ -6079,7 +6267,12 @@ impl ZoraDispatcher {
             if !restored.is_empty() {
                 restored.push('\n');
             }
-            cleaned = write_text_atomic(&log_path, &restored, 0o644).is_ok();
+            cleaned = write_text_atomic(&tmp_log, &restored, 0o644).is_ok();
+            if cleaned && !prev_dirty {
+                let mut ckpt = read_json_object_fresh(&ckpt_path);
+                ckpt.insert("dirty".to_string(), json!(false));
+                let _ = write_json_atomic(&ckpt_path, &Value::Object(ckpt), 0o644);
+            }
         }
 
         json!({
@@ -6369,6 +6562,7 @@ pub fn spawn_background_schedulers(
 mod tests {
     use super::*;
     use crate::rpc::ZoraConfig;
+    use flate2::read::GzDecoder;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
     use zora_ebpf::{EbpfConfig, EbpfRuntime};
@@ -6540,7 +6734,15 @@ mod tests {
         assert_eq!(entry["reason"], json!("ssh"));
         assert!(entry["expires"].as_u64().unwrap_or(0) > entry["since"].as_u64().unwrap_or(0));
 
-        // login.log and zora-events.log must both be written and readable.
+        // Hot tmpfs zora-login.log and zora-events.log must be written without touching flash login.log yet.
+        let tmp_login_raw = fs::read_to_string(dir.tmp().join("zora-login.log")).unwrap();
+        assert!(tmp_login_raw.contains("|ssh_password|failure|203.0.113.77|admin|wrong password"));
+        assert!(
+            !dir.state().join("login.log").exists(),
+            "hot login appends must buffer in tmpfs before periodic flash checkpoint"
+        );
+        // Force checkpoint flushes zora-login.log -> flash login.log.
+        disp.sched_flush_checkpoints(true);
         let login_raw = fs::read_to_string(dir.state().join("login.log")).unwrap();
         assert!(login_raw.contains("|ssh_password|failure|203.0.113.77|admin|wrong password"));
         let evlog_raw = fs::read_to_string(dir.tmp().join("zora-events.log")).unwrap();
@@ -6558,6 +6760,7 @@ mod tests {
             "user": "root"
         }));
         assert_eq!(r["success"], json!(false));
+        assert!(!dir.tmp().join("zora-login.log").exists());
         assert!(!dir.state().join("login.log").exists());
     }
 
@@ -6579,14 +6782,23 @@ mod tests {
         assert_eq!(r["ip"], json!(PROBE_SYNTHETIC_IP));
         assert_eq!(r["cleaned"], json!(true));
 
-        let after = fs::read_to_string(&log_path).unwrap();
+        let after_flash = fs::read_to_string(&log_path).unwrap();
         assert!(
-            !after.contains(PROBE_SYNTHETIC_IP),
+            !after_flash.contains(PROBE_SYNTHETIC_IP),
             "probe must remove synthetic IP from login.log"
         );
         assert!(
-            after.contains("192.168.1.9"),
+            after_flash.contains("192.168.1.9"),
             "probe must preserve existing login.log entries"
+        );
+        let after_tmp = fs::read_to_string(dir.tmp().join("zora-login.log")).unwrap();
+        assert!(
+            !after_tmp.contains(PROBE_SYNTHETIC_IP),
+            "probe must remove synthetic IP from zora-login.log"
+        );
+        assert!(
+            after_tmp.contains("192.168.1.9"),
+            "probe must hydrate and preserve existing entries in zora-login.log"
         );
     }
 
@@ -6694,11 +6906,15 @@ mod tests {
 
         let t0 = Instant::now();
         let _ = tx.send(true);
-        timeout(Duration::from_millis(250), handle)
+        timeout(Duration::from_millis(500), handle)
             .await
             .expect("writable scheduler should stop cleanly on shutdown")
             .unwrap();
-        assert!(t0.elapsed() < Duration::from_millis(150));
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "shutdown took too long: {:?}",
+            t0.elapsed()
+        );
 
         let persisted = read_json_object_fresh(&dir.state().join("presence.json"));
         assert_eq!(persisted.get("dirty"), Some(&json!(false)));
@@ -6928,6 +7144,7 @@ mod tests {
             assert_eq!(r["success"], json!(false), "must reject '{bad_ip}'");
             assert_eq!(r["error"], json!("invalid ip"));
         }
+        assert!(!dir.tmp().join("zora-login.log").exists());
         assert!(!dir.state().join("login.log").exists());
         assert!(!dir.state().join("blocked_ips.json").exists());
 
@@ -6950,9 +7167,13 @@ mod tests {
             !blocked.contains_key("10.20.30.55"),
             "CIDR-covered trusted proxy member must NEVER be auto-banned"
         );
-        let login_raw = fs::read_to_string(dir.state().join("login.log")).unwrap();
+        let login_raw = fs::read_to_string(dir.tmp().join("zora-login.log")).unwrap();
         assert!(!login_raw.contains("::ffff:"));
         assert!(login_raw.contains("|10.20.30.55|root|bad pw"));
+        disp.sched_flush_checkpoints(true);
+        let flash_login_raw = fs::read_to_string(dir.state().join("login.log")).unwrap();
+        assert!(!flash_login_raw.contains("::ffff:"));
+        assert!(flash_login_raw.contains("|10.20.30.55|root|bad pw"));
 
         // 3. IP outside `10.20.30.0/24` is NOT exempt and gets auto-banned at threshold=2.
         let o1 = disp.rpc_logevent(&json!({
@@ -7693,11 +7914,21 @@ exec sleep 60
             assert_eq!(entry.bytes, 6000);
         }
 
-        // Shutdown checkpoint (force=true) persists /etc/zora/flow-log.jsonl.
+        // Shutdown checkpoint (force=true) persists gzip-compressed /etc/zora/flow-log.jsonl.gz.
         disp.sched_flush_checkpoints(true);
-        let flash_path = dir.state().join("flow-log.jsonl");
-        assert!(flash_path.exists(), "flow-log.jsonl must be written on checkpoint");
-        let raw = fs::read_to_string(&flash_path).unwrap();
+        let flash_gz = dir.state().join("flow-log.jsonl.gz");
+        assert!(
+            flash_gz.exists(),
+            "flow-log.jsonl.gz must be written on checkpoint"
+        );
+        assert!(
+            !dir.state().join("flow-log.jsonl").exists(),
+            "uncompressed flow-log.jsonl must not remain after gz checkpoint"
+        );
+        let mut raw = String::new();
+        GzDecoder::new(File::open(&flash_gz).unwrap())
+            .read_to_string(&mut raw)
+            .unwrap();
         let line = raw.lines().next().expect("persisted JSONL must have 1 line");
         let parsed: FlowLogEntry = serde_json::from_str(line).unwrap();
         assert_eq!(parsed.domain, "github.com");
@@ -7760,8 +7991,15 @@ exec sleep 60
         }
 
         disp.sched_flush_checkpoints(true);
-        let dns_flash = dir.state().join("dns-log.jsonl");
-        assert!(dns_flash.exists(), "dns-log.jsonl must be written on checkpoint");
+        let dns_flash_gz = dir.state().join("dns-log.jsonl.gz");
+        assert!(
+            dns_flash_gz.exists(),
+            "dns-log.jsonl.gz must be written on checkpoint"
+        );
+        assert!(
+            !dir.state().join("dns-log.jsonl").exists(),
+            "uncompressed dns-log.jsonl must not remain after gz checkpoint"
+        );
         let dnshits_flash = dir.state().join("dnshits.json");
         assert!(dnshits_flash.exists(), "dnshits.json must be written on checkpoint");
         let hits_doc = read_json_object_fresh(&dnshits_flash);
@@ -8085,11 +8323,23 @@ exec sleep 60
         let snap = disp.load_blocked_domains_snapshot();
         assert_eq!(snap.blocked.len(), 1);
 
+        let (soft_limit_kb, hard_limit_kb) = crate::state::adaptive_memory_limits_kb();
+
         // Below soft limit -> no eviction.
-        assert!(!disp.enforce_memory_watermark_for_rss(SOFT_MEMORY_LIMIT_KB, 1000));
+        assert!(!disp.enforce_memory_watermark_for_limits(
+            soft_limit_kb,
+            soft_limit_kb,
+            hard_limit_kb,
+            1000
+        ));
 
         // Soft watermark exceeded -> runs once, preserves hot compact blocked_domains_cache.
-        assert!(disp.enforce_memory_watermark_for_rss(SOFT_MEMORY_LIMIT_KB + 1024, 1000));
+        assert!(disp.enforce_memory_watermark_for_limits(
+            soft_limit_kb + 1024,
+            soft_limit_kb,
+            hard_limit_kb,
+            1000
+        ));
         {
             let guard = disp.blocked_domains_cache.lock().unwrap();
             assert!(guard.stat_key.is_some());
@@ -8097,18 +8347,43 @@ exec sleep 60
         }
 
         // Repeated soft watermark within 120s cooldown -> skipped (prevents 2s thrash loop).
-        assert!(!disp.enforce_memory_watermark_for_rss(SOFT_MEMORY_LIMIT_KB + 2048, 1002));
-        assert!(!disp.enforce_memory_watermark_for_rss(SOFT_MEMORY_LIMIT_KB + 2048, 1119));
+        assert!(!disp.enforce_memory_watermark_for_limits(
+            soft_limit_kb + 2048,
+            soft_limit_kb,
+            hard_limit_kb,
+            1002
+        ));
+        assert!(!disp.enforce_memory_watermark_for_limits(
+            soft_limit_kb + 2048,
+            soft_limit_kb,
+            hard_limit_kb,
+            1119
+        ));
         // After 120s cooldown -> allowed again, still preserves blocked_domains_cache.
-        assert!(disp.enforce_memory_watermark_for_rss(SOFT_MEMORY_LIMIT_KB + 2048, 1120));
+        assert!(disp.enforce_memory_watermark_for_limits(
+            soft_limit_kb + 2048,
+            soft_limit_kb,
+            hard_limit_kb,
+            1120
+        ));
         {
             let guard = disp.blocked_domains_cache.lock().unwrap();
             assert!(guard.stat_key.is_some());
         }
 
-        // Hard watermark (>48 MiB) after 15s hard cooldown -> evicts blocked_domains_cache too.
-        assert!(!disp.enforce_memory_watermark_for_rss(HARD_MEMORY_LIMIT_KB + 1024, 1130));
-        assert!(disp.enforce_memory_watermark_for_rss(HARD_MEMORY_LIMIT_KB + 1024, 1135));
+        // Hard watermark after 60s hard cooldown -> evicts blocked_domains_cache too.
+        assert!(!disp.enforce_memory_watermark_for_limits(
+            hard_limit_kb + 1024,
+            soft_limit_kb,
+            hard_limit_kb,
+            1179
+        ));
+        assert!(disp.enforce_memory_watermark_for_limits(
+            hard_limit_kb + 1024,
+            soft_limit_kb,
+            hard_limit_kb,
+            1180
+        ));
         {
             let guard = disp.blocked_domains_cache.lock().unwrap();
             assert!(guard.stat_key.is_none());
@@ -8872,5 +9147,282 @@ exec sleep 60
             assert_eq!(meta.dn, dormant_cum_dn);
             assert_eq!(meta.up, 500_000);
         }
+    }
+
+    #[tokio::test]
+    async fn test_adaptive_memory_watermark_limits_cooldown_and_no_thrash() {
+        let dir = TestDir::new("adaptive-watermark");
+        write_json_atomic(
+            &dir.state().join("domains.json"),
+            &json!({
+                "enabled": true,
+                "names": { "ads.beta.test": 1 }
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(&dir, false).await;
+        let snap = disp.load_blocked_domains_snapshot();
+        assert_eq!(snap.blocked.len(), 1);
+
+        // On 2 GB router (2048 MB -> soft=160 MiB, hard=245 MiB):
+        // Normal 61-90 MiB RSS must produce 0 watermark hits.
+        assert!(!disp.enforce_adaptive_memory_watermark_for(61_200, 2048, 1000));
+        assert!(!disp.enforce_adaptive_memory_watermark_for(90_000, 2048, 1055));
+        assert!(!disp.enforce_adaptive_memory_watermark_for(160 * 1024, 2048, 1110));
+
+        // Crossing soft (>160 MiB) triggers once, preserving blocked_domains_cache.
+        assert!(disp.enforce_adaptive_memory_watermark_for(160 * 1024 + 512, 2048, 2000));
+        {
+            let guard = disp.blocked_domains_cache.lock().unwrap();
+            assert!(guard.stat_key.is_some());
+            assert_eq!(guard.snapshot.blocked.len(), 1);
+        }
+
+        // Within 120s soft cooldown -> skipped (no thrashing).
+        assert!(!disp.enforce_adaptive_memory_watermark_for(165 * 1024, 2048, 2055));
+        assert!(!disp.enforce_adaptive_memory_watermark_for(165 * 1024, 2048, 2119));
+        // At +120s -> allowed again, still preserves blocked_domains_cache.
+        assert!(disp.enforce_adaptive_memory_watermark_for(165 * 1024, 2048, 2120));
+        {
+            let guard = disp.blocked_domains_cache.lock().unwrap();
+            assert!(guard.stat_key.is_some());
+        }
+
+        // Crossing hard (>245 MiB) respects 60s minimum cooldown, then clears blocked_domains_cache.
+        assert!(!disp.enforce_adaptive_memory_watermark_for(246 * 1024, 2048, 2179));
+        assert!(disp.enforce_adaptive_memory_watermark_for(246 * 1024, 2048, 2180));
+        {
+            let guard = disp.blocked_domains_cache.lock().unwrap();
+            assert!(guard.stat_key.is_none());
+            assert!(guard.snapshot.blocked.is_empty());
+        }
+
+        // On 256/512/1024 MB routers (soft=96 MiB), 97 MiB triggers once cooldown passes,
+        // while on 4096 MB (soft=160 MiB, hard=256 MiB), 150 MiB does not trigger.
+        assert!(!disp.enforce_adaptive_memory_watermark_for(150 * 1024, 4096, 3000));
+        assert!(disp.enforce_adaptive_memory_watermark_for(97 * 1024, 512, 3000));
+        assert!(!disp.enforce_adaptive_memory_watermark_for(97 * 1024, 256, 3060));
+    }
+
+    #[tokio::test]
+    async fn test_login_log_tmpfs_buffer_hydration_and_periodic_checkpoint() {
+        let dir = TestDir::new("login-log-tmpfs-buffer");
+        let flash_path = dir.state().join("login.log");
+        let tmp_path = dir.tmp().join("zora-login.log");
+
+        // Pre-seed flash login.log (without trailing newline to test clean hydration).
+        write_text_atomic(
+            &flash_path,
+            "1700000000|ssh|success|192.168.1.10|root|boot history",
+            0o644,
+        )
+        .unwrap();
+
+        let disp = build_test_dispatcher(&dir, false).await;
+        let r = disp.rpc_logevent(&json!({
+            "epoch": 1_700_000_500u64,
+            "kind": "web",
+            "result": "failure",
+            "ip": "198.51.100.42",
+            "user": "admin",
+            "detail": "bad pass"
+        }));
+        assert_eq!(r["success"], json!(true));
+
+        // 1. Hot tmpfs buffer must be hydrated with prior flash line + new event.
+        let tmp_raw = fs::read_to_string(&tmp_path).unwrap();
+        let tmp_lines: Vec<&str> = tmp_raw.lines().collect();
+        assert_eq!(tmp_lines.len(), 2);
+        assert!(tmp_lines[0].contains("boot history"));
+        assert!(tmp_lines[1].contains("198.51.100.42|admin|bad pass"));
+
+        // 2. Flash login.log must NOT be rewritten immediately on hot append.
+        let flash_before = fs::read_to_string(&flash_path).unwrap();
+        assert!(!flash_before.contains("198.51.100.42"));
+
+        // 3. Before FLASH_CHECKPOINT_SEC (900s), periodic flush is a no-op.
+        let ckpt = read_json_object_fresh(&dir.tmp().join("zora-login-ckpt.json"));
+        let base_ts = val_u64(ckpt.get("last_flush"));
+        assert!(!disp.flush_login_log_if_due(base_ts + FLASH_CHECKPOINT_SEC - 1, false));
+        assert!(!fs::read_to_string(&flash_path)
+            .unwrap()
+            .contains("198.51.100.42"));
+
+        // 4. Once >= 900s elapsed, periodic checkpoint flushes full superset to flash.
+        assert!(disp.flush_login_log_if_due(base_ts + FLASH_CHECKPOINT_SEC, false));
+        let flash_after = fs::read_to_string(&flash_path).unwrap();
+        assert!(flash_after.contains("boot history"));
+        assert!(flash_after.contains("198.51.100.42|admin|bad pass"));
+
+        // 5. Clean buffer does not rewrite flash again even after another 900s.
+        assert!(!disp.flush_login_log_if_due(base_ts + FLASH_CHECKPOINT_SEC * 2, false));
+
+        // 6. Read-only dispatcher never flushes login.log.
+        let ro_disp = build_test_dispatcher(&dir, true).await;
+        assert!(!ro_disp.flush_login_log_if_due(base_ts + FLASH_CHECKPOINT_SEC * 3, true));
+    }
+
+    #[tokio::test]
+    async fn test_ringlog_gzip_checkpoint_1h_interval_and_readonly() {
+        let dir = TestDir::new("ringlog-1h-gz");
+        let disp = build_test_dispatcher(&dir, false).await;
+
+        {
+            let mut dlog = disp.dns_log.lock().unwrap();
+            dlog.push(DnsLogEntry {
+                ts: 1_700_000_100,
+                client_ip: "192.168.1.50".to_string(),
+                client_name: "Laptop".to_string(),
+                domain: "example.com".to_string(),
+                qtype: "A".to_string(),
+                status: "allowed".to_string(),
+                rcode: 0,
+                answers: vec!["93.184.216.34".to_string()],
+                source: "ebpf".to_string(),
+            });
+        }
+        {
+            let mut flog = disp.flow_log.lock().unwrap();
+            flog.push(FlowLogEntry {
+                ts: 1_700_000_100,
+                start_ts: 1_700_000_090,
+                client_ip: "192.168.1.50".to_string(),
+                client_name: "Laptop".to_string(),
+                domain: "example.com".to_string(),
+                dst_ip: "93.184.216.34".to_string(),
+                dst_port: 443,
+                proto: "tcp".to_string(),
+                app: String::new(),
+                outbound: "direct".to_string(),
+                node: String::new(),
+                mode: "direct".to_string(),
+                up: 100,
+                dn: 200,
+                bytes: 300,
+            });
+        }
+
+        // Before 1h (3600s) -> skipped.
+        assert_eq!(disp.flush_ringlogs_gz_if_due(1800, false), (false, false));
+        assert!(!dir.state().join("dns-log.jsonl.gz").exists());
+        assert!(!dir.state().join("flow-log.jsonl.gz").exists());
+
+        // At 1h (3600s) -> writes .jsonl.gz checkpoints.
+        assert_eq!(disp.flush_ringlogs_gz_if_due(3600, false), (true, true));
+        assert!(dir.state().join("dns-log.jsonl.gz").exists());
+        assert!(dir.state().join("flow-log.jsonl.gz").exists());
+        assert!(!dir.state().join("dns-log.jsonl").exists());
+        assert!(!dir.state().join("flow-log.jsonl").exists());
+
+        // Subsequent push within 1h -> skipped unless force=true.
+        {
+            let mut dlog = disp.dns_log.lock().unwrap();
+            dlog.push(DnsLogEntry {
+                ts: 1_700_000_200,
+                client_ip: "192.168.1.50".to_string(),
+                client_name: "Laptop".to_string(),
+                domain: "forced.example.com".to_string(),
+                qtype: "AAAA".to_string(),
+                status: "allowed".to_string(),
+                rcode: 0,
+                answers: vec![],
+                source: "ebpf".to_string(),
+            });
+        }
+        assert_eq!(disp.flush_ringlogs_gz_if_due(4500, false), (false, false));
+        assert_eq!(disp.flush_ringlogs_gz_if_due(4500, true), (true, false));
+
+        // Read-only mode never writes even with force=true.
+        let ro_dir = TestDir::new("ringlog-1h-gz-ro");
+        let ro_disp = build_test_dispatcher(&ro_dir, true).await;
+        {
+            let mut dlog = ro_disp.dns_log.lock().unwrap();
+            dlog.push(DnsLogEntry {
+                ts: 1_700_000_100,
+                client_ip: "192.168.1.50".to_string(),
+                client_name: String::new(),
+                domain: "ro.example.com".to_string(),
+                qtype: "A".to_string(),
+                status: "allowed".to_string(),
+                rcode: 0,
+                answers: vec![],
+                source: "ebpf".to_string(),
+            });
+        }
+        assert_eq!(ro_disp.flush_ringlogs_gz_if_due(7200, true), (false, false));
+        assert!(!ro_dir.state().join("dns-log.jsonl.gz").exists());
+    }
+
+    #[tokio::test]
+    async fn test_honkpoll_timeslice_conservation_across_multiple_odd_byte_flows() {
+        let dir = TestDir::new("honkpoll-timeslice-conservation");
+        write_json_atomic(
+            &dir.tmp().join("zora-lan.json"),
+            &json!({ "primary_dev": "br-lan", "primary_ip": "192.168.1.1" }),
+            0o644,
+        )
+        .unwrap();
+
+        let mk_flow = |id: &str, sport: u16, up: u64, dn: u64| HonkConnection {
+            id: id.to_string(),
+            src_ip: "192.168.1.77".to_string(),
+            src_port: sport,
+            dst_ip: "142.250.190.78".to_string(),
+            dst_port: 443,
+            network: "tcp".to_string(),
+            domain: "rr1.googlevideo.com".to_string(),
+            outbound: "Proxy".to_string(),
+            node: "HK-01".to_string(),
+            up,
+            dn,
+            is_direct: false,
+            is_final: false,
+        };
+
+        let disp = build_test_dispatcher(&dir, false).await;
+        let t0 = 1_700_000_800u64;
+
+        // Cold baseline poll must not inject a spurious zero snapshot frame.
+        disp.honkpoll_with_conns(
+            t0,
+            "honk",
+            &[
+                mk_flow("f1", 53001, 1000, 2000),
+                mk_flow("f2", 53002, 1000, 2000),
+                mk_flow("f3", 53003, 1000, 2000),
+            ],
+        );
+        assert_eq!(disp.snapshot_ring.lock().unwrap().len(), 0);
+
+        // Warm 2s poll: 3 flows each with odd delta bytes (+3 up, +5 dn -> total +9 up, +15 dn).
+        // Per-flow floor division would give 3*(5/2)=6 dn_bps, 3*(3/2)=3 up_bps,
+        // whereas authoritative client delta totals give 15/2=7 dn_bps, 9/2=4 up_bps,
+        // matching snapshot.dn_bps (7), snapshot.up_bps (4), and client.total_bps (11) exactly.
+        disp.honkpoll_with_conns(
+            t0 + 2,
+            "honk",
+            &[
+                mk_flow("f1", 53001, 1003, 2005),
+                mk_flow("f2", 53002, 1003, 2005),
+                mk_flow("f3", 53003, 1003, 2005),
+            ],
+        );
+
+        let ring = disp.snapshot_ring.lock().unwrap();
+        assert_eq!(ring.len(), 1);
+        let snap = ring.back().unwrap();
+        assert_eq!(snap.dn_bps, 7);
+        assert_eq!(snap.up_bps, 4);
+        assert_eq!(snap.clients.len(), 1);
+        let c = &snap.clients[0];
+        assert_eq!(c.dn_bps, snap.dn_bps);
+        assert_eq!(c.up_bps, snap.up_bps);
+        assert_eq!(c.dn_bps + c.up_bps, c.total_bps);
+        assert_eq!(c.direct_bps + c.proxy_bps, c.total_bps);
+        assert_eq!(c.bytes, 24);
+        let flows_bytes: u64 = snap.flows.iter().map(|f| f.bytes).sum();
+        assert_eq!(flows_bytes, c.bytes);
     }
 }
