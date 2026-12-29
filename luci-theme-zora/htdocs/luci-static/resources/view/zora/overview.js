@@ -5438,9 +5438,11 @@ return view.extend({
 		var viewSegHtml = '<div class="zora-ts-view-seg seg-control zora-mini-seg" id="zora-ts-view-seg" role="tablist" aria-label="' + esc(Ltxt('透视视图', 'Slice View')) + '">' +
 			'<button type="button" class="seg-btn' + (view === 'device' ? ' is-active' : '') + '" role="tab" aria-selected="' + (view === 'device' ? 'true' : 'false') + '" data-ts-view="device">' + esc(Ltxt('按设备', 'By Device')) + '</button>' +
 			'<button type="button" class="seg-btn' + (view === 'app' ? ' is-active' : '') + '" role="tab" aria-selected="' + (view === 'app' ? 'true' : 'false') + '" data-ts-view="app">' + esc(Ltxt('按应用', 'By App')) + '</button></div>';
+		var cfgTip = Tf('ts.open_sampling_cfg', null, '调整单分钟采样上限', 'Configure per-minute flow cap');
 		var header = '<div class="zora-ts-head"><div class="zora-ts-head-info"><div class="zora-ts-kicker">' + esc(Ltxt('时刻透视', 'Time Slice')) + '</div><div class="zora-ts-title-row"><div class="zora-ts-title mono tabular">' + esc(fmtSliceTs(ts)) + '</div>' + badgeHtml + '</div><div class="zora-ts-sub">' + esc(subParts.join(' · ')) + '</div>' + retLineHtml + '</div><div class="zora-ts-actions">' +
 			hBtn('btn-ghost is-xs', esc(Ltxt('连接日志', 'Flow Logs')), { 'data-ts-open-logs': 'flows' }) +
 			hBtn('btn-ghost is-xs', esc(Ltxt('DNS 日志', 'DNS Logs')), { 'data-ts-open-logs': 'dns' }) +
+			'<button type="button" class="zora-ts-cfg-btn" id="zora-ts-open-cfg" title="' + esc(cfgTip) + '" aria-label="' + esc(cfgTip) + '">' + SVG_SETTINGS_SM + '</button>' +
 			hBtn('btn-ghost is-sm', esc(T('common.close')), { id: 'zora-ts-close' }) +
 			'</div></div><div class="zora-ts-topbar">' + viewSegHtml + '</div><div id="zora-ts-body" class="zora-ts-body"></div>';
 
@@ -5451,6 +5453,11 @@ return view.extend({
 				self.closeTimeSliceDrawer(true);
 				window.dispatchEvent(new CustomEvent('zora:open-logs', { detail: { subtab: subtab } }));
 			});
+		});
+		var cfgBtn = dom.byId('zora-ts-open-cfg');
+		if (cfgBtn) cfgBtn.addEventListener('click', function() {
+			self.closeTimeSliceDrawer(true);
+			window.dispatchEvent(new CustomEvent('zora:open-settings', { detail: { tab: 'system', focus: 'zora-sp-ts1m-f' } }));
 		});
 		var cBtn = dom.byId('zora-ts-close'); if (cBtn) cBtn.addEventListener('click', function() { self.closeTimeSliceDrawer(true); });
 		box.querySelectorAll('[data-ts-view]').forEach(function(btn) {
@@ -5524,7 +5531,8 @@ return view.extend({
 		var capNoteHtml = '';
 		var capFlows = Number(res.cap_flows) || 0, totalFlowsRaw = Number(res.total_flows) || 0;
 		if (capFlows > 0 && totalFlowsRaw > capFlows) {
-			capNoteHtml = '<div class="zora-ts-cap-note mono tabular">' + esc(Tf('ts.cap_note', { cap: capFlows, total: totalFlowsRaw }, '单帧上限保留前 {cap} 条流（原始共 {total} 条）', 'Frame cap keeps top {cap} flows ({total} total)')) + '</div>';
+			var capCfgTip = Tf('ts.open_sampling_cfg', null, '调整单分钟采样上限', 'Configure per-minute flow cap');
+			capNoteHtml = '<button type="button" class="zora-ts-cap-note is-clickable mono tabular" data-ts-open-cfg="1" title="' + esc(capCfgTip) + '" aria-label="' + esc(capCfgTip) + '">' + esc(Tf('ts.cap_note', { cap: capFlows, total: totalFlowsRaw }, '单帧上限保留前 {cap} 条流（原始共 {total} 条）', 'Frame cap keeps top {cap} flows ({total} total)')) + '</button>';
 		}
 
 		var fmtCountBadge = function(shown, total) {
@@ -5751,6 +5759,12 @@ return view.extend({
 				if (!key || !Object.prototype.hasOwnProperty.call(exp, key)) return;
 				exp[key] = !exp[key];
 				self.renderTimeSliceBody();
+			});
+		});
+		body.querySelectorAll('[data-ts-open-cfg]').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				self.closeTimeSliceDrawer(true);
+				window.dispatchEvent(new CustomEvent('zora:open-settings', { detail: { tab: 'system', focus: 'zora-sp-ts1m-f' } }));
 			});
 		});
 	},
@@ -5991,6 +6005,8 @@ return view.extend({
 		this._onOpenSettings = function(ev) {
 			var d = (ev && ev.detail) || {};
 			var sec = zsettings.normalizeSection(d.section || d.tab || 'feeds');
+			if (d.focus) window.__zoraPendingSettingsFocus = String(d.focus);
+			if (d.anchor) window._zoraSettingsAnchor = (typeof d.anchor === 'string') ? { id: d.anchor } : d.anchor;
 			if (window.ZoraShell && typeof window.ZoraShell.closeOverlays === 'function') window.ZoraShell.closeOverlays();
 			else {
 				self.closeInspector(true); self.closeTrendDrawer(true); self.closeWidgetDrawer(true); self.closeTimeSliceDrawer(true); self.closeRangePopover(true);

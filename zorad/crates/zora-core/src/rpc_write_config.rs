@@ -3,6 +3,7 @@
 //! event log control, storage cleanup/policy, backup import, wallpaper,
 //! hot update apply, and traffic reset (16 write RPCs).
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
@@ -51,7 +52,7 @@ const FEATURE_KEYS: [&str; 8] = [
     "wg",
 ];
 
-const PREF_KEYS: [&str; 16] = [
+const PREF_KEYS: [&str; 17] = [
     "bento",
     "poll_sec",
     "slow_poll_sec",
@@ -68,6 +69,7 @@ const PREF_KEYS: [&str; 16] = [
     "palette",
     "palette_custom",
     "iface_colors",
+    "site_probes",
 ];
 
 const ALLOWED_SVG_TAGS: [&str; 8] = [
@@ -207,6 +209,65 @@ fn is_safe_iface_color_key(key: &str) -> bool {
         && key.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@' | b'/')
         })
+}
+
+fn validate_site_probes(arr: &[Value]) -> Option<Vec<Value>> {
+    if arr.len() > 16 {
+        return None;
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(arr.len());
+    let mut out: Vec<Value> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object()?;
+        let id = obj.get("id").and_then(Value::as_str)?.trim();
+        if !(1..=32).contains(&id.len())
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return None;
+        }
+        let name = obj.get("name").and_then(Value::as_str)?.trim();
+        let name_chars = name.chars().count();
+        if !(1..=32).contains(&name_chars)
+            || name.contains(['<', '>', '"', '\'', '\r', '\n'])
+        {
+            return None;
+        }
+        let group = obj.get("group").and_then(Value::as_str)?;
+        if !matches!(group, "cn" | "intl") {
+            return None;
+        }
+        let url = obj.get("url").and_then(Value::as_str)?.trim();
+        let url_chars = url.chars().count();
+        if !(10..=256).contains(&url_chars)
+            || url.len() > 256
+            || !(url.starts_with("http://") || url.starts_with("https://"))
+            || url.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '<' | '>' | '"' | '\'' | '\\')
+            })
+        {
+            return None;
+        }
+        let enabled = match obj.get("enabled") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            _ => return None,
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        out.push(json!({
+            "id": id,
+            "name": name,
+            "group": group,
+            "url": url,
+            "enabled": enabled,
+        }));
+    }
+    Some(out)
 }
 
 fn parse_payload_object(
@@ -781,6 +842,7 @@ impl ZoraDispatcher {
         };
 
         let mut clean = Map::new();
+        let mut remove_keys: Vec<String> = Vec::new();
         for (k, v) in incoming {
             if !PREF_KEYS.contains(&k.as_str()) {
                 continue;
@@ -881,6 +943,18 @@ impl ZoraDispatcher {
                     }
                     clean.insert(k, Value::Object(obj.clone()));
                 }
+                "site_probes" => match &v {
+                    Value::Null => {
+                        remove_keys.push(k);
+                    }
+                    Value::Array(arr) => {
+                        let Some(normalized) = validate_site_probes(arr) else {
+                            return err_resp("invalid site_probes");
+                        };
+                        clean.insert(k, Value::Array(normalized));
+                    }
+                    _ => return err_resp("invalid site_probes"),
+                },
                 "lang" => {
                     let Some(s) = v.as_str() else {
                         return err_resp("invalid lang");
@@ -937,6 +1011,9 @@ impl ZoraDispatcher {
         let mut prefs = read_json_object_fresh(&path);
         for (k, v) in clean {
             prefs.insert(k, v);
+        }
+        for k in remove_keys {
+            prefs.remove(&k);
         }
         prefs.insert("updated_at".to_string(), json!(now_unix_secs()));
 
@@ -1657,7 +1734,7 @@ impl ZoraDispatcher {
                 "dns_log_max_rows" => pol.dns_log_max_rows = n.clamp(500, 20000),
                 "flow_log_max_rows" => pol.flow_log_max_rows = n.clamp(500, 20000),
                 "timeslice_1m_hours" => pol.timeslice_1m_hours = n.clamp(0, 48),
-                "timeslice_1m_max_flows" => pol.timeslice_1m_max_flows = n.clamp(10, 100),
+                "timeslice_1m_max_flows" => pol.timeslice_1m_max_flows = n.clamp(10, 500),
                 "timeslice_archive_days" => pol.timeslice_archive_days = n.clamp(0, 365),
                 _ => return err_resp(format!("unknown policy field: {k}")),
             }
@@ -2857,6 +2934,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prefsset_site_probes_validation_and_roundtrip() {
+        let td = TestDir::new("prefs-site-probes");
+        let disp = build_dispatcher(&td, false).await;
+
+        // Valid probes: trims whitespace, defaults enabled=true, preserves explicit enabled=false, deduplicates by id (keep first)
+        let ok = disp.rpc_prefsset(&json!({
+            "payload": {
+                "site_probes": [
+                    {
+                        "id": " cn_baidu ",
+                        "name": " 百度 ",
+                        "group": "cn",
+                        "url": " https://www.baidu.com/favicon.ico "
+                    },
+                    {
+                        "id": "intl-gh",
+                        "name": "GitHub",
+                        "group": "intl",
+                        "url": "https://github.com/favicon.ico",
+                        "enabled": false
+                    },
+                    {
+                        "id": "cn_baidu",
+                        "name": "Duplicate Ignored",
+                        "group": "cn",
+                        "url": "https://www.qq.com/favicon.ico",
+                        "enabled": false
+                    }
+                ]
+            }
+        }));
+        assert_eq!(ok["success"], true);
+        let expected = json!([
+            {
+                "id": "cn_baidu",
+                "name": "百度",
+                "group": "cn",
+                "url": "https://www.baidu.com/favicon.ico",
+                "enabled": true
+            },
+            {
+                "id": "intl-gh",
+                "name": "GitHub",
+                "group": "intl",
+                "url": "https://github.com/favicon.ico",
+                "enabled": false
+            }
+        ]);
+        assert_eq!(ok["prefs"]["site_probes"], expected);
+        let got = disp.rpc_prefsget();
+        assert_eq!(got["prefs"]["site_probes"], expected);
+
+        // Reject >16 items
+        let too_many: Vec<Value> = (0..17)
+            .map(|i| {
+                json!({
+                    "id": format!("p_{i}"),
+                    "name": format!("Site {i}"),
+                    "group": "cn",
+                    "url": format!("https://s{i}.example.com/p")
+                })
+            })
+            .collect();
+
+        // Reject non-array/non-null, >16 items, and malformed entries
+        let long_id = "a".repeat(33);
+        let long_name = "名".repeat(33);
+        let long_url = format!("https://example.com/{}", "x".repeat(240));
+        for bad in [
+            json!("not-an-array"),
+            json!({"id": "x"}),
+            json!(123),
+            Value::Array(too_many),
+            json!(["not-an-object"]),
+            json!([{"id": "", "name": "A", "group": "cn", "url": "https://example.com"}]),
+            json!([{"id": long_id, "name": "A", "group": "cn", "url": "https://example.com"}]),
+            json!([{"id": "bad.id", "name": "A", "group": "cn", "url": "https://example.com"}]),
+            json!([{"id": "ok", "name": "   ", "group": "cn", "url": "https://example.com"}]),
+            json!([{"id": "ok", "name": long_name, "group": "cn", "url": "https://example.com"}]),
+            json!([{"id": "ok", "name": "A<b>", "group": "cn", "url": "https://example.com"}]),
+            json!([{"id": "ok", "name": "A\"B", "group": "cn", "url": "https://example.com"}]),
+            json!([{"id": "ok", "name": "A\nB", "group": "cn", "url": "https://example.com"}]),
+            json!([{"id": "ok", "name": "A", "group": "other", "url": "https://example.com"}]),
+            json!([{"id": "ok", "name": "A", "group": "cn", "url": "ftp://example.com/a"}]),
+            json!([{"id": "ok", "name": "A", "group": "cn", "url": "https://a"}]),
+            json!([{"id": "ok", "name": "A", "group": "cn", "url": long_url}]),
+            json!([{"id": "ok", "name": "A", "group": "cn", "url": "https://example.com/a b"}]),
+            json!([{"id": "ok", "name": "A", "group": "cn", "url": "https://example.com/a\\b"}]),
+            json!([{"id": "ok", "name": "A", "group": "cn", "url": "https://example.com/<x>"}]),
+            json!([{"id": "ok", "name": "A", "group": "cn", "url": "https://example.com", "enabled": "yes"}]),
+        ] {
+            let res = disp.rpc_prefsset(&json!({"payload": {"site_probes": bad}}));
+            assert_eq!(res["success"], false);
+            assert_eq!(res["error"], "invalid site_probes");
+        }
+
+        // Empty array is valid
+        let empty_arr = disp.rpc_prefsset(&json!({"payload": {"site_probes": []}}));
+        assert_eq!(empty_arr["success"], true);
+        assert_eq!(empty_arr["prefs"]["site_probes"], json!([]));
+
+        // Null removes "site_probes" from stored prefs (reset to defaults)
+        let reset = disp.rpc_prefsset(&json!({"payload": {"site_probes": null}}));
+        assert_eq!(reset["success"], true);
+        assert!(reset["prefs"].get("site_probes").is_none());
+        let after_reset = disp.rpc_prefsget();
+        assert!(after_reset["prefs"].get("site_probes").is_none());
+    }
+
+    #[tokio::test]
     async fn test_featuresset_presets_and_ce17b_override() {
         let td = TestDir::new("feat");
         let disp = build_dispatcher(&td, false).await;
@@ -3193,7 +3380,8 @@ mod tests {
         assert_eq!(disp.minute_slice_ring.lock().unwrap().max_frames(), 48 * 60);
         assert_eq!(disp.minute_slice_ring.lock().unwrap().max_flows(), 10);
 
-        // Shrink flow_log_max_rows to 500 and disable timeslice_1m (hours=0) -> resizes/clears live rings
+        // Shrink flow_log_max_rows to 500 and disable timeslice_1m (hours=0) -> resizes/clears live rings;
+        // timeslice_1m_max_flows=250 is now accepted within 10..=500.
         let pol_res2 = disp.rpc_storagepolicyset(&json!({
             "payload": {
                 "flow_log_max_rows": 500,
@@ -3204,11 +3392,21 @@ mod tests {
         assert_eq!(pol_res2["success"], true);
         assert_eq!(pol_res2["policy"]["flow_log_max_rows"], 500);
         assert_eq!(pol_res2["policy"]["timeslice_1m_hours"], 0);
-        assert_eq!(pol_res2["policy"]["timeslice_1m_max_flows"], 100);
+        assert_eq!(pol_res2["policy"]["timeslice_1m_max_flows"], 250);
         assert_eq!(disp.flow_log.lock().unwrap().len(), 500);
         assert_eq!(disp.minute_slice_ring.lock().unwrap().max_frames(), 0);
-        assert_eq!(disp.minute_slice_ring.lock().unwrap().max_flows(), 100);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().max_flows(), 250);
         assert!(!disp.tmp_path("zora-timeslice-1m.json").exists());
+
+        // Upper clamp for timeslice_1m_max_flows is 500.
+        let pol_res2_cap = disp.rpc_storagepolicyset(&json!({
+            "payload": {
+                "timeslice_1m_max_flows": 999
+            }
+        }));
+        assert_eq!(pol_res2_cap["success"], true);
+        assert_eq!(pol_res2_cap["policy"]["timeslice_1m_max_flows"], 500);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().max_flows(), 500);
 
         // Enable timeslice_archive_days=999 (clamps to 365) while timeslice_1m_hours=0 ->
         // minute_slice_ring automatically keeps ARCHIVE_HOT_RAM_FRAMES + 30 capacity to collect 1m frames

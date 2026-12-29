@@ -1970,7 +1970,7 @@ pub fn read_storage_policy_for_mem(state_dir: &Path, mem_mb: u64) -> StoragePoli
         timeslice_1m_max_flows: raw
             .timeslice_1m_max_flows
             .unwrap_or(def.timeslice_1m_max_flows)
-            .clamp(10, 100),
+            .clamp(10, 500),
         timeslice_archive_days: raw
             .timeslice_archive_days
             .unwrap_or(def.timeslice_archive_days)
@@ -3710,7 +3710,7 @@ config interface 'wan2'
         assert_eq!(low_partial.timeslice_1m_max_flows, 20);
         assert_eq!(low_partial.timeslice_archive_days, 0);
 
-        // Explicit 0 disables 1m ring; out-of-range values clamp cleanly (0..=48, 10..=100, 0..=365)
+        // Explicit 0 disables 1m ring; out-of-range values clamp cleanly (0..=48, 10..=500, 0..=365)
         fs::write(
             dir.join("storage_policy.json"),
             r#"{"timeslice_1m_hours":0,"timeslice_1m_max_flows":3,"timeslice_archive_days":0}"#,
@@ -3723,20 +3723,21 @@ config interface 'wan2'
 
         fs::write(
             dir.join("storage_policy.json"),
-            r#"{"timeslice_1m_hours":999,"timeslice_1m_max_flows":500,"timeslice_archive_days":999}"#,
+            r#"{"timeslice_1m_hours":999,"timeslice_1m_max_flows":999,"timeslice_archive_days":999}"#,
         )
         .unwrap();
         let capped = read_storage_policy_for_mem(&dir, 256);
         assert_eq!(capped.timeslice_1m_hours, 48);
-        assert_eq!(capped.timeslice_1m_max_flows, 100);
+        assert_eq!(capped.timeslice_1m_max_flows, 500);
         assert_eq!(capped.timeslice_archive_days, 365);
 
         fs::write(
             dir.join("storage_policy.json"),
-            r#"{"timeslice_archive_days":180}"#,
+            r#"{"timeslice_1m_max_flows":250,"timeslice_archive_days":180}"#,
         )
         .unwrap();
         let mid_archive = read_storage_policy_for_mem(&dir, 2048);
+        assert_eq!(mid_archive.timeslice_1m_max_flows, 250);
         assert_eq!(mid_archive.timeslice_archive_days, 180);
         let _ = fs::remove_dir_all(&dir);
     }

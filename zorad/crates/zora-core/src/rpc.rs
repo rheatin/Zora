@@ -3365,11 +3365,22 @@ impl ZoraDispatcher {
         let primary_sched = !self.cfg.read_only && self.scheduler_running();
         let watch_pid = read_u64_file(&self.cfg.watch_pid_file).and_then(|p| u32::try_from(p).ok());
         let watch_alive = primary_sched || watch_pid.map(pid_alive).unwrap_or(false);
+        let ebpf_st = primary_sched.then(|| self.ebpf.stats());
         add(
             "watcher",
             watch_alive,
-            if primary_sched {
-                format!("zorad scheduler (pid {})", std::process::id())
+            if let Some(st) = ebpf_st {
+                let ebpf_summary = if st.active {
+                    let n = st.attached.len();
+                    let unit = if n == 1 { "iface" } else { "ifaces" };
+                    format!("eBPF active ({n} {unit})")
+                } else {
+                    "eBPF fallback".to_string()
+                };
+                format!(
+                    "zorad scheduler (pid {}) · {ebpf_summary}",
+                    std::process::id()
+                )
             } else if let Some(p) = watch_pid.filter(|&p| pid_alive(p)) {
                 format!("running (pid {p})")
             } else {
@@ -3650,7 +3661,7 @@ impl ZoraDispatcher {
         });
         let ts_err = ts_doc.get("error").and_then(|v| v.as_str()).unwrap_or("");
         if !self.feature_enabled(&feat, "appid") {
-            add("appstats", true, "轻装模式（AppID 已关闭）".to_string(), "", None);
+            add("appstats", true, "轻量模式（AppID 已关闭）".to_string(), "", None);
         } else if ok_at.is_none() && ts_err.is_empty() {
             add("appstats", true, "等待首次采样".to_string(), "", None);
         } else {
@@ -8028,12 +8039,10 @@ mod tests {
 
         let watcher = find_chk("watcher");
         assert_eq!(watcher["ok"], true);
+        let watcher_detail = watcher["detail"].as_str().unwrap_or("");
         assert!(
-            watcher["detail"]
-                .as_str()
-                .unwrap_or("")
-                .contains("zorad scheduler"),
-            "watcher detail should identify zorad scheduler: {watcher}"
+            watcher_detail.contains("zorad scheduler") && watcher_detail.contains("eBPF"),
+            "watcher detail should identify zorad scheduler and eBPF state: {watcher}"
         );
         assert_eq!(watcher["hint"], "");
 

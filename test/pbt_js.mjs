@@ -2710,8 +2710,8 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 	assert.equal(cm.hexToHsv('bad').v, 0, 'invalid hex must safely return zero HSV');
 
 	// 6) Rust PREF_KEYS + strict validators + tests.
-	assert.ok(rpcRust.includes('"palette",') && rpcRust.includes('"palette_custom",') && rpcRust.includes('"iface_colors",'), 'PREF_KEYS must export palette keys');
-	assert.ok(rpcRust.includes('const PREF_KEYS: [&str; 16]'), 'PREF_KEYS length must be 16');
+	assert.ok(rpcRust.includes('"palette",') && rpcRust.includes('"palette_custom",') && rpcRust.includes('"iface_colors",') && rpcRust.includes('"site_probes",'), 'PREF_KEYS must export palette keys and site_probes');
+	assert.ok(rpcRust.includes('const PREF_KEYS: [&str; 17]'), 'PREF_KEYS length must be 17');
 	assert.ok(rpcRust.includes('fn is_hex_rgb(s: &str) -> bool') && rpcRust.includes('obj.len() > 32') && rpcRust.includes('"invalid palette_custom"') && rpcRust.includes('"invalid iface_colors"'), 'Rust validation for palette_custom/iface_colors missing');
 	assert.ok(rpcRust.includes('test_prefsset_palette_custom_and_iface_colors_validation'), 'Rust palette validation test missing');
 });

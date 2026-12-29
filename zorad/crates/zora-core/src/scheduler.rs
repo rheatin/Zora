@@ -3509,7 +3509,7 @@ impl ZoraDispatcher {
             };
             // Feed full un-truncated tick into the 1-minute rollup ring before 2s truncation.
             let lat = self.latest_wan_pulse_latency();
-            {
+            let max_flows_cap = {
                 let mut mring = self
                     .minute_slice_ring
                     .lock()
@@ -3528,12 +3528,13 @@ impl ZoraDispatcher {
                 if mring.record_tick(&snapshot, lat) {
                     mring.save_tmpfs(&self.tmp_path("zora-timeslice-1m.json"));
                 }
-            }
+                mring.max_flows()
+            };
             let mut ring = self
                 .snapshot_ring
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            crate::timeslice::record_tick_snapshot(&mut ring, snapshot);
+            crate::timeslice::record_tick_snapshot_with_cap(&mut ring, snapshot, max_flows_cap);
         }
 
         // 1h. Drain passive eBPF DNS query-response events into dns_log ring

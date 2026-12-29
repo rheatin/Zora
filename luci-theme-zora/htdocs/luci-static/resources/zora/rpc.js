@@ -131,7 +131,7 @@ var BENTO_STORAGE_KEY = 'zora_bento_v5', BENTO_PREV_STORAGE_KEY = 'zora_bento_v4
 var RETIRED_WIDGET_IDS = { caps: true, ingress_radar: true, proxy_ledger: true, wg: true };
 var POLL_STORAGE_KEY = 'zora_poll_sec', SLOW_POLL_STORAGE_KEY = 'zora_slow_poll_sec',
 	DNS_POLL_STORAGE_KEY = 'zora_dns_poll_sec', HISTORY_POLL_STORAGE_KEY = 'zora_history_poll_sec',
-	SITE_PROBE_STORAGE_KEY = 'zora_site_probe_sec', EVLOG_POLL_STORAGE_KEY = 'zora_evlog_poll_sec',
+	SITE_PROBE_STORAGE_KEY = 'zora_site_probe_sec', SITE_PROBES_STORAGE_KEY = 'zora_site_probes', EVLOG_POLL_STORAGE_KEY = 'zora_evlog_poll_sec',
 	WALLPAPER_STORAGE_KEY = 'zora_wallpaper', WALLPAPER_URL_STORAGE_KEY = 'zora_wallpaper_url',
 	PALETTE_STORAGE_KEY = 'zora_palette', PALETTE_CUSTOM_STORAGE_KEY = 'zora_palette_custom', IFACE_COLORS_STORAGE_KEY = 'zora_iface_colors';
 var VALID_WIDTHS = [4, 6, 8, 12], VALID_HEIGHTS = [1, 2, 3];
@@ -428,6 +428,11 @@ function hydrateRemotePrefs() {
 				var ic = zpalette.normalizeIfaceColors(p.iface_colors);
 				if (ic !== null) setIfaceColors(ic, true);
 			}
+			if (Array.isArray(p.site_probes) && p.site_probes.length) {
+				setSiteProbes(p.site_probes, true);
+			} else if (p.site_probes === null && getSiteProbes() !== null) {
+				setSiteProbes(null, true);
+			}
 		}
 		return p;
 	});
@@ -501,6 +506,32 @@ function getHistoryPollSec() { return readCadenceSec(HISTORY_POLL_STORAGE_KEY, [
 function setHistoryPollSec(sec, skipRemote) { return writeCadenceSec(HISTORY_POLL_STORAGE_KEY, 'history_poll_sec', [5, 15, 30], 15, sec, skipRemote); }
 function getSiteProbeSec() { return readCadenceSec(SITE_PROBE_STORAGE_KEY, [0, 15, 30, 60], 30); }
 function setSiteProbeSec(sec, skipRemote) { return writeCadenceSec(SITE_PROBE_STORAGE_KEY, 'site_probe_sec', [0, 15, 30, 60], 30, sec, skipRemote); }
+function _dispatchSiteProbesChanged(list) {
+	if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+		try { window.dispatchEvent(new CustomEvent('zora:site-probes-changed', { detail: { site_probes: list || null } })); } catch (e) {}
+	}
+}
+function getSiteProbes() {
+	try {
+		var raw = localStorage.getItem(SITE_PROBES_STORAGE_KEY);
+		if (!raw) return null;
+		var parsed = JSON.parse(raw);
+		return Array.isArray(parsed) ? parsed : null;
+	} catch (e) { return null; }
+}
+function setSiteProbes(list, skipRemote) {
+	if (list == null) {
+		try { localStorage.removeItem(SITE_PROBES_STORAGE_KEY); } catch (e) {}
+		_dispatchSiteProbesChanged(null);
+		if (!skipRemote) syncRemotePrefs({ site_probes: null });
+		return null;
+	}
+	if (!Array.isArray(list)) return null;
+	try { localStorage.setItem(SITE_PROBES_STORAGE_KEY, JSON.stringify(list)); } catch (e) {}
+	_dispatchSiteProbesChanged(list);
+	if (!skipRemote) syncRemotePrefs({ site_probes: list });
+	return list;
+}
 function getEvlogPollSec() { return readCadenceSec(EVLOG_POLL_STORAGE_KEY, [1, 3, 10], 3); }
 function setEvlogPollSec(sec, skipRemote) { return writeCadenceSec(EVLOG_POLL_STORAGE_KEY, 'evlog_poll_sec', [1, 3, 10], 3, sec, skipRemote); }
 function isSafeWallpaperUrl(u) {
@@ -739,6 +770,7 @@ var extras = {
 	getDnsPollSec: getDnsPollSec, setDnsPollSec: setDnsPollSec,
 	getHistoryPollSec: getHistoryPollSec, setHistoryPollSec: setHistoryPollSec,
 	getSiteProbeSec: getSiteProbeSec, setSiteProbeSec: setSiteProbeSec,
+	SITE_PROBES_STORAGE_KEY: SITE_PROBES_STORAGE_KEY, getSiteProbes: getSiteProbes, setSiteProbes: setSiteProbes,
 	getEvlogPollSec: getEvlogPollSec, setEvlogPollSec: setEvlogPollSec,
 	getWallpaperMode: getWallpaperMode, setWallpaperMode: setWallpaperMode,
 	getCustomWallpaperUrl: getCustomWallpaperUrl, setCustomWallpaperUrl: setCustomWallpaperUrl,

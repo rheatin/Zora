@@ -33,7 +33,7 @@ pub const MINUTE_TOP_APPS: usize = 64;
 pub const MINUTE_TOP_CLIENT_APPS: usize = 8;
 pub const MINUTE_MAX_FRAMES_CAP: usize = 48 * 60;
 pub const MINUTE_MIN_FLOWS: usize = 10;
-pub const MINUTE_MAX_FLOWS: usize = 100;
+pub const MINUTE_MAX_FLOWS: usize = 500;
 pub const MINUTE_DEFAULT_MAX_FLOWS: usize = 50;
 
 /// Hot RAM frames retained when cold gzip disk archiving is enabled (1 hour).
@@ -1361,13 +1361,19 @@ fn stratified_truncate_flows(
         .collect()
 }
 
-/// Sort/truncate Top-N lists and record one contiguous tick into the bounded ring.
+/// Sort/truncate Top-N lists and record one contiguous tick into the bounded ring
+/// using an explicit per-frame flow cap (clamped to `10..=500`).
 /// Preserves exact pre-truncation `total_*` counts before truncating.
 /// Empty frames are skipped; duplicate / <2s ticks coalesce by replacing the last frame.
-pub fn record_tick_snapshot(ring: &mut VecDeque<TickSnapshot>, mut snap: TickSnapshot) {
+pub fn record_tick_snapshot_with_cap(
+    ring: &mut VecDeque<TickSnapshot>,
+    mut snap: TickSnapshot,
+    max_flows: usize,
+) {
     if snap.is_empty() {
         return;
     }
+    let flow_cap = max_flows.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS);
     snap.total_clients = snap.total_clients.max(snap.clients.len());
     snap.total_apps = snap.total_apps.max(snap.apps.len());
     snap.total_flows = snap.total_flows.max(snap.flows.len());
@@ -1393,7 +1399,7 @@ pub fn record_tick_snapshot(ring: &mut VecDeque<TickSnapshot>, mut snap: TickSna
             .then_with(|| a.app.cmp(&b.app))
     });
     snap.apps.truncate(TOP_APPS);
-    snap.flows = stratified_truncate_flows(snap.flows, &snap.clients, TOP_FLOWS, true);
+    snap.flows = stratified_truncate_flows(snap.flows, &snap.clients, flow_cap, true);
 
     if let Some(last) = ring.back() {
         if snap.ts < last.ts {
@@ -1407,6 +1413,11 @@ pub fn record_tick_snapshot(ring: &mut VecDeque<TickSnapshot>, mut snap: TickSna
     while ring.len() > SNAPSHOT_RING_CAP {
         ring.pop_front();
     }
+}
+
+/// Sort/truncate Top-N lists with the default [`TOP_FLOWS`] cap and record one contiguous tick.
+pub fn record_tick_snapshot(ring: &mut VecDeque<TickSnapshot>, snap: TickSnapshot) {
+    record_tick_snapshot_with_cap(ring, snap, TOP_FLOWS);
 }
 
 fn dns_window_events(
@@ -1719,6 +1730,11 @@ pub fn query_snapshot_slice_with_minute(
             .and_then(|mf| mf.latency)
             .filter(|l| !l.is_empty())
             .or(fallback_latency);
+        let cap_flows = minute_ring
+            .map(MinuteSliceRing::max_flows)
+            .filter(|&n| n > 0)
+            .map(|n| n.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS))
+            .unwrap_or(TOP_FLOWS);
         return json!({
             "success": true,
             "running": true,
@@ -1739,7 +1755,7 @@ pub fn query_snapshot_slice_with_minute(
             "total_dns": total_dns,
             "cap_clients": TOP_CLIENTS,
             "cap_apps": TOP_APPS,
-            "cap_flows": TOP_FLOWS,
+            "cap_flows": cap_flows,
             "latency": latency,
             "retention": retention,
         });
@@ -3078,5 +3094,71 @@ mod tests {
         assert_eq!(rolled.flows[0].app, "Apple");
         assert_eq!(rolled.flows[0].target, "apple-59.icloud.com");
         assert_eq!(rolled.flows[19].app, "Googlefcm");
+    }
+
+    #[test]
+    fn test_record_tick_snapshot_with_cap_up_to_500_and_cap_flows_alignment() {
+        let mut flows = Vec::with_capacity(600);
+        for i in 0..600u64 {
+            flows.push(flow(
+                "192.168.1.10",
+                &format!("host-{i}.example.com"),
+                10_000 - i,
+                10_000 - i,
+            ));
+        }
+        let raw = TickSnapshot {
+            ts: 2000,
+            dn_bps: 100_000,
+            clients: vec![client("192.168.1.10", 100_000)],
+            flows,
+            ..TickSnapshot::default()
+        };
+
+        // 250 cap retains 250 flows; 999 clamps to 500; 3 clamps to 10.
+        let mut ring250 = VecDeque::new();
+        record_tick_snapshot_with_cap(&mut ring250, raw.clone(), 250);
+        assert_eq!(ring250.back().unwrap().flows.len(), 250);
+        assert_eq!(ring250.back().unwrap().total_flows, 600);
+
+        let mut ring500 = VecDeque::new();
+        record_tick_snapshot_with_cap(&mut ring500, raw.clone(), 999);
+        assert_eq!(ring500.back().unwrap().flows.len(), 500);
+        assert_eq!(ring500.back().unwrap().total_flows, 600);
+
+        let mut ring10 = VecDeque::new();
+        record_tick_snapshot_with_cap(&mut ring10, raw, 3);
+        assert_eq!(ring10.back().unwrap().flows.len(), 10);
+
+        // query_snapshot_slice_with_minute reports cap_flows matching minute_ring.max_flows() on snapshot_2s hits
+        let mring = MinuteSliceRing::new(60, 250);
+        assert_eq!(mring.max_flows(), 250);
+        let dir = test_dir("cap-flows-250");
+        let flow_log = PersistentRingLog::<FlowLogEntry>::open(
+            dir.join("flow.jsonl"),
+            dir.join("flow-flash.jsonl"),
+            100,
+        );
+        let dns_log = PersistentRingLog::<DnsLogEntry>::open(
+            dir.join("dns.jsonl"),
+            dir.join("dns-flash.jsonl"),
+            100,
+        );
+        let res = query_snapshot_slice_with_minute(
+            &ring250,
+            Some(&mring),
+            None,
+            0,
+            &flow_log,
+            &dns_log,
+            2000,
+            30,
+            None,
+        );
+        assert_eq!(res["source"], "snapshot_2s");
+        assert_eq!(res["cap_flows"], 250);
+        assert_eq!(res["flows"].as_array().unwrap().len(), 250);
+        assert_eq!(res["total_flows"], 600);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
