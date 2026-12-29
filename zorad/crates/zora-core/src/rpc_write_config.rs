@@ -54,7 +54,7 @@ const FEATURE_KEYS: [&str; 8] = [
     "wg",
 ];
 
-const PREF_KEYS: [&str; 18] = [
+const PREF_KEYS: [&str; 19] = [
     "bento",
     "poll_sec",
     "slow_poll_sec",
@@ -65,6 +65,7 @@ const PREF_KEYS: [&str; 18] = [
     "sort",
     "trend_mode",
     "theme_mode",
+    "surface",
     "lang",
     "wallpaper",
     "wallpaper_url",
@@ -1073,6 +1074,15 @@ impl ZoraDispatcher {
                     },
                     _ => return err_resp("invalid stun_servers"),
                 },
+                "surface" => {
+                    let Some(s) = v.as_str() else {
+                        return err_resp("invalid surface");
+                    };
+                    if !matches!(s, "flat" | "liquid") {
+                        return err_resp("invalid surface");
+                    }
+                    clean.insert(k, Value::String(s.to_string()));
+                }
                 "lang" => {
                     let Some(s) = v.as_str() else {
                         return err_resp("invalid lang");
@@ -2960,6 +2970,37 @@ mod tests {
         let got = disp.rpc_prefsget();
         assert_eq!(got["prefs"]["theme_mode"], "dark");
         assert!(got["prefs"]["updated_at"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[tokio::test]
+    async fn test_prefsset_surface_validation_and_roundtrip() {
+        let td = TestDir::new("prefs-surface");
+        let disp = build_dispatcher(&td, false).await;
+
+        let ok_liquid = disp.rpc_prefsset(&json!({"payload": {"surface": "liquid"}}));
+        assert_eq!(ok_liquid["success"], true);
+        assert_eq!(ok_liquid["prefs"]["surface"], "liquid");
+        assert_eq!(disp.rpc_prefsget()["prefs"]["surface"], "liquid");
+
+        for bad in [
+            json!("glassy"),
+            json!(""),
+            json!("FLAT"),
+            json!(123),
+            json!(true),
+            json!(null),
+        ] {
+            let res = disp.rpc_prefsset(&json!({"payload": {"surface": bad}}));
+            assert_eq!(res["success"], false);
+            assert_eq!(res["error"], "invalid surface");
+            // Existing persisted preference must remain intact.
+            assert_eq!(disp.rpc_prefsget()["prefs"]["surface"], "liquid");
+        }
+
+        let ok_flat = disp.rpc_prefsset(&json!({"payload": {"surface": "flat"}}));
+        assert_eq!(ok_flat["success"], true);
+        assert_eq!(ok_flat["prefs"]["surface"], "flat");
+        assert_eq!(disp.rpc_prefsget()["prefs"]["surface"], "flat");
     }
 
     #[tokio::test]
