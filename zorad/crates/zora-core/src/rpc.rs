@@ -512,7 +512,7 @@ impl ZoraDispatcher {
         feat.get(key).and_then(|v| v.as_bool()).unwrap_or(true)
     }
 
-    /// Core dispatch switch for all 67 strictly read-only RPCs (18 M1 + 49 M2).
+    /// Core dispatch switch for all 68 strictly read-only RPCs (18 M1 + 50 M2).
     pub async fn dispatch_read_only(&self, method: &str, params: Value) -> Result<Value, String> {
         debug!(method, "dispatching read-only M1/M2 RPC");
         match method {
@@ -560,7 +560,7 @@ impl ZoraDispatcher {
             "iplist" => Ok(self.rpc_iplist(&params)),
             "blockaudit" => Ok(self.rpc_blockaudit(&params)),
             "loglist" => Ok(self.rpc_loglist(&params)),
-            // M2 Policy / QoS / Access (12) — rpc_policy.rs
+            // M2 Policy / QoS / Access (13) — rpc_policy.rs
             "grouplist" => Ok(self.rpc_grouplist()),
             "schedlist" => Ok(self.rpc_schedlist()),
             "portlist" => Ok(self.rpc_portlist()),
@@ -573,6 +573,7 @@ impl ZoraDispatcher {
             "proxylist" => Ok(self.rpc_proxylist()),
             "autoget" => Ok(self.rpc_autoget()),
             "autodirectview" => Ok(self.rpc_autodirectview().await),
+            "autodirectstatus" => Ok(self.rpc_autodirectstatus().await),
             // M2 System / Storage / STUN / Update (15) — rpc_system.rs
             "storagestatus" => Ok(self.rpc_storagestatus()),
             "evloglist" => Ok(self.rpc_evloglist(&params)),
@@ -888,7 +889,7 @@ impl ZoraDispatcher {
         }
     }
 
-    /// Full M3 dispatch switch covering all 165 RPCs (67 read-only + 88 write + 10 internal).
+    /// Full M3 dispatch switch covering all 166 RPCs (68 read-only + 88 write + 10 internal).
     pub async fn dispatch_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         if crate::is_read_only_rpc(method) {
             return self.dispatch_read_only(method, params).await;
@@ -1094,21 +1095,9 @@ impl ZoraDispatcher {
 
         let feat = self.load_features();
         let proxy_active = p.engine != "none";
-        let has_ad_script = Path::new("/usr/sbin/zora-autodirect").exists();
-        let has_jq = Path::new("/usr/bin/jq").exists() || Path::new("/bin/jq").exists();
-        let autodirect = p.engine == "honk" && has_ad_script;
-        let autodirect_reason = if !proxy_active {
-            "未检测到 Honk / OpenClash / sing-box 代理内核".to_string()
-        } else if p.engine != "honk" {
-            format!(
-                "AutoDirect 自动写入仅支持 Honk 规则源，当前为 {}（仅提供兜底观测）",
-                p.label
-            )
-        } else if !autodirect {
-            "未安装 /usr/sbin/zora-autodirect".to_string()
-        } else {
-            String::new()
-        };
+        let ad_info = self.probe_autodirect_adapter(p).await;
+        let autodirect = ad_info.writable;
+        let autodirect_reason = ad_info.reason.clone();
 
         let has_dnslearn_script = Path::new("/usr/sbin/zora-dnslearn").exists();
         let (dns_learn, dns_learn_reason) = if !self.feature_enabled(&feat, "dns_learn") {
@@ -1164,6 +1153,10 @@ impl ZoraDispatcher {
             "/etc/init.d/honk",
             "/usr/bin/honk",
             "/etc/init.d/openclash",
+            "/etc/init.d/mihomo",
+            "/usr/bin/mihomo",
+            "/etc/init.d/nikki",
+            "/etc/config/nikki",
             "/usr/bin/sing-box",
             "/etc/init.d/homeproxy",
         ]
@@ -1230,9 +1223,11 @@ impl ZoraDispatcher {
             "missing"
         };
 
-        let autodirect_dep_status = if p.engine == "honk" && has_ad_script && has_jq {
+        let autodirect_dep_status = if ad_info.writable {
             "running"
-        } else if proxy_active && p.engine != "honk" {
+        } else if proxy_active
+            && (p.engine != "honk" || (ad_info.script_installed && ad_info.jq_installed))
+        {
             "readonly"
         } else {
             "missing"
@@ -1313,9 +1308,18 @@ impl ZoraDispatcher {
                 },
                 "autodirect": {
                     "status": autodirect_dep_status,
-                    "script_installed": has_ad_script,
-                    "jq_installed": has_jq,
+                    "script_installed": ad_info.script_installed,
+                    "jq_installed": ad_info.jq_installed,
                     "proxy_engine": &p.engine,
+                    "writable": ad_info.writable,
+                    "mounted": ad_info.mounted,
+                    "adapter": &ad_info.adapter,
+                    "provider_name": &ad_info.provider_name,
+                    "provider_path": &ad_info.provider_path,
+                    "provider_format": &ad_info.provider_format,
+                    "mount_hint": &ad_info.mount_hint,
+                    "reason": &ad_info.reason,
+                    "singbox_version": &ad_info.singbox_version,
                 },
                 "geoip": {
                     "status": geoip_dep_status,
@@ -1479,6 +1483,10 @@ impl ZoraDispatcher {
             || Path::new("/usr/bin/honk-core").exists()
             || Path::new("/etc/honk/config.dae").exists()
             || Path::new("/etc/init.d/openclash").exists()
+            || Path::new("/etc/init.d/nikki").exists()
+            || Path::new("/etc/config/nikki").exists()
+            || Path::new("/etc/init.d/mihomo").exists()
+            || Path::new("/usr/bin/mihomo").exists()
             || Path::new("/etc/init.d/homeproxy").exists()
             || Path::new("/etc/init.d/sing-box").exists();
 
@@ -2670,7 +2678,7 @@ impl ZoraDispatcher {
             }
         }
 
-        let is_honk_engine = engine_info.engine == "honk";
+        let has_health_catalog = !health_nodes.is_empty();
         let mut egress_nodes: Vec<Value> = Vec::new();
         let mut total_proxy_bytes = 0u64;
         for name in cand_names {
@@ -2683,7 +2691,7 @@ impl ZoraDispatcher {
                         || h.state.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
                 })
                 .unwrap_or(false);
-            let include = lv.is_some() || pn.is_some() || has_health || (hm.is_some() && is_honk_engine);
+            let include = lv.is_some() || pn.is_some() || has_health || (hm.is_some() && has_health_catalog);
             let tot_b = pn.and_then(|v| v.get("bytes")).and_then(|v| v.as_u64()).unwrap_or(0);
             let act_f = lv.map(|x| x.0).unwrap_or(0);
             if !include || (is_info_pseudo_node(&name) && tot_b == 0 && act_f == 0) {
@@ -3952,6 +3960,14 @@ impl ZoraDispatcher {
                 Some("honk")
             } else if Path::new("/etc/init.d/openclash").exists() {
                 Some("openclash")
+            } else if Path::new("/etc/init.d/nikki").exists()
+                || Path::new("/etc/config/nikki").exists()
+            {
+                Some("nikki")
+            } else if Path::new("/etc/init.d/mihomo").exists()
+                || Path::new("/usr/bin/mihomo").exists()
+            {
+                Some("mihomo")
             } else if Path::new("/etc/init.d/homeproxy").exists()
                 || Path::new("/etc/init.d/sing-box").exists()
             {
@@ -7334,7 +7350,7 @@ mod tests {
         }
 
         assert_eq!(M1_READ_ONLY_RPCS.len(), 18);
-        assert_eq!(M2_READ_ONLY_RPCS.len(), 49);
+        assert_eq!(M2_READ_ONLY_RPCS.len(), 50);
         for &ro in M1_READ_ONLY_RPCS.iter().chain(M2_READ_ONLY_RPCS.iter()) {
             assert!(
                 is_allowed_external(ro),
@@ -7360,7 +7376,7 @@ mod tests {
                 "M3 write RPC '{w}' must be classified as write"
             );
         }
-        assert_eq!(ubus_method_specs().len(), 165);
+        assert_eq!(ubus_method_specs().len(), 166);
     }
 
     #[test]
@@ -8245,9 +8261,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
-        // 1. Exact counts and uniqueness: 18 M1 + 49 M2 = 67 unique read-only RPCs.
+        // 1. Exact counts and uniqueness: 18 M1 + 50 M2 = 68 unique read-only RPCs.
         assert_eq!(M1_READ_ONLY_RPCS.len(), 18);
-        assert_eq!(M2_READ_ONLY_RPCS.len(), 49);
+        assert_eq!(M2_READ_ONLY_RPCS.len(), 50);
         let mut unique_ro: HashSet<&str> = HashSet::new();
         for &m in M1_READ_ONLY_RPCS.iter().chain(M2_READ_ONLY_RPCS.iter()) {
             assert!(
@@ -8258,13 +8274,13 @@ mod tests {
             assert!(is_allowed_external(m));
             assert!(!is_write_method(m));
         }
-        assert_eq!(unique_ro.len(), 67);
+        assert_eq!(unique_ro.len(), 68);
 
-        // 2. ubus_method_specs() covers all 165 RPCs; rpc_schema_json() exposes 155 external RPCs.
+        // 2. ubus_method_specs() covers all 166 RPCs; rpc_schema_json() exposes 156 external RPCs.
         let specs = ubus_method_specs();
-        assert_eq!(specs.len(), 165);
+        assert_eq!(specs.len(), 166);
         let spec_names: HashSet<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(spec_names.len(), 165);
+        assert_eq!(spec_names.len(), 166);
         for &m in &unique_ro {
             assert!(spec_names.contains(m), "ubus_method_specs missing '{m}'");
         }
@@ -8274,11 +8290,11 @@ mod tests {
         assert_eq!(schema["engine"], "zorad-v4");
         assert_eq!(schema["milestone"], "M3");
         assert_eq!(schema["read_only"], false);
-        assert_eq!(schema["read_only_count"], 67);
+        assert_eq!(schema["read_only_count"], 68);
         assert_eq!(schema["write_count"], 88);
         assert_eq!(schema["internal_count"], 10);
         let methods = schema["methods"].as_object().unwrap();
-        assert_eq!(methods.len(), 155);
+        assert_eq!(methods.len(), 156);
         for &m in &unique_ro {
             let meta = methods
                 .get(m)
@@ -9408,6 +9424,14 @@ class hfsc 1:11 parent 1:1 leaf 8001: sc m1 0bit d 0us m2 50Mbit
         assert_eq!(deps["proxy"]["label"], "OpenClash");
         assert_eq!(deps["autodirect"]["status"], "readonly");
         assert_eq!(deps["autodirect"]["proxy_engine"], "openclash");
+        assert_eq!(deps["autodirect"]["adapter"], "mihomo_rule_provider");
+        assert_eq!(deps["autodirect"]["mounted"], false);
+        assert_eq!(deps["autodirect"]["writable"], false);
+        assert_eq!(deps["autodirect"]["provider_name"], "zora-autodirect");
+        assert!(deps["autodirect"]["mount_hint"]
+            .as_str()
+            .unwrap()
+            .contains("RULE-SET,zora-autodirect,DIRECT"));
         assert!(deps["autodirect"]["script_installed"].is_boolean());
         assert!(deps["autodirect"]["jq_installed"].is_boolean());
         assert!(["running", "stopped", "missing"]

@@ -1316,7 +1316,7 @@ return view.extend({
 					capOk = false;
 					capReason = proxyDep.reason || (proxyDep.state === 'stopped'
 						? Ltxt('已安装代理内核但未运行', 'Proxy kernel installed but stopped')
-						: Ltxt('未检测到 Honk / OpenClash / sing-box', 'No active proxy (Honk / OpenClash / sing-box)'));
+						: Ltxt('未检测到 Honk / Mihomo / OpenClash / sing-box', 'No active proxy (Honk / Mihomo / OpenClash / sing-box)'));
 				} else if (meta.id === 'autodirect') {
 					var adFallback = (typeof caps.autodirect === 'boolean') ? caps.autodirect : true;
 					var adDep = queryDep('autodirect', adFallback);

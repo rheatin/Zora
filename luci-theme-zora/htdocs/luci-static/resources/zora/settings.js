@@ -383,7 +383,7 @@ function getCheckNames() {
 		appstats:    L('应用统计调度周期 (tick)', 'App Stats Scheduler (tick)'),
 		autoprot:    L('登录防爆破自动封禁', 'Login Brute-Force Auto-Ban'),
 		luci_realip: L('LuCI 真实客户端 IP 透传', 'LuCI Real Client IP Forwarding'),
-		proxyengine: L('代理分流引擎 (honk / OpenClash / sing-box)', 'Proxy Engine (honk / OpenClash / sing-box)'),
+		proxyengine: L('代理分流引擎 (Honk / Mihomo / OpenClash / sing-box)', 'Proxy Engine (Honk / Mihomo / OpenClash / sing-box)'),
 		qosmate:     L('QoSmate HFSC + CAKE 队列', 'QoSmate HFSC + CAKE Queue'),
 		dnsmasq:     L('Dnsmasq DNS 与 DNSSEC 代理', 'Dnsmasq DNS & DNSSEC Proxy')
 	};
@@ -3967,8 +3967,92 @@ return baseclass.extend({
 				return '<option value="' + esc(g) + '"' + (g === curStr ? ' selected' : '') + '>' + esc(g) + '</option>';
 			}).join('');
 		};
-		var adModeCls = adWritable ? 'is-ok' : (adAvail ? 'is-warn' : '');
-		var adModeTxt = adWritable ? L('Honk · 可写', 'Honk · Writable') : (adAvail ? L('只读', 'Read-only') : L('未安装', 'Not Installed'));
+		var pickAdStatusFields = function(st) {
+			var out = {};
+			if (!st || typeof st !== 'object') return out;
+			['engine', 'engine_label', 'adapter', 'writable', 'mounted', 'provider_name', 'provider_path', 'provider_format', 'mount_hint', 'reason', 'singbox_version', 'script_installed', 'jq_installed'].forEach(function(k) {
+				if (st[k] !== undefined) out[k] = st[k];
+			});
+			return out;
+		};
+		var computeAdStatus = function(src) {
+			var cur = (src && typeof src === 'object') ? src : {};
+			var avail = cur.available !== undefined ? !!cur.available : !!(cur.writable || (cur.engine && cur.engine !== 'none') || adAvail);
+			var writable = !!(avail && cur.writable);
+			var baseCaps = self.getCaps();
+			var baseDeps = (baseCaps.deps && typeof baseCaps.deps === 'object') ? baseCaps.deps : {};
+			var baseDep = (baseDeps.autodirect && typeof baseDeps.autodirect === 'object') ? baseDeps.autodirect : {};
+			var mergedDep = Object.assign({}, baseDep, {
+				status: writable ? 'running' : (avail ? 'readonly' : (baseDep.status || 'missing')),
+				writable: writable,
+				mounted: typeof cur.mounted === 'boolean' ? cur.mounted : baseDep.mounted,
+				adapter: cur.adapter != null ? cur.adapter : (baseDep.adapter || ''),
+				provider_name: cur.provider_name != null ? cur.provider_name : (baseDep.provider_name || ''),
+				provider_path: cur.provider_path != null ? cur.provider_path : (baseDep.provider_path || ''),
+				mount_hint: cur.mount_hint != null ? cur.mount_hint : (baseDep.mount_hint || ''),
+				reason: cur.reason != null ? cur.reason : (baseDep.reason || baseCaps.autodirect_reason || ''),
+				singbox_version: cur.singbox_version != null ? cur.singbox_version : (baseDep.singbox_version || ''),
+				proxy_engine: cur.engine || baseDep.proxy_engine || baseCaps.proxy_engine || '',
+				engine_label: cur.engine_label || baseDep.engine_label || baseCaps.proxy_label || ''
+			});
+			mergedDep.engine = mergedDep.engine_label || mergedDep.proxy_engine || baseDep.engine || '';
+			var engLabel = (zwidgets && typeof zwidgets.normalizeProxyEngineLabel === 'function')
+				? zwidgets.normalizeProxyEngineLabel(mergedDep.engine_label || mergedDep.engine, mergedDep.proxy_engine)
+				: (mergedDep.engine_label || mergedDep.proxy_engine || 'Proxy');
+			var effCaps = Object.assign({}, baseCaps, {
+				autodirect: writable,
+				proxy_active: avail || !!baseCaps.proxy_active,
+				proxy_engine: mergedDep.proxy_engine || (avail ? '' : 'none'),
+				proxy_label: mergedDep.engine_label || baseCaps.proxy_label || '',
+				autodirect_reason: mergedDep.reason || '',
+				deps: Object.assign({}, baseDeps, { autodirect: mergedDep })
+			});
+			var depSt = (zwidgets && typeof zwidgets.getDepStatus === 'function')
+				? zwidgets.getDepStatus('autodirect', effCaps)
+				: { status: writable ? 'running' : (avail ? 'readonly' : 'missing'), info: mergedDep };
+			var modeCls = writable ? 'is-ok' : (avail ? 'is-warn' : '');
+			var modeTxt = !avail
+				? L('未安装', 'Not Installed')
+				: ((zwidgets && typeof zwidgets.resolveAutoDirectModeText === 'function')
+					? zwidgets.resolveAutoDirectModeText(mergedDep, engLabel)
+					: (writable
+						? zi18n.t('dep.autodirect.mode_writable', { engine: engLabel })
+						: ((zwidgets && typeof zwidgets.isSingboxOldVersion === 'function' && zwidgets.isSingboxOldVersion(mergedDep))
+							? zi18n.t('dep.autodirect.mode_readonly', { engine: engLabel })
+							: (mergedDep.mounted === true
+								? zi18n.t('dep.autodirect.mode_readonly', { engine: engLabel })
+								: ((mergedDep.mounted === false || String(mergedDep.mount_hint || '').trim())
+									? zi18n.t('dep.autodirect.mode_unmounted', { engine: engLabel })
+									: zi18n.t('dep.autodirect.mode_readonly', { engine: engLabel }))))));
+			var depHtml = (!writable && depSt.status !== 'running' && zwidgets && typeof zwidgets.renderDepGuideHtml === 'function')
+				? zwidgets.renderDepGuideHtml('autodirect', effCaps)
+				: '';
+			var adapter = String(mergedDep.adapter || '');
+			var adapterTxt = '';
+			if (adapter === 'mihomo_rule_provider' || adapter === 'singbox_rule_set') {
+				var adapterLabel = adapter === 'mihomo_rule_provider' ? 'mihomo rule-provider' : 'sing-box rule_set';
+				var provName = String(mergedDep.provider_name || '').trim();
+				var provPath = String(mergedDep.provider_path || '').trim();
+				var adapterBits = [adapterLabel];
+				if (provName) adapterBits.push(provName);
+				if (provPath) adapterBits.push(provPath);
+				adapterTxt = L('规则适配器', 'Adapter') + ': ' + adapterBits.join(' · ');
+			}
+			return {
+				avail: avail,
+				writable: writable,
+				engLabel: engLabel,
+				mergedDep: mergedDep,
+				effCaps: effCaps,
+				modeCls: modeCls,
+				modeTxt: modeTxt,
+				depHtml: depHtml,
+				adapterTxt: adapterTxt
+			};
+		};
+		var adStatusInit = computeAdStatus(ad);
+		var adModeCls = adStatusInit.modeCls;
+		var adModeTxt = adStatusInit.modeTxt;
 		var adHourOpts = '';
 		for (var ah = 0; ah < 24; ah++) {
 			var ahLabel = (ah < 10 ? '0' : '') + ah + ':00';
@@ -4034,20 +4118,10 @@ return baseclass.extend({
 			{ k: 'apps', t: L('应用统计', 'Apps'), fb: false },
 			{ k: 'health', t: L('系统健康', 'System Health'), fb: false }
 		];
-		var adBaseCaps = this.getCaps();
-		var adEffCaps = (adBaseCaps.deps && adBaseCaps.deps.autodirect) ? adBaseCaps : Object.assign({}, adBaseCaps, {
-			autodirect: adWritable,
-			proxy_active: adAvail || !!adBaseCaps.proxy_active,
-			proxy_engine: ad.engine || adBaseCaps.proxy_engine || (adAvail ? '' : 'none'),
-			proxy_label: ad.engine_label || adBaseCaps.proxy_label || '',
-			autodirect_reason: ad.reason || adBaseCaps.autodirect_reason || ''
-		});
-		var adDepSt = (zwidgets && typeof zwidgets.getDepStatus === 'function')
-			? zwidgets.getDepStatus('autodirect', adEffCaps)
-			: { status: adWritable ? 'running' : (adAvail ? 'readonly' : 'missing'), info: {} };
-		var adDepHtml = (adDepSt.status !== 'running' && zwidgets && typeof zwidgets.renderDepGuideHtml === 'function')
-			? zwidgets.renderDepGuideHtml('autodirect', adEffCaps)
-			: '';
+		var adDepHtml = '<div id="zora-ad-set-dep-wrap"' + (adStatusInit.depHtml ? '' : ' hidden') + '>' + adStatusInit.depHtml + '</div>';
+		var adAdapterHtml = '<div class="zora-muted-note mono zora-ad-set-summary" id="zora-ad-set-adapter"' + (adStatusInit.adapterTxt ? '' : ' hidden') + '>' +
+			esc(adStatusInit.adapterTxt) +
+		'</div>';
 		var adDisAttr = adAvail ? '' : ' disabled';
 
 		var adNotifyBits = [];
@@ -4155,6 +4229,7 @@ return baseclass.extend({
 						'</div>' +
 						'<div class="zora-set-stack">' +
 							adDepHtml +
+							adAdapterHtml +
 							adFailHtml +
 							'<div class="zora-form-grid-2 zora-ad-set-grid">' +
 								'<label class="zora-field"><span>' + esc(L('来源分组 (兜底代理)', 'Source Group (Fallback Proxy)')) + '</span><select class="zora-select" id="zora-ad-set-src"' + adDisAttr + '>' + adGroupOptsHtml(adGroups, adSrcGrp) + '</select></label>' +
@@ -4185,6 +4260,7 @@ return baseclass.extend({
 								'<button type="button" class="btn-tactile is-primary" id="zora-ad-set-save"' + adDisAttr + '>' + esc(L('保存配置', 'Save Config')) + '</button>' +
 								'<button type="button" class="btn-ghost" id="zora-ad-set-dry"' + (adWritable ? '' : ' disabled') + ' title="' + esc(L('仅预览检测结果，不修改规则', 'Preview results only; no rule changes')) + '">' + esc(L('模拟检测', 'Preview')) + '</button>' +
 								'<button type="button" class="btn-ghost" id="zora-ad-set-run"' + (adWritable ? '' : ' disabled') + '>' + esc(L('立即检查', 'Run Check')) + '</button>' +
+								'<button type="button" class="btn-ghost" id="zora-ad-set-status" title="' + esc(L('重新检测代理内核与规则适配器挂载状态', 'Re-check proxy engine and rule adapter mount status')) + '">' + esc(L('刷新状态', 'Check Status')) + '</button>' +
 							'</div>' +
 							adLastRunHtml +
 							adNotifyHtml +
@@ -4405,6 +4481,50 @@ return baseclass.extend({
 					' · ' + L('已排除 ' + (Number(lr.rejected_count) || 0) + ' 条', (Number(lr.rejected_count) || 0) + ' rejected');
 			}
 		};
+		var applyAutoDirectStatusUi = function(st) {
+			if (!st || typeof st !== 'object') return null;
+			var fields = pickAdStatusFields(st);
+			var baseAd = (self.notifyData && self.notifyData.autodirect && typeof self.notifyData.autodirect === 'object') ? self.notifyData.autodirect : ad;
+			var merged = Object.assign({}, baseAd, fields);
+			if (st.available !== undefined) merged.available = !!st.available;
+			else merged.available = !!(fields.writable || (fields.engine && fields.engine !== 'none') || baseAd.available);
+			if (self.notifyData) self.notifyData.autodirect = merged;
+			if (self.ov && self.ov.zwidgets && self.ov.zwidgets.data) {
+				self.ov.zwidgets.data.autodirect = Object.assign({}, self.ov.zwidgets.data.autodirect || {}, merged);
+			}
+			var info = computeAdStatus(merged);
+			adAvail = info.avail;
+			adWritable = info.writable;
+			var badgeEl = document.getElementById('zora-ad-set-badge');
+			if (badgeEl) {
+				badgeEl.className = 'badge-pill' + (info.modeCls ? (' ' + info.modeCls) : '');
+				badgeEl.textContent = info.modeTxt;
+			}
+			var depWrap = document.getElementById('zora-ad-set-dep-wrap');
+			if (depWrap) {
+				depWrap.innerHTML = info.depHtml;
+				depWrap.hidden = !info.depHtml;
+				if (info.depHtml && zwidgets && typeof zwidgets.bindDepGuideActions === 'function') {
+					zwidgets.bindDepGuideActions(depWrap);
+				}
+			}
+			var adapterEl = document.getElementById('zora-ad-set-adapter');
+			if (adapterEl) {
+				adapterEl.textContent = info.adapterTxt;
+				adapterEl.hidden = !info.adapterTxt;
+			}
+			if (adSw) adSw.disabled = !info.avail;
+			var saveEl = document.getElementById('zora-ad-set-save');
+			if (saveEl) saveEl.disabled = !info.avail;
+			var dryEl = document.getElementById('zora-ad-set-dry');
+			if (dryEl) dryEl.disabled = !info.writable;
+			var runEl = document.getElementById('zora-ad-set-run');
+			if (runEl) runEl.disabled = !info.writable;
+			if (self.ov && self.ov.zwidgets && typeof self.ov.zwidgets.updateAutoDirect === 'function') {
+				self.ov.zwidgets.updateAutoDirect();
+			}
+			return info;
+		};
 
 		if (adSw) {
 			var adSwBusy = false;
@@ -4479,20 +4599,31 @@ return baseclass.extend({
 				zrpc.callAutoDirectAct('set_config', JSON.stringify(payload)).then(function() {
 					adSaveBtn.classList.remove('is-dirty'); self.updateDirtyBar();
 					toast(L('自动直连配置已保存', 'Auto-Direct settings saved'), 'ok');
-					return zrpc.callAutoDirectView().catch(function() { return null; });
-				}).then(function(nextAd) {
+					return Promise.all([
+						zrpc.callAutoDirectView().catch(function() { return null; }),
+						zrpc.callAutoDirectStatus().catch(function() { return null; })
+					]);
+				}).then(function(pair) {
+					var nextAd = pair && pair[0];
+					var nextSt = pair && pair[1];
 					if (nextAd && nextAd.success !== false) {
+						if (nextSt && nextSt.success !== false) nextAd = Object.assign({}, nextAd, pickAdStatusFields(nextSt));
 						syncAutoDirectUi(nextAd);
+						applyAutoDirectStatusUi(nextAd);
 					} else if (self.notifyData && self.notifyData.autodirect) {
 						self.notifyData.autodirect.enabled = payload.enabled;
 						self.notifyData.autodirect.run_hour = payload.run_hour;
 						self.notifyData.autodirect.config = payload;
+						if (nextSt && nextSt.success !== false) Object.assign(self.notifyData.autodirect, pickAdStatusFields(nextSt));
 						syncAutoDirectUi(self.notifyData.autodirect);
+						applyAutoDirectStatusUi(self.notifyData.autodirect);
+					} else if (nextSt && nextSt.success !== false) {
+						applyAutoDirectStatusUi(nextSt);
 					}
 				}).catch(function(e) {
 					toast(e.message || L('保存自动直连配置失败', 'Failed to save Auto-Direct settings'), 'danger');
 				}).finally(function() {
-					adSaveBtn.disabled = false;
+					adSaveBtn.disabled = !adAvail;
 				});
 			});
 		}
@@ -4520,7 +4651,22 @@ return baseclass.extend({
 				}).catch(function(e) {
 					toast(e.message || L('启动检查失败', 'Failed to start check'), 'danger');
 				}).finally(function() {
-					adRunBtn.disabled = false;
+					adRunBtn.disabled = !adWritable;
+				});
+			});
+		}
+
+		var adStatusBtn = document.getElementById('zora-ad-set-status');
+		if (adStatusBtn) {
+			adStatusBtn.addEventListener('click', function() {
+				adStatusBtn.disabled = true;
+				zrpc.callAutoDirectStatus().then(function(st) {
+					var info = applyAutoDirectStatusUi(st);
+					toast(info ? info.modeTxt : L('已刷新规则适配器状态', 'Adapter status refreshed'), info && info.writable ? 'ok' : 'info');
+				}).catch(function(e) {
+					toast(e.message || L('刷新状态失败', 'Failed to refresh status'), 'danger');
+				}).finally(function() {
+					adStatusBtn.disabled = false;
 				});
 			});
 		}

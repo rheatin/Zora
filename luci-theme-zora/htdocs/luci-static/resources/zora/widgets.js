@@ -813,11 +813,139 @@ function formatGeoHtml(raw, cc) {
 	return '<span class="zora-geo-wrap">' + svg + (p.text ? ('<span class="zora-geo-txt">' + esc(p.text) + '</span>') : '') + '</span>';
 }
 
+function normalizeProxyEngineLabel(engineLabel, engine) {
+	var raw = String(engineLabel || engine || '').trim();
+	if (!raw) return 'Proxy';
+	var low = raw.toLowerCase();
+	if (low === 'honk') return 'Honk';
+	if (low === 'mihomo') return 'Mihomo';
+	if (low === 'openclash') return 'OpenClash';
+	if (low === 'nikki') return 'Nikki';
+	if (low === 'singbox' || low === 'sing-box') return 'sing-box';
+	return raw;
+}
+
+function isSingboxOldVersion(infoOrVer, reason) {
+	var ver = '';
+	var rsn = '';
+	if (infoOrVer && typeof infoOrVer === 'object') {
+		var adapter = String(infoOrVer.adapter || '').toLowerCase();
+		var eng = String(infoOrVer.proxy_engine || infoOrVer.engine || '').toLowerCase();
+		if (adapter && adapter !== 'singbox_rule_set') return false;
+		if (!adapter && eng && eng !== 'singbox' && eng !== 'sing-box') return false;
+		ver = infoOrVer.singbox_version != null ? infoOrVer.singbox_version : '';
+		rsn = infoOrVer.reason != null ? infoOrVer.reason : (reason || '');
+	} else {
+		ver = infoOrVer != null ? infoOrVer : '';
+		rsn = reason != null ? reason : '';
+	}
+	var s = String(ver || '').trim();
+	var m = s.match(/(\d+)\.(\d+)/);
+	if (m) {
+		var maj = Number(m[1]), min = Number(m[2]);
+		if (isFinite(maj) && isFinite(min)) return (maj < 1) || (maj === 1 && min < 10);
+	}
+	return /(?:<\s*1\.10\b|\bbelow\s+1\.10\b)/i.test(String(rsn || ''));
+}
+
+function resolveAutoDirectModeKey(info) {
+	var d = (info && typeof info === 'object') ? info : {};
+	if (d.writable) return 'dep.autodirect.mode_writable';
+	if (isSingboxOldVersion(d)) return 'dep.autodirect.mode_readonly';
+	if (d.mounted === true) return 'dep.autodirect.mode_readonly';
+	if (d.mounted === false || String(d.mount_hint || '').trim()) return 'dep.autodirect.mode_unmounted';
+	return 'dep.autodirect.mode_readonly';
+}
+
+function resolveAutoDirectModeText(info, engLabel) {
+	var d = (info && typeof info === 'object') ? info : {};
+	var eng = engLabel || normalizeProxyEngineLabel(d.engine_label || d.engine, d.proxy_engine || d.engine);
+	var key = resolveAutoDirectModeKey(d);
+	if (key === 'dep.autodirect.mode_writable') return zi18n.t('dep.autodirect.mode_writable', { engine: eng });
+	if (key === 'dep.autodirect.mode_unmounted') return zi18n.t('dep.autodirect.mode_unmounted', { engine: eng });
+	return zi18n.t('dep.autodirect.mode_readonly', { engine: eng });
+}
+
+function buildAutoDirectDepCaps(baseCaps, d) {
+	var base = (baseCaps && typeof baseCaps === 'object') ? baseCaps : {};
+	var ad = (d && typeof d === 'object') ? d : {};
+	var baseDeps = (base.deps && typeof base.deps === 'object') ? base.deps : {};
+	var baseAd = (baseDeps.autodirect && typeof baseDeps.autodirect === 'object') ? baseDeps.autodirect : {};
+	var adAvail = !!ad.available;
+	var adWritable = !!(adAvail && ad.writable);
+	var mergedAd = Object.assign({}, baseAd, {
+		status: adWritable ? 'running' : (adAvail ? 'readonly' : (baseAd.status || 'missing')),
+		writable: adWritable,
+		mounted: typeof ad.mounted === 'boolean' ? ad.mounted : baseAd.mounted,
+		adapter: ad.adapter != null ? ad.adapter : (baseAd.adapter || ''),
+		provider_name: ad.provider_name != null ? ad.provider_name : (baseAd.provider_name || ''),
+		provider_path: ad.provider_path != null ? ad.provider_path : (baseAd.provider_path || ''),
+		mount_hint: ad.mount_hint != null ? ad.mount_hint : (baseAd.mount_hint || ''),
+		reason: ad.reason != null ? ad.reason : (baseAd.reason || base.autodirect_reason || ''),
+		singbox_version: ad.singbox_version != null ? ad.singbox_version : (baseAd.singbox_version || ''),
+		proxy_engine: ad.engine || baseAd.proxy_engine || base.proxy_engine || '',
+		engine_label: ad.engine_label || baseAd.engine_label || base.proxy_label || ''
+	});
+	mergedAd.engine = mergedAd.engine_label || mergedAd.proxy_engine || baseAd.engine || '';
+	return Object.assign({}, base, {
+		autodirect: adWritable,
+		proxy_active: adAvail || !!base.proxy_active,
+		proxy_engine: mergedAd.proxy_engine || (adAvail ? '' : 'none'),
+		proxy_label: mergedAd.engine_label || base.proxy_label || '',
+		autodirect_reason: mergedAd.reason || '',
+		deps: Object.assign({}, baseDeps, { autodirect: mergedAd })
+	});
+}
+
 function getDepStatus(depId, caps) {
 	var id = String(depId || '').trim();
 	var c = (caps && typeof caps === 'object') ? caps : {};
 	var deps = (c.deps && typeof c.deps === 'object') ? c.deps : null;
 	var d = (deps && deps[id] && typeof deps[id] === 'object') ? deps[id] : null;
+	if (id === 'autodirect') {
+		var src = d || {};
+		var adSt = d ? String(src.status || '').toLowerCase() : '';
+		if (adSt !== 'running' && adSt !== 'stopped' && adSt !== 'readonly' && adSt !== 'missing') {
+			if (src.writable === true || (!d && (c.autodirect === true || c.writable === true))) adSt = 'running';
+			else if (src.writable === false && (src.mounted === false || src.readonly === true || src.adapter || c.proxy_active === true)) adSt = 'readonly';
+			else if (src.running === true) adSt = 'running';
+			else if (src.readonly === true || src.mounted === false) adSt = 'readonly';
+			else if (!d && c.proxy_active === true && ((c.proxy_engine && c.proxy_engine !== 'none') || c.autodirect_adapter || c.adapter || c.mounted === false)) adSt = 'readonly';
+			else if (src.installed === true) adSt = 'stopped';
+			else adSt = 'missing';
+		}
+		var adProxyEngine = String(src.proxy_engine || src.engine || c.proxy_engine || '');
+		var adEng = normalizeProxyEngineLabel(src.engine_label || src.engine || c.proxy_label, adProxyEngine || (adSt === 'running' ? 'honk' : ''));
+		var adReason = String(src.reason != null ? src.reason : (c.autodirect_reason || c.reason || ''));
+		var adInfo = Object.assign({}, src, {
+			engine: adEng,
+			proxy_engine: adProxyEngine,
+			adapter: String(src.adapter != null ? src.adapter : (c.autodirect_adapter || c.adapter || '')),
+			writable: typeof src.writable === 'boolean' ? src.writable : (adSt === 'running'),
+			mounted: typeof src.mounted === 'boolean' ? src.mounted : (typeof c.autodirect_mounted === 'boolean' ? c.autodirect_mounted : (typeof c.mounted === 'boolean' ? c.mounted : undefined)),
+			provider_name: String(src.provider_name != null ? src.provider_name : (c.provider_name || '')),
+			provider_path: String(src.provider_path != null ? src.provider_path : (c.provider_path || '')),
+			mount_hint: String(src.mount_hint != null ? src.mount_hint : (c.mount_hint || '')),
+			reason: adReason,
+			singbox_version: String(src.singbox_version != null ? src.singbox_version : (c.singbox_version || ''))
+		});
+		if (adSt === 'missing' && /\bjq\b/i.test(adReason) && adInfo.has_jq !== true) {
+			adInfo.has_jq = false;
+			adInfo.no_jq = true;
+		}
+		return {
+			status: adSt,
+			info: adInfo,
+			adapter: adInfo.adapter,
+			writable: adInfo.writable,
+			mounted: adInfo.mounted,
+			provider_name: adInfo.provider_name,
+			provider_path: adInfo.provider_path,
+			mount_hint: adInfo.mount_hint,
+			reason: adInfo.reason,
+			singbox_version: adInfo.singbox_version
+		};
+	}
 	if (d) {
 		var st = String(d.status || '').toLowerCase();
 		if (st !== 'running' && st !== 'stopped' && st !== 'readonly' && st !== 'missing') {
@@ -834,17 +962,6 @@ function getDepStatus(depId, caps) {
 	if (id === 'proxy') {
 		if (c.proxy_active === true) return { status: 'running', info: { engine: c.proxy_label || c.proxy_engine || '' } };
 		if (c.proxy_engine && c.proxy_engine !== 'none') return { status: 'stopped', info: { engine: c.proxy_label || c.proxy_engine || '' } };
-		return { status: 'missing', info: {} };
-	}
-	if (id === 'autodirect') {
-		if (c.autodirect === true) return { status: 'running', info: { engine: c.proxy_label || c.proxy_engine || 'honk' } };
-		var adReason = String(c.autodirect_reason || '');
-		if (c.proxy_active === true && c.proxy_engine && c.proxy_engine !== 'honk' && c.proxy_engine !== 'none') {
-			return { status: 'readonly', info: { engine: c.proxy_label || c.proxy_engine } };
-		}
-		if (/\bjq\b/i.test(adReason)) {
-			return { status: 'missing', info: { has_jq: false, no_jq: true } };
-		}
 		return { status: 'missing', info: {} };
 	}
 	if (id === 'wg') {
@@ -886,16 +1003,60 @@ function renderDepGuideHtml(depId, caps, opts) {
 	var statusKey = status === 'running' ? 'dep.status_running'
 		: (status === 'stopped' ? 'dep.status_stopped'
 		: (status === 'readonly' ? 'dep.status_readonly' : 'dep.status_missing'));
-	var badgeTone = status === 'running' ? 'is-ok' : (status === 'stopped' || status === 'readonly' ? 'is-warn' : 'is-danger');
 	var title = zi18n.t('dep.' + id + '.title');
 
 	var isNoJq = (id === 'autodirect') && (info.has_jq === false || info.no_jq === true || info.missing_jq === true || info.reason_code === 'no_jq');
 	var desc = '';
+	var mountHintHtml = '';
 	if (id === 'autodirect' && isNoJq) {
 		desc = zi18n.t('dep.autodirect.no_jq');
 	} else if (id === 'autodirect' && status === 'readonly') {
-		var eng = info.engine || info.engine_label || (caps && (caps.proxy_label || caps.proxy_engine)) || 'OpenClash/sing-box';
-		desc = zi18n.t('dep.autodirect.readonly', { engine: eng });
+		var eng = normalizeProxyEngineLabel(info.engine || info.engine_label || (caps && caps.proxy_label), info.proxy_engine || (caps && caps.proxy_engine));
+		var adAdapter = String(info.adapter || '');
+		var sbOld = isSingboxOldVersion(info);
+		if (sbOld) {
+			title = zi18n.t('dep.autodirect.mode_readonly', { engine: eng });
+			desc = zi18n.t('dep.autodirect.singbox_old', { version: info.singbox_version || '< 1.10' });
+		} else if (info.mounted === true) {
+			title = zi18n.t('dep.autodirect.mode_readonly', { engine: eng });
+			desc = String(info.reason || '').trim() || zi18n.t('dep.autodirect.readonly', { engine: eng });
+		} else if (adAdapter === 'mihomo_rule_provider' && info.mounted === false) {
+			title = zi18n.t('dep.autodirect.mode_unmounted', { engine: eng });
+			desc = zi18n.t('dep.autodirect.unmounted_mihomo', {
+				engine: eng,
+				name: info.provider_name || 'zora-autodirect',
+				path: info.provider_path || '/etc/zora/providers/autodirect.yaml'
+			});
+		} else if (adAdapter === 'singbox_rule_set' && info.mounted === false) {
+			title = zi18n.t('dep.autodirect.mode_unmounted', { engine: eng });
+			desc = zi18n.t('dep.autodirect.unmounted_singbox', {
+				name: info.provider_name || 'zora-autodirect',
+				path: info.provider_path || '/etc/zora/providers/autodirect.json'
+			});
+		} else {
+			title = zi18n.t('dep.autodirect.mode_readonly', { engine: eng });
+			desc = zi18n.t('dep.autodirect.readonly', { engine: eng });
+			if (info.reason) desc += ' · ' + info.reason;
+		}
+		var hintStr = (!sbOld && info.mounted === false && (adAdapter === 'mihomo_rule_provider' || adAdapter === 'singbox_rule_set'))
+			? String(info.mount_hint || '').trim()
+			: '';
+		if (hintStr) {
+			var preHtml = '<pre class="zora-dep-cmd mono" style="white-space:pre-wrap;overflow-x:auto;text-align:left;max-width:100%;margin:4px 0 0;padding:8px 10px;border-radius:8px;font-size:11px;line-height:1.45;">' + esc(hintStr) + '</pre>';
+			var copyBtnHtml = '<button type="button" class="btn-ghost is-xs zora-dep-copy" data-dep-copy="' + esc(hintStr) + '">' + esc(zi18n.t('dep.copy_cmd')) + '</button>';
+			if (o.compact) {
+				mountHintHtml = '<div class="zora-dep-act-row">' + copyBtnHtml + '</div>' +
+					'<details class="zora-wdg-dep-det" style="width:100%;text-align:left;margin-top:4px;">' +
+						'<summary style="cursor:pointer;font-size:11.5px;color:var(--ink-secondary);">' + esc(zi18n.t('dep.guide_toggle')) + '</summary>' +
+						preHtml +
+					'</details>';
+			} else {
+				mountHintHtml = '<div style="display:flex;flex-direction:column;gap:6px;width:100%;margin-top:2px;">' +
+					preHtml +
+					'<div class="zora-dep-act-row" style="margin-top:0;">' + copyBtnHtml + '</div>' +
+				'</div>';
+			}
+		}
 	} else if (status === 'stopped' && zi18n.DICT && zi18n.DICT.zh && Object.prototype.hasOwnProperty.call(zi18n.DICT.zh, 'dep.' + id + '.stopped')) {
 		desc = zi18n.t('dep.' + id + '.stopped');
 	} else {
@@ -903,12 +1064,12 @@ function renderDepGuideHtml(depId, caps, opts) {
 	}
 
 	var cmd = '';
-	var actionHtml = '';
-	if (id === 'geoip') {
+	var actionHtml = mountHintHtml;
+	if (!actionHtml && id === 'geoip') {
 		if (status !== 'running') {
 			actionHtml = '<div class="zora-dep-act-row"><button type="button" class="btn-tactile is-xs zora-dep-goto" data-dep-goto="feeds">' + esc(zi18n.t('dep.goto_feeds')) + '</button></div>';
 		}
-	} else if (status !== 'running') {
+	} else if (!actionHtml && status !== 'running') {
 		if (id === 'qosmate') {
 			cmd = status === 'stopped'
 				? '/etc/init.d/qosmate enable && /etc/init.d/qosmate start'
@@ -1002,6 +1163,10 @@ return baseclass.extend({
 	formatSchedWeekLabel: formatSchedWeekLabel,
 	formatSchedMonthLabel: formatSchedMonthLabel,
 	schedModeOf: schedModeOf,
+	normalizeProxyEngineLabel: normalizeProxyEngineLabel,
+	isSingboxOldVersion: isSingboxOldVersion,
+	resolveAutoDirectModeKey: resolveAutoDirectModeKey,
+	resolveAutoDirectModeText: resolveAutoDirectModeText,
 	getDepStatus: getDepStatus,
 	renderDepGuideHtml: renderDepGuideHtml,
 	bindDepGuideActions: bindDepGuideActions,
@@ -2716,6 +2881,7 @@ return baseclass.extend({
 		}
 		if (same) return;
 		var d = this.data.autodirect || {};
+		var isNonHonk = !!(d.engine && d.engine !== 'honk');
 		var targetGrp = (d.config && d.config.target_group) ? String(d.config.target_group) : 'AutoDirect';
 		var srcGrp = String((d.src_group || (d.config && d.config.source_group)) || '').trim() || 'Final';
 		var rawGroups = Array.isArray(d.groups) ? d.groups : [];
@@ -2727,7 +2893,7 @@ return baseclass.extend({
 			seenGrp[s] = 1; ordered.push(s);
 		};
 		pushGrp(targetGrp);
-		pushGrp('direct');
+		if (!isNonHonk) pushGrp('direct');
 		rawGroups.forEach(pushGrp);
 
 		var overlays = document.getElementById('zora-overlays-root') || document.body;
@@ -2892,13 +3058,21 @@ return baseclass.extend({
 			}
 		}
 
+		var engLabel = normalizeProxyEngineLabel(d.engine_label, d.engine);
+		var adEffCaps = buildAutoDirectDepCaps((this.ov && this.ov.capabilities) || {}, d);
+		var adDep = (adEffCaps.deps && adEffCaps.deps.autodirect) || d;
+		var adModeKey = resolveAutoDirectModeKey(adDep);
 		if (modeEl) {
 			var nextCls = !d.available ? 'badge-pill' : (d.writable ? 'badge-pill is-ok' : 'badge-pill is-warn');
-			var nextTxt = !d.available ? (en ? 'Disabled' : '未启用') : (d.writable ? (en ? 'Honk · Writable' : 'Honk · 可写') : (en ? 'Read-only · OpenClash/sing-box' : '只读 · OpenClash/sing-box'));
+			var nextTxt = !d.available
+				? (en ? 'Disabled' : '未启用')
+				: resolveAutoDirectModeText(adDep, engLabel);
 			if (modeEl.className !== nextCls) modeEl.className = nextCls;
 			if (modeEl.textContent !== nextTxt) modeEl.textContent = nextTxt;
 		}
-		var roTitle = en ? 'Current engine only supports watching fallback domains; Auto-Direct needs Honk' : '当前内核仅支持观察兜底域名；自动直连需要 Honk';
+		var roTitle = adModeKey === 'dep.autodirect.mode_unmounted'
+			? zi18n.t('dep.autodirect.mode_unmounted', { engine: engLabel })
+			: (adDep.reason || zi18n.t('dep.autodirect.readonly', { engine: engLabel }));
 		if (toggleBtn) {
 			var adOn = !!d.enabled, runHr = (typeof d.run_hour === 'number' && !isNaN(d.run_hour)) ? d.run_hour : 2, hrStr = pad2(runHr) + ':00';
 			toggleBtn.hidden = !d.available; toggleBtn.disabled = !(d.available && d.writable);
@@ -2925,11 +3099,6 @@ return baseclass.extend({
 			if (dryBtn._adDrySig !== drySig || !dryBtn.childNodes.length) { dryBtn.innerHTML = dryBusy ? SVG_SPINNER : SVG_PROBE; dryBtn._adDrySig = drySig; }
 		}
 		if (!d.available) {
-			var adCaps = (this.ov && this.ov.capabilities) || {};
-			var adEffCaps = (adCaps.deps && adCaps.deps.autodirect) ? adCaps : Object.assign({}, adCaps, {
-				autodirect: false,
-				autodirect_reason: d.reason || adCaps.autodirect_reason || ''
-			});
 			var adDepSt = getDepStatus('autodirect', adEffCaps);
 			var adDepSig = adDepSt.status + ':' + ((adDepSt.info && (adDepSt.info.has_jq === false || adDepSt.info.no_jq)) ? 'nojq' : '') + ':' + ((adDepSt.info && adDepSt.info.engine) || '');
 			if (safeHtmlPatch(box, '_adSig', 'inactive:' + lang + ':' + adDepSig, function() {
@@ -2953,7 +3122,9 @@ return baseclass.extend({
 		};
 		var srcGrp = String((d.src_group || (d.config && d.config.source_group)) || '').trim() || 'Final';
 		var adSig = [
-			lang, d.enabled ? 1 : 0, d.run_hour != null ? d.run_hour : '', writable ? 1 : 0, srcGrp, lastRun.updated || 0, Number(lastRun.members_count || 0),
+			lang, d.enabled ? 1 : 0, d.run_hour != null ? d.run_hour : '', writable ? 1 : 0, engLabel, d.adapter || '',
+			d.mounted === false ? '0' : (d.mounted === true ? '1' : ''), d.provider_name || '', d.provider_path || '',
+			d.mount_hint || '', d.reason || '', d.singbox_version || '', srcGrp, lastRun.updated || 0, Number(lastRun.members_count || 0),
 			lastRun.status || '', consec, errMsg,
 			dryRun.running ? 1 : 0, dryTs, dryLog.length, dryLog.length ? dryLog[dryLog.length - 1] : '',
 			this._adDryOpen ? 1 : 0, this._adDryPending ? 1 : 0, this._adDryDismissed ? 1 : 0,
@@ -3067,10 +3238,14 @@ return baseclass.extend({
 			} else if (lastRun.status === 'no_candidates') {
 				statusBanner = '<div class="zora-ad-ok-note">' + esc(en ? 'No new domains found in last run; rules unchanged' : '上次无新发现域名，规则未变动') + '</div>';
 			}
-			var roBanner = !writable ? '<div class="zora-ad-readonly-note">' + esc(roTitle) + '</div>' : '';
+			var roBanner = '';
+			if (!writable) {
+				roBanner = renderDepGuideHtml('autodirect', adEffCaps, { compact: true });
+			}
 			return statusBanner + roBanner + summaryHtml + dryHtml + candHtml + priHtml;
 		}, ['.zora-ad-dry-pre']);
 		if (!patched) return;
+		bindDepGuideActions(box);
 
 		var bOpen = box.querySelector('[data-ad-dry-open]'), bClose = box.querySelector('[data-ad-dry-close]'), bRef = box.querySelector('[data-ad-dry-refresh]');
 		if (bOpen) bOpen.addEventListener('click', function() { self._adDryOpen = true; self._adDryDismissed = false; self.updateAutoDirect(); });
