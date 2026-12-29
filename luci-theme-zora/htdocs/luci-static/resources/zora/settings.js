@@ -2890,13 +2890,13 @@ return baseclass.extend({
 			'<div class="zora-sig-list" id="zora-sig-list"></div>';
 
 		var gameBody =
-			'<div class="zora-game-guide" id="zora-q-game-guide" hidden>' + renderGameGuideHtml() + '</div>' +
+			'<div class="zora-collapse" id="zora-q-game-guide" aria-hidden="true" inert><div class="zora-collapse-inner"><div class="zora-game-guide">' + renderGameGuideHtml() + '</div></div></div>' +
 			'<div class="zora-list-stack" id="zora-q-game-devs">' + gDevRows + '</div>' +
 			'<div class="zora-inline-form"><select class="zora-select" id="zora-q-game-pick"><option value="">' + esc(L('快速追加局域网设备…', 'Quick-add LAN device...')) + '</option>' + devOpts + '</select>' +
 				actBtn('+ ' + L('添加设备', 'Add Device'), 'btn-tactile', { id: 'zora-q-game-add' }) + '</div>' +
 			numField(L('刷新周期 (3-300 秒)', 'Refresh Interval (3-300s)'), 'zora-q-game-iv', g.interval || 10, 3, 300) +
 			'<div class="zora-btn-row">' + actBtn(L('保存游戏优先', 'Save Game QoS'), 'btn-tactile is-primary', { id: 'zora-q-game-save' }) + actBtn(L('试运行', 'Dry Run'), 'btn-ghost is-sm', { id: 'zora-q-game-dry' }) + '</div>' +
-			'<div class="zora-game-dry-box" id="zora-q-game-dry-box" hidden></div>';
+			'<div class="zora-collapse" id="zora-q-game-dry-box" aria-hidden="true" inert><div class="zora-collapse-inner"><div class="zora-game-dry-box" data-game-dry-inner="1"></div></div></div>';
 
 		var dscpBody =
 			'<div class="zora-form-grid-2">' +
@@ -3022,7 +3022,34 @@ return baseclass.extend({
 					if (ev.target && ev.target.closest && ev.target.closest('button') && ev.target.closest('button') !== el && el.tagName !== 'BUTTON') return;
 					ev.stopPropagation();
 					var nm = el.getAttribute('data-sig-toggle') || ''; if (!nm) return;
-					if (sigState.expanded === nm) { sigState.expanded = null; renderSigList(); return; }
+					if (sigState.expanded === nm) {
+						sigState.expanded = null;
+						var itemEl = el.closest ? el.closest('.zora-sig-item') : null;
+						var colEl = itemEl ? itemEl.querySelector('[data-sig-collapse="1"]') : null;
+						if (colEl && !dom.prefersReducedMotion()) {
+							itemEl.classList.remove('is-open');
+							var rowEl = itemEl.querySelector('.zora-sig-row');
+							if (rowEl) rowEl.setAttribute('aria-expanded', 'false');
+							var toggleBtn = itemEl.querySelector('button[data-sig-toggle]');
+							if (toggleBtn) { toggleBtn.classList.remove('is-active'); toggleBtn.textContent = L('管理规则', 'Rules'); }
+							setCollapseOpen(colEl, false);
+							var done = false;
+							var finishSigClose = function() {
+								if (done) return;
+								done = true;
+								if (sigState.expanded === null && colEl.parentNode) colEl.parentNode.removeChild(colEl);
+							};
+							colEl.addEventListener('transitionend', function onEnd(te) {
+								if (te.target !== colEl || te.propertyName !== 'grid-template-rows') return;
+								colEl.removeEventListener('transitionend', onEnd);
+								finishSigClose();
+							});
+							setTimeout(finishSigClose, 330);
+						} else {
+							renderSigList();
+						}
+						return;
+					}
 					sigState.expanded = nm; renderSigList(nm);
 					safeCall(zrpc.callSigList(nm)).then(function(r) { sigState.sigCache[nm] = packSigCache(r); if (sigState.expanded === nm) renderSigList(); });
 				});
@@ -3152,7 +3179,8 @@ return baseclass.extend({
 		};
 		if (gHelpBtn && gGuideEl) {
 			gHelpBtn.addEventListener('click', function() {
-				var nextOpen = gGuideEl.hidden; gGuideEl.hidden = !nextOpen;
+				var nextOpen = !gGuideEl.classList.contains('is-open');
+				setCollapseOpen(gGuideEl, nextOpen);
 				gHelpBtn.setAttribute('aria-expanded', String(nextOpen)); gHelpBtn.classList.toggle('is-active', nextOpen);
 			});
 			gGuideEl.querySelectorAll('.zora-game-ex-chip').forEach(function(chip) {
@@ -3209,11 +3237,12 @@ return baseclass.extend({
 		};
 		var renderGameDryBox = function(valid, badgeText, preText) {
 			if (!gDryBox) return;
-			gDryBox.innerHTML = '<div class="zora-game-dry-head">' + dom.badge(badgeText, 'tabular ' + (valid ? 'is-ok' : 'is-danger')) +
+			var inner = gDryBox.querySelector('[data-game-dry-inner]') || gDryBox;
+			inner.innerHTML = '<div class="zora-game-dry-head">' + dom.badge(badgeText, 'tabular ' + (valid ? 'is-ok' : 'is-danger')) +
 				actBtn(L('收起', 'Hide'), 'btn-ghost is-xs', { 'data-game-dry-hide': '1' }) + '</div><pre class="zora-ad-dry-pre mono">' + esc(preText) + '</pre>';
-			gDryBox.hidden = false;
+			setCollapseOpen(gDryBox, true);
 			var hideBtn = gDryBox.querySelector('[data-game-dry-hide]');
-			if (hideBtn) hideBtn.addEventListener('click', function() { gDryBox.hidden = true; });
+			if (hideBtn) hideBtn.addEventListener('click', function() { setCollapseOpen(gDryBox, false); });
 		};
 		onClick('zora-q-game-save', function(btn) {
 			var p = collectGameQosPayload(); if (!p) return;
@@ -6834,13 +6863,12 @@ return baseclass.extend({
 				self.updateLogsLatestButton();
 			}, { passive: true });
 			var toggleRow = function(row) {
-				var metaEl = row && row.querySelector('.zora-evlog-meta');
-				if (!metaEl) return;
+				var wrapEl = row && row.querySelector('.zora-evlog-meta-wrap');
+				if (!wrapEl) return;
 				var next = !row.classList.contains('is-open');
 				row.classList.toggle('is-open', next);
 				row.setAttribute('aria-expanded', next ? 'true' : 'false');
-				metaEl.hidden = !next;
-				metaEl.style.display = next ? '' : 'none';
+				setCollapseOpen(wrapEl, next);
 			};
 			listEl.addEventListener('click', function(ev) {
 				if (ev.target && ev.target.closest && ev.target.closest('.zora-evlog-meta')) return;
@@ -7605,7 +7633,7 @@ return baseclass.extend({
 					'<span class="zora-evlog-evt" title="' + esc(evtTxt || '-') + '">' + esc(evtTxt || '-') + '</span>' +
 					'<span class="zora-evlog-msg">' + geoHtml + msgHtml + '</span>' +
 				'</div>' +
-				(hasMeta ? '<pre class="zora-evlog-meta" hidden style="display:none;">' + esc(metaStr) + '</pre>' : '') +
+				(hasMeta ? '<div class="zora-collapse zora-evlog-meta-wrap" aria-hidden="true" inert><div class="zora-collapse-inner"><pre class="zora-evlog-meta">' + esc(metaStr) + '</pre></div></div>' : '') +
 			'</div>';
 		}).join('');
 	},

@@ -2027,11 +2027,11 @@ return view.extend({
 		el.className = 'client-card'; el.setAttribute('role', 'button'); el.setAttribute('tabindex', '0'); el.setAttribute('data-client-key', key);
 		el.innerHTML =
 			'<div class="client-id"><span class="zora-ico-badge is-hero" aria-hidden="true"></span><div class="client-id-text"><span class="client-name-row"><span class="client-name"></span></span><span class="client-sub mono tabular"></span></div></div>' +
-			'<div class="client-bar-zone client-mid"><div class="client-bar-top"><div class="luminous-track" aria-hidden="true"><div class="luminous-fill" style="width:0%"><span class="seg-dd" style="width:0%;display:none"></span><span class="seg-du" style="width:0%;display:none"></span><span class="seg-pd" style="width:0%;display:none"></span><span class="seg-pu" style="width:0%;display:none"></span></div></div></div>' +
+			'<div class="client-bar-zone client-mid"><div class="client-bar-top"><div class="luminous-track" aria-hidden="true"><div class="luminous-fill" style="width:0%"><span class="seg-dd" style="width:0%;display:none"></span><span class="seg-du" style="width:0%;display:none"></span><span class="seg-pd" style="width:0%;display:none"></span><span class="seg-pu" style="width:0%;display:none"></span></div></div>' +
+			'<div class="client-total tabular"><span data-cl="tot-txt"></span><span class="client-chevron" aria-hidden="true">' + SVG_CHEVRON_RIGHT + '</span></div></div>' +
 			'<div class="client-split-meta tabular"><span class="client-split-item" data-cl="dir-item"><span class="split-dot is-dir"></span><span class="client-split-k" data-cl="dir-k"></span> <strong class="tabular" data-cl="dir-v"></strong><span class="client-split-sub tabular" data-cl="dir-sub"></span></span>' +
-			'<span class="client-split-item" data-cl="prx-item"><span class="split-dot is-prx"></span><span class="client-split-k" data-cl="prx-k"></span> <strong class="tabular" data-cl="prx-v"></strong><span class="client-split-sub tabular" data-cl="prx-sub"></span></span></div></div>' +
-			'<div class="client-metrics tabular"><div class="client-rate tabular"><span class="client-state-dot is-idle" aria-hidden="true"></span><span class="client-rate-live" style="display:none"><span class="zora-dir-dn">↓ <span class="tabular" data-cl="r-dn"></span></span> <span class="zora-dir-sep" aria-hidden="true">·</span> <span class="zora-dir-up">↑ <span class="tabular" data-cl="r-up"></span></span></span><span class="is-idle" data-cl="r-state"></span></div>' +
-			'<div class="client-total tabular"><span data-cl="tot-txt"></span><span class="client-chevron" aria-hidden="true">' + SVG_CHEVRON_RIGHT + '</span></div></div>';
+			'<span class="client-split-item" data-cl="prx-item"><span class="split-dot is-prx"></span><span class="client-split-k" data-cl="prx-k"></span> <strong class="tabular" data-cl="prx-v"></strong><span class="client-split-sub tabular" data-cl="prx-sub"></span></span>' +
+			'<div class="client-rate tabular"><span class="client-state-dot is-idle" aria-hidden="true"></span><span class="client-rate-live" style="display:none"><span class="zora-dir-dn">↓ <span class="tabular" data-cl="r-dn"></span></span> <span class="zora-dir-sep" aria-hidden="true">·</span> <span class="zora-dir-up">↑ <span class="tabular" data-cl="r-up"></span></span></span><span class="is-idle" data-cl="r-state"></span></div></div></div>';
 		var qC = function(k) { return el.querySelector('[data-cl="' + k + '"]'); }, idWrap = el.querySelector('.client-id');
 		el._refs = {
 			idWrap: idWrap, badgeEl: idWrap.firstElementChild, badgeSig: '', nameRow: el.querySelector('.client-name-row'), nameEl: el.querySelector('.client-name'), ingressEl: null, ingressSig: '', subEl: el.querySelector('.client-sub'),
@@ -2089,26 +2089,23 @@ return view.extend({
 		[[refs.segDD, pDD], [refs.segDU, pDU], [refs.segPD, pPD], [refs.segPU, pPU]].forEach(function(p) { setStyleIf(p[0], 'width', p[1].toFixed(1) + '%'); setStyleIf(p[0], 'display', p[1] > 0 ? '' : 'none'); });
 
 		var r = d.rule, hasRule = !!(r && r.enabled !== false && ((r.down_mbps || 0) > 0 || (r.up_mbps || 0) > 0 || (r.ct_limit || 0) > 0));
-		var pillKind = d.blocked ? 'blocked' : (hasRule ? 'limit' : (d.is_new ? 'new' : ''));
+		var pillKind = d.blocked ? '' : (hasRule ? 'limit' : (d.is_new ? 'new' : ''));
 		var limTxt = hasRule ? ((r.down_mbps || 0) > 0 ? ('↓' + r.down_mbps + 'M') : ((r.up_mbps || 0) > 0 ? ('↑' + r.up_mbps + 'M') : ('CT ' + r.ct_limit))) : '';
 		var pillSig = pillKind ? (pillKind + '|' + limTxt + '|' + (d.ip || '') + '|' + (d.mac || '') + '|' + zi18n.getLang()) : '';
 		if (refs.pillSig !== pillSig) {
 			refs.pillSig = pillSig;
-			if (refs.pillEl && refs.pillEl.parentNode === refs.barTop) { refs.barTop.removeChild(refs.pillEl); refs.pillEl = null; }
+			if (refs.pillEl && refs.pillEl.parentNode) { refs.pillEl.parentNode.removeChild(refs.pillEl); refs.pillEl = null; }
 			if (pillKind) {
 				var pBtn = document.createElement('button');
 				pBtn.type = 'button'; pBtn.style.cursor = 'pointer';
-				if (pillKind === 'blocked') {
-					pBtn.className = 'flow-status-pill is-blocked'; pBtn.setAttribute('data-open-ip', d.ip || ''); pBtn.setAttribute('data-open-mac', d.mac || '');
-					pBtn.title = Ltxt('点击打开设备详情解除断网', 'Click to inspect & unblock'); pBtn.innerHTML = '<span class="pill-mini-dot"></span>' + Ltxt('已断网', 'Blocked');
-				} else if (pillKind === 'limit') {
+				if (pillKind === 'limit') {
 					pBtn.className = 'flow-status-pill is-limit-glass'; pBtn.setAttribute('data-limit-ip', d.ip || ''); pBtn.setAttribute('data-limit-mac', d.mac || '');
 					pBtn.innerHTML = '<span class="pill-mini-dot"></span>' + Ltxt('限速 ', 'Limit ') + esc(limTxt);
 				} else {
 					pBtn.className = 'flow-status-pill is-new'; pBtn.setAttribute('data-open-ip', d.ip || ''); pBtn.setAttribute('data-open-mac', d.mac || '');
 					pBtn.title = Ltxt('点击打开设备详情审核准入', 'Click to inspect & review device'); pBtn.innerHTML = '<span class="pill-mini-dot"></span>' + Ltxt('待准入', 'Pending');
 				}
-				refs.barTop.appendChild(pBtn); refs.pillEl = pBtn;
+				refs.splitMeta.insertBefore(pBtn, refs.rateWrap); refs.pillEl = pBtn;
 			}
 		}
 
@@ -2116,13 +2113,20 @@ return view.extend({
 		setTextIf(refs.dirK, directLbl); setTextIf(refs.dirV, fmtBytes(d.direct)); setTextIf(refs.dirSub, '↓' + fmtBytesCompact(d.direct_dn) + ' ↑' + fmtBytesCompact(d.direct_up));
 		setStyleIf(refs.prxItem, 'display', honkOn ? '' : 'none');
 		if (honkOn) { setTextIf(refs.prxK, proxyLbl); setTextIf(refs.prxV, fmtBytes(proxy)); setTextIf(refs.prxSub, '↓' + fmtBytesCompact(d.proxy_dn) + ' ↑' + fmtBytesCompact(d.proxy_up)); }
-		setTitleIf(refs.rateWrap, (honkOn && liveBps > 0 && (directLive > 0 || proxyLive > 0)) ? (directLbl + ' ' + fmtRate(directLive) + ' · ' + proxyLbl + ' ' + fmtRate(proxyLive)) : '');
-		if (liveBps > 0) {
+		if (d.blocked) {
+			cancelTween(this._tweens, 'cl-dn:' + key); cancelTween(this._tweens, 'cl-up:' + key);
+			setTitleIf(refs.rateWrap, Ltxt('点击打开设备详情解除断网', 'Click to inspect & unblock'));
+			setClassIf(refs.rateDot, 'client-state-dot is-blocked');
+			setStyleIf(refs.rateLive, 'display', 'none'); setStyleIf(refs.rateState, 'display', '');
+			setClassIf(refs.rateState, 'is-blocked'); setTextIf(refs.rateState, Ltxt('已断网', 'Blocked'));
+		} else if (liveBps > 0) {
+			setTitleIf(refs.rateWrap, (honkOn && (directLive > 0 || proxyLive > 0)) ? (directLbl + ' ' + fmtRate(directLive) + ' · ' + proxyLbl + ' ' + fmtRate(proxyLive)) : '');
 			setClassIf(refs.rateDot, 'client-state-dot is-active'); setStyleIf(refs.rateLive, 'display', ''); setStyleIf(refs.rateState, 'display', 'none');
 			tweenNum(this._tweens, 'cl-dn:' + key, refs.rateDn, d.dn_bps, fmtRate, 240);
 			tweenNum(this._tweens, 'cl-up:' + key, refs.rateUp, d.up_bps, fmtRate, 240);
 		} else {
 			cancelTween(this._tweens, 'cl-dn:' + key); cancelTween(this._tweens, 'cl-up:' + key);
+			setTitleIf(refs.rateWrap, '');
 			setClassIf(refs.rateDot, 'client-state-dot ' + (isOffline ? 'is-offline' : 'is-idle'));
 			setStyleIf(refs.rateLive, 'display', 'none'); setStyleIf(refs.rateState, 'display', '');
 			setClassIf(refs.rateState, isOffline ? 'is-offline' : 'is-idle'); setTextIf(refs.rateState, isOffline ? offlineLbl : idleLbl);
@@ -4779,8 +4783,12 @@ return view.extend({
 					'<span class="zora-df-hint" data-df="hint">' + esc(T('insp.flows_expand')) + '</span>' +
 				'</div>' +
 			'</div>' +
-			'<div class="zora-df-body is-hidden" data-df="body">' +
-				'<div class="zora-df-list" data-df="list"></div>' +
+			'<div class="zora-collapse zora-df-collapse" data-df="body" aria-hidden="true" inert>' +
+				'<div class="zora-collapse-inner">' +
+					'<div class="zora-df-body">' +
+						'<div class="zora-df-list" data-df="list"></div>' +
+					'</div>' +
+				'</div>' +
 			'</div>';
 
 		var headEl = box.querySelector('.zora-df-head');
@@ -4797,7 +4805,17 @@ return view.extend({
 			var expanded = !!self._inspDevFlowsExpanded, paused = !!self._inspDevFlowsPaused;
 			box.classList.toggle('is-open', expanded);
 			if (headEl) headEl.setAttribute('aria-expanded', String(expanded));
-			if (bodyEl) bodyEl.classList.toggle('is-hidden', !expanded);
+			if (bodyEl) {
+				bodyEl.classList.toggle('is-open', expanded);
+				bodyEl.setAttribute('aria-hidden', String(!expanded));
+				if (expanded) {
+					bodyEl.removeAttribute('inert');
+					try { bodyEl.inert = false; } catch (e) {}
+				} else {
+					bodyEl.setAttribute('inert', '');
+					try { bodyEl.inert = true; } catch (e) {}
+				}
+			}
 			if (hintEl) hintEl.classList.toggle('is-hidden', expanded);
 			if (pauseBtn) {
 				pauseBtn.classList.toggle('is-hidden', !expanded);
@@ -4950,6 +4968,15 @@ return view.extend({
 			if (self._inspDevFlowsExpanded) {
 				renderList(lastFlows, isErr);
 				if (!hasLoaded || !self._inspDevFlowsPaused) loadDevFlows(hasLoaded);
+			}
+			if (box._zoraDfFadeTimer) { clearTimeout(box._zoraDfFadeTimer); box._zoraDfFadeTimer = null; }
+			if (window.ZoraShell && window.ZoraShell.syncScrollFades) {
+				box._zoraDfFadeTimer = setTimeout(function() {
+					box._zoraDfFadeTimer = null;
+					if (self._inspDevFlowsToken === token && document.body.contains(box) && window.ZoraShell && window.ZoraShell.syncScrollFades) {
+						window.ZoraShell.syncScrollFades(box);
+					}
+				}, 340);
 			}
 		};
 
@@ -5169,7 +5196,7 @@ return view.extend({
 					container._zoraDhFadeTimer = null;
 					var ax = container.querySelector('.zora-dh-axis');
 					if (ax && window.ZoraShell && window.ZoraShell.syncScrollFades) window.ZoraShell.syncScrollFades(ax);
-				}, 240);
+				}, 340);
 			}
 		};
 

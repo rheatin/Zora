@@ -875,6 +875,151 @@ function initFrostedWallpaper() {
 	}
 }
 
+function bindSmoothDetails() {
+	if (window.__zoraSmoothDetailsInit) return;
+	window.__zoraSmoothDetailsInit = true;
+	var DET_SEL = 'details.zora-qos-fold, details.zora-ts-app, details.zora-ts-app-dev, details.zora-ts-fold, details.zora-ep-ref, details.zora-wdg-dep-det, details.zora-pal-custom-panel';
+	var EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+	var cancelAnims = function(d) {
+		if (d._zoraAnim) { try { d._zoraAnim.cancel(); } catch (e) {} d._zoraAnim = null; }
+		if (d._zoraBodyAnims) {
+			for (var i = 0; i < d._zoraBodyAnims.length; i++) {
+				try { d._zoraBodyAnims[i].cancel(); } catch (e) {}
+			}
+			d._zoraBodyAnims = null;
+		}
+	};
+	document.addEventListener('click', function(ev) {
+		if (!ev || ev.defaultPrevented) return;
+		var t = ev.target;
+		if (t && t.nodeType === 3) t = t.parentElement;
+		if (!t || !t.closest) return;
+		var sum = t.closest('summary');
+		if (!sum) return;
+		var det = sum.parentElement;
+		if (!det || det.tagName !== 'DETAILS' || !det.matches || !det.matches(DET_SEL)) return;
+		var inter = t.closest('button, input, select, textarea, a[href], label');
+		if (inter && sum.contains(inter) && inter !== sum) return;
+		if ((window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) || typeof det.animate !== 'function') return;
+
+		ev.preventDefault();
+		var wantsOpen = !det.open || det._zoraDetState === 'closing';
+		var startH = Math.round((det.getBoundingClientRect && det.getBoundingClientRect().height) || det.offsetHeight || 0);
+		var seq = (det._zoraAnimSeq = (det._zoraAnimSeq || 0) + 1);
+		cancelAnims(det);
+
+		var bodyEls = [];
+		for (var ci = 0; ci < det.children.length; ci++) {
+			if (det.children[ci] !== sum) bodyEls.push(det.children[ci]);
+		}
+
+		if (wantsOpen) {
+			det.classList.remove('is-closing');
+			det._zoraDetState = 'opening';
+			det.open = true;
+			var endH = Math.round((det.getBoundingClientRect && det.getBoundingClientRect().height) || det.offsetHeight || 0);
+			if (endH <= startH) {
+				det._zoraDetState = '';
+				det.style.overflow = '';
+				if (_zoraSyncScrollFades) _zoraSyncScrollFades(det.parentElement || document);
+				return;
+			}
+			det.style.overflow = 'hidden';
+			try {
+				var openAnim = det.animate(
+					[{ height: startH + 'px' }, { height: endH + 'px' }],
+					{ duration: 320, easing: EASE }
+				);
+				det._zoraAnim = openAnim;
+				var openBodies = [];
+				for (var oi = 0; oi < bodyEls.length; oi++) {
+					try {
+						openBodies.push(bodyEls[oi].animate(
+							[{ opacity: 0, transform: 'translateY(-4px)' }, { opacity: 1, transform: 'translateY(0)' }],
+							{ duration: 260, easing: EASE }
+						));
+					} catch (e) {}
+				}
+				det._zoraBodyAnims = openBodies;
+				var doneOpen = function() {
+					if (det._zoraAnimSeq !== seq) return;
+					det._zoraAnim = null;
+					det._zoraBodyAnims = null;
+					det._zoraDetState = '';
+					det.style.overflow = '';
+					if (_zoraSyncScrollFades) _zoraSyncScrollFades(det.parentElement || document);
+				};
+				openAnim.onfinish = doneOpen;
+				openAnim.oncancel = doneOpen;
+			} catch (e) {
+				det._zoraDetState = '';
+				det.style.overflow = '';
+			}
+		} else {
+			det.classList.add('is-closing');
+			det._zoraDetState = 'closing';
+			var cs = window.getComputedStyle ? window.getComputedStyle(det) : null;
+			var padV = cs ? ((parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0)) : 0;
+			var bdrV = cs ? ((parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0)) : 0;
+			var closeH = Math.round((sum.offsetHeight || 0) + padV + bdrV);
+			if (startH <= closeH) {
+				det.open = false;
+				det.classList.remove('is-closing');
+				det._zoraDetState = '';
+				det.style.overflow = '';
+				if (_zoraSyncScrollFades) _zoraSyncScrollFades(det.parentElement || document);
+				return;
+			}
+			det.style.overflow = 'hidden';
+			try {
+				var closeAnim = det.animate(
+					[{ height: startH + 'px' }, { height: closeH + 'px' }],
+					{ duration: 290, easing: EASE }
+				);
+				det._zoraAnim = closeAnim;
+				var closeBodies = [];
+				for (var bi = 0; bi < bodyEls.length; bi++) {
+					try {
+						/* Fade out over ~210ms (offset 0.72 of 290ms) and hold at 0 until det.open = false without fill: 'both' */
+						closeBodies.push(bodyEls[bi].animate(
+							[
+								{ opacity: 1, transform: 'translateY(0)', offset: 0 },
+								{ opacity: 0, transform: 'translateY(-3px)', offset: 0.72 },
+								{ opacity: 0, transform: 'translateY(-3px)', offset: 1 }
+							],
+							{ duration: 290, easing: EASE }
+						));
+					} catch (e) {}
+				}
+				det._zoraBodyAnims = closeBodies;
+				closeAnim.onfinish = function() {
+					if (det._zoraAnimSeq !== seq) return;
+					det._zoraAnim = null;
+					det._zoraBodyAnims = null;
+					det._zoraDetState = '';
+					det.open = false;
+					det.classList.remove('is-closing');
+					det.style.overflow = '';
+					if (_zoraSyncScrollFades) _zoraSyncScrollFades(det.parentElement || document);
+				};
+				closeAnim.oncancel = function() {
+					if (det._zoraAnimSeq !== seq) return;
+					det._zoraAnim = null;
+					det._zoraBodyAnims = null;
+					det._zoraDetState = '';
+					det.classList.remove('is-closing');
+					det.style.overflow = '';
+				};
+			} catch (e) {
+				det.open = false;
+				det.classList.remove('is-closing');
+				det._zoraDetState = '';
+				det.style.overflow = '';
+			}
+		}
+	});
+}
+
 return baseclass.extend({
 	__init__: function() {
 		this.routes = []; this.categories = []; this.logoutNode = null; this.menuCatFilter = 'all';
@@ -888,7 +1033,7 @@ return baseclass.extend({
 		if (!window.__zoraVisInit) { window.__zoraVisInit = true; document.addEventListener('visibilitychange', syncVis); }
 
 		this.bindTopbar(); this.mountOverlays(); this.mountDock(); this.syncShellLocale(); this.bindGlobalShortcuts();
-		initAutoHideScrollbars(); initSegSlider(); initZoraSelects(); initCbiDropdownSearch();
+		initAutoHideScrollbars(); initSegSlider(); initZoraSelects(); initCbiDropdownSearch(); bindSmoothDetails();
 		if (hasZoraCore()) this.scheduleAutoUpdateCheck();
 		var self = this;
 		ui.menu.load().then(function(tree) { self.render(tree); }).catch(function() {});
