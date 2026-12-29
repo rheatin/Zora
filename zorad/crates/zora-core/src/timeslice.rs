@@ -6,10 +6,13 @@
 //! older than [`ARCHIVE_HOT_RAM_FRAMES`] are flushed to daily multi-member
 //! `.jsonl.gz` files and evicted from hot RAM.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
@@ -40,6 +43,8 @@ pub const MINUTE_DEFAULT_MAX_FLOWS: usize = 50;
 pub const ARCHIVE_HOT_RAM_FRAMES: usize = 60;
 /// Minimum available bytes required on the archive filesystem before appending (32 MiB).
 pub const ARCHIVE_MIN_FREE_BYTES: u64 = 32 * 1024 * 1024;
+/// Upper bound on decompressed bytes read from a single daily archive file (64 MiB).
+pub const MAX_ARCHIVE_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Effective 1-minute ring capacity given RAM hours and disk archive days.
 /// When archiving is enabled, keeps at least `ARCHIVE_HOT_RAM_FRAMES + 30` frames
@@ -64,8 +69,37 @@ const MINUTE_DNS_CAP: usize = 60;
 const HISTORY_FLOW_CAP: usize = 100;
 const HISTORY_DNS_CAP: usize = 80;
 const MAX_MINUTE_TMPFS_LOAD_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ARCHIVE_LINE_BYTES: usize = 2 * 1024 * 1024;
+const TICK_INTERVAL_SEC: u64 = 2;
+const MINUTE_SEC: u64 = 60;
 const ACC_MAX_UNIQUE_CLIENTS: usize = 512;
 const ACC_MAX_UNIQUE_APPS: usize = 512;
+const ACC_MAX_DROPPED_KEYS: usize = 4096;
+
+#[derive(Deserialize)]
+struct TsProbe {
+    #[serde(default)]
+    ts: u64,
+}
+
+#[inline]
+fn minute_overlaps_window(frame_ts: u64, start: u64, end: u64) -> bool {
+    frame_ts < end && frame_ts.saturating_add(MINUTE_SEC) > start
+}
+
+#[inline]
+fn hash_key<T: Hash>(key: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[inline]
+fn insert_dropped_key(set: &mut HashSet<u64>, key_hash: u64) {
+    if set.len() < ACC_MAX_DROPPED_KEYS {
+        set.insert(key_hash);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SliceClientApp {
@@ -231,11 +265,11 @@ impl LatencyAcc {
 #[derive(Debug, Default)]
 struct MinClientAppAcc {
     class: String,
-    dn_bps_sum: u128,
-    up_bps_sum: u128,
-    total_bps_sum: u128,
-    direct_bps_sum: u128,
-    proxy_bps_sum: u128,
+    dn_bytes: u128,
+    up_bytes: u128,
+    total_bytes: u128,
+    direct_bytes: u128,
+    proxy_bytes: u128,
     bytes: u64,
     is_direct: bool,
     is_proxy: bool,
@@ -245,11 +279,11 @@ struct MinClientAppAcc {
 #[derive(Debug, Default)]
 struct MinClientAcc {
     name: String,
-    total_bps_sum: u128,
-    direct_bps_sum: u128,
-    proxy_bps_sum: u128,
-    dn_bps_sum: u128,
-    up_bps_sum: u128,
+    total_bytes: u128,
+    direct_bytes: u128,
+    proxy_bytes: u128,
+    dn_bytes: u128,
+    up_bytes: u128,
     bytes: u64,
     apps: HashMap<String, MinClientAppAcc>,
 }
@@ -257,15 +291,15 @@ struct MinClientAcc {
 #[derive(Debug, Default)]
 struct MinAppAcc {
     class: String,
-    total_bps_sum: u128,
+    total_bytes: u128,
 }
 
 #[derive(Debug, Default)]
 struct MinFlowAcc {
     is_direct: bool,
     is_final: bool,
-    dn_bps_sum: u128,
-    up_bps_sum: u128,
+    dn_bytes: u128,
+    up_bytes: u128,
     bytes: u64,
 }
 
@@ -274,18 +308,19 @@ type FlowKey = (String, String, String, String);
 #[derive(Debug)]
 struct MinuteAccumulator {
     ts: u64,
+    last_ts: u64,
     samples: u32,
-    dn_bps_sum: u128,
-    up_bps_sum: u128,
+    dn_bytes: u64,
+    up_bytes: u64,
     clients: HashMap<String, MinClientAcc>,
     apps: HashMap<String, MinAppAcc>,
     flows: HashMap<FlowKey, MinFlowAcc>,
     max_tick_clients: usize,
     max_tick_apps: usize,
     max_tick_flows: usize,
-    extra_clients_dropped: usize,
-    extra_apps_dropped: usize,
-    extra_flows_dropped: usize,
+    extra_clients_dropped: HashSet<u64>,
+    extra_apps_dropped: HashSet<u64>,
+    extra_flows_dropped: HashSet<u64>,
     latency: LatencyAcc,
 }
 
@@ -293,26 +328,33 @@ impl MinuteAccumulator {
     fn new(min_ts: u64) -> Self {
         Self {
             ts: min_ts,
+            last_ts: min_ts,
             samples: 0,
-            dn_bps_sum: 0,
-            up_bps_sum: 0,
+            dn_bytes: 0,
+            up_bytes: 0,
             clients: HashMap::new(),
             apps: HashMap::new(),
             flows: HashMap::new(),
             max_tick_clients: 0,
             max_tick_apps: 0,
             max_tick_flows: 0,
-            extra_clients_dropped: 0,
-            extra_apps_dropped: 0,
-            extra_flows_dropped: 0,
+            extra_clients_dropped: HashSet::new(),
+            extra_apps_dropped: HashSet::new(),
+            extra_flows_dropped: HashSet::new(),
             latency: LatencyAcc::default(),
         }
     }
 
     fn feed(&mut self, snap: &TickSnapshot, latency: Option<SliceLatency>, max_flows: usize) {
+        let tick_sec = TICK_INTERVAL_SEC as u128;
         self.samples = self.samples.saturating_add(1);
-        self.dn_bps_sum = self.dn_bps_sum.saturating_add(snap.dn_bps as u128);
-        self.up_bps_sum = self.up_bps_sum.saturating_add(snap.up_bps as u128);
+        self.last_ts = self.last_ts.max(snap.ts);
+        self.dn_bytes = self
+            .dn_bytes
+            .saturating_add(snap.dn_bps.saturating_mul(TICK_INTERVAL_SEC));
+        self.up_bytes = self
+            .up_bytes
+            .saturating_add(snap.up_bps.saturating_mul(TICK_INTERVAL_SEC));
         self.max_tick_clients = self
             .max_tick_clients
             .max(snap.total_clients.max(snap.clients.len()));
@@ -325,29 +367,49 @@ impl MinuteAccumulator {
 
         for c in &snap.clients {
             if !self.clients.contains_key(&c.ip) && self.clients.len() >= ACC_MAX_UNIQUE_CLIENTS {
-                self.extra_clients_dropped = self.extra_clients_dropped.saturating_add(1);
+                insert_dropped_key(&mut self.extra_clients_dropped, hash_key(&c.ip));
                 continue;
             }
             let acc = self.clients.entry(c.ip.clone()).or_default();
             if acc.name.trim().is_empty() && !c.name.trim().is_empty() {
                 acc.name = c.name.clone();
             }
-            acc.total_bps_sum = acc.total_bps_sum.saturating_add(c.total_bps as u128);
-            acc.direct_bps_sum = acc.direct_bps_sum.saturating_add(c.direct_bps as u128);
-            acc.proxy_bps_sum = acc.proxy_bps_sum.saturating_add(c.proxy_bps as u128);
-            acc.dn_bps_sum = acc.dn_bps_sum.saturating_add(c.dn_bps as u128);
-            acc.up_bps_sum = acc.up_bps_sum.saturating_add(c.up_bps as u128);
+            acc.total_bytes = acc
+                .total_bytes
+                .saturating_add((c.total_bps as u128).saturating_mul(tick_sec));
+            acc.direct_bytes = acc
+                .direct_bytes
+                .saturating_add((c.direct_bps as u128).saturating_mul(tick_sec));
+            acc.proxy_bytes = acc
+                .proxy_bytes
+                .saturating_add((c.proxy_bps as u128).saturating_mul(tick_sec));
+            acc.dn_bytes = acc
+                .dn_bytes
+                .saturating_add((c.dn_bps as u128).saturating_mul(tick_sec));
+            acc.up_bytes = acc
+                .up_bytes
+                .saturating_add((c.up_bps as u128).saturating_mul(tick_sec));
             acc.bytes = acc.bytes.saturating_add(c.bytes);
             for a in &c.apps {
                 let aacc = acc.apps.entry(a.app.clone()).or_default();
                 if aacc.class.is_empty() || (aacc.class == "other" && !a.class.is_empty()) {
                     aacc.class = a.class.clone();
                 }
-                aacc.dn_bps_sum = aacc.dn_bps_sum.saturating_add(a.dn_bps as u128);
-                aacc.up_bps_sum = aacc.up_bps_sum.saturating_add(a.up_bps as u128);
-                aacc.total_bps_sum = aacc.total_bps_sum.saturating_add(a.total_bps as u128);
-                aacc.direct_bps_sum = aacc.direct_bps_sum.saturating_add(a.direct_bps as u128);
-                aacc.proxy_bps_sum = aacc.proxy_bps_sum.saturating_add(a.proxy_bps as u128);
+                aacc.dn_bytes = aacc
+                    .dn_bytes
+                    .saturating_add((a.dn_bps as u128).saturating_mul(tick_sec));
+                aacc.up_bytes = aacc
+                    .up_bytes
+                    .saturating_add((a.up_bps as u128).saturating_mul(tick_sec));
+                aacc.total_bytes = aacc
+                    .total_bytes
+                    .saturating_add((a.total_bps as u128).saturating_mul(tick_sec));
+                aacc.direct_bytes = aacc
+                    .direct_bytes
+                    .saturating_add((a.direct_bps as u128).saturating_mul(tick_sec));
+                aacc.proxy_bytes = aacc
+                    .proxy_bytes
+                    .saturating_add((a.proxy_bps as u128).saturating_mul(tick_sec));
                 aacc.bytes = aacc.bytes.saturating_add(a.bytes);
                 aacc.is_direct |= a.is_direct;
                 aacc.is_proxy |= a.is_proxy;
@@ -357,14 +419,16 @@ impl MinuteAccumulator {
 
         for a in &snap.apps {
             if !self.apps.contains_key(&a.app) && self.apps.len() >= ACC_MAX_UNIQUE_APPS {
-                self.extra_apps_dropped = self.extra_apps_dropped.saturating_add(1);
+                insert_dropped_key(&mut self.extra_apps_dropped, hash_key(&a.app));
                 continue;
             }
             let acc = self.apps.entry(a.app.clone()).or_default();
             if acc.class.is_empty() || (acc.class == "other" && !a.class.is_empty()) {
                 acc.class = a.class.clone();
             }
-            acc.total_bps_sum = acc.total_bps_sum.saturating_add(a.total_bps as u128);
+            acc.total_bytes = acc
+                .total_bytes
+                .saturating_add((a.total_bps as u128).saturating_mul(tick_sec));
         }
 
         let flow_acc_cap = max_flows.saturating_mul(6).max(300);
@@ -376,14 +440,18 @@ impl MinuteAccumulator {
                 f.route.clone(),
             );
             if !self.flows.contains_key(&key) && self.flows.len() >= flow_acc_cap {
-                self.extra_flows_dropped = self.extra_flows_dropped.saturating_add(1);
+                insert_dropped_key(&mut self.extra_flows_dropped, hash_key(&key));
                 continue;
             }
             let acc = self.flows.entry(key).or_default();
             acc.is_direct |= f.is_direct;
             acc.is_final |= f.is_final;
-            acc.dn_bps_sum = acc.dn_bps_sum.saturating_add(f.dn_bps as u128);
-            acc.up_bps_sum = acc.up_bps_sum.saturating_add(f.up_bps as u128);
+            acc.dn_bytes = acc
+                .dn_bytes
+                .saturating_add((f.dn_bps as u128).saturating_mul(tick_sec));
+            acc.up_bytes = acc
+                .up_bytes
+                .saturating_add((f.up_bps as u128).saturating_mul(tick_sec));
             acc.bytes = acc.bytes.saturating_add(f.bytes);
         }
 
@@ -392,22 +460,31 @@ impl MinuteAccumulator {
         }
     }
 
-    fn finalize(&self, max_flows: usize) -> MinuteSnapshot {
-        let div = (self.samples.max(1)) as u128;
+    fn finalize(&self, max_flows: usize, sealed: bool) -> MinuteSnapshot {
+        let elapsed_sec: u64 = if sealed {
+            MINUTE_SEC
+        } else {
+            self.last_ts
+                .saturating_sub(self.ts)
+                .saturating_add(TICK_INTERVAL_SEC)
+                .max((self.samples as u64).saturating_mul(TICK_INTERVAL_SEC))
+                .clamp(TICK_INTERVAL_SEC, MINUTE_SEC)
+        };
+        let div = elapsed_sec as u128;
         let total_clients = self
             .clients
             .len()
-            .saturating_add(self.extra_clients_dropped)
+            .saturating_add(self.extra_clients_dropped.len())
             .max(self.max_tick_clients);
         let total_apps = self
             .apps
             .len()
-            .saturating_add(self.extra_apps_dropped)
+            .saturating_add(self.extra_apps_dropped.len())
             .max(self.max_tick_apps);
         let total_flows = self
             .flows
             .len()
-            .saturating_add(self.extra_flows_dropped)
+            .saturating_add(self.extra_flows_dropped.len())
             .max(self.max_tick_flows);
 
         let mut clients: Vec<SliceClient> = self
@@ -417,22 +494,31 @@ impl MinuteAccumulator {
                 let mut apps: Vec<SliceClientApp> = acc
                     .apps
                     .iter()
-                    .map(|(app, a)| SliceClientApp {
-                        app: app.clone(),
-                        class: if a.class.is_empty() {
-                            "other".to_string()
+                    .map(|(app, a)| {
+                        let dn_bps = (a.dn_bytes / div) as u64;
+                        let up_bps = (a.up_bytes / div) as u64;
+                        let total_bps = if a.dn_bytes == 0 && a.up_bytes == 0 {
+                            (a.total_bytes / div) as u64
                         } else {
-                            a.class.clone()
-                        },
-                        dn_bps: (a.dn_bps_sum / div) as u64,
-                        up_bps: (a.up_bps_sum / div) as u64,
-                        total_bps: (a.total_bps_sum / div) as u64,
-                        bytes: a.bytes,
-                        direct_bps: (a.direct_bps_sum / div) as u64,
-                        proxy_bps: (a.proxy_bps_sum / div) as u64,
-                        is_direct: a.is_direct,
-                        is_proxy: a.is_proxy,
-                        flows: a.flows,
+                            dn_bps.saturating_add(up_bps)
+                        };
+                        SliceClientApp {
+                            app: app.clone(),
+                            class: if a.class.is_empty() {
+                                "other".to_string()
+                            } else {
+                                a.class.clone()
+                            },
+                            dn_bps,
+                            up_bps,
+                            total_bps,
+                            bytes: a.bytes,
+                            direct_bps: (a.direct_bytes / div) as u64,
+                            proxy_bps: (a.proxy_bytes / div) as u64,
+                            is_direct: a.is_direct,
+                            is_proxy: a.is_proxy,
+                            flows: a.flows,
+                        }
                     })
                     .collect();
                 apps.sort_by(|a, b| {
@@ -442,14 +528,21 @@ impl MinuteAccumulator {
                         .then_with(|| a.app.cmp(&b.app))
                 });
                 apps.truncate(MINUTE_TOP_CLIENT_APPS);
+                let dn_bps = (acc.dn_bytes / div) as u64;
+                let up_bps = (acc.up_bytes / div) as u64;
+                let total_bps = if acc.dn_bytes == 0 && acc.up_bytes == 0 {
+                    (acc.total_bytes / div) as u64
+                } else {
+                    dn_bps.saturating_add(up_bps)
+                };
                 SliceClient {
                     ip: ip.clone(),
                     name: acc.name.clone(),
-                    total_bps: (acc.total_bps_sum / div) as u64,
-                    direct_bps: (acc.direct_bps_sum / div) as u64,
-                    proxy_bps: (acc.proxy_bps_sum / div) as u64,
-                    dn_bps: (acc.dn_bps_sum / div) as u64,
-                    up_bps: (acc.up_bps_sum / div) as u64,
+                    total_bps,
+                    direct_bps: (acc.direct_bytes / div) as u64,
+                    proxy_bps: (acc.proxy_bytes / div) as u64,
+                    dn_bps,
+                    up_bps,
                     bytes: acc.bytes,
                     apps,
                 }
@@ -473,7 +566,7 @@ impl MinuteAccumulator {
                 } else {
                     acc.class.clone()
                 },
-                total_bps: (acc.total_bps_sum / div) as u64,
+                total_bps: (acc.total_bytes / div) as u64,
             })
             .collect();
         apps.sort_by(|a, b| {
@@ -493,8 +586,8 @@ impl MinuteAccumulator {
                 route: route.clone(),
                 is_direct: acc.is_direct,
                 is_final: acc.is_final,
-                dn_bps: (acc.dn_bps_sum / div) as u64,
-                up_bps: (acc.up_bps_sum / div) as u64,
+                dn_bps: (acc.dn_bytes / div) as u64,
+                up_bps: (acc.up_bytes / div) as u64,
                 bytes: acc.bytes,
             })
             .collect();
@@ -506,8 +599,8 @@ impl MinuteAccumulator {
         MinuteSnapshot {
             ts: self.ts,
             samples: self.samples,
-            dn_bps: (self.dn_bps_sum / div) as u64,
-            up_bps: (self.up_bps_sum / div) as u64,
+            dn_bps: self.dn_bytes / elapsed_sec,
+            up_bps: self.up_bytes / elapsed_sec,
             clients,
             apps,
             flows,
@@ -597,7 +690,7 @@ impl MinuteSliceRing {
                 return false;
             }
             if min_ts > cur.ts {
-                let finished = cur.finalize(self.max_flows);
+                let finished = cur.finalize(self.max_flows, true);
                 if self.frames.back().is_some_and(|last| last.ts == finished.ts) {
                     self.frames.pop_back();
                 }
@@ -629,7 +722,7 @@ impl MinuteSliceRing {
         self.current
             .as_ref()
             .filter(|c| c.samples > 0)
-            .map(|c| c.finalize(self.max_flows))
+            .map(|c| c.finalize(self.max_flows, false))
     }
 
     pub fn oldest_ts(&self) -> Option<u64> {
@@ -774,24 +867,26 @@ impl MinuteSliceRing {
         ring
     }
 
-    /// Query all 1-minute frames overlapping `[requested_ts - window_sec, requested_ts + window_sec]`
-    /// (including the live in-progress minute), merging multiple frames cleanly when needed.
-    pub fn query_window(&self, requested_ts: u64, window_sec: u64) -> Option<MinuteSnapshot> {
+    /// Return all 1-minute frames overlapping the half-open window
+    /// `[requested_ts - w, requested_ts + w)` (where `w = window_sec.max(1)`),
+    /// including the live in-progress minute.
+    pub fn query_window_frames(&self, requested_ts: u64, window_sec: u64) -> Vec<MinuteSnapshot> {
         if self.max_frames == 0 {
-            return None;
+            return Vec::new();
         }
-        let start = requested_ts.saturating_sub(window_sec);
-        let end = requested_ts.saturating_add(window_sec);
+        let w = window_sec.max(1);
+        let start = requested_ts.saturating_sub(w);
+        let end = requested_ts.saturating_add(w);
         let cur_snap = self.snapshot_current();
 
         let mut matched: Vec<MinuteSnapshot> = Vec::new();
         for f in &self.frames {
-            if f.ts <= end && f.ts.saturating_add(59) >= start {
+            if minute_overlaps_window(f.ts, start, end) {
                 matched.push(f.clone());
             }
         }
         if let Some(cur) = cur_snap.as_ref() {
-            if cur.ts <= end && cur.ts.saturating_add(59) >= start {
+            if minute_overlaps_window(cur.ts, start, end) {
                 if matched.last().is_some_and(|f| f.ts == cur.ts) {
                     matched.pop();
                 }
@@ -800,8 +895,8 @@ impl MinuteSliceRing {
         }
 
         // If window_sec < 60 and nothing matched due to boundary math, check containing minute.
-        if matched.is_empty() && window_sec < 60 {
-            let target_min = requested_ts - (requested_ts % 60);
+        if matched.is_empty() && window_sec < MINUTE_SEC {
+            let target_min = requested_ts - (requested_ts % MINUTE_SEC);
             if let Some(cur) = cur_snap.filter(|c| c.ts == target_min) {
                 matched.push(cur);
             } else if let Some(f) = self.frames.iter().rev().find(|f| f.ts == target_min) {
@@ -809,6 +904,14 @@ impl MinuteSliceRing {
             }
         }
 
+        matched
+    }
+
+    /// Query all 1-minute frames overlapping the half-open window
+    /// `[requested_ts - w, requested_ts + w)` (including the live in-progress minute),
+    /// merging multiple frames cleanly when needed.
+    pub fn query_window(&self, requested_ts: u64, window_sec: u64) -> Option<MinuteSnapshot> {
+        let matched = self.query_window_frames(requested_ts, window_sec);
         if matched.is_empty() {
             None
         } else if matched.len() == 1 {
@@ -967,22 +1070,22 @@ pub fn archive_stats(archive_dir: &Path) -> (usize, u64, Option<u64>) {
     (files, bytes, oldest)
 }
 
-/// Query cold gzip daily archives overlapping `[requested_ts - window_sec, requested_ts + window_sec]`.
-/// Reads only the 1–2 daily `.jsonl.gz` files intersecting the window using [`MultiGzDecoder`],
-/// matching [`MinuteSliceRing::query_window`] overlap semantics and merging multiple frames identically.
-pub fn query_archive_window(
+/// Read cold gzip daily archives overlapping the half-open window
+/// `[requested_ts - w, requested_ts + w)` (where `w = window_sec.max(1)`).
+/// Enforces [`MAX_ARCHIVE_DECOMPRESSED_BYTES`] per file and filters by `"ts"`
+/// before deserializing full [`MinuteSnapshot`] frames.
+pub fn query_archive_frames(
     archive_dir: &Path,
     requested_ts: u64,
     window_sec: u64,
-    max_flows: usize,
-) -> Option<MinuteSnapshot> {
-    let start = requested_ts.saturating_sub(window_sec);
-    let end = requested_ts.saturating_add(window_sec);
-    let target_min = requested_ts - (requested_ts % 60);
-    let max_flows = max_flows.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS);
+) -> Vec<MinuteSnapshot> {
+    let w = window_sec.max(1);
+    let start = requested_ts.saturating_sub(w);
+    let end = requested_ts.saturating_add(w);
+    let target_min = requested_ts - (requested_ts % MINUTE_SEC);
 
     // Candidate local dates covering [start - 60, end] (normally 1 file, 2 across midnight).
-    let scan_start = start.saturating_sub(60);
+    let scan_start = start.saturating_sub(MINUTE_SEC);
     let d_start = format_local_day(scan_start as i64);
     let d_end = format_local_day(end as i64);
     let mut days = vec![d_start.clone()];
@@ -1002,31 +1105,49 @@ pub fn query_archive_window(
 
     let mut matched_map: BTreeMap<u64, MinuteSnapshot> = BTreeMap::new();
     let mut exact_fallback: Option<MinuteSnapshot> = None;
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
 
     for day in days {
         let path = archive_dir.join(format!("{day}.jsonl.gz"));
         let Ok(file) = File::open(&path) else {
             continue;
         };
-        let reader = BufReader::new(MultiGzDecoder::new(file));
-        for line in reader.lines() {
-            let Ok(raw) = line else {
-                break;
-            };
-            let trimmed = raw.trim();
+        let mut reader = BufReader::new(MultiGzDecoder::new(file).take(MAX_ARCHIVE_DECOMPRESSED_BYTES));
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if buf.len() > MAX_ARCHIVE_LINE_BYTES {
+                continue;
+            }
+            let trimmed = buf.trim_ascii();
             if trimmed.is_empty() {
                 continue;
             }
-            let Ok(mut f) = serde_json::from_str::<MinuteSnapshot>(trimmed) else {
+            let Ok(probe) = serde_json::from_slice::<TsProbe>(trimmed) else {
+                continue;
+            };
+            if probe.ts == 0 {
+                continue;
+            }
+            let ts_min = probe.ts - (probe.ts % MINUTE_SEC);
+            let overlaps = minute_overlaps_window(ts_min, start, end);
+            let is_fallback = window_sec < MINUTE_SEC && ts_min == target_min;
+            if !overlaps && !is_fallback {
+                continue;
+            }
+            let Ok(mut f) = serde_json::from_slice::<MinuteSnapshot>(trimmed) else {
                 continue;
             };
             if f.ts == 0 {
                 continue;
             }
-            f.ts -= f.ts % 60;
-            if f.ts <= end && f.ts.saturating_add(59) >= start {
+            f.ts = ts_min;
+            if overlaps {
                 matched_map.insert(f.ts, f);
-            } else if window_sec < 60 && f.ts == target_min {
+            } else if is_fallback {
                 exact_fallback = Some(f);
             }
         }
@@ -1036,6 +1157,61 @@ pub fn query_archive_window(
     if matched.is_empty() {
         matched.extend(exact_fallback);
     }
+    matched
+}
+
+/// Union hot RAM frames and cold archive frames into a single merged [`MinuteSnapshot`].
+/// Cold frames are inserted first and hot frames override any matching `ts`.
+pub fn merge_hot_and_cold_frames(
+    hot: Vec<MinuteSnapshot>,
+    cold: Vec<MinuteSnapshot>,
+    max_flows: usize,
+) -> Option<MinuteSnapshot> {
+    let max_flows = max_flows.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS);
+    let mut merged: BTreeMap<u64, MinuteSnapshot> = BTreeMap::new();
+    for mut f in cold {
+        if f.ts == 0 {
+            continue;
+        }
+        f.ts -= f.ts % MINUTE_SEC;
+        merged.insert(f.ts, f);
+    }
+    for mut f in hot {
+        if f.ts == 0 {
+            continue;
+        }
+        f.ts -= f.ts % MINUTE_SEC;
+        merged.insert(f.ts, f);
+    }
+    let frames: Vec<MinuteSnapshot> = merged.into_values().collect();
+    if frames.is_empty() {
+        None
+    } else if frames.len() == 1 {
+        let mut f = frames.into_iter().next()?;
+        f.total_clients = f.total_clients.max(f.clients.len());
+        f.total_apps = f.total_apps.max(f.apps.len());
+        f.total_flows = f.total_flows.max(f.flows.len());
+        f.flows = stratified_truncate_flows(f.flows, &f.clients, max_flows, true);
+        Some(f)
+    } else {
+        let first_ts = frames[0].ts;
+        let last_ts = frames[frames.len() - 1].ts;
+        let mid_ts = first_ts.saturating_add(last_ts.saturating_sub(first_ts) / 2);
+        Some(merge_minute_snapshots(&frames, mid_ts, max_flows))
+    }
+}
+
+/// Query cold gzip daily archives overlapping `[requested_ts - w, requested_ts + w)`.
+/// Reads only the 1–2 daily `.jsonl.gz` files intersecting the window using [`MultiGzDecoder`],
+/// matching [`MinuteSliceRing::query_window`] overlap semantics and merging multiple frames identically.
+pub fn query_archive_window(
+    archive_dir: &Path,
+    requested_ts: u64,
+    window_sec: u64,
+    max_flows: usize,
+) -> Option<MinuteSnapshot> {
+    let max_flows = max_flows.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS);
+    let matched = query_archive_frames(archive_dir, requested_ts, window_sec);
     if matched.is_empty() {
         None
     } else if matched.len() == 1 {
@@ -1062,7 +1238,6 @@ fn merge_minute_snapshots(
     let mut best_ts = frames[0].ts;
     let mut best_dist = best_ts.saturating_add(30).abs_diff(requested_ts);
     let mut total_samples = 0u32;
-    let mut total_w = 0u128;
     let mut dn_wsum = 0u128;
     let mut up_wsum = 0u128;
     let mut max_total_clients = 0usize;
@@ -1080,11 +1255,9 @@ fn merge_minute_snapshots(
             best_dist = dist;
             best_ts = f.ts;
         }
-        let w = (f.samples.max(1)) as u128;
         total_samples = total_samples.saturating_add(f.samples);
-        total_w = total_w.saturating_add(w);
-        dn_wsum = dn_wsum.saturating_add((f.dn_bps as u128).saturating_mul(w));
-        up_wsum = up_wsum.saturating_add((f.up_bps as u128).saturating_mul(w));
+        dn_wsum = dn_wsum.saturating_add(f.dn_bps as u128);
+        up_wsum = up_wsum.saturating_add(f.up_bps as u128);
         max_total_clients = max_total_clients.max(f.total_clients.max(f.clients.len()));
         max_total_apps = max_total_apps.max(f.total_apps.max(f.apps.len()));
         max_total_flows = max_total_flows.max(f.total_flows.max(f.flows.len()));
@@ -1098,46 +1271,26 @@ fn merge_minute_snapshots(
             if acc.name.trim().is_empty() && !c.name.trim().is_empty() {
                 acc.name = c.name.clone();
             }
-            acc.total_bps_sum = acc
-                .total_bps_sum
-                .saturating_add((c.total_bps as u128).saturating_mul(w));
-            acc.direct_bps_sum = acc
-                .direct_bps_sum
-                .saturating_add((c.direct_bps as u128).saturating_mul(w));
-            acc.proxy_bps_sum = acc
-                .proxy_bps_sum
-                .saturating_add((c.proxy_bps as u128).saturating_mul(w));
-            acc.dn_bps_sum = acc
-                .dn_bps_sum
-                .saturating_add((c.dn_bps as u128).saturating_mul(w));
-            acc.up_bps_sum = acc
-                .up_bps_sum
-                .saturating_add((c.up_bps as u128).saturating_mul(w));
+            acc.total_bytes = acc.total_bytes.saturating_add(c.total_bps as u128);
+            acc.direct_bytes = acc.direct_bytes.saturating_add(c.direct_bps as u128);
+            acc.proxy_bytes = acc.proxy_bytes.saturating_add(c.proxy_bps as u128);
+            acc.dn_bytes = acc.dn_bytes.saturating_add(c.dn_bps as u128);
+            acc.up_bytes = acc.up_bytes.saturating_add(c.up_bps as u128);
             acc.bytes = acc.bytes.saturating_add(c.bytes);
             for a in &c.apps {
                 let aacc = acc.apps.entry(a.app.clone()).or_default();
                 if aacc.class.is_empty() || (aacc.class == "other" && !a.class.is_empty()) {
                     aacc.class = a.class.clone();
                 }
-                aacc.dn_bps_sum = aacc
-                    .dn_bps_sum
-                    .saturating_add((a.dn_bps as u128).saturating_mul(w));
-                aacc.up_bps_sum = aacc
-                    .up_bps_sum
-                    .saturating_add((a.up_bps as u128).saturating_mul(w));
-                aacc.total_bps_sum = aacc
-                    .total_bps_sum
-                    .saturating_add((a.total_bps as u128).saturating_mul(w));
-                aacc.direct_bps_sum = aacc
-                    .direct_bps_sum
-                    .saturating_add((a.direct_bps as u128).saturating_mul(w));
-                aacc.proxy_bps_sum = aacc
-                    .proxy_bps_sum
-                    .saturating_add((a.proxy_bps as u128).saturating_mul(w));
+                aacc.dn_bytes = aacc.dn_bytes.saturating_add(a.dn_bps as u128);
+                aacc.up_bytes = aacc.up_bytes.saturating_add(a.up_bps as u128);
+                aacc.total_bytes = aacc.total_bytes.saturating_add(a.total_bps as u128);
+                aacc.direct_bytes = aacc.direct_bytes.saturating_add(a.direct_bps as u128);
+                aacc.proxy_bytes = aacc.proxy_bytes.saturating_add(a.proxy_bps as u128);
                 aacc.bytes = aacc.bytes.saturating_add(a.bytes);
                 aacc.is_direct |= a.is_direct;
                 aacc.is_proxy |= a.is_proxy;
-                aacc.flows = aacc.flows.saturating_add(a.flows);
+                aacc.flows = aacc.flows.max(a.flows);
             }
         }
 
@@ -1146,9 +1299,7 @@ fn merge_minute_snapshots(
             if acc.class.is_empty() || (acc.class == "other" && !a.class.is_empty()) {
                 acc.class = a.class.clone();
             }
-            acc.total_bps_sum = acc
-                .total_bps_sum
-                .saturating_add((a.total_bps as u128).saturating_mul(w));
+            acc.total_bytes = acc.total_bytes.saturating_add(a.total_bps as u128);
         }
 
         for fl in &f.flows {
@@ -1161,17 +1312,13 @@ fn merge_minute_snapshots(
             let acc = flow_map.entry(key).or_default();
             acc.is_direct |= fl.is_direct;
             acc.is_final |= fl.is_final;
-            acc.dn_bps_sum = acc
-                .dn_bps_sum
-                .saturating_add((fl.dn_bps as u128).saturating_mul(w));
-            acc.up_bps_sum = acc
-                .up_bps_sum
-                .saturating_add((fl.up_bps as u128).saturating_mul(w));
+            acc.dn_bytes = acc.dn_bytes.saturating_add(fl.dn_bps as u128);
+            acc.up_bytes = acc.up_bytes.saturating_add(fl.up_bps as u128);
             acc.bytes = acc.bytes.saturating_add(fl.bytes);
         }
     }
 
-    let div = total_w.max(1);
+    let div = frames.len().max(1) as u128;
     let total_clients = client_map.len().max(max_total_clients);
     let total_apps = app_map.len().max(max_total_apps);
     let total_flows = flow_map.len().max(max_total_flows);
@@ -1182,22 +1329,31 @@ fn merge_minute_snapshots(
             let mut apps: Vec<SliceClientApp> = acc
                 .apps
                 .into_iter()
-                .map(|(app, a)| SliceClientApp {
-                    app,
-                    class: if a.class.is_empty() {
-                        "other".to_string()
+                .map(|(app, a)| {
+                    let dn_bps = (a.dn_bytes / div) as u64;
+                    let up_bps = (a.up_bytes / div) as u64;
+                    let total_bps = if a.dn_bytes == 0 && a.up_bytes == 0 {
+                        (a.total_bytes / div) as u64
                     } else {
-                        a.class
-                    },
-                    dn_bps: (a.dn_bps_sum / div) as u64,
-                    up_bps: (a.up_bps_sum / div) as u64,
-                    total_bps: (a.total_bps_sum / div) as u64,
-                    bytes: a.bytes,
-                    direct_bps: (a.direct_bps_sum / div) as u64,
-                    proxy_bps: (a.proxy_bps_sum / div) as u64,
-                    is_direct: a.is_direct,
-                    is_proxy: a.is_proxy,
-                    flows: a.flows,
+                        dn_bps.saturating_add(up_bps)
+                    };
+                    SliceClientApp {
+                        app,
+                        class: if a.class.is_empty() {
+                            "other".to_string()
+                        } else {
+                            a.class
+                        },
+                        dn_bps,
+                        up_bps,
+                        total_bps,
+                        bytes: a.bytes,
+                        direct_bps: (a.direct_bytes / div) as u64,
+                        proxy_bps: (a.proxy_bytes / div) as u64,
+                        is_direct: a.is_direct,
+                        is_proxy: a.is_proxy,
+                        flows: a.flows,
+                    }
                 })
                 .collect();
             apps.sort_by(|a, b| {
@@ -1207,14 +1363,21 @@ fn merge_minute_snapshots(
                     .then_with(|| a.app.cmp(&b.app))
             });
             apps.truncate(MINUTE_TOP_CLIENT_APPS);
+            let dn_bps = (acc.dn_bytes / div) as u64;
+            let up_bps = (acc.up_bytes / div) as u64;
+            let total_bps = if acc.dn_bytes == 0 && acc.up_bytes == 0 {
+                (acc.total_bytes / div) as u64
+            } else {
+                dn_bps.saturating_add(up_bps)
+            };
             SliceClient {
                 ip,
                 name: acc.name,
-                total_bps: (acc.total_bps_sum / div) as u64,
-                direct_bps: (acc.direct_bps_sum / div) as u64,
-                proxy_bps: (acc.proxy_bps_sum / div) as u64,
-                dn_bps: (acc.dn_bps_sum / div) as u64,
-                up_bps: (acc.up_bps_sum / div) as u64,
+                total_bps,
+                direct_bps: (acc.direct_bytes / div) as u64,
+                proxy_bps: (acc.proxy_bytes / div) as u64,
+                dn_bps,
+                up_bps,
                 bytes: acc.bytes,
                 apps,
             }
@@ -1237,7 +1400,7 @@ fn merge_minute_snapshots(
             } else {
                 acc.class
             },
-            total_bps: (acc.total_bps_sum / div) as u64,
+            total_bps: (acc.total_bytes / div) as u64,
         })
         .collect();
     apps.sort_by(|a, b| {
@@ -1256,8 +1419,8 @@ fn merge_minute_snapshots(
             route,
             is_direct: acc.is_direct,
             is_final: acc.is_final,
-            dn_bps: (acc.dn_bps_sum / div) as u64,
-            up_bps: (acc.up_bps_sum / div) as u64,
+            dn_bps: (acc.dn_bytes / div) as u64,
+            up_bps: (acc.up_bytes / div) as u64,
             bytes: acc.bytes,
         })
         .collect();
@@ -1506,11 +1669,11 @@ fn aggregate_history_slice(entries: &[&FlowLogEntry], window_sec: u64) -> Histor
         apps: HashMap<String, HistAppAcc>,
     }
 
-    let divisor = window_sec.max(1);
+    let divisor = window_sec.saturating_mul(2).max(1);
     let mut client_map: HashMap<String, HistClientAcc> = HashMap::new();
     let mut app_map: HashMap<String, u64> = HashMap::new();
-    let mut hist_dn_bps = 0u64;
-    let mut hist_up_bps = 0u64;
+    let mut hist_dn_bytes = 0u64;
+    let mut hist_up_bytes = 0u64;
 
     for entry in entries {
         let bytes = flow_bytes(entry);
@@ -1540,8 +1703,8 @@ fn aggregate_history_slice(entries: &[&FlowLogEntry], window_sec: u64) -> Histor
             let top_acc = app_map.entry(app_key).or_insert(0);
             *top_acc = top_acc.saturating_add(bytes);
         }
-        hist_dn_bps = hist_dn_bps.saturating_add(entry.dn / divisor);
-        hist_up_bps = hist_up_bps.saturating_add(entry.up / divisor);
+        hist_dn_bytes = hist_dn_bytes.saturating_add(entry.dn);
+        hist_up_bytes = hist_up_bytes.saturating_add(entry.up);
     }
 
     let mut clients: Vec<SliceClient> = client_map
@@ -1622,19 +1785,84 @@ fn aggregate_history_slice(entries: &[&FlowLogEntry], window_sec: u64) -> Histor
         clients,
         apps,
         flows,
-        dn_bps: hist_dn_bps,
-        up_bps: hist_up_bps,
+        dn_bps: hist_dn_bytes / divisor,
+        up_bps: hist_up_bytes / divisor,
         total_clients,
         total_apps,
         total_flows,
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct RetentionMeta {
+    snapshot_oldest_ts: Option<u64>,
+    minute_oldest_ts: Option<u64>,
+    minute_hours: u64,
+    minute_max_flows: u64,
+    archive_days: u64,
+    archive_oldest_ts: Option<u64>,
+    flow_log_oldest_ts: Option<u64>,
+    dns_log_oldest_ts: Option<u64>,
+}
+
+impl RetentionMeta {
+    fn to_json(self) -> Value {
+        json!({
+            "snapshot_oldest_ts": self.snapshot_oldest_ts,
+            "minute_oldest_ts": self.minute_oldest_ts,
+            "minute_hours": self.minute_hours,
+            "minute_max_flows": self.minute_max_flows,
+            "archive_days": self.archive_days,
+            "archive_oldest_ts": self.archive_oldest_ts,
+            "flow_log_oldest_ts": self.flow_log_oldest_ts,
+            "dns_log_oldest_ts": self.dns_log_oldest_ts,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_minute_slice_response(
+fn build_snapshot_2s_response(
+    frame: &TickSnapshot,
+    dns: Vec<Value>,
+    total_dns: usize,
+    ts: u64,
+    window_sec: u64,
+    cap_flows: usize,
+    latency: Option<SliceLatency>,
+    retention: Value,
+) -> Value {
+    json!({
+        "success": true,
+        "running": true,
+        "source": "snapshot_2s",
+        "approximate": false,
+        "requested_ts": ts,
+        "frame_ts": frame.ts,
+        "window_sec": window_sec,
+        "dn_bps": frame.dn_bps,
+        "up_bps": frame.up_bps,
+        "clients": frame.clients,
+        "apps": frame.apps,
+        "flows": frame.flows,
+        "dns": dns,
+        "total_clients": frame.total_clients.max(frame.clients.len()),
+        "total_apps": frame.total_apps.max(frame.apps.len()),
+        "total_flows": frame.total_flows.max(frame.flows.len()),
+        "total_dns": total_dns,
+        "cap_clients": TOP_CLIENTS,
+        "cap_apps": TOP_APPS,
+        "cap_flows": cap_flows,
+        "latency": latency,
+        "retention": retention,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_minute_slice_response_with_dns(
     source: &str,
     mframe: MinuteSnapshot,
-    dns_log: &PersistentRingLog<DnsLogEntry>,
+    dns: Vec<Value>,
+    total_dns: usize,
     ts: u64,
     window_sec: u64,
     cap_flows: usize,
@@ -1643,7 +1871,6 @@ fn build_minute_slice_response(
 ) -> Value {
     let start = ts.saturating_sub(window_sec);
     let end = ts.saturating_add(window_sec);
-    let (dns, total_dns) = dns_window_events(dns_log, ts, window_sec.max(30), MINUTE_DNS_CAP);
     let latency = mframe
         .latency
         .filter(|l| !l.is_empty())
@@ -1680,132 +1907,18 @@ fn build_minute_slice_response(
     })
 }
 
-/// Query in priority order:
-/// 1. Exact 2s RAM frame within ±4s (`snapshot_2s`),
-/// 2. 1-minute hot RAM/tmpfs rollup ring (`minute_ring_1m`),
-/// 3. Cold daily gzip disk archive when `archive_days > 0` (`archive_1m`),
-/// 4. Historical flow/DNS ring log fallback (`history_window`).
 #[allow(clippy::too_many_arguments)]
-pub fn query_snapshot_slice_with_minute(
-    ring: &VecDeque<TickSnapshot>,
-    minute_ring: Option<&MinuteSliceRing>,
-    archive_dir: Option<&Path>,
-    archive_days: u64,
-    flow_log: &PersistentRingLog<FlowLogEntry>,
-    dns_log: &PersistentRingLog<DnsLogEntry>,
+fn build_history_window_response(
+    agg: HistorySliceAgg,
+    dns: Vec<Value>,
+    total_dns: usize,
     ts: u64,
     window_sec: u64,
     fallback_latency: Option<SliceLatency>,
+    retention: Value,
 ) -> Value {
-    let window_sec = window_sec.max(1);
-    let fallback_latency = fallback_latency.filter(|l| !l.is_empty());
-    let archive_oldest_ts = archive_dir
-        .filter(|_| archive_days > 0)
-        .and_then(|d| archive_stats(d).2);
-    let retention = json!({
-        "snapshot_oldest_ts": ring.front().map(|f| f.ts),
-        "minute_oldest_ts": minute_ring.and_then(|m| m.oldest_ts()),
-        "minute_hours": minute_ring.map(|m| (m.max_frames() / 60) as u64).unwrap_or(0),
-        "minute_max_flows": minute_ring.map(|m| m.max_flows() as u64).unwrap_or(0),
-        "archive_days": archive_days,
-        "archive_oldest_ts": archive_oldest_ts,
-        "flow_log_oldest_ts": flow_log.front().map(|e| e.ts),
-        "dns_log_oldest_ts": dns_log.front().map(|e| e.ts),
-    });
-
-    let mut best: Option<&TickSnapshot> = None;
-    let mut best_diff = u64::MAX;
-    for frame in ring {
-        let diff = frame.ts.abs_diff(ts);
-        if diff <= SNAPSHOT_MATCH_RADIUS_SEC && diff < best_diff {
-            best = Some(frame);
-            best_diff = diff;
-        }
-    }
-
-    if let Some(frame) = best {
-        let (dns, total_dns) = dns_window_events(dns_log, frame.ts, window_sec, SNAPSHOT_DNS_CAP);
-        let latency = minute_ring
-            .and_then(|m| m.query_window(frame.ts, 30))
-            .and_then(|mf| mf.latency)
-            .filter(|l| !l.is_empty())
-            .or(fallback_latency);
-        let cap_flows = minute_ring
-            .map(MinuteSliceRing::max_flows)
-            .filter(|&n| n > 0)
-            .map(|n| n.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS))
-            .unwrap_or(TOP_FLOWS);
-        return json!({
-            "success": true,
-            "running": true,
-            "source": "snapshot_2s",
-            "approximate": false,
-            "requested_ts": ts,
-            "frame_ts": frame.ts,
-            "window_sec": window_sec,
-            "dn_bps": frame.dn_bps,
-            "up_bps": frame.up_bps,
-            "clients": frame.clients,
-            "apps": frame.apps,
-            "flows": frame.flows,
-            "dns": dns,
-            "total_clients": frame.total_clients.max(frame.clients.len()),
-            "total_apps": frame.total_apps.max(frame.apps.len()),
-            "total_flows": frame.total_flows.max(frame.flows.len()),
-            "total_dns": total_dns,
-            "cap_clients": TOP_CLIENTS,
-            "cap_apps": TOP_APPS,
-            "cap_flows": cap_flows,
-            "latency": latency,
-            "retention": retention,
-        });
-    }
-
-    if let Some(mring) = minute_ring {
-        if let Some(mframe) = mring.query_window(ts, window_sec) {
-            return build_minute_slice_response(
-                "minute_ring_1m",
-                mframe,
-                dns_log,
-                ts,
-                window_sec,
-                mring.max_flows(),
-                fallback_latency,
-                retention,
-            );
-        }
-    }
-
-    if let Some(dir) = archive_dir.filter(|_| archive_days > 0) {
-        let max_flows = minute_ring
-            .map(|m| m.max_flows())
-            .unwrap_or(MINUTE_DEFAULT_MAX_FLOWS);
-        if let Some(aframe) = query_archive_window(dir, ts, window_sec, max_flows) {
-            return build_minute_slice_response(
-                "archive_1m",
-                aframe,
-                dns_log,
-                ts,
-                window_sec,
-                max_flows,
-                fallback_latency,
-                retention,
-            );
-        }
-    }
-
     let start = ts.saturating_sub(window_sec);
     let end = ts.saturating_add(window_sec);
-    let mut selected: Vec<&FlowLogEntry> = Vec::with_capacity(HISTORY_FLOW_CAP.min(16));
-    for entry in flow_log.iter_newest_first() {
-        if entry.ts < start || entry.ts > end {
-            continue;
-        }
-        selected.push(entry);
-    }
-    let agg = aggregate_history_slice(&selected, window_sec);
-    let (dns, total_dns) = dns_window_events(dns_log, ts, window_sec, HISTORY_DNS_CAP);
-
     json!({
         "success": true,
         "running": true,
@@ -1832,6 +1945,376 @@ pub fn query_snapshot_slice_with_minute(
         "latency": fallback_latency,
         "retention": retention,
     })
+}
+
+/// Query in priority order:
+/// 1. Exact 2s RAM frame within ±4s (`snapshot_2s`),
+/// 2. 1-minute hot RAM/tmpfs rollup ring (`minute_ring_1m`),
+/// 3. Cold daily gzip disk archive when `archive_days > 0` (`archive_1m`),
+/// 4. Historical flow/DNS ring log fallback (`history_window`).
+#[allow(clippy::too_many_arguments)]
+pub fn query_snapshot_slice_with_minute(
+    ring: &VecDeque<TickSnapshot>,
+    minute_ring: Option<&MinuteSliceRing>,
+    archive_dir: Option<&Path>,
+    archive_days: u64,
+    flow_log: &PersistentRingLog<FlowLogEntry>,
+    dns_log: &PersistentRingLog<DnsLogEntry>,
+    ts: u64,
+    window_sec: u64,
+    fallback_latency: Option<SliceLatency>,
+) -> Value {
+    let window_sec = window_sec.max(1);
+    let fallback_latency = fallback_latency.filter(|l| !l.is_empty());
+    let archive_oldest_ts = archive_dir
+        .filter(|_| archive_days > 0)
+        .and_then(|d| archive_stats(d).2);
+    let retention = RetentionMeta {
+        snapshot_oldest_ts: ring.front().map(|f| f.ts),
+        minute_oldest_ts: minute_ring.and_then(|m| m.oldest_ts()),
+        minute_hours: minute_ring.map(|m| (m.max_frames() / 60) as u64).unwrap_or(0),
+        minute_max_flows: minute_ring.map(|m| m.max_flows() as u64).unwrap_or(0),
+        archive_days,
+        archive_oldest_ts,
+        flow_log_oldest_ts: flow_log.front().map(|e| e.ts),
+        dns_log_oldest_ts: dns_log.front().map(|e| e.ts),
+    }
+    .to_json();
+
+    let mut best: Option<&TickSnapshot> = None;
+    let mut best_diff = u64::MAX;
+    for frame in ring {
+        let diff = frame.ts.abs_diff(ts);
+        if diff <= SNAPSHOT_MATCH_RADIUS_SEC && diff < best_diff {
+            best = Some(frame);
+            best_diff = diff;
+        }
+    }
+
+    if let Some(frame) = best {
+        let (dns, total_dns) = dns_window_events(dns_log, frame.ts, window_sec, SNAPSHOT_DNS_CAP);
+        let latency = minute_ring
+            .and_then(|m| m.query_window(frame.ts, 30))
+            .and_then(|mf| mf.latency)
+            .filter(|l| !l.is_empty())
+            .or(fallback_latency);
+        let cap_flows = minute_ring
+            .map(MinuteSliceRing::max_flows)
+            .filter(|&n| n > 0)
+            .map(|n| n.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS))
+            .unwrap_or(TOP_FLOWS);
+        return build_snapshot_2s_response(
+            frame,
+            dns,
+            total_dns,
+            ts,
+            window_sec,
+            cap_flows,
+            latency,
+            retention,
+        );
+    }
+
+    let start = ts.saturating_sub(window_sec);
+    let hot_frames = minute_ring
+        .map(|mring| mring.query_window_frames(ts, window_sec))
+        .unwrap_or_default();
+    let minute_oldest_ts = minute_ring.and_then(MinuteSliceRing::oldest_ts);
+    let cold_frames = match archive_dir.filter(|_| archive_days > 0) {
+        Some(dir)
+            if hot_frames.is_empty() || minute_oldest_ts.is_none_or(|oldest| start < oldest) =>
+        {
+            query_archive_frames(dir, ts, window_sec)
+        }
+        _ => Vec::new(),
+    };
+    let max_flows = minute_ring
+        .map(MinuteSliceRing::max_flows)
+        .filter(|&n| n > 0)
+        .unwrap_or(MINUTE_DEFAULT_MAX_FLOWS);
+    let has_hot = !hot_frames.is_empty();
+    let has_cold = !cold_frames.is_empty();
+    if has_hot || has_cold {
+        let source = if has_hot {
+            "minute_ring_1m"
+        } else {
+            "archive_1m"
+        };
+        if let Some(mframe) = merge_hot_and_cold_frames(hot_frames, cold_frames, max_flows) {
+            let (dns, total_dns) =
+                dns_window_events(dns_log, ts, window_sec.max(30), MINUTE_DNS_CAP);
+            return build_minute_slice_response_with_dns(
+                source,
+                mframe,
+                dns,
+                total_dns,
+                ts,
+                window_sec,
+                max_flows,
+                fallback_latency,
+                retention,
+            );
+        }
+    }
+
+    let end = ts.saturating_add(window_sec);
+    let mut selected: Vec<&FlowLogEntry> = Vec::with_capacity(HISTORY_FLOW_CAP.min(16));
+    for entry in flow_log.iter_newest_first() {
+        if entry.ts < start || entry.ts > end {
+            continue;
+        }
+        selected.push(entry);
+    }
+    let agg = aggregate_history_slice(&selected, window_sec);
+    let (dns, total_dns) = dns_window_events(dns_log, ts, window_sec, HISTORY_DNS_CAP);
+    build_history_window_response(
+        agg,
+        dns,
+        total_dns,
+        ts,
+        window_sec,
+        fallback_latency,
+        retention,
+    )
+}
+
+/// Lock-free-archive-I/O phased variant of [`query_snapshot_slice_with_minute`] for `rpc_snapshotslice`.
+///
+/// Locks each of the 4 state mutexes independently for minimal RAM extraction and drops ALL locks
+/// before touching disk (`archive_stats` / `query_archive_frames`), merging frames, or serializing
+/// JSON. Reads hot RAM before cold disk so concurrent flush-then-evict never drops frames.
+#[allow(clippy::too_many_arguments)]
+pub fn query_snapshot_slice_phased(
+    snapshot_ring: &Mutex<VecDeque<TickSnapshot>>,
+    minute_ring: &Mutex<MinuteSliceRing>,
+    archive_dir: Option<&Path>,
+    archive_days: u64,
+    flow_log: &Mutex<PersistentRingLog<FlowLogEntry>>,
+    dns_log: &Mutex<PersistentRingLog<DnsLogEntry>>,
+    ts: u64,
+    window_sec: u64,
+    fallback_latency: Option<SliceLatency>,
+) -> Value {
+    query_snapshot_slice_phased_with_io(
+        snapshot_ring,
+        minute_ring,
+        archive_dir,
+        archive_days,
+        flow_log,
+        dns_log,
+        ts,
+        window_sec,
+        fallback_latency,
+        |dir| archive_stats(dir).2,
+        query_archive_frames,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_snapshot_slice_phased_with_io<FStat, FRead>(
+    snapshot_ring: &Mutex<VecDeque<TickSnapshot>>,
+    minute_ring: &Mutex<MinuteSliceRing>,
+    archive_dir: Option<&Path>,
+    archive_days: u64,
+    flow_log: &Mutex<PersistentRingLog<FlowLogEntry>>,
+    dns_log: &Mutex<PersistentRingLog<DnsLogEntry>>,
+    ts: u64,
+    window_sec: u64,
+    fallback_latency: Option<SliceLatency>,
+    stat_oldest: FStat,
+    read_archive: FRead,
+) -> Value
+where
+    FStat: FnOnce(&Path) -> Option<u64>,
+    FRead: FnOnce(&Path, u64, u64) -> Vec<MinuteSnapshot>,
+{
+    let window_sec = window_sec.max(1);
+    let fallback_latency = fallback_latency.filter(|l| !l.is_empty());
+
+    // Phase 1a: brief lock on snapshot_ring only, then drop immediately.
+    let (snapshot_oldest_ts, best_2s) = {
+        let ring = snapshot_ring.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = ring.front().map(|f| f.ts);
+        let mut best: Option<&TickSnapshot> = None;
+        let mut best_diff = u64::MAX;
+        for frame in ring.iter() {
+            let diff = frame.ts.abs_diff(ts);
+            if diff <= SNAPSHOT_MATCH_RADIUS_SEC && diff < best_diff {
+                best = Some(frame);
+                best_diff = diff;
+            }
+        }
+        (oldest, best.cloned())
+    };
+
+    // Phase 1b: brief lock on minute_slice_ring only, then drop immediately.
+    let (minute_oldest_ts, minute_hours, minute_max_flows_raw, lat_2s, hot_frames) = {
+        let mring = minute_ring.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = mring.oldest_ts();
+        let hours = (mring.max_frames() / 60) as u64;
+        let max_flows = mring.max_flows();
+        if let Some(ref frame) = best_2s {
+            let lat = mring
+                .query_window(frame.ts, 30)
+                .and_then(|mf| mf.latency)
+                .filter(|l| !l.is_empty());
+            (oldest, hours, max_flows, lat, Vec::new())
+        } else {
+            let hot = mring.query_window_frames(ts, window_sec);
+            (oldest, hours, max_flows, None, hot)
+        }
+    };
+
+    // Phase 2: ZERO mutexes held across archive stat + gzip decompression + merge.
+    let active_archive_dir = archive_dir.filter(|_| archive_days > 0);
+    let archive_oldest_ts = active_archive_dir.and_then(stat_oldest);
+
+    if let Some(frame) = best_2s {
+        // Phase 3 (2s hit): brief independent locks on flow_log and dns_log.
+        let flow_log_oldest_ts = {
+            let fl = flow_log.lock().unwrap_or_else(|e| e.into_inner());
+            fl.front().map(|e| e.ts)
+        };
+        let (dns_log_oldest_ts, dns, total_dns) = {
+            let dl = dns_log.lock().unwrap_or_else(|e| e.into_inner());
+            let oldest = dl.front().map(|e| e.ts);
+            let (dns, total_dns) = dns_window_events(&dl, frame.ts, window_sec, SNAPSHOT_DNS_CAP);
+            (oldest, dns, total_dns)
+        };
+        let retention = RetentionMeta {
+            snapshot_oldest_ts,
+            minute_oldest_ts,
+            minute_hours,
+            minute_max_flows: minute_max_flows_raw as u64,
+            archive_days,
+            archive_oldest_ts,
+            flow_log_oldest_ts,
+            dns_log_oldest_ts,
+        }
+        .to_json();
+        let cap_flows = if minute_max_flows_raw > 0 {
+            minute_max_flows_raw.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS)
+        } else {
+            TOP_FLOWS
+        };
+        let latency = lat_2s.or(fallback_latency);
+        return build_snapshot_2s_response(
+            &frame,
+            dns,
+            total_dns,
+            ts,
+            window_sec,
+            cap_flows,
+            latency,
+            retention,
+        );
+    }
+
+    let start = ts.saturating_sub(window_sec);
+    let cold_frames = match active_archive_dir {
+        Some(dir)
+            if hot_frames.is_empty() || minute_oldest_ts.is_none_or(|oldest| start < oldest) =>
+        {
+            read_archive(dir, ts, window_sec)
+        }
+        _ => Vec::new(),
+    };
+    let max_flows = if minute_max_flows_raw > 0 {
+        minute_max_flows_raw
+    } else {
+        MINUTE_DEFAULT_MAX_FLOWS
+    };
+    let has_hot = !hot_frames.is_empty();
+    let has_cold = !cold_frames.is_empty();
+    let minute_hit = if has_hot || has_cold {
+        let source = if has_hot {
+            "minute_ring_1m"
+        } else {
+            "archive_1m"
+        };
+        merge_hot_and_cold_frames(hot_frames, cold_frames, max_flows)
+            .map(|mframe| (source, mframe))
+    } else {
+        None
+    };
+
+    if let Some((source, mframe)) = minute_hit {
+        // Phase 3 (1m hot/cold hit): brief independent locks on flow_log and dns_log.
+        let flow_log_oldest_ts = {
+            let fl = flow_log.lock().unwrap_or_else(|e| e.into_inner());
+            fl.front().map(|e| e.ts)
+        };
+        let (dns_log_oldest_ts, dns, total_dns) = {
+            let dl = dns_log.lock().unwrap_or_else(|e| e.into_inner());
+            let oldest = dl.front().map(|e| e.ts);
+            let (dns, total_dns) =
+                dns_window_events(&dl, ts, window_sec.max(30), MINUTE_DNS_CAP);
+            (oldest, dns, total_dns)
+        };
+        let retention = RetentionMeta {
+            snapshot_oldest_ts,
+            minute_oldest_ts,
+            minute_hours,
+            minute_max_flows: minute_max_flows_raw as u64,
+            archive_days,
+            archive_oldest_ts,
+            flow_log_oldest_ts,
+            dns_log_oldest_ts,
+        }
+        .to_json();
+        return build_minute_slice_response_with_dns(
+            source,
+            mframe,
+            dns,
+            total_dns,
+            ts,
+            window_sec,
+            max_flows,
+            fallback_latency,
+            retention,
+        );
+    }
+
+    // Phase 3 (history_window fallback): brief independent locks on flow_log and dns_log.
+    let end = ts.saturating_add(window_sec);
+    let (flow_log_oldest_ts, agg) = {
+        let fl = flow_log.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = fl.front().map(|e| e.ts);
+        let mut selected: Vec<&FlowLogEntry> = Vec::with_capacity(HISTORY_FLOW_CAP.min(16));
+        for entry in fl.iter_newest_first() {
+            if entry.ts < start || entry.ts > end {
+                continue;
+            }
+            selected.push(entry);
+        }
+        (oldest, aggregate_history_slice(&selected, window_sec))
+    };
+    let (dns_log_oldest_ts, dns, total_dns) = {
+        let dl = dns_log.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = dl.front().map(|e| e.ts);
+        let (dns, total_dns) = dns_window_events(&dl, ts, window_sec, HISTORY_DNS_CAP);
+        (oldest, dns, total_dns)
+    };
+    let retention = RetentionMeta {
+        snapshot_oldest_ts,
+        minute_oldest_ts,
+        minute_hours,
+        minute_max_flows: minute_max_flows_raw as u64,
+        archive_days,
+        archive_oldest_ts,
+        flow_log_oldest_ts,
+        dns_log_oldest_ts,
+    }
+    .to_json();
+    build_history_window_response(
+        agg,
+        dns,
+        total_dns,
+        ts,
+        window_sec,
+        fallback_latency,
+        retention,
+    )
 }
 
 /// Thin compatibility wrapper calling [`query_snapshot_slice_with_minute`] without a 1m ring.
@@ -2352,7 +2835,9 @@ mod tests {
             );
         }
         let before = fs::read_dir(&state).unwrap().count();
-        let res = disp.rpc_snapshotslice(&json!({ "ts": "1000", "window_sec": "30" }));
+        let res = disp
+            .rpc_snapshotslice(&json!({ "ts": "1000", "window_sec": "30" }))
+            .await;
         assert_eq!(res["success"], true);
         assert_eq!(res["source"], "snapshot_2s");
         assert_eq!(res["frame_ts"], 1000);
@@ -2450,12 +2935,14 @@ mod tests {
         );
         assert!(!rolled2);
 
-        // Live query before rollover sees averaged bps and summed true delta bytes across the minute
+        // Live query before rollover sees true elapsed-time average bps ((1210 - 1200) + 2 = 12s)
+        // and summed true delta bytes across the minute.
         let live = mring.query_window(1215, 10).unwrap();
         assert_eq!(live.ts, 1200);
         assert_eq!(live.samples, 2);
-        assert_eq!(live.dn_bps, 200);
-        assert_eq!(live.up_bps, 40);
+        // dn_bytes = (100 + 300) * 2 = 800, up_bytes = (20 + 60) * 2 = 160, elapsed = 12s
+        assert_eq!(live.dn_bps, 800 / 12);
+        assert_eq!(live.up_bps, 160 / 12);
         assert_eq!(live.total_clients, 2);
         assert_eq!(live.flows[0].bytes, 2000);
         let c10 = live
@@ -2464,14 +2951,16 @@ mod tests {
             .find(|c| c.ip == "192.168.1.10")
             .unwrap();
         assert_eq!(c10.bytes, 2000);
+        assert_eq!(c10.dn_bps + c10.up_bps, c10.total_bps);
         assert_eq!(c10.apps[0].bytes, 2000);
+        assert_eq!(c10.apps[0].dn_bps + c10.apps[0].up_bps, c10.apps[0].total_bps);
         let lat = live.latency.unwrap();
         assert_eq!(lat.wan_ms, Some(15.0));
         assert_eq!(lat.dns_ms, Some(5.0));
         assert_eq!(lat.proxy_ms, Some(50.0));
         assert_eq!(lat.loss_pct, Some(1.0));
 
-        // Rollover into minute 1260 flushes minute 1200 into `frames`
+        // Rollover into minute 1260 flushes minute 1200 into `frames` (sealed over full 60s)
         let rolled3 = mring.record_tick(
             &TickSnapshot {
                 ts: 1262,
@@ -2485,6 +2974,10 @@ mod tests {
         assert!(rolled3);
         assert_eq!(mring.len(), 1);
         assert_eq!(mring.oldest_ts(), Some(1200));
+        let sealed = mring.query_window(1230, 30).unwrap();
+        assert_eq!(sealed.ts, 1200);
+        assert_eq!(sealed.dn_bps, 800 / 60);
+        assert_eq!(sealed.up_bps, 160 / 60);
         assert!(mring.est_ram_kb() >= 1);
     }
 
@@ -2556,18 +3049,21 @@ mod tests {
             }),
         ));
 
-        // Window overlapping both minutes [3000..3059] and [3060..3119]
+        // Window overlapping both minutes [3000..3060) and [3060..3120)
+        // Minute 3000 (sealed 60s): dn_bps = 400/60 = 6, up_bps = 80/60 = 1
+        // Minute 3060 (live 12s): dn_bps = 800/12 = 66, up_bps = 160/12 = 13
         let merged = mring.query_window(3060, 45).unwrap();
         assert_eq!(merged.samples, 2);
-        assert_eq!(merged.dn_bps, 300);
-        assert_eq!(merged.up_bps, 60);
+        assert_eq!(merged.dn_bps, (6 + 66) / 2);
+        assert_eq!(merged.up_bps, 7); // average of 1 and 13
         assert_eq!(merged.total_clients, 10);
         assert_eq!(merged.total_apps, 6);
         assert_eq!(merged.total_flows, 30);
         let mac = merged.clients.iter().find(|c| c.ip == "192.168.1.10").unwrap();
         // Bytes summed across distinct minute frames
         assert_eq!(mac.bytes, 3500);
-        assert_eq!(mac.total_bps, 300);
+        assert_eq!(mac.total_bps, (6 + 66) / 2);
+        assert_eq!(mac.dn_bps + mac.up_bps, mac.total_bps);
         let yt_flow = merged
             .flows
             .iter()
@@ -2760,7 +3256,8 @@ mod tests {
         );
         assert_eq!(r1m["source"], "minute_ring_1m");
         assert_eq!(r1m["frame_ts"], 2400);
-        assert_eq!(r1m["dn_bps"], 222);
+        // Sealed 1m average of a single 2s tick (222 B/s * 2s / 60s = 7 B/s)
+        assert_eq!(r1m["dn_bps"], (222 * 2) / 60);
         assert_eq!(r1m["cap_clients"], MINUTE_TOP_CLIENTS);
         assert_eq!(r1m["cap_apps"], MINUTE_TOP_APPS);
         assert_eq!(r1m["cap_flows"], 20);
@@ -2944,7 +3441,8 @@ mod tests {
         assert_eq!(cold["source"], "archive_1m");
         assert_eq!(cold["approximate"], false);
         assert_eq!(cold["frame_ts"], base_ts + 3 * 60);
-        assert_eq!(cold["dn_bps"], 130);
+        // Sealed 1m average of a single 2s tick (130 B/s * 2s / 60s = 4 B/s)
+        assert_eq!(cold["dn_bps"], (130 * 2) / 60);
         assert_eq!(cold["latency"]["wan_ms"], 8.5);
         assert_eq!(cold["retention"]["archive_days"], 30);
         assert!(cold["retention"]["archive_oldest_ts"].is_u64());
@@ -3195,5 +3693,663 @@ mod tests {
         assert_eq!(res["flows"].as_array().unwrap().len(), 250);
         assert_eq!(res["total_flows"], 600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_half_open_window_ts_1230_w_30_matches_only_minute_1200() {
+        let dir = test_dir("half-open-1230");
+        let arch_dir = archive_dir_for(&dir);
+        let mut mring = MinuteSliceRing::new(60, 20);
+        for (ts, bps) in [(1142u64, 900u64), (1202, 1800), (1262, 3600), (1322, 7200)] {
+            mring.record_tick(
+                &TickSnapshot {
+                    ts,
+                    dn_bps: bps,
+                    up_bps: 0,
+                    clients: vec![client("192.168.1.10", bps)],
+                    ..TickSnapshot::default()
+                },
+                None,
+            );
+        }
+
+        // [1230 - 30, 1230 + 30) = [1200, 1260) must match ONLY minute 1200, not 1140 or 1260.
+        let frames = mring.query_window_frames(1230, 30);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].ts, 1200);
+        let single = mring.query_window(1230, 30).unwrap();
+        assert_eq!(single.ts, 1200);
+        assert_eq!(single.dn_bps, (1800 * 2) / 60);
+
+        // Same half-open guarantee for cold gzip archives (TsProbe fast-filter + overlap).
+        let arch_frames = mring.peek_archivable(0);
+        flush_archive_frames(&arch_dir, &arch_frames, 0).unwrap();
+        let cold_frames = query_archive_frames(&arch_dir, 1230, 30);
+        assert_eq!(cold_frames.len(), 1);
+        assert_eq!(cold_frames[0].ts, 1200);
+        let cold_single = query_archive_window(&arch_dir, 1230, 30, 20).unwrap();
+        assert_eq!(cold_single.ts, 1200);
+        assert_eq!(cold_single.dn_bps, (1800 * 2) / 60);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_idle_tick_sealed_1m_bps_no_30x_inflation_and_overflow_dedup() {
+        let mut mring = MinuteSliceRing::new(60, 20);
+        // Single active 2s tick of 3000 B/s dn + 600 B/s up inside minute 1800, followed by 58s idle.
+        let mut c = client("192.168.1.50", 3600);
+        c.dn_bps = 3000;
+        c.up_bps = 600;
+        c.bytes = 7200;
+        mring.record_tick(
+            &TickSnapshot {
+                ts: 1804,
+                dn_bps: 3000,
+                up_bps: 600,
+                clients: vec![c],
+                apps: vec![SliceApp {
+                    app: "YouTube".to_string(),
+                    class: "video".to_string(),
+                    total_bps: 3600,
+                }],
+                flows: vec![flow("192.168.1.50", "youtube.com", 3600, 7200)],
+                total_clients: 1,
+                total_apps: 1,
+                total_flows: 1,
+            },
+            None,
+        );
+        // Rollover into minute 1860 seals minute 1800 over 60s.
+        assert!(mring.record_tick(
+            &TickSnapshot {
+                ts: 1862,
+                dn_bps: 100,
+                up_bps: 0,
+                clients: vec![client("192.168.1.51", 100)],
+                ..TickSnapshot::default()
+            },
+            None,
+        ));
+        let sealed = mring.query_window(1830, 30).unwrap();
+        assert_eq!(sealed.ts, 1800);
+        // True 1m average: (3000 * 2) / 60 = 100 B/s dn, (600 * 2) / 60 = 20 B/s up (NOT 3000 / 600!).
+        assert_eq!(sealed.dn_bps, 100);
+        assert_eq!(sealed.up_bps, 20);
+        assert_eq!(sealed.clients[0].dn_bps, 100);
+        assert_eq!(sealed.clients[0].up_bps, 20);
+        assert_eq!(
+            sealed.clients[0].dn_bps + sealed.clients[0].up_bps,
+            sealed.clients[0].total_bps
+        );
+
+        // Overflow dedup: 30 ticks repeating the exact same overflow client key must count as 1, not 30.
+        let mut acc = MinuteAccumulator::new(2400);
+        let base_clients: Vec<SliceClient> = (0..ACC_MAX_UNIQUE_CLIENTS)
+            .map(|i| client(&format!("10.0.{}.{}", i / 256, i % 256), 10))
+            .collect();
+        acc.feed(
+            &TickSnapshot {
+                ts: 2400,
+                dn_bps: 10,
+                clients: base_clients,
+                ..TickSnapshot::default()
+            },
+            None,
+            20,
+        );
+        for t in 1..=30u64 {
+            acc.feed(
+                &TickSnapshot {
+                    ts: 2400 + (t * 2).min(58),
+                    dn_bps: 10,
+                    clients: vec![client("10.99.99.99", 10)],
+                    ..TickSnapshot::default()
+                },
+                None,
+                20,
+            );
+        }
+        let fin = acc.finalize(20, true);
+        assert_eq!(fin.total_clients, ACC_MAX_UNIQUE_CLIENTS + 1);
+    }
+
+    #[test]
+    fn test_history_window_2w_divisor_and_small_flow_sum() {
+        let dir = test_dir("hist-2w");
+        let dns_log = PersistentRingLog::open(
+            dir.join("dns-tmp.jsonl"),
+            dir.join("dns-flash.jsonl"),
+            2000,
+        );
+        let mut flow_log = PersistentRingLog::open(
+            dir.join("flow-tmp.jsonl"),
+            dir.join("flow-flash.jsonl"),
+            2000,
+        );
+        // 120 small flows of 30 bytes dn + 30 bytes up each inside [1970, 2030] (window_sec=30 -> width 60s).
+        // Per-flow division (30 / 60 = 0) would have summed to 0; pre-division sum gives 3600 / 60 = 60 B/s!
+        for i in 0..120u64 {
+            flow_log.push(FlowLogEntry {
+                ts: 1970 + (i % 60),
+                start_ts: 1970,
+                client_ip: "192.168.1.10".to_string(),
+                client_name: "Mac".to_string(),
+                domain: format!("small-{i}.example"),
+                dst_ip: "203.0.113.9".to_string(),
+                dst_port: 443,
+                proto: "tcp".to_string(),
+                app: "Web".to_string(),
+                outbound: "direct".to_string(),
+                node: String::new(),
+                mode: "direct".to_string(),
+                up: 30,
+                dn: 30,
+                bytes: 60,
+            });
+        }
+        let ring = VecDeque::new();
+        let res = query_snapshot_slice(&ring, &flow_log, &dns_log, 2000, 30);
+        assert_eq!(res["source"], "history_window");
+        assert_eq!(res["dn_bps"], 60);
+        assert_eq!(res["up_bps"], 60);
+        assert_eq!(res["clients"][0]["dn_bps"], 60);
+        assert_eq!(res["clients"][0]["up_bps"], 60);
+        assert_eq!(res["clients"][0]["total_bps"], 120);
+        assert_eq!(res["apps"][0]["total_bps"], 120);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hot_and_cold_boundary_union_and_merge_flows_max() {
+        let dir = test_dir("hot-cold-union");
+        let arch_dir = archive_dir_for(&dir);
+        let dns_log = PersistentRingLog::open(
+            dir.join("dns-tmp.jsonl"),
+            dir.join("dns-flash.jsonl"),
+            2000,
+        );
+        let flow_log = PersistentRingLog::open(
+            dir.join("flow-tmp.jsonl"),
+            dir.join("flow-flash.jsonl"),
+            2000,
+        );
+        let ring = VecDeque::new();
+        let base_ts: u64 = 1_767_000_000;
+
+        let mk_min = |ts: u64, ip: &str, dn_bps: u64, app_flows: u32| {
+            let mut c = client(ip, dn_bps);
+            c.bytes = dn_bps * 60;
+            let mut a = app_entry("YouTube", dn_bps, dn_bps * 60, false);
+            a.flows = app_flows;
+            c.apps = vec![a];
+            MinuteSnapshot {
+                ts,
+                samples: 30,
+                dn_bps,
+                up_bps: 0,
+                clients: vec![c],
+                apps: vec![SliceApp {
+                    app: "YouTube".to_string(),
+                    class: "video".to_string(),
+                    total_bps: dn_bps,
+                }],
+                flows: vec![flow(ip, "yt.example", dn_bps, dn_bps * 60)],
+                total_clients: 1,
+                total_apps: 1,
+                total_flows: 1,
+                latency: None,
+            }
+        };
+
+        // Direct unit check: hot overrides cold on duplicate ts, and flows uses max() not sum().
+        let cold_dup = vec![
+            mk_min(base_ts, "192.168.1.10", 100, 3),
+            mk_min(base_ts + 60, "192.168.1.10", 999, 9),
+        ];
+        let hot_dup = vec![mk_min(base_ts + 60, "192.168.1.10", 300, 5)];
+        let union = merge_hot_and_cold_frames(hot_dup, cold_dup, 50).unwrap();
+        assert_eq!(union.dn_bps, 200); // (100 cold + 300 hot override) / 2
+        assert_eq!(union.clients[0].apps[0].flows, 5); // max(3, 5), NOT 3 + 5 = 8!
+
+        // End-to-end straddle across minute_oldest_ts in query_snapshot_slice_with_minute:
+        // Archive minute base_ts (cold) while hot ring holds base_ts + 60 (minute_oldest_ts = base_ts + 60).
+        let cold_only = mk_min(base_ts, "192.168.1.10", 100, 3);
+        flush_archive_frames(&arch_dir, &[cold_only], 0).unwrap();
+
+        let mut mring = MinuteSliceRing::new(60, 50);
+        // Feed 30 ticks of 300 B/s into minute base_ts + 60, then roll over with base_ts + 120.
+        for i in 0..30u64 {
+            let mut c = client("192.168.1.20", 300);
+            c.bytes = 600;
+            mring.record_tick(
+                &TickSnapshot {
+                    ts: base_ts + 60 + i * 2,
+                    dn_bps: 300,
+                    up_bps: 0,
+                    clients: vec![c],
+                    apps: vec![SliceApp {
+                        app: "Netflix".to_string(),
+                        class: "video".to_string(),
+                        total_bps: 300,
+                    }],
+                    flows: vec![flow("192.168.1.20", "nf.example", 300, 600)],
+                    total_clients: 1,
+                    total_apps: 1,
+                    total_flows: 1,
+                },
+                None,
+            );
+        }
+        mring.record_tick(
+            &TickSnapshot {
+                ts: base_ts + 122,
+                dn_bps: 600,
+                up_bps: 0,
+                clients: vec![client("192.168.1.30", 600)],
+                ..TickSnapshot::default()
+            },
+            None,
+        );
+        assert_eq!(mring.oldest_ts(), Some(base_ts + 60));
+
+        // Query centered at base_ts + 60 with window_sec = 45 -> [base_ts + 15, base_ts + 105)
+        // straddles cold minute base_ts AND hot minute base_ts + 60!
+        let straddle = query_snapshot_slice_with_minute(
+            &ring,
+            Some(&mring),
+            Some(&arch_dir),
+            30,
+            &flow_log,
+            &dns_log,
+            base_ts + 60,
+            45,
+            None,
+        );
+        assert_eq!(straddle["source"], "minute_ring_1m");
+        assert_eq!(straddle["dn_bps"], 200); // (100 cold + 300 hot) / 2
+        let ips: Vec<&str> = straddle["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["ip"].as_str())
+            .collect();
+        assert!(ips.contains(&"192.168.1.10"), "cold archive client missing");
+        assert!(ips.contains(&"192.168.1.20"), "hot ring client missing");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_query_snapshot_slice_phased_holds_zero_locks_across_archive_io() {
+        let dir = test_dir("phased-lockfree");
+        let arch_dir = archive_dir_for(&dir);
+        let base_ts: u64 = 1_767_000_000;
+
+        let mut dns_inner = PersistentRingLog::open(
+            dir.join("dns-tmp.jsonl"),
+            dir.join("dns-flash.jsonl"),
+            2000,
+        );
+        dns_inner.push(DnsLogEntry {
+            ts: base_ts + 30,
+            client_ip: "192.168.1.10".to_string(),
+            client_name: "Mac".to_string(),
+            domain: "cold.example".to_string(),
+            qtype: "A".to_string(),
+            status: "allowed".to_string(),
+            rcode: 0,
+            answers: Vec::new(),
+            source: "ebpf".to_string(),
+        });
+        dns_inner.push(DnsLogEntry {
+            ts: base_ts + 180,
+            client_ip: "192.168.1.30".to_string(),
+            client_name: "TV".to_string(),
+            domain: "live.example".to_string(),
+            qtype: "A".to_string(),
+            status: "allowed".to_string(),
+            rcode: 0,
+            answers: Vec::new(),
+            source: "ebpf".to_string(),
+        });
+
+        let mut flow_inner = PersistentRingLog::open(
+            dir.join("flow-tmp.jsonl"),
+            dir.join("flow-flash.jsonl"),
+            2000,
+        );
+        flow_inner.push(FlowLogEntry {
+            ts: base_ts - 600,
+            start_ts: base_ts - 602,
+            client_ip: "192.168.1.40".to_string(),
+            client_name: "Old".to_string(),
+            domain: "hist.example".to_string(),
+            dst_ip: "203.0.113.5".to_string(),
+            dst_port: 443,
+            proto: "tcp".to_string(),
+            app: "Web".to_string(),
+            outbound: "direct".to_string(),
+            node: String::new(),
+            mode: "direct".to_string(),
+            up: 120,
+            dn: 480,
+            bytes: 600,
+        });
+
+        // Cold gzip archive frame at base_ts.
+        let mut c_cold = client("192.168.1.10", 100);
+        c_cold.bytes = 6000;
+        let cold_frame = MinuteSnapshot {
+            ts: base_ts,
+            samples: 30,
+            dn_bps: 100,
+            up_bps: 0,
+            clients: vec![c_cold],
+            apps: vec![SliceApp {
+                app: "YouTube".to_string(),
+                class: "video".to_string(),
+                total_bps: 100,
+            }],
+            flows: vec![flow("192.168.1.10", "yt.example", 100, 6000)],
+            total_clients: 1,
+            total_apps: 1,
+            total_flows: 1,
+            latency: Some(SliceLatency {
+                wan_ms: Some(11.0),
+                ..SliceLatency::default()
+            }),
+        };
+        flush_archive_frames(&arch_dir, &[cold_frame], 0).unwrap();
+
+        // Hot 1m ring holds base_ts + 60 (sealed) and base_ts + 120 (live).
+        let mut mring_inner = MinuteSliceRing::new(60, 50);
+        for i in 0..30u64 {
+            let mut c_hot = client("192.168.1.20", 300);
+            c_hot.bytes = 600;
+            mring_inner.record_tick(
+                &TickSnapshot {
+                    ts: base_ts + 60 + i * 2,
+                    dn_bps: 300,
+                    up_bps: 0,
+                    clients: vec![c_hot],
+                    apps: vec![SliceApp {
+                        app: "Netflix".to_string(),
+                        class: "video".to_string(),
+                        total_bps: 300,
+                    }],
+                    flows: vec![flow("192.168.1.20", "nf.example", 300, 600)],
+                    total_clients: 1,
+                    total_apps: 1,
+                    total_flows: 1,
+                },
+                Some(SliceLatency {
+                    wan_ms: Some(15.0),
+                    ..SliceLatency::default()
+                }),
+            );
+        }
+        mring_inner.record_tick(
+            &TickSnapshot {
+                ts: base_ts + 180,
+                dn_bps: 600,
+                up_bps: 0,
+                clients: vec![client("192.168.1.30", 600)],
+                ..TickSnapshot::default()
+            },
+            Some(SliceLatency {
+                wan_ms: Some(9.0),
+                ..SliceLatency::default()
+            }),
+        );
+
+        // 2s RAM ring holds base_ts + 180.
+        let mut ring_inner = VecDeque::new();
+        record_tick_snapshot(
+            &mut ring_inner,
+            TickSnapshot {
+                ts: base_ts + 180,
+                dn_bps: 600,
+                up_bps: 60,
+                clients: vec![client("192.168.1.30", 660)],
+                ..TickSnapshot::default()
+            },
+        );
+
+        let snapshot_ring = Mutex::new(ring_inner);
+        let minute_ring = Mutex::new(mring_inner);
+        let flow_log = Mutex::new(flow_inner);
+        let dns_log = Mutex::new(dns_inner);
+
+        let assert_all_unlocked = |stage: &str| {
+            assert!(
+                snapshot_ring.try_lock().is_ok(),
+                "snapshot_ring must be unlocked during {stage}"
+            );
+            assert!(
+                minute_ring.try_lock().is_ok(),
+                "minute_slice_ring must be unlocked during {stage}"
+            );
+            assert!(
+                flow_log.try_lock().is_ok(),
+                "flow_log must be unlocked during {stage}"
+            );
+            assert!(
+                dns_log.try_lock().is_ok(),
+                "dns_log must be unlocked during {stage}"
+            );
+        };
+
+        let cases = [
+            // (query_ts, window_sec, expected_source, expect_archive_read)
+            (base_ts + 180, 30, "snapshot_2s", false),
+            (base_ts + 90, 15, "minute_ring_1m", false),
+            (base_ts + 60, 45, "minute_ring_1m", true),
+            (base_ts + 30, 20, "archive_1m", true),
+            (base_ts - 600, 30, "history_window", true),
+        ];
+
+        for (query_ts, window_sec, expected_source, expect_read) in cases {
+            let mut stat_called = false;
+            let mut read_called = false;
+            let fallback_lat = Some(SliceLatency {
+                wan_ms: Some(22.5),
+                ..SliceLatency::default()
+            });
+            let phased = query_snapshot_slice_phased_with_io(
+                &snapshot_ring,
+                &minute_ring,
+                Some(arch_dir.as_path()),
+                30,
+                &flow_log,
+                &dns_log,
+                query_ts,
+                window_sec,
+                fallback_lat.clone(),
+                |dir| {
+                    stat_called = true;
+                    assert_all_unlocked("archive_stats");
+                    archive_stats(dir).2
+                },
+                |dir, qts, w| {
+                    read_called = true;
+                    assert_all_unlocked("query_archive_frames");
+                    query_archive_frames(dir, qts, w)
+                },
+            );
+            assert!(stat_called, "archive_stats should run for {expected_source}");
+            assert_eq!(
+                read_called, expect_read,
+                "unexpected archive read state for {expected_source} (ts={query_ts}, w={window_sec})"
+            );
+            assert_eq!(phased["source"], expected_source);
+
+            let legacy = query_snapshot_slice_with_minute(
+                &snapshot_ring.lock().unwrap(),
+                Some(&minute_ring.lock().unwrap()),
+                Some(arch_dir.as_path()),
+                30,
+                &flow_log.lock().unwrap(),
+                &dns_log.lock().unwrap(),
+                query_ts,
+                window_sec,
+                fallback_lat,
+            );
+            assert_eq!(
+                phased, legacy,
+                "phased output must match legacy output byte-for-byte for {expected_source}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_snapshotslice_cold_archive_and_hot_cold_boundary() {
+        use crate::rpc::{ZoraConfig, ZoraDispatcher};
+        use serde_json::json;
+        use std::sync::Arc;
+        use tokio::sync::watch;
+        use zora_ebpf::{EbpfConfig, EbpfRuntime};
+        use zora_geoip::{GeoIpConfig, GeoIpManager};
+
+        let dir = test_dir("rpc-cold-boundary");
+        let state = dir.join("state");
+        let tmp = dir.join("tmp");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        let geoip = Arc::new(GeoIpManager::new(GeoIpConfig {
+            cfg_file: state.join("geoip.json"),
+            managed_dir: state.join("ipdb"),
+            dl_status_file: tmp.join("zora-geoip-dl.json"),
+            v4_candidates: Vec::new(),
+            v6_candidates: Vec::new(),
+            overlay_path: state.clone(),
+        }));
+        let (_tx, rx) = watch::channel(false);
+        let ebpf = Arc::new(
+            EbpfRuntime::start(
+                EbpfConfig {
+                    enabled: false,
+                    ..EbpfConfig::default()
+                },
+                rx,
+            )
+            .await,
+        );
+        let cfg = ZoraConfig {
+            state_dir: state.clone(),
+            tmp_dir: tmp.clone(),
+            wal_dir: tmp.join(".wal"),
+            wal_flush_secs: 120,
+            leases_path: tmp.join("dhcp.leases"),
+            dhcp_uci_path: tmp.join("uci").join("dhcp"),
+            arp_path: tmp.join("arp"),
+            conntrack_path: tmp.join("nf_conntrack"),
+            wg_conf_path: state.join("wg0.conf"),
+            wg_sb_conf_path: state.join("wg-config.json"),
+            wg_sock_path: tmp.join("wg0.sock"),
+            rule_file: tmp.join("90-zora-block.nft"),
+            watch_pid_file: tmp.join("zora-watch.pid"),
+            daemon_timers_file: tmp.join("zora-daemon.timers"),
+            dispatcher_uc_path: tmp.join("dispatcher.uc"),
+            uci_dir: tmp.join("uci"),
+            run_nft_selfcheck: false,
+            read_only: false,
+        };
+        let disp = ZoraDispatcher::new(cfg, geoip, ebpf);
+        let pol = disp.rpc_storagepolicyset(&json!({ "payload": { "timeslice_archive_days": 30 } }));
+        assert_eq!(pol["success"], true);
+
+        let base_ts: u64 = 1_767_000_000;
+        let arch_dir = archive_dir_for(&state);
+        let mut c_cold = client("192.168.1.10", 100);
+        c_cold.bytes = 6000;
+        let cold_frame = MinuteSnapshot {
+            ts: base_ts,
+            samples: 30,
+            dn_bps: 100,
+            up_bps: 0,
+            clients: vec![c_cold],
+            apps: vec![SliceApp {
+                app: "YouTube".to_string(),
+                class: "video".to_string(),
+                total_bps: 100,
+            }],
+            flows: vec![flow("192.168.1.10", "yt.example", 100, 6000)],
+            total_clients: 1,
+            total_apps: 1,
+            total_flows: 1,
+            latency: Some(SliceLatency {
+                wan_ms: Some(12.0),
+                ..SliceLatency::default()
+            }),
+        };
+        flush_archive_frames(&arch_dir, &[cold_frame], 0).unwrap();
+
+        {
+            let mut mring = disp.minute_slice_ring.lock().unwrap();
+            for i in 0..30u64 {
+                let mut c_hot = client("192.168.1.20", 300);
+                c_hot.bytes = 600;
+                mring.record_tick(
+                    &TickSnapshot {
+                        ts: base_ts + 60 + i * 2,
+                        dn_bps: 300,
+                        up_bps: 0,
+                        clients: vec![c_hot],
+                        apps: vec![SliceApp {
+                            app: "Netflix".to_string(),
+                            class: "video".to_string(),
+                            total_bps: 300,
+                        }],
+                        flows: vec![flow("192.168.1.20", "nf.example", 300, 600)],
+                        total_clients: 1,
+                        total_apps: 1,
+                        total_flows: 1,
+                    },
+                    None,
+                );
+            }
+            mring.record_tick(
+                &TickSnapshot {
+                    ts: base_ts + 122,
+                    dn_bps: 600,
+                    up_bps: 0,
+                    clients: vec![client("192.168.1.30", 600)],
+                    ..TickSnapshot::default()
+                },
+                None,
+            );
+        }
+
+        // Cold-only gzip archive query via rpc_snapshotslice.
+        let cold = disp
+            .rpc_snapshotslice(&json!({ "ts": base_ts + 30, "window_sec": 20 }))
+            .await;
+        assert_eq!(cold["success"], true);
+        assert_eq!(cold["source"], "archive_1m");
+        assert_eq!(cold["frame_ts"], base_ts);
+        assert_eq!(cold["dn_bps"], 100);
+        assert_eq!(cold["clients"][0]["ip"], "192.168.1.10");
+        assert_eq!(cold["retention"]["archive_days"], 30);
+        assert!(cold["retention"]["archive_oldest_ts"].is_u64());
+
+        // Hot + cold boundary straddle via rpc_snapshotslice.
+        let straddle = disp
+            .rpc_snapshotslice(&json!({ "ts": base_ts + 60, "window_sec": 45 }))
+            .await;
+        assert_eq!(straddle["success"], true);
+        assert_eq!(straddle["source"], "minute_ring_1m");
+        assert_eq!(straddle["dn_bps"], 200);
+        let ips: Vec<&str> = straddle["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["ip"].as_str())
+            .collect();
+        assert!(ips.contains(&"192.168.1.10"), "cold archive client missing");
+        assert!(ips.contains(&"192.168.1.20"), "hot ring client missing");
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
