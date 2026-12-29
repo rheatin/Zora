@@ -25,7 +25,7 @@ use crate::honk::{HonkNodeHealth, ProxyEngineInfo, DEFAULT_HONK_ADDR};
 use crate::params::{param_bool, param_i64, param_str, param_usize};
 use crate::rpc::{is_non_proxy_ob, is_yyyy_mm_dd, top_hosts_json, val_u64, ZoraDispatcher};
 use crate::state::{
-    de_map_or_empty, de_opt_bool, de_opt_f64, de_opt_map, de_opt_u64_lenient,
+    de_map_or_empty, de_opt_bool, de_opt_f64, de_opt_map,
     de_string_or_default, de_u64_lenient, de_u64_map_or_empty, de_vec_or_empty, format_local_day,
     format_local_hour, local_day_start_ts, now_unix_secs, parse_day_ts, read_json_typed,
     read_storage_policy, MaybeObj, MAX_READ_BYTES,
@@ -67,14 +67,12 @@ impl ZoraDispatcher {
             }
         };
 
-        let live: TrafficLiveRingOnlySlim =
-            read_json_typed(&self.tmp_path("zora-traffic-live.json")).unwrap_or_default();
+        let live = self.current_live_traffic();
         let mut ring_min_ts: Option<i64> = None;
-        for item in &live.ring {
-            if let Some(p) = item.0.as_ref() {
-                if let Some(t) = p.ts.filter(|&t| t > 0) {
-                    ring_min_ts = Some(ring_min_ts.map_or(t, |prev| prev.min(t)));
-                }
+        for p in &live.ring {
+            if p.ts > 0 {
+                let t = p.ts as i64;
+                ring_min_ts = Some(ring_min_ts.map_or(t, |prev| prev.min(t)));
             }
         }
 
@@ -165,11 +163,19 @@ impl ZoraDispatcher {
         match res {
             "1s" => {
                 let mut raw_1s: Vec<(TrafficSeriesPt, f64)> = Vec::new();
-                for item in &live.ring {
-                    let Some(p) = item.0.as_ref() else { continue };
-                    let Some(t) = p.ts else { continue };
+                for p in &live.ring {
+                    if p.ts == 0 {
+                        continue;
+                    }
+                    let t = p.ts as i64;
                     if t >= s_ts && t <= e_ts {
-                        let pdt = p.dt.filter(|v| v.is_finite() && *v >= 1.0).unwrap_or(1.0);
+                        let pdt = p
+                            .dt_ms
+                            .filter(|&ms| ms > 0)
+                            .map(|ms| ms as f64 / 1000.0)
+                            .or_else(|| p.dt.as_ref().and_then(|n| n.as_f64()))
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(1.0);
                         let dd = p
                             .bdd
                             .unwrap_or_else(|| ((p.dd as f64) * pdt).round() as u64);
@@ -550,8 +556,10 @@ impl ZoraDispatcher {
             })
             .unwrap_or_default();
 
-        let has_live =
-            check_live_has_device(&self.tmp_path("zora-traffic-live.json"), &norm_ip);
+        let live = self.current_live_traffic();
+        let has_live = live.ts > 0
+            || live.bps.contains_key(&norm_ip)
+            || live.conns.contains_key(&norm_ip);
 
         let mut dkeys: Vec<String> = hist
             .days
@@ -1773,36 +1781,6 @@ impl ZoraDispatcher {
 // =============================================================================
 
 #[derive(Debug, Default, Deserialize)]
-struct TrafficLiveRingOnlySlim {
-    #[serde(default, deserialize_with = "de_vec_or_empty")]
-    ring: Vec<MaybeObj<TrafficRingPtSlim>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct TrafficRingPtSlim {
-    #[serde(default, deserialize_with = "de_opt_i64_lenient")]
-    ts: Option<i64>,
-    #[serde(default, deserialize_with = "de_opt_f64")]
-    dt: Option<f64>,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    dd: u64,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    du: u64,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    pd: u64,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    pu: u64,
-    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
-    bdd: Option<u64>,
-    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
-    bdu: Option<u64>,
-    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
-    bpd: Option<u64>,
-    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
-    bpu: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
 struct TrafficHistTotalsSlim {
     #[serde(default, deserialize_with = "de_opt_map")]
     hours: Option<HashMap<String, MaybeObj<TrafficTotalsBucketSlim>>>,
@@ -2631,124 +2609,6 @@ fn read_traffic_hist_for_ip(path: &Path, target_ip: &str) -> Option<DeviceTraffi
     let reader = BufReader::with_capacity(TELEMETRY_STREAM_BUF, file);
     let mut de = serde_json::Deserializer::from_reader(reader);
     TrafficHistForIpSeed { target_ip }.deserialize(&mut de).ok()
-}
-
-struct MapHasKeySeed<'a> {
-    target_key: &'a str,
-}
-
-impl<'de> DeserializeSeed<'de> for MapHasKeySeed<'_> {
-    type Value = bool;
-
-    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
-        de.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for MapHasKeySeed<'_> {
-    type Value = bool;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a map keyed by IP")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut found = false;
-        while let Some(k) = map.next_key::<String>()? {
-            if k == self.target_key {
-                found = true;
-            }
-            let _ = map.next_value::<IgnoredAny>()?;
-        }
-        Ok(found)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(false)
-    }
-
-    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(false)
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(false)
-    }
-}
-
-struct LiveHasDeviceSeed<'a> {
-    target_ip: &'a str,
-}
-
-impl<'de> DeserializeSeed<'de> for LiveHasDeviceSeed<'_> {
-    type Value = bool;
-
-    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
-        de.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for LiveHasDeviceSeed<'_> {
-    type Value = bool;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a live traffic JSON object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut has_live = false;
-        while let Some(k) = map.next_key::<String>()? {
-            match k.as_str() {
-                "ts" => {
-                    if map.next_value::<LenientU64>()?.0 > 0 {
-                        has_live = true;
-                    }
-                }
-                "bps" | "conns" => {
-                    if map.next_value_seed(MapHasKeySeed {
-                        target_key: self.target_ip,
-                    })? {
-                        has_live = true;
-                    }
-                }
-                _ => {
-                    let _ = map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-        Ok(has_live)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(false)
-    }
-
-    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(false)
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(false)
-    }
-}
-
-fn check_live_has_device(path: &Path, target_ip: &str) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() > MAX_READ_BYTES {
-        return false;
-    }
-    let reader = BufReader::with_capacity(TELEMETRY_STREAM_BUF, file);
-    let mut de = serde_json::Deserializer::from_reader(reader);
-    LiveHasDeviceSeed { target_ip }
-        .deserialize(&mut de)
-        .unwrap_or(false)
 }
 
 // =============================================================================

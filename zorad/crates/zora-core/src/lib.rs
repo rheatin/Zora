@@ -285,6 +285,7 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
                 s("end_at"),
                 s("start_ts"),
                 s("end_ts"),
+                s("want_1s"),
             ],
         ),
         MethodSpec::new("liveflows", vec![s("limit"), s("mode"), s("ip")]),

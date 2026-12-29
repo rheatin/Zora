@@ -1866,9 +1866,8 @@ check('P6.10c DNS/Flows log links sit at end of single .bento-body scroller (no 
 	assert.ok(!/#zora-dr-panel\s*\{[^}]*overflow(?:-y)?:\s*(auto|scroll)/.test(css), '#zora-dr-panel must not define internal scrolling');
 });
 
-check('P6.11a Polling cadence tiers/defaults and legacy coercion are in lockstep', () => {
+check('P6.11a Polling cadence tiers/defaults and capability-gated 1s sampling are in lockstep', () => {
 	const cases = [
-		{ key: 'zora_poll_sec', get: zrpc.getPollIntervalSec, set: zrpc.setPollIntervalSec, tiers: [2, 5, 10], def: 2, legacy: 1 },
 		{ key: 'zora_slow_poll_sec', get: zrpc.getSlowPollIntervalSec, set: zrpc.setSlowPollIntervalSec, tiers: [5, 15, 30], def: 15, legacy: 10 },
 		{ key: 'zora_dns_poll_sec', get: zrpc.getDnsPollSec, set: zrpc.setDnsPollSec, tiers: [0, 1, 3, 10], def: 3, legacy: 5 },
 		{ key: 'zora_history_poll_sec', get: zrpc.getHistoryPollSec, set: zrpc.setHistoryPollSec, tiers: [5, 15, 30], def: 15, legacy: 60 },
@@ -1891,7 +1890,43 @@ check('P6.11a Polling cadence tiers/defaults and legacy coercion are in lockstep
 		assert.equal(sandbox.storageMap.get(c.key), String(c.def), `${c.key} legacy value must be rewritten to ${c.def}`);
 		sandbox.storageMap.delete(c.key);
 	}
+
+	// Real-time poll cadence: [1,2,5,10] with default 2s; 1s is only truthful on v4 zorad.
+	const pollKey = 'zora_poll_sec';
+	sandbox.storageMap.delete(pollKey);
+	zrpc.setLive1sSupport(false);
+	assert.equal(zrpc.supports1sSampling(), false, '1s support must default off until capabilities confirm it');
+	assert.equal(zrpc.getPollIntervalSec(), 2, 'poll_sec default must be 2s');
+	assert.equal(zrpc.setPollIntervalSec(1, true), 2, 'v3/unsupported backend must degrade 1s to 2s');
+	assert.equal(sandbox.storageMap.get(pollKey), '2', 'unsupported 1s must persist 2s');
+	zrpc.setLive1sSupport(true);
+	assert.equal(zrpc.supports1sSampling(), true, 'v4 capability must enable 1s sampling');
+	for (const t of [1, 2, 5, 10]) {
+		sandbox.storageMap.delete(pollKey);
+		assert.equal(zrpc.setPollIntervalSec(t, true), t, `poll_sec setter must accept ${t} when 1s is supported`);
+		assert.equal(sandbox.storageMap.get(pollKey), String(t), `poll_sec setter must persist ${t}`);
+		assert.equal(zrpc.getPollIntervalSec(), t, `poll_sec getter must read ${t}`);
+	}
+	assert.equal(zrpc.setPollIntervalSec(999, true), 2, 'invalid poll_sec must fall back to 2s');
+	sandbox.storageMap.set(pollKey, '1');
+	zrpc.setLive1sSupport(false);
+	assert.equal(zrpc.getPollIntervalSec(), 2, 'v3 capability confirmation degrades stored 1s to 2s');
+	assert.equal(sandbox.storageMap.get(pollKey), '2', 'v3 confirmation rewrites stored 1s to 2s');
+	zrpc.setLive1sSupport(true);
+	sandbox.storageMap.set(pollKey, '1');
+	assert.equal(zrpc.getPollIntervalSec(), 1, 'stored 1s is effective when v4 capability is confirmed');
+	sandbox.storageMap.delete(pollKey);
+
 	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
+	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
+	assert.ok(rpcSrc.includes("'want_1s'") && rpcSrc.includes('setLive1sSupport'), 'rpc.js must expose v4 want_1s demand and capability gate');
+	assert.ok(overviewSrc.includes('supports_1s_sampling') && overviewSrc.includes('wants1sSampling') && overviewSrc.includes('want_1s'), 'overview.js must gate 1s demand on capabilities');
+	assert.ok(settingsSrc.includes('pollTiers') && settingsSrc.includes("studio.poll_hint"), 'settings.js must gate 1s option and show honest hint');
+	assert.ok(menuSrc.includes("['1', '1s']") && menuSrc.includes('applyLive1sSupportUI'), 'menu-zora.js must expose gated 1s option');
+	assert.ok(i18nSrc.includes('1 秒仅在有活跃页面订阅时按需采样，后台空闲自动回落 2 秒；v3 模式固定 2 秒'), 'i18n.js must carry honest zh poll hint');
 	assert.ok(/getSlowPollMs: function\(\) \{ return Math\.max\(5, Number\(this\.slowPollSec\) \|\| 15\) \* 1000; \}/.test(overviewSrc), 'slow poll floor must allow 5s and default to 15s');
 	assert.ok(!/Math\.max\(10, Number\(this\.slowPollSec\)/.test(overviewSrc), 'old 10s slow poll floor must be removed');
 });
