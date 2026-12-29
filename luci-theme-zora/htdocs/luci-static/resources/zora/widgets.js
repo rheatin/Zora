@@ -932,9 +932,9 @@ function renderDepGuideHtml(depId, caps, opts) {
 			cmd = '/etc/init.d/dnsmasq start';
 		}
 		if (cmd) {
-			if (o.compact && cmd.length > 30) {
+			if (o.compact) {
 				actionHtml = '<div class="zora-dep-act-row">' +
-					'<button type="button" class="btn-ghost is-xs zora-dep-copy" data-dep-copy="' + esc(cmd) + '" title="' + esc(cmd) + '">' + esc(zi18n.t('dep.copy_install')) + '</button>' +
+					'<button type="button" class="btn-ghost is-xs zora-dep-copy" data-dep-copy="' + esc(cmd) + '" title="' + esc(cmd) + '">' + esc(zi18n.t(status === 'stopped' ? 'dep.copy_cmd' : 'dep.copy_install')) + '</button>' +
 				'</div>';
 			} else {
 				actionHtml = '<div class="zora-dep-cmd-row">' +
