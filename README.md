@@ -2,7 +2,7 @@
 
 <img src="luci-theme-zora/htdocs/luci-static/zora/logo.svg" width="68" height="68" alt="Zora Logo" />
 
-<h1>Zora <sub>v4.2.0</sub></h1>
+<h1>Zora <sub>v4.2.1</sub></h1>
 
 <p>
   <strong>解耦式 OpenWrt Liquid Glass 遥测控制台与纯 Rust + CO-RE eBPF 访问控制引擎</strong><br />
@@ -37,7 +37,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-dark.webp" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/dashboard-light.webp" />
-  <img src="docs/assets/dashboard-dark.webp" alt="Zora v4.2.0 Dashboard Preview" width="100%" />
+  <img src="docs/assets/dashboard-dark.webp" alt="Zora v4.2.1 Dashboard Preview" width="100%" />
 </picture>
 
 <p><sub>Apple Ambient Mesh 画布 · 三层 Liquid Glass · 纯 Rust + CO-RE eBPF 遥测 · 截图数据已脱敏<br />Apple Ambient Mesh Canvas · Three-Layer Liquid Glass · Pure-Rust + CO-RE eBPF Telemetry · Sanitized Live Captures</sub></p>
@@ -46,9 +46,9 @@
 
 ---
 
-**中文**：Zora `v4.2.0` 是一套面向 OpenWrt 24.10+ 与 25.12+ 的解耦式路由器控制台与内核守护引擎，由 **`zora-core`（单一静态 `musl` 二进制 `zorad` + 内嵌 CO-RE eBPF TCX，完整保留 v3 Lua 一键回滚）** 与 **`luci-theme-zora`（零构建 Liquid Glass LuCI 主题壳）** 组成。在一块 12 列高密度 Bento 画布上，持续回答家庭与实验室路由器的三个核心问题：**谁在网内、流量去往何处、谁被允许接入**。
+**中文**：Zora `v4.2.1` 是一套面向 OpenWrt 24.10+ 与 25.12+ 的解耦式路由器控制台与内核守护引擎，由 **`zora-core`（单一静态 `musl` 二进制 `zorad` + 内嵌 CO-RE eBPF TCX，完整保留 v3 Lua 一键回滚）** 与 **`luci-theme-zora`（零构建 Liquid Glass LuCI 主题壳）** 组成。在一块 12 列高密度 Bento 画布上，持续回答家庭与实验室路由器的三个核心问题：**谁在网内、流量去往何处、谁被允许接入**。
 
-**English**: Zora `v4.2.0` is a decoupled router console and kernel guardian for OpenWrt 24.10+ and 25.12+, pairing **`zora-core` (single static-pie `musl` daemon `zorad` with embedded CO-RE eBPF TCX + instant 1-command v3 Lua rollback)** with **`luci-theme-zora` (zero-build Liquid Glass LuCI theme shell)**. Across a dense 12-column Bento canvas, it continuously answers three core questions: **who is on the network, where traffic goes, and who is allowed in**.
+**English**: Zora `v4.2.1` is a decoupled router console and kernel guardian for OpenWrt 24.10+ and 25.12+, pairing **`zora-core` (single static-pie `musl` daemon `zorad` with embedded CO-RE eBPF TCX + instant 1-command v3 Lua rollback)** with **`luci-theme-zora` (zero-build Liquid Glass LuCI theme shell)**. Across a dense 12-column Bento canvas, it continuously answers three core questions: **who is on the network, where traffic goes, and who is allowed in**.
 
 ---
 
@@ -155,8 +155,8 @@
       <sub>Fail-closed <code>domains.json</code> never truncates 113k+ rules on corruption; strict <code>trusted_proxies.json</code> exemption prevents self-lockout.</sub>
     </td>
     <td width="50%" valign="top">
-      <strong>⚡ v4.2.0 生产级资源调优</strong><br />
-      <strong>Production-Tuned Efficiency (v4.2.0)</strong><br /><br />
+      <strong>⚡ v4.2.1 生产级资源调优</strong><br />
+      <strong>Production-Tuned Efficiency (v4.2.1)</strong><br /><br />
       • <strong>自适应 RSS 水位线</strong>（<code>MemTotal</code> 的 <code>8%</code> 软水位 / <code>12%</code> 硬水位，实机空闲 <code>0</code> 次触发），告别低内存 OOM。<br />
       <sub>Adaptive RSS watermarks (<code>8% soft / 12% hard</code> of <code>MemTotal</code>, 0 idle hits).</sub><br />
       • <strong>约 95% 闪存写入削减</strong>：1 小时 <code>.jsonl.gz</code> 环状日志检查点 + tmpfs <code>/tmp/zora-login.log</code>。<br />
@@ -376,7 +376,7 @@ flowchart TB
         UI["14 张 Bento 卡片 · 7 个抽屉 · 8 栏设置 · ⌘K<br/>ucode + Vanilla JS AMD + Liquid Glass CSS"]
     end
 
-    subgraph CORE["纯 Rust 守护引擎 · zorad (v4.2.0 Static-PIE musl · 165 RPCs)"]
+    subgraph CORE["纯 Rust 守护引擎 · zorad (v4.2.1 Static-PIE musl · 165 RPCs)"]
         UBUS["原生 ubus 传输层 · zora-ubus<br/>/var/run/ubus/ubus.sock (zora.core)"]
         HTTP["外部面板 API · axum 0.8<br/>127.0.0.1:9530 (155 RPCs · Token · 1Hz WS Delta)"]
         SCHED["Tokio 后台调度与无锁聚合<br/>2s honkpoll · 10s qosrefresh · 15s wanpulse/presence<br/>55s tick · spawn_blocking Time-Slice Archive"]
@@ -430,14 +430,14 @@ flowchart TB
 ---
 
 <a id="benchmark"></a>
-## 📊 实机资源占用与性能基准 / Live Benchmarks on v4.2.0
+## 📊 实机资源占用与性能基准 / Live Benchmarks on v4.2.1
 
 以下数据实测于生产路由器 **`OpenWrt 25.12.7 · Linux 6.12.122 · x86_64 · 2 GB RAM`**，满载 **`113,086` 条封禁域名** 与 **`2,361` 条封禁 IP/CIDR**：
 Measured live on **`OpenWrt 25.12.7 · kernel 6.12.122 · x86_64 · 2 GB RAM`** loaded with **`113,086` blocked domains** and **`2,361` blocked IPs**:
 
-| 指标 · Metric | v4.2.0 实测值 · Measured Result | 说明 · Notes |
+| 指标 · Metric | v4.2.1 实测值 · Measured Result | 说明 · Notes |
 |---|---|---|
-| **`zorad 4.2.0` 二进制体积**<br />Binary Footprint | **`6.2 MB`**（`static-pie musl`）<br />内嵌 `zora_tcx.bpf.o` 仅 **`80 KB`** | 零运行时 `libbpf` / `libelf` / `clang` / Lua 依赖<br /><sub>Zero runtime `libbpf`/`libelf`/`clang`/Lua deps</sub> |
+| **`zorad 4.2.1` 二进制体积**<br />Binary Footprint | **`6.2 MB`**（`static-pie musl`）<br />内嵌 `zora_tcx.bpf.o` 仅 **`80 KB`** | 零运行时 `libbpf` / `libelf` / `clang` / Lua 依赖<br /><sub>Zero runtime `libbpf`/`libelf`/`clang`/Lua deps</sub> |
 | **常驻内存 & 水位线**<br />Memory &amp; Watermark | **`VmRSS ~55.3 MiB`** · **`VmHWM ~70.7 MiB`**<br />自适应水位线 **`158 / 238 MiB`** · `wm_evlog_hits = 0/day` | 满载 113k 域名规则仍保持空闲 `0` 次水位线告警<br /><sub>Zero idle watermark hits even with 113k+ domain rules</sub> |
 | **`modules_snapshot`（9 模块）**<br />Dashboard Batch Snapshot | **`7 ms`**（10 次实测均值 / 10-run avg） | 单次聚合返回仪表盘 9 大高频模块数据<br /><sub>Batched 9-module dashboard snapshot</sub> |
 | **`appstats`（应用排行）**<br />Passive AppID Ranking | **`11 ms`**（10 次实测均值 / 10-run avg） | 响应体 `87 KB` pretty / `63 KB` compact<br /><sub>Payload `87 KB` pretty / `63 KB` compact</sub> |
