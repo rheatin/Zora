@@ -2789,7 +2789,7 @@ check('P6.23 Dashboard header-left 3-tier primitives: live status, unified badge
 	assert.ok(/\.zora-ad-hint\s*\{[^}]*width:\s*15px[^}]*height:\s*15px[^}]*border-radius:\s*50%[^}]*color:\s*var\(--ink-muted\)/.test(css), 'AutoDirect help icon CSS missing');
 	// Header-left structural parity + Apps/QoS wrappers.
 	assert.ok(/\.card-head-left\s*\{[^}]*display:\s*flex[^}]*align-items:\s*center[^}]*gap:\s*6px[^}]*flex-wrap:\s*nowrap[^}]*min-width:\s*0/.test(css), 'card-head-left alignment must be unified flex/center/gap6/nowrap');
-	assert.ok(/E\('div', \{ 'class': 'card-head-left' \}, \[E\('h2', \{ 'class': 'card-title' \}, meta\.title\)\]\)[\s\S]{0,3000}?appsBody/.test(overviewSrc), 'Apps h2.card-title must be wrapped in .card-head-left');
+	assert.ok(/E\('div', \{ 'class': 'card-head-left' \}, \[E\('h2', \{ 'class': 'card-title' \}, meta\.title\)[\s\S]{0,3000}?appsBody/.test(overviewSrc), 'Apps h2.card-title must be wrapped in .card-head-left');
 	assert.ok(/if \(id === 'qos'\) \{[\s\S]*?E\('div', \{ 'class': 'card-head-left' \}, \[E\('h2', \{ 'class': 'card-title' \}, meta\.title\)\]\)[\s\S]*?zora-qos-widget-body/.test(overviewSrc), 'QoS h2.card-title must be wrapped in .card-head-left');
 });
 
@@ -3411,6 +3411,26 @@ check('P6.31 Polling-interval label honesty for Gateway slowPollSec & Domains dn
 		/k === 'dns_poll_sec'[\s\S]{0,120}inst\.syncDnsLiveTimer\(\);[\s\S]{0,80}if \(inst\.data && inst\.data\.dns_radar\) inst\.updateDnsRadar\(\);/.test(widgetsSrc),
 		'widgets.js _onPollChanged must re-render DNS Radar immediately on dns_poll_sec change when data is loaded'
 	);
+});
+
+check('P6.32 Unified App Hourly Ledger UI contract: hours picker, exact key pass-through, honest daily-only fallback + i18n', () => {
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	assert.ok(overviewSrc.includes('showHours: true'), 'Apps calendar must enable showHours');
+	assert.ok(overviewSrc.includes('res.startKey') && overviewSrc.includes('res.endKey'), 'Apps calendar Apply must use startKey/endKey');
+	assert.ok(overviewSrc.includes("zrpc.callAppStats('custom', startDate, endDate)") || overviewSrc.includes("callAppStats('custom',"), 'custom hour range must pass key bounds to callAppStats');
+	assert.ok(overviewSrc.includes('hourly_available') && overviewSrc.includes('fallback_daily_only') && overviewSrc.includes('apps.hour_fallback_note') && overviewSrc.includes('apps.daily_only_note'), 'Apps UI must surface daily-only/hour fallback honesty');
+	assert.ok(overviewSrc.includes('sK.hr') && overviewSrc.includes('eK.hr') && overviewSrc.includes('–'), 'getAppsRangeLabel must format compact hour ranges');
+	assert.ok(i18nSrc.includes("'apps.daily_only_note'") && i18nSrc.includes("'apps.hour_fallback_note'") && i18nSrc.includes("'apps.daily_only_tip'"), 'i18n must define daily-only fallback labels');
+	assert.ok(rpcSrc.includes("callAppStats: ['appstats', 'range,start,end']"), 'appstats RPC must accept start/end bounds');
+	// Rust/Lua unified ledger invariants and hour-range contract.
+	const rustSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/app_ledger.rs'), 'utf8');
+	const rpcAppSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/rpc_appid.rs'), 'utf8');
+	const luaLedger = fs.readFileSync(path.join(REPO_ROOT, 'root/usr/lib/lua/zora/app_ledger.lua'), 'utf8');
+	assert.ok(rustSrc.includes('pub struct AppLedgerDoc') && rustSrc.includes('pub hours: BTreeMap') && rustSrc.includes('fn fold_hours'), 'Rust unified ledger model missing');
+	assert.ok(rpcAppSrc.includes('hourly_available') && rpcAppSrc.includes('fallback_daily_only') && rpcAppSrc.includes('parse_ledger_bound'), 'Rust appstats hour-range/fallback contract missing');
+	assert.ok(luaLedger.includes('hourly_available') && luaLedger.includes('fallback_daily_only') && luaLedger.includes('record_events'), 'Lua unified ledger parity missing');
 });
 
 // ============================================================================

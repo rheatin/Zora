@@ -24,6 +24,12 @@ pub const MAX_CACHE_BYTES: u64 = 128 * 1024;
 pub const MAX_CACHE_ENTRIES: usize = 16;
 /// Safety cap for uncached JSON reads so corrupt/huge files cannot OOM a 2 GB router.
 pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Number of recent days that keep exact hourly app/device buckets before folding
+/// older days into daily totals. Bounded by policy retention (`app_days`).
+pub fn app_hourly_keep_days(app_days: u64) -> usize {
+    app_days.clamp(1, 7) as usize
+}
 /// Buffer size for streaming typed JSON reads (never loads multi-MB files into a single `String`).
 const STREAM_BUF_BYTES: usize = 16 * 1024;
 /// Cap on non-feed recent entries retained inside `BlockedIpsSummary` (for `ingressradar`).
@@ -3401,7 +3407,7 @@ pub async fn read_wg_uapi_socket(sock_path: &Path) -> Option<WgUapiState> {
 
 pub fn hex_to_base64(hex: &str) -> Option<String> {
     let h = hex.trim();
-    if h.len() % 2 != 0 || h.is_empty() {
+    if !h.len().is_multiple_of(2) || h.is_empty() {
         return None;
     }
     let mut bytes = Vec::with_capacity(h.len() / 2);

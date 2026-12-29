@@ -356,6 +356,9 @@ var PAIRS = {
 	'apps.mode_app': ['按应用', 'By App'],
 	'apps.mode_device': ['按设备', 'By Device'],
 	'apps.dev_count': ['{n} 台设备', '{n} clients'],
+	'apps.daily_only_note': ['仅日汇总', 'Daily only'],
+	'apps.daily_only_tip': ['所选范围包含仅日汇总的历史数据，未按小时拆分', 'Selected range includes daily-only history; hour detail is unavailable'],
+	'apps.hour_fallback_note': ['仅日汇总（未按小时筛选）', 'Daily only (hour filter ignored)'],
 
 	// Domain Allowlist
 	'dom.allow': ['放行', 'Allow'],
