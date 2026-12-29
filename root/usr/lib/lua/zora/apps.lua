@@ -7,7 +7,7 @@ local util = require "zora.util"
 
 local M, D = {}, {}
 local COMMON_TLDS = { com = true, net = true, org = true, cn = true, io = true, edu = true, gov = true, co = true, tv = true, me = true }
-local PREF_KEYS = { bento = true, poll_sec = true, slow_poll_sec = true, dns_poll_sec = true, history_poll_sec = true, site_probe_sec = true, evlog_poll_sec = true, sort = true, trend_mode = true, theme_mode = true, lang = true, wallpaper = true, wallpaper_url = true, site_probes = true, stun_servers = true }
+local PREF_KEYS = { bento = true, poll_sec = true, slow_poll_sec = true, dns_poll_sec = true, history_poll_sec = true, site_probe_sec = true, evlog_poll_sec = true, sort = true, trend_mode = true, theme_mode = true, surface = true, lang = true, wallpaper = true, wallpaper_url = true, site_probes = true, stun_servers = true }
 
 function M.setup(deps) D = deps or {} end
 
@@ -354,6 +354,9 @@ function M.prefsset(payload)
 				clean[k] = n
 			elseif k == "bento" then
 				if type(v) ~= "table" or #v > 32 then return D.err("invalid bento") end
+				clean[k] = v
+			elseif k == "surface" then
+				if v ~= "flat" and v ~= "liquid" then return D.err("invalid surface") end
 				clean[k] = v
 			elseif k == "lang" then
 				if v ~= "auto" and v ~= "zh" and v ~= "en" then return D.err("invalid lang") end

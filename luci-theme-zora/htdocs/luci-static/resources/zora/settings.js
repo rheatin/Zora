@@ -860,6 +860,7 @@ return baseclass.extend({
 			window.addEventListener('zora:poll-changed', onPollChanged);
 			window.addEventListener('zora:slow-poll-changed', syncApp);
 			window.addEventListener('zora:wallpaper-changed', syncApp);
+			window.addEventListener('zora:surface-changed', syncApp);
 			window.addEventListener('zora:palette-changed', syncApp);
 			window.addEventListener('zora:settings-anchor', function(ev) {
 				var d = ev && ev.detail;
@@ -1226,7 +1227,10 @@ return baseclass.extend({
 		var curSiteProbe = getSiteProbeSec();
 		var curEvlogPoll = getEvlogPollSec();
 		var curWp = (typeof zrpc.getWallpaperMode === 'function') ? zrpc.getWallpaperMode() : (document.documentElement.getAttribute('data-zora-wallpaper') || 'solid');
+		var curSurface = (typeof zrpc.getSurfaceMode === 'function') ? zrpc.getSurfaceMode() : (document.documentElement.getAttribute('data-zora-surface') || 'flat');
+		if (curSurface !== 'flat' && curSurface !== 'liquid') curSurface = 'flat';
 		this.bodyEl.querySelectorAll('[data-set-pref]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-set-pref') === curPref); });
+		this.bodyEl.querySelectorAll('[data-set-surface]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-set-surface') === curSurface); });
 		this.bodyEl.querySelectorAll('[data-set-wallpaper]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-set-wallpaper') === curWp); });
 		var bingRow = this.byId('zora-set-wp-bing-bar'), customPanel = this.byId('zora-set-wp-custom-panel');
 		if (bingRow) bingRow.hidden = (curWp !== 'bing');
@@ -1269,6 +1273,8 @@ return baseclass.extend({
 		};
 		var curLangPref = (typeof zi18n.getLangPref === 'function') ? zi18n.getLangPref() : zi18n.getLang();
 		var curWp = (typeof zrpc.getWallpaperMode === 'function') ? zrpc.getWallpaperMode() : (document.documentElement.getAttribute('data-zora-wallpaper') || 'solid');
+		var curSurface = (typeof zrpc.getSurfaceMode === 'function') ? zrpc.getSurfaceMode() : (document.documentElement.getAttribute('data-zora-surface') || 'flat');
+		if (curSurface !== 'flat' && curSurface !== 'liquid') curSurface = 'flat';
 		var wpCaption = this.formatWallpaperMeta(this.wallpaperMeta);
 		var customWpUrl = typeof zrpc.getCustomWallpaperUrl === 'function' ? zrpc.getCustomWallpaperUrl() : '';
 		var isDarkTheme = (function() {
@@ -1348,6 +1354,9 @@ return baseclass.extend({
 			'<div><div class="zora-field-label">' + esc(L('主题模式', 'Theme Mode')) + '</div><div class="seg-control">' +
 				segBtns([{ v: 'light', l: L('浅色', 'Light') }, { v: 'dark', l: L('深色', 'Dark') }, { v: 'auto', l: L('自动', 'Auto') }], 'data-set-pref', curPref) +
 			'</div></div>' +
+			'<div><div class="zora-field-label">' + esc(zi18n.t('surface.label')) + '</div><div class="seg-control">' +
+				segBtns([{ v: 'flat', l: zi18n.t('surface.flat') }, { v: 'liquid', l: zi18n.t('surface.liquid') }], 'data-set-surface', curSurface) +
+			'</div><div class="zora-field-hint">' + esc(zi18n.t('surface.hint')) + '</div></div>' +
 			'<div><div class="zora-field-label">' + esc(zi18n.t('wallpaper.label')) + '</div>' +
 				'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><div class="seg-control">' +
 					segBtns([{ v: 'solid', l: zi18n.t('wallpaper.solid') }, { v: 'bing', l: zi18n.t('wallpaper.bing') }, { v: 'custom', l: zi18n.t('wallpaper.custom') }], 'data-set-wallpaper', curWp) +
@@ -1420,6 +1429,21 @@ return baseclass.extend({
 				document.documentElement.setAttribute('data-zora-mode', resolved);
 				document.documentElement.setAttribute('data-darkmode', resolved === 'dark' ? 'true' : 'false');
 				try { localStorage.setItem('zora_theme_pref', p); localStorage.setItem('zora_mode', p); } catch (e) {}
+			});
+		});
+
+		this.bodyEl.querySelectorAll('[data-set-surface]').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				var mode = btn.getAttribute('data-set-surface') === 'liquid' ? 'liquid' : 'flat';
+				setSegActive(btn);
+				if (typeof zrpc.setSurfaceMode === 'function') zrpc.setSurfaceMode(mode);
+				else if (window.ZoraShell && typeof window.ZoraShell.setSurfacePref === 'function') window.ZoraShell.setSurfacePref(mode);
+				else {
+					try { localStorage.setItem('zora_surface', mode); } catch (e) {}
+					document.documentElement.setAttribute('data-zora-surface', mode);
+					window.dispatchEvent(new CustomEvent('zora:surface-changed', { detail: { surface: mode } }));
+				}
+				toast(zi18n.t(mode === 'liquid' ? 'surface.switched_liquid' : 'surface.switched_flat'), 'ok');
 			});
 		});
 
