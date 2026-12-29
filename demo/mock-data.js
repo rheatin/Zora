@@ -352,7 +352,7 @@
 			success: true, running: true,
 			system: { cpu_pct: cpu, load1: 0.44, load5: 0.39, load15: 0.33, uptime_s: now - BOOT_TS, uptime_sec: now - BOOT_TS, oom_count: 0, cpu_cores: 4, temp_c: 44 },
 			memory: { used_kb: memUsed * 1024, total_kb: memTotal * 1024, pct: Math.round(memUsed * 1000 / memTotal) / 10 },
-			conntrack: { count: 1648, max: 65536, pct: 2.5 },
+			conntrack: { count: 158, max: 65536, pct: 0.2 },
 			storage: { used_mb: 62, total_mb: 1024, pct: 6.1 },
 			services: [
 				{ id: 'honk', ok: true, installed: true, optional: true },
@@ -398,25 +398,64 @@
 		};
 	}
 
-	function buildDevices(scale) {
-		var k = scale || 1;
+	function splitInt(total, weights) {
+		var t = Math.max(0, Math.round(Number(total) || 0));
+		var wSum = 0, maxIdx = 0, maxW = -1;
+		for (var i = 0; i < weights.length; i++) {
+			var w = Math.max(0, Number(weights[i]) || 0);
+			wSum += w;
+			if (w > maxW) { maxW = w; maxIdx = i; }
+		}
+		var out = [], used = 0;
+		for (var j = 0; j < weights.length; j++) {
+			var v = wSum > 0 ? Math.floor(t * (Math.max(0, Number(weights[j]) || 0) / wSum)) : 0;
+			out.push(v); used += v;
+		}
+		if (weights.length) out[maxIdx] += (t - used);
+		return out;
+	}
+
+	function buildDevices(targetSum, targetCur) {
+		var cur = targetCur || tickRing();
+		var sum = targetSum;
+		if (!sum) {
+			var todayStart = Math.floor(new Date().setHours(0, 0, 0, 0) / 1000);
+			sum = sumBuckets(buildDayBuckets(todayStart, new Date().getHours()));
+		}
+		var rng = makeRng(Math.floor(cur.ts / 2));
+		var wDirDn = [], wDirUp = [], wPrxDn = [], wPrxUp = [];
+		var wDD = [], wDU = [], wPD = [], wPU = [], connsArr = [];
+		for (var i = 0; i < DEVICES.length; i++) {
+			var d = DEVICES[i], jit = d.online ? (0.86 + rng() * 0.28) : 0;
+			wDirDn.push(d.online ? d.d_dn * jit : 0);
+			wDirUp.push(d.online ? d.d_up * jit : 0);
+			wPrxDn.push(d.online ? d.p_dn * jit : 0);
+			wPrxUp.push(d.online ? d.p_up * jit : 0);
+			wDD.push(d.direct * 0.85);
+			wDU.push(d.direct * 0.15);
+			wPD.push(d.proxy * 0.88);
+			wPU.push(d.proxy * 0.12);
+			connsArr.push(d.online ? (d.host === 'Home-NAS' ? 34 : (d.host === 'Studio-MacBook' ? 42 : (d.host === 'Apple-TV-4K' ? 22 : (d.host === 'iPhone-16-Pro' ? 26 : (d.host === 'PS5-Console' ? 18 : 8))))) : 0);
+		}
+		var ddb = splitInt(cur.dd, wDirDn), dub = splitInt(cur.du, wDirUp);
+		var pdb = splitInt(cur.pd, wPrxDn), pub = splitInt(cur.pu, wPrxUp);
+		var ddT = splitInt(sum.dd, wDD), duT = splitInt(sum.du, wDU);
+		var pdT = splitInt(sum.pd, wPD), puT = splitInt(sum.pu, wPU);
+		var ctTotal = connsArr.reduce(function (s, v) { return s + v; }, 0);
 		return {
-			success: true, running: true,
-			devices: DEVICES.map(function (d) {
-				var j = d.online ? (0.85 + Math.random() * 0.3) : 0;
-				var ddb = Math.round(d.d_dn * j), dub = Math.round(d.d_up * j);
-				var pdb = Math.round(d.p_dn * j), pub = Math.round(d.p_up * j);
-				var dir = Math.round(d.direct * k), prx = Math.round(d.proxy * k);
+			success: true, running: true, ct_count: ctTotal, ct_max: 65536,
+			devices: DEVICES.map(function (d, idx) {
+				var dir = ddT[idx] + duT[idx], prx = pdT[idx] + puT[idx];
 				return {
 					mac: d.mac, ip: d.ip, host: d.host, name: d.host, vendor: d.vendor,
 					device_type: d.device_type, icon: d.icon, group: d.group,
 					online: d.online, trusted: d.trusted, blocked: d.blocked, block_source: d.block_source || '',
-					is_new: false, conns: d.online ? Math.floor(8 + Math.random() * 24) : 0,
+					is_new: false, conns: connsArr[idx],
 					direct: dir, proxy: prx, total: dir + prx,
-					direct_dn: Math.round(dir * 0.85), direct_up: Math.round(dir * 0.15),
-					proxy_dn: Math.round(prx * 0.88), proxy_up: Math.round(prx * 0.12),
-					direct_dn_bps: ddb, direct_up_bps: dub, proxy_dn_bps: pdb, proxy_up_bps: pub,
-					dn_bps: ddb + pdb, up_bps: dub + pub
+					direct_dn: ddT[idx], direct_up: duT[idx],
+					proxy_dn: pdT[idx], proxy_up: puT[idx],
+					direct_dn_bps: ddb[idx], direct_up_bps: dub[idx], proxy_dn_bps: pdb[idx], proxy_up_bps: pub[idx],
+					dn_bps: ddb[idx] + pdb[idx], up_bps: dub[idx] + pub[idx]
 				};
 			})
 		};
@@ -462,17 +501,19 @@
 		}
 		var sum = sumBuckets(series);
 		var totDirect = sum.dd + sum.du, totProxy = sum.pd + sum.pu;
+		var devPack = buildDevices(sum, cur);
 		return {
 			success: true, running: true, range: range, proxy_active: true,
 			summary: {
 				ts: cur.ts,
 				direct_dn: sum.dd, direct_up: sum.du, proxy_dn: sum.pd, proxy_up: sum.pu,
 				direct_dn_bps: cur.dd, direct_up_bps: cur.du, proxy_dn_bps: cur.pd, proxy_up_bps: cur.pu,
-				dn_bps: cur.dd + cur.pd, up_bps: cur.du + cur.pu
+				dn_bps: cur.dd + cur.pd, up_bps: cur.du + cur.pu,
+				ct_count: devPack.ct_count, ct_max: devPack.ct_max
 			},
 			current: cur, now: cur,
 			totals: { direct_dn: sum.dd, direct_up: sum.du, proxy_dn: sum.pd, proxy_up: sum.pu, direct: totDirect, proxy: totProxy, total: totDirect + totProxy },
-			devices: buildDevices(devScale).devices,
+			devices: devPack.devices,
 			series: series, daily: daily, points: RING.slice(-90), ring: RING.slice()
 		};
 	}
@@ -1009,7 +1050,7 @@
 			case 'syshealth': return buildSysHealth();
 			case 'status': return buildDashboard();
 			case 'dashboard': return buildDashboard();
-			case 'list': return buildDevices(1);
+			case 'list': return buildDevices(null, null);
 			case 'modules_snapshot':
 				var pm = buildProxyMap(), dt = buildDeviceTimeline(), wp = buildWanPulse(), lf = buildLiveFlows({ limit: 20 }), dr = buildDomainHits({ range: '24h' });
 				return {
