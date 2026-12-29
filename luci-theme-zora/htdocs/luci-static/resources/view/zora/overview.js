@@ -2749,7 +2749,7 @@ return view.extend({
 		this.cardEls.apps.querySelectorAll('[data-app-mode]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-app-mode') === this.appsViewMode); }, this);
 		var rngBtn = this.cardEls.apps.querySelector('#zora-apps-range-btn');
 		var st = this.appStats || {};
-		var customHour = (this.appsRange === 'custom' && /\s+\d{2}$/.test(String(this.appsCustomStart || ''))) || /\s+\d{2}$/.test(String(this.appsCustomEnd || ''));
+		var customHour = this.appsRange === 'custom' && (/\s+\d{2}$/.test(String(this.appsCustomStart || '')) || /\s+\d{2}$/.test(String(this.appsCustomEnd || '')));
 		var fallbackDaily = !!st.fallback_daily_only || (customHour && st.hourly_available === false);
 		var dailyOnly = st.hourly_available === false;
 		var noteEl = this.cardEls.apps.querySelector('#zora-apps-hour-note');

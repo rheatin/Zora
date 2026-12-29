@@ -1029,8 +1029,11 @@ pub fn valid_strict_day(raw: &str) -> Option<String> {
 
 pub fn shift_day(day: &str, days_back: i64) -> Option<String> {
     strict_day(day)?;
+    // Anchor at local noon so a 23-hour DST spring-forward day cannot shift the date back twice.
     let base = parse_day_ts(day)?;
-    Some(format_local_day(base - days_back * 86_400))
+    Some(format_local_day(
+        base.saturating_add(43_200).saturating_sub(days_back.saturating_mul(86_400)),
+    ))
 }
 
 fn step_back_minutes(cur_min: u64, prev_min: u64, min_key: &str, prev_key: &str) -> bool {

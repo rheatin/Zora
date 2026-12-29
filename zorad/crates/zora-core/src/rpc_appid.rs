@@ -33,7 +33,6 @@ const MAX_HOSTS_CAP: usize = 1000;
 const MAX_GLOBAL_DESTS: usize = 60;
 const MAX_DEST_IPS: usize = 6;
 const MAX_META_LIST: usize = 30;
-const KEEP_DAYS_CAP: u64 = 7;
 
 // ---------- Streaming Helpers & Lenient Deserializers ----------
 
@@ -1019,7 +1018,7 @@ impl ZoraDispatcher {
             &self.state_path("devapps.json"),
             &today,
         );
-        let report_day = if ledger.day.is_empty() {
+        let report_day = if ledger.days.contains_key(&today) || ledger.day.is_empty() {
             today.clone()
         } else {
             ledger.day.clone()
@@ -2204,9 +2203,6 @@ impl ZoraDispatcher {
         let now_i64 = now as i64;
         let today = format_local_day(now_i64);
         let yday = format_local_day(now_i64 - 86_400);
-        let pol = read_storage_policy(&self.cfg.state_dir);
-        let keep_days = KEEP_DAYS_CAP.min(pol.app_days).max(1);
-
         let (ledger, _) = crate::app_ledger::load_ledger(
             &self.tmp_path("zora-appstats.json"),
             &self.state_path("appstats.json"),
@@ -2256,7 +2252,7 @@ impl ZoraDispatcher {
         }
 
         let resolved_name = lookup.resolve_display_name(&resolved_ip, &resolved_mac);
-        let week_cutoff = crate::app_ledger::shift_day(&today, (keep_days - 1) as i64)
+        let week_cutoff = crate::app_ledger::shift_day(&today, 6)
             .unwrap_or_else(|| today.clone());
         let mut target_days: Vec<String> = Vec::new();
         match range {
@@ -2310,7 +2306,9 @@ impl ZoraDispatcher {
                 let dmac = normalize_mac(&id.mac).or_else(|| normalize_mac(key));
                 let match_mac = !resolved_mac.is_empty()
                     && dmac.as_deref() == Some(resolved_mac.as_str());
-                let match_ip = !resolved_ip.is_empty() && id.ip.trim() == resolved_ip.as_str();
+                let match_ip = !resolved_ip.is_empty()
+                    && id.ip.trim() == resolved_ip.as_str()
+                    && (resolved_mac.is_empty() || dmac.is_none());
                 if (match_mac || match_ip) && !matched_keys.iter().any(|k| k == key) {
                     matched_keys.push(key.clone());
                 }
@@ -3694,6 +3692,133 @@ mod tests {
         assert_eq!(dev_full["total_bytes"], app_dev_full["bytes"]);
         assert_eq!(dev_full["total_bytes"], 1200);
         // Legacy migration conflict: both appstats and devapps for same day -> one source.
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_devapps_week_dhcp_ip_reuse_never_crosses_distinct_macs() {
+        let (root, state, tmp) = temp_dirs("devapps-dhcp-reuse");
+        let now = now_unix_secs();
+        let today = format_local_day(now as i64);
+        let yday = format_local_day(now as i64 - 86_400);
+        let mac_a = "aa:aa:aa:aa:aa:01";
+        let mac_b = "bb:bb:bb:bb:bb:02";
+        let doc = json!({
+            "v": 2, "day": today, "updated": now,
+            "days": {
+                (yday.clone()): {
+                    "devs": { (mac_a): { "ip": "192.168.1.50", "mac": mac_a } },
+                    "hours": {
+                        "10": { (mac_a): { "AppA": { "b": 1000, "u": 100, "d": 900, "du": 100, "dd": 900 } } }
+                    }
+                },
+                (today.clone()): {
+                    "devs": { (mac_b): { "ip": "192.168.1.50", "mac": mac_b } },
+                    "hours": {
+                        "11": { (mac_b): { "AppB": { "b": 2000, "u": 200, "d": 1800, "du": 200, "dd": 1800 } } }
+                    }
+                }
+            },
+            "proxy": {}, "node": {}, "ph": {}, "pdays": {},
+            "_min": { "key": "", "k": 0, "devs": {} }
+        });
+        fs::write(state.join("appstats.json"), doc.to_string()).unwrap();
+        fs::write(
+            state.join("known_devices.json"),
+            json!({ (mac_b): { "last_ip": "192.168.1.50" } }).to_string(),
+        )
+        .unwrap();
+        let disp = make_dispatcher(&state, &tmp).await;
+
+        // Device B owns .50 today; Device A's earlier .50 traffic must not leak into B.
+        let b = disp.rpc_devapps(&json!({
+            "ip": "192.168.1.50", "mac": mac_b, "range": "week"
+        }));
+        assert_eq!(b["success"], true);
+        assert_eq!(b["total_bytes"], 2000);
+        assert_eq!(b["hours"][10]["total_bytes"], 0);
+        assert_eq!(b["hours"][11]["total_bytes"], 2000);
+        assert_eq!(b["apps"].as_array().unwrap().len(), 1);
+        assert_eq!(b["apps"][0]["name"], "AppB");
+
+        // Querying by IP alone resolves the current owner MAC and stays scoped to Device B.
+        let b_ip = disp.rpc_devapps(&json!({"ip": "192.168.1.50", "range": "week"}));
+        assert_eq!(b_ip["mac"], mac_b);
+        assert_eq!(b_ip["total_bytes"], 2000);
+
+        // Device A still sees only its own earlier day.
+        let a = disp.rpc_devapps(&json!({
+            "ip": "192.168.1.50", "mac": mac_a, "range": "week"
+        }));
+        assert_eq!(a["total_bytes"], 1000);
+        assert_eq!(a["hours"][10]["total_bytes"], 1000);
+        assert_eq!(a["hours"][11]["total_bytes"], 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_rpc_appstats_mixed_folded_hourly_and_hour_bound_validation() {
+        let (root, state, tmp) = temp_dirs("appstats-mixed-folded");
+        let now = now_unix_secs();
+        let today = format_local_day(now as i64);
+        let yday = format_local_day(now as i64 - 86_400);
+        let doc = json!({
+            "v": 2, "day": today, "updated": now,
+            "days": {
+                (yday.clone()): {
+                    "devs": { "aa:bb:cc:dd:ee:01": { "ip": "192.168.1.10", "mac": "aa:bb:cc:dd:ee:01" } },
+                    "daily": {
+                        "aa:bb:cc:dd:ee:01": { "OldApp": { "b": 1000, "u": 100, "d": 900 } }
+                    }
+                },
+                (today.clone()): {
+                    "devs": { "aa:bb:cc:dd:ee:01": { "ip": "192.168.1.10", "mac": "aa:bb:cc:dd:ee:01" } },
+                    "hours": {
+                        "09": { "aa:bb:cc:dd:ee:01": { "YouTube": { "b": 500, "u": 50, "d": 450 } } },
+                        "10": { "aa:bb:cc:dd:ee:01": { "YouTube": { "b": 300, "u": 30, "d": 270 } } },
+                        "18": { "aa:bb:cc:dd:ee:01": { "Steam": { "b": 200, "u": 20, "d": 180 } } }
+                    }
+                }
+            },
+            "proxy": {}, "node": {}, "ph": {}, "pdays": {},
+            "_min": { "key": "", "k": 0, "devs": {} }
+        });
+        fs::write(state.join("appstats.json"), doc.to_string()).unwrap();
+        let disp = make_dispatcher(&state, &tmp).await;
+
+        // Mixed folded + hourly custom hour range falls back to honest full-day totals.
+        let mixed = disp.rpc_appstats(&json!({
+            "range": "custom",
+            "start": format!("{yday} 10"),
+            "end": format!("{today} 09")
+        }));
+        assert_eq!(mixed["hourly_available"], false);
+        assert_eq!(mixed["fallback_daily_only"], true);
+        assert_eq!(mixed["granularity"], "day");
+        assert_eq!(mixed["total_bytes"], 2000);
+        assert_app_dev_conservation(&mixed);
+
+        // Same-day swapped hour bounds normalize and keep exact hour precision.
+        let swapped = disp.rpc_appstats(&json!({
+            "range": "custom",
+            "start": format!("{today} 18"),
+            "end": format!("{today} 09")
+        }));
+        assert_eq!(swapped["start"], format!("{today} 09"));
+        assert_eq!(swapped["end"], format!("{today} 18"));
+        assert_eq!(swapped["hourly_available"], true);
+        assert_eq!(swapped["granularity"], "hour");
+        assert_eq!(swapped["total_bytes"], 1000);
+        assert_app_dev_conservation(&swapped);
+
+        // Out-of-range / malformed hour bounds (24, -1) fall back cleanly to today.
+        for bad in [format!("{today} 24"), format!("{today} -1")] {
+            let r = disp.rpc_appstats(&json!({"range": "custom", "start": bad}));
+            assert_eq!(r["range"], "today", "bad bound {bad} must fall back to today");
+            assert_eq!(r["total_bytes"], 1000);
+            assert_eq!(r["fallback_daily_only"], false);
+            assert_app_dev_conservation(&r);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

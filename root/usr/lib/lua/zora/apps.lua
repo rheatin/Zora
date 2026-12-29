@@ -476,7 +476,8 @@ function M.applist()
 		end
 	end
 	table.sort(out, function(x, y) return (x.bytes or 0) > (y.bytes or 0) end)
-	local report_day = (type(doc.day) == "string" and doc.day ~= "") and doc.day or today
+	local report_day = (type(doc.days) == "table" and type(doc.days[today]) == "table" and today)
+		or ((type(doc.day) == "string" and doc.day ~= "") and doc.day or today)
 	return { success = true, running = true, apps = out, day = report_day }
 end
 

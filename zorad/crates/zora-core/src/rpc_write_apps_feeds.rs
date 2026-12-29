@@ -3005,36 +3005,17 @@ impl ZoraDispatcher {
         if rename_map.is_empty() {
             return;
         }
-        // 1. unified appstats.json ledger
-        let stat_path = self.state_path("appstats.json");
-        let stat_tmp = self.tmp_path("zora-appstats.json");
-        let dev_path = self.state_path("devapps.json");
-        let dev_tmp = self.tmp_path("zora-devapps.json");
-        if stat_path.exists() || stat_tmp.exists() || dev_path.exists() || dev_tmp.exists() {
-            let today = format_local_day(now_unix_secs() as i64);
-            let (mut ledger, _) = crate::app_ledger::load_ledger(
-                &stat_tmp, &stat_path, &dev_tmp, &dev_path, &today,
-            );
+        // 1. unified appstats.json ledger (via shared RAM-cache-aware mutation helper)
+        let today = format_local_day(now_unix_secs() as i64);
+        let _ = self.mutate_app_ledger(&today, |ledger| {
             let mut ch = false;
             for (old, new) in rename_map {
                 if old != new && ledger.rename_app(old, new) {
                     ch = true;
                 }
             }
-            if ch {
-                if let Ok(val) = serde_json::to_value(&ledger) {
-                    if write_json_atomic(&stat_path, &val, 0o644).is_ok() {
-                        let _ = fs::remove_file(&stat_tmp);
-                        let _ = fs::remove_file(&dev_tmp);
-                        let _ = fs::remove_file(&dev_path);
-                        self.invalidate_path(&stat_path);
-                        self.invalidate_path(&stat_tmp);
-                        self.invalidate_path(&dev_tmp);
-                        self.invalidate_path(&dev_path);
-                    }
-                }
-            }
-        }
+            Ok(((), ch))
+        });
         // 2. app_ips.json
         let ips_path = self.state_path("app_ips.json");
         if ips_path.exists() {
@@ -3209,29 +3190,11 @@ impl ZoraDispatcher {
                 }
             }
 
-            let stat_path = self.state_path("appstats.json");
-            let stat_tmp = self.tmp_path("zora-appstats.json");
-            let dev_path = self.state_path("devapps.json");
-            let dev_tmp = self.tmp_path("zora-devapps.json");
-            if stat_path.exists() || stat_tmp.exists() || dev_path.exists() || dev_tmp.exists() {
-                let today = format_local_day(now_unix_secs() as i64);
-                let (mut ledger, _) = crate::app_ledger::load_ledger(
-                    &stat_tmp, &stat_path, &dev_tmp, &dev_path, &today,
-                );
-                if ledger.delete_app(&del_name) {
-                    if let Ok(val) = serde_json::to_value(&ledger) {
-                        if write_json_atomic(&stat_path, &val, 0o644).is_ok() {
-                            let _ = fs::remove_file(&stat_tmp);
-                            let _ = fs::remove_file(&dev_tmp);
-                            let _ = fs::remove_file(&dev_path);
-                            self.invalidate_path(&stat_path);
-                            self.invalidate_path(&stat_tmp);
-                            self.invalidate_path(&dev_tmp);
-                            self.invalidate_path(&dev_path);
-                        }
-                    }
-                }
-            }
+            let today = format_local_day(now_unix_secs() as i64);
+            let _ = self.mutate_app_ledger(&today, |ledger| {
+                let ch = ledger.delete_app(&del_name);
+                Ok(((), ch))
+            });
         }
 
         append_evlog(

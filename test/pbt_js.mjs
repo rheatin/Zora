@@ -3433,6 +3433,46 @@ check('P6.32 Unified App Hourly Ledger UI contract: hours picker, exact key pass
 	assert.ok(luaLedger.includes('hourly_available') && luaLedger.includes('fallback_daily_only') && luaLedger.includes('record_events'), 'Lua unified ledger parity missing');
 });
 
+check('P6.33 Apps header custom-hour guard: preset week with folded history never shows hour-filter-ignored warning', () => {
+	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const sig = '\tupdateAppsHeader: function() {';
+	const start = overviewSrc.indexOf(sig);
+	const end = overviewSrc.indexOf('\n\tupdateAppsCard: function()', start);
+	assert.ok(start > 0 && end > start, 'updateAppsHeader method must be extractable');
+	const body = overviewSrc.slice(start + sig.length, end).replace(/\n\t\},\s*$/, '');
+	const fn = new Function('zi18n', 'Ltxt', 'return function() {' + body + '\n};')(
+		{ t: (k) => k, isEn: () => false },
+		(zh, en) => zh
+	);
+	const note = { textContent: '', hidden: true, title: '' };
+	const lbl = { textContent: '' };
+	const rangeBtn = {
+		querySelector: () => lbl,
+		classList: { toggle() {} },
+		title: '',
+		setAttribute() {}
+	};
+	const appsBox = {
+		querySelectorAll: () => [],
+		querySelector: (sel) => sel === '#zora-apps-hour-note' ? note : (sel === '#zora-apps-range-btn' ? rangeBtn : null)
+	};
+	const self = {
+		cardEls: { apps: appsBox },
+		appsViewMode: 'device',
+		appStats: { hourly_available: false },
+		appsRange: 'week',
+		appsCustomStart: '2026-12-28 10',
+		appsCustomEnd: '2026-12-28 18',
+		getAppsRangeLabel: () => '7d'
+	};
+	fn.call(self);
+	assert.equal(note.hidden, false, 'folded week must still show daily-only note');
+	assert.equal(note.textContent, 'apps.daily_only_note', 'preset week must not inherit stale custom-hour fallback warning');
+	self.appsRange = 'custom';
+	fn.call(self);
+	assert.equal(note.textContent, 'apps.hour_fallback_note', 'custom hourly range with daily-only data must show hour-filter-ignored note');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

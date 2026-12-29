@@ -4796,6 +4796,76 @@ impl ZoraDispatcher {
         }
     }
 
+    /// Shared mutation path for ledger-mutating RPCs. Holds the scheduler's
+    /// `appstats_registry()` lock, preserves buffered RAM deltas, applies the mutation to a
+    /// cloned in-memory ledger, writes both durable state and tmpfs atomically (`0o644`),
+    /// retires legacy split files, and refreshes `ledger_key`.
+    pub(crate) fn mutate_app_ledger<R>(
+        &self,
+        fallback_day: &str,
+        mutate: impl FnOnce(&mut AppLedgerDoc) -> Result<(R, bool), String>,
+    ) -> Result<R, String> {
+        if self.cfg.read_only {
+            return Err("read-only mode".to_string());
+        }
+        let appstats_tmp = self.tmp_path("zora-appstats.json");
+        let appstats_ckpt = self.state_path("appstats.json");
+        let devapps_tmp = self.tmp_path("zora-devapps.json");
+        let devapps_ckpt = self.state_path("devapps.json");
+        let reg_key = (self.cfg.state_dir.clone(), self.cfg.tmp_dir.clone());
+        let mut reg = appstats_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let st = reg.entry(reg_key).or_default();
+        let migrated = st.sync_ledger_from_disk(
+            &appstats_tmp,
+            &appstats_ckpt,
+            &devapps_tmp,
+            &devapps_ckpt,
+            fallback_day,
+        );
+        let mut next = st.ledger.clone();
+        let (out, want_persist) = mutate(&mut next)?;
+        let persist = want_persist || migrated;
+        if !persist {
+            st.ledger = next;
+            st.ledger_key = LedgerDiskKey {
+                app_tmp: file_stat_key(&appstats_tmp),
+                app_ckpt: file_stat_key(&appstats_ckpt),
+                dev_tmp: file_stat_key(&devapps_tmp),
+                dev_ckpt: file_stat_key(&devapps_ckpt),
+            };
+            return Ok(out);
+        }
+        let val = serde_json::to_value(&next)
+            .map_err(|e| format!("serialize appstats: {e}"))?;
+        write_json_atomic(&appstats_ckpt, &val, 0o644)
+            .map_err(|e| format!("cannot save appstats: {e}"))?;
+        if write_json_atomic(&appstats_tmp, &val, 0o644).is_err() {
+            let _ = fs::remove_file(&appstats_tmp);
+        }
+        let _ = fs::remove_file(&devapps_tmp);
+        let _ = fs::remove_file(&devapps_ckpt);
+        self.invalidate_path(&appstats_ckpt);
+        self.invalidate_path(&appstats_tmp);
+        self.invalidate_path(&devapps_tmp);
+        self.invalidate_path(&devapps_ckpt);
+        let now = now_unix_secs();
+        st.ledger = next;
+        st.ledger_loaded = true;
+        st.ledger_dirty = false;
+        st.ledger_ckpt_dirty = false;
+        st.ledger_tmp_save_ts = now;
+        st.ledger_last_ckpt_ts = now;
+        st.ledger_key = LedgerDiskKey {
+            app_tmp: file_stat_key(&appstats_tmp),
+            app_ckpt: file_stat_key(&appstats_ckpt),
+            dev_tmp: file_stat_key(&devapps_tmp),
+            dev_ckpt: file_stat_key(&devapps_ckpt),
+        };
+        Ok(out)
+    }
+
     pub(crate) fn flush_appstats_and_devapps(&self, now: u64, force_ckpt: bool) {
         if self.cfg.read_only {
             return;
@@ -8813,4 +8883,83 @@ exec sleep 60
         assert_eq!(dev["total_bytes"], 2000);
         assert_eq!(dev["hours"][9]["total_bytes"], 2000);
     }
+    #[tokio::test]
+    async fn test_ledger_mutating_rpc_preserves_buffered_ram_deltas() {
+        let dir = TestDir::new("appstats-rpc-ram");
+        let disp = build_test_dispatcher(&dir, false).await;
+        let now = now_unix_secs();
+        let today = format_local_day(now as i64);
+        let hour_full = format_local_hour(now as i64);
+        let hh = &hour_full[11..13];
+        let app_tmp = disp.tmp_path("zora-appstats.json");
+        let app_ckpt = disp.state_path("appstats.json");
+        let dev_tmp = disp.tmp_path("zora-devapps.json");
+        let dev_ckpt = disp.state_path("devapps.json");
+        // Stale empty v2 on disk, while the scheduler holds a buffered RAM delta not yet flushed.
+        write_json_atomic(
+            &app_ckpt,
+            &serde_json::to_value(AppLedgerDoc::new_v2(&today)).unwrap(),
+            0o644,
+        )
+        .unwrap();
+        let key = (disp.cfg.state_dir.clone(), disp.cfg.tmp_dir.clone());
+        {
+            let mut reg = appstats_registry().lock().unwrap();
+            let st = reg.entry(key.clone()).or_default();
+            let mut ledger = AppLedgerDoc::new_v2(&today);
+            let mut macs = HashMap::new();
+            macs.insert("192.168.1.10".to_string(), "aa:bb:cc:dd:ee:10".to_string());
+            let ev = LedgerEvent {
+                dev_ip: "192.168.1.10".to_string(),
+                app: "BufferedApp".to_string(),
+                up: 100,
+                dn: 400,
+                is_proxy: false,
+                outbound: String::new(),
+                node: String::new(),
+                domain: String::new(),
+            };
+            assert!(ledger.record_batch(
+                now,
+                &today,
+                hh,
+                &hour_full,
+                &[ev],
+                &macs,
+                6144,
+            ));
+            st.ledger = ledger;
+            st.ledger_loaded = true;
+            st.ledger_dirty = true;
+            st.ledger_ckpt_dirty = true;
+            st.ledger_key = LedgerDiskKey {
+                app_tmp: file_stat_key(&app_tmp),
+                app_ckpt: file_stat_key(&app_ckpt),
+                dev_tmp: file_stat_key(&dev_tmp),
+                dev_ckpt: file_stat_key(&dev_ckpt),
+            };
+        }
+
+        // Mutating RPC must preserve the buffered delta while clearing proxy ledger fields.
+        let pruned = disp.rpc_proxyledgerprune(&json!({"mode": "all"}));
+        assert_eq!(pruned["success"], true);
+        let st_after = read_json_object_fresh(&app_ckpt);
+        let row = &st_after["days"][&today]["hours"][hh]["aa:bb:cc:dd:ee:10"]["BufferedApp"];
+        assert_eq!(row["b"], json!(500));
+        assert_eq!(row["u"], json!(100));
+        assert_eq!(row["d"], json!(400));
+
+        // A subsequent scheduler checkpoint/flush must keep the buffered delta (no stale overwrite).
+        disp.flush_appstats_and_devapps(now + 20, true);
+        let st_flushed = read_json_object_fresh(&app_ckpt);
+        let row_flushed =
+            &st_flushed["days"][&today]["hours"][hh]["aa:bb:cc:dd:ee:10"]["BufferedApp"];
+        assert_eq!(row_flushed["b"], json!(500));
+        let tmp_flushed = read_json_object_fresh(&app_tmp);
+        assert_eq!(
+            tmp_flushed["days"][&today]["hours"][hh]["aa:bb:cc:dd:ee:10"]["BufferedApp"]["b"],
+            json!(500)
+        );
+    }
+
 }

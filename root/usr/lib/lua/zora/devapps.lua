@@ -10,7 +10,8 @@ local ok_u, util = pcall(require, "zora.util")
 if not ok_u then util = nil end
 
 local M, D, S = {}, {}, {
-	doc_mem = nil, doc_disk_key = nil, doc_dirty = false, doc_save_ts = 0,
+	doc_mem = nil, doc_disk_key = nil, doc_dirty = false, doc_ckpt_dirty = false,
+	doc_save_ts = 0, doc_last_ckpt_ts = 0,
 	dests_mem = nil, dests_disk_key = nil, dests_dirty = false, dests_save_ts = 0,
 	TMP_FLUSH_INTERVAL = 30,
 }
@@ -29,7 +30,9 @@ function S.clear_caches()
 	S.doc_mem = nil
 	S.doc_disk_key = nil
 	S.doc_dirty = false
+	S.doc_ckpt_dirty = false
 	S.doc_save_ts = 0
+	S.doc_last_ckpt_ts = 0
 	S.dests_mem = nil
 	S.dests_disk_key = nil
 	S.dests_dirty = false
@@ -252,6 +255,8 @@ local function load_ledger_doc(now)
 		local doc = appledger.load(paths, os.date("%Y-%m-%d", ts))
 		S.doc_mem, S.doc_disk_key = doc, key
 		S.doc_dirty = false
+		S.doc_ckpt_dirty = false
+		S.doc_last_ckpt_ts = ts
 		return doc, paths
 	end
 	return appledger.load(paths, os.date("%Y-%m-%d", ts)), paths
@@ -274,7 +279,9 @@ local function save_doc(doc, flush_ckpt, now, force_tmp)
 	local ok = appledger.save(paths, base)
 	S.doc_mem = nil
 	S.doc_dirty = false
+	S.doc_ckpt_dirty = false
 	S.doc_save_ts = ts
+	S.doc_last_ckpt_ts = ts
 	return ok
 end
 
@@ -644,15 +651,34 @@ local function record_batch_unlocked(now, entries)
 		local ledger_days = math.max(1, tonumber(pol.ledger_days) or 35)
 		appledger.apply_retention(doc, day, app_days, ledger_days, math.min(7, app_days))
 		if S.is_daemon() then
-			S.doc_mem, S.doc_dirty = doc, true
-			local need_tmp = (tonumber(S.doc_save_ts) or 0) == 0
-				or (now - S.doc_save_ts) >= S.TMP_FLUSH_INTERVAL or now < S.doc_save_ts
-			if need_tmp and appledger.save_tmp(paths, doc) then
-				S.doc_disk_key = ledger_disk_key_now(paths)
-				S.doc_save_ts = now
+			S.doc_mem = doc
+			S.doc_dirty = true
+			S.doc_ckpt_dirty = true
+			local last_ckpt = tonumber(S.doc_last_ckpt_ts) or 0
+			local need_ckpt = last_ckpt == 0 or (now - last_ckpt) >= CKPT_INTERVAL or now < last_ckpt
+			if need_ckpt then
+				if appledger.save(paths, doc) then
+					S.doc_disk_key = ledger_disk_key_now(paths)
+					S.doc_save_ts = now
+					S.doc_last_ckpt_ts = now
+					S.doc_dirty = false
+					S.doc_ckpt_dirty = false
+				end
+			else
+				local need_tmp = (tonumber(S.doc_save_ts) or 0) == 0
+					or (now - S.doc_save_ts) >= S.TMP_FLUSH_INTERVAL or now < S.doc_save_ts
+				if need_tmp and appledger.save_tmp(paths, doc) then
+					S.doc_disk_key = ledger_disk_key_now(paths)
+					S.doc_save_ts = now
+					S.doc_dirty = false
+				end
 			end
 		else
-			appledger.save(paths, doc)
+			if appledger.save(paths, doc) then
+				S.doc_dirty = false
+				S.doc_ckpt_dirty = false
+				S.doc_last_ckpt_ts = now
+			end
 		end
 		record_dests(now, entries, false)
 	end
@@ -1202,7 +1228,7 @@ function M.view(ip, mac, range, now_override)
 		or (resolved_ip ~= "" and resolved_ip) or (resolved_mac ~= "" and resolved_mac) or ""
 
 	local today, yday = os.date("%Y-%m-%d", now), os.date("%Y-%m-%d", now - 86400)
-	local week_cutoff = os.date("%Y-%m-%d", now - (math.min(KEEP_DAYS, effective_keep_days()) - 1) * 86400)
+	local week_cutoff = appledger.shift_day(today, 6)
 	local target_days = {}
 	if range == "yesterday" then target_days[1] = yday
 	elseif range == "week" then
@@ -1244,8 +1270,19 @@ function M.view(ip, mac, range, now_override)
 		local dmap = doc.days and doc.days[dk]
 		if type(dmap) == "table" then
 			local used = {}
-			if resolved_mac ~= "" and type(dmap[resolved_mac]) == "table" then add_dev_record(dmap[resolved_mac]); used[resolved_mac] = true end
-			if resolved_ip ~= "" and not used[resolved_ip] and type(dmap[resolved_ip]) == "table" then add_dev_record(dmap[resolved_ip]) end
+			for k, rec in pairs(dmap) do
+				if type(rec) == "table" then
+					local dmac = norm_mac(rec.mac) or norm_mac(k)
+					local rip = trim(type(rec.ip) == "string" and rec.ip or "")
+					if rip == "" and not tostring(k):find(":", 1, true) then rip = trim(tostring(k)) end
+					local match_mac = resolved_mac ~= "" and dmac ~= nil and dmac == resolved_mac
+					local match_ip = resolved_ip ~= "" and rip == resolved_ip and (resolved_mac == "" or dmac == nil)
+					if (match_mac or match_ip) and not used[k] then
+						add_dev_record(rec)
+						used[k] = true
+					end
+				end
+			end
 		end
 	end
 
@@ -1844,14 +1881,16 @@ function M.shutdown_flush(now)
 	local ts = tonumber(now) or now_ts()
 	local j = jm()
 	local ok_all = true
-	if S.doc_mem ~= nil and S.doc_dirty then
+	if S.doc_mem ~= nil and (S.doc_dirty or S.doc_ckpt_dirty) then
 		local paths = ledger_paths()
 		local lk = j and j.lock and j.lock(appstat_path(), 2) or nil
 		local ok_r = pcall(function()
 			if appledger.save(paths, S.doc_mem) then
 				S.doc_disk_key = ledger_disk_key_now(paths)
 				S.doc_save_ts = ts
+				S.doc_last_ckpt_ts = ts
 				S.doc_dirty = false
+				S.doc_ckpt_dirty = false
 			else
 				ok_all = false
 			end

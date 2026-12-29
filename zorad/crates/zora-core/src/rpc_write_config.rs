@@ -1689,33 +1689,29 @@ impl ZoraDispatcher {
                 sd.join("presence.json"),
             ])),
             "devapps" => {
-                let mut freed = self.remove_paths_counting(&[
-                    td.join("zora-devapps.json"),
-                    td.join("zora-app-dests.json"),
-                    sd.join("devapps.json"),
-                ]);
                 let appstat = sd.join("appstats.json");
                 let appstat_tmp = td.join("zora-appstats.json");
-                if appstat.exists() || appstat_tmp.exists() {
-                    let before = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
-                    let (mut ledger, _) = crate::app_ledger::load_ledger(
-                        &appstat_tmp,
-                        &appstat,
-                        &td.join("zora-devapps.json"),
-                        &sd.join("devapps.json"),
-                        &crate::state::format_local_day(now_unix_secs() as i64),
-                    );
-                    ledger.clear_app_data();
-                    if let Ok(val) = serde_json::to_value(&ledger) {
-                        let _ = write_json_atomic(&appstat, &val, 0o644);
-                        let _ = fs::remove_file(&appstat_tmp);
-                        self.invalidate_path(&appstat);
-                        self.invalidate_path(&appstat_tmp);
-                    }
-                    let after = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
-                    freed = freed.saturating_add(before.saturating_sub(after));
-                }
-                Ok(freed)
+                let dev_tmp = td.join("zora-devapps.json");
+                let dev_ckpt = sd.join("devapps.json");
+                let dest_tmp = td.join("zora-app-dests.json");
+                let before = stat_file_bytes(&appstat)
+                    .saturating_add(stat_file_bytes(&appstat_tmp))
+                    .saturating_add(stat_file_bytes(&dev_tmp))
+                    .saturating_add(stat_file_bytes(&dev_ckpt))
+                    .saturating_add(stat_file_bytes(&dest_tmp));
+                let had_ledger = appstat.exists()
+                    || appstat_tmp.exists()
+                    || dev_tmp.exists()
+                    || dev_ckpt.exists();
+                let today = crate::state::format_local_day(now_unix_secs() as i64);
+                let _ = self.mutate_app_ledger(&today, |ledger| {
+                    let ch = ledger.clear_app_data();
+                    Ok((ch, ch || had_ledger))
+                });
+                let _ = fs::remove_file(&dest_tmp);
+                self.invalidate_path(&dest_tmp);
+                let after = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
+                Ok(before.saturating_sub(after))
             }
             "loginlog" => Ok(self.truncate_paths_counting(&[
                 sd.join("login.log"),
@@ -1796,18 +1792,18 @@ impl ZoraDispatcher {
                 let appstat = sd.join("appstats.json");
                 let appstat_tmp = td.join("zora-appstats.json");
                 let before = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
-                if appstat.exists() || appstat_tmp.exists() {
-                    let mut st = read_json_object_fresh(&self.appstats_read_path());
-                    st.remove("proxy");
-                    st.remove("node");
-                    st.remove("ph");
-                    st.remove("pdays");
-                    write_json_atomic(&appstat, &Value::Object(st), 0o644)
-                        .map_err(|e| format!("cannot save appstats: {e}"))?;
-                    let _ = fs::remove_file(&appstat_tmp);
-                    self.invalidate_path(&appstat);
-                    self.invalidate_path(&appstat_tmp);
-                }
+                let today = crate::state::format_local_day(now_unix_secs() as i64);
+                self.mutate_app_ledger(&today, |ledger| {
+                    let ch = !ledger.proxy.is_empty()
+                        || !ledger.node.is_empty()
+                        || !ledger.ph.is_empty()
+                        || !ledger.pdays.is_empty();
+                    ledger.proxy.clear();
+                    ledger.node.clear();
+                    ledger.ph.clear();
+                    ledger.pdays.clear();
+                    Ok((ch, ch))
+                })?;
                 let after = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
                 Ok(before.saturating_sub(after))
             }
@@ -1820,28 +1816,16 @@ impl ZoraDispatcher {
                 let before = stat_file_bytes(&appstat)
                     .saturating_add(stat_file_bytes(&appstat_tmp))
                     .saturating_add(stat_file_bytes(&appips));
-                if appstat.exists() || appstat_tmp.exists() || dev_tmp.exists() || dev_ckpt.exists() {
-                    let (mut ledger, _) = crate::app_ledger::load_ledger(
-                        &appstat_tmp,
-                        &appstat,
-                        &dev_tmp,
-                        &dev_ckpt,
-                        &crate::state::format_local_day(now_unix_secs() as i64),
-                    );
+                let had_ledger = appstat.exists()
+                    || appstat_tmp.exists()
+                    || dev_tmp.exists()
+                    || dev_ckpt.exists();
+                let today = crate::state::format_local_day(now_unix_secs() as i64);
+                self.mutate_app_ledger(&today, |ledger| {
                     // Preserve proxy ledger fields (proxy, node, ph, pdays) only.
-                    ledger.clear_app_data();
-                    if let Ok(val) = serde_json::to_value(&ledger) {
-                        write_json_atomic(&appstat, &val, 0o644)
-                            .map_err(|e| format!("cannot save appstats: {e}"))?;
-                    }
-                    let _ = fs::remove_file(&appstat_tmp);
-                    let _ = fs::remove_file(&dev_tmp);
-                    let _ = fs::remove_file(&dev_ckpt);
-                    self.invalidate_path(&appstat);
-                    self.invalidate_path(&appstat_tmp);
-                    self.invalidate_path(&dev_tmp);
-                    self.invalidate_path(&dev_ckpt);
-                }
+                    let ch = ledger.clear_app_data();
+                    Ok((ch, ch || had_ledger))
+                })?;
                 write_json_atomic(&appips, &json!({}), 0o644)
                     .map_err(|e| format!("cannot save app_ips: {e}"))?;
                 self.invalidate_path(&appips);
@@ -1945,44 +1929,24 @@ impl ZoraDispatcher {
 
         // Apply immediate retention pruning where applicable
         let mut warnings: Vec<&'static str> = Vec::new();
-        let appstat_path = self.state_path("appstats.json");
-        let appstat_tmp = self.tmp_path("zora-appstats.json");
-        let dev_tmp = self.tmp_path("zora-devapps.json");
-        let dev_ckpt = self.state_path("devapps.json");
-        if appstat_path.exists() || appstat_tmp.exists() || dev_tmp.exists() || dev_ckpt.exists() {
-            let today = crate::state::format_local_day(now_unix_secs() as i64);
-            let (mut ledger, migrated) = crate::app_ledger::load_ledger(
-                &appstat_tmp,
-                &appstat_path,
-                &dev_tmp,
-                &dev_ckpt,
-                &today,
-            );
-            let retention = ledger.apply_retention(
-                &today,
-                pol.app_days as usize,
-                pol.ledger_days as usize,
-                crate::state::app_hourly_keep_days(pol.app_days),
-                2000,
-                1500,
-                400,
-                300,
-            );
-            if retention || migrated {
-                if let Ok(val) = serde_json::to_value(&ledger) {
-                    if write_json_atomic(&appstat_path, &val, 0o644).is_err() {
-                        warnings.push("appstat");
-                    } else {
-                        let _ = fs::remove_file(&appstat_tmp);
-                        let _ = fs::remove_file(&dev_tmp);
-                        let _ = fs::remove_file(&dev_ckpt);
-                        self.invalidate_path(&appstat_path);
-                        self.invalidate_path(&appstat_tmp);
-                        self.invalidate_path(&dev_tmp);
-                        self.invalidate_path(&dev_ckpt);
-                    }
-                }
-            }
+        let today = crate::state::format_local_day(now_unix_secs() as i64);
+        if self
+            .mutate_app_ledger(&today, |ledger| {
+                let retention = ledger.apply_retention(
+                    &today,
+                    pol.app_days as usize,
+                    pol.ledger_days as usize,
+                    crate::state::app_hourly_keep_days(pol.app_days),
+                    2000,
+                    1500,
+                    400,
+                    300,
+                );
+                Ok((retention, retention))
+            })
+            .is_err()
+        {
+            warnings.push("appstat");
         }
 
         let cap_bytes = (pol.log_max_kb as usize).saturating_mul(1024);

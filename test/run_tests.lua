@@ -1647,6 +1647,72 @@ with_tmpdir(function(dir)
 		edip == 0 and eblk == 0 and edae:find("no per-app QoS addresses learned yet", 1, true) ~= nil)
 end)
 
+-- ---------- 15b. devapps unified ledger DHCP reuse guard + daemon checkpoint/dirty ----------
+with_tmpdir(function(dir)
+	local appledger = require "zora.app_ledger"
+	local now = os.time()
+	local today = os.date("%Y-%m-%d", now)
+	local yday = appledger.shift_day(today, 1)
+	local mac_a, mac_b = "aa:aa:aa:aa:aa:01", "bb:bb:bb:bb:bb:02"
+	jsonm.save(dir .. "/zora-appstats.json", {
+		v = 2, day = today, updated = now,
+		days = {
+			[yday] = {
+				devs = { [mac_a] = { ip = "192.168.1.50", mac = mac_a } },
+				hours = { ["10"] = { [mac_a] = { AppA = { b = 1000, u = 100, d = 900 } } } },
+				daily = {}, lasts = {}, low = {},
+			},
+			[today] = {
+				devs = { [mac_b] = { ip = "192.168.1.50", mac = mac_b } },
+				hours = { ["11"] = { [mac_b] = { AppB = { b = 2000, u = 200, d = 1800 } } } },
+				daily = {}, lasts = {}, low = {},
+			},
+		},
+		proxy = {}, node = {}, ph = {}, pdays = {},
+		_min = { key = "", k = 0, devs = {} },
+	})
+	devapps.setup(make_mock_deps(dir, {
+		ip_to_mac = function() return { ["192.168.1.50"] = mac_b } end,
+		collect_devices_lite = function() return {} end,
+		load_names = function() return {} end,
+		now_fn = function() return now end,
+	}))
+	local vb = devapps.view("192.168.1.50", mac_b, "week", now)
+	local va = devapps.view("192.168.1.50", mac_a, "week", now)
+	local vbh, vah = by_key(vb.hours, "hour"), by_key(va.hours, "hour")
+	check("devapps.view DHCP IP reuse stays scoped to resolved MAC across week",
+		vb.total_bytes == 2000 and va.total_bytes == 1000
+		and vbh["10"].total_bytes == 0 and vbh["11"].total_bytes == 2000
+		and vah["10"].total_bytes == 1000 and vah["11"].total_bytes == 0)
+
+	local dir2 = dir .. "/daemon_ckpt"
+	nfs.mkdirr(dir2)
+	local t0 = mk_ts(2026, 6, 15, 11, 0, 0)
+	local prev_daemon = rawget(_G, "ZORA_DAEMON")
+	local ok_d, err_d = pcall(function()
+		rawset(_G, "ZORA_DAEMON", true)
+		devapps.setup(make_mock_deps(dir2, {
+			ip_to_mac = function() return { ["192.168.1.50"] = mac_b } end,
+			collect_devices_lite = function() return {} end,
+			load_names = function() return {} end,
+			now_fn = function() return t0 end,
+		}))
+		devapps.record_batch(t0, { { ip = "192.168.1.50", app = "YouTube", bytes = 1000 } })
+		local state_throttled = jsonm.load(dir2 .. "/appstats.json", function() return nil end)
+		devapps.record_batch(t0 + 900, { { ip = "192.168.1.50", app = "YouTube", bytes = 2000 } })
+		local state_ckpt = jsonm.load(dir2 .. "/appstats.json", function() return nil end)
+		local day = os.date("%Y-%m-%d", t0)
+		local hh = os.date("%H", t0 + 900)
+		local row = state_ckpt and state_ckpt.days and state_ckpt.days[day] and state_ckpt.days[day].hours
+			and state_ckpt.days[day].hours[hh] and state_ckpt.days[day].hours[hh][mac_b]
+			and state_ckpt.days[day].hours[hh][mac_b].YouTube
+		check("devapps daemon periodic 900s checkpoint persists buffered tmpfs totals",
+			state_throttled == nil and row and row.b == 3000)
+	end)
+	rawset(_G, "ZORA_DAEMON", prev_daemon)
+	if not ok_d then error(err_d, 0) end
+end)
+
 -- ---------- 16. Scheduled per-device per-app blocking (Phase 2) ----------
 with_tmpdir(function(dir)
 	local s_nil, e_nil = devapps.normalize_schedule(nil)
