@@ -1379,8 +1379,8 @@ return baseclass.extend({
 				segBtns([{ v: 'auto', l: L('跟随系统', 'Auto') }, { v: 'zh', l: '中文' }, { v: 'en', l: 'English' }], 'data-set-lang', curLangPref) +
 			'</div><div class="zora-field-hint">' + esc(L('即时切换，无需「保存并应用」，后台自动同步至 OpenWrt。', 'Switches instantly with no Save & Apply needed; syncs to OpenWrt in the background.')) + '</div></div>' +
 			'<div><div class="zora-field-label">' + esc(zi18n.t('studio.poll_interval')) + '</div><div class="seg-control">' +
-				segBtns([1, 2, 5].map(function(sec) { return fmtSecOpt(sec, 2); }), 'data-set-poll', curPoll) +
-			'</div><div class="zora-field-hint">' + esc(L('控制实时流量曲线、终端速率、活跃连接与终端/应用抽屉刷新频率（后端采样周期 2 秒）。', 'Controls Real-Time chart, Client rates, Live Flows & open Inspector drawers (backend samples every 2s).')) + '</div></div>' +
+				segBtns([2, 5, 10].map(function(sec) { return fmtSecOpt(sec, 2); }), 'data-set-poll', curPoll) +
+			'</div><div class="zora-field-hint">' + esc(L('控制实时流量曲线、终端速率、活跃连接与终端/应用抽屉的前端刷新间隔（后端采样周期固定 2 秒）。', 'Controls frontend refresh interval for Real-Time chart, Client rates, Live Flows & open Inspector drawers (backend samples every 2s).')) + '</div></div>' +
 			'<div><div class="zora-field-label">' + esc(zi18n.t('studio.slow_poll_interval')) + '</div><div class="seg-control">' +
 				segBtns([5, 15, 30].map(function(sec) { return fmtSecOpt(sec, 15); }), 'data-set-slow-poll', curSlowPoll) +
 			'</div><div class="zora-field-hint">' + esc(L('控制网关状态、代理拓扑、终端活动、应用排行、分流与安全概览卡片的轮询周期。', 'Controls Gateway, Topology, Activity, Apps, Auto-Direct & Security overview cards.')) + '</div></div>' +

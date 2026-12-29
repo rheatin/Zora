@@ -694,7 +694,7 @@ function buildOverlayMarkup(ver, hasCore) {
 	};
 	var grp = function(id, lbl, body) { return '<div><div id="' + id + '" class="zora-sec-label" style="margin-bottom:6px;">' + escHtml(lbl) + '</div>' + body + '</div>'; };
 	var coreControls = hasCore
-		? (grp('zora-studio-lbl-poll', T('studio.poll_interval'), segBtns('data-zora-set-poll', [['1', '1s'], ['2', '2s'], ['5', '5s']])) +
+		? (grp('zora-studio-lbl-poll', T('studio.poll_interval'), segBtns('data-zora-set-poll', [['2', '2s'], ['5', '5s'], ['10', '10s']])) +
 			grp('zora-studio-lbl-slow-poll', T('studio.slow_poll_interval'), segBtns('data-zora-set-slow-poll', [['5', '5s'], ['15', '15s'], ['30', '30s']])) +
 			'<div class="switch-row"><div class="switch-info"><span class="switch-title" id="zora-studio-lbl-bento-title">' + escHtml(Ltxt('首页布局', 'Home Layout')) + '</span><span class="switch-desc" id="zora-studio-lbl-bento-desc">' + escHtml(Ltxt('重置所有卡片列宽、行高与显隐状态', 'Reset card widths, heights, and visibility')) + '</span></div>' +
 			'<button type="button" class="btn-tactile" id="zora-studio-reset-bento">' + escHtml(T('studio.reset_layout')) + '</button></div>')
@@ -1525,7 +1525,7 @@ return baseclass.extend({
 		root.querySelectorAll('[data-zora-set-poll]').forEach(function(b) {
 			b.addEventListener('click', function() {
 				var raw = Number(b.getAttribute('data-zora-set-poll'));
-				var sec = (raw === 1 || raw === 2 || raw === 5) ? raw : 2;
+				var sec = (raw === 2 || raw === 5 || raw === 10) ? raw : 2;
 				if (typeof zrpc.setPollIntervalSec === 'function') {
 					sec = zrpc.setPollIntervalSec(sec);
 				} else {
@@ -1888,7 +1888,7 @@ return baseclass.extend({
 
 	syncStudioUI: function() {
 		var pref = this.getThemePref(), surface = this.getSurfacePref(), wp = this.getWallpaperPref(), pollSec = 2, slowPollSec = 15;
-		try { var pv = Number(localStorage.getItem('zora_poll_sec') || '2'); if (pv === 1 || pv === 2 || pv === 5) pollSec = pv; } catch (e) {}
+		try { var pv = Number(localStorage.getItem('zora_poll_sec') || '2'); if (pv === 2 || pv === 5 || pv === 10) pollSec = pv; } catch (e) {}
 		if (typeof zrpc.getSlowPollIntervalSec === 'function') slowPollSec = zrpc.getSlowPollIntervalSec();
 		else { try { var svRaw = localStorage.getItem('zora_slow_poll_sec'); if (svRaw !== null && svRaw !== '') { var sv = Number(svRaw); if (sv === 5 || sv === 15 || sv === 30) slowPollSec = sv; else localStorage.setItem('zora_slow_poll_sec', '15'); } } catch (e) {} }
 		document.querySelectorAll('[data-zora-set-pref]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-zora-set-pref') === pref); });

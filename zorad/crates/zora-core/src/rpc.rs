@@ -3177,10 +3177,8 @@ impl ZoraDispatcher {
 
         let mut events_out: Vec<Value> = Vec::new();
         let mut ev_count_by_mac: HashMap<String, usize> = HashMap::new();
+        let mut events_24h: usize = 0;
         for ev in &doc.events {
-            if ev.ts < ev_cutoff {
-                continue;
-            }
             let emac = normalize_mac(&ev.mac).unwrap_or_else(|| ev.mac.clone());
             if suppressed_ghost_macs.contains(&emac) {
                 continue;
@@ -3215,8 +3213,11 @@ impl ZoraDispatcher {
                 "duration_s": ev.duration_s,
                 "inferred": ev.inferred,
             }));
-            if !emac.is_empty() {
-                *ev_count_by_mac.entry(emac).or_insert(0) += 1;
+            if ev.ts >= ev_cutoff {
+                events_24h += 1;
+                if !emac.is_empty() {
+                    *ev_count_by_mac.entry(emac).or_insert(0) += 1;
+                }
             }
         }
         events_out.sort_by_key(|a| Reverse(val_u64(a.get("ts"))));
@@ -3391,7 +3392,8 @@ impl ZoraDispatcher {
                 "offline_now": total_devices.saturating_sub(online_now),
                 "steady_online": steady_online,
                 "flapped_devices": ev_count_by_mac.len(),
-                "events_24h": events_out.len(),
+                "events_24h": events_24h,
+                "events_total": events_out.len(),
             },
             "devices": devices_tmp,
             "events": events_out,

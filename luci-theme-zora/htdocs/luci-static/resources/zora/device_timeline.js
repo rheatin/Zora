@@ -166,16 +166,19 @@ return baseclass.extend({
 			if (iv.mac) invByMac[String(iv.mac).toLowerCase()] = iv;
 			if (iv.ip) invByIp[iv.ip] = iv;
 		}
-		var events = [], joins24 = 0, leaves24 = 0;
+		var events = [], joins24 = 0, leaves24 = 0, cutoff24 = nowTs - 86400;
 		for (var j = 0; j < rawEvents.length; j++) {
 			var ev = rawEvents[j];
 			if (!ev || typeof ev !== 'object') continue;
+			var evTs = Number(ev.ts) || 0;
 			var emac = String(ev.mac || '').toLowerCase(), refDev = emac ? devByMac[emac] : null;
 			var eip = ev.ip || (refDev && refDev.ip) || '', inv = (emac && invByMac[emac]) || (eip && invByIp[eip]) || null;
 			var kind = (ev.kind === 'offline') ? 'offline' : 'online';
-			if (kind === 'online') joins24++; else leaves24++;
+			if (evTs >= cutoff24) {
+				if (kind === 'online') joins24++; else leaves24++;
+			}
 			events.push({
-				ts: Number(ev.ts) || 0, kind: kind, mac: emac, ip: eip || (inv && inv.ip) || '',
+				ts: evTs, kind: kind, mac: emac, ip: eip || (inv && inv.ip) || '',
 				name: ev.name || (refDev && refDev.name) || (inv && inv.host) || '',
 				host: ev.host || (refDev && refDev.host) || (inv && inv.host) || '',
 				vendor: ev.vendor || (refDev && refDev.vendor) || (inv && inv.vendor) || '',
@@ -190,8 +193,9 @@ return baseclass.extend({
 			return a.mac < b.mac ? -1 : (a.mac > b.mac ? 1 : 0);
 		});
 		var sum = (d.summary && typeof d.summary === 'object') ? d.summary : {};
+		var events24 = joins24 + leaves24;
 		return {
-			ts: nowTs, devByMac: devByMac, events: events, joins24: joins24, leaves24: leaves24,
+			ts: nowTs, devByMac: devByMac, events: events, events24: events24, joins24: joins24, leaves24: leaves24,
 			summary: {
 				total: sum.total_devices != null ? Number(sum.total_devices) : rawDevices.length,
 				online: sum.online_now != null ? Number(sum.online_now) : onlineCount,
@@ -380,7 +384,7 @@ return baseclass.extend({
 			var ie = snap.events[ii];
 			iconParts.push(ie.mac + ':' + (ie.name || '') + ':' + (ie.ip || '') + ':' + (ie.icon || '') + ':' + (ie.device_type || ''));
 		}
-		var sig = [this.mode, this.kindFilter, this.searchQuery, lang, w, h, snap.summary.online, snap.summary.steady, snap.joins24, snap.leaves24,
+		var sig = [this.mode, this.kindFilter, this.searchQuery, lang, w, h, snap.summary.online, snap.summary.steady, snap.events24, snap.joins24, snap.leaves24,
 			snap.events.length, ev0 ? ev0.ts : 0, ev0 ? ev0.kind : '', Math.floor((snap.ts || 0) / 60), iconParts.join(',')].join('|');
 		if (sig === this._lastRenderSig && scrollEl.childNodes.length > 0) return;
 
@@ -393,7 +397,8 @@ return baseclass.extend({
 
 		var filtered = this._filterEvents(snap.events), isFiltered = (this.kindFilter !== 'all' || !!this.searchQuery);
 		statsEl.innerHTML =
-			'<span>' + (en ? ('24h <strong>' + snap.events.length + '</strong> events') : ('24h 变更 <strong>' + snap.events.length + '</strong> 次')) + '</span>' +
+			'<span>' + (en ? ('24h <strong>' + snap.events24 + '</strong> events') : ('24h 变更 <strong>' + snap.events24 + '</strong> 次')) + '</span>' +
+			(snap.events.length > snap.events24 ? ('<span class="zora-ut-stat-sep">·</span><span>' + (en ? (snap.events.length + ' retained') : ('留存 ' + snap.events.length + ' 条')) + '</span>') : '') +
 			'<span class="zora-ut-stat-sep">·</span><span class="zora-ut-stat-up">↑ ' + snap.joins24 + (en ? ' Joined' : ' 上线') + '</span>' +
 			'<span class="zora-ut-stat-dn">↓ ' + snap.leaves24 + (en ? ' Left' : ' 离线') + '</span>' +
 			(snap.summary.steady > 0 ? ('<span class="zora-ut-stat-sep zora-ut-steady-sep">·</span><span class="zora-ut-steady">' +

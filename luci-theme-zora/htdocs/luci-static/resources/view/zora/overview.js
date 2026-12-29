@@ -646,7 +646,7 @@ return view.extend({
 		}
 		if (remotePrefs.poll_sec !== undefined && remotePrefs.poll_sec !== null && remotePrefs.poll_sec !== '') {
 			var pSec = Number(remotePrefs.poll_sec);
-			var pNorm = (pSec === 1 || pSec === 2 || pSec === 5) ? pSec : 2;
+			var pNorm = (pSec === 2 || pSec === 5 || pSec === 10) ? pSec : 2;
 			this.pollSec = (typeof zrpc.setPollIntervalSec === 'function') ? zrpc.setPollIntervalSec(pNorm, true) : pNorm;
 		}
 		if (remotePrefs.slow_poll_sec !== undefined && remotePrefs.slow_poll_sec !== null && remotePrefs.slow_poll_sec !== '') {
@@ -1413,7 +1413,7 @@ return view.extend({
 			var initTip = self.livePaused ? Ltxt('已暂停 · 点击恢复', 'Paused · Click to resume') : Ltxt(self.pollSec + 's 实时 · 点击暂停', self.pollSec + 's Live · Click to pause');
 			var liveBtn = makeIconBtn(self.livePaused ? SVG_LIVE_PLAY : SVG_LIVE_PAUSE, 'micro-pill zora-icon-pill ' + (self.livePaused ? 'is-paused' : 'is-live'), initTip, function() {
 				self.livePaused = !self.livePaused; self.updateClientsHeader(); self.updateOrbCard();
-				toast(self.livePaused ? Ltxt('已暂停实时采样', 'Live sampling paused') : Ltxt('已恢复 ' + self.pollSec + 's 实时采样', 'Resumed ' + self.pollSec + 's live sampling'));
+				toast(self.livePaused ? Ltxt('已暂停实时刷新', 'Live refresh paused') : Ltxt('已恢复 ' + self.pollSec + 's 实时刷新', 'Resumed ' + self.pollSec + 's live refresh'));
 			}, { 'id': 'zora-live-toggle', 'aria-pressed': self.livePaused ? 'true' : 'false' });
 			liveBtn._liveSig = (self.livePaused ? '1' : '0') + '|' + self.pollSec + '|' + zi18n.getLang();
 

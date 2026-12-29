@@ -1868,7 +1868,7 @@ check('P6.10c DNS/Flows log links sit at end of single .bento-body scroller (no 
 
 check('P6.11a Polling cadence tiers/defaults and legacy coercion are in lockstep', () => {
 	const cases = [
-		{ key: 'zora_poll_sec', get: zrpc.getPollIntervalSec, set: zrpc.setPollIntervalSec, tiers: [1, 2, 5], def: 2, legacy: 10 },
+		{ key: 'zora_poll_sec', get: zrpc.getPollIntervalSec, set: zrpc.setPollIntervalSec, tiers: [2, 5, 10], def: 2, legacy: 1 },
 		{ key: 'zora_slow_poll_sec', get: zrpc.getSlowPollIntervalSec, set: zrpc.setSlowPollIntervalSec, tiers: [5, 15, 30], def: 15, legacy: 10 },
 		{ key: 'zora_dns_poll_sec', get: zrpc.getDnsPollSec, set: zrpc.setDnsPollSec, tiers: [0, 1, 3, 10], def: 3, legacy: 5 },
 		{ key: 'zora_history_poll_sec', get: zrpc.getHistoryPollSec, set: zrpc.setHistoryPollSec, tiers: [5, 15, 30], def: 15, legacy: 60 },
