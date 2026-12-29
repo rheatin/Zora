@@ -15,8 +15,8 @@ use serde_json::{json, Map, Value};
 use crate::params::{param_bool, param_str};
 use crate::rpc::ZoraDispatcher;
 use crate::state::{
-    local_tm, normalize_mac, now_unix_secs, pid_alive, read_storage_policy, read_string_bounded,
-    read_trimmed, StoragePolicy,
+    local_tm, normalize_mac, now_unix_secs, pid_alive, read_meminfo, read_storage_policy_for_mem,
+    read_string_bounded, read_trimmed, StoragePolicy,
 };
 use crate::write_util::{
     append_evlog, http_download_to_file, read_json_object_fresh, read_json_value_fresh,
@@ -1574,6 +1574,10 @@ impl ZoraDispatcher {
                 let after = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appips));
                 Ok(before.saturating_sub(after))
             }
+            "timeslice_archive" | "timeslice-archive" => {
+                let archive_dir = crate::timeslice::archive_dir_for(sd);
+                Ok(crate::timeslice::clear_archive_dir(&archive_dir))
+            }
             "wal" => Ok(self.remove_paths_counting(&[
                 wd.join("snapshot.bin"),
                 wd.join("snapshot.bin.tmp"),
@@ -1591,6 +1595,7 @@ impl ZoraDispatcher {
                     "dns_log",
                     "flow_log",
                     "wan_pulse",
+                    "timeslice_archive",
                     "legacy",
                     "proxyledger",
                     "appstats",
@@ -1616,7 +1621,8 @@ impl ZoraDispatcher {
             Err(e) => return err_resp(e),
         };
 
-        let mut pol: StoragePolicy = read_storage_policy(&self.cfg.state_dir);
+        let mut pol: StoragePolicy =
+            read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
         for (k, v) in raw {
             let Some(f) = parse_finite_f64(&v) else {
                 return err_resp(format!("invalid value for {k}"));
@@ -1639,6 +1645,9 @@ impl ZoraDispatcher {
                 "evlog_max_lines" => pol.evlog_max_lines = n.clamp(200, 20000),
                 "dns_log_max_rows" => pol.dns_log_max_rows = n.clamp(500, 20000),
                 "flow_log_max_rows" => pol.flow_log_max_rows = n.clamp(500, 20000),
+                "timeslice_1m_hours" => pol.timeslice_1m_hours = n.clamp(0, 48),
+                "timeslice_1m_max_flows" => pol.timeslice_1m_max_flows = n.clamp(10, 100),
+                "timeslice_archive_days" => pol.timeslice_archive_days = n.clamp(0, 365),
                 _ => return err_resp(format!("unknown policy field: {k}")),
             }
         }
@@ -1705,6 +1714,20 @@ impl ZoraDispatcher {
             g.flush_tmp_if_due(now, 0, true, false);
         }
         self.invalidate_path(&self.tmp_path("zora-flow-log.jsonl"));
+
+        let eff_frames = crate::timeslice::effective_minute_ring_cap(
+            pol.timeslice_1m_hours,
+            pol.timeslice_archive_days,
+        );
+        if let Ok(mut g) = self.minute_slice_ring.lock() {
+            g.set_limits(eff_frames, pol.timeslice_1m_max_flows as usize);
+            g.save_tmpfs(&self.tmp_path("zora-timeslice-1m.json"));
+        }
+        self.invalidate_path(&self.tmp_path("zora-timeslice-1m.json"));
+        if pol.timeslice_archive_days > 0 {
+            let archive_dir = crate::timeslice::archive_dir_for(&self.cfg.state_dir);
+            crate::timeslice::prune_archive_dir(&archive_dir, pol.timeslice_archive_days, now);
+        }
 
         append_evlog(
             &self.cfg.tmp_dir,
@@ -3132,26 +3155,98 @@ mod tests {
 
         // storagepolicyset clamps dns_log_max_rows / flow_log_max_rows to 500..=20000 and resizes live rings
         let pol_res = disp.rpc_storagepolicyset(&json!({
-            "payload": {"dns_log_max_rows": 100, "flow_log_max_rows": 999999}
+            "payload": {
+                "dns_log_max_rows": 100,
+                "flow_log_max_rows": 999999,
+                "timeslice_1m_hours": 99,
+                "timeslice_1m_max_flows": 5
+            }
         }));
         assert_eq!(pol_res["success"], true);
         assert_eq!(pol_res["policy"]["dns_log_max_rows"], 500);
         assert_eq!(pol_res["policy"]["flow_log_max_rows"], 20000);
-        let persisted = read_storage_policy(&disp.cfg.state_dir);
+        assert_eq!(pol_res["policy"]["timeslice_1m_hours"], 48);
+        assert_eq!(pol_res["policy"]["timeslice_1m_max_flows"], 10);
+        let persisted = crate::state::read_storage_policy(&disp.cfg.state_dir);
         assert_eq!(persisted.dns_log_max_rows, 500);
         assert_eq!(persisted.flow_log_max_rows, 20000);
+        assert_eq!(persisted.timeslice_1m_hours, 48);
+        assert_eq!(persisted.timeslice_1m_max_flows, 10);
         assert_eq!(disp.dns_log.lock().unwrap().max_rows(), 500);
         assert_eq!(disp.dns_log.lock().unwrap().len(), 500);
         assert_eq!(disp.flow_log.lock().unwrap().max_rows(), 20000);
         assert_eq!(disp.flow_log.lock().unwrap().len(), 520);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().max_frames(), 48 * 60);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().max_flows(), 10);
 
-        // Shrink flow_log_max_rows to 500 -> trims live flow_log immediately
+        // Shrink flow_log_max_rows to 500 and disable timeslice_1m (hours=0) -> resizes/clears live rings
         let pol_res2 = disp.rpc_storagepolicyset(&json!({
-            "payload": {"flow_log_max_rows": 500}
+            "payload": {
+                "flow_log_max_rows": 500,
+                "timeslice_1m_hours": 0,
+                "timeslice_1m_max_flows": 250
+            }
         }));
         assert_eq!(pol_res2["success"], true);
         assert_eq!(pol_res2["policy"]["flow_log_max_rows"], 500);
+        assert_eq!(pol_res2["policy"]["timeslice_1m_hours"], 0);
+        assert_eq!(pol_res2["policy"]["timeslice_1m_max_flows"], 100);
         assert_eq!(disp.flow_log.lock().unwrap().len(), 500);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().max_frames(), 0);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().max_flows(), 100);
+        assert!(!disp.tmp_path("zora-timeslice-1m.json").exists());
+
+        // Enable timeslice_archive_days=999 (clamps to 365) while timeslice_1m_hours=0 ->
+        // minute_slice_ring automatically keeps ARCHIVE_HOT_RAM_FRAMES + 30 capacity to collect 1m frames
+        let arch_dir = crate::timeslice::archive_dir_for(&disp.cfg.state_dir);
+        let now_s = crate::state::now_unix_secs();
+        let d_today = crate::state::format_local_day(now_s as i64);
+        let d_old = crate::state::format_local_day((now_s.saturating_sub(20 * 86400)) as i64);
+        fs::create_dir_all(&arch_dir).unwrap();
+        fs::write(arch_dir.join(format!("{d_today}.jsonl.gz")), b"recent-gz").unwrap();
+        fs::write(arch_dir.join(format!("{d_old}.jsonl.gz")), b"expired-gz").unwrap();
+
+        let pol_res3 = disp.rpc_storagepolicyset(&json!({
+            "payload": {
+                "timeslice_1m_hours": 0,
+                "timeslice_archive_days": 999
+            }
+        }));
+        assert_eq!(pol_res3["success"], true);
+        assert_eq!(pol_res3["policy"]["timeslice_archive_days"], 365);
+        assert_eq!(
+            disp.minute_slice_ring.lock().unwrap().max_frames(),
+            crate::timeslice::ARCHIVE_HOT_RAM_FRAMES + 30
+        );
+        assert!(arch_dir.join(format!("{d_old}.jsonl.gz")).exists());
+
+        // Shrinking timeslice_archive_days to 7 immediately prunes the 20d old archive file
+        let pol_res4 = disp.rpc_storagepolicyset(&json!({
+            "payload": {
+                "timeslice_archive_days": 7
+            }
+        }));
+        assert_eq!(pol_res4["success"], true);
+        assert_eq!(pol_res4["policy"]["timeslice_archive_days"], 7);
+        assert!(arch_dir.join(format!("{d_today}.jsonl.gz")).exists());
+        assert!(!arch_dir.join(format!("{d_old}.jsonl.gz")).exists());
+
+        // storageclean target=timeslice_archive deletes remaining archive files and reports freed_bytes
+        let cl_arch =
+            disp.rpc_storageclean(&json!({"target": "timeslice_archive", "confirm": "yes"}));
+        assert_eq!(cl_arch["success"], true);
+        assert_eq!(cl_arch["freed_bytes"], 9);
+        assert!(!arch_dir.join(format!("{d_today}.jsonl.gz")).exists());
+
+        // Disable archive again so subsequent tests see clean defaults
+        let pol_res5 = disp.rpc_storagepolicyset(&json!({
+            "payload": {
+                "timeslice_1m_hours": 0,
+                "timeslice_archive_days": 0
+            }
+        }));
+        assert_eq!(pol_res5["policy"]["timeslice_archive_days"], 0);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().max_frames(), 0);
 
         // storageclean target=dns_log frees both tmpfs and flash files and clears memory
         let dns_expected_bytes = stat_file_bytes(&disp.tmp_path("zora-dns-log.jsonl"))

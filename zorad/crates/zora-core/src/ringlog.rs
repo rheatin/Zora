@@ -316,6 +316,11 @@ impl<T> PersistentRingLog<T> {
             .unwrap_or(0)
     }
 
+    /// Return the oldest retained entry (if any) in O(1).
+    pub fn front(&self) -> Option<&T> {
+        self.entries.front()
+    }
+
     /// Iterate entries from newest to oldest.
     pub fn iter_newest_first(&self) -> impl Iterator<Item = &T> {
         self.entries.iter().rev()

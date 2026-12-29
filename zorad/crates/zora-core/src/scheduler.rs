@@ -45,8 +45,8 @@ use crate::state::{
     clean_geo_ip, detect_wan_dev, format_local_day, format_local_hour, is_private_or_special_ip,
     local_tm, normalize_mac, now_unix_secs, proc_find_pid_by_name, read_arp_entries,
     read_conntrack_entries, read_dhcp_leases, read_global_ipv6, read_json_typed, read_meminfo,
-    read_storage_policy, read_string_bounded, read_temp_c, read_u64_file, scan_procs,
-    HARD_MEMORY_LIMIT_KB, SOFT_MEMORY_LIMIT_KB,
+    read_storage_policy, read_storage_policy_for_mem, read_string_bounded, read_temp_c,
+    read_u64_file, scan_procs, HARD_MEMORY_LIMIT_KB, SOFT_MEMORY_LIMIT_KB,
 };
 use crate::write_util::{
     append_evlog, is_trusted_proxy_target, load_trusted_proxy_cidrs, read_json_object_fresh,
@@ -3477,6 +3477,9 @@ impl ZoraDispatcher {
                     apps: client_app_list,
                 });
             }
+            let total_clients = clients.len();
+            let total_apps = apps.len();
+            let total_flows = flows.len();
             let snapshot = TickSnapshot {
                 ts: now,
                 dn_bps: tot_dd.saturating_add(tot_pd),
@@ -3484,7 +3487,32 @@ impl ZoraDispatcher {
                 clients,
                 apps,
                 flows,
+                total_clients,
+                total_apps,
+                total_flows,
             };
+            // Feed full un-truncated tick into the 1-minute rollup ring before 2s truncation.
+            let lat = self.latest_wan_pulse_latency();
+            {
+                let mut mring = self
+                    .minute_slice_ring
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if mring.max_frames() < crate::timeslice::ARCHIVE_HOT_RAM_FRAMES + 20 {
+                    let pol =
+                        read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
+                    if pol.timeslice_archive_days > 0 {
+                        let cap = crate::timeslice::effective_minute_ring_cap(
+                            pol.timeslice_1m_hours,
+                            pol.timeslice_archive_days,
+                        );
+                        mring.set_limits(cap, pol.timeslice_1m_max_flows as usize);
+                    }
+                }
+                if mring.record_tick(&snapshot, lat) {
+                    mring.save_tmpfs(&self.tmp_path("zora-timeslice-1m.json"));
+                }
+            }
             let mut ring = self
                 .snapshot_ring
                 .lock()
@@ -5004,10 +5032,83 @@ impl ZoraDispatcher {
             let mut log = self.flow_log.lock().unwrap_or_else(|e| e.into_inner());
             log.checkpoint_flash_if_due(now, FLASH_CHECKPOINT_SEC, force, self.cfg.read_only);
         }
+        self.flush_timeslice_archive_if_due(now, force);
         if force {
             self.update_final_watch(now, &[], true);
+            let mring = self
+                .minute_slice_ring
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            mring.save_tmpfs(&self.tmp_path("zora-timeslice-1m.json"));
         }
         self.flush_appstats_and_devapps(now, force);
+    }
+
+    /// Flush aged 1-minute time-slice frames to daily multi-member gzip archive every 900s
+    /// (leaving [`ARCHIVE_HOT_RAM_FRAMES`] hot in RAM) or all sealed frames on graceful shutdown
+    /// (`force == true`), evicting from RAM only after disk append succeeds.
+    fn flush_timeslice_archive_if_due(&self, now: u64, force: bool) {
+        if self.cfg.read_only {
+            return;
+        }
+        let pol = read_storage_policy(&self.cfg.state_dir);
+        if pol.timeslice_archive_days == 0 {
+            return;
+        }
+        let last = self.last_timeslice_archive_ts.load(Ordering::Relaxed);
+        if !force && last > 0 && now.saturating_sub(last) < FLASH_CHECKPOINT_SEC {
+            return;
+        }
+        let pol = read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
+        let keep_hot = if force {
+            0
+        } else {
+            crate::timeslice::ARCHIVE_HOT_RAM_FRAMES
+        };
+        let frames = {
+            let mut mring = self
+                .minute_slice_ring
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let min_cap = crate::timeslice::effective_minute_ring_cap(
+                pol.timeslice_1m_hours,
+                pol.timeslice_archive_days,
+            );
+            if mring.max_frames() < min_cap {
+                mring.set_limits(min_cap, pol.timeslice_1m_max_flows as usize);
+            }
+            mring.peek_archivable(keep_hot)
+        };
+        let archive_dir = crate::timeslice::archive_dir_for(&self.cfg.state_dir);
+        if let Some(last_ts) = frames.last().map(|f| f.ts) {
+            match crate::timeslice::flush_archive_frames(
+                &archive_dir,
+                &frames,
+                crate::timeslice::ARCHIVE_MIN_FREE_BYTES,
+            ) {
+                Ok(flushed) if flushed > 0 => {
+                    let mut mring = self
+                        .minute_slice_ring
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    mring.evict_through_ts(last_ts);
+                    mring.save_tmpfs(&self.tmp_path("zora-timeslice-1m.json"));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(
+                        dir = %archive_dir.display(),
+                        error = %e,
+                        frames = frames.len(),
+                        "timeslice archive flush failed; keeping frames in hot RAM"
+                    );
+                    self.last_timeslice_archive_ts.store(now, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+        crate::timeslice::prune_archive_dir(&archive_dir, pol.timeslice_archive_days, now);
+        self.last_timeslice_archive_ts.store(now, Ordering::Relaxed);
     }
 
     fn record_app_flow_deltas(&self, now: u64, events: &[FlowDeltaEvent]) {

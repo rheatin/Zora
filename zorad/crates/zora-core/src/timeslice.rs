@@ -1,26 +1,71 @@
-//! In-memory 2s time-slice snapshot ring + historical fallback queries for `snapshotslice`.
+//! In-memory 2s + 1m time-slice snapshot rings, optional cold gzip daily archive,
+//! and historical fallback queries for `snapshotslice`.
 //!
-//! The ring is pure RAM (never persisted to flash), strictly bounded by
-//! `SNAPSHOT_RING_CAP`, and keeps only compact Top-N summaries per 2s tick.
+//! Rings are strictly bounded and preserve true pre-truncation `total_*` counts
+//! alongside Top-N lists. When `timeslice_archive_days > 0`, sealed 1m frames
+//! older than [`ARCHIVE_HOT_RAM_FRAMES`] are flushed to daily multi-member
+//! `.jsonl.gz` files and evicted from hot RAM.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ringlog::{DnsLogEntry, FlowLogEntry, PersistentRingLog};
+use crate::state::{format_local_day, local_day_start_ts, parse_day_ts, statvfs_storage};
+use crate::write_util::write_stream_atomic;
 
 /// 5 minutes at the 2s `honkpoll` cadence.
 pub const SNAPSHOT_RING_CAP: usize = 150;
-pub const TOP_CLIENTS: usize = 12;
-pub const TOP_APPS: usize = 12;
-pub const TOP_CLIENT_APPS: usize = 5;
-pub const TOP_FLOWS: usize = 25;
+pub const TOP_CLIENTS: usize = 32;
+pub const TOP_APPS: usize = 32;
+pub const TOP_CLIENT_APPS: usize = 8;
+pub const TOP_FLOWS: usize = 50;
+
+pub const MINUTE_TOP_CLIENTS: usize = 64;
+pub const MINUTE_TOP_APPS: usize = 64;
+pub const MINUTE_TOP_CLIENT_APPS: usize = 8;
+pub const MINUTE_MAX_FRAMES_CAP: usize = 48 * 60;
+pub const MINUTE_MIN_FLOWS: usize = 10;
+pub const MINUTE_MAX_FLOWS: usize = 100;
+pub const MINUTE_DEFAULT_MAX_FLOWS: usize = 50;
+
+/// Hot RAM frames retained when cold gzip disk archiving is enabled (1 hour).
+pub const ARCHIVE_HOT_RAM_FRAMES: usize = 60;
+/// Minimum available bytes required on the archive filesystem before appending (32 MiB).
+pub const ARCHIVE_MIN_FREE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Effective 1-minute ring capacity given RAM hours and disk archive days.
+/// When archiving is enabled, keeps at least `ARCHIVE_HOT_RAM_FRAMES + 30` frames
+/// so sealed frames buffer safely between 15-minute archive flushes.
+pub fn effective_minute_ring_cap(hours: u64, archive_days: u64) -> usize {
+    let base = (hours as usize).saturating_mul(60);
+    if archive_days > 0 {
+        base.max(ARCHIVE_HOT_RAM_FRAMES + 30)
+    } else {
+        base
+    }
+}
+
+/// Directory storing daily cold gzip time-slice archives (`<state_dir>/timeslice`).
+pub fn archive_dir_for(state_dir: &Path) -> PathBuf {
+    state_dir.join("timeslice")
+}
 
 const SNAPSHOT_MATCH_RADIUS_SEC: u64 = 4;
 const SNAPSHOT_DNS_CAP: usize = 30;
-const HISTORY_FLOW_CAP: usize = 40;
-const HISTORY_DNS_CAP: usize = 40;
+const MINUTE_DNS_CAP: usize = 60;
+const HISTORY_FLOW_CAP: usize = 100;
+const HISTORY_DNS_CAP: usize = 80;
+const MAX_MINUTE_TMPFS_LOAD_BYTES: u64 = 32 * 1024 * 1024;
+const ACC_MAX_UNIQUE_CLIENTS: usize = 512;
+const ACC_MAX_UNIQUE_APPS: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SliceClientApp {
@@ -70,6 +115,27 @@ pub struct SliceFlow {
     pub bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SliceLatency {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wan_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss_pct: Option<f64>,
+}
+
+impl SliceLatency {
+    pub fn is_empty(&self) -> bool {
+        self.wan_ms.is_none()
+            && self.dns_ms.is_none()
+            && self.proxy_ms.is_none()
+            && self.loss_pct.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct TickSnapshot {
     pub ts: u64,
@@ -78,6 +144,12 @@ pub struct TickSnapshot {
     pub clients: Vec<SliceClient>,
     pub apps: Vec<SliceApp>,
     pub flows: Vec<SliceFlow>,
+    #[serde(default)]
+    pub total_clients: usize,
+    #[serde(default)]
+    pub total_apps: usize,
+    #[serde(default)]
+    pub total_flows: usize,
 }
 
 impl TickSnapshot {
@@ -90,16 +162,1146 @@ impl TickSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct MinuteSnapshot {
+    pub ts: u64,
+    pub samples: u32,
+    pub dn_bps: u64,
+    pub up_bps: u64,
+    pub clients: Vec<SliceClient>,
+    pub apps: Vec<SliceApp>,
+    pub flows: Vec<SliceFlow>,
+    #[serde(default)]
+    pub total_clients: usize,
+    #[serde(default)]
+    pub total_apps: usize,
+    #[serde(default)]
+    pub total_flows: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<SliceLatency>,
+}
+
+#[derive(Debug, Default)]
+struct LatencyAcc {
+    wan_sum: f64,
+    wan_n: u32,
+    dns_sum: f64,
+    dns_n: u32,
+    proxy_sum: f64,
+    proxy_n: u32,
+    loss_sum: f64,
+    loss_n: u32,
+}
+
+impl LatencyAcc {
+    fn feed(&mut self, lat: &SliceLatency) {
+        if let Some(v) = lat.wan_ms.filter(|v| v.is_finite() && *v > 0.0) {
+            self.wan_sum += v;
+            self.wan_n = self.wan_n.saturating_add(1);
+        }
+        if let Some(v) = lat.dns_ms.filter(|v| v.is_finite() && *v > 0.0) {
+            self.dns_sum += v;
+            self.dns_n = self.dns_n.saturating_add(1);
+        }
+        if let Some(v) = lat.proxy_ms.filter(|v| v.is_finite() && *v > 0.0) {
+            self.proxy_sum += v;
+            self.proxy_n = self.proxy_n.saturating_add(1);
+        }
+        if let Some(v) = lat.loss_pct.filter(|v| v.is_finite() && *v >= 0.0) {
+            self.loss_sum += v;
+            self.loss_n = self.loss_n.saturating_add(1);
+        }
+    }
+
+    fn finish(&self) -> Option<SliceLatency> {
+        let out = SliceLatency {
+            wan_ms: (self.wan_n > 0).then(|| round1(self.wan_sum / self.wan_n as f64)),
+            dns_ms: (self.dns_n > 0).then(|| round1(self.dns_sum / self.dns_n as f64)),
+            proxy_ms: (self.proxy_n > 0).then(|| round1(self.proxy_sum / self.proxy_n as f64)),
+            loss_pct: (self.loss_n > 0).then(|| round1(self.loss_sum / self.loss_n as f64)),
+        };
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct MinClientAppAcc {
+    class: String,
+    dn_bps_sum: u128,
+    up_bps_sum: u128,
+    total_bps_sum: u128,
+    direct_bps_sum: u128,
+    proxy_bps_sum: u128,
+    bytes: u64,
+    is_direct: bool,
+    is_proxy: bool,
+    flows: u32,
+}
+
+#[derive(Debug, Default)]
+struct MinClientAcc {
+    name: String,
+    total_bps_sum: u128,
+    direct_bps_sum: u128,
+    proxy_bps_sum: u128,
+    dn_bps_sum: u128,
+    up_bps_sum: u128,
+    bytes: u64,
+    apps: HashMap<String, MinClientAppAcc>,
+}
+
+#[derive(Debug, Default)]
+struct MinAppAcc {
+    class: String,
+    total_bps_sum: u128,
+}
+
+#[derive(Debug, Default)]
+struct MinFlowAcc {
+    is_direct: bool,
+    is_final: bool,
+    dn_bps_sum: u128,
+    up_bps_sum: u128,
+    bytes: u64,
+}
+
+type FlowKey = (String, String, String, String);
+
+#[derive(Debug)]
+struct MinuteAccumulator {
+    ts: u64,
+    samples: u32,
+    dn_bps_sum: u128,
+    up_bps_sum: u128,
+    clients: HashMap<String, MinClientAcc>,
+    apps: HashMap<String, MinAppAcc>,
+    flows: HashMap<FlowKey, MinFlowAcc>,
+    max_tick_clients: usize,
+    max_tick_apps: usize,
+    max_tick_flows: usize,
+    extra_clients_dropped: usize,
+    extra_apps_dropped: usize,
+    extra_flows_dropped: usize,
+    latency: LatencyAcc,
+}
+
+impl MinuteAccumulator {
+    fn new(min_ts: u64) -> Self {
+        Self {
+            ts: min_ts,
+            samples: 0,
+            dn_bps_sum: 0,
+            up_bps_sum: 0,
+            clients: HashMap::new(),
+            apps: HashMap::new(),
+            flows: HashMap::new(),
+            max_tick_clients: 0,
+            max_tick_apps: 0,
+            max_tick_flows: 0,
+            extra_clients_dropped: 0,
+            extra_apps_dropped: 0,
+            extra_flows_dropped: 0,
+            latency: LatencyAcc::default(),
+        }
+    }
+
+    fn feed(&mut self, snap: &TickSnapshot, latency: Option<SliceLatency>, max_flows: usize) {
+        self.samples = self.samples.saturating_add(1);
+        self.dn_bps_sum = self.dn_bps_sum.saturating_add(snap.dn_bps as u128);
+        self.up_bps_sum = self.up_bps_sum.saturating_add(snap.up_bps as u128);
+        self.max_tick_clients = self
+            .max_tick_clients
+            .max(snap.total_clients.max(snap.clients.len()));
+        self.max_tick_apps = self
+            .max_tick_apps
+            .max(snap.total_apps.max(snap.apps.len()));
+        self.max_tick_flows = self
+            .max_tick_flows
+            .max(snap.total_flows.max(snap.flows.len()));
+
+        for c in &snap.clients {
+            if !self.clients.contains_key(&c.ip) && self.clients.len() >= ACC_MAX_UNIQUE_CLIENTS {
+                self.extra_clients_dropped = self.extra_clients_dropped.saturating_add(1);
+                continue;
+            }
+            let acc = self.clients.entry(c.ip.clone()).or_default();
+            if acc.name.trim().is_empty() && !c.name.trim().is_empty() {
+                acc.name = c.name.clone();
+            }
+            acc.total_bps_sum = acc.total_bps_sum.saturating_add(c.total_bps as u128);
+            acc.direct_bps_sum = acc.direct_bps_sum.saturating_add(c.direct_bps as u128);
+            acc.proxy_bps_sum = acc.proxy_bps_sum.saturating_add(c.proxy_bps as u128);
+            acc.dn_bps_sum = acc.dn_bps_sum.saturating_add(c.dn_bps as u128);
+            acc.up_bps_sum = acc.up_bps_sum.saturating_add(c.up_bps as u128);
+            acc.bytes = acc.bytes.max(c.bytes);
+            for a in &c.apps {
+                let aacc = acc.apps.entry(a.app.clone()).or_default();
+                if aacc.class.is_empty() || (aacc.class == "other" && !a.class.is_empty()) {
+                    aacc.class = a.class.clone();
+                }
+                aacc.dn_bps_sum = aacc.dn_bps_sum.saturating_add(a.dn_bps as u128);
+                aacc.up_bps_sum = aacc.up_bps_sum.saturating_add(a.up_bps as u128);
+                aacc.total_bps_sum = aacc.total_bps_sum.saturating_add(a.total_bps as u128);
+                aacc.direct_bps_sum = aacc.direct_bps_sum.saturating_add(a.direct_bps as u128);
+                aacc.proxy_bps_sum = aacc.proxy_bps_sum.saturating_add(a.proxy_bps as u128);
+                aacc.bytes = aacc.bytes.max(a.bytes);
+                aacc.is_direct |= a.is_direct;
+                aacc.is_proxy |= a.is_proxy;
+                aacc.flows = aacc.flows.max(a.flows);
+            }
+        }
+
+        for a in &snap.apps {
+            if !self.apps.contains_key(&a.app) && self.apps.len() >= ACC_MAX_UNIQUE_APPS {
+                self.extra_apps_dropped = self.extra_apps_dropped.saturating_add(1);
+                continue;
+            }
+            let acc = self.apps.entry(a.app.clone()).or_default();
+            if acc.class.is_empty() || (acc.class == "other" && !a.class.is_empty()) {
+                acc.class = a.class.clone();
+            }
+            acc.total_bps_sum = acc.total_bps_sum.saturating_add(a.total_bps as u128);
+        }
+
+        let flow_acc_cap = max_flows.saturating_mul(6).max(300);
+        for f in &snap.flows {
+            let key = (
+                f.src_ip.clone(),
+                f.target.clone(),
+                f.app.clone(),
+                f.route.clone(),
+            );
+            if !self.flows.contains_key(&key) && self.flows.len() >= flow_acc_cap {
+                self.extra_flows_dropped = self.extra_flows_dropped.saturating_add(1);
+                continue;
+            }
+            let acc = self.flows.entry(key).or_default();
+            acc.is_direct |= f.is_direct;
+            acc.is_final |= f.is_final;
+            acc.dn_bps_sum = acc.dn_bps_sum.saturating_add(f.dn_bps as u128);
+            acc.up_bps_sum = acc.up_bps_sum.saturating_add(f.up_bps as u128);
+            acc.bytes = acc.bytes.max(f.bytes);
+        }
+
+        if let Some(lat) = latency.as_ref() {
+            self.latency.feed(lat);
+        }
+    }
+
+    fn finalize(&self, max_flows: usize) -> MinuteSnapshot {
+        let div = (self.samples.max(1)) as u128;
+        let total_clients = self
+            .clients
+            .len()
+            .saturating_add(self.extra_clients_dropped)
+            .max(self.max_tick_clients);
+        let total_apps = self
+            .apps
+            .len()
+            .saturating_add(self.extra_apps_dropped)
+            .max(self.max_tick_apps);
+        let total_flows = self
+            .flows
+            .len()
+            .saturating_add(self.extra_flows_dropped)
+            .max(self.max_tick_flows);
+
+        let mut clients: Vec<SliceClient> = self
+            .clients
+            .iter()
+            .map(|(ip, acc)| {
+                let mut apps: Vec<SliceClientApp> = acc
+                    .apps
+                    .iter()
+                    .map(|(app, a)| SliceClientApp {
+                        app: app.clone(),
+                        class: if a.class.is_empty() {
+                            "other".to_string()
+                        } else {
+                            a.class.clone()
+                        },
+                        dn_bps: (a.dn_bps_sum / div) as u64,
+                        up_bps: (a.up_bps_sum / div) as u64,
+                        total_bps: (a.total_bps_sum / div) as u64,
+                        bytes: a.bytes,
+                        direct_bps: (a.direct_bps_sum / div) as u64,
+                        proxy_bps: (a.proxy_bps_sum / div) as u64,
+                        is_direct: a.is_direct,
+                        is_proxy: a.is_proxy,
+                        flows: a.flows,
+                    })
+                    .collect();
+                apps.sort_by(|a, b| {
+                    b.total_bps
+                        .cmp(&a.total_bps)
+                        .then_with(|| b.bytes.cmp(&a.bytes))
+                        .then_with(|| a.app.cmp(&b.app))
+                });
+                apps.truncate(MINUTE_TOP_CLIENT_APPS);
+                SliceClient {
+                    ip: ip.clone(),
+                    name: acc.name.clone(),
+                    total_bps: (acc.total_bps_sum / div) as u64,
+                    direct_bps: (acc.direct_bps_sum / div) as u64,
+                    proxy_bps: (acc.proxy_bps_sum / div) as u64,
+                    dn_bps: (acc.dn_bps_sum / div) as u64,
+                    up_bps: (acc.up_bps_sum / div) as u64,
+                    bytes: acc.bytes,
+                    apps,
+                }
+            })
+            .collect();
+        clients.sort_by(|a, b| {
+            b.total_bps
+                .cmp(&a.total_bps)
+                .then_with(|| b.bytes.cmp(&a.bytes))
+                .then_with(|| a.ip.cmp(&b.ip))
+        });
+        clients.truncate(MINUTE_TOP_CLIENTS);
+
+        let mut apps: Vec<SliceApp> = self
+            .apps
+            .iter()
+            .map(|(app, acc)| SliceApp {
+                app: app.clone(),
+                class: if acc.class.is_empty() {
+                    "other".to_string()
+                } else {
+                    acc.class.clone()
+                },
+                total_bps: (acc.total_bps_sum / div) as u64,
+            })
+            .collect();
+        apps.sort_by(|a, b| {
+            b.total_bps
+                .cmp(&a.total_bps)
+                .then_with(|| a.app.cmp(&b.app))
+        });
+        apps.truncate(MINUTE_TOP_APPS);
+
+        let mut flows: Vec<SliceFlow> = self
+            .flows
+            .iter()
+            .map(|((src_ip, target, app, route), acc)| SliceFlow {
+                src_ip: src_ip.clone(),
+                target: target.clone(),
+                app: app.clone(),
+                route: route.clone(),
+                is_direct: acc.is_direct,
+                is_final: acc.is_final,
+                dn_bps: (acc.dn_bps_sum / div) as u64,
+                up_bps: (acc.up_bps_sum / div) as u64,
+                bytes: acc.bytes,
+            })
+            .collect();
+        flows.sort_by(|a, b| {
+            flow_sort_total(b)
+                .cmp(&flow_sort_total(a))
+                .then_with(|| b.bytes.cmp(&a.bytes))
+                .then_with(|| a.src_ip.cmp(&b.src_ip))
+                .then_with(|| a.target.cmp(&b.target))
+        });
+        flows.truncate(max_flows);
+
+        let total_clients = total_clients.max(clients.len());
+        let total_apps = total_apps.max(apps.len());
+        let total_flows = total_flows.max(flows.len());
+        MinuteSnapshot {
+            ts: self.ts,
+            samples: self.samples,
+            dn_bps: (self.dn_bps_sum / div) as u64,
+            up_bps: (self.up_bps_sum / div) as u64,
+            clients,
+            apps,
+            flows,
+            total_clients,
+            total_apps,
+            total_flows,
+            latency: self.latency.finish(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct MinuteRingDisk {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    frames: Vec<MinuteSnapshot>,
+}
+
+/// Bounded 1-minute time-slice ring stored in RAM with tmpfs-only atomic backup.
+#[derive(Debug)]
+pub struct MinuteSliceRing {
+    frames: VecDeque<MinuteSnapshot>,
+    max_frames: usize,
+    max_flows: usize,
+    current: Option<MinuteAccumulator>,
+}
+
+impl Default for MinuteSliceRing {
+    fn default() -> Self {
+        Self::new(24 * 60, MINUTE_DEFAULT_MAX_FLOWS)
+    }
+}
+
+impl MinuteSliceRing {
+    pub fn new(max_frames: usize, max_flows: usize) -> Self {
+        let clamped_frames = max_frames.min(MINUTE_MAX_FRAMES_CAP);
+        let clamped_flows = max_flows.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS);
+        Self {
+            frames: VecDeque::with_capacity(clamped_frames.min(256)),
+            max_frames: clamped_frames,
+            max_flows: clamped_flows,
+            current: None,
+        }
+    }
+
+    pub fn set_limits(&mut self, max_frames: usize, max_flows: usize) {
+        self.max_frames = max_frames.min(MINUTE_MAX_FRAMES_CAP);
+        self.max_flows = max_flows.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS);
+        if self.max_frames == 0 {
+            self.frames.clear();
+            self.current = None;
+            return;
+        }
+        while self.frames.len() > self.max_frames {
+            self.frames.pop_front();
+        }
+        for frame in &mut self.frames {
+            frame.flows.truncate(self.max_flows);
+        }
+    }
+
+    pub fn max_frames(&self) -> usize {
+        self.max_frames
+    }
+
+    pub fn max_flows(&self) -> usize {
+        self.max_flows
+    }
+
+    /// Accumulate a 2s `TickSnapshot` into the current 1-minute bucket.
+    /// Returns `true` when the minute rolled over and finalized a frame into `self.frames`.
+    pub fn record_tick(&mut self, snap: &TickSnapshot, latency: Option<SliceLatency>) -> bool {
+        if self.max_frames == 0 || snap.is_empty() || snap.ts == 0 {
+            return false;
+        }
+        let min_ts = snap.ts - (snap.ts % 60);
+        let mut rolled = false;
+
+        if let Some(cur) = self.current.as_mut() {
+            if min_ts < cur.ts {
+                return false;
+            }
+            if min_ts > cur.ts {
+                let finished = cur.finalize(self.max_flows);
+                if self.frames.back().is_some_and(|last| last.ts == finished.ts) {
+                    self.frames.pop_back();
+                }
+                self.frames.push_back(finished);
+                while self.frames.len() > self.max_frames {
+                    self.frames.pop_front();
+                }
+                let mut next = MinuteAccumulator::new(min_ts);
+                next.feed(snap, latency, self.max_flows);
+                self.current = Some(next);
+                rolled = true;
+            } else {
+                cur.feed(snap, latency, self.max_flows);
+            }
+        } else {
+            if self.frames.back().is_some_and(|last| min_ts < last.ts) {
+                return false;
+            }
+            let mut next = MinuteAccumulator::new(min_ts);
+            next.feed(snap, latency, self.max_flows);
+            self.current = Some(next);
+        }
+
+        rolled
+    }
+
+    /// Return a live snapshot of the in-progress current minute, if any samples were recorded.
+    pub fn snapshot_current(&self) -> Option<MinuteSnapshot> {
+        self.current
+            .as_ref()
+            .filter(|c| c.samples > 0)
+            .map(|c| c.finalize(self.max_flows))
+    }
+
+    pub fn oldest_ts(&self) -> Option<u64> {
+        self.frames
+            .front()
+            .map(|f| f.ts)
+            .or_else(|| self.current.as_ref().map(|c| c.ts))
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty() && self.current.is_none()
+    }
+
+    /// Return a clone of the oldest sealed frames beyond `keep_hot` without mutating the ring.
+    /// Call [`evict_oldest`] or [`evict_through_ts`] only after disk flush succeeds so failed
+    /// writes (e.g. `<32 MB` free) never lose data. Passing `keep_hot == 0` returns all sealed
+    /// frames for graceful shutdown.
+    pub fn peek_archivable(&self, keep_hot: usize) -> Vec<MinuteSnapshot> {
+        if self.frames.len() <= keep_hot {
+            return Vec::new();
+        }
+        let n = self.frames.len() - keep_hot;
+        self.frames.iter().take(n).cloned().collect()
+    }
+
+    /// Drop up to `n` oldest sealed frames from hot RAM (only after successful archive flush).
+    pub fn evict_oldest(&mut self, n: usize) {
+        let drop_n = n.min(self.frames.len());
+        for _ in 0..drop_n {
+            self.frames.pop_front();
+        }
+    }
+
+    /// Drop oldest sealed frames whose `ts <= max_ts` (race-safe after unlocked archive flush).
+    pub fn evict_through_ts(&mut self, max_ts: u64) {
+        let n = self.frames.iter().take_while(|f| f.ts <= max_ts).count();
+        self.evict_oldest(n);
+    }
+
+    /// Estimate current in-memory footprint in KiB for `storagestatus`.
+    pub fn est_ram_kb(&self) -> u64 {
+        let frame_bytes = |f: &MinuteSnapshot| -> usize {
+            std::mem::size_of::<MinuteSnapshot>()
+                + f.clients.len() * (std::mem::size_of::<SliceClient>() + 40)
+                + f.clients
+                    .iter()
+                    .map(|c| c.apps.len() * (std::mem::size_of::<SliceClientApp>() + 24))
+                    .sum::<usize>()
+                + f.apps.len() * (std::mem::size_of::<SliceApp>() + 24)
+                + f.flows.len() * (std::mem::size_of::<SliceFlow>() + 64)
+        };
+        let mut total: usize = self.frames.iter().map(frame_bytes).sum();
+        if let Some(cur) = self.snapshot_current() {
+            total = total.saturating_add(frame_bytes(&cur));
+        }
+        (total as u64).saturating_add(1023) / 1024
+    }
+
+    /// Atomically persist the 1-minute ring to tmpfs ONLY (never flash).
+    pub fn save_tmpfs(&self, path: &Path) {
+        if self.max_frames == 0 {
+            if let Err(e) = fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "timeslice_1m: failed to remove disabled tmpfs file"
+                    );
+                }
+            }
+            return;
+        }
+        let mut out_frames: Vec<MinuteSnapshot> =
+            Vec::with_capacity(self.frames.len().saturating_add(1));
+        out_frames.extend(self.frames.iter().cloned());
+        if let Some(cur) = self.snapshot_current() {
+            if out_frames.last().is_some_and(|f| f.ts == cur.ts) {
+                out_frames.pop();
+            }
+            out_frames.push(cur);
+        }
+        if out_frames.len() > self.max_frames {
+            let drop_n = out_frames.len() - self.max_frames;
+            out_frames.drain(0..drop_n);
+        }
+        let disk = MinuteRingDisk {
+            version: 1,
+            frames: out_frames,
+        };
+        if let Err(e) = write_stream_atomic(path, 0o644, |bw| {
+            serde_json::to_writer(bw, &disk)
+                .map_err(|err| format!("timeslice_1m serialize failed: {err}"))
+        }) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "timeslice_1m: tmpfs save failed"
+            );
+        }
+    }
+
+    /// Hydrate the 1-minute ring from a tmpfs JSON file, enforcing bounds safely.
+    pub fn load_tmpfs(path: &Path, max_frames: usize, max_flows: usize) -> Self {
+        let mut ring = Self::new(max_frames, max_flows);
+        if ring.max_frames == 0 {
+            return ring;
+        }
+        let Ok(file) = File::open(path) else {
+            return ring;
+        };
+        let reader = BufReader::new(file.take(MAX_MINUTE_TMPFS_LOAD_BYTES));
+        let Ok(mut disk) = serde_json::from_reader::<_, MinuteRingDisk>(reader) else {
+            return ring;
+        };
+        disk.frames.sort_by_key(|f| f.ts);
+        for mut f in disk.frames {
+            if f.ts == 0 {
+                continue;
+            }
+            f.ts -= f.ts % 60;
+            f.total_clients = f.total_clients.max(f.clients.len());
+            f.total_apps = f.total_apps.max(f.apps.len());
+            f.total_flows = f.total_flows.max(f.flows.len());
+            f.clients.truncate(MINUTE_TOP_CLIENTS);
+            for c in &mut f.clients {
+                c.apps.truncate(MINUTE_TOP_CLIENT_APPS);
+            }
+            f.apps.truncate(MINUTE_TOP_APPS);
+            f.flows.truncate(ring.max_flows);
+            if ring.frames.back().is_some_and(|last| last.ts == f.ts) {
+                ring.frames.pop_back();
+            }
+            ring.frames.push_back(f);
+            while ring.frames.len() > ring.max_frames {
+                ring.frames.pop_front();
+            }
+        }
+        ring
+    }
+
+    /// Query all 1-minute frames overlapping `[requested_ts - window_sec, requested_ts + window_sec]`
+    /// (including the live in-progress minute), merging multiple frames cleanly when needed.
+    pub fn query_window(&self, requested_ts: u64, window_sec: u64) -> Option<MinuteSnapshot> {
+        if self.max_frames == 0 {
+            return None;
+        }
+        let start = requested_ts.saturating_sub(window_sec);
+        let end = requested_ts.saturating_add(window_sec);
+        let cur_snap = self.snapshot_current();
+
+        let mut matched: Vec<MinuteSnapshot> = Vec::new();
+        for f in &self.frames {
+            if f.ts <= end && f.ts.saturating_add(59) >= start {
+                matched.push(f.clone());
+            }
+        }
+        if let Some(cur) = cur_snap.as_ref() {
+            if cur.ts <= end && cur.ts.saturating_add(59) >= start {
+                if matched.last().is_some_and(|f| f.ts == cur.ts) {
+                    matched.pop();
+                }
+                matched.push(cur.clone());
+            }
+        }
+
+        // If window_sec < 60 and nothing matched due to boundary math, check containing minute.
+        if matched.is_empty() && window_sec < 60 {
+            let target_min = requested_ts - (requested_ts % 60);
+            if let Some(cur) = cur_snap.filter(|c| c.ts == target_min) {
+                matched.push(cur);
+            } else if let Some(f) = self.frames.iter().rev().find(|f| f.ts == target_min) {
+                matched.push(f.clone());
+            }
+        }
+
+        if matched.is_empty() {
+            None
+        } else if matched.len() == 1 {
+            matched.into_iter().next()
+        } else {
+            Some(merge_minute_snapshots(&matched, requested_ts, self.max_flows))
+        }
+    }
+}
+
+fn parse_archive_filename_day_ts(name: &str) -> Option<u64> {
+    let stem = name.strip_suffix(".jsonl.gz")?;
+    let b = stem.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let ts = parse_day_ts(stem)?;
+    if ts < 0 || format_local_day(ts) != stem {
+        return None;
+    }
+    Some(ts as u64)
+}
+
+/// Append sealed 1-minute frames grouped by local `YYYY-MM-DD` as RFC 1952 multi-member gzip
+/// chunks to `<archive_dir>/<YYYY-MM-DD>.jsonl.gz`.
+/// Enforces a free-space floor (`min_free_bytes`) before writing so `/overlay` is never filled.
+pub fn flush_archive_frames(
+    archive_dir: &Path,
+    frames: &[MinuteSnapshot],
+    min_free_bytes: u64,
+) -> io::Result<usize> {
+    if frames.is_empty() {
+        return Ok(0);
+    }
+    fs::create_dir_all(archive_dir)?;
+    if let Some(avail_bytes) = (min_free_bytes > 0)
+        .then(|| archive_dir.to_str())
+        .flatten()
+        .and_then(statvfs_storage)
+        .map(|info| info.avail_kb.saturating_mul(1024))
+    {
+        if avail_bytes < min_free_bytes {
+            return Err(io::Error::other("low_disk_space"));
+        }
+    }
+
+    let mut by_day: BTreeMap<String, Vec<&MinuteSnapshot>> = BTreeMap::new();
+    for f in frames {
+        if f.ts == 0 {
+            continue;
+        }
+        let day = format_local_day(f.ts as i64);
+        by_day.entry(day).or_default().push(f);
+    }
+
+    let mut flushed = 0usize;
+    for (day, day_frames) in by_day {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        for f in &day_frames {
+            serde_json::to_writer(&mut encoder, f)
+                .map_err(|e| io::Error::other(format!("timeslice archive serialize: {e}")))?;
+            encoder.write_all(b"\n")?;
+        }
+        let gz_bytes = encoder.finish()?;
+        let path = archive_dir.join(format!("{day}.jsonl.gz"));
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        file.write_all(&gz_bytes)?;
+        file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+        }
+        flushed = flushed.saturating_add(day_frames.len());
+    }
+    Ok(flushed)
+}
+
+/// Remove `YYYY-MM-DD.jsonl.gz` files older than `keep_days` relative to `now_ts`.
+/// Does nothing when `keep_days == 0`. Returns number of files removed.
+pub fn prune_archive_dir(archive_dir: &Path, keep_days: u64, now_ts: u64) -> usize {
+    if keep_days == 0 {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(archive_dir) else {
+        return 0;
+    };
+    let cutoff = local_day_start_ts(now_ts.saturating_sub(keep_days.saturating_mul(86400)) as i64);
+    let cutoff_u64 = cutoff.max(0) as u64;
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(day_ts) = parse_archive_filename_day_ts(name) else {
+            continue;
+        };
+        if day_ts < cutoff_u64 && fs::remove_file(&path).is_ok() {
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
+}
+
+/// Delete all `YYYY-MM-DD.jsonl.gz` files in `archive_dir`, returning total bytes freed.
+pub fn clear_archive_dir(archive_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(archive_dir) else {
+        return 0;
+    };
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if parse_archive_filename_day_ts(name).is_none() {
+            continue;
+        }
+        let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(&path).is_ok() {
+            freed = freed.saturating_add(sz);
+        }
+    }
+    freed
+}
+
+/// Fast O(files) scan of `YYYY-MM-DD.jsonl.gz` files in `archive_dir` (zero decompression).
+/// Returns `(file_count, total_bytes, oldest_day_start_ts)`.
+pub fn archive_stats(archive_dir: &Path) -> (usize, u64, Option<u64>) {
+    let Ok(entries) = fs::read_dir(archive_dir) else {
+        return (0, 0, None);
+    };
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut oldest: Option<u64> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(day_ts) = parse_archive_filename_day_ts(name) else {
+            continue;
+        };
+        files = files.saturating_add(1);
+        bytes = bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        oldest = Some(oldest.map_or(day_ts, |o| o.min(day_ts)));
+    }
+    (files, bytes, oldest)
+}
+
+/// Query cold gzip daily archives overlapping `[requested_ts - window_sec, requested_ts + window_sec]`.
+/// Reads only the 1–2 daily `.jsonl.gz` files intersecting the window using [`MultiGzDecoder`],
+/// matching [`MinuteSliceRing::query_window`] overlap semantics and merging multiple frames identically.
+pub fn query_archive_window(
+    archive_dir: &Path,
+    requested_ts: u64,
+    window_sec: u64,
+    max_flows: usize,
+) -> Option<MinuteSnapshot> {
+    let start = requested_ts.saturating_sub(window_sec);
+    let end = requested_ts.saturating_add(window_sec);
+    let target_min = requested_ts - (requested_ts % 60);
+    let max_flows = max_flows.clamp(MINUTE_MIN_FLOWS, MINUTE_MAX_FLOWS);
+
+    // Candidate local dates covering [start - 60, end] (normally 1 file, 2 across midnight).
+    let scan_start = start.saturating_sub(60);
+    let d_start = format_local_day(scan_start as i64);
+    let d_end = format_local_day(end as i64);
+    let mut days = vec![d_start.clone()];
+    if d_end != d_start {
+        let mut cur = scan_start.saturating_add(86400);
+        while cur < end {
+            let d = format_local_day(cur as i64);
+            if !days.contains(&d) {
+                days.push(d);
+            }
+            cur = cur.saturating_add(86400);
+        }
+        if !days.contains(&d_end) {
+            days.push(d_end);
+        }
+    }
+
+    let mut matched_map: BTreeMap<u64, MinuteSnapshot> = BTreeMap::new();
+    let mut exact_fallback: Option<MinuteSnapshot> = None;
+
+    for day in days {
+        let path = archive_dir.join(format!("{day}.jsonl.gz"));
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let reader = BufReader::new(MultiGzDecoder::new(file));
+        for line in reader.lines() {
+            let Ok(raw) = line else {
+                break;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(mut f) = serde_json::from_str::<MinuteSnapshot>(trimmed) else {
+                continue;
+            };
+            if f.ts == 0 {
+                continue;
+            }
+            f.ts -= f.ts % 60;
+            if f.ts <= end && f.ts.saturating_add(59) >= start {
+                matched_map.insert(f.ts, f);
+            } else if window_sec < 60 && f.ts == target_min {
+                exact_fallback = Some(f);
+            }
+        }
+    }
+
+    let mut matched: Vec<MinuteSnapshot> = matched_map.into_values().collect();
+    if matched.is_empty() {
+        matched.extend(exact_fallback);
+    }
+    if matched.is_empty() {
+        None
+    } else if matched.len() == 1 {
+        let mut f = matched.into_iter().next()?;
+        f.total_clients = f.total_clients.max(f.clients.len());
+        f.total_apps = f.total_apps.max(f.apps.len());
+        f.total_flows = f.total_flows.max(f.flows.len());
+        f.flows.truncate(max_flows);
+        Some(f)
+    } else {
+        Some(merge_minute_snapshots(&matched, requested_ts, max_flows))
+    }
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn merge_minute_snapshots(
+    frames: &[MinuteSnapshot],
+    requested_ts: u64,
+    max_flows: usize,
+) -> MinuteSnapshot {
+    let mut best_ts = frames[0].ts;
+    let mut best_dist = best_ts.saturating_add(30).abs_diff(requested_ts);
+    let mut total_samples = 0u32;
+    let mut total_w = 0u128;
+    let mut dn_wsum = 0u128;
+    let mut up_wsum = 0u128;
+    let mut max_total_clients = 0usize;
+    let mut max_total_apps = 0usize;
+    let mut max_total_flows = 0usize;
+    let mut lat_acc = LatencyAcc::default();
+
+    let mut client_map: HashMap<String, MinClientAcc> = HashMap::new();
+    let mut app_map: HashMap<String, MinAppAcc> = HashMap::new();
+    let mut flow_map: HashMap<FlowKey, MinFlowAcc> = HashMap::new();
+
+    for f in frames {
+        let dist = f.ts.saturating_add(30).abs_diff(requested_ts);
+        if dist < best_dist {
+            best_dist = dist;
+            best_ts = f.ts;
+        }
+        let w = (f.samples.max(1)) as u128;
+        total_samples = total_samples.saturating_add(f.samples);
+        total_w = total_w.saturating_add(w);
+        dn_wsum = dn_wsum.saturating_add((f.dn_bps as u128).saturating_mul(w));
+        up_wsum = up_wsum.saturating_add((f.up_bps as u128).saturating_mul(w));
+        max_total_clients = max_total_clients.max(f.total_clients.max(f.clients.len()));
+        max_total_apps = max_total_apps.max(f.total_apps.max(f.apps.len()));
+        max_total_flows = max_total_flows.max(f.total_flows.max(f.flows.len()));
+
+        if let Some(lat) = f.latency.as_ref() {
+            lat_acc.feed(lat);
+        }
+
+        for c in &f.clients {
+            let acc = client_map.entry(c.ip.clone()).or_default();
+            if acc.name.trim().is_empty() && !c.name.trim().is_empty() {
+                acc.name = c.name.clone();
+            }
+            acc.total_bps_sum = acc
+                .total_bps_sum
+                .saturating_add((c.total_bps as u128).saturating_mul(w));
+            acc.direct_bps_sum = acc
+                .direct_bps_sum
+                .saturating_add((c.direct_bps as u128).saturating_mul(w));
+            acc.proxy_bps_sum = acc
+                .proxy_bps_sum
+                .saturating_add((c.proxy_bps as u128).saturating_mul(w));
+            acc.dn_bps_sum = acc
+                .dn_bps_sum
+                .saturating_add((c.dn_bps as u128).saturating_mul(w));
+            acc.up_bps_sum = acc
+                .up_bps_sum
+                .saturating_add((c.up_bps as u128).saturating_mul(w));
+            acc.bytes = acc.bytes.saturating_add(c.bytes);
+            for a in &c.apps {
+                let aacc = acc.apps.entry(a.app.clone()).or_default();
+                if aacc.class.is_empty() || (aacc.class == "other" && !a.class.is_empty()) {
+                    aacc.class = a.class.clone();
+                }
+                aacc.dn_bps_sum = aacc
+                    .dn_bps_sum
+                    .saturating_add((a.dn_bps as u128).saturating_mul(w));
+                aacc.up_bps_sum = aacc
+                    .up_bps_sum
+                    .saturating_add((a.up_bps as u128).saturating_mul(w));
+                aacc.total_bps_sum = aacc
+                    .total_bps_sum
+                    .saturating_add((a.total_bps as u128).saturating_mul(w));
+                aacc.direct_bps_sum = aacc
+                    .direct_bps_sum
+                    .saturating_add((a.direct_bps as u128).saturating_mul(w));
+                aacc.proxy_bps_sum = aacc
+                    .proxy_bps_sum
+                    .saturating_add((a.proxy_bps as u128).saturating_mul(w));
+                aacc.bytes = aacc.bytes.saturating_add(a.bytes);
+                aacc.is_direct |= a.is_direct;
+                aacc.is_proxy |= a.is_proxy;
+                aacc.flows = aacc.flows.saturating_add(a.flows);
+            }
+        }
+
+        for a in &f.apps {
+            let acc = app_map.entry(a.app.clone()).or_default();
+            if acc.class.is_empty() || (acc.class == "other" && !a.class.is_empty()) {
+                acc.class = a.class.clone();
+            }
+            acc.total_bps_sum = acc
+                .total_bps_sum
+                .saturating_add((a.total_bps as u128).saturating_mul(w));
+        }
+
+        for fl in &f.flows {
+            let key = (
+                fl.src_ip.clone(),
+                fl.target.clone(),
+                fl.app.clone(),
+                fl.route.clone(),
+            );
+            let acc = flow_map.entry(key).or_default();
+            acc.is_direct |= fl.is_direct;
+            acc.is_final |= fl.is_final;
+            acc.dn_bps_sum = acc
+                .dn_bps_sum
+                .saturating_add((fl.dn_bps as u128).saturating_mul(w));
+            acc.up_bps_sum = acc
+                .up_bps_sum
+                .saturating_add((fl.up_bps as u128).saturating_mul(w));
+            acc.bytes = acc.bytes.saturating_add(fl.bytes);
+        }
+    }
+
+    let div = total_w.max(1);
+    let total_clients = client_map.len().max(max_total_clients);
+    let total_apps = app_map.len().max(max_total_apps);
+    let total_flows = flow_map.len().max(max_total_flows);
+
+    let mut clients: Vec<SliceClient> = client_map
+        .into_iter()
+        .map(|(ip, acc)| {
+            let mut apps: Vec<SliceClientApp> = acc
+                .apps
+                .into_iter()
+                .map(|(app, a)| SliceClientApp {
+                    app,
+                    class: if a.class.is_empty() {
+                        "other".to_string()
+                    } else {
+                        a.class
+                    },
+                    dn_bps: (a.dn_bps_sum / div) as u64,
+                    up_bps: (a.up_bps_sum / div) as u64,
+                    total_bps: (a.total_bps_sum / div) as u64,
+                    bytes: a.bytes,
+                    direct_bps: (a.direct_bps_sum / div) as u64,
+                    proxy_bps: (a.proxy_bps_sum / div) as u64,
+                    is_direct: a.is_direct,
+                    is_proxy: a.is_proxy,
+                    flows: a.flows,
+                })
+                .collect();
+            apps.sort_by(|a, b| {
+                b.total_bps
+                    .cmp(&a.total_bps)
+                    .then_with(|| b.bytes.cmp(&a.bytes))
+                    .then_with(|| a.app.cmp(&b.app))
+            });
+            apps.truncate(MINUTE_TOP_CLIENT_APPS);
+            SliceClient {
+                ip,
+                name: acc.name,
+                total_bps: (acc.total_bps_sum / div) as u64,
+                direct_bps: (acc.direct_bps_sum / div) as u64,
+                proxy_bps: (acc.proxy_bps_sum / div) as u64,
+                dn_bps: (acc.dn_bps_sum / div) as u64,
+                up_bps: (acc.up_bps_sum / div) as u64,
+                bytes: acc.bytes,
+                apps,
+            }
+        })
+        .collect();
+    clients.sort_by(|a, b| {
+        b.total_bps
+            .cmp(&a.total_bps)
+            .then_with(|| b.bytes.cmp(&a.bytes))
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+    clients.truncate(MINUTE_TOP_CLIENTS);
+
+    let mut apps: Vec<SliceApp> = app_map
+        .into_iter()
+        .map(|(app, acc)| SliceApp {
+            app,
+            class: if acc.class.is_empty() {
+                "other".to_string()
+            } else {
+                acc.class
+            },
+            total_bps: (acc.total_bps_sum / div) as u64,
+        })
+        .collect();
+    apps.sort_by(|a, b| {
+        b.total_bps
+            .cmp(&a.total_bps)
+            .then_with(|| a.app.cmp(&b.app))
+    });
+    apps.truncate(MINUTE_TOP_APPS);
+
+    let mut flows: Vec<SliceFlow> = flow_map
+        .into_iter()
+        .map(|((src_ip, target, app, route), acc)| SliceFlow {
+            src_ip,
+            target,
+            app,
+            route,
+            is_direct: acc.is_direct,
+            is_final: acc.is_final,
+            dn_bps: (acc.dn_bps_sum / div) as u64,
+            up_bps: (acc.up_bps_sum / div) as u64,
+            bytes: acc.bytes,
+        })
+        .collect();
+    flows.sort_by(|a, b| {
+        flow_sort_total(b)
+            .cmp(&flow_sort_total(a))
+            .then_with(|| b.bytes.cmp(&a.bytes))
+            .then_with(|| a.src_ip.cmp(&b.src_ip))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    flows.truncate(max_flows);
+
+    MinuteSnapshot {
+        ts: best_ts,
+        samples: total_samples,
+        dn_bps: (dn_wsum / div) as u64,
+        up_bps: (up_wsum / div) as u64,
+        clients,
+        apps,
+        flows,
+        total_clients,
+        total_apps,
+        total_flows,
+        latency: lat_acc.finish(),
+    }
+}
+
 fn flow_sort_total(f: &SliceFlow) -> u64 {
     f.dn_bps.saturating_add(f.up_bps)
 }
 
 /// Sort/truncate Top-N lists and record one contiguous tick into the bounded ring.
+/// Preserves exact pre-truncation `total_*` counts before truncating.
 /// Empty frames are skipped; duplicate / <2s ticks coalesce by replacing the last frame.
 pub fn record_tick_snapshot(ring: &mut VecDeque<TickSnapshot>, mut snap: TickSnapshot) {
     if snap.is_empty() {
         return;
     }
+    snap.total_clients = snap.total_clients.max(snap.clients.len());
+    snap.total_apps = snap.total_apps.max(snap.apps.len());
+    snap.total_flows = snap.total_flows.max(snap.flows.len());
+
     snap.clients.sort_by(|a, b| {
         b.total_bps
             .cmp(&a.total_bps)
@@ -149,22 +1351,23 @@ fn dns_window_events(
     center_ts: u64,
     window_sec: u64,
     cap: usize,
-) -> Vec<Value> {
+) -> (Vec<Value>, usize) {
     let start = center_ts.saturating_sub(window_sec);
     let end = center_ts.saturating_add(window_sec);
     let mut out = Vec::with_capacity(cap.min(16));
+    let mut total = 0usize;
     for entry in dns_log.iter_newest_first() {
         if entry.ts < start || entry.ts > end {
             continue;
         }
-        if let Ok(v) = serde_json::to_value(entry) {
-            out.push(v);
-            if out.len() >= cap {
-                break;
+        total = total.saturating_add(1);
+        if out.len() < cap {
+            if let Ok(v) = serde_json::to_value(entry) {
+                out.push(v);
             }
         }
     }
-    out
+    (out, total)
 }
 
 fn flow_bytes(entry: &FlowLogEntry) -> u64 {
@@ -199,10 +1402,18 @@ fn flow_to_slice(entry: &FlowLogEntry) -> SliceFlow {
     }
 }
 
-fn aggregate_history_slice(
-    entries: &[&FlowLogEntry],
-    window_sec: u64,
-) -> (Vec<SliceClient>, Vec<SliceApp>, Vec<SliceFlow>, u64, u64) {
+struct HistorySliceAgg {
+    clients: Vec<SliceClient>,
+    apps: Vec<SliceApp>,
+    flows: Vec<SliceFlow>,
+    dn_bps: u64,
+    up_bps: u64,
+    total_clients: usize,
+    total_apps: usize,
+    total_flows: usize,
+}
+
+fn aggregate_history_slice(entries: &[&FlowLogEntry], window_sec: u64) -> HistorySliceAgg {
     #[derive(Default)]
     struct HistAppAcc {
         bytes: u64,
@@ -311,6 +1522,7 @@ fn aggregate_history_slice(
             .cmp(&a.total_bps)
             .then_with(|| a.ip.cmp(&b.ip))
     });
+    let total_clients = clients.len();
     clients.truncate(TOP_CLIENTS);
 
     let mut apps: Vec<SliceApp> = app_map
@@ -326,26 +1538,110 @@ fn aggregate_history_slice(
             .cmp(&a.total_bps)
             .then_with(|| a.app.cmp(&b.app))
     });
+    let total_apps = apps.len();
     apps.truncate(TOP_APPS);
 
+    let total_flows = entries.len();
     let flows: Vec<SliceFlow> = entries
         .iter()
         .take(HISTORY_FLOW_CAP)
         .map(|e| flow_to_slice(e))
         .collect();
-    (clients, apps, flows, hist_dn_bps, hist_up_bps)
+    HistorySliceAgg {
+        clients,
+        apps,
+        flows,
+        dn_bps: hist_dn_bps,
+        up_bps: hist_up_bps,
+        total_clients,
+        total_apps,
+        total_flows,
+    }
 }
 
-/// Query an exact 2s RAM frame within ±4s, otherwise fall back to flow/DNS log history
-/// within `[ts - window_sec, ts + window_sec]` and clearly mark it as approximate.
-pub fn query_snapshot_slice(
+#[allow(clippy::too_many_arguments)]
+fn build_minute_slice_response(
+    source: &str,
+    mframe: MinuteSnapshot,
+    dns_log: &PersistentRingLog<DnsLogEntry>,
+    ts: u64,
+    window_sec: u64,
+    cap_flows: usize,
+    fallback_latency: Option<SliceLatency>,
+    retention: Value,
+) -> Value {
+    let start = ts.saturating_sub(window_sec);
+    let end = ts.saturating_add(window_sec);
+    let (dns, total_dns) = dns_window_events(dns_log, ts, window_sec.max(30), MINUTE_DNS_CAP);
+    let latency = mframe
+        .latency
+        .filter(|l| !l.is_empty())
+        .or(fallback_latency);
+    let total_clients = mframe.total_clients.max(mframe.clients.len());
+    let total_apps = mframe.total_apps.max(mframe.apps.len());
+    let total_flows = mframe.total_flows.max(mframe.flows.len());
+    json!({
+        "success": true,
+        "running": true,
+        "source": source,
+        "approximate": false,
+        "requested_ts": ts,
+        "frame_ts": mframe.ts,
+        "samples": mframe.samples,
+        "window_sec": window_sec,
+        "window_start": start,
+        "window_end": end,
+        "dn_bps": mframe.dn_bps,
+        "up_bps": mframe.up_bps,
+        "clients": mframe.clients,
+        "apps": mframe.apps,
+        "flows": mframe.flows,
+        "dns": dns,
+        "total_clients": total_clients,
+        "total_apps": total_apps,
+        "total_flows": total_flows,
+        "total_dns": total_dns,
+        "cap_clients": MINUTE_TOP_CLIENTS,
+        "cap_apps": MINUTE_TOP_APPS,
+        "cap_flows": cap_flows,
+        "latency": latency,
+        "retention": retention,
+    })
+}
+
+/// Query in priority order:
+/// 1. Exact 2s RAM frame within ±4s (`snapshot_2s`),
+/// 2. 1-minute hot RAM/tmpfs rollup ring (`minute_ring_1m`),
+/// 3. Cold daily gzip disk archive when `archive_days > 0` (`archive_1m`),
+/// 4. Historical flow/DNS ring log fallback (`history_window`).
+#[allow(clippy::too_many_arguments)]
+pub fn query_snapshot_slice_with_minute(
     ring: &VecDeque<TickSnapshot>,
+    minute_ring: Option<&MinuteSliceRing>,
+    archive_dir: Option<&Path>,
+    archive_days: u64,
     flow_log: &PersistentRingLog<FlowLogEntry>,
     dns_log: &PersistentRingLog<DnsLogEntry>,
     ts: u64,
     window_sec: u64,
+    fallback_latency: Option<SliceLatency>,
 ) -> Value {
     let window_sec = window_sec.max(1);
+    let fallback_latency = fallback_latency.filter(|l| !l.is_empty());
+    let archive_oldest_ts = archive_dir
+        .filter(|_| archive_days > 0)
+        .and_then(|d| archive_stats(d).2);
+    let retention = json!({
+        "snapshot_oldest_ts": ring.front().map(|f| f.ts),
+        "minute_oldest_ts": minute_ring.and_then(|m| m.oldest_ts()),
+        "minute_hours": minute_ring.map(|m| (m.max_frames() / 60) as u64).unwrap_or(0),
+        "minute_max_flows": minute_ring.map(|m| m.max_flows() as u64).unwrap_or(0),
+        "archive_days": archive_days,
+        "archive_oldest_ts": archive_oldest_ts,
+        "flow_log_oldest_ts": flow_log.front().map(|e| e.ts),
+        "dns_log_oldest_ts": dns_log.front().map(|e| e.ts),
+    });
+
     let mut best: Option<&TickSnapshot> = None;
     let mut best_diff = u64::MAX;
     for frame in ring {
@@ -357,6 +1653,12 @@ pub fn query_snapshot_slice(
     }
 
     if let Some(frame) = best {
+        let (dns, total_dns) = dns_window_events(dns_log, frame.ts, window_sec, SNAPSHOT_DNS_CAP);
+        let latency = minute_ring
+            .and_then(|m| m.query_window(frame.ts, 30))
+            .and_then(|mf| mf.latency)
+            .filter(|l| !l.is_empty())
+            .or(fallback_latency);
         return json!({
             "success": true,
             "running": true,
@@ -370,8 +1672,50 @@ pub fn query_snapshot_slice(
             "clients": frame.clients,
             "apps": frame.apps,
             "flows": frame.flows,
-            "dns": dns_window_events(dns_log, frame.ts, window_sec, SNAPSHOT_DNS_CAP),
+            "dns": dns,
+            "total_clients": frame.total_clients.max(frame.clients.len()),
+            "total_apps": frame.total_apps.max(frame.apps.len()),
+            "total_flows": frame.total_flows.max(frame.flows.len()),
+            "total_dns": total_dns,
+            "cap_clients": TOP_CLIENTS,
+            "cap_apps": TOP_APPS,
+            "cap_flows": TOP_FLOWS,
+            "latency": latency,
+            "retention": retention,
         });
+    }
+
+    if let Some(mring) = minute_ring {
+        if let Some(mframe) = mring.query_window(ts, window_sec) {
+            return build_minute_slice_response(
+                "minute_ring_1m",
+                mframe,
+                dns_log,
+                ts,
+                window_sec,
+                mring.max_flows(),
+                fallback_latency,
+                retention,
+            );
+        }
+    }
+
+    if let Some(dir) = archive_dir.filter(|_| archive_days > 0) {
+        let max_flows = minute_ring
+            .map(|m| m.max_flows())
+            .unwrap_or(MINUTE_DEFAULT_MAX_FLOWS);
+        if let Some(aframe) = query_archive_window(dir, ts, window_sec, max_flows) {
+            return build_minute_slice_response(
+                "archive_1m",
+                aframe,
+                dns_log,
+                ts,
+                window_sec,
+                max_flows,
+                fallback_latency,
+                retention,
+            );
+        }
     }
 
     let start = ts.saturating_sub(window_sec);
@@ -383,8 +1727,8 @@ pub fn query_snapshot_slice(
         }
         selected.push(entry);
     }
-    let (clients, apps, flows, dn_bps, up_bps) = aggregate_history_slice(&selected, window_sec);
-    let dns = dns_window_events(dns_log, ts, window_sec, HISTORY_DNS_CAP);
+    let agg = aggregate_history_slice(&selected, window_sec);
+    let (dns, total_dns) = dns_window_events(dns_log, ts, window_sec, HISTORY_DNS_CAP);
 
     json!({
         "success": true,
@@ -396,20 +1740,39 @@ pub fn query_snapshot_slice(
         "window_sec": window_sec,
         "window_start": start,
         "window_end": end,
-        "dn_bps": dn_bps,
-        "up_bps": up_bps,
-        "clients": clients,
-        "apps": apps,
-        "flows": flows,
+        "dn_bps": agg.dn_bps,
+        "up_bps": agg.up_bps,
+        "clients": agg.clients,
+        "apps": agg.apps,
+        "flows": agg.flows,
         "dns": dns,
+        "total_clients": agg.total_clients,
+        "total_apps": agg.total_apps,
+        "total_flows": agg.total_flows,
+        "total_dns": total_dns,
+        "cap_clients": TOP_CLIENTS,
+        "cap_apps": TOP_APPS,
+        "cap_flows": HISTORY_FLOW_CAP,
+        "latency": fallback_latency,
+        "retention": retention,
     })
+}
+
+/// Thin compatibility wrapper calling [`query_snapshot_slice_with_minute`] without a 1m ring.
+pub fn query_snapshot_slice(
+    ring: &VecDeque<TickSnapshot>,
+    flow_log: &PersistentRingLog<FlowLogEntry>,
+    dns_log: &PersistentRingLog<DnsLogEntry>,
+    ts: u64,
+    window_sec: u64,
+) -> Value {
+    query_snapshot_slice_with_minute(ring, None, None, 0, flow_log, dns_log, ts, window_sec, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ringlog::{DnsLogEntry, FlowLogEntry, PersistentRingLog};
-    use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -519,17 +1882,17 @@ mod tests {
     #[test]
     fn test_top_n_sorting_and_truncation() {
         let mut ring = VecDeque::new();
-        let clients = (0..20)
+        let clients = (0..40)
             .map(|i| client(&format!("192.168.1.{i}"), (i + 1) * 10))
             .collect();
-        let apps = (0..20)
+        let apps = (0..40)
             .map(|i| SliceApp {
                 app: format!("App{i}"),
                 class: "other".to_string(),
                 total_bps: (i + 1) * 100,
             })
             .collect();
-        let flows = (0..25)
+        let flows = (0..60)
             .map(|i| flow("192.168.1.2", &format!("h{i}.example"), (i + 1) * 10, i))
             .collect();
         record_tick_snapshot(
@@ -541,15 +1904,19 @@ mod tests {
                 clients,
                 apps,
                 flows,
+                ..TickSnapshot::default()
             },
         );
         let snap = ring.back().unwrap();
         assert_eq!(snap.clients.len(), TOP_CLIENTS);
         assert_eq!(snap.apps.len(), TOP_APPS);
         assert_eq!(snap.flows.len(), TOP_FLOWS);
-        assert_eq!(snap.clients[0].ip, "192.168.1.19");
-        assert_eq!(snap.apps[0].app, "App19");
-        assert_eq!(snap.flows[0].target, "h24.example");
+        assert_eq!(snap.total_clients, 40);
+        assert_eq!(snap.total_apps, 40);
+        assert_eq!(snap.total_flows, 60);
+        assert_eq!(snap.clients[0].ip, "192.168.1.39");
+        assert_eq!(snap.apps[0].app, "App39");
+        assert_eq!(snap.flows[0].target, "h59.example");
     }
 
     #[test]
@@ -601,6 +1968,7 @@ mod tests {
                 total_bps: 123,
             }],
             flows: vec![flow("192.168.1.10", "youtube.com", 123, 456)],
+            ..TickSnapshot::default()
         };
         ring.push_back(snap);
         // ±4s boundary still matches exact snapshot; frame_ts is exact.
@@ -611,6 +1979,15 @@ mod tests {
             assert_eq!(res["clients"][0]["ip"], "192.168.1.10");
             assert_eq!(res["apps"][0]["class"], "video");
             assert_eq!(res["flows"][0]["target"], "youtube.com");
+            assert_eq!(res["total_clients"], 1);
+            assert_eq!(res["total_apps"], 1);
+            assert_eq!(res["total_flows"], 1);
+            assert_eq!(res["total_dns"], 40);
+            assert_eq!(res["cap_clients"], TOP_CLIENTS);
+            assert_eq!(res["cap_apps"], TOP_APPS);
+            assert_eq!(res["cap_flows"], TOP_FLOWS);
+            assert_eq!(res["retention"]["snapshot_oldest_ts"], 1000);
+            assert_eq!(res["retention"]["dns_log_oldest_ts"], 1000);
             let dns_hits = res["dns"].as_array().unwrap();
             assert_eq!(dns_hits.len(), SNAPSHOT_DNS_CAP);
             assert!(!dns_hits.iter().any(|d| d["domain"] == "old.example"));
@@ -629,9 +2006,9 @@ mod tests {
             dir.join("dns-flash.jsonl"),
             2000,
         );
-        for i in 0..50u64 {
+        for i in 0..95u64 {
             dns_log.push(DnsLogEntry {
-                ts: 1990 + i,
+                ts: 1975 + (i % 50),
                 client_ip: "192.168.1.10".to_string(),
                 client_name: "Mac".to_string(),
                 domain: format!("d{i}.example"),
@@ -668,8 +2045,14 @@ mod tests {
             dn: bytes - bytes / 4,
             bytes,
         };
-        for i in 0..45u64 {
-            flow_log.push(mk_flow(1980 + i, "192.168.1.10", "proxy", "YouTube", 1000));
+        for i in 0..115u64 {
+            flow_log.push(mk_flow(
+                1975 + (i % 50),
+                "192.168.1.10",
+                "proxy",
+                "YouTube",
+                1000,
+            ));
         }
         flow_log.push(mk_flow(2000, "192.168.1.11", "direct", "WeChat", 4000));
         flow_log.push(mk_flow(2500, "192.168.1.12", "direct", "Outside", 9000));
@@ -680,6 +2063,11 @@ mod tests {
         assert_eq!(res["approximate"], true);
         assert_eq!(res["flows"].as_array().unwrap().len(), HISTORY_FLOW_CAP);
         assert_eq!(res["dns"].as_array().unwrap().len(), HISTORY_DNS_CAP);
+        assert_eq!(res["total_flows"], 116);
+        assert_eq!(res["total_dns"], 95);
+        assert_eq!(res["total_clients"], 2);
+        assert_eq!(res["total_apps"], 2);
+        assert_eq!(res["cap_flows"], HISTORY_FLOW_CAP);
         let flows = res["flows"].as_array().unwrap();
         // Chronological selection is newest-first from the ring log; newest window entry is Direct.
         assert!(flows.iter().any(|f| f["src_ip"] == "192.168.1.11" && f["is_direct"] == true));
@@ -706,6 +2094,9 @@ mod tests {
             app_entry("AppB", 20, 20, true),
             app_entry("AppC", 30, 30, true),
             app_entry("AppD", 40, 40, true),
+            app_entry("AppE", 45, 45, true),
+            app_entry("AppF", 46, 46, true),
+            app_entry("AppG", 47, 47, true),
         ];
         c.dn_bps = 800;
         c.up_bps = 200;
@@ -730,9 +2121,12 @@ mod tests {
         assert_eq!(got.apps[0].app, "MidRateBigBytes");
         assert_eq!(got.apps[1].app, "HighRateSmallBytes");
         assert_eq!(got.apps[2].app, "LowRate");
-        assert_eq!(got.apps[3].app, "AppD");
-        assert_eq!(got.apps[4].app, "AppC");
-        assert!(got.apps.iter().all(|a| a.app != "AppB"));
+        assert_eq!(got.apps[3].app, "AppG");
+        assert_eq!(got.apps[4].app, "AppF");
+        assert_eq!(got.apps[5].app, "AppE");
+        assert_eq!(got.apps[6].app, "AppD");
+        assert_eq!(got.apps[7].app, "AppC");
+        assert!(got.apps.iter().all(|a| a.app != "AppB" && a.app != "AppA"));
     }
 
     #[test]
@@ -889,6 +2283,635 @@ mod tests {
         assert_eq!(res["clients"][0]["ip"], "192.168.1.10");
         assert_eq!(res["clients"][0]["total_bps"], 1000);
         assert_eq!(fs::read_dir(&state).unwrap().count(), before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_minute_slice_ring_rollover_and_live_current() {
+        let mut mring = MinuteSliceRing::new(60, 20);
+        assert!(mring.is_empty());
+        assert_eq!(mring.len(), 0);
+        assert_eq!(mring.oldest_ts(), None);
+
+        // Two 2s ticks inside minute 1200 (1200..1259)
+        let rolled1 = mring.record_tick(
+            &TickSnapshot {
+                ts: 1202,
+                dn_bps: 100,
+                up_bps: 20,
+                clients: vec![client("192.168.1.10", 120)],
+                apps: vec![SliceApp {
+                    app: "YouTube".to_string(),
+                    class: "video".to_string(),
+                    total_bps: 120,
+                }],
+                flows: vec![flow("192.168.1.10", "youtube.com", 120, 500)],
+                total_clients: 1,
+                total_apps: 1,
+                total_flows: 1,
+            },
+            Some(SliceLatency {
+                wan_ms: Some(10.0),
+                dns_ms: Some(4.0),
+                proxy_ms: Some(40.0),
+                loss_pct: Some(0.0),
+            }),
+        );
+        assert!(!rolled1);
+        assert_eq!(mring.len(), 0);
+        assert_eq!(mring.oldest_ts(), Some(1200));
+
+        let rolled2 = mring.record_tick(
+            &TickSnapshot {
+                ts: 1210,
+                dn_bps: 300,
+                up_bps: 60,
+                clients: vec![client("192.168.1.10", 360), client("192.168.1.11", 50)],
+                apps: vec![SliceApp {
+                    app: "YouTube".to_string(),
+                    class: "video".to_string(),
+                    total_bps: 360,
+                }],
+                flows: vec![flow("192.168.1.10", "youtube.com", 360, 1500)],
+                total_clients: 2,
+                total_apps: 1,
+                total_flows: 1,
+            },
+            Some(SliceLatency {
+                wan_ms: Some(20.0),
+                dns_ms: Some(6.0),
+                proxy_ms: Some(60.0),
+                loss_pct: Some(2.0),
+            }),
+        );
+        assert!(!rolled2);
+
+        // Live query before rollover sees averaged in-progress minute
+        let live = mring.query_window(1215, 10).unwrap();
+        assert_eq!(live.ts, 1200);
+        assert_eq!(live.samples, 2);
+        assert_eq!(live.dn_bps, 200);
+        assert_eq!(live.up_bps, 40);
+        assert_eq!(live.total_clients, 2);
+        assert_eq!(live.flows[0].bytes, 1500);
+        let lat = live.latency.unwrap();
+        assert_eq!(lat.wan_ms, Some(15.0));
+        assert_eq!(lat.dns_ms, Some(5.0));
+        assert_eq!(lat.proxy_ms, Some(50.0));
+        assert_eq!(lat.loss_pct, Some(1.0));
+
+        // Rollover into minute 1260 flushes minute 1200 into `frames`
+        let rolled3 = mring.record_tick(
+            &TickSnapshot {
+                ts: 1262,
+                dn_bps: 500,
+                up_bps: 100,
+                clients: vec![client("192.168.1.12", 600)],
+                ..TickSnapshot::default()
+            },
+            None,
+        );
+        assert!(rolled3);
+        assert_eq!(mring.len(), 1);
+        assert_eq!(mring.oldest_ts(), Some(1200));
+        assert!(mring.est_ram_kb() >= 1);
+    }
+
+    #[test]
+    fn test_minute_slice_ring_multi_minute_merge_and_latency() {
+        let mut mring = MinuteSliceRing::new(120, 25);
+        // Minute 3000
+        let mut c1 = client("192.168.1.10", 200);
+        c1.bytes = 1000;
+        mring.record_tick(
+            &TickSnapshot {
+                ts: 3010,
+                dn_bps: 200,
+                up_bps: 40,
+                clients: vec![c1],
+                apps: vec![SliceApp {
+                    app: "YouTube".to_string(),
+                    class: "video".to_string(),
+                    total_bps: 200,
+                }],
+                flows: vec![flow("192.168.1.10", "youtube.com", 200, 1000)],
+                total_clients: 10,
+                total_apps: 5,
+                total_flows: 30,
+            },
+            Some(SliceLatency {
+                wan_ms: Some(12.0),
+                dns_ms: Some(4.0),
+                proxy_ms: Some(30.0),
+                loss_pct: Some(0.0),
+            }),
+        );
+        // Minute 3060 (triggers rollover of 3000)
+        let mut c2 = client("192.168.1.10", 400);
+        c2.bytes = 2500;
+        let mut c3 = client("192.168.1.20", 100);
+        c3.bytes = 500;
+        assert!(mring.record_tick(
+            &TickSnapshot {
+                ts: 3070,
+                dn_bps: 400,
+                up_bps: 80,
+                clients: vec![c2, c3],
+                apps: vec![
+                    SliceApp {
+                        app: "YouTube".to_string(),
+                        class: "video".to_string(),
+                        total_bps: 400,
+                    },
+                    SliceApp {
+                        app: "WeChat".to_string(),
+                        class: "chat".to_string(),
+                        total_bps: 100,
+                    },
+                ],
+                flows: vec![
+                    flow("192.168.1.10", "youtube.com", 400, 2500),
+                    flow("192.168.1.20", "wx.qq.com", 100, 500),
+                ],
+                total_clients: 8,
+                total_apps: 6,
+                total_flows: 20,
+            },
+            Some(SliceLatency {
+                wan_ms: Some(18.0),
+                dns_ms: Some(6.0),
+                proxy_ms: Some(50.0),
+                loss_pct: Some(4.0),
+            }),
+        ));
+
+        // Window overlapping both minutes [3000..3059] and [3060..3119]
+        let merged = mring.query_window(3060, 45).unwrap();
+        assert_eq!(merged.samples, 2);
+        assert_eq!(merged.dn_bps, 300);
+        assert_eq!(merged.up_bps, 60);
+        assert_eq!(merged.total_clients, 10);
+        assert_eq!(merged.total_apps, 6);
+        assert_eq!(merged.total_flows, 30);
+        let mac = merged.clients.iter().find(|c| c.ip == "192.168.1.10").unwrap();
+        // Bytes summed across distinct minute frames
+        assert_eq!(mac.bytes, 3500);
+        assert_eq!(mac.total_bps, 300);
+        let yt_flow = merged
+            .flows
+            .iter()
+            .find(|f| f.target == "youtube.com")
+            .unwrap();
+        assert_eq!(yt_flow.bytes, 3500);
+        let lat = merged.latency.unwrap();
+        assert_eq!(lat.wan_ms, Some(15.0));
+        assert_eq!(lat.dns_ms, Some(5.0));
+        assert_eq!(lat.proxy_ms, Some(40.0));
+        assert_eq!(lat.loss_pct, Some(2.0));
+    }
+
+    #[test]
+    fn test_minute_slice_ring_tmpfs_save_load_roundtrip() {
+        let dir = test_dir("min-roundtrip");
+        let path = dir.join("zora-timeslice-1m.json");
+        let mut mring = MinuteSliceRing::new(120, 15);
+        for m in 0..3u64 {
+            let ts = 6000 + m * 60 + 5;
+            let flows = (0..25)
+                .map(|i| flow("192.168.1.10", &format!("f{m}-{i}.example"), (i + 1) * 10, i + 1))
+                .collect();
+            mring.record_tick(
+                &TickSnapshot {
+                    ts,
+                    dn_bps: 100 + m * 50,
+                    up_bps: 20,
+                    clients: vec![client("192.168.1.10", 100 + m * 50)],
+                    apps: vec![SliceApp {
+                        app: "Web".to_string(),
+                        class: "web".to_string(),
+                        total_bps: 100 + m * 50,
+                    }],
+                    flows,
+                    total_clients: 1,
+                    total_apps: 1,
+                    total_flows: 25,
+                },
+                Some(SliceLatency {
+                    wan_ms: Some(11.5),
+                    ..SliceLatency::default()
+                }),
+            );
+        }
+        mring.save_tmpfs(&path);
+        assert!(path.exists());
+
+        // Reload with tighter max_flows=10 -> truncates flows but preserves total_flows=25
+        let loaded = MinuteSliceRing::load_tmpfs(&path, 120, 10);
+        assert_eq!(loaded.len(), 3); // 2 finalized + 1 current flushed on save
+        assert_eq!(loaded.oldest_ts(), Some(6000));
+        let f0 = loaded.query_window(6010, 10).unwrap();
+        assert_eq!(f0.flows.len(), 10);
+        assert_eq!(f0.total_flows, 25);
+        assert_eq!(f0.latency.unwrap().wan_ms, Some(11.5));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_minute_slice_ring_disabled_mode_and_shrink_limits() {
+        let dir = test_dir("min-disabled");
+        let path = dir.join("zora-timeslice-1m.json");
+        let mut disabled = MinuteSliceRing::new(0, 20);
+        assert!(!disabled.record_tick(
+            &TickSnapshot {
+                ts: 1200,
+                dn_bps: 100,
+                clients: vec![client("192.168.1.2", 100)],
+                ..TickSnapshot::default()
+            },
+            None,
+        ));
+        assert!(disabled.is_empty());
+        assert_eq!(disabled.query_window(1200, 30), None);
+
+        // Active ring shrunk and then disabled clears RAM & removes tmpfs file
+        let mut active = MinuteSliceRing::new(10, 30);
+        for m in 0..6u64 {
+            active.record_tick(
+                &TickSnapshot {
+                    ts: 1200 + m * 60 + 2,
+                    dn_bps: 100,
+                    clients: vec![client("192.168.1.2", 100)],
+                    ..TickSnapshot::default()
+                },
+                None,
+            );
+        }
+        assert_eq!(active.len(), 5);
+        active.save_tmpfs(&path);
+        assert!(path.exists());
+
+        active.set_limits(2, 10);
+        assert_eq!(active.len(), 2);
+        assert_eq!(active.oldest_ts(), Some(1200 + 3 * 60));
+
+        active.set_limits(0, 10);
+        assert!(active.is_empty());
+        assert_eq!(active.len(), 0);
+        active.save_tmpfs(&path);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_query_snapshot_slice_priority_and_retention_metadata() {
+        let dir = test_dir("priority");
+        let dns_log = PersistentRingLog::open(
+            dir.join("dns-tmp.jsonl"),
+            dir.join("dns-flash.jsonl"),
+            2000,
+        );
+        let flow_log = PersistentRingLog::open(
+            dir.join("flow-tmp.jsonl"),
+            dir.join("flow-flash.jsonl"),
+            2000,
+        );
+        let mut ring = VecDeque::new();
+        record_tick_snapshot(
+            &mut ring,
+            TickSnapshot {
+                ts: 3600,
+                dn_bps: 500,
+                up_bps: 50,
+                clients: vec![client("192.168.1.10", 550)],
+                ..TickSnapshot::default()
+            },
+        );
+        let mut mring = MinuteSliceRing::new(6 * 60, 20);
+        mring.record_tick(
+            &TickSnapshot {
+                ts: 2405,
+                dn_bps: 222,
+                up_bps: 33,
+                clients: vec![client("192.168.1.20", 255)],
+                ..TickSnapshot::default()
+            },
+            Some(SliceLatency {
+                wan_ms: Some(14.2),
+                dns_ms: Some(3.1),
+                ..SliceLatency::default()
+            }),
+        );
+        mring.record_tick(
+            &TickSnapshot {
+                ts: 3600,
+                dn_bps: 500,
+                up_bps: 50,
+                clients: vec![client("192.168.1.10", 550)],
+                ..TickSnapshot::default()
+            },
+            Some(SliceLatency {
+                wan_ms: Some(9.5),
+                ..SliceLatency::default()
+            }),
+        );
+
+        // 1. Exact 2s snapshot hit takes precedence and inherits latency from 1m ring
+        let r2s = query_snapshot_slice_with_minute(
+            &ring,
+            Some(&mring),
+            None,
+            0,
+            &flow_log,
+            &dns_log,
+            3600,
+            30,
+            None,
+        );
+        assert_eq!(r2s["source"], "snapshot_2s");
+        assert_eq!(r2s["latency"]["wan_ms"], 9.5);
+        assert_eq!(r2s["retention"]["minute_hours"], 6);
+        assert_eq!(r2s["retention"]["minute_max_flows"], 20);
+        assert_eq!(r2s["retention"]["minute_oldest_ts"], 2400);
+        assert_eq!(r2s["retention"]["archive_days"], 0);
+        assert!(r2s["retention"]["archive_oldest_ts"].is_null());
+
+        // 2. Outside 2s ring but inside 1m ring -> serves minute_ring_1m
+        let r1m = query_snapshot_slice_with_minute(
+            &ring,
+            Some(&mring),
+            None,
+            0,
+            &flow_log,
+            &dns_log,
+            2410,
+            30,
+            None,
+        );
+        assert_eq!(r1m["source"], "minute_ring_1m");
+        assert_eq!(r1m["frame_ts"], 2400);
+        assert_eq!(r1m["dn_bps"], 222);
+        assert_eq!(r1m["cap_clients"], MINUTE_TOP_CLIENTS);
+        assert_eq!(r1m["cap_apps"], MINUTE_TOP_APPS);
+        assert_eq!(r1m["cap_flows"], 20);
+        assert_eq!(r1m["latency"]["wan_ms"], 14.2);
+        assert_eq!(r1m["latency"]["dns_ms"], 3.1);
+
+        // 3. Outside both rings -> falls back to history_window with fallback_latency
+        let rhist = query_snapshot_slice_with_minute(
+            &ring,
+            Some(&mring),
+            None,
+            0,
+            &flow_log,
+            &dns_log,
+            1000,
+            30,
+            Some(SliceLatency {
+                wan_ms: Some(25.0),
+                ..SliceLatency::default()
+            }),
+        );
+        assert_eq!(rhist["source"], "history_window");
+        assert_eq!(rhist["latency"]["wan_ms"], 25.0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_archive_multi_member_gzip_append_and_query_window() {
+        let dir = test_dir("archive-multigz");
+        let arch_dir = archive_dir_for(&dir);
+        let base_ts: u64 = 1_767_000_000;
+
+        let f1 = MinuteSnapshot {
+            ts: base_ts,
+            samples: 30,
+            dn_bps: 1000,
+            up_bps: 200,
+            clients: vec![client("192.168.1.10", 1200)],
+            apps: vec![SliceApp {
+                app: "YouTube".to_string(),
+                class: "video".to_string(),
+                total_bps: 1200,
+            }],
+            flows: vec![flow("192.168.1.10", "yt.example", 1200, 50_000)],
+            total_clients: 1,
+            total_apps: 1,
+            total_flows: 1,
+            latency: Some(SliceLatency {
+                wan_ms: Some(12.0),
+                ..SliceLatency::default()
+            }),
+        };
+        let f2 = MinuteSnapshot {
+            ts: base_ts + 60,
+            samples: 30,
+            dn_bps: 3000,
+            up_bps: 600,
+            clients: vec![client("192.168.1.20", 3600)],
+            apps: vec![SliceApp {
+                app: "Netflix".to_string(),
+                class: "video".to_string(),
+                total_bps: 3600,
+            }],
+            flows: vec![flow("192.168.1.20", "nf.example", 3600, 90_000)],
+            total_clients: 1,
+            total_apps: 1,
+            total_flows: 1,
+            latency: Some(SliceLatency {
+                wan_ms: Some(18.0),
+                ..SliceLatency::default()
+            }),
+        };
+
+        // Two separate flushes append two RFC 1952 gzip members to the same daily file
+        assert_eq!(flush_archive_frames(&arch_dir, &[f1], 0).unwrap(), 1);
+        assert_eq!(flush_archive_frames(&arch_dir, &[f2], 0).unwrap(), 1);
+
+        let (files, bytes, oldest) = archive_stats(&arch_dir);
+        assert_eq!(files, 1);
+        assert!(bytes > 0);
+        assert!(oldest.is_some());
+
+        // Single-minute query hits chunk 1 only ([base_ts+15, base_ts+45] inside [base_ts, base_ts+59])
+        let q1 = query_archive_window(&arch_dir, base_ts + 30, 15, 50).unwrap();
+        assert_eq!(q1.ts, base_ts);
+        assert_eq!(q1.dn_bps, 1000);
+        assert_eq!(q1.clients[0].ip, "192.168.1.10");
+
+        // Single-minute query hits chunk 2 only ([base_ts+75, base_ts+105] inside [base_ts+60, base_ts+119])
+        let q2 = query_archive_window(&arch_dir, base_ts + 90, 15, 50).unwrap();
+        assert_eq!(q2.ts, base_ts + 60);
+        assert_eq!(q2.dn_bps, 3000);
+        assert_eq!(q2.clients[0].ip, "192.168.1.20");
+
+        // Multi-minute query merges both chunks cleanly
+        let qm = query_archive_window(&arch_dir, base_ts + 55, 60, 50).unwrap();
+        assert_eq!(qm.samples, 60);
+        assert_eq!(qm.dn_bps, 2000);
+        assert_eq!(qm.up_bps, 400);
+        assert_eq!(qm.clients.len(), 2);
+        assert_eq!(qm.latency.as_ref().unwrap().wan_ms, Some(15.0));
+
+        // Free-space guard refuses write when min_free_bytes exceeds filesystem capacity
+        let low_err = flush_archive_frames(&arch_dir, &[qm], u64::MAX);
+        assert!(low_err.is_err());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_peek_archivable_evict_oldest_and_cold_archive_fallback() {
+        let dir = test_dir("archive-evict-fallback");
+        let arch_dir = archive_dir_for(&dir);
+        let dns_log = PersistentRingLog::open(
+            dir.join("dns-tmp.jsonl"),
+            dir.join("dns-flash.jsonl"),
+            2000,
+        );
+        let flow_log = PersistentRingLog::open(
+            dir.join("flow-tmp.jsonl"),
+            dir.join("flow-flash.jsonl"),
+            2000,
+        );
+        let ring = VecDeque::new();
+        let mut mring = MinuteSliceRing::new(effective_minute_ring_cap(0, 30), 25);
+        assert_eq!(mring.max_frames(), ARCHIVE_HOT_RAM_FRAMES + 30);
+
+        let base_ts: u64 = 1_767_000_000;
+        // Record 76 ticks across 76 distinct minutes -> 75 sealed frames + 1 in-progress
+        for m in 0..76u64 {
+            mring.record_tick(
+                &TickSnapshot {
+                    ts: base_ts + m * 60 + 5,
+                    dn_bps: 100 + m * 10,
+                    up_bps: 20,
+                    clients: vec![client("192.168.1.50", 120 + m * 10)],
+                    apps: vec![SliceApp {
+                        app: "Web".to_string(),
+                        class: "web".to_string(),
+                        total_bps: 120 + m * 10,
+                    }],
+                    flows: vec![flow("192.168.1.50", "host.example", 120 + m * 10, 1024)],
+                    total_clients: 1,
+                    total_apps: 1,
+                    total_flows: 1,
+                },
+                Some(SliceLatency {
+                    wan_ms: Some(8.5),
+                    ..SliceLatency::default()
+                }),
+            );
+        }
+        assert_eq!(mring.len(), 75);
+
+        // Peek beyond ARCHIVE_HOT_RAM_FRAMES (60) -> 15 oldest sealed frames, RAM unchanged
+        let archivable = mring.peek_archivable(ARCHIVE_HOT_RAM_FRAMES);
+        assert_eq!(archivable.len(), 15);
+        assert_eq!(archivable[0].ts, base_ts);
+        assert_eq!(archivable[14].ts, base_ts + 14 * 60);
+        assert_eq!(mring.len(), 75);
+
+        // Flush to gzip archive then evict from hot RAM down to ARCHIVE_HOT_RAM_FRAMES
+        let flushed = flush_archive_frames(&arch_dir, &archivable, 0).unwrap();
+        assert_eq!(flushed, 15);
+        mring.evict_oldest(flushed);
+        assert_eq!(mring.len(), ARCHIVE_HOT_RAM_FRAMES);
+        assert_eq!(mring.oldest_ts(), Some(base_ts + 15 * 60));
+
+        // Querying evicted minute hits cold gzip disk with source="archive_1m"
+        let cold = query_snapshot_slice_with_minute(
+            &ring,
+            Some(&mring),
+            Some(&arch_dir),
+            30,
+            &flow_log,
+            &dns_log,
+            base_ts + 3 * 60 + 30,
+            20,
+            None,
+        );
+        assert_eq!(cold["source"], "archive_1m");
+        assert_eq!(cold["approximate"], false);
+        assert_eq!(cold["frame_ts"], base_ts + 3 * 60);
+        assert_eq!(cold["dn_bps"], 130);
+        assert_eq!(cold["latency"]["wan_ms"], 8.5);
+        assert_eq!(cold["retention"]["archive_days"], 30);
+        assert!(cold["retention"]["archive_oldest_ts"].is_u64());
+
+        // Querying hot minute still hits RAM with source="minute_ring_1m"
+        let hot = query_snapshot_slice_with_minute(
+            &ring,
+            Some(&mring),
+            Some(&arch_dir),
+            30,
+            &flow_log,
+            &dns_log,
+            base_ts + 20 * 60 + 30,
+            20,
+            None,
+        );
+        assert_eq!(hot["source"], "minute_ring_1m");
+        assert_eq!(hot["frame_ts"], base_ts + 20 * 60);
+
+        // When archive_days == 0, evicted minute is NOT served from archive_1m
+        let disabled = query_snapshot_slice_with_minute(
+            &ring,
+            Some(&mring),
+            Some(&arch_dir),
+            0,
+            &flow_log,
+            &dns_log,
+            base_ts + 3 * 60 + 30,
+            20,
+            None,
+        );
+        assert_eq!(disabled["source"], "history_window");
+        assert_eq!(disabled["retention"]["archive_days"], 0);
+        assert!(disabled["retention"]["archive_oldest_ts"].is_null());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_prune_and_clear_archive_dir() {
+        let dir = test_dir("archive-prune");
+        let arch_dir = archive_dir_for(&dir);
+        fs::create_dir_all(&arch_dir).unwrap();
+
+        let now_ts: u64 = 1_767_000_000; // ~2025-12-29
+        let d_today = format_local_day(now_ts as i64);
+        let d_recent = format_local_day((now_ts - 5 * 86400) as i64);
+        let d_old = format_local_day((now_ts - 15 * 86400) as i64);
+        let d_ancient = format_local_day((now_ts - 40 * 86400) as i64);
+
+        for d in [&d_today, &d_recent, &d_old, &d_ancient] {
+            fs::write(arch_dir.join(format!("{d}.jsonl.gz")), b"dummy-gz").unwrap();
+        }
+        // Non-archive file should never be touched by prune or clear
+        fs::write(arch_dir.join("notes.txt"), b"keep-me").unwrap();
+
+        let (cnt0, bytes0, _) = archive_stats(&arch_dir);
+        assert_eq!(cnt0, 4);
+        assert_eq!(bytes0, 32);
+
+        // keep_days=0 is a no-op
+        assert_eq!(prune_archive_dir(&arch_dir, 0, now_ts), 0);
+        assert_eq!(archive_stats(&arch_dir).0, 4);
+
+        // keep_days=7 removes 15d and 40d files, preserving today and 5d
+        assert_eq!(prune_archive_dir(&arch_dir, 7, now_ts), 2);
+        assert!(arch_dir.join(format!("{d_today}.jsonl.gz")).exists());
+        assert!(arch_dir.join(format!("{d_recent}.jsonl.gz")).exists());
+        assert!(!arch_dir.join(format!("{d_old}.jsonl.gz")).exists());
+        assert!(!arch_dir.join(format!("{d_ancient}.jsonl.gz")).exists());
+        assert!(arch_dir.join("notes.txt").exists());
+
+        // clear_archive_dir removes remaining archive files and returns bytes freed
+        let freed = clear_archive_dir(&arch_dir);
+        assert_eq!(freed, 16);
+        assert_eq!(archive_stats(&arch_dir), (0, 0, None));
+        assert!(arch_dir.join("notes.txt").exists());
+
         let _ = fs::remove_dir_all(dir);
     }
 }

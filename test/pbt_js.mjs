@@ -2384,10 +2384,14 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(/\.zora-ts-route-pill\.is-direct\s*\{[^}]*var\(--direct-down\)/.test(css) && /\.zora-ts-route-pill\.is-proxy\s*\{[^}]*var\(--proxy-down\)/.test(css) && /\.zora-ts-route-pill\.is-mixed\s*\{/.test(css), 'route pill semantic CSS missing');
 	assert.ok(/@media \(max-width: 560px\)\s*\{[\s\S]*?\.zora-ts-dev-head[\s\S]*?\.zora-ts-app-flows/.test(css), '<=560px mobile wrapping CSS missing');
 	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-ts-dev-card\s*\{/.test(css), 'hierarchical cards need dark theme styling');
-	// Backend hierarchical schema + history nesting assertions.
+	// Backend hierarchical schema + history nesting + 1m ring / disk archive assertions.
 	const timesliceSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/timeslice.rs'), 'utf8');
 	const schedulerSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/scheduler.rs'), 'utf8');
-	assert.ok(timesliceSrc.includes('pub const TOP_CLIENT_APPS: usize = 5;') && timesliceSrc.includes('pub const TOP_FLOWS: usize = 25;'), 'TOP_CLIENT_APPS=5 / TOP_FLOWS=25 missing');
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	assert.ok(timesliceSrc.includes('pub const TOP_CLIENT_APPS: usize = 8;') && timesliceSrc.includes('pub const TOP_FLOWS: usize = 50;'), 'TOP_CLIENT_APPS=8 / TOP_FLOWS=50 missing');
+	assert.ok(timesliceSrc.includes('pub struct MinuteSliceRing'), 'MinuteSliceRing missing in timeslice.rs');
+	assert.ok(settingsSrc.includes('timeslice_archive_days') && settingsSrc.includes('zora-sp-ts-archive') && settingsSrc.includes('timeslice_archive'), 'timeslice_archive_days UI/storage wiring missing in settings.js');
+	assert.ok(overviewSrc.includes("source === 'archive_1m'") && overviewSrc.includes('ret.archive_oldest_ts') && overviewSrc.includes('ret.archive_days') && /\.zora-ts-badge\.is-archive\s*\{/.test(css), 'archive_1m drawer badge/retention support missing');
 	assert.ok(timesliceSrc.includes('pub struct SliceClientApp') && timesliceSrc.includes('pub apps: Vec<SliceClientApp>') && timesliceSrc.includes('pub dn_bps: u64') && timesliceSrc.includes('pub up_bps: u64') && timesliceSrc.includes('pub bytes: u64'), 'SliceClientApp / SliceClient nested fields missing');
 	assert.ok(timesliceSrc.includes('test_record_tick_snapshot_sorts_and_caps_client_apps') && timesliceSrc.includes('test_history_window_builds_nested_client_apps_with_routes'), 'Rust nested timeslice tests missing');
 	assert.ok(schedulerSrc.includes('SliceClientApp') && schedulerSrc.includes('TOP_CLIENT_APPS') && schedulerSrc.includes('client_apps'), 'scheduler per-device app aggregation missing');

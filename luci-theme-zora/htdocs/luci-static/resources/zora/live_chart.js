@@ -49,6 +49,13 @@ function fmtRateCompact(bytesPerSec) {
 	return (v / 1073741824).toFixed(2) + 'G';
 }
 
+function fmtBytesCompact(bytes) {
+	var v = Number(bytes) || 0;
+	if (!isFinite(v) || v <= 0) return '0B';
+	if (v >= 1099511627776) return (v / 1099511627776).toFixed(1).replace(/\.0$/, '') + 'T';
+	return fmtRateCompact(v);
+}
+
 function mkSvg(sz, attrs, body) { return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 24 24" ' + attrs + ' aria-hidden="true">' + body + '</svg>'; }
 var SVG_PAUSE_ICON = mkSvg(13, 'fill="currentColor"', '<rect x="5" y="4" width="5" height="16" rx="1.2"/><rect x="14" y="4" width="5" height="16" rx="1.2"/>');
 var SVG_PLAY_ICON = mkSvg(13, 'fill="currentColor"', '<polygon points="6 4 20 12 6 20 6 4"/>');
@@ -279,6 +286,24 @@ return baseclass.extend({
 	},
 
 	_isLiveMode: function() { return normalizeSpan(this.span) === '3m' && !this.zoomWindow; },
+
+	_timeSliceWindowSec: function() {
+		if (this._isLiveMode()) return 30;
+		var sp = normalizeSpan(this.span);
+		if (this.zoomWindow || sp === 'custom') {
+			var b = this._getViewBounds();
+			var spanSec = Math.max(1, (b && b.end && b.start) ? (b.end - b.start) : 180);
+			if (spanSec <= 600) return 30;
+			if (spanSec <= 7200) return 60;
+			if (spanSec <= 172800) return 300;
+			return 1800;
+		}
+		if (sp === '3m') return 30;
+		if (sp === '1h') return 60;
+		if (sp === '24h') return 300;
+		if (sp === '7d' || sp === '30d' || sp === '90d' || sp === '180d' || sp === 'all') return 1800;
+		return 30;
+	},
 
 	_bindViewportListener: function(box) {
 		var self = this, card = (box && box.closest) ? box.closest('.bento-card') : null;
@@ -863,7 +888,7 @@ return baseclass.extend({
 				if (!btn) return;
 				ev.stopPropagation();
 				var ts = Number(btn.getAttribute('data-lc-ts-inspect'));
-				if (isFinite(ts) && ts > 0) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: ts, source: 'live' } }));
+				if (isFinite(ts) && ts > 0) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: ts, source: 'live', windowSec: self._timeSliceWindowSec() } }));
 			});
 		}
 
@@ -922,7 +947,7 @@ return baseclass.extend({
 					var touchLike = coarsePointer || isCoarseEvent(ev);
 					if (!wasBrushing && Math.abs(curX - startX) < 6 && !touchLike) {
 						var clickPt = (self._plotState && self._plotState.pts && self._hoverIdx != null) ? self._plotState.pts[self._hoverIdx] : null;
-						if (clickPt && clickPt.ts != null) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: Number(clickPt.ts), source: 'live' } }));
+						if (clickPt && clickPt.ts != null) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: Number(clickPt.ts), source: 'live', windowSec: self._timeSliceWindowSec() } }));
 					}
 				}
 			};
@@ -1193,11 +1218,23 @@ return baseclass.extend({
 		var dot = function(c) { return '<span class="cbd-dot" style="background:' + c + '"></span>'; };
 		if (hoverIdx != null && hoverIdx >= 0 && hoverIdx < pts.length) {
 			var p = pts[hoverIdx];
+			var bucketSec = Math.max(1, Number(ps.stepSec) || fallbackStepForRes(res));
+			var isAggBucket = !ps.isLive && bucketSec >= 60;
+			var badgeTxtHover = fmtHoverTime(p.ts, res, ps.isLive) + (isAggBucket ? (' · ' + res) : '');
+			var buildSub = function(dRate, pRate, volBytes) {
+				var d = nonNeg(dRate), px = nonNeg(pRate);
+				if (d <= 0 && px <= 0) return '';
+				var parts = [];
+				if (d > 0 && px > 0) parts.push((en ? 'Dir ' : '直连 ') + fmtRateCompact(d) + ' / ' + (en ? 'Prx ' : '代理 ') + fmtRateCompact(px));
+				else parts.push(d > 0 ? directLbl : proxyLbl);
+				if (isAggBucket && nonNeg(volBytes) > 0) parts.push(fmtBytesCompact(volBytes));
+				return ' <span class="zlc-d-sub">(' + parts.join(' · ') + ')</span>';
+			};
 			var inspectLabel = en ? 'Inspect moment' : '透视此时刻';
 			var inspectBtn = (p.ts != null) ? ('<button type="button" class="zora-ts-inspect-btn zora-lc-ts-btn" data-lc-ts-inspect="' + esc(String(p.ts)) + '" title="' + esc(inspectLabel) + '" aria-label="' + esc(inspectLabel) + '">' + SVG_TS_INSPECT + '</button>') : '';
-			return '<span class="zlc-d-badge is-scrub">' + esc(fmtHoverTime(p.ts, res, ps.isLive) + ' · ' + res) + '</span>' + sep +
-				'<span class="zlc-d-item"><span class="cbd-dot" style="background:var(--direct-down)"></span><span class="zlc-d-text">↓ <strong>' + fmtRate(p.totDn) + '</strong> <span class="zlc-d-sub">(' + directLbl + ' ' + fmtRate(p.dd) + ' / ' + proxyLbl + ' ' + fmtRate(p.pd) + ' · ' + fmtBytes(p.dnB) + ')</span></span></span>' + sep +
-				'<span class="zlc-d-item"><span class="cbd-dot" style="background:var(--dir-up)"></span><span class="zlc-d-text">↑ <strong>' + fmtRate(p.totUp) + '</strong> <span class="zlc-d-sub">(' + directLbl + ' ' + fmtRate(p.du) + ' / ' + proxyLbl + ' ' + fmtRate(p.pu) + ' · ' + fmtBytes(p.upB) + ')</span></span></span>' + inspectBtn;
+			return '<span class="zlc-d-badge is-scrub">' + esc(badgeTxtHover) + '</span>' + sep +
+				'<span class="zlc-d-item"><span class="cbd-dot" style="background:var(--direct-down)"></span><span class="zlc-d-text">↓ <strong>' + fmtRate(p.totDn) + '</strong>' + buildSub(p.dd, p.pd, p.dnB) + '</span></span>' + sep +
+				'<span class="zlc-d-item"><span class="cbd-dot" style="background:var(--dir-up)"></span><span class="zlc-d-text">↑ <strong>' + fmtRate(p.totUp) + '</strong>' + buildSub(p.du, p.pu, p.upB) + '</span></span>' + inspectBtn;
 		}
 		if (!ps.isLive) {
 			var tot = ps.totals || { dd: 0, du: 0, pd: 0, pu: 0 };

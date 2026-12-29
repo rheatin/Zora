@@ -35,7 +35,7 @@ use crate::state::{
     de_opt_u64_lenient, de_string_or_default, de_u64_lenient, de_u64_map_or_empty,
     de_vec_or_empty, detect_wan_dev, format_local_day, is_private_or_special_ip,
     mask_notify_url, normalize_mac, now_unix_secs, parse_day_ts, read_json_typed, read_meminfo,
-    read_storage_policy, read_string_bounded, read_uci_option, MaybeObj,
+    read_storage_policy_for_mem, read_string_bounded, read_uci_option, MaybeObj,
 };
 
 /// ubus hard message ceiling (1 MiB) and safe payload budgets.
@@ -1832,7 +1832,7 @@ impl ZoraDispatcher {
     // 1. storagestatus
     // -------------------------------------------------------------------------
     pub(crate) fn rpc_storagestatus(&self) -> Value {
-        let pol = read_storage_policy(&self.cfg.state_dir);
+        let pol = read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
         let sd = &self.cfg.state_dir;
         let td = &self.cfg.tmp_dir;
 
@@ -2120,6 +2120,28 @@ impl ZoraDispatcher {
             &mut seen_tmpfs,
         );
 
+        // 9b. timeslice_archive (cold daily gzip 1m snapshots on disk)
+        let archive_dir = crate::timeslice::archive_dir_for(sd);
+        let (archive_files, archive_bytes, archive_oldest_ts) =
+            crate::timeslice::archive_stats(&archive_dir);
+        items.push(json!({
+            "id": "timeslice_archive",
+            "location": "flash",
+            "flash_bytes": archive_bytes,
+            "tmpfs_bytes": 0,
+            "bytes": archive_bytes,
+            "files": archive_files,
+            "oldest_ts": archive_oldest_ts,
+            "days": pol.timeslice_archive_days,
+            "retention": if pol.timeslice_archive_days > 0 {
+                format!("{}d rolling", pol.timeslice_archive_days)
+            } else {
+                "off".to_string()
+            },
+            "retention_days": pol.timeslice_archive_days,
+            "cleanable": true,
+        }));
+
         // 10. legacy (only when bytes > 0)
         push_item(
             &mut items,
@@ -2134,8 +2156,29 @@ impl ZoraDispatcher {
             &mut seen_tmpfs,
         );
 
-        let flash_total: u64 = seen_flash.values().copied().sum();
+        let flash_total: u64 = seen_flash
+            .values()
+            .copied()
+            .sum::<u64>()
+            .saturating_add(archive_bytes);
         let tmpfs_total: u64 = seen_tmpfs.values().copied().sum();
+        let timeslice_1m = {
+            let mring = self
+                .minute_slice_ring
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            json!({
+                "frames": mring.len(),
+                "oldest_ts": mring.oldest_ts(),
+                "hours": pol.timeslice_1m_hours,
+                "max_flows": pol.timeslice_1m_max_flows,
+                "est_ram_kb": mring.est_ram_kb(),
+                "archive_days": pol.timeslice_archive_days,
+                "archive_files": archive_files,
+                "archive_bytes": archive_bytes,
+                "archive_oldest_ts": archive_oldest_ts,
+            })
+        };
 
         json!({
             "success": true,
@@ -2144,6 +2187,7 @@ impl ZoraDispatcher {
             "flash_total_bytes": flash_total,
             "tmpfs_total_bytes": tmpfs_total,
             "policy": pol,
+            "timeslice_1m": timeslice_1m,
             "items": items,
         })
     }
@@ -4643,6 +4687,27 @@ mod tests {
         assert_eq!(flow_item["rows"], 3);
         assert_eq!(flow_item["max_rows"], 3500);
         assert_eq!(flow_item["cleanable"], true);
+
+        let ts1m = res.get("timeslice_1m").unwrap();
+        assert_eq!(ts1m["frames"], 0);
+        assert!(ts1m["oldest_ts"].is_null());
+        assert_eq!(ts1m["hours"], res["policy"]["timeslice_1m_hours"]);
+        assert_eq!(ts1m["max_flows"], res["policy"]["timeslice_1m_max_flows"]);
+        assert!(ts1m["est_ram_kb"].is_u64());
+        assert_eq!(ts1m["archive_days"], 0);
+        assert_eq!(ts1m["archive_files"], 0);
+        assert_eq!(ts1m["archive_bytes"], 0);
+        assert!(ts1m["archive_oldest_ts"].is_null());
+
+        let arch_item = items
+            .iter()
+            .find(|i| i["id"] == "timeslice_archive")
+            .unwrap();
+        assert_eq!(arch_item["bytes"], 0);
+        assert_eq!(arch_item["files"], 0);
+        assert!(arch_item["oldest_ts"].is_null());
+        assert_eq!(arch_item["days"], 0);
+        assert_eq!(arch_item["cleanable"], true);
     }
 
     #[tokio::test]

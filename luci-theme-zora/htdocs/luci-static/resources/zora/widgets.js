@@ -736,6 +736,173 @@ function formatGeoHtml(raw, cc) {
 	return '<span class="zora-geo-wrap">' + svg + (p.text ? ('<span class="zora-geo-txt">' + esc(p.text) + '</span>') : '') + '</span>';
 }
 
+function getDepStatus(depId, caps) {
+	var id = String(depId || '').trim();
+	var c = (caps && typeof caps === 'object') ? caps : {};
+	var deps = (c.deps && typeof c.deps === 'object') ? c.deps : null;
+	var d = (deps && deps[id] && typeof deps[id] === 'object') ? deps[id] : null;
+	if (d) {
+		var st = String(d.status || '').toLowerCase();
+		if (st !== 'running' && st !== 'stopped' && st !== 'readonly' && st !== 'missing') {
+			if (d.running === true) st = 'running';
+			else if (d.readonly === true) st = 'readonly';
+			else if (d.installed === true) st = 'stopped';
+			else st = 'missing';
+		}
+		return { status: st, info: d };
+	}
+	if (id === 'qosmate') {
+		return { status: c.qosmate === true ? 'running' : 'missing', info: { installed: c.qosmate === true, running: c.qosmate === true } };
+	}
+	if (id === 'proxy') {
+		if (c.proxy_active === true) return { status: 'running', info: { engine: c.proxy_label || c.proxy_engine || '' } };
+		if (c.proxy_engine && c.proxy_engine !== 'none') return { status: 'stopped', info: { engine: c.proxy_label || c.proxy_engine || '' } };
+		return { status: 'missing', info: {} };
+	}
+	if (id === 'autodirect') {
+		if (c.autodirect === true) return { status: 'running', info: { engine: c.proxy_label || c.proxy_engine || 'honk' } };
+		var adReason = String(c.autodirect_reason || '');
+		if (c.proxy_active === true && c.proxy_engine && c.proxy_engine !== 'honk' && c.proxy_engine !== 'none') {
+			return { status: 'readonly', info: { engine: c.proxy_label || c.proxy_engine } };
+		}
+		if (/\bjq\b/i.test(adReason)) {
+			return { status: 'missing', info: { has_jq: false, no_jq: true } };
+		}
+		return { status: 'missing', info: {} };
+	}
+	if (id === 'wg') {
+		return { status: c.wg_home === true ? 'running' : 'missing', info: { installed: c.wg_home === true, running: c.wg_home === true } };
+	}
+	if (id === 'dns_learn') {
+		if (c.dns_learn === true || (c.ebpf && c.ebpf.active === true)) return { status: 'running', info: { ebpf: !!(c.ebpf && c.ebpf.active) } };
+		var dlReason = String(c.dns_learn_reason || '');
+		if (dlReason && !/tcpdump|未安装/i.test(dlReason) && /(未运行|关闭|stopped|disabled)/i.test(dlReason)) {
+			return { status: 'stopped', info: {} };
+		}
+		return { status: 'missing', info: {} };
+	}
+	if (id === 'appid') {
+		if (c.has_tcpdump === false) return { status: 'missing', info: { has_tcpdump: false } };
+		if (c.has_tcpdump === true || c.dns_learn === true || (c.ebpf && c.ebpf.active === true)) return { status: 'running', info: { has_tcpdump: true } };
+		if (/tcpdump/i.test(String(c.dns_learn_reason || ''))) return { status: 'missing', info: { has_tcpdump: false } };
+		return { status: 'running', info: {} };
+	}
+	if (id === 'geoip') {
+		var hasGeo = c.geoip_ready === true || c.has_geoip === true || c.geoip === true;
+		return { status: hasGeo ? 'running' : 'missing', info: { installed: hasGeo } };
+	}
+	if (id === 'dnsmasq') {
+		if (c.dnsmasq === false) return { status: 'stopped', info: { installed: true, running: false } };
+		return { status: 'running', info: { installed: true, running: true } };
+	}
+	return { status: 'missing', info: {} };
+}
+
+function renderDepGuideHtml(depId, caps, opts) {
+	var id = String(depId || '').trim();
+	var o = opts || {};
+	var st = getDepStatus(id, caps);
+	var status = st.status || 'missing';
+	var info = st.info || {};
+	if (o.hideWhenRunning && status === 'running') return '';
+
+	var statusKey = status === 'running' ? 'dep.status_running'
+		: (status === 'stopped' ? 'dep.status_stopped'
+		: (status === 'readonly' ? 'dep.status_readonly' : 'dep.status_missing'));
+	var badgeTone = status === 'running' ? 'is-ok' : (status === 'stopped' || status === 'readonly' ? 'is-warn' : 'is-danger');
+	var title = zi18n.t('dep.' + id + '.title');
+
+	var isNoJq = (id === 'autodirect') && (info.has_jq === false || info.no_jq === true || info.missing_jq === true || info.reason_code === 'no_jq');
+	var desc = '';
+	if (id === 'autodirect' && isNoJq) {
+		desc = zi18n.t('dep.autodirect.no_jq');
+	} else if (id === 'autodirect' && status === 'readonly') {
+		var eng = info.engine || info.engine_label || (caps && (caps.proxy_label || caps.proxy_engine)) || 'OpenClash/sing-box';
+		desc = zi18n.t('dep.autodirect.readonly', { engine: eng });
+	} else if (status === 'stopped' && zi18n.DICT && zi18n.DICT.zh && Object.prototype.hasOwnProperty.call(zi18n.DICT.zh, 'dep.' + id + '.stopped')) {
+		desc = zi18n.t('dep.' + id + '.stopped');
+	} else {
+		desc = zi18n.t('dep.' + id + '.desc');
+	}
+
+	var cmd = '';
+	var actionHtml = '';
+	if (id === 'geoip') {
+		if (status !== 'running') {
+			actionHtml = '<div class="zora-dep-act-row"><button type="button" class="btn-tactile is-xs zora-dep-goto" data-dep-goto="feeds">' + esc(zi18n.t('dep.goto_feeds')) + '</button></div>';
+		}
+	} else if (status !== 'running') {
+		if (id === 'qosmate') {
+			cmd = status === 'stopped'
+				? '/etc/init.d/qosmate enable && /etc/init.d/qosmate start'
+				: 'sh -c "$(wget -O - https://raw.githubusercontent.com/hudra0/qosmate/main/install.sh)"';
+		} else if (id === 'autodirect') {
+			if (isNoJq) cmd = 'apk add jq   # OpenWrt 25+  |  opkg install jq';
+			else if (status === 'stopped') cmd = '/etc/init.d/honk start';
+			else if (status === 'missing') cmd = '# OpenWrt 25+ (apk) / 24- (opkg): install Honk, OpenClash, or sing-box';
+		} else if (id === 'proxy') {
+			cmd = status === 'stopped'
+				? '/etc/init.d/honk start'
+				: '# OpenWrt 25+ (apk) / 24- (opkg): install Honk, OpenClash, or sing-box';
+		} else if (id === 'wg') {
+			cmd = status === 'stopped'
+				? '/etc/init.d/wg-home start'
+				: 'apk add kmod-wireguard wireguard-tools   # or sing-box / wireguard-go';
+		} else if (id === 'dns_learn') {
+			cmd = status === 'stopped'
+				? '/etc/init.d/zora-dnslearn start'
+				: 'apk add tcpdump   # OpenWrt 25+  |  opkg install tcpdump';
+		} else if (id === 'appid') {
+			cmd = 'apk add tcpdump   # OpenWrt 25+  |  opkg install tcpdump';
+		} else if (id === 'dnsmasq') {
+			cmd = '/etc/init.d/dnsmasq start';
+		}
+		if (cmd) {
+			actionHtml = '<div class="zora-dep-cmd-row">' +
+				'<code class="zora-dep-cmd mono">' + esc(cmd) + '</code>' +
+				'<button type="button" class="btn-ghost is-xs zora-dep-copy" data-dep-copy="' + esc(cmd) + '">' + esc(zi18n.t('dep.copy_cmd')) + '</button>' +
+			'</div>';
+		}
+	}
+
+	return '<div class="zora-dep-guide is-' + esc(status) + (o.compact ? ' is-compact' : '') + '" data-dep-id="' + esc(id) + '">' +
+		'<div class="zora-dep-head">' +
+			'<span class="zora-dep-title">' + esc(title) + '</span>' +
+			'<span class="badge-pill is-xs ' + badgeTone + ' zora-dep-badge is-' + esc(status) + '">' + esc(zi18n.t(statusKey)) + '</span>' +
+		'</div>' +
+		'<div class="zora-dep-desc">' + esc(desc) + '</div>' +
+		actionHtml +
+	'</div>';
+}
+
+function bindDepGuideActions(root) {
+	if (!root || root._zoraDepBound) return;
+	root._zoraDepBound = true;
+	root.addEventListener('click', function(ev) {
+		var copyBtn = ev.target && ev.target.closest ? ev.target.closest('[data-dep-copy]') : null;
+		if (copyBtn) {
+			ev.stopPropagation();
+			var txt = String(copyBtn.getAttribute('data-dep-copy') || '').trim();
+			if (txt) {
+				dom.copyText(txt, function() {
+					toast(zi18n.t('dep.copied'), 'ok');
+				}, function() {
+					toast(L('复制失败', 'Copy failed'), 'warn');
+				});
+			}
+			return;
+		}
+		var gotoBtn = ev.target && ev.target.closest ? ev.target.closest('[data-dep-goto]') : null;
+		if (gotoBtn) {
+			ev.stopPropagation();
+			var targetTab = String(gotoBtn.getAttribute('data-dep-goto') || '').trim();
+			if (targetTab) {
+				window.dispatchEvent(new CustomEvent('zora:open-settings', { detail: { tab: targetTab } }));
+			}
+		}
+	});
+}
+
 return baseclass.extend({
 	ccToFlag: ccToFlag,
 	flagSvgHtml: flagSvgHtml,
@@ -748,6 +915,9 @@ return baseclass.extend({
 	formatSchedWeekLabel: formatSchedWeekLabel,
 	formatSchedMonthLabel: formatSchedMonthLabel,
 	schedModeOf: schedModeOf,
+	getDepStatus: getDepStatus,
+	renderDepGuideHtml: renderDepGuideHtml,
+	bindDepGuideActions: bindDepGuideActions,
 
 	create: function(ov) {
 		var inst = Object.create(this);
@@ -898,7 +1068,7 @@ return baseclass.extend({
 					if (tsInspect) {
 						ev.stopPropagation();
 						var tsVal = Number(tsInspect.getAttribute('data-wp-ts-inspect'));
-						if (isFinite(tsVal) && tsVal > 0) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: tsVal, source: 'latency' } }));
+						if (isFinite(tsVal) && tsVal > 0) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: tsVal, source: 'latency', windowSec: self._wpTimeSliceWindowSec() } }));
 						return;
 					}
 					var togBtn = ev.target && ev.target.closest ? ev.target.closest('[data-wp-toggle]') : null;
@@ -1238,6 +1408,23 @@ return baseclass.extend({
 
 	_isWpLive: function() {
 		return this._wpSpan === '15m' && !this._wpZoom;
+	},
+
+	_wpTimeSliceWindowSec: function() {
+		if (this._isWpLive()) return 30;
+		var sp = String(this._wpSpan || '15m');
+		if (this._wpZoom || sp === 'custom') {
+			var b = this._getWpViewBounds();
+			var spanSec = Math.max(1, (b && b.end && b.start) ? (b.end - b.start) : 900);
+			if (spanSec <= 1800) return 30;
+			if (spanSec <= 7200) return 60;
+			if (spanSec <= 172800) return 300;
+			return 1800;
+		}
+		if (sp === '1h') return 60;
+		if (sp === '24h') return 300;
+		if (sp === '7d' || sp === '30d' || sp === '90d') return 1800;
+		return 30;
 	},
 
 	_syncWpModeVisibility: function() {
@@ -1657,7 +1844,7 @@ return baseclass.extend({
 				var touchLike = coarsePointer || isCoarseTouchEvent(e);
 				if (!wasBrushing && !touchLike && self._wpChartPts && self._wpHoverIdx != null && self._wpHoverIdx >= 0) {
 					var clickPt = self._wpChartPts[self._wpHoverIdx];
-					if (clickPt && clickPt.ts != null) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: Number(clickPt.ts), source: 'latency' } }));
+					if (clickPt && clickPt.ts != null) window.dispatchEvent(new CustomEvent('zora:time-slice', { detail: { ts: Number(clickPt.ts), source: 'latency', windowSec: self._wpTimeSliceWindowSec() } }));
 				}
 				if (self._wpLiveDirty && self._wpHoverIdx < 0) { self._wpLiveDirty = false; self.updateWanPulse(); }
 			}
@@ -2591,9 +2778,21 @@ return baseclass.extend({
 			if (dryBtn._adDrySig !== drySig || !dryBtn.childNodes.length) { dryBtn.innerHTML = dryBusy ? SVG_SPINNER : SVG_PROBE; dryBtn._adDrySig = drySig; }
 		}
 		if (!d.available) {
-			if (safeHtmlPatch(box, '_adSig', 'inactive:' + lang + ':' + (d.reason || ''), function() {
-				return self.renderInactiveCard('autodirect', en ? 'Auto-Direct Inactive' : '自动直连未启用', d.reason || (en ? 'No proxy engine detected' : '未检测到代理内核'));
-			})) this.bindHideButtons(box);
+			var adCaps = (this.ov && this.ov.capabilities) || {};
+			var adEffCaps = (adCaps.deps && adCaps.deps.autodirect) ? adCaps : Object.assign({}, adCaps, {
+				autodirect: false,
+				autodirect_reason: d.reason || adCaps.autodirect_reason || ''
+			});
+			var adDepSt = getDepStatus('autodirect', adEffCaps);
+			var adDepSig = adDepSt.status + ':' + ((adDepSt.info && (adDepSt.info.has_jq === false || adDepSt.info.no_jq)) ? 'nojq' : '') + ':' + ((adDepSt.info && adDepSt.info.engine) || '');
+			if (safeHtmlPatch(box, '_adSig', 'inactive:' + lang + ':' + adDepSig, function() {
+				var guideHtml = renderDepGuideHtml('autodirect', adEffCaps, { compact: true });
+				return '<div class="zora-inactive-card zora-inactive-dep">' + guideHtml +
+					'<button type="button" class="btn-ghost" data-hide-widget="autodirect">' + (en ? 'Hide Card' : '隐藏此卡片') + '</button></div>';
+			})) {
+				this.bindHideButtons(box);
+				bindDepGuideActions(box);
+			}
 			return;
 		}
 
@@ -3374,9 +3573,12 @@ return baseclass.extend({
 			return;
 		}
 
+		var drCaps = (this.ov && this.ov.capabilities) || {};
+		var drDepSt = getDepStatus('dns_learn', drCaps);
+		var drFeatOff = !!(drCaps.features && drCaps.features.dns_learn === false);
 		var drSig = [
 			lang, selfTab, d.feature_enabled === false ? 0 : 1, d.dnssec_proxy ? 1 : 0, d.dns_learn_active ? 1 : 0,
-			d.dns_learn_reason || '', Number(d.learned_count || 0), d.domain_log ? 1 : 0,
+			drDepSt.status, drFeatOff ? 1 : 0, Number(d.learned_count || 0), d.domain_log ? 1 : 0,
 			samples.map(function(s) { return (s.host || '') + '~' + (s.ip || '') + '~' + (s.geo || '') + '~' + (s.app || '') + '~' + fmtClockShort(s.ts); }).join(',')
 		].join('|');
 
@@ -3384,9 +3586,19 @@ return baseclass.extend({
 			/* space #5: status strip removed from body; header pill carries DNSSEC/learn state */
 			var bodyHtml;
 			if (selfTab === 'samples') {
-				bodyHtml = !samples.length
-					? emptyBox(esc(d.dns_learn_active ? (en ? 'No passive DNS samples yet (waiting for domestic CDN lookups)' : '暂无被动 DNS 学习样本（等待国内 CDN 解析）') : (d.dns_learn_reason || (en ? 'Passive DNS learning disabled' : '被动 DNS 学习未启用'))))
-					: '<div class="zora-dr-list">' + samples.map(function(s) {
+				if (!samples.length) {
+					if (d.dns_learn_active) {
+						bodyHtml = emptyBox(esc(en ? 'No passive DNS samples yet (waiting for domestic CDN lookups)' : '暂无被动 DNS 学习样本（等待国内 CDN 解析）'));
+					} else if (drFeatOff && drDepSt.status === 'running') {
+						bodyHtml = emptyBox(esc(en ? 'Passive DNS learning is disabled in System → Modules.' : '被动 DNS 学习已在「系统 → 功能模块」中停用'));
+					} else {
+						var dlEffCaps = (drCaps.deps && drCaps.deps.dns_learn && drDepSt.status !== 'running')
+							? drCaps
+							: Object.assign({}, drCaps, { dns_learn: false, ebpf: { active: false }, dns_learn_reason: d.dns_learn_reason || drCaps.dns_learn_reason || '' });
+						bodyHtml = renderDepGuideHtml('dns_learn', dlEffCaps, { compact: true });
+					}
+				} else {
+					bodyHtml = '<div class="zora-dr-list">' + samples.map(function(s) {
 						var appLabel = stripEmoji(s.app) || s.app || '', host = String(s.host || '').trim(), geo = self2.formatGeoFlag(s.geo, s.cc), geoHtml = self2.formatGeoHtml(s.geo, s.cc);
 						return '<div class="zora-dr-row"><span class="mono zora-dr-host" title="' + esc(host) + '">' + esc(host || '-') + '</span><span class="zora-lf-arrow">' + SVG_ARROW_RIGHT + '</span><span class="mono zora-dr-ip"' + (geo ? (' title="' + esc((s.ip || '-') + ' · ' + geo) + '"') : '') + '>' + esc(s.ip || '-') + '</span>' +
 							(geo ? '<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;min-width:0;" title="' + esc(geo) + '">' + geoHtml + '</span>' : '') +
@@ -3394,6 +3606,7 @@ return baseclass.extend({
 							'<span class="zora-audit-time mono tabular">' + fmtClockShort(s.ts) + '</span>' +
 							(host ? (function() { var lbl = en ? ('Block ' + host) : ('拦截域名 ' + host); return '<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico is-danger-txt" data-dr-block="' + esc(host) + '" style="flex-shrink:0;" title="' + esc(lbl) + '" aria-label="' + esc(lbl) + '">' + ACT_ICO_BAN + '</button>'; })() : '') + '</div>';
 					}).join('') + '</div>';
+				}
 			} else if (d.feature_enabled === false) {
 				bodyHtml = emptyBox(esc(en ? 'DNS Radar module is disabled in System → Modules.' : 'DNS 命中雷达已在「系统 → 功能模块」中停用'));
 			} else {
@@ -3401,7 +3614,10 @@ return baseclass.extend({
 			}
 			return bodyHtml + cardLogLinkHtml('dns');
 		});
-		if (patched) bindDrActionHandlers(box);
+		if (patched) {
+			bindDrActionHandlers(box);
+			bindDepGuideActions(box);
+		}
 	},
 
 	/* ======================================================================

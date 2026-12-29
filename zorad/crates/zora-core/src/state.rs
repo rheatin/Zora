@@ -1830,6 +1830,23 @@ fn default_ring_log_max_rows() -> u64 {
     2000
 }
 
+fn default_timeslice_1m_hours() -> u64 {
+    24
+}
+
+fn default_timeslice_1m_max_flows() -> u64 {
+    50
+}
+
+/// Low-RAM-aware default `(timeslice_1m_hours, timeslice_1m_max_flows)` for the 1m time-slice ring.
+pub fn default_timeslice_for_mem(mem_mb: u64) -> (u64, u64) {
+    if mem_mb > 0 && mem_mb < 512 {
+        (6, 20)
+    } else {
+        (24, 50)
+    }
+}
+
 /// Retention and log-size policy matching v3 `zora/json.lua` (`storage_policy.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoragePolicy {
@@ -1847,6 +1864,12 @@ pub struct StoragePolicy {
     pub dns_log_max_rows: u64,
     #[serde(default = "default_ring_log_max_rows")]
     pub flow_log_max_rows: u64,
+    #[serde(default = "default_timeslice_1m_hours")]
+    pub timeslice_1m_hours: u64,
+    #[serde(default = "default_timeslice_1m_max_flows")]
+    pub timeslice_1m_max_flows: u64,
+    #[serde(default)]
+    pub timeslice_archive_days: u64,
 }
 
 impl Default for StoragePolicy {
@@ -1864,6 +1887,9 @@ impl Default for StoragePolicy {
             evlog_max_lines: 800,
             dns_log_max_rows: 2000,
             flow_log_max_rows: 2000,
+            timeslice_1m_hours: 24,
+            timeslice_1m_max_flows: 50,
+            timeslice_archive_days: 0,
         }
     }
 }
@@ -1894,12 +1920,23 @@ struct RawStoragePolicy {
     dns_log_max_rows: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_u64_lenient")]
     flow_log_max_rows: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    timeslice_1m_hours: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    timeslice_1m_max_flows: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    timeslice_archive_days: Option<u64>,
 }
 
-/// Read `<state_dir>/storage_policy.json` (if present), filling missing fields with v3 defaults
-/// and clamping each field to v3 bounds.
-pub fn read_storage_policy(state_dir: &Path) -> StoragePolicy {
-    let def = StoragePolicy::default();
+/// Read `<state_dir>/storage_policy.json` (if present), filling missing `timeslice_1m_*`
+/// fields using `default_timeslice_for_mem(mem_mb)` and clamping every field to safe bounds.
+pub fn read_storage_policy_for_mem(state_dir: &Path, mem_mb: u64) -> StoragePolicy {
+    let (def_ts_hours, def_ts_flows) = default_timeslice_for_mem(mem_mb);
+    let def = StoragePolicy {
+        timeslice_1m_hours: def_ts_hours,
+        timeslice_1m_max_flows: def_ts_flows,
+        ..Default::default()
+    };
     let Some(raw) = read_json_typed::<RawStoragePolicy>(&state_dir.join("storage_policy.json"))
     else {
         return def;
@@ -1926,7 +1963,25 @@ pub fn read_storage_policy(state_dir: &Path) -> StoragePolicy {
             .flow_log_max_rows
             .unwrap_or(def.flow_log_max_rows)
             .clamp(500, 20000),
+        timeslice_1m_hours: raw
+            .timeslice_1m_hours
+            .unwrap_or(def.timeslice_1m_hours)
+            .clamp(0, 48),
+        timeslice_1m_max_flows: raw
+            .timeslice_1m_max_flows
+            .unwrap_or(def.timeslice_1m_max_flows)
+            .clamp(10, 100),
+        timeslice_archive_days: raw
+            .timeslice_archive_days
+            .unwrap_or(def.timeslice_archive_days)
+            .clamp(0, 365),
     }
+}
+
+/// Read `<state_dir>/storage_policy.json` (if present), filling missing fields with v3 defaults
+/// and clamping each field to v3 bounds.
+pub fn read_storage_policy(state_dir: &Path) -> StoragePolicy {
+    read_storage_policy_for_mem(state_dir, 0)
 }
 
 // ---------- Conntrack / ARP / Leases / Routes / IPv6 ----------
@@ -3630,6 +3685,59 @@ config interface 'wan2'
         .unwrap();
         assert_eq!(legacy.dns_log_max_rows, 2000);
         assert_eq!(legacy.flow_log_max_rows, 2000);
+        assert_eq!(legacy.timeslice_1m_hours, 24);
+        assert_eq!(legacy.timeslice_1m_max_flows, 50);
+        assert_eq!(legacy.timeslice_archive_days, 0);
+
+        // Low-RAM defaults (<512 MB -> (6, 20), >=512 MB or 0 -> (24, 50))
+        assert_eq!(default_timeslice_for_mem(0), (24, 50));
+        assert_eq!(default_timeslice_for_mem(256), (6, 20));
+        assert_eq!(default_timeslice_for_mem(511), (6, 20));
+        assert_eq!(default_timeslice_for_mem(512), (24, 50));
+        assert_eq!(default_timeslice_for_mem(2048), (24, 50));
+
+        // Missing file uses low-RAM defaults for <512 MB
+        let _ = fs::remove_file(dir.join("storage_policy.json"));
+        let low_def = read_storage_policy_for_mem(&dir, 256);
+        assert_eq!(low_def.timeslice_1m_hours, 6);
+        assert_eq!(low_def.timeslice_1m_max_flows, 20);
+        assert_eq!(low_def.timeslice_archive_days, 0);
+
+        // File missing timeslice_1m_* fills with low-RAM defaults
+        fs::write(dir.join("storage_policy.json"), r#"{"traffic_1m_days":10}"#).unwrap();
+        let low_partial = read_storage_policy_for_mem(&dir, 256);
+        assert_eq!(low_partial.timeslice_1m_hours, 6);
+        assert_eq!(low_partial.timeslice_1m_max_flows, 20);
+        assert_eq!(low_partial.timeslice_archive_days, 0);
+
+        // Explicit 0 disables 1m ring; out-of-range values clamp cleanly (0..=48, 10..=100, 0..=365)
+        fs::write(
+            dir.join("storage_policy.json"),
+            r#"{"timeslice_1m_hours":0,"timeslice_1m_max_flows":3,"timeslice_archive_days":0}"#,
+        )
+        .unwrap();
+        let disabled = read_storage_policy_for_mem(&dir, 2048);
+        assert_eq!(disabled.timeslice_1m_hours, 0);
+        assert_eq!(disabled.timeslice_1m_max_flows, 10);
+        assert_eq!(disabled.timeslice_archive_days, 0);
+
+        fs::write(
+            dir.join("storage_policy.json"),
+            r#"{"timeslice_1m_hours":999,"timeslice_1m_max_flows":500,"timeslice_archive_days":999}"#,
+        )
+        .unwrap();
+        let capped = read_storage_policy_for_mem(&dir, 256);
+        assert_eq!(capped.timeslice_1m_hours, 48);
+        assert_eq!(capped.timeslice_1m_max_flows, 100);
+        assert_eq!(capped.timeslice_archive_days, 365);
+
+        fs::write(
+            dir.join("storage_policy.json"),
+            r#"{"timeslice_archive_days":180}"#,
+        )
+        .unwrap();
+        let mid_archive = read_storage_policy_for_mem(&dir, 2048);
+        assert_eq!(mid_archive.timeslice_archive_days, 180);
         let _ = fs::remove_dir_all(&dir);
     }
 
