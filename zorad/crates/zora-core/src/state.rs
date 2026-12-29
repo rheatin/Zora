@@ -853,6 +853,23 @@ pub(crate) struct TrafficLiveSlim {
     pub ring: Vec<TrafficRingSampleSlim>,
 }
 
+impl TrafficLiveSlim {
+    /// Validate a disk-seeded live snapshot against the same 120s freshness guard used
+    /// on startup and normalize legacy `dt`/`dt_ms` units.
+    pub(crate) fn normalize_fresh_seed(mut self, now_sec: u64) -> Option<Self> {
+        if self.ts == 0 || now_sec.saturating_sub(self.ts) > 120 {
+            return None;
+        }
+        if self.dt_ms == 0 {
+            self.dt_ms = self.dt.max(1).saturating_mul(1000);
+        }
+        if self.dt == 0 && self.dt_ms > 0 {
+            self.dt = ((self.dt_ms + 500) / 1000).max(1);
+        }
+        Some(self)
+    }
+}
+
 /// In-process RAM state for the `honkpoll` hot path. All incremental flow baselines,
 /// WAN counters, live rates, and the live ring live here; only throttled snapshots
 /// of `live` are mirrored to `/tmp/zora-traffic-live.json` for external inspectors.
@@ -868,6 +885,8 @@ pub(crate) struct TrafficRamState {
     pub last_live_snapshot_write_ms: u64,
     /// Bumped on every accepted sample so cached trafficlive snapshots refresh truthfully.
     pub generation: u64,
+    /// Bumped only by `trafficreset` so in-flight honkpoll samples can discard safely.
+    pub reset_epoch: u64,
 }
 
 struct Maybe4Way(Option<[u64; 4]>);

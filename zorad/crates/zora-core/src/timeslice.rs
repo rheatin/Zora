@@ -1727,9 +1727,22 @@ fn stratified_truncate_flows(
 /// Empty frames are skipped; duplicate / <2s ticks coalesce by replacing the last frame.
 pub fn record_tick_snapshot_with_limits(
     ring: &mut VecDeque<TickSnapshot>,
+    snap: TickSnapshot,
+    max_frames: usize,
+    max_flows: usize,
+) {
+    record_tick_snapshot_with_limits_and_window(ring, snap, max_frames, max_flows, 0);
+}
+
+/// Variant of [`record_tick_snapshot_with_limits`] that also evicts frames older than
+/// `retain_secs` so mixed 1s/2s sampling preserves the full configured time window even
+/// when the frame ceiling is sized for 1s ticks.
+pub fn record_tick_snapshot_with_limits_and_window(
+    ring: &mut VecDeque<TickSnapshot>,
     mut snap: TickSnapshot,
     max_frames: usize,
     max_flows: usize,
+    retain_secs: u64,
 ) {
     if max_frames == 0 {
         ring.clear();
@@ -1777,6 +1790,16 @@ pub fn record_tick_snapshot_with_limits(
         }
     }
     ring.push_back(snap);
+    if retain_secs > 0 {
+        if let Some(last_ts) = ring.back().map(|f| f.ts) {
+            let cutoff = last_ts.saturating_sub(retain_secs);
+            while ring.len() > 1
+                && ring.front().map(|f| f.ts < cutoff).unwrap_or(false)
+            {
+                ring.pop_front();
+            }
+        }
+    }
     while ring.len() > max_frames {
         ring.pop_front();
     }
@@ -4638,6 +4661,50 @@ mod tests {
         assert!(ips.contains(&"192.168.1.20"), "hot ring client missing");
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_snapshot_ring_1s_to_2s_transition_preserves_full_window() {
+        let mut ring: VecDeque<TickSnapshot> = VecDeque::new();
+        let base = 10_000u64;
+        // 300 one-second frames fill the 5-minute (300s) window at 1s cadence.
+        for i in 0..300u64 {
+            record_tick_snapshot_with_limits_and_window(
+                &mut ring,
+                TickSnapshot {
+                    ts: base + i,
+                    dt_ms: 1000,
+                    dn_bps: 100,
+                    up_bps: 10,
+                    ..TickSnapshot::default()
+                },
+                300,
+                50,
+                300,
+            );
+        }
+        assert_eq!(ring.len(), 300);
+        assert_eq!(ring.front().unwrap().ts, base);
+        assert_eq!(ring.back().unwrap().ts, base + 299);
+
+        // First idle 2s tick must not cut history to 150 frames; full 300s window stays intact.
+        record_tick_snapshot_with_limits_and_window(
+            &mut ring,
+            TickSnapshot {
+                ts: base + 301,
+                dt_ms: 2000,
+                dn_bps: 200,
+                up_bps: 20,
+                ..TickSnapshot::default()
+            },
+            300,
+            50,
+            300,
+        );
+        assert_eq!(ring.len(), 300);
+        assert_eq!(ring.front().unwrap().ts, base + 1);
+        assert_eq!(ring.back().unwrap().ts, base + 301);
+        assert_eq!(ring.back().unwrap().ts - ring.front().unwrap().ts, 300);
     }
 
     #[test]

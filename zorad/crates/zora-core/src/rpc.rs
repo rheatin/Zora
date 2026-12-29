@@ -203,18 +203,11 @@ impl ZoraDispatcher {
         ));
         let mut traffic_ram = TrafficRamState::default();
         let now_sec = now_unix_secs();
-        if let Some(mut live) =
+        if let Some(live) =
             read_json_typed::<TrafficLiveSlim>(&cfg.tmp_dir.join("zora-traffic-live.json"))
+                .and_then(|l| l.normalize_fresh_seed(now_sec))
         {
-            if live.ts > 0 && now_sec.saturating_sub(live.ts) <= 120 {
-                if live.dt_ms == 0 {
-                    live.dt_ms = live.dt.max(1).saturating_mul(1000);
-                }
-                if live.dt == 0 && live.dt_ms > 0 {
-                    live.dt = ((live.dt_ms + 500) / 1000).max(1);
-                }
-                traffic_ram.live = live;
-            }
+            traffic_ram.live = live;
         }
         Self {
             cfg,
@@ -321,7 +314,9 @@ impl ZoraDispatcher {
             && ram.live.conns.is_empty()
             && ram.live.ring.is_empty()
         {
-            if let Some(live) = read_json_typed::<TrafficLiveSlim>(&disk_path) {
+            if let Some(live) = read_json_typed::<TrafficLiveSlim>(&disk_path)
+                .and_then(|l| l.normalize_fresh_seed(now_unix_secs()))
+            {
                 ram.live = live;
             }
         }
@@ -421,6 +416,16 @@ impl ZoraDispatcher {
         ram.last_sample_ms = None;
         ram.last_live_snapshot_write_ms = 0;
         ram.generation = ram.generation.wrapping_add(1);
+        ram.reset_epoch = ram.reset_epoch.wrapping_add(1);
+        drop(ram);
+        self.flow_rates_2s
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.honk_pending_mem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Synchronously flush dirty kernel eBPF IP counters and DNS samples to the Delta WAL.
@@ -1471,7 +1476,7 @@ impl ZoraDispatcher {
             "mem_mb": mem_mb,
             "mem_total_mb": mem_mb,
             "recommend_full": recommend_full,
-            "supports_1s_sampling": true,
+            "supports_1s_sampling": !self.cfg.read_only,
             "live_sample_sec": if self.cfg.read_only { 2 } else { self.active_live_sample_sec() },
             "ebpf": {
                 "active": ebpf_st.active,
@@ -5859,6 +5864,10 @@ impl RpcDispatcher for ZoraDispatcher {
             self.note_1s_demand();
         }
     }
+
+    fn wants_1s_broadcast(&self) -> bool {
+        !self.cfg.read_only && self.is_1s_demand_active()
+    }
 }
 
 // =============================================================================
@@ -8108,9 +8117,12 @@ mod tests {
         let td = tmp_td.path();
 
         // Case 1: direct_conns & proxy_conns present (including proxy-only and mixed devices).
+        let now_live = now_unix_secs();
         fs::write(
             td.join("zora-traffic-live.json"),
-            r#"{"ts":1700000100,"dt":2,"bps":{},"conns":{"192.168.1.10":5,"192.168.1.20":4},"direct_conns":{"192.168.1.10":2},"proxy_conns":{"192.168.1.10":3,"192.168.1.20":4},"capped":{},"ring":[]}"#,
+            format!(
+                r#"{{"ts":{now_live},"dt":2,"bps":{{}},"conns":{{"192.168.1.10":5,"192.168.1.20":4}},"direct_conns":{{"192.168.1.10":2}},"proxy_conns":{{"192.168.1.10":3,"192.168.1.20":4}},"capped":{{}},"ring":[]}}"#
+            ),
         )
         .unwrap();
 
@@ -8139,7 +8151,9 @@ mod tests {
         let tmp_td2 = TestDir::new("tl-conns-legacy-tmp");
         fs::write(
             tmp_td2.path().join("zora-traffic-live.json"),
-            r#"{"ts":1700000100,"dt":2,"bps":{},"conns":{"192.168.1.30":6},"capped":{},"ring":[]}"#,
+            format!(
+                r#"{{"ts":{now_live},"dt":2,"bps":{{}},"conns":{{"192.168.1.30":6}},"capped":{{}},"ring":[]}}"#
+            ),
         )
         .unwrap();
 
