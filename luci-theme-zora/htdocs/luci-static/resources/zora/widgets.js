@@ -236,6 +236,10 @@ function fmtClockHMS(ts) {
 	var n = Number(ts) || 0; if (!n) return '--:--:--';
 	var d = new Date(n * 1000); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
 }
+function fmtClockHour(ts) {
+	var n = Number(ts) || 0; if (!n) return '--:00';
+	var d = new Date(n * 1000); return pad2(d.getHours()) + ':00';
+}
 function fmtMonthDayHour(ts) {
 	var n = Number(ts) || 0; if (!n) return '--';
 	var d = new Date(n * 1000); return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':00';
@@ -286,11 +290,12 @@ function fmtWpAxisX(ts, windowSec, resolution) {
 }
 function fmtWpHoverTime(ts, resolution, isLive) {
 	if (!ts) return '--';
-	if (resolution === '1h') return fmtMonthDayHour(ts);
-	if (resolution === '1d') return fmtDateOnly(ts);
-	if (resolution === '1m') return wpSameLocalDay(ts, Math.floor(Date.now() / 1000)) ? fmtClockShort(ts) : fmtDateHM(ts);
+	var nowSec = Math.floor(Date.now() / 1000);
+	if (resolution === '1d') return ((new Date(ts * 1000)).getFullYear() !== (new Date()).getFullYear()) ? fmtDateFull(ts) : fmtDateOnly(ts);
+	if (resolution === '1h') return wpSameLocalDay(ts, nowSec) ? fmtClockHour(ts) : fmtMonthDayHour(ts);
+	if (resolution === '1m') return wpSameLocalDay(ts, nowSec) ? fmtClockShort(ts) : fmtDateHM(ts);
 	if (isLive) return fmtClockHMS(ts);
-	return wpSameLocalDay(ts, Math.floor(Date.now() / 1000)) ? fmtClockHMS(ts) : fmtDateHMS(ts);
+	return wpSameLocalDay(ts, nowSec) ? fmtClockHMS(ts) : fmtDateHMS(ts);
 }
 function fmtWpScrubTick(ts, domainSec) {
 	if (!ts) return '--';
@@ -1469,6 +1474,7 @@ return baseclass.extend({
 		this._syncWpModesUi();
 		this._syncWpModeSiteDim();
 		this._wpHoverIdx = -1;
+		this._setWpHeadHovering(false);
 		this._wpLiveDirty = false;
 		this.updateWanPulse();
 	},
@@ -1485,6 +1491,7 @@ return baseclass.extend({
 			this._wpHidden = { cn: false, dns: false, prx: false };
 		}
 		this._wpHoverIdx = -1;
+		this._setWpHeadHovering(false);
 		this._wpLiveDirty = false;
 		this.updateWanPulse();
 	},
@@ -1526,6 +1533,7 @@ return baseclass.extend({
 		this._wpSeriesLoading = false;
 		this._wpSeriesError = '';
 		this._wpHoverIdx = -1;
+		this._setWpHeadHovering(false);
 		this._wpLiveDirty = false;
 		this._closeWpCalPop();
 		if (this._wpLastDoc) this.data.wan_pulse = this._wpLastDoc;
@@ -1539,6 +1547,7 @@ return baseclass.extend({
 		this._wpSpan = nextSpan;
 		this._wpZoom = null;
 		this._wpHoverIdx = -1;
+		this._setWpHeadHovering(false);
 		this._wpSeriesError = '';
 		this._fetchWpSeries(nextSpan, 0, 0);
 	},
@@ -1559,6 +1568,7 @@ return baseclass.extend({
 		this._wpSpan = 'custom';
 		this._wpZoom = { start: s, end: e };
 		this._wpHoverIdx = -1;
+		this._setWpHeadHovering(false);
 		this._wpSeriesError = '';
 		this._fetchWpSeries('custom', s, e, opts);
 	},
@@ -2194,6 +2204,11 @@ return baseclass.extend({
 		var en = zi18n.isEn(), h = this._wpHidden || {};
 		var tsStr = fmtWpHoverTime(pt.ts, this._wpResolution, this._isWpLive());
 		var parts = ['<span class="zlc-d-badge is-scrub mono tabular">' + esc(tsStr) + '</span>'];
+		if (pt.ts != null) {
+			var inspectLabel = en ? 'Inspect moment' : '透视此时刻';
+			parts.push('<button type="button" class="zora-ts-inspect-btn zora-wp-ts-btn" data-wp-ts-inspect="' + esc(String(pt.ts)) + '" title="' + esc(inspectLabel) + '" aria-label="' + esc(inspectLabel) + '">' + SVG_TS_INSPECT + '</button>');
+		}
+		parts.push('<span class="ztd-sep">·</span>');
 		if (this._wpProxyActive && pt.proxy_ms != null) {
 			parts.push('<span class="zora-wp-leg-item' + (h.prx ? ' is-muted' : '') + '"><span class="cbd-dot" style="background:var(--proxy-down)"></span><span>' + esc(en ? 'Proxy' : '代理') + '</span><strong>' + fmtMsNum(pt.proxy_ms) + 'ms</strong></span>');
 		}
@@ -2213,11 +2228,13 @@ return baseclass.extend({
 				: (pt.loss_cnt > 0 ? ((en ? 'Loss ×' : '丢包 ×') + pt.loss_cnt) : ((en ? 'Loss ' : '丢包 ') + fmtMsNum(pt.loss) + '%'));
 			parts.push('<span class="badge-pill is-xs is-danger tabular">' + esc(lossTxt) + '</span>');
 		}
-		if (pt.ts != null) {
-			var inspectLabel = en ? 'Inspect moment' : '透视此时刻';
-			parts.push('<button type="button" class="zora-ts-inspect-btn zora-wp-ts-btn" data-wp-ts-inspect="' + esc(String(pt.ts)) + '" title="' + esc(inspectLabel) + '" aria-label="' + esc(inspectLabel) + '">' + SVG_TS_INSPECT + '</button>');
-		}
 		return '<div class="zora-wp-legend">' + parts.join('') + '</div>';
+	},
+
+	_setWpHeadHovering: function(on) {
+		var readoutEl = this.ov && this.ov.byId ? this.ov.byId('zora-wp-readout') : null;
+		var headEl = readoutEl && readoutEl.parentNode;
+		if (headEl && headEl.classList) headEl.classList.toggle('is-hovering', !!on);
 	},
 
 	_applyWpHover: function(hoverIdx) {
@@ -2228,6 +2245,8 @@ return baseclass.extend({
 		var dotDns = ov.byId('zora-wp-dot-dns');
 		var dotPrx = ov.byId('zora-wp-dot-prx');
 		var pt = (hoverIdx != null && hoverIdx >= 0 && pts && hoverIdx < pts.length) ? pts[hoverIdx] : null;
+		var headEl = readoutEl && readoutEl.parentNode;
+		if (headEl && headEl.classList) headEl.classList.toggle('is-hovering', !!pt);
 		if (!pt) {
 			if (readoutEl && !this._wpBrushing) readoutEl.innerHTML = this._wpLegendHtml || '';
 			if (lineEl) lineEl.classList.remove('is-visible');

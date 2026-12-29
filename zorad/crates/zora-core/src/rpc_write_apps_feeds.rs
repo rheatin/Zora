@@ -3133,8 +3133,9 @@ impl ZoraDispatcher {
         }
         // 1. appstats.json
         let stat_path = self.state_path("appstats.json");
-        if stat_path.exists() {
-            let mut st = read_json_object_fresh(&stat_path);
+        let stat_tmp = self.tmp_path("zora-appstats.json");
+        if stat_path.exists() || stat_tmp.exists() {
+            let mut st = read_json_object_fresh(&self.appstats_read_path());
             let mut ch = migrate_appstats_bucket(&mut st, rename_map);
             if let Some(hist) = st.get_mut("hist").and_then(|v| v.as_object_mut()) {
                 for hb in hist.values_mut() {
@@ -3146,7 +3147,9 @@ impl ZoraDispatcher {
                 }
             }
             if ch && write_json_atomic(&stat_path, &Value::Object(st), 0o644).is_ok() {
+                let _ = fs::remove_file(&stat_tmp);
                 self.invalidate_path(&stat_path);
+                self.invalidate_path(&stat_tmp);
             }
         }
         // 2. app_ips.json
@@ -3324,8 +3327,9 @@ impl ZoraDispatcher {
             }
 
             let stat_path = self.state_path("appstats.json");
-            if stat_path.exists() {
-                let mut st = read_json_object_fresh(&stat_path);
+            let stat_tmp = self.tmp_path("zora-appstats.json");
+            if stat_path.exists() || stat_tmp.exists() {
+                let mut st = read_json_object_fresh(&self.appstats_read_path());
                 let clear_bucket = |b: &mut Map<String, Value>| -> bool {
                     let mut sch = false;
                     for k in ["apps", "apps_up", "apps_dn", "apps_4w", "low"] {
@@ -3359,7 +3363,9 @@ impl ZoraDispatcher {
                     }
                 }
                 if sch && write_json_atomic(&stat_path, &Value::Object(st), 0o644).is_ok() {
+                    let _ = fs::remove_file(&stat_tmp);
                     self.invalidate_path(&stat_path);
+                    self.invalidate_path(&stat_tmp);
                 }
             }
         }

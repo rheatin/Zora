@@ -1312,7 +1312,7 @@ impl ZoraDispatcher {
         }
 
         let st: AppStatsLedgerSlim =
-            read_json_typed(&self.state_path("appstats.json")).unwrap_or_default();
+            read_json_typed(&self.appstats_read_path()).unwrap_or_default();
         let raw_budgets = self
             .cache
             .load_object_or_empty(&self.state_path("proxy_budget.json"));

@@ -4101,25 +4101,26 @@ return view.extend({
 				var allKey = 'da.scope_all_' + (range === 'yesterday' ? 'yesterday' : (range === 'week' ? 'week' : 'today'));
 				var allFbZh = range === 'yesterday' ? '昨日全部' : (range === 'week' ? '7天全部' : '今日全部');
 				var allFbEn = range === 'yesterday' ? 'All Yesterday' : (range === 'week' ? 'All 7d' : 'All Today');
-				var allTabLbl = Tf(allKey, null, allFbZh, allFbEn) + ' (' + rawApps.length + ')';
-				var hrTabLbl = fmtHourSpan(pinnedHr) + ' (' + pinInfo.apps.length + ')';
+				var allLbl = Tf(allKey, null, allFbZh, allFbEn);
+				var allTabInner = '<span>' + esc(allLbl) + '</span><span class="zora-da-scope-cnt mono tabular">' + rawApps.length + '</span>';
+				var hrTabInner = '<span class="zora-da-scope-dot"></span><span class="mono tabular">' + esc(fmtHourSpan(pinnedHr)) + '</span><span class="zora-da-scope-cnt mono tabular">' + pinInfo.apps.length + '</span>';
 				var clearLbl = Tf('da.scope_clear', null, '清除时段筛选', 'Clear hour filter');
 				var isHourActive = !!curHr;
 				if (existingBar && existingBar.getAttribute('data-da-pin-hr') === pinnedHr) {
 					var bAll = existingBar.querySelector('[data-da-scope="all"]');
 					var bHr = existingBar.querySelector('[data-da-scope="hour"]');
 					var metaEl = existingBar.querySelector('.zora-da-scope-meta');
-					if (bAll) { bAll.classList.toggle('is-active', !isHourActive); bAll.setAttribute('aria-selected', String(!isHourActive)); bAll.textContent = allTabLbl; }
-					if (bHr) { bHr.classList.toggle('is-active', isHourActive); bHr.setAttribute('aria-selected', String(isHourActive)); bHr.innerHTML = '<span class="zora-da-scope-dot"></span>' + esc(hrTabLbl); }
+					if (bAll) { bAll.classList.toggle('is-active', !isHourActive); bAll.setAttribute('aria-selected', String(!isHourActive)); bAll.innerHTML = allTabInner; }
+					if (bHr) { bHr.classList.toggle('is-active', isHourActive); bHr.setAttribute('aria-selected', String(isHourActive)); bHr.innerHTML = hrTabInner; }
 					if (metaEl) metaEl.textContent = pinMetricDisp;
 				} else {
 					if (existingBar) existingBar.remove();
 					var barWrap = document.createElement('div');
 					barWrap.innerHTML =
 						'<div class="zora-da-scope-sticky" data-da-pin-hr="' + esc(pinnedHr) + '">' +
-							'<div class="seg-control zora-mini-seg zora-da-scope-seg" role="tablist">' +
-								'<button type="button" class="seg-btn' + (!isHourActive ? ' is-active' : '') + '" role="tab" aria-selected="' + String(!isHourActive) + '" data-da-scope="all">' + esc(allTabLbl) + '</button>' +
-								'<button type="button" class="seg-btn' + (isHourActive ? ' is-active' : '') + '" role="tab" aria-selected="' + String(isHourActive) + '" data-da-scope="hour"><span class="zora-da-scope-dot"></span>' + esc(hrTabLbl) + '</button>' +
+							'<div class="zora-da-scope-tabs" role="tablist">' +
+								'<button type="button" class="zora-da-scope-tab' + (!isHourActive ? ' is-active' : '') + '" role="tab" aria-selected="' + String(!isHourActive) + '" data-da-scope="all">' + allTabInner + '</button>' +
+								'<button type="button" class="zora-da-scope-tab' + (isHourActive ? ' is-active' : '') + '" role="tab" aria-selected="' + String(isHourActive) + '" data-da-scope="hour">' + hrTabInner + '</button>' +
 							'</div>' +
 							'<span class="zora-da-scope-meta mono tabular">' + esc(pinMetricDisp) + '</span>' +
 							'<button type="button" class="zora-da-scope-close" data-da-clear-hr="1" title="' + esc(clearLbl) + '" aria-label="' + esc(clearLbl) + '">×</button>' +
@@ -4148,7 +4149,6 @@ return view.extend({
 						});
 					}
 				}
-				syncSegSlidersSafe(listWrapEl);
 			}
 
 			if (!curHr || !hObj) {

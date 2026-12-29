@@ -1938,7 +1938,8 @@ impl ZoraDispatcher {
         );
 
         // 2. proxyledger (embedded inside appstats.json; NOT added to seen_flash)
-        let pl_slim: AppStatsLedgerSlim = read_json_typed(&appstat).unwrap_or_default();
+        let appstat_read = self.appstats_read_path();
+        let pl_slim: AppStatsLedgerSlim = read_json_typed(&appstat_read).unwrap_or_default();
         let pl_count_sum =
             pl_slim.proxy.keys + pl_slim.node.keys + pl_slim.ph.keys + pl_slim.pdays.keys;
         let pl_est: u64 = if pl_count_sum > 0 {
@@ -1976,12 +1977,13 @@ impl ZoraDispatcher {
 
         // 3. appstats
         let appstats_files = vec![appstat, appips];
+        let appstats_tmpfs = vec![td.join("zora-appstats.json")];
         push_item(
             &mut items,
             "appstats",
-            "flash",
+            "flash+tmpfs",
             Some(&appstats_files),
-            None,
+            Some(&appstats_tmpfs),
             format!("{}d rolling", pol.app_days),
             None,
             false,
@@ -3369,10 +3371,10 @@ impl ZoraDispatcher {
             );
         }
 
-        // Load appstats.json at most once if either proxy_ledger or apps section is enabled.
+        // Load appstats (tmpfs hot file if present else flash) at most once if either proxy_ledger or apps section is enabled.
         let appstats_opt: Option<AppStatsReportSlim> =
             if cfg.report_sections.proxy_ledger || cfg.report_sections.apps {
-                Some(read_json_typed(&self.state_path("appstats.json")).unwrap_or_default())
+                Some(read_json_typed(&self.appstats_read_path()).unwrap_or_default())
             } else {
                 None
             };

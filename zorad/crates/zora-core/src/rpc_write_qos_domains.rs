@@ -18,6 +18,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Map, Value};
 
@@ -38,6 +39,11 @@ const MAX_MANUAL_DOMAINS: usize = 5000;
 const MAX_PAUSE_SECS: i64 = 86400 * 7;
 const BYPASS_INC_PATH: &str = "/etc/honk/inc/zora.dae";
 const SYSCTL_IPV6_PATH: &str = "/etc/sysctl.d/99-zora-ipv6.conf";
+
+fn applied_nft_scripts() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static APPLIED: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    APPLIED.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 impl ZoraDispatcher {
     // =========================================================================
@@ -1117,6 +1123,10 @@ impl ZoraDispatcher {
 
         let Some(script) = maybe_script else {
             let _ = fs::remove_file(&limit_nft);
+            applied_nft_scripts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&limit_nft);
             if self.cfg.run_nft_selfcheck {
                 let _ = run_cmd_bounded("nft", &["delete", "table", "inet", "zora_limit"], 10).await;
             }
@@ -1133,7 +1143,9 @@ impl ZoraDispatcher {
         let applied = if self.cfg.run_nft_selfcheck {
             self.apply_nft_script_atomic(&limit_nft, &script).await?
         } else {
-            write_text_atomic(&limit_nft, &script, 0o644)?;
+            if fs::read_to_string(&limit_nft).ok().as_deref() != Some(script.as_str()) {
+                write_text_atomic(&limit_nft, &script, 0o644)?;
+            }
             true
         };
 
@@ -1159,7 +1171,9 @@ impl ZoraDispatcher {
             self.reconcile_honk_bypass().await;
             ok
         } else {
-            write_text_atomic(&qos_nft, &script, 0o644)?;
+            if fs::read_to_string(&qos_nft).ok().as_deref() != Some(script.as_str()) {
+                write_text_atomic(&qos_nft, &script, 0o644)?;
+            }
             true
         };
 
@@ -1364,6 +1378,17 @@ impl ZoraDispatcher {
     }
 
     async fn apply_nft_script_atomic(&self, target_path: &Path, script: &str) -> Result<bool, String> {
+        let disk_matches = fs::read_to_string(target_path).ok().as_deref() == Some(script);
+        if disk_matches
+            && applied_nft_scripts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(target_path)
+                .is_some_and(|prev| prev == script)
+        {
+            return Ok(true);
+        }
+
         let tmp_check = self.tmp_path(&format!(
             "zora-nft-check-{}-{}.nft",
             target_path
@@ -1389,7 +1414,10 @@ impl ZoraDispatcher {
             Err(e) => return Err(e),
         }
 
-        write_text_atomic(target_path, script, 0o644)?;
+        // Skip redundant flash write if on-disk script is already identical (e.g. first apply after reboot).
+        if !disk_matches {
+            write_text_atomic(target_path, script, 0o644)?;
+        }
         let apply_res =
             run_cmd_bounded("nft", &["-f", &target_path.to_string_lossy()], 10).await?;
         if apply_res.0 != 0 {
@@ -1399,6 +1427,10 @@ impl ZoraDispatcher {
                 apply_res.2.trim()
             ));
         }
+        applied_nft_scripts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target_path.to_path_buf(), script.to_string());
         Ok(true)
     }
 
@@ -3726,6 +3758,12 @@ mod tests {
         assert!(nft.contains("set s_a7"));
         assert!(nft.contains("142.250.1.10, 142.250.1.11"));
         assert!(nft.contains("ip saddr 192.168.1.60 ip daddr @s_a7 ip dscp set af41 counter comment \"qos:YouTube@192.168.1.60\""));
+
+        // Reconciling again with identical rules must skip rewriting appqos.nft to avoid flash wear.
+        let nft_path = td.state_dir().join("appqos.nft");
+        let ino_before = fs::metadata(&nft_path).unwrap().ino();
+        assert_eq!(d.reconcile_zora_tag().await.unwrap()["applied"], true);
+        assert_eq!(fs::metadata(&nft_path).unwrap().ino(), ino_before);
 
         // Add block rule for non-proxy device and verify trusted proxy bypass in chain pre.
         let r2 = d

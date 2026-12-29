@@ -364,7 +364,8 @@ impl ZoraDispatcher {
         }
 
         let appstat_path = self.state_path("appstats.json");
-        let mut st = read_json_object_fresh(&appstat_path);
+        let appstat_tmp = self.tmp_path("zora-appstats.json");
+        let mut st = read_json_object_fresh(&self.appstats_read_path());
 
         if mode == "all" {
             let rg = obj_len(st.get("proxy"));
@@ -378,7 +379,9 @@ impl ZoraDispatcher {
             if let Err(e) = write_json_atomic(&appstat_path, &Value::Object(st), 0o644) {
                 return err_running(format!("cannot save appstats: {e}"));
             }
+            let _ = fs::remove_file(&appstat_tmp);
             self.invalidate_path(&appstat_path);
+            self.invalidate_path(&appstat_tmp);
             append_evlog(
                 &self.cfg.tmp_dir,
                 "info",
@@ -415,7 +418,9 @@ impl ZoraDispatcher {
         if let Err(e) = write_json_atomic(&appstat_path, &Value::Object(st), 0o644) {
             return err_running(format!("cannot save appstats: {e}"));
         }
+        let _ = fs::remove_file(&appstat_tmp);
         self.invalidate_path(&appstat_path);
+        self.invalidate_path(&appstat_tmp);
 
         let bpath = self.state_path("proxy_budget.json");
         let mut removed_budgets = 0usize;
@@ -628,7 +633,8 @@ impl ZoraDispatcher {
                 }
                 let lower = target.to_ascii_lowercase();
                 let fpath = self.state_path("final_seen.json");
-                let mut fw = read_json_object_fresh(&fpath);
+                let ftmp = self.tmp_path("zora-final-seen.json");
+                let mut fw = read_json_object_fresh(&self.final_seen_read_path());
                 ensure_object_field(&mut fw, "seen");
                 ensure_object_field(&mut fw, "pending");
                 fw.entry("hour".to_string()).or_insert_with(|| json!(0));
@@ -643,7 +649,9 @@ impl ZoraDispatcher {
                 if let Err(e) = write_json_atomic(&fpath, &Value::Object(fw), 0o644) {
                     return err_running(format!("cannot save final_seen: {e}"));
                 }
+                let _ = fs::remove_file(&ftmp);
                 self.invalidate_path(&fpath);
+                self.invalidate_path(&ftmp);
 
                 // Also remove from priority queue (no-op if file missing).
                 let dequeued = match self.remove_autodirect_priority_entry(&lower) {
@@ -2807,8 +2815,9 @@ impl ZoraDispatcher {
             .remove_autodirect_priority_entry(target)
             .unwrap_or(false);
         let fpath = self.state_path("final_seen.json");
-        if fpath.exists() {
-            let mut fw = read_json_object_fresh(&fpath);
+        let ftmp = self.tmp_path("zora-final-seen.json");
+        if fpath.exists() || ftmp.exists() {
+            let mut fw = read_json_object_fresh(&self.final_seen_read_path());
             let mut changed = false;
             if let Some(pend) = fw.get_mut("pending").and_then(Value::as_object_mut) {
                 changed |= pend.remove(target).is_some();
@@ -2818,7 +2827,9 @@ impl ZoraDispatcher {
             }
             if changed {
                 let _ = write_json_atomic(&fpath, &Value::Object(fw), 0o644);
+                let _ = fs::remove_file(&ftmp);
                 self.invalidate_path(&fpath);
+                self.invalidate_path(&ftmp);
             }
         }
         dequeued

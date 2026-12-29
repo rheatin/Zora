@@ -1339,7 +1339,7 @@ impl ZoraDispatcher {
         let apps_file: AppsMetaFile =
             read_json_typed(&self.state_path("apps.json")).unwrap_or_default();
         let st: AppStatsListSlim =
-            read_json_typed(&self.state_path("appstats.json")).unwrap_or_default();
+            read_json_typed(&self.appstats_read_path()).unwrap_or_default();
 
         let mut rows: Vec<(u64, String, Value)> = Vec::with_capacity(apps_file.apps.len());
         for item in apps_file.apps {
@@ -1426,7 +1426,7 @@ impl ZoraDispatcher {
         let yday = format_local_day(now - 86_400);
 
         let st: AppStatsDoc =
-            read_json_typed(&self.state_path("appstats.json")).unwrap_or_default();
+            read_json_typed(&self.appstats_read_path()).unwrap_or_default();
 
         let mut avail_set: BTreeSet<String> = BTreeSet::new();
         if let Some(ref hist) = st.hist {
@@ -2624,9 +2624,9 @@ impl ZoraDispatcher {
             }
         }
 
-        // Merge state/appstats.json (take max(devapps, appstats) for resolved_ip).
+        // Merge appstats (tmpfs hot file if present else flash; take max(devapps, appstats) for resolved_ip).
         if !resolved_ip.is_empty() {
-            if let Some(st) = read_json_typed::<AppStatsDevDoc>(&self.state_path("appstats.json")) {
+            if let Some(st) = read_json_typed::<AppStatsDevDoc>(&self.appstats_read_path()) {
                 let mut st_b: HashMap<String, u64> = HashMap::new();
                 let mut st_u: HashMap<String, u64> = HashMap::new();
                 let mut st_d: HashMap<String, u64> = HashMap::new();

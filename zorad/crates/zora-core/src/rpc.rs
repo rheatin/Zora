@@ -406,6 +406,26 @@ impl ZoraDispatcher {
         self.cfg.tmp_dir.join(name)
     }
 
+    /// Returns hot tmpfs `zora-appstats.json` when present, falling back to flash `appstats.json`.
+    pub(crate) fn appstats_read_path(&self) -> PathBuf {
+        let tmp = self.tmp_path("zora-appstats.json");
+        if tmp.exists() {
+            tmp
+        } else {
+            self.state_path("appstats.json")
+        }
+    }
+
+    /// Returns hot tmpfs `zora-final-seen.json` when present, falling back to flash `final_seen.json`.
+    pub(crate) fn final_seen_read_path(&self) -> PathBuf {
+        let tmp = self.tmp_path("zora-final-seen.json");
+        if tmp.exists() {
+            tmp
+        } else {
+            self.state_path("final_seen.json")
+        }
+    }
+
     pub(crate) fn invalidate_path(&self, path: &Path) {
         self.cache.invalidate(path);
         self.summaries.clear();
@@ -3636,7 +3656,7 @@ impl ZoraDispatcher {
         } else {
             let age = ok_at.map(|t| now.saturating_sub(t));
             let tick_fresh = age.map(|a| a <= 300).unwrap_or(false);
-            let appstat_path = self.state_path("appstats.json");
+            let appstat_path = self.appstats_read_path();
             let appstat_age = std::fs::metadata(&appstat_path)
                 .ok()
                 .and_then(|m| m.modified().ok())
@@ -5626,13 +5646,15 @@ pub(crate) struct DeviceRow {
     pub(crate) aliases: Vec<String>,
 }
 
-/// In-memory flash-wear throttle buffer for `final_watch` (`final_seen.json`).
+/// In-memory flash-wear throttle buffer for `final_watch` (`zora-final-seen.json` + `final_seen.json`).
 #[derive(Debug, Default)]
 pub(crate) struct FinalWatchMem {
     pub(crate) buf: HashMap<String, (u64, u64)>,
     pub(crate) buf_hour: u64,
     pub(crate) last_hour: u64,
     pub(crate) last_flush_ts: u64,
+    pub(crate) last_ckpt_ts: u64,
+    pub(crate) ckpt_dirty: bool,
 }
 
 /// Active flow metadata tracked across 2s `honkpoll` ticks until reaped into `flow_log`.

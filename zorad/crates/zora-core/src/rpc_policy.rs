@@ -743,12 +743,12 @@ impl ZoraDispatcher {
         let (pri_list, pri_set) = read_priority_lines(&self.state_path("autodirect-priority.txt"));
         let fw = self
             .cache
-            .load_object_or_empty(&self.state_path("final_seen.json"));
+            .load_object_or_empty(&self.final_seen_read_path());
         let fw_seen = fw.get("seen").and_then(Value::as_object);
         let fw_pending = fw.get("pending").and_then(Value::as_object);
         let st = self
             .cache
-            .load_object_or_empty(&self.state_path("appstats.json"));
+            .load_object_or_empty(&self.appstats_read_path());
         let ad_st = self
             .cache
             .load_object_or_empty(&self.state_path("autodirect_state.json"));

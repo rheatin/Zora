@@ -74,6 +74,7 @@ function pad2(n) { return (n < 10 ? '0' : '') + n; }
 function toDate(ts) { var n = Number(ts) || 0; return n ? new Date(n * 1000) : null; }
 function fmtClockFull(ts) { var d = toDate(ts); return d ? (pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds())) : '--:--:--'; }
 function fmtClockHM(ts) { var d = toDate(ts); return d ? (pad2(d.getHours()) + ':' + pad2(d.getMinutes())) : '--:--'; }
+function fmtClockHour(ts) { var d = toDate(ts); return d ? (pad2(d.getHours()) + ':00') : '--:00'; }
 function fmtDateOnly(ts) { var d = toDate(ts); return d ? (pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())) : '--'; }
 function fmtDateFull(ts) { var d = toDate(ts); return d ? (d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())) : '--'; }
 function fmtDateShortYear(ts) { var d = toDate(ts); return d ? (String(d.getFullYear()).slice(-2) + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())) : '--'; }
@@ -101,11 +102,12 @@ function fmtAxisTime(ts, windowSec, resolution) {
 }
 function fmtHoverTime(ts, resolution, isLive) {
 	if (!ts) return '--';
+	var nowSec = Math.floor(Date.now() / 1000);
 	if (resolution === '1d') return ((new Date(ts * 1000)).getFullYear() !== (new Date()).getFullYear()) ? fmtDateFull(ts) : fmtDateOnly(ts);
-	if (resolution === '1h') return fmtDateHour(ts);
-	if (resolution === '1m') return fmtDateHM(ts);
+	if (resolution === '1h') return isSameLocalDay(ts, nowSec) ? fmtClockHour(ts) : fmtDateHour(ts);
+	if (resolution === '1m') return isSameLocalDay(ts, nowSec) ? fmtClockHM(ts) : fmtDateHM(ts);
 	if (isLive) return fmtClockFull(ts);
-	return isSameLocalDay(ts, Math.floor(Date.now() / 1000)) ? fmtClockFull(ts) : fmtDateHMS(ts);
+	return isSameLocalDay(ts, nowSec) ? fmtClockFull(ts) : fmtDateHMS(ts);
 }
 function fmtWindowRange(startTs, endTs, resolution) {
 	if (!startTs || !endTs) return '--';
@@ -372,6 +374,7 @@ return baseclass.extend({
 		nextSpan = normalizeSpan(nextSpan); opts = opts || {};
 		this.span = nextSpan; this._customBarOpen = (nextSpan === 'custom' && !!opts.fromDropdown);
 		this.zoomWindow = null; this._hoverIdx = null; this._seriesError = ''; this._lastSeriesRenderSig = '';
+		this._setHeadHovering(false);
 		if (this._seriesFetchTimer) { clearTimeout(this._seriesFetchTimer); this._seriesFetchTimer = null; }
 		this._syncHeader();
 		if (nextSpan === '3m') { this._seriesLoading = false; this.render(false); }
@@ -464,12 +467,14 @@ return baseclass.extend({
 		var endTs = Math.max(startTs + MIN_ZOOM_SEC, (rawEndTs > now && now > startTs + MIN_ZOOM_SEC) ? now : rawEndTs);
 		this.span = 'custom'; this._customBarOpen = true; this.customRange = { start: startTs, end: endTs };
 		this.zoomWindow = null; this._hoverIdx = null; this._seriesError = ''; this._lastSeriesRenderSig = '';
+		this._setHeadHovering(false);
 		this._syncHeader(); this._fetchSeries({ immediate: true, force: true });
 	},
 
 	_resetToLive: function() {
 		this.span = '3m'; this._customBarOpen = false; this.zoomWindow = null; this.paused = false;
 		this._hoverIdx = null; this._seriesLoading = false; this._seriesError = ''; this._lastSeriesRenderSig = '';
+		this._setHeadHovering(false);
 		if (this._seriesFetchTimer) { clearTimeout(this._seriesFetchTimer); this._seriesFetchTimer = null; }
 		if (this._lastTrafficRes) this.ingestTraffic(this._lastTrafficRes);
 		this._syncHeader(); this.render(false);
@@ -492,6 +497,7 @@ return baseclass.extend({
 		this.span = 'custom'; this._customBarOpen = false;
 		this.customFrom = fmtInputDate(new Date(s * 1000)); this.customTo = fmtInputDate(new Date(e * 1000));
 		this.zoomWindow = { start: s, end: e }; this._hoverIdx = null; this._seriesError = ''; this._lastSeriesRenderSig = '';
+		this._setHeadHovering(false);
 		this._syncHeader(); this._fetchSeries(opts || { immediate: true });
 	},
 
@@ -1220,7 +1226,7 @@ return baseclass.extend({
 			var p = pts[hoverIdx];
 			var bucketSec = Math.max(1, Number(ps.stepSec) || fallbackStepForRes(res));
 			var isAggBucket = !ps.isLive && bucketSec >= 60;
-			var badgeTxtHover = fmtHoverTime(p.ts, res, ps.isLive) + (isAggBucket ? (' · ' + res) : '');
+			var badgeTxtHover = fmtHoverTime(p.ts, res, ps.isLive);
 			var buildSub = function(dRate, pRate, volBytes) {
 				var d = nonNeg(dRate), px = nonNeg(pRate);
 				if (d <= 0 && px <= 0) return '';
@@ -1232,9 +1238,9 @@ return baseclass.extend({
 			};
 			var inspectLabel = en ? 'Inspect moment' : '透视此时刻';
 			var inspectBtn = (p.ts != null) ? ('<button type="button" class="zora-ts-inspect-btn zora-lc-ts-btn" data-lc-ts-inspect="' + esc(String(p.ts)) + '" title="' + esc(inspectLabel) + '" aria-label="' + esc(inspectLabel) + '">' + SVG_TS_INSPECT + '</button>') : '';
-			return '<span class="zlc-d-badge is-scrub">' + esc(badgeTxtHover) + '</span>' + sep +
+			return '<span class="zlc-d-badge is-scrub mono tabular">' + esc(badgeTxtHover) + '</span>' + inspectBtn + sep +
 				'<span class="zlc-d-item"><span class="cbd-dot" style="background:var(--direct-down)"></span><span class="zlc-d-text">↓ <strong>' + fmtRate(p.totDn) + '</strong>' + buildSub(p.dd, p.pd, p.dnB) + '</span></span>' + sep +
-				'<span class="zlc-d-item"><span class="cbd-dot" style="background:var(--dir-up)"></span><span class="zlc-d-text">↑ <strong>' + fmtRate(p.totUp) + '</strong>' + buildSub(p.du, p.pu, p.upB) + '</span></span>' + inspectBtn;
+				'<span class="zlc-d-item"><span class="cbd-dot" style="background:var(--dir-up)"></span><span class="zlc-d-text">↑ <strong>' + fmtRate(p.totUp) + '</strong>' + buildSub(p.du, p.pu, p.upB) + '</span></span>';
 		}
 		if (!ps.isLive) {
 			var tot = ps.totals || { dd: 0, du: 0, pd: 0, pu: 0 };
@@ -1281,10 +1287,18 @@ return baseclass.extend({
 		['dd', 'pd', 'du', 'pu'].forEach(function(k) { tweenNum(this._tweens, 'dt-' + k, detailEl.querySelector('[data-dt="' + k + '"]'), last[k], fmtRate, 240); }, this);
 	},
 
+	_setHeadHovering: function(on) {
+		var detailEl = byId(this.ov, 'zora-lc-detail');
+		var headEl = detailEl && detailEl.parentNode;
+		if (headEl && headEl.classList) headEl.classList.toggle('is-hovering', !!on);
+	},
+
 	_applyHover: function(hoverIdx) {
 		var ov = this.ov, ps = this._plotState, stageEl = byId(ov, 'zora-lc-stage');
 		var hoverLine = byId(ov, 'zora-lc-hover-line'), dotDn = byId(ov, 'zora-lc-hover-dot-dn'), dotUp = byId(ov, 'zora-lc-hover-dot-up'), detailEl = byId(ov, 'zora-lc-detail');
 		var pt = (hoverIdx != null && ps && ps.pts) ? ps.pts[hoverIdx] : null;
+		var headEl = detailEl && detailEl.parentNode;
+		if (headEl && headEl.classList) headEl.classList.toggle('is-hovering', !!pt);
 		if (detailEl) {
 			if (pt) {
 				var detailSig = hoverIdx + '|' + pt.ts + '|' + ps.mode + '|' + ps.resolution + '|' + (ps.isLive ? '1' : '0') + '|' + zi18n.getLang();

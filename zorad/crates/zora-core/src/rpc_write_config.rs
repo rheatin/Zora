@@ -1539,24 +1539,31 @@ impl ZoraDispatcher {
             ])),
             "proxyledger" => {
                 let appstat = sd.join("appstats.json");
-                let before = stat_file_bytes(&appstat);
-                if appstat.exists() {
-                    let mut st = read_json_object_fresh(&appstat);
+                let appstat_tmp = td.join("zora-appstats.json");
+                let before = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
+                if appstat.exists() || appstat_tmp.exists() {
+                    let mut st = read_json_object_fresh(&self.appstats_read_path());
                     st.remove("proxy");
                     st.remove("node");
                     st.remove("ph");
                     st.remove("pdays");
                     write_json_atomic(&appstat, &Value::Object(st), 0o644)
                         .map_err(|e| format!("cannot save appstats: {e}"))?;
+                    let _ = fs::remove_file(&appstat_tmp);
                     self.invalidate_path(&appstat);
+                    self.invalidate_path(&appstat_tmp);
                 }
-                Ok(before.saturating_sub(stat_file_bytes(&appstat)))
+                let after = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
+                Ok(before.saturating_sub(after))
             }
             "appstats" => {
                 let appstat = sd.join("appstats.json");
+                let appstat_tmp = td.join("zora-appstats.json");
                 let appips = sd.join("app_ips.json");
-                let before = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appips));
-                let mut st = read_json_object_fresh(&appstat);
+                let before = stat_file_bytes(&appstat)
+                    .saturating_add(stat_file_bytes(&appstat_tmp))
+                    .saturating_add(stat_file_bytes(&appips));
+                let mut st = read_json_object_fresh(&self.appstats_read_path());
                 // Preserve proxy ledger fields (proxy, node, ph, pdays)
                 for k in [
                     "apps", "dev", "hist", "apps_up", "apps_dn", "dev_up", "dev_dn", "apps_4w",
@@ -1567,11 +1574,15 @@ impl ZoraDispatcher {
                 st.remove("low");
                 write_json_atomic(&appstat, &Value::Object(st), 0o644)
                     .map_err(|e| format!("cannot save appstats: {e}"))?;
+                let _ = fs::remove_file(&appstat_tmp);
                 write_json_atomic(&appips, &json!({}), 0o644)
                     .map_err(|e| format!("cannot save app_ips: {e}"))?;
                 self.invalidate_path(&appstat);
+                self.invalidate_path(&appstat_tmp);
                 self.invalidate_path(&appips);
-                let after = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appips));
+                let after = stat_file_bytes(&appstat)
+                    .saturating_add(stat_file_bytes(&appstat_tmp))
+                    .saturating_add(stat_file_bytes(&appips));
                 Ok(before.saturating_sub(after))
             }
             "timeslice_archive" | "timeslice-archive" => {
@@ -1665,8 +1676,9 @@ impl ZoraDispatcher {
         // Apply immediate retention pruning where applicable
         let mut warnings: Vec<&'static str> = Vec::new();
         let appstat_path = self.state_path("appstats.json");
-        if appstat_path.exists() {
-            let mut st = read_json_object_fresh(&appstat_path);
+        let appstat_tmp = self.tmp_path("zora-appstats.json");
+        if appstat_path.exists() || appstat_tmp.exists() {
+            let mut st = read_json_object_fresh(&self.appstats_read_path());
             let mut changed = false;
             if let Some(Value::Object(pdays)) = st.get_mut("pdays") {
                 changed |= prune_oldest_object_keys(pdays, pol.ledger_days as usize);
@@ -1678,7 +1690,9 @@ impl ZoraDispatcher {
                 if write_json_atomic(&appstat_path, &Value::Object(st), 0o644).is_err() {
                     warnings.push("appstat");
                 } else {
+                    let _ = fs::remove_file(&appstat_tmp);
                     self.invalidate_path(&appstat_path);
+                    self.invalidate_path(&appstat_tmp);
                 }
             }
         }

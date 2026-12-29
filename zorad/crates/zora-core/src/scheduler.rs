@@ -66,6 +66,7 @@ const FLOW_RATES_2S_MAX: usize = 2048;
 const WAN_PULSE_MAX_SAMPLES: usize = 240;
 const WAN_PULSE_MAX_IP_CHANGES: usize = 50;
 const FLASH_CHECKPOINT_SEC: u64 = 900;
+const TIMESLICE_ARCHIVE_FLUSH_SEC: u64 = 3600;
 const FEED_ERR_BACKOFF_SEC: u64 = 3600;
 const PRESENCE_SLOT_SEC: u64 = 900;
 const PRESENCE_PRUNE_SLOT_AGE: u64 = 900 * 100;
@@ -2396,6 +2397,9 @@ struct AppStatsPersistState {
     appstats_key: Option<(u64, u64, u64)>,
     appstats_loaded: bool,
     appstats_dirty: bool,
+    appstats_ckpt_dirty: bool,
+    appstats_tmp_save_ts: u64,
+    appstats_last_ckpt_ts: u64,
 
     devapps: DevAppsDocMem,
     devapps_key: Option<(u64, u64, u64)>,
@@ -2412,19 +2416,31 @@ struct AppStatsPersistState {
 }
 
 impl AppStatsPersistState {
-    fn sync_appstats_from_disk(&mut self, path: &Path) {
-        let cur = file_stat_key(path);
-        if self.appstats_loaded && cur == self.appstats_key {
+    fn sync_appstats_from_disk(&mut self, tmp_path: &Path, ckpt_path: &Path) {
+        let tmp_k = file_stat_key(tmp_path);
+        let ckpt_k = file_stat_key(ckpt_path);
+        let cur_k = tmp_k.or(ckpt_k);
+        if self.appstats_loaded && cur_k == self.appstats_key {
             return;
         }
-        self.appstats = if cur.is_some() {
-            AppStatsDocMem::from_map(&read_json_object_fresh(path))
+        let src = if tmp_k.is_some() {
+            tmp_path
+        } else {
+            ckpt_path
+        };
+        self.appstats = if cur_k.is_some() {
+            AppStatsDocMem::from_map(&read_json_object_fresh(src))
         } else {
             AppStatsDocMem::default()
         };
-        self.appstats_key = cur;
+        self.appstats_key = cur_k;
         self.appstats_loaded = true;
         self.appstats_dirty = false;
+        self.appstats_ckpt_dirty = false;
+        self.appstats_tmp_save_ts = 0;
+        if self.appstats_last_ckpt_ts == 0 {
+            self.appstats_last_ckpt_ts = ckpt_k.map(|k| k.0).unwrap_or(0);
+        }
     }
 
     fn sync_devapps_from_disk(&mut self, tmp_path: &Path, ckpt_path: &Path) {
@@ -4161,20 +4177,27 @@ impl ZoraDispatcher {
             }
 
             let hour_rolled = (mem.last_hour > 0 && hr > mem.last_hour) || !prev.is_empty();
-            let due_flush =
+            let due_tmp_flush =
                 !mem.buf.is_empty() && now.saturating_sub(mem.last_flush_ts) >= FINAL_WATCH_FLUSH_SEC;
-            if !force_flush && !hour_rolled && !due_flush {
+            let due_ckpt = mem.ckpt_dirty
+                && (force_flush || now.saturating_sub(mem.last_ckpt_ts) >= FLASH_CHECKPOINT_SEC);
+            if !force_flush && !hour_rolled && !due_tmp_flush && !due_ckpt {
                 return;
             }
 
-            let cur = std::mem::take(&mut mem.buf);
-            mem.last_flush_ts = now;
-            mem.last_hour = hr;
+            let cur = if force_flush || hour_rolled || due_tmp_flush {
+                mem.last_flush_ts = now;
+                mem.last_hour = hr;
+                std::mem::take(&mut mem.buf)
+            } else {
+                HashMap::new()
+            };
             (prev, cur)
         };
 
-        let final_path = self.state_path("final_seen.json");
-        let mut fw = read_json_object_fresh(&final_path);
+        let final_tmp = self.tmp_path("zora-final-seen.json");
+        let final_ckpt = self.state_path("final_seen.json");
+        let mut fw = read_json_object_fresh(&self.final_seen_read_path());
         let mut seen = fw
             .remove("seen")
             .and_then(|v| v.as_object().cloned())
@@ -4184,18 +4207,18 @@ impl ZoraDispatcher {
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
         let mut fw_hour = val_u64(fw.get("hour"));
-        let mut disk_dirty = false;
+        let mut tmp_dirty = false;
 
         // Fold any buffered deltas from the previous hour before executing hourly rollover.
         if !prev_hour_buf.is_empty() && apply_final_watch_deltas(&mut pending, &seen, prev_hour_buf)
         {
-            disk_dirty = true;
+            tmp_dirty = true;
         }
 
         if fw_hour == 0 {
-            if !cur_buf.is_empty() || !pending.is_empty() || force_flush {
+            if !cur_buf.is_empty() || !pending.is_empty() {
                 fw_hour = hr;
-                disk_dirty = true;
+                tmp_dirty = true;
             }
         } else if hr > fw_hour {
             let mut items: Vec<(String, u64)> = pending
@@ -4238,20 +4261,40 @@ impl ZoraDispatcher {
                 }
             }
             fw_hour = hr;
-            disk_dirty = true;
+            tmp_dirty = true;
         }
 
         if !cur_buf.is_empty() && apply_final_watch_deltas(&mut pending, &seen, cur_buf) {
-            disk_dirty = true;
+            tmp_dirty = true;
         }
 
-        if disk_dirty {
-            fw.insert("seen".to_string(), Value::Object(seen));
-            fw.insert("pending".to_string(), Value::Object(pending));
-            fw.insert("hour".to_string(), json!(fw_hour));
-            if write_json_atomic(&final_path, &Value::Object(fw), 0o644).is_ok() {
-                self.cache.invalidate(&final_path);
+        fw.insert("seen".to_string(), Value::Object(seen));
+        fw.insert("pending".to_string(), Value::Object(pending));
+        fw.insert("hour".to_string(), json!(fw_hour));
+
+        if tmp_dirty && write_json_atomic(&final_tmp, &Value::Object(fw.clone()), 0o644).is_ok() {
+            self.cache.invalidate(&final_tmp);
+        }
+
+        let do_ckpt = {
+            let mut mem = self
+                .final_watch_mem
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tmp_dirty {
+                mem.ckpt_dirty = true;
             }
+            mem.ckpt_dirty
+                && (force_flush || now.saturating_sub(mem.last_ckpt_ts) >= FLASH_CHECKPOINT_SEC)
+        };
+        if do_ckpt && write_json_atomic(&final_ckpt, &Value::Object(fw), 0o644).is_ok() {
+            self.cache.invalidate(&final_ckpt);
+            let mut mem = self
+                .final_watch_mem
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            mem.last_ckpt_ts = now;
+            mem.ckpt_dirty = false;
         }
     }
 
@@ -5033,8 +5076,8 @@ impl ZoraDispatcher {
             log.checkpoint_flash_if_due(now, FLASH_CHECKPOINT_SEC, force, self.cfg.read_only);
         }
         self.flush_timeslice_archive_if_due(now, force);
+        self.update_final_watch(now, &[], force);
         if force {
-            self.update_final_watch(now, &[], true);
             let mring = self
                 .minute_slice_ring
                 .lock()
@@ -5044,8 +5087,9 @@ impl ZoraDispatcher {
         self.flush_appstats_and_devapps(now, force);
     }
 
-    /// Flush aged 1-minute time-slice frames to daily multi-member gzip archive every 900s
-    /// (leaving [`ARCHIVE_HOT_RAM_FRAMES`] hot in RAM) or all sealed frames on graceful shutdown
+    /// Flush aged 1-minute time-slice frames to daily multi-member gzip archive every 3600s
+    /// (leaving [`ARCHIVE_HOT_RAM_FRAMES`] hot in RAM), immediately on safety-valve RAM growth
+    /// (`ring.len() > ARCHIVE_HOT_RAM_FRAMES + 60`), or all sealed frames on graceful shutdown
     /// (`force == true`), evicting from RAM only after disk append succeeds.
     fn flush_timeslice_archive_if_due(&self, now: u64, force: bool) {
         if self.cfg.read_only {
@@ -5055,8 +5099,23 @@ impl ZoraDispatcher {
         if pol.timeslice_archive_days == 0 {
             return;
         }
+        let (ring_len, ring_max) = {
+            let mring = self
+                .minute_slice_ring
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (mring.len(), mring.max_frames())
+        };
+        let safety_valve = ring_len > crate::timeslice::ARCHIVE_HOT_RAM_FRAMES + 60
+            || (ring_len > crate::timeslice::ARCHIVE_HOT_RAM_FRAMES
+                && ring_max <= crate::timeslice::ARCHIVE_HOT_RAM_FRAMES + 60
+                && ring_len >= ring_max.saturating_sub(2));
         let last = self.last_timeslice_archive_ts.load(Ordering::Relaxed);
-        if !force && last > 0 && now.saturating_sub(last) < FLASH_CHECKPOINT_SEC {
+        if !force
+            && !safety_valve
+            && last > 0
+            && now.saturating_sub(last) < TIMESLICE_ARCHIVE_FLUSH_SEC
+        {
             return;
         }
         let pol = read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
@@ -5149,12 +5208,14 @@ impl ZoraDispatcher {
             }
         }
 
-        let appstats_path = self.state_path("appstats.json");
+        let appstats_tmp = self.tmp_path("zora-appstats.json");
+        let appstats_ckpt = self.state_path("appstats.json");
         let devapps_tmp = self.tmp_path("zora-devapps.json");
         let devapps_ckpt = self.state_path("devapps.json");
         let dests_tmp = self.tmp_path("zora-app-dests.json");
         let reg_key = (self.cfg.state_dir.clone(), self.cfg.tmp_dir.clone());
-        let mut invalidate_appstats = false;
+        let mut invalidate_appstats_tmp = false;
+        let mut invalidate_appstats_ckpt = false;
 
         {
             let mut reg = appstats_registry()
@@ -5162,20 +5223,41 @@ impl ZoraDispatcher {
                 .unwrap_or_else(|e| e.into_inner());
             let st = reg.entry(reg_key).or_default();
 
-            st.sync_appstats_from_disk(&appstats_path);
+            st.sync_appstats_from_disk(&appstats_tmp, &appstats_ckpt);
             let had_prev_day = !st.appstats.day.is_empty();
             let app_rolled = st.appstats.roll_day(&today, app_days);
             for ev in events {
                 st.appstats.record_flow(&today, ev);
             }
             st.appstats_dirty = true;
+            st.appstats_ckpt_dirty = true;
             if app_rolled && had_prev_day {
                 st.appstats.prune_ledgers(&today, ledger_days);
                 if let Ok(val) = serde_json::to_value(&st.appstats) {
-                    if write_json_atomic(&appstats_path, &val, 0o644).is_ok() {
-                        st.appstats_key = file_stat_key(&appstats_path);
+                    if write_json_atomic(&appstats_tmp, &val, 0o644).is_ok() {
+                        st.appstats_key = file_stat_key(&appstats_tmp);
+                        st.appstats_tmp_save_ts = now;
                         st.appstats_dirty = false;
-                        invalidate_appstats = true;
+                        invalidate_appstats_tmp = true;
+                    }
+                    if write_json_atomic(&appstats_ckpt, &val, 0o644).is_ok() {
+                        st.appstats_last_ckpt_ts = now;
+                        st.appstats_ckpt_dirty = false;
+                        invalidate_appstats_ckpt = true;
+                    }
+                }
+            } else {
+                let app_tmp_due = st.appstats_tmp_save_ts == 0
+                    || now.saturating_sub(st.appstats_tmp_save_ts) >= APPSTATS_TMP_FLUSH_SEC
+                    || now < st.appstats_tmp_save_ts;
+                if app_tmp_due {
+                    if let Ok(val) = serde_json::to_value(&st.appstats) {
+                        if write_json_atomic(&appstats_tmp, &val, 0o644).is_ok() {
+                            st.appstats_key = file_stat_key(&appstats_tmp);
+                            st.appstats_tmp_save_ts = now;
+                            st.appstats_dirty = false;
+                            invalidate_appstats_tmp = true;
+                        }
                     }
                 }
             }
@@ -5223,8 +5305,11 @@ impl ZoraDispatcher {
             }
         }
 
-        if invalidate_appstats {
-            self.invalidate_path(&appstats_path);
+        if invalidate_appstats_tmp {
+            self.invalidate_path(&appstats_tmp);
+        }
+        if invalidate_appstats_ckpt {
+            self.invalidate_path(&appstats_ckpt);
         }
     }
 
@@ -5237,12 +5322,14 @@ impl ZoraDispatcher {
         let ledger_days = (pol.ledger_days as usize).max(1);
         let today = format_local_day(now as i64);
 
-        let appstats_path = self.state_path("appstats.json");
+        let appstats_tmp = self.tmp_path("zora-appstats.json");
+        let appstats_ckpt = self.state_path("appstats.json");
         let devapps_tmp = self.tmp_path("zora-devapps.json");
         let devapps_ckpt = self.state_path("devapps.json");
         let dests_tmp = self.tmp_path("zora-app-dests.json");
         let reg_key = (self.cfg.state_dir.clone(), self.cfg.tmp_dir.clone());
-        let mut invalidate_appstats = false;
+        let mut invalidate_appstats_tmp = false;
+        let mut invalidate_appstats_ckpt = false;
         let mut invalidate_devapps = false;
 
         {
@@ -5251,21 +5338,35 @@ impl ZoraDispatcher {
                 .unwrap_or_else(|e| e.into_inner());
             let st = reg.entry(reg_key).or_default();
 
-            let has_appstats_on_disk = file_stat_key(&appstats_path).is_some();
+            let has_appstats_on_disk =
+                file_stat_key(&appstats_tmp).is_some() || file_stat_key(&appstats_ckpt).is_some();
             if st.appstats_loaded || has_appstats_on_disk {
-                st.sync_appstats_from_disk(&appstats_path);
-                if (has_appstats_on_disk || !st.appstats.day.is_empty())
-                    && st.appstats.roll_day(&today, app_days)
-                {
+                st.sync_appstats_from_disk(&appstats_tmp, &appstats_ckpt);
+                let app_rolled = (has_appstats_on_disk || !st.appstats.day.is_empty())
+                    && st.appstats.roll_day(&today, app_days);
+                if app_rolled {
                     st.appstats_dirty = true;
+                    st.appstats_ckpt_dirty = true;
                 }
-                if st.appstats_dirty {
+                let do_ckpt = st.appstats_ckpt_dirty
+                    && (force_ckpt
+                        || app_rolled
+                        || now.saturating_sub(st.appstats_last_ckpt_ts) >= FLASH_CHECKPOINT_SEC);
+                if st.appstats_dirty || do_ckpt {
                     st.appstats.prune_ledgers(&today, ledger_days);
                     if let Ok(val) = serde_json::to_value(&st.appstats) {
-                        if write_json_atomic(&appstats_path, &val, 0o644).is_ok() {
-                            st.appstats_key = file_stat_key(&appstats_path);
+                        if st.appstats_dirty
+                            && write_json_atomic(&appstats_tmp, &val, 0o644).is_ok()
+                        {
+                            st.appstats_key = file_stat_key(&appstats_tmp);
+                            st.appstats_tmp_save_ts = now;
                             st.appstats_dirty = false;
-                            invalidate_appstats = true;
+                            invalidate_appstats_tmp = true;
+                        }
+                        if do_ckpt && write_json_atomic(&appstats_ckpt, &val, 0o644).is_ok() {
+                            st.appstats_last_ckpt_ts = now;
+                            st.appstats_ckpt_dirty = false;
+                            invalidate_appstats_ckpt = true;
                         }
                     }
                 }
@@ -5306,8 +5407,11 @@ impl ZoraDispatcher {
             }
         }
 
-        if invalidate_appstats {
-            self.invalidate_path(&appstats_path);
+        if invalidate_appstats_tmp {
+            self.invalidate_path(&appstats_tmp);
+        }
+        if invalidate_appstats_ckpt {
+            self.invalidate_path(&appstats_ckpt);
         }
         if invalidate_devapps {
             self.invalidate_path(&devapps_ckpt);
@@ -7399,36 +7503,48 @@ exec sleep 60
         ]);
         assert_eq!(deltas.len(), 3);
 
-        // Initial flush writes pending targets while respecting `seen` (user-ignored domain).
+        // Initial flush writes pending targets to tmpfs + initial flash checkpoint while respecting `seen`.
+        let final_tmp = dir.tmp().join("zora-final-seen.json");
+        let final_flash = dir.state().join("final_seen.json");
         disp.update_final_watch(t0, &deltas, false);
-        let fw1 = read_json_object_fresh(&dir.state().join("final_seen.json"));
+        let fw1 = read_json_object_fresh(&final_flash);
         assert_eq!(fw1["hour"], json!(hr0));
         assert_eq!(fw1["seen"]["ignored.example.com"], json!(1000));
         assert_eq!(fw1["pending"]["a.example.com"], json!({ "n": 1, "b": 1000 }));
         assert_eq!(fw1["pending"]["1.1.1.1"], json!({ "n": 1, "b": 500 }));
         assert!(fw1["pending"].get("ignored.example.com").is_none());
         assert!(fw1["pending"].get("nonfinal.example.com").is_none());
+        assert_eq!(read_json_object_fresh(&final_tmp)["pending"], fw1["pending"]);
 
-        // Flash-wear throttle: update 2s later stays in memory and does NOT rewrite disk yet.
+        // 30s hot-flush throttle: update 2s later stays in memory and does NOT rewrite tmpfs or flash yet.
         disp.update_final_watch(t0 + 2, &[("a.example.com".to_string(), 250)], false);
-        let fw_throttled = read_json_object_fresh(&dir.state().join("final_seen.json"));
+        let fw_throttled = read_json_object_fresh(&final_tmp);
         assert_eq!(
             fw_throttled["pending"]["a.example.com"],
             json!({ "n": 1, "b": 1000 })
         );
 
-        // After >= 30s, buffered delta flushes cleanly to disk.
+        // After >= 30s (< 900s), buffered delta flushes to tmpfs ONLY — flash MUST NOT be rewritten yet.
+        let flash_ino_before = fs::metadata(&final_flash).unwrap().ino();
         disp.update_final_watch(t0 + 35, &[], false);
-        let fw2 = read_json_object_fresh(&dir.state().join("final_seen.json"));
-        assert_eq!(fw2["pending"]["a.example.com"], json!({ "n": 2, "b": 1250 }));
+        let fw2_tmp = read_json_object_fresh(&final_tmp);
+        assert_eq!(fw2_tmp["pending"]["a.example.com"], json!({ "n": 2, "b": 1250 }));
+        let fw2_flash = read_json_object_fresh(&final_flash);
+        assert_eq!(fw2_flash["pending"]["a.example.com"], json!({ "n": 1, "b": 1000 }));
+        assert_eq!(fs::metadata(&final_flash).unwrap().ino(), flash_ino_before);
 
-        // Hourly rollover moves prior pending -> seen, logs final_fallback, and records new hour pending.
+        // After >= 900s, idle checkpoint flushes hot tmpfs state to flash.
+        disp.update_final_watch(t0 + 905, &[], false);
+        let fw2_ckpt = read_json_object_fresh(&final_flash);
+        assert_eq!(fw2_ckpt["pending"]["a.example.com"], json!({ "n": 2, "b": 1250 }));
+
+        // Hourly rollover moves prior pending -> seen, logs final_fallback, and checkpoints to flash.
         disp.update_final_watch(
             t0 + 3600,
             &[("next-hr.example.com".to_string(), 400)],
             false,
         );
-        let fw3 = read_json_object_fresh(&dir.state().join("final_seen.json"));
+        let fw3 = read_json_object_fresh(&final_flash);
         assert_eq!(fw3["hour"], json!(hr0 + 1));
         assert_eq!(fw3["seen"]["ignored.example.com"], json!(1000));
         assert_eq!(fw3["seen"]["a.example.com"], json!(t0 + 3600));
@@ -8176,9 +8292,13 @@ exec sleep 60
             ],
         );
 
-        // Flash appstats.json MUST NOT be written during a normal same-day 2s honkpoll.
+        // Flash appstats.json MUST NOT be written during a normal same-day 2s honkpoll;
+        // hot tmpfs zora-appstats.json / zora-devapps.json / zora-app-dests.json ARE written.
         let appstats_path = dir.state().join("appstats.json");
+        let appstats_tmp = dir.tmp().join("zora-appstats.json");
         assert!(!appstats_path.exists());
+        assert!(appstats_tmp.exists());
+        assert_eq!(fs::metadata(&appstats_tmp).unwrap().permissions().mode() & 0o777, 0o644);
         let devapps_tmp = dir.tmp().join("zora-devapps.json");
         let dests_tmp = dir.tmp().join("zora-app-dests.json");
         assert!(devapps_tmp.exists());
@@ -8186,7 +8306,7 @@ exec sleep 60
         assert_eq!(fs::metadata(&devapps_tmp).unwrap().permissions().mode() & 0o777, 0o644);
         assert_eq!(fs::metadata(&dests_tmp).unwrap().permissions().mode() & 0o777, 0o644);
 
-        // Simulate 55s tick flush (appstats.json written to flash with 0o644) + shutdown devapps ckpt.
+        // Initial checkpoint flush writes appstats.json to flash with 0o644.
         disp.sched_flush_checkpoints(false);
         assert!(appstats_path.exists());
         assert_eq!(fs::metadata(&appstats_path).unwrap().permissions().mode() & 0o777, 0o644);
@@ -8247,6 +8367,40 @@ exec sleep 60
         assert_eq!(dep["ips"], json!(["1.2.3.4"]));
         assert_eq!(dep["d"], json!(9000));
         assert!(dep.get("g").is_none());
+
+        // Subsequent deltas within 900s update tmpfs zora-appstats.json ONLY and MUST NOT rewrite flash appstats.json.
+        let ckpt_now = now_unix_secs();
+        let appstats_ino_before = fs::metadata(&appstats_path).unwrap().ino();
+        disp.record_app_flow_deltas(
+            ckpt_now + 20,
+            &[FlowDeltaEvent {
+                dev_ip: "192.168.1.42".to_string(),
+                dst_ip: "93.184.216.34".to_string(),
+                domain: "video.example.com".to_string(),
+                app: "VideoApp".to_string(),
+                up: 100,
+                dn: 400,
+                is_proxy: true,
+                outbound: "Proxy".to_string(),
+                node: "HK-01".to_string(),
+            }],
+        );
+        disp.flush_appstats_and_devapps(ckpt_now + 55, false);
+        assert_eq!(fs::metadata(&appstats_path).unwrap().ino(), appstats_ino_before);
+        assert_eq!(
+            read_json_object_fresh(&appstats_tmp)["apps"]["VideoApp"],
+            json!(6500)
+        );
+        assert_eq!(
+            read_json_object_fresh(&appstats_path)["apps"]["VideoApp"],
+            json!(6000)
+        );
+        // Once >= 900s elapses, flash appstats.json checkpoints cleanly.
+        disp.flush_appstats_and_devapps(ckpt_now + 905, false);
+        assert_eq!(
+            read_json_object_fresh(&appstats_path)["apps"]["VideoApp"],
+            json!(6500)
+        );
 
         // Forced checkpoint writes /etc/zora/devapps.json.
         disp.sched_flush_checkpoints(true);
@@ -8395,7 +8549,80 @@ exec sleep 60
         );
         ro_disp.flush_appstats_and_devapps(now, true);
         assert!(!dir.state().join("appstats.json").exists());
+        assert!(!dir.tmp().join("zora-appstats.json").exists());
         assert!(!dir.tmp().join("zora-devapps.json").exists());
         assert!(!dir.tmp().join("zora-app-dests.json").exists());
+    }
+
+    #[tokio::test]
+    async fn test_timeslice_archive_3600s_throttle_and_safety_valve() {
+        let dir = TestDir::new("timeslice-archive-throttle");
+        write_json_atomic(
+            &dir.state().join("storage_policy.json"),
+            &json!({ "timeslice_1m_hours": 6, "timeslice_archive_days": 7 }),
+            0o644,
+        )
+        .unwrap();
+        let disp = build_test_dispatcher(&dir, false).await;
+
+        let t0 = (now_unix_secs() / 60) * 60;
+        let push_minutes = |start_min: usize, count: usize| {
+            let mut mring = disp.minute_slice_ring.lock().unwrap();
+            for i in start_min..=(start_min + count) {
+                let ts = t0 + (i as u64) * 60 + 5;
+                mring.record_tick(
+                    &crate::timeslice::TickSnapshot {
+                        ts,
+                        dn_bps: 100,
+                        up_bps: 200,
+                        clients: Vec::new(),
+                        apps: Vec::new(),
+                        flows: Vec::new(),
+                        total_clients: 0,
+                        total_apps: 0,
+                        total_flows: 0,
+                    },
+                    None,
+                );
+            }
+        };
+
+        // Initial seed: 70 sealed frames (> ARCHIVE_HOT_RAM_FRAMES=60) -> first flush archives 10 frames.
+        push_minutes(0, 70);
+        disp.flush_timeslice_archive_if_due(t0 + 70 * 60, false);
+        assert_eq!(
+            disp.minute_slice_ring.lock().unwrap().len(),
+            crate::timeslice::ARCHIVE_HOT_RAM_FRAMES
+        );
+
+        // 15 minutes (900s) later with 75 frames (< 120 safety valve): MUST NOT flush yet (3600s cadence).
+        push_minutes(71, 15);
+        let len_after_15m = disp.minute_slice_ring.lock().unwrap().len();
+        assert!(len_after_15m > crate::timeslice::ARCHIVE_HOT_RAM_FRAMES);
+        disp.flush_timeslice_archive_if_due(t0 + 70 * 60 + 900, false);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().len(), len_after_15m);
+
+        // 60 minutes (3600s) later: cadence due -> flushes back down to ARCHIVE_HOT_RAM_FRAMES.
+        disp.flush_timeslice_archive_if_due(t0 + 70 * 60 + 3600, false);
+        assert_eq!(
+            disp.minute_slice_ring.lock().unwrap().len(),
+            crate::timeslice::ARCHIVE_HOT_RAM_FRAMES
+        );
+
+        // Safety valve: if RAM grows past ARCHIVE_HOT_RAM_FRAMES + 60 (> 120), flushes immediately even at +300s!
+        push_minutes(90, 65);
+        assert!(
+            disp.minute_slice_ring.lock().unwrap().len()
+                > crate::timeslice::ARCHIVE_HOT_RAM_FRAMES + 60
+        );
+        disp.flush_timeslice_archive_if_due(t0 + 70 * 60 + 3600 + 300, false);
+        assert_eq!(
+            disp.minute_slice_ring.lock().unwrap().len(),
+            crate::timeslice::ARCHIVE_HOT_RAM_FRAMES
+        );
+
+        // Graceful shutdown (force == true) flushes all remaining sealed frames.
+        disp.flush_timeslice_archive_if_due(t0 + 70 * 60 + 3600 + 310, true);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().len(), 0);
     }
 }
