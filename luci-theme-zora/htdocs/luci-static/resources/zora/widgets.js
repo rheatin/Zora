@@ -914,38 +914,48 @@ function renderDepGuideHtml(depId, caps, opts) {
 				? '/etc/init.d/qosmate enable && /etc/init.d/qosmate start'
 				: 'sh -c "$(wget -O - https://raw.githubusercontent.com/hudra0/qosmate/main/install.sh)"';
 		} else if (id === 'autodirect') {
-			if (isNoJq) cmd = 'apk add jq   # OpenWrt 25+  |  opkg install jq';
+			if (isNoJq) cmd = 'apk add jq';
 			else if (status === 'stopped') cmd = '/etc/init.d/honk start';
-			else if (status === 'missing') cmd = '# OpenWrt 25+ (apk) / 24- (opkg): install Honk, OpenClash, or sing-box';
 		} else if (id === 'proxy') {
-			cmd = status === 'stopped'
-				? '/etc/init.d/honk start'
-				: '# OpenWrt 25+ (apk) / 24- (opkg): install Honk, OpenClash, or sing-box';
+			if (status === 'stopped') cmd = '/etc/init.d/honk start';
 		} else if (id === 'wg') {
 			cmd = status === 'stopped'
-				? '/etc/init.d/wg-home start   # or tailscale / zerotier / proxy tunnel service'
-				: 'apk add kmod-wireguard wireguard-tools   # or tailscale / zerotier / sing-box';
+				? '/etc/init.d/wg-home start'
+				: 'apk add kmod-wireguard wireguard-tools';
 		} else if (id === 'dns_learn') {
 			cmd = status === 'stopped'
 				? '/etc/init.d/zora-dnslearn start'
-				: 'apk add tcpdump   # OpenWrt 25+  |  opkg install tcpdump';
+				: 'apk add tcpdump';
 		} else if (id === 'appid') {
-			cmd = 'apk add tcpdump   # OpenWrt 25+  |  opkg install tcpdump';
+			cmd = 'apk add tcpdump';
 		} else if (id === 'dnsmasq') {
 			cmd = '/etc/init.d/dnsmasq start';
 		}
 		if (cmd) {
-			actionHtml = '<div class="zora-dep-cmd-row">' +
-				'<code class="zora-dep-cmd mono">' + esc(cmd) + '</code>' +
-				'<button type="button" class="btn-ghost is-xs zora-dep-copy" data-dep-copy="' + esc(cmd) + '">' + esc(zi18n.t('dep.copy_cmd')) + '</button>' +
-			'</div>';
+			if (o.compact && cmd.length > 30) {
+				actionHtml = '<div class="zora-dep-act-row">' +
+					'<button type="button" class="btn-ghost is-xs zora-dep-copy" data-dep-copy="' + esc(cmd) + '" title="' + esc(cmd) + '">' + esc(zi18n.t('dep.copy_install')) + '</button>' +
+				'</div>';
+			} else {
+				actionHtml = '<div class="zora-dep-cmd-row">' +
+					'<code class="zora-dep-cmd mono" title="' + esc(cmd) + '">' + esc(cmd) + '</code>' +
+					'<button type="button" class="btn-ghost is-xs zora-dep-copy" data-dep-copy="' + esc(cmd) + '">' + esc(zi18n.t('dep.copy_cmd')) + '</button>' +
+				'</div>';
+			}
 		}
 	}
 
-	return '<div class="zora-dep-guide is-' + esc(status) + (o.compact ? ' is-compact' : '') + '" data-dep-id="' + esc(id) + '">' +
+	if (o.compact) {
+		return '<div class="zora-dep-guide is-' + esc(status) + ' is-compact" data-dep-id="' + esc(id) + '">' +
+			'<div class="zora-dep-title">' + esc(title) + '</div>' +
+			'<div class="zora-dep-desc">' + esc(desc) + '</div>' +
+			actionHtml +
+		'</div>';
+	}
+	return '<div class="zora-dep-guide is-' + esc(status) + '" data-dep-id="' + esc(id) + '">' +
 		'<div class="zora-dep-head">' +
 			'<span class="zora-dep-title">' + esc(title) + '</span>' +
-			'<span class="badge-pill is-xs ' + badgeTone + ' zora-dep-badge is-' + esc(status) + '">' + esc(zi18n.t(statusKey)) + '</span>' +
+			'<span class="zora-dep-status is-' + esc(status) + '"><span class="zora-status-dot"></span>' + esc(zi18n.t(statusKey)) + '</span>' +
 		'</div>' +
 		'<div class="zora-dep-desc">' + esc(desc) + '</div>' +
 		actionHtml +
@@ -2882,7 +2892,7 @@ return baseclass.extend({
 		}
 
 		if (modeEl) {
-			var nextCls = (d.available && d.writable) ? 'badge-pill is-ok' : 'badge-pill is-warn';
+			var nextCls = !d.available ? 'badge-pill' : (d.writable ? 'badge-pill is-ok' : 'badge-pill is-warn');
 			var nextTxt = !d.available ? (en ? 'Disabled' : '未启用') : (d.writable ? (en ? 'Honk · Writable' : 'Honk · 可写') : (en ? 'Read-only · OpenClash/sing-box' : '只读 · OpenClash/sing-box'));
 			if (modeEl.className !== nextCls) modeEl.className = nextCls;
 			if (modeEl.textContent !== nextTxt) modeEl.textContent = nextTxt;
@@ -2924,7 +2934,7 @@ return baseclass.extend({
 			if (safeHtmlPatch(box, '_adSig', 'inactive:' + lang + ':' + adDepSig, function() {
 				var guideHtml = renderDepGuideHtml('autodirect', adEffCaps, { compact: true });
 				return '<div class="zora-inactive-card zora-inactive-dep">' + guideHtml +
-					'<button type="button" class="btn-ghost" data-hide-widget="autodirect">' + (en ? 'Hide Card' : '隐藏此卡片') + '</button></div>';
+					'<button type="button" class="btn-ghost is-xs zora-inactive-hide" data-hide-widget="autodirect">' + (en ? 'Hide Card' : '隐藏此卡片') + '</button></div>';
 			})) {
 				this.bindHideButtons(box);
 				bindDepGuideActions(box);
@@ -3731,7 +3741,7 @@ return baseclass.extend({
 						var dlEffCaps = (drCaps.deps && drCaps.deps.dns_learn && drDepSt.status !== 'running')
 							? drCaps
 							: Object.assign({}, drCaps, { dns_learn: false, ebpf: { active: false }, dns_learn_reason: d.dns_learn_reason || drCaps.dns_learn_reason || '' });
-						bodyHtml = renderDepGuideHtml('dns_learn', dlEffCaps, { compact: true });
+						bodyHtml = '<div class="zora-dr-dep-slot">' + renderDepGuideHtml('dns_learn', dlEffCaps, { compact: true }) + '</div>';
 					}
 				} else {
 					bodyHtml = '<div class="zora-dr-list">' + samples.map(function(s) {
