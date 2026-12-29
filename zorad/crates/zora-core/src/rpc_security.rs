@@ -1292,28 +1292,20 @@ impl ZoraDispatcher {
         let mut recent: Vec<DnsHitRecord> = st.recent.into_iter().filter_map(|m| m.0).collect();
         recent.sort_by_key(|r| Reverse(r.ts));
 
-        let mut filtered_recent: Vec<Value> = Vec::with_capacity(limit.min(recent.len()));
+        let mut filtered_recent_recs: Vec<&DnsHitRecord> = Vec::with_capacity(limit.min(recent.len()));
         let mut last_ts_by_dom: HashMap<String, u64> = HashMap::new();
         let mut recent_attr_by_dom: HashMap<String, HitAttr> = HashMap::new();
 
         for rec in &recent {
-            if !rec.domain.is_empty() && !recent_attr_by_dom.contains_key(&rec.domain) {
+            if !rec.domain.is_empty()
+                && !rec.source.is_empty()
+                && !recent_attr_by_dom.contains_key(&rec.domain)
+            {
                 recent_attr_by_dom.insert(rec.domain.clone(), make_hit_attr(rec, &feed_names));
             }
             if rec.ts >= cutoff {
-                if filtered_recent.len() < limit {
-                    let attr = make_hit_attr(rec, &feed_names);
-                    filtered_recent.push(json!({
-                        "ts": rec.ts,
-                        "domain": rec.domain,
-                        "ip": rec.ip,
-                        "rule": attr.rule,
-                        "source": attr.source,
-                        "feed": attr.feed,
-                        "feed_name": attr.feed_name,
-                        "blocked_by": attr.blocked_by,
-                        "mode": attr.mode,
-                    }));
+                if filtered_recent_recs.len() < limit {
+                    filtered_recent_recs.push(rec);
                 }
                 if !rec.domain.is_empty() {
                     let entry = last_ts_by_dom.entry(rec.domain.clone()).or_insert(0);
@@ -1402,70 +1394,110 @@ impl ZoraDispatcher {
         });
         ranked_doms.truncate(20);
 
-        // Stream-lookup rule attribution only for top-20 domains missing from `recent`.
+        // Stream-lookup authoritative rule attribution from `domains.json` for BOTH top-20
+        // and recent hits so legacy/empty `recent[]` entries never mislabel feed rules as manual.
         let mut wanted_suffixes: HashSet<String> = HashSet::new();
-        for (dm, _, _) in &ranked_doms {
-            if !recent_attr_by_dom.contains_key(dm) {
-                let mut cur = dm.to_ascii_lowercase();
-                while !cur.is_empty() {
-                    wanted_suffixes.insert(cur.clone());
-                    match cur.find('.') {
-                        Some(dot) => cur = cur[dot + 1..].to_string(),
-                        None => break,
-                    }
+        let mut push_suffixes = |dm: &str| {
+            let mut cur = dm.to_ascii_lowercase();
+            while !cur.is_empty() {
+                wanted_suffixes.insert(cur.clone());
+                match cur.find('.') {
+                    Some(dot) => cur = cur[dot + 1..].to_string(),
+                    None => break,
                 }
+            }
+        };
+        for (dm, _, _) in &ranked_doms {
+            push_suffixes(dm);
+        }
+        for rec in &filtered_recent_recs {
+            if !rec.domain.is_empty() {
+                push_suffixes(&rec.domain);
             }
         }
         let looked_up = stream_lookup_domain_rules(&self.state_path("domains.json"), &wanted_suffixes);
+        let lookup_attr = |dm: &str| -> Option<HitAttr> {
+            let ld = dm.to_ascii_lowercase();
+            let mut cur = ld.as_str();
+            loop {
+                if let Some(raw) = looked_up.get(cur) {
+                    let feed_id = raw.feed.clone().unwrap_or_default();
+                    let feed_name = feed_names.get(&feed_id).cloned().unwrap_or_default();
+                    let note = raw.note.as_deref().unwrap_or("");
+                    let blocked_by = if raw.is_feed {
+                        if !feed_name.is_empty() {
+                            feed_name.clone()
+                        } else if !note.is_empty() {
+                            note.strip_prefix("feed:")
+                                .unwrap_or(note)
+                                .trim()
+                                .to_string()
+                        } else if !feed_id.is_empty() {
+                            format!("Feed #{feed_id}")
+                        } else {
+                            "feed".to_string()
+                        }
+                    } else if !note.is_empty() {
+                        format!("manual: {note}")
+                    } else {
+                        "manual".to_string()
+                    };
+                    return Some(HitAttr {
+                        rule: cur.to_string(),
+                        source: raw.source.clone(),
+                        feed: feed_id,
+                        feed_name,
+                        blocked_by,
+                        mode: "suffix".to_string(),
+                    });
+                }
+                let dot = cur.find('.')?;
+                cur = &cur[dot + 1..];
+                if cur.is_empty() {
+                    return None;
+                }
+            }
+        };
+
+        let filtered_recent: Vec<Value> = filtered_recent_recs
+            .into_iter()
+            .map(|rec| {
+                let attr = lookup_attr(&rec.domain).or_else(|| {
+                    if !rec.source.is_empty() {
+                        Some(make_hit_attr(rec, &feed_names))
+                    } else {
+                        None
+                    }
+                });
+                let (rule, source, feed, feed_name, blocked_by, mode) = match attr {
+                    Some(a) => (a.rule, a.source, a.feed, a.feed_name, a.blocked_by, a.mode),
+                    None => (
+                        if rec.rule.is_empty() { rec.domain.clone() } else { rec.rule.clone() },
+                        "removed".to_string(),
+                        String::new(),
+                        String::new(),
+                        "removed".to_string(),
+                        if rec.mode.is_empty() { "suffix".to_string() } else { rec.mode.clone() },
+                    ),
+                };
+                json!({
+                    "ts": rec.ts,
+                    "domain": rec.domain,
+                    "ip": rec.ip,
+                    "rule": rule,
+                    "source": source,
+                    "feed": feed,
+                    "feed_name": feed_name,
+                    "blocked_by": blocked_by,
+                    "mode": mode,
+                })
+            })
+            .collect();
 
         let top_domains: Vec<Value> = ranked_doms
             .into_iter()
             .map(|(dm, cnt, lts)| {
-                let attr = recent_attr_by_dom.get(&dm).cloned().or_else(|| {
-                    let ld = dm.to_ascii_lowercase();
-                    let mut cur = ld.as_str();
-                    loop {
-                        if let Some(raw) = looked_up.get(cur) {
-                            let feed_id = raw.feed.clone().unwrap_or_default();
-                            let feed_name = feed_names
-                                .get(&feed_id)
-                                .cloned()
-                                .unwrap_or_default();
-                            let note = raw.note.as_deref().unwrap_or("");
-                            let blocked_by = if raw.is_feed {
-                                if !feed_name.is_empty() {
-                                    feed_name.clone()
-                                } else if !note.is_empty() {
-                                    note.strip_prefix("feed:")
-                                        .unwrap_or(note)
-                                        .trim()
-                                        .to_string()
-                                } else if !feed_id.is_empty() {
-                                    format!("Feed #{feed_id}")
-                                } else {
-                                    "feed".to_string()
-                                }
-                            } else if !note.is_empty() {
-                                format!("manual: {note}")
-                            } else {
-                                "manual".to_string()
-                            };
-                            return Some(HitAttr {
-                                rule: cur.to_string(),
-                                source: raw.source.clone(),
-                                feed: feed_id,
-                                feed_name,
-                                blocked_by,
-                                mode: "suffix".to_string(),
-                            });
-                        }
-                        let dot = cur.find('.')?;
-                        cur = &cur[dot + 1..];
-                        if cur.is_empty() {
-                            return None;
-                        }
-                    }
-                });
+                let attr = lookup_attr(&dm).or_else(|| recent_attr_by_dom.get(&dm).cloned());
                 let (rule, source, feed, feed_name, blocked_by, mode) = match attr {
                     Some(a) => (a.rule, a.source, a.feed, a.feed_name, a.blocked_by, a.mode),
                     None => (
@@ -2515,6 +2547,25 @@ mod tests {
         assert_eq!(dh["persisted_hours"], 1);
         assert_eq!(dh["series"].as_array().unwrap().len(), 24);
         assert_eq!(dh["hits"][0]["domain"], "ads.example.com");
+
+        // Regression: authoritative `domains.json` feed attribution must override stale `recent[].source == "manual"`.
+        fs::write(
+            state.join("feeds.json"),
+            json!({ "feeds": [{ "id": 18, "name": "AWAvenue CN Ads" }] }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.join("domains.json"),
+            json!({ "enabled": true, "names": { "ads.example.com": "18" } }).to_string(),
+        )
+        .unwrap();
+        let dh_attr = disp.rpc_domainhits(&json!({ "limit": 10, "range": "24h" }));
+        assert_eq!(dh_attr["top_domains"][0]["domain"], "ads.example.com");
+        assert_eq!(dh_attr["top_domains"][0]["source"], "feed");
+        assert_eq!(dh_attr["top_domains"][0]["feed"], "18");
+        assert_eq!(dh_attr["top_domains"][0]["blocked_by"], "AWAvenue CN Ads");
+        assert_eq!(dh_attr["hits"][0]["source"], "feed");
+        assert_eq!(dh_attr["hits"][0]["blocked_by"], "AWAvenue CN Ads");
 
         let dh_1h = disp.rpc_domainhits(&json!({ "range": "1h" }));
         assert_eq!(dh_1h["series"].as_array().unwrap().len(), 12);

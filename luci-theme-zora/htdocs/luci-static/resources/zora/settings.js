@@ -1934,6 +1934,7 @@ return baseclass.extend({
 			'<div class="zora-inline-form"><input type="text" class="zora-input mono" id="zora-g-dom-val" placeholder="' + esc(L('输入域名 (如 ads.example.com)', 'Domain to block (e.g. ads.example.com)')) + '"' + featOffAttr + '>' +
 				'<button type="button" class="btn-tactile is-primary" id="zora-g-dom-add"' + featOffAttr + '>+ ' + esc(L('添加域名', 'Add Domain')) + '</button></div>' +
 			'<input type="text" class="zora-input" id="zora-g-dom-filter" value="' + esc(self.guardDomQuery || '') + '" placeholder="' + esc(L('搜索已屏蔽域名…', 'Search blocked domains...')) + '">' +
+			'<div class="zora-muted-note" id="zora-g-dom-hint" style="margin:-2px 0 6px;">' + esc(self.formatDomainCountHint(domRes, domains, self.guardDomQuery || '')) + '</div>' +
 			'<div class="zora-chip-list zora-chip-scroll" id="zora-g-dom-list">' + self.renderDomainChipsHtml(domains, self.guardDomQuery || '', featOff) + '</div>' +
 			'<div class="zora-divider"></div><div><div class="zora-field-label">' + esc(zi18n.t('dom.allowlist_title')) + ' (' + (domRes.allow_count != null ? domRes.allow_count : domAllow.length) + ')</div>' +
 				'<p class="zora-muted-note" style="margin:2px 0 8px;">' + esc(zi18n.t('dom.allowlist_hint')) + '</p>' +
@@ -2049,6 +2050,22 @@ return baseclass.extend({
 
 		this.bindGuardEvents(ips, domains, scheds);
 		this._consumePendingAnchor();
+	},
+
+	formatDomainCountHint: function(domRes, domains, query) {
+		var q = String(query || '').trim().toLowerCase();
+		var res = domRes || {};
+		var filtered = (domains || []).filter(function(d) { return !q || String(d.domain || '').toLowerCase().indexOf(q) !== -1; });
+		var shown = Math.min(filtered.length, 180);
+		var matched = (res.matched != null) ? (Number(res.matched) || 0) : filtered.length;
+		var total = (res.total != null) ? (Number(res.total) || 0) : ((res.count != null) ? (Number(res.count) || 0) : matched);
+		if (!total && !matched) return '';
+		if (q) {
+			if (matched > shown) return L('匹配 ' + fmtNum(matched) + ' 条，仅显示前 ' + fmtNum(shown) + ' 条（可输入更精确关键词）', 'Matched ' + fmtNum(matched) + ', showing first ' + fmtNum(shown) + ' (narrow search to see more)');
+			return L('匹配 ' + fmtNum(matched) + ' / 共 ' + fmtNum(total) + ' 条', fmtNum(matched) + ' matched / ' + fmtNum(total) + ' total');
+		}
+		if (matched > shown || res.truncated) return L('仅显示前 ' + fmtNum(shown) + ' / 共 ' + fmtNum(total) + ' 条（按字母排序，输入关键词可检索全部）', 'Showing first ' + fmtNum(shown) + ' of ' + fmtNum(total) + ' (sorted alphabetically; search to filter all)');
+		return L('共 ' + fmtNum(total) + ' 条', fmtNum(total) + ' total');
 	},
 
 	renderDomainChipsHtml: function(domains, query, disabled) {
@@ -2213,8 +2230,9 @@ return baseclass.extend({
 					curDomains = (res && (res.items || res.domains)) || [];
 					if (self.guardData) self.guardData.domainsRes = res || {};
 					var isFeatOff = !!(self.guardData && self.guardData.adguard && self.guardData.adguard.feature_enabled === false);
-					var box = gEl('zora-g-dom-list');
+					var box = gEl('zora-g-dom-list'), hint = gEl('zora-g-dom-hint');
 					if (box) box.innerHTML = self.renderDomainChipsHtml(curDomains, q, isFeatOff);
+					if (hint) hint.textContent = self.formatDomainCountHint(res || {}, curDomains, q);
 				});
 			}, 250);
 		});

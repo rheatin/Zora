@@ -2680,10 +2680,10 @@ impl ZoraDispatcher {
                 "domain": hit.domain,
                 "ip": hit.client_ip,
                 "rule": hit.rule,
-                "source": "manual",
+                "source": "",
                 "feed": "",
                 "feed_name": "",
-                "blocked_by": "manual",
+                "blocked_by": "",
                 "mode": "suffix",
             }));
         }
