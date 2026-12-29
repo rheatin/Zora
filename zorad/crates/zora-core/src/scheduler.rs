@@ -3574,22 +3574,29 @@ impl ZoraDispatcher {
                 total_apps,
                 total_flows,
             };
-            // Feed full un-truncated tick into the 1-minute rollup ring before 2s truncation.
+            // Feed full un-truncated tick into the rollup ring before 2s truncation.
             let lat = self.latest_wan_pulse_latency();
             let max_flows_cap = {
                 let mut mring = self
                     .minute_slice_ring
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if mring.max_frames() < crate::timeslice::ARCHIVE_HOT_RAM_FRAMES + 20 {
+                let cur_bsec = mring.bucket_sec().max(1);
+                let hot_keep_frames = (3600 / cur_bsec as usize).max(1);
+                if mring.max_frames() < hot_keep_frames + 20 {
                     let pol =
                         read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
                     if pol.timeslice_archive_days > 0 {
-                        let cap = crate::timeslice::effective_minute_ring_cap(
-                            pol.timeslice_1m_hours,
-                            pol.timeslice_archive_days,
+                        let cap = crate::timeslice::effective_minute_ring_cap_for_bucket(
+                            pol.timeslice_1m_hours as u32,
+                            pol.timeslice_archive_days as u32,
+                            pol.timeslice_bucket_sec,
                         );
-                        mring.set_limits(cap, pol.timeslice_1m_max_flows as usize);
+                        mring.set_config(
+                            cap,
+                            pol.timeslice_1m_max_flows as usize,
+                            pol.timeslice_bucket_sec,
+                        );
                     }
                 }
                 if mring.record_tick(&snapshot, lat) {
@@ -3597,11 +3604,17 @@ impl ZoraDispatcher {
                 }
                 mring.max_flows()
             };
+            let max_frames_2s = self.snapshot_2s_cap.load(Ordering::Relaxed);
             let mut ring = self
                 .snapshot_ring
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            crate::timeslice::record_tick_snapshot_with_cap(&mut ring, snapshot, max_flows_cap);
+            crate::timeslice::record_tick_snapshot_with_limits(
+                &mut ring,
+                snapshot,
+                max_frames_2s,
+                max_flows_cap,
+            );
         }
 
         // 1h. Drain passive eBPF DNS query-response events into dns_log ring
@@ -5292,6 +5305,9 @@ impl ZoraDispatcher {
         if pol.timeslice_archive_days == 0 {
             return;
         }
+        let bsec = crate::state::normalize_timeslice_bucket_sec(pol.timeslice_bucket_sec);
+        let hot_keep_frames = (3600 / bsec as usize).max(1);
+        let safety_margin = hot_keep_frames;
         let (ring_len, ring_max) = {
             let mring = self
                 .minute_slice_ring
@@ -5299,9 +5315,9 @@ impl ZoraDispatcher {
                 .unwrap_or_else(|e| e.into_inner());
             (mring.len(), mring.max_frames())
         };
-        let safety_valve = ring_len > crate::timeslice::ARCHIVE_HOT_RAM_FRAMES + 60
-            || (ring_len > crate::timeslice::ARCHIVE_HOT_RAM_FRAMES
-                && ring_max <= crate::timeslice::ARCHIVE_HOT_RAM_FRAMES + 60
+        let safety_valve = ring_len > hot_keep_frames + safety_margin
+            || (ring_len > hot_keep_frames
+                && ring_max <= hot_keep_frames + safety_margin
                 && ring_len >= ring_max.saturating_sub(2));
         let last = self.last_timeslice_archive_ts.load(Ordering::Relaxed);
         if !force
@@ -5312,22 +5328,21 @@ impl ZoraDispatcher {
             return;
         }
         let pol = read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
-        let keep_hot = if force {
-            0
-        } else {
-            crate::timeslice::ARCHIVE_HOT_RAM_FRAMES
-        };
+        let bsec = crate::state::normalize_timeslice_bucket_sec(pol.timeslice_bucket_sec);
+        let hot_keep_frames = (3600 / bsec as usize).max(1);
+        let keep_hot = if force { 0 } else { hot_keep_frames };
         let frames = {
             let mut mring = self
                 .minute_slice_ring
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let min_cap = crate::timeslice::effective_minute_ring_cap(
-                pol.timeslice_1m_hours,
-                pol.timeslice_archive_days,
+            let min_cap = crate::timeslice::effective_minute_ring_cap_for_bucket(
+                pol.timeslice_1m_hours as u32,
+                pol.timeslice_archive_days as u32,
+                bsec,
             );
-            if mring.max_frames() < min_cap {
-                mring.set_limits(min_cap, pol.timeslice_1m_max_flows as usize);
+            if mring.max_frames() < min_cap || mring.bucket_sec() != bsec {
+                mring.set_config(min_cap, pol.timeslice_1m_max_flows as usize, bsec);
             }
             mring.peek_archivable(keep_hot)
         };

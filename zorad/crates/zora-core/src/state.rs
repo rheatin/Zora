@@ -1884,6 +1884,30 @@ fn default_timeslice_1m_max_flows() -> u64 {
     50
 }
 
+fn default_timeslice_2s_minutes() -> u32 {
+    5
+}
+
+fn default_timeslice_bucket_sec() -> u32 {
+    60
+}
+
+/// Snap a time-slice rollup bucket duration (seconds) to `10`, `30`, or `60`.
+pub fn normalize_timeslice_bucket_sec(v: u32) -> u32 {
+    if v <= 15 {
+        10
+    } else if v <= 45 {
+        30
+    } else {
+        60
+    }
+}
+
+/// Capacity (number of 2s frames) for the fine-grain snapshot ring given minutes (clamped `5..=60`).
+pub fn snapshot_2s_cap(minutes: u32) -> usize {
+    (minutes.clamp(5, 60) as usize) * 30
+}
+
 /// Low-RAM-aware default `(timeslice_1m_hours, timeslice_1m_max_flows)` for the 1m time-slice ring.
 pub fn default_timeslice_for_mem(mem_mb: u64) -> (u64, u64) {
     if mem_mb > 0 && mem_mb < 512 {
@@ -1916,6 +1940,10 @@ pub struct StoragePolicy {
     pub timeslice_1m_max_flows: u64,
     #[serde(default)]
     pub timeslice_archive_days: u64,
+    #[serde(default = "default_timeslice_2s_minutes")]
+    pub timeslice_2s_minutes: u32,
+    #[serde(default = "default_timeslice_bucket_sec")]
+    pub timeslice_bucket_sec: u32,
 }
 
 impl Default for StoragePolicy {
@@ -1936,6 +1964,8 @@ impl Default for StoragePolicy {
             timeslice_1m_hours: 24,
             timeslice_1m_max_flows: 50,
             timeslice_archive_days: 0,
+            timeslice_2s_minutes: 5,
+            timeslice_bucket_sec: 60,
         }
     }
 }
@@ -1972,6 +2002,10 @@ struct RawStoragePolicy {
     timeslice_1m_max_flows: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_u64_lenient")]
     timeslice_archive_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    timeslice_2s_minutes: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    timeslice_bucket_sec: Option<u64>,
 }
 
 /// Read `<state_dir>/storage_policy.json` (if present), filling missing `timeslice_1m_*`
@@ -2021,6 +2055,15 @@ pub fn read_storage_policy_for_mem(state_dir: &Path, mem_mb: u64) -> StoragePoli
             .timeslice_archive_days
             .unwrap_or(def.timeslice_archive_days)
             .clamp(0, 365),
+        timeslice_2s_minutes: raw
+            .timeslice_2s_minutes
+            .unwrap_or(def.timeslice_2s_minutes as u64)
+            .clamp(5, 60) as u32,
+        timeslice_bucket_sec: normalize_timeslice_bucket_sec(
+            raw.timeslice_bucket_sec
+                .map(|v| v.min(u32::MAX as u64) as u32)
+                .unwrap_or(def.timeslice_bucket_sec),
+        ),
     }
 }
 
@@ -3734,6 +3777,25 @@ config interface 'wan2'
         assert_eq!(legacy.timeslice_1m_hours, 24);
         assert_eq!(legacy.timeslice_1m_max_flows, 50);
         assert_eq!(legacy.timeslice_archive_days, 0);
+        assert_eq!(legacy.timeslice_2s_minutes, 5);
+        assert_eq!(legacy.timeslice_bucket_sec, 60);
+
+        // Helper unit checks for 2s ring cap and bucket snapping
+        assert_eq!(normalize_timeslice_bucket_sec(0), 10);
+        assert_eq!(normalize_timeslice_bucket_sec(10), 10);
+        assert_eq!(normalize_timeslice_bucket_sec(15), 10);
+        assert_eq!(normalize_timeslice_bucket_sec(16), 30);
+        assert_eq!(normalize_timeslice_bucket_sec(30), 30);
+        assert_eq!(normalize_timeslice_bucket_sec(45), 30);
+        assert_eq!(normalize_timeslice_bucket_sec(46), 60);
+        assert_eq!(normalize_timeslice_bucket_sec(60), 60);
+        assert_eq!(normalize_timeslice_bucket_sec(999), 60);
+        assert_eq!(normalize_timeslice_bucket_sec(u32::MAX), 60);
+        assert_eq!(snapshot_2s_cap(0), 150);
+        assert_eq!(snapshot_2s_cap(5), 150);
+        assert_eq!(snapshot_2s_cap(15), 450);
+        assert_eq!(snapshot_2s_cap(60), 1800);
+        assert_eq!(snapshot_2s_cap(120), 1800);
 
         // Low-RAM defaults (<512 MB -> (6, 20), >=512 MB or 0 -> (24, 50))
         assert_eq!(default_timeslice_for_mem(0), (24, 50));
@@ -3785,6 +3847,36 @@ config interface 'wan2'
         let mid_archive = read_storage_policy_for_mem(&dir, 2048);
         assert_eq!(mid_archive.timeslice_1m_max_flows, 250);
         assert_eq!(mid_archive.timeslice_archive_days, 180);
+        assert_eq!(mid_archive.timeslice_2s_minutes, 5);
+        assert_eq!(mid_archive.timeslice_bucket_sec, 60);
+
+        // Scheme C: timeslice_2s_minutes clamps 5..=60 and timeslice_bucket_sec snaps to 10/30/60
+        fs::write(
+            dir.join("storage_policy.json"),
+            r#"{"timeslice_2s_minutes":1,"timeslice_bucket_sec":12}"#,
+        )
+        .unwrap();
+        let c_lo = read_storage_policy_for_mem(&dir, 2048);
+        assert_eq!(c_lo.timeslice_2s_minutes, 5);
+        assert_eq!(c_lo.timeslice_bucket_sec, 10);
+
+        fs::write(
+            dir.join("storage_policy.json"),
+            r#"{"timeslice_2s_minutes":20,"timeslice_bucket_sec":35}"#,
+        )
+        .unwrap();
+        let c_mid = read_storage_policy_for_mem(&dir, 2048);
+        assert_eq!(c_mid.timeslice_2s_minutes, 20);
+        assert_eq!(c_mid.timeslice_bucket_sec, 30);
+
+        fs::write(
+            dir.join("storage_policy.json"),
+            r#"{"timeslice_2s_minutes":999,"timeslice_bucket_sec":999999999999}"#,
+        )
+        .unwrap();
+        let c_hi = read_storage_policy_for_mem(&dir, 2048);
+        assert_eq!(c_hi.timeslice_2s_minutes, 60);
+        assert_eq!(c_hi.timeslice_bucket_sec, 60);
         let _ = fs::remove_dir_all(&dir);
     }
 

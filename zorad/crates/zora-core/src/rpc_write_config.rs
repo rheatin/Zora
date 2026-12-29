@@ -13,14 +13,16 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 
 use serde_json::{json, Map, Value};
 
 use crate::params::{param_bool, param_str};
 use crate::rpc::ZoraDispatcher;
 use crate::state::{
-    is_private_or_special_ipv4, local_tm, normalize_mac, now_unix_secs, pid_alive, read_meminfo,
-    read_storage_policy_for_mem, read_string_bounded, read_trimmed, StoragePolicy,
+    is_private_or_special_ipv4, local_tm, normalize_mac, normalize_timeslice_bucket_sec,
+    now_unix_secs, pid_alive, read_meminfo, read_storage_policy_for_mem, read_string_bounded,
+    read_trimmed, snapshot_2s_cap, StoragePolicy,
 };
 use crate::write_util::{
     append_evlog, http_download_to_file, read_json_object_fresh, read_json_value_fresh,
@@ -1901,6 +1903,11 @@ impl ZoraDispatcher {
                 "timeslice_1m_hours" => pol.timeslice_1m_hours = n.clamp(0, 48),
                 "timeslice_1m_max_flows" => pol.timeslice_1m_max_flows = n.clamp(10, 500),
                 "timeslice_archive_days" => pol.timeslice_archive_days = n.clamp(0, 365),
+                "timeslice_2s_minutes" => pol.timeslice_2s_minutes = n.clamp(5, 60) as u32,
+                "timeslice_bucket_sec" => {
+                    pol.timeslice_bucket_sec =
+                        normalize_timeslice_bucket_sec(n.min(u32::MAX as u64) as u32)
+                }
                 _ => return err_resp(format!("unknown policy field: {k}")),
             }
         }
@@ -1971,12 +1978,23 @@ impl ZoraDispatcher {
         }
         self.invalidate_path(&self.tmp_path("zora-flow-log.jsonl"));
 
-        let eff_frames = crate::timeslice::effective_minute_ring_cap(
-            pol.timeslice_1m_hours,
-            pol.timeslice_archive_days,
+        let new_2s_cap = snapshot_2s_cap(pol.timeslice_2s_minutes);
+        self.snapshot_2s_cap.store(new_2s_cap, Ordering::Relaxed);
+        if let Ok(mut g) = self.snapshot_ring.lock() {
+            crate::timeslice::resize_snapshot_ring(&mut g, new_2s_cap);
+        }
+
+        let eff_frames = crate::timeslice::effective_minute_ring_cap_for_bucket(
+            pol.timeslice_1m_hours as u32,
+            pol.timeslice_archive_days as u32,
+            pol.timeslice_bucket_sec,
         );
         if let Ok(mut g) = self.minute_slice_ring.lock() {
-            g.set_limits(eff_frames, pol.timeslice_1m_max_flows as usize);
+            g.set_config(
+                eff_frames,
+                pol.timeslice_1m_max_flows as usize,
+                pol.timeslice_bucket_sec,
+            );
             g.save_tmpfs(&self.tmp_path("zora-timeslice-1m.json"));
         }
         self.invalidate_path(&self.tmp_path("zora-timeslice-1m.json"));
@@ -4186,5 +4204,122 @@ mod tests {
             !disp.state_path("trusted_proxies.json").exists(),
             "symlink payload must not be imported"
         );
+    }
+
+    #[tokio::test]
+    async fn test_storagepolicyset_live_applies_timeslice_2s_and_bucket_sec() {
+        let td = TestDir::new("timeslice_scheme_c");
+        let disp = build_dispatcher(&td, false).await;
+
+        // Default startup state: 5m 2s ring (150 frames), 60s rollup bucket
+        assert_eq!(disp.snapshot_2s_cap.load(Ordering::Relaxed), 150);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().bucket_sec(), 60);
+
+        // Expand 2s ring to 15m (450 frames) and switch rollup bucket to 10s (input 12 snaps to 10)
+        let res1 = disp.rpc_storagepolicyset(&json!({
+            "payload": {
+                "timeslice_2s_minutes": 15,
+                "timeslice_bucket_sec": 12,
+                "timeslice_1m_hours": 6
+            }
+        }));
+        assert_eq!(res1["success"], true);
+        assert_eq!(res1["policy"]["timeslice_2s_minutes"], 15);
+        assert_eq!(res1["policy"]["timeslice_bucket_sec"], 10);
+        assert_eq!(disp.snapshot_2s_cap.load(Ordering::Relaxed), 450);
+        {
+            let mring = disp.minute_slice_ring.lock().unwrap();
+            assert_eq!(mring.bucket_sec(), 10);
+            assert_eq!(mring.max_frames(), 6 * 360);
+        }
+        assert_eq!(res1["storage"]["timeslice_1m"]["bucket_sec"], 10);
+        assert_eq!(res1["storage"]["timeslice_1m"]["snapshot_2s_minutes"], 15);
+        assert_eq!(res1["storage"]["timeslice_1m"]["snapshot_2s_frames"], 0);
+
+        // Seed 300 frames into 2s ring and 1 in-progress 10s tick into rollup ring
+        {
+            let mut sring = disp.snapshot_ring.lock().unwrap();
+            let cap = disp.snapshot_2s_cap.load(Ordering::Relaxed);
+            for i in 0..300u64 {
+                crate::timeslice::record_tick_snapshot_with_limits(
+                    &mut sring,
+                    crate::timeslice::TickSnapshot {
+                        ts: 10_000 + i * 2,
+                        dn_bps: 100,
+                        up_bps: 20,
+                        ..crate::timeslice::TickSnapshot::default()
+                    },
+                    cap,
+                    50,
+                );
+            }
+            assert_eq!(sring.len(), 300);
+        }
+        {
+            let mut mring = disp.minute_slice_ring.lock().unwrap();
+            assert!(!mring.record_tick(
+                &crate::timeslice::TickSnapshot {
+                    ts: 12_002,
+                    dn_bps: 500,
+                    up_bps: 100,
+                    ..crate::timeslice::TickSnapshot::default()
+                },
+                None,
+            ));
+            assert_eq!(mring.len(), 0);
+        }
+
+        // Shrink 2s ring back to 5m (clamped from 1 -> 5 => 150 frames) and switch bucket 10s -> 30s (input 25 snaps to 30):
+        // must immediately trim snapshot_ring to 150 and seal the in-progress 10s frame without restart!
+        let res2 = disp.rpc_storagepolicyset(&json!({
+            "payload": {
+                "timeslice_2s_minutes": 1,
+                "timeslice_bucket_sec": 25
+            }
+        }));
+        assert_eq!(res2["success"], true);
+        assert_eq!(res2["policy"]["timeslice_2s_minutes"], 5);
+        assert_eq!(res2["policy"]["timeslice_bucket_sec"], 30);
+        assert_eq!(disp.snapshot_2s_cap.load(Ordering::Relaxed), 150);
+        {
+            let sring = disp.snapshot_ring.lock().unwrap();
+            assert_eq!(sring.len(), 150);
+            assert_eq!(sring.front().map(|f| f.ts), Some(10_000 + 150 * 2));
+        }
+        {
+            let mring = disp.minute_slice_ring.lock().unwrap();
+            assert_eq!(mring.bucket_sec(), 30);
+            assert_eq!(mring.max_frames(), 6 * 120);
+            assert_eq!(mring.len(), 1);
+            let sealed = mring.query_window(12_005, 4).unwrap();
+            assert_eq!(sealed.ts, 12_000);
+            assert_eq!(sealed.bucket_sec, 10);
+        }
+        assert_eq!(res2["storage"]["timeslice_1m"]["bucket_sec"], 30);
+        assert_eq!(res2["storage"]["timeslice_1m"]["snapshot_2s_minutes"], 5);
+        assert_eq!(res2["storage"]["timeslice_1m"]["snapshot_2s_frames"], 150);
+
+        // Verify rpc_snapshotslice reflects live bucket_sec and snapshot_2s_minutes
+        let slice = disp
+            .rpc_snapshotslice(&json!({ "ts": 12_005, "window_sec": 5 }))
+            .await;
+        assert_eq!(slice["success"], true);
+        assert_eq!(slice["source"], "minute_ring_1m");
+        assert_eq!(slice["bucket_sec"], 10);
+        assert_eq!(slice["retention"]["bucket_sec"], 30);
+        assert_eq!(slice["retention"]["snapshot_2s_minutes"], 5);
+
+        // Upper clamps: 2s minutes > 60 clamps to 60, bucket_sec > 45 snaps to 60
+        let res3 = disp.rpc_storagepolicyset(&json!({
+            "payload": {
+                "timeslice_2s_minutes": 999,
+                "timeslice_bucket_sec": 999
+            }
+        }));
+        assert_eq!(res3["success"], true);
+        assert_eq!(res3["policy"]["timeslice_2s_minutes"], 60);
+        assert_eq!(res3["policy"]["timeslice_bucket_sec"], 60);
+        assert_eq!(disp.snapshot_2s_cap.load(Ordering::Relaxed), 1800);
+        assert_eq!(disp.minute_slice_ring.lock().unwrap().bucket_sec(), 60);
     }
 }

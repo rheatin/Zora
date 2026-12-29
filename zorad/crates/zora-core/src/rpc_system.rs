@@ -2754,6 +2754,11 @@ impl ZoraDispatcher {
             .sum::<u64>()
             .saturating_add(archive_bytes);
         let tmpfs_total: u64 = seen_tmpfs.values().copied().sum();
+        let snapshot_2s_frames = self
+            .snapshot_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         let timeslice_1m = {
             let mring = self
                 .minute_slice_ring
@@ -2764,6 +2769,9 @@ impl ZoraDispatcher {
                 "oldest_ts": mring.oldest_ts(),
                 "hours": pol.timeslice_1m_hours,
                 "max_flows": pol.timeslice_1m_max_flows,
+                "bucket_sec": mring.bucket_sec(),
+                "snapshot_2s_minutes": pol.timeslice_2s_minutes,
+                "snapshot_2s_frames": snapshot_2s_frames,
                 "est_ram_kb": mring.est_ram_kb(),
                 "archive_days": pol.timeslice_archive_days,
                 "archive_files": archive_files,
@@ -5403,6 +5411,9 @@ mod tests {
         assert!(ts1m["oldest_ts"].is_null());
         assert_eq!(ts1m["hours"], res["policy"]["timeslice_1m_hours"]);
         assert_eq!(ts1m["max_flows"], res["policy"]["timeslice_1m_max_flows"]);
+        assert_eq!(ts1m["bucket_sec"], 60);
+        assert_eq!(ts1m["snapshot_2s_minutes"], 5);
+        assert_eq!(ts1m["snapshot_2s_frames"], 0);
         assert!(ts1m["est_ram_kb"].is_u64());
         assert_eq!(ts1m["archive_days"], 0);
         assert_eq!(ts1m["archive_files"], 0);
