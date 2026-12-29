@@ -2,29 +2,33 @@
 
 <img src="luci-theme-zora/htdocs/luci-static/zora/logo.svg" width="68" height="68" alt="Zora Logo" />
 
-<h1>Zora</h1>
-
-<p><strong>解耦式 OpenWrt Liquid Glass 遥测控制台与访问控制引擎</strong>（<code>zora-core</code> + <code>luci-theme-zora</code>）</p>
+<h1>Zora <sub>v4.2.0</sub></h1>
 
 <p>
-  <a href="https://github.com/rheatin/zora/releases/latest"><img src="https://img.shields.io/github/v/release/rheatin/zora?style=flat-square&color=2563EB" alt="Latest Release" /></a>
-  <a href="https://github.com/rheatin/zora/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/rheatin/zora/build.yml?branch=main&style=flat-square&label=CI" alt="CI Build" /></a>
+  <strong>解耦式 OpenWrt Liquid Glass 遥测控制台与纯 Rust + CO-RE eBPF 访问控制引擎</strong><br />
+  <sub>Decoupled OpenWrt Liquid Glass Telemetry Console &amp; Pure-Rust + CO-RE eBPF Access Control Engine (<code>zora-core</code> / <code>zorad</code> + <code>luci-theme-zora</code>)</sub>
+</p>
+
+<p>
+  <a href="https://github.com/rheatin/Zora/releases/latest"><img src="https://img.shields.io/github/v/release/rheatin/Zora?style=flat-square&color=2563EB" alt="Latest Release" /></a>
+  <a href="https://github.com/rheatin/Zora/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/rheatin/Zora/build.yml?style=flat-square&label=Build%20%26%20Release" alt="Build and Release CI" /></a>
+  <a href="https://github.com/rheatin/Zora/actions/workflows/v4-build.yml"><img src="https://img.shields.io/github/actions/workflow/status/rheatin/Zora/v4-build.yml?style=flat-square&label=v4%20Rust%2FeBPF" alt="v4 Rust/eBPF CI" /></a>
   <img src="https://img.shields.io/badge/OpenWrt-24.10%2B%20%2F%2025.12%2B-0D9488?style=flat-square" alt="OpenWrt 24.10+ / 25.12+" />
-  <img src="https://img.shields.io/badge/Architecture-Zero--Build%20%C2%B7%20Lua%205.1%20%2B%20Vanilla%20JS-475569?style=flat-square" alt="Zero-Build Lua 5.1 + Vanilla JS" />
+  <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20CO--RE%20eBPF%20%2B%20Zero--Build%20JS-475569?style=flat-square" alt="Rust + CO-RE eBPF + Zero-Build JS" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-059669?style=flat-square" alt="Apache-2.0 License" /></a>
 </p>
 
 <p>
-  <a href="#preview">界面预览</a> ·
-  <a href="#highlights">核心亮点</a> ·
-  <a href="#dashboard">仪表盘矩阵</a> ·
-  <a href="#dependencies">依赖清单</a> ·
-  <a href="#install">安装与热更新</a> ·
-  <a href="#architecture">系统架构</a> ·
-  <a href="#benchmark">性能基准</a> ·
-  <a href="#cli">命令行参考</a> ·
-  <a href="docs/api.md">Core API</a> ·
-  <a href="demo/README.md">在线演示</a>
+  <a href="#preview">界面预览 · Preview</a> ·
+  <a href="#highlights">核心架构 · Highlights</a> ·
+  <a href="#requirements">前置环境 · Requirements</a> ·
+  <a href="#features">功能与依赖 · Features</a> ·
+  <a href="#install">安装与回滚 · Install</a> ·
+  <a href="#architecture">内核流水线 · Pipeline</a> ·
+  <a href="#benchmark">实机基准 · Benchmarks</a> ·
+  <a href="#cli">诊断与测试 · CLI &amp; Tests</a> ·
+  <a href="docs/api.md">API (165 RPCs)</a> ·
+  <a href="demo/README.md">演示 · Demo</a>
 </p>
 
 <br />
@@ -32,67 +36,71 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-dark.webp" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/dashboard-light.webp" />
-  <img src="docs/assets/dashboard-dark.webp" alt="Zora Dashboard Preview" width="100%" />
+  <img src="docs/assets/dashboard-dark.webp" alt="Zora v4.2.0 Dashboard Preview" width="100%" />
 </picture>
 
-<p><sub>Apple Ambient Mesh 画布 · 三层 Liquid Glass · 4 层多分辨率 RRD 自由缩放遥测 · 截图数据已完全脱敏</sub></p>
+<p><sub>Apple Ambient Mesh 画布 · 三层 Liquid Glass · 纯 Rust + CO-RE eBPF 遥测 · 截图数据已脱敏<br />Apple Ambient Mesh Canvas · Three-Layer Liquid Glass · Pure-Rust + CO-RE eBPF Telemetry · Sanitized Live Captures</sub></p>
 
 </div>
 
 ---
 
-Zora 是一套面向 OpenWrt 24.10+ 与 25.12+ 的解耦式路由器控制台与内核守护引擎，通过 **`zora-core`**（19 个纯 Lua 5.1 后端模块 + 独立 `nftables` 防线）与 **`luci-theme-zora`**（零构建 Liquid Glass LuCI 主题壳）协作，在一块高密度 Bento 画布上持续回答三个核心问题：**谁在网内、流量去往何处、谁被允许接入**。
+**中文**：Zora `v4.2.0` 是一套面向 OpenWrt 24.10+ 与 25.12+ 的解耦式路由器控制台与内核守护引擎，由 **`zora-core`（单一静态 `musl` 二进制 `zorad` + 内嵌 CO-RE eBPF TCX，完整保留 v3 Lua 一键回滚）** 与 **`luci-theme-zora`（零构建 Liquid Glass LuCI 主题壳）** 组成。在一块 12 列高密度 Bento 画布上，持续回答家庭与实验室路由器的三个核心问题：**谁在网内、流量去往何处、谁被允许接入**。
+
+**English**: Zora `v4.2.0` is a decoupled router console and kernel guardian for OpenWrt 24.10+ and 25.12+, pairing **`zora-core` (single static-pie `musl` daemon `zorad` with embedded CO-RE eBPF TCX + instant 1-command v3 Lua rollback)** with **`luci-theme-zora` (zero-build Liquid Glass LuCI theme shell)**. Across a dense 12-column Bento canvas, it continuously answers three core questions: **who is on the network, where traffic goes, and who is allowed in**.
+
+---
 
 <a id="preview"></a>
-## ✨ 界面预览
+## ✨ 界面预览 / Visual Preview
 
-### Dark / Light 双主题对比
+### Dark / Light 双主题对比 · Dual-Theme Showcase
 
 <table>
   <tr>
     <td width="50%" align="center">
       <img src="docs/assets/dashboard-dark.webp" alt="Zora Dark Liquid Glass" width="100%" />
       <br />
-      <sub><strong>暗色 Liquid Glass · 默认</strong>（Apple Ambient Mesh 画布 · 跟随系统 / 暗色 / 浅色三态无闪烁切换）</sub>
+      <sub><strong>暗色 Liquid Glass · Dark Default</strong><br />Apple Ambient Mesh 画布 · 跟随系统 / 暗色 / 浅色无闪烁切换 · Flicker-free Auto/Dark/Light</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/dashboard-light.webp" alt="Zora Light Frost" width="100%" />
       <br />
-      <sub><strong>浅色毛玻璃 · 日间高对比</strong>（0.5px 极细边框 · 双向 LuCI 中英实时同步）</sub>
+      <sub><strong>浅色毛玻璃 · Light Frost</strong><br />日间高对比 0.5px 极细边框 · 双向 LuCI 中英实时同步 · Live ZH/EN LuCI sync</sub>
     </td>
   </tr>
 </table>
 
-### 交互与核心功能场景
+### 交互与核心功能场景 · Interactive Workflows
 
 <table>
   <tr>
     <td width="50%" align="center">
       <img src="docs/assets/telemetry-dark.webp" alt="Telemetry Cards" width="100%" />
       <br />
-      <sub><strong>终端上下线 · 历史趋势 · 延迟雷达 · AppID 排行与品牌图标</strong></sub>
+      <sub><strong>遥测矩阵 · Telemetry Matrix</strong><br />终端动态 · 4 维历史趋势 · 延迟雷达 · 被动 AppID 排行 / Activity · History · Latency · Passive AppID</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/topology-switcher-dark.webp" alt="Global Topology and Proxy Switcher" width="100%" />
       <br />
-      <sub><strong>Apple Maps 交互式全球拓扑 &amp; 代理节点切换 / 按天账本（Honk / Clash）</strong></sub>
+      <sub><strong>全球拓扑与代理切换 · Global Topology &amp; Proxy Switcher</strong><br />离线 SVG 世界地图 · 节点切换与按天账本 / Offline SVG Map · Node Switcher &amp; Daily Ledger</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img src="docs/assets/cmdk-dark.webp" alt="Command Palette" width="100%" />
       <br />
-      <sub><strong>0ms 瞬时 <code>⌘K</code> 全局命令面板</strong>（直达任意 LuCI 路由、编排模式与 8 栏设置分区）</sub>
+      <sub><strong>瞬时命令面板 · Instant <code>⌘K</code> / <code>Ctrl+K</code> Palette</strong><br />0ms 模糊检索任意 LuCI 路由、编排模式与 8 栏设置 / Fuzzy jump to LuCI routes, Layout &amp; Settings</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/login-dark.webp" alt="Liquid Glass Login" width="100%" />
       <br />
-      <sub><strong>全屏 Bing 每日壁纸 Liquid Glass 登录页</strong>（登录页专属壁纸，支持纯色模式切换）</sub>
+      <sub><strong>Liquid Glass 登录页 · Glassmorphic Login</strong><br />纯色 / Bing 每日壁纸 / 自定义上传壁纸 / Solid, Bing Daily, or Custom Upload Wallpaper</sub>
     </td>
   </tr>
 </table>
 
-### 移动端原生手势适配
+### 移动端原生手势适配 · Mobile-First Experience (`390×844`)
 
 <table>
   <tr>
@@ -101,508 +109,403 @@ Zora 是一套面向 OpenWrt 24.10+ 与 25.12+ 的解耦式路由器控制台与
     </td>
     <td valign="middle">
       <ul>
-        <li><strong><code>390×844</code> 零横向溢出</strong>：所有卡片、多分辨率波形图与设备表格均按视口密度重排，告别传统 LuCI 移动端缩放与横向滚动条。</li>
-        <li><strong>单列 Bento 堆叠</strong>：桌面端 12 栅格卡片在移动端自动折叠为节奏紧凑的单列流，保留核心指标与单指触控操作区。</li>
-        <li><strong>悬浮底部 Dock 导航</strong>：拇指自然覆盖区提供总览、编排、系统菜单与 8 栏设置中心的快捷切换。</li>
-        <li><strong>下拉手势关闭底部抽屉</strong>：设备详情、应用端点透视、代理节点切换与系统菜单均以原生阻尼底部表单（Bottom Sheet）呈现，支持下拉手势关闭。</li>
+        <li><strong><code>390×844</code> 零横向溢出 / Zero Horizontal Overflow</strong>：卡片、波形图与表格按视口密度重排，告别原生 LuCI 移动端缩放与横向滚动。<br /><sub>Every card, waveform, and table reflows cleanly to mobile viewports without pinch-zooming.</sub></li>
+        <li><strong>单列 Bento 流 / Single-Column Bento Flow</strong>：桌面 12 列栅格自动折叠为紧凑单列，保留全部核心指标与单指触控区。<br /><sub>12-column desktop grid collapses into a thumb-friendly single-column stream.</sub></li>
+        <li><strong>悬浮底部 Dock / Floating Bottom Dock</strong>：拇指区快捷切换总览、编排、全路由系统菜单与 8 栏设置中心。<br /><sub>One-thumb access to Overview, Layout Editor, Full LuCI Menu, and 8-Tab Settings.</sub></li>
+        <li><strong>原生下拉手势抽屉 / Gesture-Driven Bottom Sheets</strong>：设备透视、时刻透视、拓扑切换与系统菜单均支持下拉阻尼关闭。<br /><sub>Inspectors, Time-Slice, and node switchers open as swipe-to-dismiss bottom sheets.</sub></li>
       </ul>
     </td>
   </tr>
 </table>
 
+---
+
 <a id="highlights"></a>
-## 🌟 核心设计亮点
+## 🌟 核心特性与架构 / Core Highlights
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>🧊 零构建 Liquid Glass 前端与跨平台排版</strong><br />
-      纯 OpenWrt 原生 <code>ucode</code> 模板 + Vanilla JS AMD 模块 + 令牌化 CSS，零构建步骤。登录后采用 <strong>Apple Ambient Mesh 画布</strong>（Bing 每日壁纸专属于登录页）、8 级字号体系 + 3 档控件高度（<code>34 / 28 / 24px</code>）、双边高光折射玻璃边缘（顶部/底部双层镜面反光 + 极细外轮廓）、玻璃态自定义下拉框、滑块分段控件与自动隐藏滚动条；针对 macOS（<code>PingFang SC</code>）与 Windows（<code>Segoe UI Variable + Microsoft YaHei UI</code>，禁用伪粗体与模糊光晕）做专项锐化，支持 <strong>Zora ↔ <code>luci.main.lang</code> 双向中英同步</strong>、<code>60fps rAF</code> 速率插值与就地差异更新（空闲帧耗降低 <code>96.4%</code>），并始终保留 <code>luci-theme-bootstrap</code> 一键回退。
+      <strong>🦀 纯 Rust + CO-RE eBPF 引擎（<code>zorad</code>）+ v3 一键回滚</strong><br />
+      <strong>Pure-Rust + CO-RE eBPF Engine + Instant v3 Fallback</strong><br /><br />
+      • 单一静态链接 <code>static-pie musl</code> 二进制（约 <code>6.2 MB</code>，支持 <code>x86_64</code> / <code>aarch64</code>），运行时<strong>零 <code>libbpf</code> / <code>libelf</code> / <code>clang</code> / Lua 依赖</strong>。<br />
+      <sub>Single ~6.2 MB static-pie musl binary (<code>x86_64</code> &amp; <code>aarch64</code>) with zero runtime <code>libbpf</code>, <code>libelf</code>, <code>clang</code>, or Lua dependencies.</sub><br />
+      • 双传输层同时暴露 <strong>165 个 RPC</strong>：原生 OpenWrt <code>ubus</code>（<code>zora.core</code>）+ <code>axum 0.8</code> 外部面板 HTTP/WS API（<code>127.0.0.1:9530</code>）。<br />
+      <sub>165 RPCs over dual transport: native OpenWrt <code>ubus</code> + <code>axum 0.8</code> <code>:9530</code> HTTP/WS External Panel API.</sub><br />
+      • 完整保留 v3 Lua 后端，执行 <code>/etc/init.d/zorad rollback</code> 即可秒级回滚。<br />
+      <sub>Instant 1-command rollback to the v3 Lua stack via <code>/etc/init.d/zorad rollback</code>.</sub>
     </td>
-    <td width="50%" valign="top">
-      <strong>📊 双源 4 向遥测 + 4 层多分辨率 RRD 引擎</strong><br />
-      融合 <code>/proc/net/nf_conntrack</code>（直连）与代理 API（<code>honk</code> eBPF TPROXY / <code>openclash</code> / <code>sing-box</code>），精准分离 <code>直连 / 代理 × 上行 / 下行</code>。内置 <strong>4 层自动降采样 RRD</strong>：<code>1s</code>（3 分钟 × 180 点实时环，1.00s 漂移补偿）、<code>1m</code>（7 天分钟滚动，每 900s 原子落盘）、<code>1h</code>（30 天小时桶）与 <code>1d</code>（90 天日桶），支持在实时流量卡片内自由拖拽框选缩放与平移（可细查过去 7 天任意 3 分钟窗口）。高频采样全部驻留 <code>/tmp/zora-*</code>（tmpfs），可在 <code>设置 → 系统 → 数据与存储</code> 按项查看闪存/内存占用并选择性清理。
-    </td>
-  </tr>
-  <tr>
     <td width="50%" valign="top">
       <strong>🧩 能力自适应双包架构</strong><br />
-      <code>zora-core</code> 与 <code>luci-theme-zora</code> 职责解耦，启动后由 <code>ubus call zora.core capabilities</code> 自动探测宿主机能力：无代理引擎时优雅降级为直连控制台（隐藏仅代理相关卡片）；未安装 <code>qosmate</code> 时自动隐藏队列卡片；未部署 <code>wg-home</code> 或 <code>lucky</code> 时不展示空洞入口。
-    </td>
-    <td width="50%" valign="top">
-      <strong>🛡️ 绝不中断局域网的安全防线</strong><br />
-      所有拦截、限速与标色规则均位于三张独立 <code>nftables</code> 表（<code>inet zora_block</code> / <code>inet zora_limit</code> / <code>inet zora_tag</code>），绝不篡改 <code>fw4</code> 主表；外部威胁情报订阅刷新与策略同步均执行内核集合增量对账，<strong>绝不触发 <code>fw4 reload</code> 或重启 <code>dnsmasq</code></strong>。内置受信任反代白名单、持久化域名放行白名单、连接数滞回软限流与跨夜定时双平面应用封禁。
+      <strong>Capability-Adaptive Dual-Package Architecture</strong><br /><br />
+      • <strong><code>luci-theme-zora</code></strong>（<code>--theme-only</code>）完全解耦，零后端依赖，可独立作为零构建 Liquid Glass LuCI 主题运行，并保留 <code>luci-theme-bootstrap</code> 回退。<br />
+      <sub><code>luci-theme-zora</code> runs standalone with zero backend dependencies while preserving <code>luci-theme-bootstrap</code> fallback.</sub><br />
+      • <strong><code>zora-core</code></strong> 启动后自动通过 <code>capabilities</code> 探测宿主机组件（代理、QoSmate、WireGuard、eBPF、GeoIP 等），前端动态裁剪卡片并展示三态插件指示器。<br />
+      <sub>Auto-probes installed services via <code>capabilities</code>, hiding unavailable cards and showing 3-state plugin indicators.</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>🎯 精准被动 AppID、端点透视与 QoS 标注</strong><br />
-      坚持基于域名、被动 UDP/53 DNS 学习（<code>zora-dnslearn</code>，支持 24h 重启持久化与双层防碰撞反查）与每 5 分钟轻量级 <code>tcpdump</code> 载荷指纹（仅候选端口、单次截断 96B × 250 包）进行应用归因，彻底杜绝纯端口猜测误判。内置 <strong>101 项应用预设</strong>、离线品牌与设备 SVG 图标库、应用端点侧边透视（<code>appendpoints</code>）、单设备应用时长统计（<code>devapps</code>）与 <code>qosmate</code> 5 级 HFSC/CAKE 队列实时观测。
+      <strong>🛡️ 零中断内核安全防线</strong><br />
+      <strong>Zero-Disruption Kernel Safety</strong><br /><br />
+      • 三张独立 <code>nftables</code> 表（<code>inet zora_block</code> / <code>inet zora_limit</code> / <code>inet zora_tag</code>），全链路<strong>零 <code>fw4 reload</code>、零 <code>dnsmasq restart</code></strong>（仅 <code>SIGHUP</code> 热加载）。<br />
+      <sub>Three standalone <code>nftables</code> tables; never triggers <code>fw4 reload</code> or <code>dnsmasq restart</code> (<code>SIGHUP</code> only).</sub><br />
+      • <strong><code>domains.json</code> 失效闭环保护（Fail-Closed）</strong>：遇到损坏 JSON 拒绝覆写，绝不误清空 113k+ 条域名规则；严格豁免 <code>trusted_proxies.json</code> 反代白名单。<br />
+      <sub>Fail-closed <code>domains.json</code> never truncates 113k+ rules on corruption; strict <code>trusted_proxies.json</code> exemption prevents self-lockout.</sub>
     </td>
     <td width="50%" valign="top">
-      <strong>⚡ SHA-256 校验热更新与全链路事件审计</strong><br />
-      <code>zora-update</code> 支持 GitHub Releases API 与 HTTP Redirect 双路径检测，支持安全 Markdown 更新日志渲染；下载发布包后强制校验 <code>sha256sum</code>、检查 Lua 5.1 语法与 LF 换行符并执行原子原地替换，完整保留 <code>/etc/zora/*.json</code> 用户配置。配套 <code>evlog</code> 内存运行事件/操作审计日志，可直接在设置中心按级别、模块与关键字实时筛选。
+      <strong>⚡ v4.2.0 生产级资源调优</strong><br />
+      <strong>Production-Tuned Efficiency (v4.2.0)</strong><br /><br />
+      • <strong>自适应 RSS 水位线</strong>（<code>MemTotal</code> 的 <code>8%</code> 软水位 / <code>12%</code> 硬水位，实机空闲 <code>0</code> 次触发），告别低内存 OOM。<br />
+      <sub>Adaptive RSS watermarks (<code>8% soft / 12% hard</code> of <code>MemTotal</code>, 0 idle hits).</sub><br />
+      • <strong>约 95% 闪存写入削减</strong>：1 小时 <code>.jsonl.gz</code> 环状日志检查点 + tmpfs <code>/tmp/zora-login.log</code>。<br />
+      <sub>~95% flash write reduction via 1-hour <code>.jsonl.gz</code> ringlog checkpoints and tmpfs <code>/tmp/zora-login.log</code>.</sub><br />
+      • 无锁 <code>spawn_blocking</code> 时刻透视冷归档查询，高频热点 RPC 提速 <strong>5–16×</strong>。<br />
+      <sub>Lock-free <code>spawn_blocking</code> Time-Slice archive queries and 5–16× faster hot RPCs.</sub>
     </td>
   </tr>
 </table>
 
-<a id="dashboard"></a>
-## 🧩 14 张 Bento 仪表盘卡片 & 8 栏设置中心
+---
 
-主视图按 12 列 Bento 栅格编排 **14 张卡片**（默认展示 13 张，`qos` 卡片在检测到 `qosmate` 后自动启用）。通过悬浮 **底部 Dock → 编排（Layout）** 或 **`⌘K` 命令面板** 进入编排模式，可拖拽排序、调整宽高、显隐切换并一键恢复默认布局。
+<a id="requirements"></a>
+## 🧭 系统环境与核心前置条件 / System Requirements & Core Prerequisites
 
-| 卡片 ID | 英文 / 中文标题 | 默认栅格 & 可见性 | 能力依赖 | 核心功能 |
-|---|---|---|---|---|
-| `clients` | `Clients` / **终端** | `8×2` · 默认显示 | 无 | 全局直连/代理分流比例、真实品牌/设备 SVG 图标（支持手动选图标）、4 维实时速率、限速、跨夜定时应用封禁与设备详情抽屉 |
-| `orb` | `Gateway` / **网关** | `4×2` · 默认显示 | 无 | 网关硬件规格、CPU/内存/Conntrack 负载、STUN/Fullcone NAT 状态（CN/INTL）、1s 运行时长跳动、核心服务健康矩阵、IPv6、陌生隔离与持久广告放行 |
-| `live_chart` | `Real-Time` / **实时** | `6×2` · 默认显示 | 无 | 4 层多分辨率 RRD（<code>实时 3m</code> / <code>1h</code> / <code>24h</code> / <code>7天</code> / <code>30天</code>），支持拖拽框选缩放、<code>Ctrl/⌘+滚轮</code> 锚点缩放、左右平移与一键回实时 |
-| `proxy_map` | `Topology` / **拓扑** | `6×2` · 默认显示 | 无 | Apple Maps 交互式全球拓扑（滚轮/框选缩放、拖拽、点击连线、重叠节点散开）、代理组节点切换抽屉、按天代理账本（今日/昨日/7天/本月/总计 + 失效项清理）与 WG 二维码 |
-| `device_timeline` | `Activity` / **动态** | `6×2` · 默认显示 | 无 | 15 秒跳变精度记录 24 小时全网终端在线/活跃/离线时光轴，消除僵尸 Conntrack / ARP <code>Flags=0x0</code> 误报，支持 1s / 5m / 1h 缩放 |
-| `trend` | `History` / **历史** | `6×2` · 默认显示 | 无 | 今天 / 昨天 / 本周 / 本月 / 自定义区间 4 维堆叠柱状图（30 天小时 + 90 天日桶），点击任意时段下钻终端流量明细 |
-| `wan_pulse` | `Latency` / **延迟** | `6×2` · 默认显示 | 无 | 宽带 RTT / DNS / 代理解析曲线、浏览器端 8 站点实时连通矩阵（淘宝/微信/字节/B站 + GitHub/Cloudflare/Google/YouTube）、按需出口分流自检抽屉与 WAN 状态条 |
-| `apps` | `Apps` / **应用** | `6×2` · 默认显示 | 无 | 今日 / 7 天应用流量排行与品牌 SVG 图标，点击展开应用端点透视抽屉（实时域名、学习 IP、快捷封禁与可搜索归类/新建应用） |
-| `live_flows` | `Flows` / **连接** | `6×2` · 默认显示 | 无 | 合并直连 Conntrack 与代理引擎四元组实时连接列表，支持快照冻结、一键封禁 IP/域名或提取 AppID |
-| `autodirect` | `Direct` / **直连** | `6×2` · 默认显示 | `proxy` | Zora 托管的夜间直连巡检开关与执行时段配置、内联试运行日志查看器，支持一键加入直连优先或忽略 |
-| `events` | `Security` / **安全** | `4×2` · 默认显示 | 无 | 防护拦截计数与规则偏差一键对账、新设备准入收件箱、24h 攻击源 GeoIP 与拦截审计日志 |
-| `dns_radar` | `Domains` / **域名** | `4×2` · 默认显示 | 无 | Dnsmasq 拦截域名命中排行、<code>zora-dnslearn</code> 国内 CDN 映射学习样本与 DNSSEC 验证状态 |
-| `groups_curfew` | `Curfew` / **宵禁** | `4×2` · 默认显示 | 无 | 按房间或角色编组终端，支持永久断网、定时断网宵禁倒计时与常用端口管控模板批量下发 |
-| `qos` | `QoS` / **队列** | `6×2` · 默认隐藏 | `qosmate` | 检测到 QoSmate 后自动启用，展示彩色 5 级带宽队列、实时 Conntrack DSCP 标记流（<code>tagview</code>）、直连规则与应用封禁摘要 |
+| 维度 · Dimension | 要求与说明 · Requirement & Details | 降级策略 · Graceful Degradation |
+|---|---|---|
+| **架构与安装包**<br />Arch & Packages | **`x86_64`** / **`aarch64`**（`zorad` 静态 `musl` 二进制）。<br />CI 发布 OpenWrt 25.12+ `.apk`（`x86_64`、`aarch64_cortex-a53`）与全版本通用 `.tar.gz`。<br /><sub>`x86_64` / `aarch64` static musl `zorad`; `.apk` for `x86_64` &amp; `aarch64_cortex-a53`, plus universal `.tar.gz` for OpenWrt `23.05 / 24.10 / 25.12+`.</sub> | 其他架构可通过通用 `.tar.gz` + `install.sh --v3` 自动落回 v3 Lua 后端，或 `--theme-only` 仅装主题。<br /><sub>Other architectures fall back to v3 Lua via `--v3`, or run `--theme-only`.</sub> |
+| **OpenWrt 版本**<br />OpenWrt Release | **首选 `25.12+`**（`apk` 包管理器、`ubusd` 1 MiB 消息上限）；**兼容 `23.05 / 24.10`**（`opkg`，通过通用 `.tar.gz` + `install.sh` 部署）。<br /><sub>Primary: `25.12+` (`apk`, `1 MiB` `ubusd` payload limit). Supported: `23.05 / 24.10` (`opkg`) via `.tar.gz` + `install.sh`.</sub> | `get-zora.sh` 与 `install.sh` 自动识别 `apk` / `opkg`。<br /><sub>Installers auto-detect `apk` vs `opkg`.</sub> |
+| **Linux 内核与 eBPF**<br />Kernel & CO-RE eBPF | **Linux `6.6+`** 启用内嵌 CO-RE eBPF TCX（`zora_tcx.bpf.o`，`LinkOrder::first()`，**0 条 CO-RE 重定位** -> 无需加载 `/sys/kernel/btf/vmlinux`，无加载期内存尖峰），与 `honk` 无缝共存。<br /><sub>Linux `6.6+` enables embedded CO-RE eBPF TCX (`zora_tcx.bpf.o`, `LinkOrder::first()`, 0 CO-RE relocations → no `/sys/kernel/btf/vmlinux` RAM spike), coexisting safely with `honk`.</sub> | **内核 `< 6.6`** 或 `--no-ebpf` 自动降级为 `ebpf.active: false` 而不崩溃，回退至 `nf_conntrack` + `dnsmasq logqueries` / `tcpdump`。<br /><sub>Kernels `< 6.6` or `--no-ebpf` degrade cleanly to `ebpf.active: false` (conntrack + `dnsmasq logqueries` / `tcpdump`).</sub> |
+| **内存分档自适应**<br />Adaptive RAM Tiers | • **功能画像 Profile**：`< 512 MB` 默认 `Light`（`presence`、`wg`）；`>= 512 MB` 推荐 `Full`（全部 8 模块）。<br />• **域名规则上限 Domain Cap**：`<256 MB`→`15k` · `256–511 MB`→`30k` · `512–1023 MB`→`60k` · `>=1024 MB`→`150k`。<br />• **时刻透视 1m 内存环 Time-Slice Ring**：`<512 MB`→`6h / 20 flows`；`>=512 MB`→`24h / 50 flows`（最高可配 `48h / 500 flows`）。<br />• **自适应 RSS 水位线 Watermarks**：`soft = clamp(8% MemTotal, 96–160 MiB)`，`hard = clamp(12% MemTotal, 128–256 MiB)`（如 2 GB 路由→`158 / 238 MiB`；256–512 MB→`96 / 128 MiB`）。 | 所有上限均按 `/proc/meminfo` 自动缩放，可在 `设置 → 系统 → 数据与存储` 手动微调。<br /><sub>Auto-scaled from `/proc/meminfo`; tunable in `Settings → System → Storage &amp; Data`.</sub> |
+| **核心基础组件**<br />Core Base Packages | `nftables`（`nft 1.1.6+`、`nf_tables`、`nf_conntrack`）、`dnsmasq`（`2.93+`，支持 `SIGHUP` 重载 `servers-file`）、`ubusd` / `rpcd`、`uhttpd` + LuCI（`uhttpd-mod-ubus`）；HTTPS 订阅/通知/热更新需 `curl` + `ca-bundle`。<br /><sub>`nftables` (`1.1.6+`, `nf_tables`, `nf_conntrack`), `dnsmasq` (`2.93+` for `SIGHUP` `servers-file`), `ubusd` / `rpcd`, `uhttpd` + LuCI (`uhttpd-mod-ubus`); `curl` + `ca-bundle` for HTTPS feeds/alerts/updates.</sub> | 仅安装 `luci-theme-zora` 时仅需 `+luci-base`，零其他依赖。<br /><sub>`--theme-only` requires only `+luci-base`.</sub> |
 
 <details>
-<summary><strong>展开查看：8 栏设置中心与全局快捷交互（⌘K / 抽屉 / 弹出层）</strong></summary>
+<summary><strong>📦 展开查看：一键安装基础与可选依赖命令 / One-Line Dependency Install (apk &amp; opkg)</strong></summary>
 
-#### 8 栏设置中心（Settings）
+```sh
+# OpenWrt 25.12+ (apk)
+apk update
+apk add luci-base rpcd ubus uci uhttpd-mod-ubus nftables firewall4 kmod-nf-conntrack \
+  dnsmasq curl ca-bundle ip-tiny luci-theme-bootstrap
+# Optional / 按需可选：jq (Auto-Direct), tcpdump (kernel <6.6 passive DNS), wireguard-tools (WG keygen)
+apk add jq tcpdump wireguard-tools
 
-| 分区 ID | 中文 / 英文 | 涵盖配置与操作 |
-|---|---|---|
-| `appearance` | **外观** · Appearance | 主题模式（自动 / 浅色 / 深色）、登录页 Bing 每日壁纸 / 纯色切换、中英语言（双向同步 `luci.main.lang`）、轮询间隔（1s / 2s / 5s）、Theme Fallback 一键切回 `luci-theme-bootstrap` |
-| `guard` | **防护** · Guard | 登录防爆破阈值与封禁 TTL、受信任反代白名单、手工 IP/CIDR 与域名拦截、**持久化域名放行白名单**（不受外部订阅刷新覆盖）、MAC 白名单、定时宵禁与端口规则 |
-| `feeds` | **订阅** · Feeds | 外部 IP/CIDR、Dnsmasq 域名、应用特征与 Geosite 规则包订阅增删、刷新间隔调节、手动增量对账（不重载防火墙）与本地规则文件上传 |
-| `qos` | **流控** · QoS | 每应用/每终端 DSCP 标色规则、游戏 UDP 低延迟优先（自动纳入低延迟队列）与 `inet zora_tag` 规则即时核验 |
-| `wg` | **隧道** · Tunnel | `wg-home`（`sing-box`）WireGuard 监听端口/网段/MTU 调整、Peer 密钥签发、AllowedIPs 编辑、配置导出与离线 SVG 二维码 |
-| `notify` | **通知** · Alerts | Bark / Telegram / Webhook 通知中心与渠道级事件分流、细粒度每日日报（多模块勾选、精简/详细、每天/仅异常、按星期与预览试发）、自动直连巡检配置与系统告警阈值 |
-| `system` | **系统** · System | SHA-256 在线热更新与 Markdown 更新日志、14 项健康自检与一键修复、即插即用功能模块开关、**数据与存储占用分析及按项选择性清理**（Flash + tmpfs 统计与保留策略）、STUN/NAT 检测、配置导入导出 |
-| `logs` | **日志** · Logs | 基于 `evlog.lua` 的轻量级 tmpfs 运行事件与操作审计流，支持按日志级别（INFO / WARN / ERROR / DEBUG）、来源模块与关键字实时搜索、调试开关与自动刷新 |
-
-#### 订阅源（Feeds）支持链接、后缀与文件格式说明
-
-| 规则类型 | 支持链接与大小限制 | 常见后缀 | 语法格式、上限与注意事项 |
-|---|---|---|---|
-| **IP 列表** (`ip`) | `http://` / `https://`（≤32 MB，禁止私网/本地地址）<br />或本地上传（≤16 MB，上传目录总配额 32 MB） | `.txt` / `.list` / `.cidr` / `.ipset` | 每行 IPv4/IPv6 或 CIDR（空格/逗号/分号分隔，自动跳过 `#` 与 `//` 注释）；单条上限 `20,000`（带防腰斩保护），增量对账进 `inet zora_block` |
-| **域名列表** (`domain`) | `http://` / `https://`（≤32 MB）<br />或本地上传（≤16 MB） | `.txt` / `.list` / `.hosts` | 支持**纯域名**（`ad.example.com`）或 **Hosts 格式**（`0.0.0.0 ad.example.com`，自动忽略 IP 与 `#`/`//` 注释）；⚠️ 不支持 Adblock（`\|\|...^`）或 Dnsmasq（`address=/.../`）语法；全局上限 `20,000` 条，写入 `/tmp/hosts/` 后 `SIGHUP` 热加载，域名放行白名单始终优先豁免 |
-| **应用特征** (`app`) | `http://` / `https://`（≤32 MB）<br />或本地上传（≤16 MB） | `.txt` / `.list` | 每行一条域名，支持 `domain:` / `full:` 前缀与 `@cn` 属性标签，自动忽略 `#` 注释与 `include:`/`regexp:`；以「订阅名称」作为归类应用名（不限条目数） |
-| **Geosite 域名包** (`geosite`) | `http://` / `https://`（≤32 MB，超时 120s）<br />或本地上传（≤16 MB，超过请用远程 URL） | `.dat`（V2Ray Protobuf） | 标准 V2Ray `GeoSiteList` 二进制 `.dat` 包；自动剔除路由/TLD 污染类与无点裸词，且保留全部 101 项内置预设与手工归类规则 |
-
-#### 全局快捷交互
-
-- **⌘K / Ctrl+K 命令面板**：支持拼音/中文/英文模糊检索，零延迟跳转 Zora 全部视图、进入布局编排、8 栏设置与 OpenWrt 所有原版 LuCI 页面。
-- **全路由系统菜单弹出层**：按 `状态 / 系统 / 服务 / 网络 / VPN` 分类折叠 OpenWrt 原生路由，无需离开 Zora 视觉壳即可操作任意系统页面。
-- **设备详情抽屉（Device Inspector）**：在 `终端` 卡片点击任意设备即可侧滑展开，完成改名、自定义设备图标、分组、速率与 Conntrack 软限流、临时/永久断网、每应用定时封禁以及近 24h 流量与应用使用时长查看。
-- **应用端点透视 & 代理节点切换抽屉**：在 `应用` 卡片点击任意应用查看实时域名与已学习 IP 并快捷封禁/归类；在 `拓扑` 卡片直接展开 Honk / Clash 代理组查看延迟、一键切换出站或配置倍率与月度配额。
+# OpenWrt 23.05 / 24.10 (opkg)
+opkg update
+opkg install luci-base rpcd ubus uci uhttpd-mod-ubus nftables firewall4 kmod-nf-conntrack \
+  dnsmasq curl ca-bundle ip-tiny luci-theme-bootstrap
+# Optional / 按需可选
+opkg install jq tcpdump wireguard-tools
+```
 
 </details>
 
-<a id="dependencies"></a>
-## 📦 安装包与运行时依赖清单
+---
 
-### 双包依赖关系与发布产物说明
+<a id="features"></a>
+## 🧩 功能全景与前置条件 / Complete Feature Guide & Prerequisites
 
-Zora 采用完全解耦的双包设计，均为纯脚本/静态资源架构无关包：
+> 每一项功能均明确标注 **精确前置条件（Prerequisites）** 与 **无依赖时的降级行为（Graceful Degradation）**，确保任何 OpenWrt 拓扑开箱即稳。
+> Every feature lists its **exact prerequisites** and **graceful degradation behavior** so Zora stays clean and error-free on any OpenWrt setup.
 
-- **`luci-theme-zora`**（`PKGARCH=all`）：`Makefile` 声明的 `DEPENDS` 仅为 `+luci-base`——**完全独立于 `zora-core`**，无需安装 Lua、`nftables`、`curl` 或后端引擎即可单独作为纯 Liquid Glass LuCI 主题运行。
-- **`zora-core`**（`LUCI_PKGARCH=all`）：`Makefile` 声明的 `LUCI_DEPENDS` 为 `+luci-base +rpcd +nftables +firewall4 +luci-lua-runtime +lua +luci-lib-jsonc +luci-lib-nixio +curl`。
+### 4.1 14 张 Bento 仪表盘卡片 / 14 Bento Dashboard Cards
 
-> **关于构建产物与能力自适应的说明**：
-> 1. GitHub Actions CI 直接产出 **OpenWrt 25.12+ `.apk`**（`x86_64` 与 `aarch64_cortex-a53`）以及 **全版本 OpenWrt 通用 `.tar.gz` Shell 安装包**（适用于 23.05 / 24.10 / 25.12+ 任意架构）。
-> 2. 所有扩展组件（`honk`、`openclash`、`sing-box`、`qosmate`、`lucky`、`tcpdump`、`jq`、`python3-light`、`iputils-arping`）均在运行时按需探测，缺失时自动优雅降级且不报错。
+主视图采用 12 列可拖拽 Bento 栅格，默认展示 **13 张卡片**，`QoS` 卡片检测到 `qosmate` 后自动启用（亦可在编排模式 `#edit` 手动显隐）。
+The 12-column draggable Bento grid shows **13 cards by default**; `QoS` is opt-in and auto-enables when `qosmate` is detected.
 
-### 必选核心依赖
+| # | 卡片 · Card | 功能说明（中文 / English） | 前置条件 · Prerequisites | 无依赖降级 · Graceful Degradation |
+|---|---|---|---|---|
+| 1 | **`Clients` / 终端** | 全局 4 向分流条、`/` 搜索、多维排序、与 `History` 联动时间区间、筛选与实时暂停；点击打开 **终端透视抽屉**。<br /><sub>4-way split bar, `/` search, sort, range synced with `History`, filter, live pause; opens Client Inspector.</sub> | `zora-core` + `nf_conntrack`（4 向代理列需代理引擎）<br /><sub>`zora-core` + `nf_conntrack` (proxy columns require proxy engine)</sub> | 无代理引擎时仅展示直连上/下行，隐藏代理分流列。<br /><sub>Shows direct RX/TX only when no proxy engine is present.</sub> |
+| 2 | **`Gateway` / 网关** | 健康态、更新气泡、CPU/内存/连接数/磁盘/运行时间、WAN/LAN GeoIP、STUN NAT1/Symmetric 徽章、DNSSEC/AdBlock 状态与 4 项快捷动作（IPv6 / 陌生隔离 / 规则对账 / 放行广告）。<br /><sub>Health state, update pill, CPU/Mem/Conn/Disk/Uptime, WAN/LAN GeoIP, STUN NAT1/Symmetric badge, DNSSEC/AdBlock, 4 quick actions (IPv6 / Lockdown / Sync Rules / Allow Ads).</sub> | 核心开箱即用；GeoIP 需 `.xdb`；STUN 需出站 UDP；IPv6 需 `uci`/`sysctl`/`odhcpd`<br /><sub>Core OOB; GeoIP needs `.xdb`; STUN needs outbound UDP; IPv6 uses `uci`/`sysctl`/`odhcpd`</sub> | 缺 `.xdb` 时跳过归属地；UDP 受限时提示 STUN 不可达；缺 `odhcpd` 跳过 RA 下发。<br /><sub>Omits GeoIP if `.xdb` absent; marks STUN unavailable if UDP blocked.</sub> |
+| 3 | **`Real-Time` / 实时** | 镜像 SVG 波形（下行↑ / 上行↓）、全部/代理/直连切换、对称/独立 Y 轴、`3m–All` + 日历、框选缩放与游标回放；点击打开 **时刻透视**。<br /><sub>Mirrored SVG waveform (Download↑ / Upload↓), All/Proxy/Direct, symmetric/split Y, `3m–All` + calendar, brush-zoom, scrubber; opens Time-Slice.</sub> | 核心开箱即用（`honkpoll` 2s 内存环；代理曲线需代理引擎）<br /><sub>Core OOB (2s ring; proxy series requires proxy engine)</sub> | 无代理引擎时仅渲染直连上/下行波形。<br /><sub>Renders direct-only mirrored waveform without proxy engine.</sub> |
+| 4 | **`Topology` / 拓扑** | 离线 SVG 世界地图，支持 `All / Egress / Ingress / Ledger` 四视图与 `Global / APAC` 缩放、动态代理/直连/反代/WireGuard/攻击弧线、按天账本配额与节点切换；点击打开 **拓扑详情抽屉**。<br /><sub>Offline SVG world map with All/Egress/Ingress/Ledger modes, Global/APAC views, animated proxy/direct/reverse-proxy/WG/attack arcs, Ledger quota &amp; node switcher; opens Topology Drawer.</sub> | 直连/WAN/攻击弧线开箱即用；代理节点与账本需 `honk`（`:9527` + 可选 Clash `:9090`）、`openclash` 或 `sing-box`；WG 弧线需 WireGuard；坐标针需 `.xdb`<br /><sub>Direct/WAN/Attack OOB; Proxy/Ledger need `honk` (`:9527` + opt. Clash `:9090`), `openclash`, or `sing-box`; WG needs WireGuard; pins need `.xdb`</sub> | 缺失对应组件时隐藏该类弧线与节点切换/账本面板，地图仍正常展示直连与攻击源。<br /><sub>Hides absent arc layers and switcher/ledger; keeps direct &amp; attack map active.</sub> |
+| 5 | **`Activity` / 动态** | 24 小时仅跳变记录的终端在线/离线时光轴，支持 `Exact / 5m / 1h` 粒度与会话时长统计；点击打开 **终端透视抽屉**。<br /><sub>24h transition-only client online/offline timeline with Exact/5m/1h granularity and session duration; opens Client Inspector.</sub> | `features.presence = true` + ARP/DHCP/rtnetlink（开箱即用）<br /><sub>`features.presence = true` + ARP/DHCP/rtnetlink (OOB)</sub> | 关闭 `presence` 模块后卡片进入停用提示，零后台轮询。<br /><sub>Shows paused state with zero polling when `presence` is disabled.</sub> |
+| 6 | **`History` / 历史** | 与 `Clients` 区间联动的 4 向堆叠柱状图，支持 `Split / Direct` 视图切换；点击任意柱桶打开 **时段终端明细抽屉**。<br /><sub>Stacked 4-way traffic bar chart synced with Clients range, Split/Direct toggle; opens Bucket Client Breakdown Drawer.</sub> | 核心开箱即用（代理堆叠柱需代理引擎）<br /><sub>Core OOB (proxy bars require proxy engine)</sub> | 无代理引擎时退化为直连双色柱状图。<br /><sub>Falls back to direct RX/TX stacked bars.</sub> |
+| 7 | **`Latency` / 延迟** | 网络评分徽章、最多 16 个浏览器端 HTTP 探针卡片（冷+热 RTT）、3 路 `sqrt` 延迟曲线（Proxy / WAN / DNS + 丢包率）、缩放与游标；可打开 **分流 IP 自检** 与 **时刻透视**。<br /><sub>Grade badge, up to 16 browser HTTP probe tiles (cold+warm RTT), 3-series sqrt sparkline (Proxy/WAN/DNS + loss), zoom/scrubber; opens Split-Routing IP Check &amp; Time-Slice.</sub> | WAN/DNS TCP/UDP 探针为 Rust 内置开箱即用；Proxy RTT 需 `honk`；站点探针在浏览器 `fetch()` 运行<br /><sub>WAN/DNS probes built into Rust OOB; Proxy RTT needs `honk`; Site Probes run in browser `fetch()`</sub> | 无 `honk` 时隐藏 Proxy RTT 曲线；浏览器离线或目标受 CORS/防火墙阻断仅标记单项超时。<br /><sub>Hides Proxy RTT without `honk`; marks unreachable browser probe tiles individually.</sub> |
+| 8 | **`Apps` / 应用** | 被动 AppID 排行，支持 `By App / By Device` 切换、`Today / 7d / Custom` 日历、4 向条形图与 `DSCP / BLOCK` 徽章；点击打开 **应用 / 终端透视抽屉**。<br /><sub>Passive AppID ranking, By App / By Device toggle, Today/7d/Custom calendar, 4-way bars, DSCP/BLOCK badges; opens App / Client Inspector.</sub> | `features.appid = true` + `apps.json` 预设 + DNS 学习（eBPF 或 `dnsmasq`/`tcpdump`）+ `honk`/`conntrack`（严格基于主机名/IP，绝不纯端口猜测）<br /><sub>`features.appid = true` + `apps.json` + DNS learning (eBPF or `dnsmasq`/`tcpdump`) + `honk`/`conntrack` (host/IP only, never port-only)</sub> | 无 DNS 学习时仅靠代理域名与预设 IP 段归因；关闭 `appid` 模块则停止归因。<br /><sub>Uses proxy domains + static prefixes without DNS learning; disables cleanly if `appid` is off.</sub> |
+| 9 | **`Flows` / 连接** | 实时四元组连接流，`All / Proxy / Direct / Final` 筛选、快照冻结、GeoIP、行内 AppID 归类与一键封禁域名/IP；可打开 **流归类弹窗** 与 **流历史日志**。<br /><sub>Real-time 4-tuple flows, All/Proxy/Direct/Final filter, freeze, GeoIP, inline AppID classify, 1-click Block Host/IP; opens Classify Modal &amp; Flow Log.</sub> | 直连流经 `nf_conntrack` 开箱即用；代理流及域名/出站名需 `honk` / `openclash` / `sing-box`<br /><sub>Direct flows OOB via `nf_conntrack`; proxied flows &amp; domain/outbound names need `honk` / `openclash` / `sing-box`</sub> | 无代理引擎时仅展示直连 conntrack 流，`Proxy`/`Final` 标签自动为空。<br /><sub>Displays direct conntrack flows only when no proxy engine is detected.</sub> |
+| 10 | **`Auto-Direct` / 自动直连** | `requiresCap: proxy` — Honk 可写 vs OpenClash/sing-box 只读；支持自动巡检开关、Preview 试运行、发现/待测队列（直连测试、加入直连、保持代理、分组路由）。<br /><sub>`requiresCap: proxy` — Honk writable vs OpenClash/sing-box read-only; Auto toggle, Preview dry-run, Found/Test Queue (Direct Test, Add Direct, Keep Proxy, Group routing).</sub> | 只读观测需任意代理引擎；自动巡检与规则写入需 **`honk` + `/usr/sbin/zora-autodirect` + `jq`**（巡检通知另需 `lua`）<br /><sub>Read-only needs any proxy engine; auto probing &amp; writes require **`honk` + `/usr/sbin/zora-autodirect` + `jq`** (+ `lua` for patrol alerts)</sub> | 无代理引擎时自动隐藏卡片；OpenClash / sing-box 降级为只读展示；缺 `jq` 禁用自动写入并提示。<br /><sub>Auto-hidden without proxy; read-only on OpenClash/sing-box; warns if `jq` missing.</sub> |
+| 11 | **`Security` / 安全** | `Audit / Pending / Sources` 三标签页、内核同步偏差横幅、陌生设备一键信任/拦截、24 小时 WAN 攻击源 GeoIP、IP TTL 与一键解封。<br /><sub>Audit / Pending / Sources tabs, kernel sync banner, Trust/Block unknown devices, 24h WAN attack origins, IP TTL &amp; 1-click Unblock.</sub> | `nftables`（`inet zora_block`）+ `logread -f` 开箱即用；反代真实客户端 IP 需 `trusted_proxies.json` + `/usr/libexec/zora-realip`<br /><sub>`nftables` (`inet zora_block`) + `logread -f` OOB; real IP behind reverse proxy needs `trusted_proxies.json` + `/usr/libexec/zora-realip`</sub> | 未配置 `zora-realip` 时登录日志记录反代 IP（并由 `trusted_proxies.json` 豁免防止误封）。<br /><sub>Without `zora-realip`, proxy IP is exempted via `trusted_proxies.json` to prevent self-ban.</sub> |
+| 12 | **`Domains` / 域名** | DNSSEC / 学习态徽章、DNS 样本 vs 拦截命中切换（`1h–All`）、`Top / Log` 双视图、小时趋势图与一键拦截/放行；直达 **DNS 查询日志**。<br /><sub>DNSSEC/Learn pill, DNS Samples vs Blocked Hits (`1h–All`), Top/Log views, hourly chart, 1-click Block/Allow; links to DNS Query Log.</sub> | 域名拦截需 `dnsmasq`（`servers-file`、`features.adblock`）；实时查询样本需 **Linux 6.6+ eBPF** 或 `dnsmasq logqueries=1` 或 `tcpdump + zora-dnslearn`；DNSSEC 需 `/etc/dnsmasq.conf` 开启 `proxy-dnssec`<br /><sub>Blocking needs `dnsmasq` (`servers-file`, `features.adblock`); live samples need **Linux 6.6+ eBPF** OR `dnsmasq logqueries=1` OR `tcpdump + zora-dnslearn`; DNSSEC needs `proxy-dnssec` in `/etc/dnsmasq.conf`</sub> | 无 eBPF/抓包/查询日志时仍保留域名拦截与规则管理，样本视图提示开启数据源。<br /><sub>Blocking still works without live DNS tap; sample view prompts available sources.</sub> |
+| 13 | **`Curfew` / 宵禁** | 终端分组、`WAN Only / Infra Only / Full Isolate` 三档隔离范围、一键永久断网或绑定定时计划、倒计时与一键释放；可打开 **分组与端口规则抽屉**。<br /><sub>Device groups, WAN Only / Infra Only / Full Isolate scope, 1-click Block Forever or Schedule binding, countdown &amp; Release; opens Group &amp; Port Rules Drawer.</sub> | `nftables`（`inet zora_block`）+ 55s 内置调度器（开箱即用）<br /><sub>`nftables` (`inet zora_block`) + 55s scheduler (OOB)</sub> | 规则偏差时在 `Security` 卡片提示一键对账恢复。<br /><sub>Detects kernel drift and offers 1-click reconciliation.</sub> |
+| 14 | **`QoS` / 队列** *(默认隐藏 · opt-in)* | `requiresCap: qosmate` — 5 级 HFSC/CAKE 彩色堆叠条（`1:11–1:15`）、实时 DSCP 标记流、直连规则与应用封禁摘要。<br /><sub>Hidden by default, `requiresCap: qosmate` — 5-tier HFSC/CAKE stacked bar (`1:11–1:15`), active DSCP flows, Direct Rules &amp; App Blocks.</sub> | **`qosmate`**（`inet dscptag` + HFSC/CAKE）+ `nftables`（`inet zora_tag` 挂于 `postrouting -160`）。注：每应用 DSCP 仅对直连/绕过 `honk` 的流量生效（`/etc/honk/inc/zora.dae`），不作用于代理 TCP<br /><sub>**`qosmate`** (`inet dscptag` + HFSC/CAKE) + `nftables` (`inet zora_tag` at `postrouting -160`); per-app DSCP applies to direct/bypassed traffic only, NOT proxied TCP</sub> | 未安装 `qosmate` 时自动隐藏 `QoS` 卡片，避免空洞 UI；`inet zora_tag` 仍可独立维护。<br /><sub>Auto-hidden when `qosmate` is not installed.</sub> |
 
-| 依赖包 | 作用与说明 |
-|---|---|
-| `luci-base` | LuCI 基础框架，提供 `ucode`、`uhttpd`、`luci.jsonc`、`nixio` 与前端资源分发 |
-| `lua` (`liblua`) | Lua 5.1 运行时，驱动 `/usr/libexec/rpcd/zora.core` 及 19 个核心后端模块 |
-| `rpcd` + `ubus` + `uci` | `zora.core` RPC 注册、ACL 鉴权与主题/语言配置持久化 |
-| `nftables` + `firewall4` | 独立内核表 `inet zora_block` / `inet zora_limit` / `inet zora_tag` 规则执行 |
-| `kmod-nf-conntrack` | `/proc/net/nf_conntrack` 直连流量计量、活跃连接追踪与软连接数保护 |
-| `ip-tiny`（或 `ip-full`） | 邻居表（`ip neigh`）、路由与网卡状态探测 |
-| `coreutils` + `coreutils-sleep` | 守护进程 1.00s 漂移补偿定时轮询与原子文件操作（BusyBox `sleep` 仅支持整数秒） |
-| `dnsmasq`（IPv6 切换另需 `odhcpd`） | 域名拦截配置加载、DNSSEC 代理及局域网主机名解析 |
-| `curl` + **`ca-bundle`** | HTTPS 威胁情报订阅、Bing 壁纸拉取、Webhook/Telegram/Bark 通知与 GitHub 热更新。<br />⚠️ **重点提示**：`ca-bundle` 未写在 `Makefile` 依赖中，但在最小化固件上缺失会导致所有 HTTPS 请求报证书校验失败，**强烈建议显式安装**。 |
+---
 
-### 可选 / 能力自适应依赖
+### 4.2 7 个交互抽屉、透视器与全局体验 / 7 Right-Side Drawers, Inspectors & Global UX
 
-以下组件均按需探测，**缺失时对应功能优雅降级或自动隐藏，不影响核心控制台运行**：
-
-| 依赖组件 | 触发能力 / 对应功能 | 缺失时的行为 |
+| 交互组件 · Drawer / Modal | 核心能力（中文 / English） | 前置条件 & 降级 · Prerequisites & Degradation |
 |---|---|---|
-| `honk` (`honk-core`) | eBPF TPROXY 双接口（原生 + Clash API / 组选择递归解析）4 维流量、拓扑图、节点切换与 `autodirect` | 降级探测其他代理引擎或退化为直连模式 |
-| `openclash` / `sing-box` (HomeProxy) | 兼容 Clash API / sing-box 代理流量统计与出站状态展示 | 无代理引擎时自动切换直连模式，隐藏 `Direct` 卡片 |
-| `jq` | 仅 `/usr/sbin/zora-autodirect` 夜间巡检脚本解析 JSON 配置时使用 | 仅影响 AutoDirect 自动巡检，其余功能完全不受影响 |
-| `sing-box` (`wg-home`) | WireGuard 服务端管理、Peer 密钥签发与二维码导出 | `Settings → Tunnel` 提示未检测到 `wg-home` 实例 |
-| `qosmate`（含 `tc-tiny` / `kmod-sched-hfsc` / `kmod-sched-cake` / `kmod-ifb`） | 5 级 HFSC/CAKE 队列观测与 DSCP 分级整形 | 自动隐藏 `QoS` 卡片；`inet zora_tag` 仍可独立维护标色表 |
-| `tcpdump` | `zora-dnslearn` 被动 UDP/53 CDN 归因与每 5 分钟 L7 载荷指纹捕获 | 仅使用主机名/预设规则匹配，关闭被动抓包 |
-| `iputils-arping` | 有线/休眠终端 L2 ARP 防抖保活（`-w 2` DTIM 唤醒余量），消除待机误判离线 | 自动降级为 ICMP `ping` 探测 |
-| `python3-light` | 仅用于网关卡片与 `Settings → System` 中的 STUN / Fullcone NAT 类型检测 | 隐藏或提示 STUN 检测不可用，其余功能无依赖 |
-| `ip2region_v4.xdb` | 离线毫秒级攻击源 IP 归属地与拓扑地理坐标查询 | 跳过离线归属地标注，不发起外部查询 |
-| `lucky` | 反向代理入站拓扑可视化与受信任反代联防 | 拓扑图隐藏反代节点条目 |
-| `luci-theme-bootstrap` | LuCI 默认登录回退与 Theme Fallback 一键切回 | 仍可正常使用 Zora，但建议保留以防极端情况无法恢复原版 UI |
-| `ionice` | 后台低优先级空闲 I/O 调度（减少磁盘/闪存争用） | 跳过 `ionice` 包装直接运行守护任务 |
+| **1. 终端 / 应用 / 终端-应用透视器**<br />Client / App / Dev-App Inspector | 栈式下钻（支持返回/`Esc`）、Iconify 200k+ 图标选择器、活跃连接列表、30 天流量时光轴、对数刻度限速/连接数滑块（最高 `10G` / `64k`）、每终端每应用 24h 条形图与行内定时封禁计划。<br /><sub>Stacked Back/`Esc` drill-down, Iconify 200k+ icon picker, Active Connections, 30d Traffic Timeline, log-scale rate/conntrack sliders up to 10G / 64k, per-device per-app 24h bar + inline block schedule.</sub> | 核心开箱即用；限速/CT 需 `nftables`（`inet zora_limit`）；在线 Iconify 搜索需 `curl` + 外网（**离线时内置品牌/设备 SVG 图标库照常可用**）。<br /><sub>Core OOB; Rate/CT limits need `inet zora_limit`; Iconify search needs `curl` + internet (local icons work offline).</sub> |
+| **2. 时刻透视抽屉**<br />Time-Slice Drawer (`时刻透视`) | 四级平滑无缝回溯：`2s RAM 环` → `1m RAM 聚合环` → `gzip 磁盘冷归档` → `历史桶兜底`，单分钟最高 500 条流，全路径无锁 `spawn_blocking`，按设备 / 按应用 / 连接流 / DNS 四维切面。<br /><sub>4-tier fallback (`2s RAM ring` → `1m RAM rollup ring` → `gzip disk archive` → `history fallback`), up to 500 flows/min, zero-lock `spawn_blocking`, By Device / By App / Flows / DNS views.</sub> | `2s + 1m` 内存环开箱即用（零闪存写入）；冷归档在 `数据与存储` 按需开启（需 `>= 32 MiB` 可用闪存，不足时自动禁用冷归档并保持内存环可用）。<br /><sub>2s+1m rings OOB in RAM/tmpfs; cold disk archive opt-in (`>= 32 MiB` free flash required).</sub> |
+| **3. 时段终端明细抽屉**<br />Bucket Client Breakdown | 点击 `History` 任意小时/天柱桶，下钻该时段全网终端的 4 向流量占比与排行。<br /><sub>Drill down any `History` hour/day bar into per-client 4-way traffic breakdown.</sub> | 核心开箱即用（无代理引擎时仅展示直连明细）。<br /><sub>Core OOB (direct-only breakdown without proxy).</sub> |
+| **4. 拓扑节点详情抽屉**<br />Topology Node Details | 展示代理组延迟与一键节点切换、按天代理账本与月度配额、以及 WireGuard Peer 配置导出与二维码。<br /><sub>Proxy group latency &amp; 1-click node switcher, daily Proxy Ledger &amp; quota, plus WG Peer config/QR export.</sub> | 节点切换/账本需代理引擎；WG Peer 导出需检测到 WireGuard 实例；缺失对应组件仅隐藏该区块。<br /><sub>Requires proxy engine for switcher/ledger and WireGuard for peer QR; omits absent sections.</sub> |
+| **5. 分流 IP 自检抽屉**<br />Split-Routing IP Check | 在浏览器侧并发探测国内外出口（UpYun / Speedtest.cn / IP.SB / GeoJS / Cloudflare Trace），直观核验国内外分流是否准确。<br /><sub>Browser-side parallel probes against UpYun / Speedtest.cn / IP.SB / GeoJS / CF Trace to verify split-routing accuracy.</sub> | 仅需浏览器具备外网访问能力，零路由器端额外依赖；单项不可达单独标红不影响其余项。<br /><sub>Client-side browser probes only; unreachable endpoints fail independently.</sub> |
+| **6. 分组与端口规则抽屉**<br />Device Group &amp; Port Rules | 维护设备分组、一键套用常用端口管控模板（游戏 / 视频 / 代理 / 自定义端口段）并下发 `inet zora_block`。<br /><sub>Manage device groups and apply port restriction templates straight to `inet zora_block`.</sub> | `nftables`（`inet zora_block`），开箱即用。<br /><sub>`nftables` (`inet zora_block`), OOB.</sub> |
+| **7. 弹窗与快捷抽屉集合**<br />Modals &amp; Quick Drawers | **流归类弹窗**（1,400+ 应用可搜索归类）、**组件库抽屉**（Widget Library 显隐管理）、**WireGuard 二维码弹窗**（零依赖离线 SVG QR）、**软件热更新弹窗**（Markdown 日志 + 实时进度条）。<br /><sub>**Classify Flow Modal** (1,400+ apps), **Widget Library Drawer**, **WireGuard QR Modal** (offline SVG QR), **Software Update Modal** (Markdown changelog + live progress).</sub> | 离线 SVG QR 与归类弹窗开箱即用；热更新弹窗需 `curl` + `sha256sum` + `tar` + 外网。<br /><sub>QR &amp; Classify OOB; Update Modal needs `curl`, `sha256sum`, `tar`, and internet.</sub> |
+| **全局体验 · Global UX** | **命令面板**（`Ctrl/Cmd+K`、`/`）、**浅色/暗色/跟随系统**三态、**纯色 / Bing 每日 / 自定义上传壁纸**、**4 套语义色盘 + 自定义 4 通道 HSV/Hex 拾色器**、**中/英无刷新切换**、**拖拽 Bento 编排器（`#edit`）**、**移动端底部抽屉与悬浮 Dock**、**仅主题模式与 Bootstrap 一键回退**。<br /><sub>Command Palette (`Ctrl/Cmd+K`, `/`), Light/Dark/Auto, Solid/Bing Daily/Custom Upload Wallpapers, 4 Semantic Palettes + Custom 4-Channel HSV/Hex picker, live ZH/EN i18n, drag-and-drop Layout Editor (`#edit`), Mobile bottom-sheets &amp; floating dock, Theme-Only &amp; Bootstrap fallback.</sub> | Bing 壁纸拉取需 `curl` + `ca-bundle` + 外网（离线自动回退至纯色 Mesh 画布）；其余全局 UX 零额外依赖。<br /><sub>Bing wallpaper requires `curl` + `ca-bundle` + internet (falls back to Ambient Mesh offline); all other UX is OOB.</sub> |
 
-### 一键依赖安装命令
+---
 
-#### OpenWrt 25.12+ (`apk`)
+### 4.3 8 栏设置中心 / 8-Tab Settings Hub
 
-```sh
-# 1. 核心必装（强烈建议包含 ca-bundle）
-apk update
-apk add luci-base lua rpcd ubus uci nftables firewall4 kmod-nf-conntrack \
-  ip-tiny coreutils coreutils-sleep dnsmasq curl ca-bundle bash
+| 分区 · Tab | 涵盖子功能（中文 / English） | 前置条件 & 降级 · Prerequisites & Degradation |
+|---|---|---|
+| **`Appearance` / 外观** | 主题模式（Auto / Light / Dark）、登录页壁纸（纯色 / Bing 每日 / 自定义上传）、4 套语义色盘 + 4 通道 HSV/Hex 自定义、实时中英同步（双向写入 `luci.main.lang`）、轮询周期、`luci-theme-bootstrap` 一键回退。<br /><sub>Theme mode, Solid/Bing/Custom login wallpaper, 4 semantic palettes + 4-channel HSV/Hex, live ZH/EN sync (`luci.main.lang`), poll interval, `luci-theme-bootstrap` fallback.</sub> | 开箱即用；Bing 壁纸需 `curl` + 外网（离线回退纯色）；上传壁纸需 `/www/cgi-bin/zora-upload`。<br /><sub>OOB; Bing wallpaper needs `curl` + internet (falls back to solid); upload needs `zora-upload` CGI.</sub> |
+| **`Guard` / 防护** | 登录防爆破自动封禁（`logread -f`）、受信任反代白名单（`trusted_proxies.json`）、DNS 广告拦截与临时放行 Snooze（`dnsmasq`）、手工 IP/CIDR 黑名单、持久化域名放行白名单、定时封禁计划（`Weekly / Monthly / One-time`）。<br /><sub>Login auto-ban (`logread -f`), Trusted Proxies (`trusted_proxies.json`), DNS AdBlock &amp; Snooze (`dnsmasq`), IP Blocklist, persistent domain allowlist, Block Schedules (`Weekly / Monthly / One-time`).</sub> | `nftables`（`inet zora_block`）+ `dnsmasq`（`servers-file`）+ `logread`；缺 `dnsmasq` 时仅禁用域名拦截子区，IP/MAC 防护照常工作。<br /><sub>Needs `nftables`, `dnsmasq`, `logread`; disables only domain blocking if `dnsmasq` is absent.</sub> |
+| **`Feeds` / 订阅** | AdBlock 一键预设、AppID 扩展规则包（`v2fly` / `GeoSite`）、**GeoIP 数据库管理器**（自动发现 Lucky / 系统 `ip2region` v4/v6 `.xdb` 或一键下载）、远程 URL / 本地上传订阅（`ip` / `domain` / `app` / `geosite` / `urlpack`，单文件 `32 MiB` 上限，增量对账零 `fw4 reload`）。<br /><sub>AdBlock presets, AppID extension packs (`v2fly`/`GeoSite`), **GeoIP DB Manager** (`ip2region` v4/v6 `.xdb` auto-discover Lucky/system or 1-click download), Remote/Upload feeds (`ip`, `domain`, `app`, `geosite`, `urlpack`, `32 MiB` cap, zero `fw4 reload`).</sub> | 远程拉取与一键下载 `.xdb` 需 `curl` + `ca-bundle`；无外网时仍可本地上传规则与离线使用已下载 `.xdb`。<br /><sub>Remote fetch &amp; `.xdb` download need `curl` + `ca-bundle`; local upload &amp; offline `.xdb` work without internet.</sub> |
+| **`QoS` / 流控** | 应用特征库与预设种子（`appseed`）、**游戏 UDP 优先**（自定义匹配表达式 `&` / `|` / `!` / `tcp:` / `udp:` / `len<N` + `nft -c` 试运行校验）、每应用/每终端 DSCP 规则（`inet zora_tag`）。<br /><sub>App Signatures (`appseed`), **Game UDP Priority** (custom expression syntax `&`, `|`, `!`, `tcp:/udp:`, `len<N` + `nft -c` dry-run), DSCP rules (`qosmate` + `inet zora_tag`).</sub> | 语法校验与打标需 `nftables`（`inet zora_tag`）；实际队列整形需 **`qosmate`**（缺失时仍可维护标记表，不会报错）。<br /><sub>Tagging &amp; dry-run need `nftables`; active shaping needs **`qosmate`** (degrades gracefully without it).</sub> |
+| **`Tunnel` / 隧道** | 自动探测宿主机隧道提供商（`WireGuard`、`Tailscale`、`ZeroTier`、`HTTPS Proxy`、`SOCKS5`）、`wg-home` / `wg-go` / UCI 服务端启停与开机自启控制、Peer 增删改查 + 离线配置/二维码导出。<br /><sub>Auto-detected providers (`WireGuard`, `Tailscale`, `ZeroTier`, `HTTPS Proxy`, `SOCKS5`), `wg-home`/`wg-go`/UCI server control (`start/stop/restart/enable/disable`), Peer CRUD + offline QR/config.</sub> | 密钥签发需 `wg` CLI（`wireguard-tools`）；实时握手与字节计数需 UAPI `wg0.sock`；未检测到隧道服务时仅展示空态提示。<br /><sub>Keygen needs `wg` CLI; live counters read UAPI `wg0.sock`; shows clean empty state if no tunnel is installed.</sub> |
+| **`Alerts` / 通知** | Bark / Telegram / Webhook 多渠道通知（SSRF 固定解析 DNS 防护）、11 类全局告警事件开关、Auto-Direct 参数与可搜索排除域名列表、**每日日报**（8 大板块按需勾选 + 离线预览）、系统与 QoS 告警阈值。<br /><sub>Bark / Telegram / Webhook channels (SSRF-pinned DNS), 11 global alert events, Auto-Direct settings &amp; searchable Excluded Domains, **Daily Digest** (8 sections + offline preview), System/QoS thresholds.</sub> | 外发推送需 `curl` + `ca-bundle` + 外网；日报离线预览零外网依赖；未配置任何渠道时静默跳过推送。<br /><sub>Delivery needs `curl` + `ca-bundle` + internet; offline digest preview works locally.</sub> |
+| **`System` / 系统** | SHA-256 异步热更新（`zora-update`）、**13 项健康自检 + 7 项一键修复**、即插即用 **8 模块开关 + Light/Full 画像**、JSON 配置备份与还原、**探针目标管理**（自定义 STUN/FullCone 服务器含 SSRF 防护 + 自定义站点探针 URL）、**数据与存储**（13 个存储目标、4 档保留预设、时刻透视归档配置、二次确认清空流量）。<br /><sub>SHA-256 async hot update (`zora-update`), **13-item Self-Check + 7 one-click Fixes**, Plug-and-Play **8 Module Toggles + Light/Full profile**, JSON Config Backup/Restore, **Probe Targets** (custom STUN/FullCone w/ SSRF guard + custom Site Probe URLs), **Storage &amp; Data** (13 targets, 4 retention presets, Time-Slice archive settings, confirmed Reset Traffic).</sub> | 热更新需 `curl` + `sha256sum` + `tar` + `setsid` 及 `/tmp >= 20 MiB`；其余自检、备份与存储治理均开箱即用。<br /><sub>Hot update needs `curl`, `sha256sum`, `tar`, `setsid`, and `>= 20 MiB` `/tmp`; all other tools are OOB.</sub> |
+| **`Logs` / 日志** | **事件审计日志**（tmpfs 滚动 + Debug 开关 + 搜索/导出）、**DNS 查询日志**、**连接流历史日志**（分页 + 路由筛选）。<br /><sub>**Event Log** (`tmpfs` + debug + search/export), **DNS Query Log**, **Flow History Log** (paginated + route filter).</sub> | 事件与流日志开箱即用；DNS 查询日志需 **Linux 6.6+ eBPF** 或 `dnsmasq logqueries=1`（缺失时仅提示开启方式）。<br /><sub>Event &amp; Flow logs OOB; DNS Query Log needs Linux 6.6+ eBPF or `dnsmasq logqueries=1`.</sub> |
 
-# 2. 按需推荐（被动 AppID / L2 防抖 / AutoDirect / WireGuard / STUN / 回退主题）
-apk add tcpdump iputils-arping jq sing-box python3-light luci-theme-bootstrap
-```
+<details>
+<summary><strong>📄 展开查看：订阅源（Feeds）支持类型与限制 / Supported Feed Types &amp; Caps</strong></summary>
 
-#### OpenWrt 23.05 / 24.10 (`opkg`)
+| 类型 · Type | 来源与上限 · Source &amp; Cap | 常见格式 · Format &amp; Notes |
+|---|---|---|
+| **`ip`** | 远程 `http(s)://` 或本地上传（≤ `32 MiB`，禁止私网/本地 SSRF） | IPv4/IPv6 或 CIDR（跳过 `#`/`//` 注释），增量对账至 `inet zora_block`，绝不触发 `fw4 reload`。 |
+| **`domain`** | 远程或本地上传（≤ `32 MiB`） | 纯域名或 Hosts 格式，受内存自适应域名上限约束（`15k–150k`），写入后向 `dnsmasq` 发送 `SIGHUP` 热加载，持久化放行白名单始终优先。 |
+| **`app`** | 远程或本地上传（≤ `32 MiB`） | 域名特征列表（支持 `domain:`/`full:` 与 `@cn`），归类至订阅名对应应用。 |
+| **`geosite`** | 远程或本地上传（≤ `32 MiB`） | 标准 V2Ray `GeoSiteList` 二进制 `.dat` 包，自动过滤污染类并保留内置预设与手工归类。 |
+| **`urlpack`** | 远程或本地上传（≤ `32 MiB`） | 组合式规则清单包，统一按类型拆分解析与增量对账。 |
 
-```sh
-# 1. 核心必装（强烈建议包含 ca-bundle）
-opkg update
-opkg install luci-base lua rpcd ubus uci nftables firewall4 kmod-nf-conntrack \
-  ip-tiny coreutils coreutils-sleep dnsmasq curl ca-bundle bash
+</details>
 
-# 2. 按需推荐（被动 AppID / L2 防抖 / AutoDirect / WireGuard / STUN / 回退主题）
-opkg install tcpdump iputils-arping jq sing-box python3-light luci-theme-bootstrap
-```
+---
+
+### 4.4 外部面板 API（`:9530`）、热更新与一键回滚 / External Panel API (`:9530`), Hot Update & 1-Command Rollback
+
+- **外部面板 HTTP/WS API（`axum 0.8`，默认监听 `127.0.0.1:9530`）**：
+  - 暴露 **155 个外部 RPC**（10 个内部调度 RPC 永不对外暴露），支持 `zorad token create / list / revoke` 与 `readonly` / `admin` 双权限隔离。
+  - 安全与性能特性：严格 `allowed_origins` CORS 校验、`ETag / 304` 条件缓存、`gzip` 压缩、`1 Hz` WebSocket 推送 + **RFC 7396 JSON Merge Patch** 增量下发、支持 `?ticket=` 或 `3s` 首帧鉴权。
+  - **前置条件与降级**：内置于 `zorad` 开箱即用（启动参数 `--no-http` 可彻底关闭）；除健康检查外所有端点均需有效 Bearer Token；如需从 LAN/WAN 远程访问，建议经由 `lucky` 等反向代理提供 TLS 终结。
+  - <sub>Built-in `axum 0.8` server on `127.0.0.1:9530` exposing 155 external RPCs (`--no-http` disables). Manage scoped tokens (`readonly`/`admin`) via `zorad token create/list/revoke`. Supports `allowed_origins`, `ETag/304`, `gzip`, `1 Hz` WS with RFC 7396 JSON Merge Patch deltas, and `?ticket=` / 3s first-frame auth. Put behind a TLS reverse proxy (e.g. `lucky`) for remote access.</sub>
+- **SHA-256 校验异步热更新（`/usr/sbin/zora-update`）**：
+  - 使用脱离会话的 `setsid` 后台执行，强制校验 `sha256sum`，完整保留 `/etc/zora/*.json` 持久化配置，零 `fw4 reload` 与 `dnsmasq restart`。
+  - **前置条件**：`curl` + `sha256sum` + `tar` + 更新前备份需 `/tmp >= 20 MiB` 可用空间。
+  - <sub>Detached `setsid` updater with mandatory `sha256sum` verification, preserving `/etc/zora/*.json`. Requires `curl`, `sha256sum`, `tar`, and `>= 20 MiB` free `/tmp` for pre-update backup.</sub>
+- **一键回滚至 v3 Lua 后端（1-Command Rollback）**：
+  - 执行 `/etc/init.d/zorad rollback` 即可立刻停用 `zorad`、恢复 v3 `rpcd` + `zora-watch` 运行时，配置 100% 兼容。
+  - <sub>Run `/etc/init.d/zorad rollback` at any time to switch cleanly back to the v3 Lua/ucode stack with full config compatibility.</sub>
+
+---
 
 <a id="install"></a>
-## 🚀 快速安装、热更新与卸载
+## 🚀 安装、升级、回滚与卸载 / Installation & Operations
 
-### 方式 1：一行远程引导安装（`get-zora.sh`，推荐）
+### 方式 1：一行远程引导安装（`get-zora.sh`，推荐）· One-Line Installer (Recommended)
 
-交互式探测当前 OpenWrt 固件（自动适配 `apk` / `opkg`、校验 SHA-256 并按需补齐缺失依赖），支持 **仅装主题** 或 **完整控制台** 两种安装模式：
+自动识别 OpenWrt `apk` / `opkg`、校验 SHA-256 并按需补齐依赖 / Auto-detects `apk` vs `opkg`, verifies SHA-256, and guides setup:
 
 ```sh
-# 使用 curl（推荐）
+# 交互式安装 / Interactive install (curl or wget)
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora.sh)"
-
-# 或使用 wget（部分精简固件未预装 curl）
+# 或 wget / Or wget:
 sh -c "$(wget -qO- https://raw.githubusercontent.com/rheatin/Zora/main/get-zora.sh)"
-```
 
-常用非交互参数（在脚本后通过 `--` 传参）：
-
-```sh
-# 仅安装 luci-theme-zora 独立主题（完全解耦，无需 Lua / nftables / zora-core）
+# 仅安装独立主题（零后端依赖）/ Theme-only (zero backend deps)
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora.sh)" -- --theme-only -y
 
-# 安装完整版（zora-core + luci-theme-zora）并使用 GitHub 加速镜像
+# 安装完整版并使用镜像加速 / Full console with GitHub mirror
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora.sh)" -- --full --mirror https://ghfast.top/ -y
 
-# 卸载 Zora 并恢复默认 Bootstrap 主题
+# 卸载并恢复 Bootstrap 主题 / Uninstall & restore Bootstrap theme
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora.sh)" -- --uninstall -y
 ```
 
-| 参数 | 说明 |
-|---|---|
-| `--theme-only` | 仅安装 `luci-theme-zora` 纯主题壳（零 Lua / `zora-core` 依赖，保留原生 LuCI 全部功能） |
-| `--full` | 安装完整控制台（`zora-core` + `luci-theme-zora`） |
-| `--mirror <prefix>` | 指定 GitHub 下载镜像前缀（如 `https://ghfast.top/`） |
-| `--version <vX.Y.Z>` | 安装指定发布版本（默认自动解析最新 Release） |
-| `-y` / `--yes` | 非交互模式，自动确认依赖安装与主题激活 |
-| `--uninstall` | 一键卸载 Zora 并自动回退至 `luci-theme-bootstrap` |
+### 方式 2：OpenWrt 25.12+ `.apk` 安装 · Native `.apk` (OpenWrt 25.12+)
 
-### 方式 2：OpenWrt 25.12+ `.apk` 手动安装
-
-前往 [GitHub Releases](https://github.com/rheatin/zora/releases/latest) 下载对应架构（`x86_64` 或 `aarch64_cortex-a53`）的 `.apk` 包，上传至路由器 `/tmp` 后执行：
+前往 [GitHub Releases](https://github.com/rheatin/Zora/releases/latest) 下载对应架构（`x86_64` 或 `aarch64_cortex-a53`）的 `.apk` 包上传至 `/tmp`：
+Download the matching `.apk` (`x86_64` or `aarch64_cortex-a53`) from Releases to `/tmp`:
 
 ```sh
-# 完整安装（核心 + 主题）；如仅需主题可只安装 luci-theme-zora_*.apk
+# 完整安装（或仅安装 luci-theme-zora_*.apk）/ Full install (or theme-only)
 apk add --allow-untrusted /tmp/zora-core_*.apk /tmp/luci-theme-zora_*.apk
 
-# 激活 Zora 主题并刷新 rpcd
 uci set luci.main.mediaurlbase='/luci-static/zora'
 uci commit luci
 /etc/init.d/rpcd restart
 ```
 
-### 方式 3：全版本 OpenWrt 通用安装器（`.tar.gz` + SHA-256 校验）
-
-适用于 OpenWrt 23.05 / 24.10 / 25.12+ 任意架构（包括未提供预编译 `.apk` 的设备）：
+### 方式 3：全版本通用安装包（`.tar.gz` + `install.sh`）· Universal Tarball (`23.05 / 24.10 / 25.12+`)
 
 ```sh
-# 1. 校验发布包完整度
 sha256sum -c zora-*.tar.gz.sha256
+tar -xzf zora-*.tar.gz && cd zora-*
 
-# 2. 解压并安装（如需仅部署文件而不立即启动服务，可加 --no-start）
-tar -xzf zora-*.tar.gz
-cd zora-*
+# 自动选择最佳运行时（或显式指定 --theme-only / --v4 / --v3）
+# Auto-select runtime (or force --theme-only / --v4 / --v3)
 sh install.sh
-# 或：sh install.sh --no-start
+# sh install.sh --theme-only
+# sh install.sh --v4
+# sh install.sh --v3
 
-# 3. 激活 Zora 主题
-uci set luci.main.mediaurlbase='/luci-static/zora'
-uci commit luci
-/etc/init.d/rpcd restart
+uci set luci.main.mediaurlbase='/luci-static/zora' && uci commit luci
 ```
 
-### 主题切换与一键回退 `luci-theme-bootstrap`
-
-随时可在 Web UI `设置 → 外观` 中切换，或在 SSH 终端执行：
+### 热更新、回滚、主题回退与卸载 · Hot Upgrade, Rollback, Fallback & Uninstall
 
 ```sh
-# 启用 Zora 主题
-uci set luci.main.mediaurlbase='/luci-static/zora' && uci commit luci
+# 1. 在线 SHA-256 热更新 / SHA-256 Hot Upgrade (or via Settings → System)
+ubus call zora.core updatecheck '{"force":true}'
+ubus call zora.core updateapply
+ubus call zora.core updatestatus
 
-# 一键回退至原版 luci-theme-bootstrap（Theme Fallback）
+# 2. 秒级回滚至 v3 Lua 后端 / Instant 1-Command Rollback to v3 Lua
+/etc/init.d/zorad rollback
+
+# 3. 主题一键回退至原版 Bootstrap / Theme Fallback to luci-theme-bootstrap
 uci set luci.main.mediaurlbase='/luci-static/bootstrap' && uci commit luci
+
+# 4. 完整卸载 / Full Uninstall
+apk del luci-theme-zora zora-core   # .apk 安装方式 / for .apk installs
+# 或在 tarball 解压目录执行 / or from tarball directory: sh uninstall.sh
 ```
 
-### 在线热更新（SHA-256 校验）
-
-- **Web UI**：检测到新版本后顶栏自动出现更新气泡，或在 `设置 → 系统` 查看 Markdown 更新日志并点击 **检查更新 / 立即更新**，页面实时轮询进度条并在完成后自动刷新。
-- **命令行**：
-  ```sh
-  ubus call zora.core updatecheck '{"force":true}'
-  ubus call zora.core updateapply
-  ubus call zora.core updatestatus
-  ```
-- **安全保证**：`/usr/sbin/zora-update` 下载压缩包后会强制校验 `sha256sum`、验证 Lua 5.1 语法与 LF 换行符；原地更新**完整保留全部 `/etc/zora/*.json` 持久化配置**，仅平滑重启 `uhttpd`、`rpcd` 与 `zora-watch`，**绝不重启 `fw4` 或 `dnsmasq`**。
-
-### 完整卸载
-
-- **通过 `.apk` 安装的设备**：
-  ```sh
-  apk del luci-theme-zora zora-core
-  ```
-- **通过 `.tar.gz` 安装器部署的设备**（在解压目录执行 `uninstall.sh`）：
-  ```sh
-  sh uninstall.sh
-  ```
-  卸载流程会自动停止 `zora-watch` 与 `zora-dnslearn`、将主题切回 `luci-theme-bootstrap`、恢复 `dispatcher.uc.zora-orig`、移除 `inet zora_block` / `inet zora_limit` / `inet zora_tag` 三张内核表、清理 `/etc/zora/` 与静态资源，并重载 `fw4` 与 `rpcd`。
+---
 
 <a id="architecture"></a>
-## 🏗️ 系统架构与内核流水线
+## 🏗️ 系统架构与内核流水线 / System Architecture & Kernel Pipeline
 
 ```mermaid
 flowchart TB
     subgraph FE["前端主题壳 · luci-theme-zora (Zero-Build)"]
-        UI["Bento 14 卡片总览 / 8 栏设置 / ⌘K 面板<br/>ucode + Vanilla JS AMD + Liquid Glass CSS + 离线图标库"]
+        UI["14 张 Bento 卡片 · 7 个抽屉 · 8 栏设置 · ⌘K<br/>ucode + Vanilla JS AMD + Liquid Glass CSS"]
     end
 
-    subgraph RPC["后端核心 · zora-core (Lua 5.1)"]
-        UBUS["/usr/libexec/rpcd/zora.core<br/>ubus: zora.core (19 个 Lua 模块)"]
-        PROXY["多引擎代理适配 · proxy.lua<br/>Honk eBPF + Clash API / OpenClash / sing-box / Direct"]
-        STORE["分级存储 (含 storagestatus / storageclean)<br/>持久化: /etc/zora/*.json (900s 检查点)<br/>高频 tmpfs: /tmp/zora-* (零闪存磨损)"]
+    subgraph CORE["纯 Rust 守护引擎 · zorad (v4.2.0 Static-PIE musl · 165 RPCs)"]
+        UBUS["原生 ubus 传输层 · zora-ubus<br/>/var/run/ubus/ubus.sock (zora.core)"]
+        HTTP["外部面板 API · axum 0.8<br/>127.0.0.1:9530 (155 RPCs · Token · 1Hz WS Delta)"]
+        SCHED["Tokio 后台调度与无锁聚合<br/>2s honkpoll · 10s qosrefresh · 15s wanpulse/presence<br/>55s tick · spawn_blocking Time-Slice Archive"]
+        STORE["分级持久化与低写盘存储<br/>/etc/zora/*.json (fail-closed) · 1h .jsonl.gz ringlog<br/>tmpfs /tmp/zora-* &amp; /tmp/zora-login.log"]
     end
 
-    subgraph DAEMON["后台守护与巡检"]
-        WATCH["zora-watch<br/>logread 防爆破 · 1.00s honkpoll · 10s qosrefresh<br/>15s wanpulse/presence · 55s tick"]
-        DNSL["zora-dnslearn<br/>被动 UDP/53 帧解析 (24h 持久化) → /tmp/zora-dns-ips.json"]
-        AUTOD["zora-autodirect · zora-update<br/>夜间直连巡检 · SHA-256 原子热更新"]
+    subgraph EXT["可选协同服务 · Optional Ecosystem"]
+        PROXY["代理引擎 · honk (:9527 / :9090)<br/>OpenClash · sing-box · Direct"]
+        DNS["dnsmasq (2.93+)<br/>servers-file · SIGHUP 热加载 (零重启)"]
     end
 
-    subgraph KERNEL["独立内核 nftables 流水线 (不篡改 fw4 主表)"]
+    subgraph KERNEL["内核层 · CO-RE eBPF &amp; 独立 nftables 流水线 (绝不重载 fw4)"]
         direction LR
+        EBPF["CO-RE eBPF TCX · zora_tcx.bpf.o<br/>Linux 6.6+ · LinkOrder::first() · 0 relocs<br/>被动流量/DNS 观测 (与 honk 共存)"]
         BLK["inet zora_block<br/>O(1) MAC/IP/CIDR/订阅阻断"]
         LIM["inet zora_limit<br/>终端限速 + 滞回软 CT 上限"]
-        TAG["inet zora_tag<br/>postrouting -160<br/>清洗不可信 DSCP → 应用打标"]
+        TAG["inet zora_tag<br/>postrouting -160<br/>清洗 DSCP → 应用/游戏打标"]
         QOS["qosmate · inet dscptag<br/>postrouting -150<br/>DSCP → HFSC + CAKE 5 级队列"]
-        BLK --> LIM --> TAG --> QOS
+        EBPF -.-> BLK --> LIM --> TAG --> QOS
     end
 
     UI <-->|"/ubus JSON-RPC"| UBUS
-    UBUS <--> PROXY
-    UBUS <--> STORE
-    WATCH --> UBUS
-    DNSL --> STORE
-    AUTOD --> STORE
-    UBUS -->|"集合增量对账 (无 fw4 reload)"| KERNEL
+    HTTP <-->|"External Panel / Lucky TLS"| SCHED
+    UBUS <--> SCHED
+    SCHED <--> STORE
+    SCHED <--> PROXY
+    SCHED -->|"SIGHUP only"| DNS
+    SCHED -->|"nft 增量对账 (无 fw4 reload)"| KERNEL
+    EBPF -->|"RingBuf / Maps"| SCHED
 ```
 
-### DSCP → QoSmate HFSC 5 级映射表
+### DSCP → QoSmate HFSC 5 级映射表 / DSCP-to-HFSC 5-Tier Mapping
 
-`inet zora_tag` 挂载于 `postrouting -160`（紧邻 QoSmate `inet dscptag` `-150` 之前），对流出 `pppoe-wan` 的直连流量先将不可信客户端自带 DSCP 清洗为 `cs0`，再按应用/游戏规则重新打标：
+`inet zora_tag` 挂于 `postrouting -160`（紧邻 QoSmate `inet dscptag` `-150` 之前），先将流出 `pppoe-wan` 的不可信客户端 DSCP 清洗为 `cs0`，再按应用/游戏规则重新打标：
+`inet zora_tag` hooks `postrouting -160` (right before QoSmate `inet dscptag` at `-150`), washing untrusted client DSCP to `cs0` on `pppoe-wan` before applying per-app/game tags:
 
-| DSCP 标记 | QoSmate HFSC 队列 | 典型业务场景 |
+| DSCP 标记 · Tag | HFSC 队列 · Class | 典型业务场景 · Typical Traffic |
 |---|---|---|
-| `ef` / `cs5` | `1:11`（实时最高） | 竞技游戏 UDP、VoIP / 实时音视频通话 |
-| `cs4` / `af41` | `1:12`（高优先） | 交互式视频会议、SSH / 远程桌面、DNS 关键查询 |
-| `cs0` | `1:13`（默认均衡） | 常规网页浏览、日常应用流量（含清洗后的默认流量） |
-| `af11` / `cs2` | `1:14`（较低优先） | 流媒体缓冲、常规云盘同步与大文件拉取 |
-| `cs1` | `1:15`（背景低优） | BT/PT 下载、后台镜像同步与离线备份 |
+| `ef` / `cs5` | `1:11`（实时最高 · Realtime） | 竞技游戏 UDP、VoIP / 实时音视频通话 / Competitive Game UDP, VoIP |
+| `cs4` / `af41` | `1:12`（高优先 · High） | 视频会议、SSH / 远程桌面、关键 DNS / Conferencing, SSH, RDP, Critical DNS |
+| `cs0` | `1:13`（默认均衡 · Default） | 常规网页与日常应用（含清洗后的默认流）/ General web &amp; washed default flows |
+| `af11` / `cs2` | `1:14`（较低优先 · Low） | 流媒体缓冲、常规云盘同步 / Streaming buffers, cloud sync |
+| `cs1` | `1:15`（背景低优 · Bulk） | BT/PT 下载、后台备份与镜像同步 / Torrents, background backups |
 
-> **代理流量整形边界说明（内核事实）**：
-> 以 `honk` 为代表的 eBPF TPROXY 代理引擎会终结客户端 TCP 连接并由路由器发起全新的出站 Socket（fresh `skb`），导致在 LAN 侧打上的 DSCP 标记无法穿透至 WAN 口。因此，**每应用 DSCP 精细打标仅对直连 / 绕过代理的流量（如国内应用与游戏 UDP）生效**；对于走代理通道的应用，只能通过分配独立代理出站组进行路由级隔离，或接受此内核层物理限制。
+> **⚠️ 代理流量整形内核边界 / Proxied Traffic Shaping Kernel Limit**
+>
+> **中文**：`honk`（及同类 eBPF TPROXY 代理）会终结客户端 TCP 连接，并由路由器内核重新发起全新的出站 Socket（fresh `skb`），导致在 LAN 侧标记的 DSCP 无法穿透到 WAN 口。因此，**每应用 DSCP 精细打标仅对直连 / 绕过代理的流量（如游戏 UDP 与经 `/etc/honk/inc/zora.dae` 绕过的直连应用）生效**；代理通道内的应用如需隔离，只能分配独立代理出站组或接受此内核层物理限制。
+>
+> **English**: `honk` (and similar eBPF TPROXY engines) terminates every intercepted client TCP connection and opens a fresh outbound socket (`skb`) from the router, stripping LAN-side DSCP marks before `pppoe-wan`. Consequently, **per-app DSCP tagging applies only to direct or bypassed flows** (such as game UDP and `/etc/honk/inc/zora.dae` bypasses). For proxied apps, assign separate proxy outbounds or accept this kernel boundary.
+
+---
 
 <a id="benchmark"></a>
-## 📊 资源占用与性能基准（4 态受控实测）
+## 📊 实机资源占用与性能基准 / Live Benchmarks on v4.2.0
 
-在同一台干净基线虚拟机（`OpenWrt 25.12.7 · x86_64 · 2 vCPU · 2 GB RAM`）与 Headless Chrome CDP（`1440×900`）下，对 **原版 Bootstrap**、**Zora 仅主题（无 `zora-core`）**、**Zora 精简（`light`）** 与 **Zora 完整（`full`）** 四个受控状态分别测得 15s 空闲与 15s 活跃轮询下的路由器及浏览器端资源开销：
+以下数据实测于生产路由器 **`OpenWrt 25.12.7 · Linux 6.12.122 · x86_64 · 2 GB RAM`**，满载 **`113,086` 条封禁域名** 与 **`2,361` 条封禁 IP/CIDR**：
+Measured live on **`OpenWrt 25.12.7 · kernel 6.12.122 · x86_64 · 2 GB RAM`** loaded with **`113,086` blocked domains** and **`2,361` blocked IPs**:
 
-### 路由器端（Router-Side）
+| 指标 · Metric | v4.2.0 实测值 · Measured Result | 说明 · Notes |
+|---|---|---|
+| **`zorad 4.2.0` 二进制体积**<br />Binary Footprint | **`6.2 MB`**（`static-pie musl`）<br />内嵌 `zora_tcx.bpf.o` 仅 **`80 KB`** | 零运行时 `libbpf` / `libelf` / `clang` / Lua 依赖<br /><sub>Zero runtime `libbpf`/`libelf`/`clang`/Lua deps</sub> |
+| **常驻内存 & 水位线**<br />Memory &amp; Watermark | **`VmRSS ~55.3 MiB`** · **`VmHWM ~70.7 MiB`**<br />自适应水位线 **`158 / 238 MiB`** · `wm_evlog_hits = 0/day` | 满载 113k 域名规则仍保持空闲 `0` 次水位线告警<br /><sub>Zero idle watermark hits even with 113k+ domain rules</sub> |
+| **`modules_snapshot`（9 模块）**<br />Dashboard Batch Snapshot | **`7 ms`**（10 次实测均值 / 10-run avg） | 单次聚合返回仪表盘 9 大高频模块数据<br /><sub>Batched 9-module dashboard snapshot</sub> |
+| **`appstats`（应用排行）**<br />Passive AppID Ranking | **`11 ms`**（10 次实测均值 / 10-run avg） | 响应体 `87 KB` pretty / `63 KB` compact<br /><sub>Payload `87 KB` pretty / `63 KB` compact</sub> |
+| **`dnsradar`（域名雷达）**<br />DNS Radar &amp; Hits | **`10 ms`**（10 次实测均值 / 10-run avg） | 融合 113k+ 拦截列表与实时采样统计<br /><sub>Combines 113k+ blocklist with live query samples</sub> |
+| **`snapshotslice`（时刻透视）**<br />Time-Slice Query | **`2 ms`**（10 次实测均值 / 10-run avg） | 无锁 `spawn_blocking` 查询，不阻塞主调度循环<br /><sub>Lock-free `spawn_blocking` query</sub> |
+| **闪存写入保护**<br />Flash Wear Reduction | **~95% 闪存写入削减**（Flash write reduction） | 1 小时 `.jsonl.gz` 环状日志检查点 + tmpfs `/tmp/zora-login.log`<br /><sub>1h `.jsonl.gz` ringlog checkpoints + tmpfs `/tmp/zora-login.log`</sub> |
 
-| 指标 | Bootstrap | Zora 仅主题 | Zora 精简 (`light`) | Zora 完整 (`full`) |
-|---|---|---|---|---|
-| 冷加载稳定耗时（Cold Load Settle） | `447 ms` | `430 ms` | `349 ms` | `347 ms` |
-| 空闲 15s CPU（Idle 15s CPU） | `0.17%` | `0.23%` | `0.80%` | `0.47%` |
-| 活跃 15s CPU（Active 15s CPU） | `0.27%` | `0.63%` | `0.60%` | `0.43%` |
-| 路由器内存 · 空闲（Router RAM Idle） | `91.46 MB` | `98.95 MB (+7.49)` | `103.50 MB (+12.04)` | `111.49 MB (+20.03)` |
-| 路由器内存 · 活跃（Router RAM Active） | `95.26 MB` | `100.58 MB (+5.32)` | `105.68 MB (+10.42)` | `112.46 MB (+17.20)` |
-| `zora-daemon` VmRSS | `—` | `—` | `6.97–7.01 MB` | `7.40–7.58 MB` |
-
-> **生产环境参考**：在实机满载生产路由上（加载约 `120k` 条封禁域名与 `1,440` 条 AppID 特征库），常驻进程 RSS 约 `52.8 MB`，系统 1 分钟平均负载稳定在 `0.04`。
-
-### 浏览器端（Browser-Side · Chrome CDP `1440×900`）
-
-| 指标 | Bootstrap | Zora 仅主题 | Zora 精简 (`light`) | Zora 完整 (`full`) |
-|---|---|---|---|---|
-| 空闲 JS 堆（Idle JS Heap） | `3.97 MB` | `8.58 MB` | `7.55 MB` | `7.80 MB` |
-| 活跃峰值 JS 堆（Active Peak JS Heap） | `8.10 MB` | `8.97 MB` | `7.90 MB` | `8.24 MB` |
-| 空闲 DOM 节点数（Idle DOM Nodes） | `3,087` | `3,544` | `7,088` | `6,913` |
-| 空闲 JS 脚本耗时（Idle ScriptDuration） | `2.2 ms / 15s` | `2.5 ms / 15s` | `5.6 ms / 15s` | `3.9 ms / 15s` |
-| 活跃 JS 脚本耗时（Active ScriptDuration） | `3.7 ms / 15s` | `15.4 ms / 15s` | `27.9 ms / 15s` | `28.4 ms / 15s` |
-| 空闲浏览器 CPU（Idle Browser CPU） | `4.10%` | `4.34%` | `7.83%` | `4.77%` |
-| 活跃浏览器 CPU（Active Browser CPU） | `4.09%` | `21.43%` | `34.94%` | `34.03%` |
-
-> 注：以上 Browser CPU 采自无硬件加速的 `--disable-gpu` Headless Chrome（纯软件合成 Liquid Glass `backdrop-filter` 与模糊层）；在启用 GPU 合成的常规桌面浏览器中实际 CPU 占用显著更低。
-
-<details>
-<summary><strong>展开查看：完整仓库布局与 19 个 Lua 核心模块</strong></summary>
-
-#### 后端 (`zora-core`)
-
-- **主插件与版本**：`/usr/libexec/rpcd/zora.core`（注册 `ubus` 对象 `zora.core`）、`/etc/zora/version`（与 `version.lua` 同步版本字符串 `4.2.0`）。
-- **19 个纯 Lua 5.1 核心模块（`root/usr/lib/lua/zora/*.lua`）**：
-  - `apps.lua` / `app_presets.lua`：被动应用识别引擎、双层防碰撞 IP 反查、载荷指纹与 101 项预设特征库。
-  - `devapps.lua`：单终端应用使用时长与 24h 明细、应用端点透视（`appendpoints`）及跨夜定时双平面封禁渲染。
-  - `devices.lua` / `presence.lua`：设备发现、自定义图标、别名合并、15 秒跳变上下线时光轴（热态 `/tmp/zora-presence.json`，每 900 秒落盘 `/etc/zora/presence.json`）。
-  - `dnslearn.lua` / `domains.lua`：纯算术 UDP/53 响应解析器、Dnsmasq 域名拦截列表与持久化域名放行白名单。
-  - `evlog.lua`：轻量级 tmpfs 运行事件与操作审计日志（800–1000 行 / 256KB 滚动）。
-  - `feeds.lua`：外部威胁情报订阅拉取与 `nftables` 集合增量对账（不重载 `fw4`）。
-  - `json.lua` / `net.lua` / `system.lua`：原子 JSON 持久化、IP/MAC/CIDR 校验、`ip2region` 离线归属地查询与系统健康探测。
-  - `modules.lua`：宿主机能力探测（`capabilities`）、聚合快照（`modules_snapshot`）、按天代理账本与失效清理（`proxyledger` / `proxyledgerprune`）、分级存储监控与选择性清理（`storagestatus` / `storageclean`）及专题卡片数据组装。
-  - `nft.lua`：三张独立表（`inet zora_block` / `inet zora_limit` / `inet zora_tag`）规则生成与内核状态核验。
-  - `notify.lua`：Bark / Telegram / Webhook 异步通知、冷却去重与每日流量日报。
-  - `proxy.lua`：Honk（原生 + Clash 四元组联合与组选择递归解析）、OpenClash、sing-box 与直连模式适配器。
-  - `traffic.lua`：双源 4 向流量统计、4 层多分辨率 RRD（1s × 3m / 1m × 7d / 1h × 30d / 1d × 90d + `trafficseries` RPC）及每终端限速。
-  - `version.lua`：单一版本真源及热更新状态元数据。
-  - `wg.lua`：`wg-home`（`sing-box`）WireGuard 端点、Peer 密钥签发与安全回滚。
-- **守护进程与辅助端点**：
-  - `/usr/sbin/zora-watch`（`/etc/init.d/zora-watch` 托管）：`logread -f` 登录防爆破、1.00s 漂移补偿 `honkpoll`、10s `qosrefresh`、15s `wanpulsesample` & `presence`、55s `tick` 及 `zora-dnslearn` 看护。
-  - `/usr/sbin/zora-dnslearn`：被动 DNS 解析守护进程（支持 24h 持久化与零高频闪存写入）。
-  - `/usr/sbin/zora-autodirect`：夜间 Honk Final 兜底直连巡检脚本。
-  - `/usr/sbin/zora-update`：脱离会话的 SHA-256 校验原子热更新器。
-  - `/usr/libexec/zora-realip`：反代场景下 LuCI 真实客户端 IP 日志透传补丁。
-  - `/www/cgi-bin/zora-upload`：需 LuCI 根会话令牌鉴权的规则/备份上传 CGI。
-  - `/usr/share/rpcd/acl.d/zora-core.json`：最小权限 `rpcd` ACL 清单。
-
-#### 前端 (`luci-theme-zora/`)
-
-```text
-luci-theme-zora/
-├── ucode/template/themes/zora/
-│   ├── header.ut                  # 顶栏壳层、防闪烁主题/语言同步脚本与安全告警条
-│   ├── footer.ut                  # 页脚元信息与菜单脚本挂载
-│   └── sysauth.ut                 # 全屏 Bing 壁纸 Liquid Glass 登录页
-├── htdocs/luci-static/
-│   ├── zora/
-│   │   ├── cascade.css            # Apple Ambient Mesh + 三层 Liquid Glass 样式系统 (Light / Dark)
-│   │   └── logo.svg               # 品牌 SVG 图标
-│   └── resources/
-│       ├── menu-zora.js           # 底部 Dock、全路由弹出层、玻璃下拉框、Markdown 渲染与 ⌘K 命令面板
-│       ├── view/zora/
-│       │   └── overview.js        # 14 卡片 Bento 控制台、就地差异更新、设备与应用端点抽屉
-│       └── zora/
-│           ├── rpc.js             # ubus RPC 封装、默认布局定义与远端偏好/语言双向同步
-│           ├── i18n.js            # zh / en 实时双语词典与无刷新切换
-│           ├── icons.js           # 离线品牌与终端产品 SVG 图标库
-│           ├── widgets.js         # Latency / Flows / Direct / Domains / Security / Curfew / QoS 渲染器
-│           ├── live_chart.js      # 4 层多分辨率自由缩放/平移对称四路 SVG 波形
-│           ├── proxy_map.js       # Apple Maps 交互拓扑、代理组切换抽屉、按天账本与 WG 二维码
-│           ├── device_timeline.js # 终端动态跳变时光轴 (1s / 5m / 1h)
-│           ├── settings.js        # 8 栏设置中心 (Appearance / Guard / Feeds / QoS / Tunnel / Alerts / System / Logs)
-│           └── qrcode.js          # 离线零依赖 SVG 二维码生成器
-└── root/usr/share/
-    ├── luci/menu.d/luci-theme-zora.json
-    └── rpcd/acl.d/luci-theme-zora.json
-```
-
-</details>
+---
 
 <a id="cli"></a>
-## ⌨️ 常用 `ubus` 诊断命令 & 本地单元测试
+## ⌨️ 诊断命令、测试与本地演示 / CLI, Tests & Demo
+
+### 常用实机诊断命令 · Router Diagnostics
 
 ```sh
-# 1. 健康自检、系统资源与存储占用
+# 1. zorad 进程、eBPF 与水位线详报 / Daemon, eBPF & watermark detail
+zorad status_detail
+
+# 2. 健康自检、系统负载与宿主机能力探测 / Self-check, health & capability probe
 ubus call zora.core selfcheck
 ubus call zora.core syshealth
-ubus call zora.core storagestatus
-ubus call zora.core evloglist '{"limit":"30"}'
-
-# 2. 宿主机能力探测与仪表盘聚合快照
 ubus call zora.core capabilities
+
+# 3. 仪表盘聚合快照、应用排行、域名雷达与时刻透视 / Hot telemetry RPCs
 ubus call zora.core modules_snapshot '{"wants":"live_chart,proxy_map,device_timeline,wan_pulse"}'
-
-# 3. 代理拓扑、节点切换、按天账本与失效清理
-ubus call zora.core proxymap
-ubus call zora.core proxyselect '{"group":"Proxy","node":"HK-01"}'
-ubus call zora.core proxyledger '{"range":"today"}'
-ubus call zora.core proxyledgerprune '{"mode":"stale"}'
-ubus call zora.core honkpoll
-
-# 4. 4 向多分辨率流量遥测、终端上下线、应用端点与延迟脉冲
-ubus call zora.core trafficlive '{"range":"today"}'
-ubus call zora.core trafficseries '{"span":"24h"}'
-ubus call zora.core devicetimeline
-ubus call zora.core wanpulse
 ubus call zora.core appstats '{"range":"today"}'
-ubus call zora.core appendpoints '{"app":"YouTube"}'
-ubus call zora.core qosrefresh
-
-# 5. 安全防线、内核集合对账与域名/入站雷达
-ubus call zora.core iplist '{"limit":"0"}'
-ubus call zora.core ipadd '{"ip":"1.2.3.0/24","note":"恶意扫描"}'
-ubus call zora.core ipdel '{"ip":"1.2.3.0/24"}'
-ubus call zora.core block   '{"mac":"aa:bb:cc:dd:ee:ff","host":"测试终端"}'
-ubus call zora.core unblock '{"mac":"aa:bb:cc:dd:ee:ff"}'
 ubus call zora.core dnsradar
-ubus call zora.core ingressradar
-nft list set inet zora_block blocked_ip4
+ubus call zora.core snapshotslice '{"span":"1h"}'
 
-# 6. SHA-256 校验在线热更新
-ubus call zora.core updatecheck '{"force":true}'
-ubus call zora.core updateapply
-ubus call zora.core updatestatus
+# 4. 核验独立内核 nftables 防线与 DSCP 标色表 / Inspect standalone nftables tables
+nft list table inet zora_block
+nft list table inet zora_tag
 ```
 
-### 本地单元测试与属性测试
-
-在 OpenWrt 路由器端或具备 `luci.jsonc` / `nixio` 的 Lua 5.1 环境中运行全部 **408 项 Lua 5.1 单元测试** 与属性测试（PBT）：
+### 自动化测试套件 · Automated Test Suites
 
 ```sh
-lua test/run_tests.lua
-PBT_RUNS=80 lua test/pbt_lua.lua
+# Rust 工作区单元测试（311 项）/ Rust workspace unit tests (311 tests)
+cargo test --workspace
+
+# 前端 Vanilla JS 属性测试（48 项）/ Frontend JS property-based tests (48 tests)
 node test/pbt_js.mjs
+
+# v3 Lua 5.1 单元测试与属性测试 / v3 Lua 5.1 unit & property-based tests
+lua5.1 test/run_tests.lua
+PBT_RUNS=80 lua5.1 test/pbt_lua.lua
 ```
 
-## 🚀 Zora v4.0 路线图（Pure Rust + CO-RE eBPF）
+### 本地交互式演示 · Local Interactive Demo
 
-- **稳定分支不变**：`main` 分支继续保持生产稳定的 **`v3.10.x`**（纯 Lua 5.1 + 零构建 Liquid Glass 前端），常规修复与小版本发布仍在 `main` 进行。
-- **独立分支开发**：下一代 **`Zora v4.0`（`zorad`）** 在独立分支 **`v4/rust-ebpf-core`** 推进，目标是编译为**单一静态 `musl` 二进制**（零 Lua / 零 `ucode` 后端 / 零 `zora-watch` / 零 `tcpdump` / 零 `libubus.so` & `libbpf.so` 运行时依赖）。
-- **核心架构演进**：
-  - **双传输层**：纯 Rust `zora-ubus`（直连 `/var/run/ubus/ubus.sock`，M1/M2 先以 `zora.v4` 旁路并行验证，M3 完整接管 `zora.core`）+ `axum 0.8` 外部面板 API（默认仅监听 `127.0.0.1:9530` 供 Lucky 反代，支持 SHA-256 Bearer Token、`readonly/admin` 权限隔离、首帧 WS 鉴权与严格 Origin/CORS 防护）。
-  - **CO-RE eBPF (`aya`) 与 `honk` 共存**：按 `ARPHRD_ETHER`（`br-lan`/VLAN）与 `ARPHRD_NONE`（`wg0` 裸 L3）分轨挂载 TCX 钩子，强制 `BPF_F_BEFORE` + 无条件 `TCX_NEXT (-1)` 被动观测，跳过网桥从属口与 `pppoe-wan`，缺失 BTF 时自动降级回 conntrack。
-  - **三阶段迁移（M3 代码完成）**：`M1`（18 个只读 RPC + `ebpfstats`）→ `M2`（46 个全量遥测只读 RPC）→ `M3`（88 个写操作与内核对账 RPC + 10 个内部 RPC / Tokio 后台调度器，**`162/162` RPC 已全部实现**；10 个内部 RPC 在 `:9530` 永不对外暴露，支持 `--read-only` 影子烤机模式后再切换至 `zora.core`）。详见 [`docs/v4-architecture.md`](docs/v4-architecture.md)。
+零路由器即可在浏览器体验完整 Liquid Glass UI（亦支持部署至 Cloudflare Pages，详见 [`demo/README.md`](demo/README.md)）：
+Preview the full Liquid Glass UI locally without a router (also deployable to Cloudflare Pages; see [`demo/README.md`](demo/README.md)):
 
-## 📚 相关文档
+```sh
+sh demo/build.sh
+python3 -m http.server 8787 --directory demo/dist
+# 访问 / Open: http://127.0.0.1:8787
+```
 
-- [`docs/v4-architecture.md`](docs/v4-architecture.md) — Zora v4.0（Pure Rust + CO-RE eBPF）双传输架构、安全模型与 161-RPC 迁移图谱
-- [`GLOSSARY.md`](GLOSSARY.md) — 领域术语表与核心概念约定
+---
+
+<a id="docs"></a>
+## 📚 相关文档与协议 / Docs & License
+
+- [`docs/api.md`](docs/api.md) — **165 个 `zora.core` RPC 完整接口文档** / Full 165-RPC API reference (`ubus` + `:9530` External Panel API)
+- [`docs/v4-architecture.md`](docs/v4-architecture.md) — **Zora v4（Pure Rust + CO-RE eBPF）双传输架构与安全模型** / v4 Dual-transport architecture &amp; security model
+- [`demo/README.md`](demo/README.md) — **Cloudflare Pages 与本地静态演示构建说明** / Cloudflare Pages &amp; local demo guide
+- [`GLOSSARY.md`](GLOSSARY.md) — **领域术语表** / Domain glossary &amp; terminology conventions
 - [`ADR-0001: Zero-React Hybrid LuCI Theme Shell`](docs/adr/0001-zero-react-hybrid-luci-theme-shell.md) — 零构建混合 LuCI 主题壳架构决策
 - [`ADR-0002: Two-Package Capability-Adaptive Architecture`](docs/adr/0002-two-package-capability-adaptive-architecture.md) — 双包能力自适应架构决策
-- [`AGENTS.md`](AGENTS.md) — 路由器实机运行约束、踩坑清单与验证手册
-
-## 📄 开源协议
-
-本项目基于 [Apache-2.0 License](LICENSE) 开源发布。
+- [`AGENTS.md`](AGENTS.md) — 实机运行约束、踩坑清单与验证手册 / Live router constraints &amp; verification recipes
+- [`LICENSE`](LICENSE) — 本项目基于 **Apache-2.0 License** 开源发布 / Licensed under the **Apache-2.0 License**.
