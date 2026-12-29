@@ -32,7 +32,7 @@ use crate::params::{param_csv, param_json_obj, param_str};
 use crate::rpc::{is_non_proxy_ob, ZoraDispatcher};
 use crate::state::{
     now_unix_secs, pid_alive, proc_find_pid_by_cmdline, read_arp_entries, read_dhcp_leases,
-    read_string_bounded, scan_procs, udp_port_listening,
+    read_string_bounded, read_uci_option, read_uci_section_exists, scan_procs, udp_port_listening,
 };
 use crate::write_util::{
     append_evlog, http_download_to_file, is_trusted_proxy_target, load_trusted_proxy_cidrs,
@@ -45,7 +45,48 @@ const GEOIP_DL_TIMEOUT_SECS: u64 = 180;
 const LOOPBACK_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const UAPI_TIMEOUT: Duration = Duration::from_secs(2);
 const WG_INIT_SCRIPT: &str = "/etc/init.d/wg-home";
+const WG_GO_INIT_SCRIPT: &str = "/etc/init.d/wg-go";
 const AUTODIRECT_BIN: &str = "/usr/sbin/zora-autodirect";
+
+fn rc_d_has_start_link(rc_dir: &Path, service_name: &str) -> bool {
+    let Ok(entries) = fs::read_dir(rc_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.starts_with('S') && s.ends_with(service_name) && s.len() > 1 + service_name.len() {
+            let mid = &s[1..s.len() - service_name.len()];
+            if mid.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fast, zero-fork WireGuard boot-autostart probe.
+pub(crate) fn probe_wg_autostart_enabled(uci_dir: &Path) -> bool {
+    let rc_dir = Path::new("/etc/rc.d");
+    if Path::new(WG_INIT_SCRIPT).exists() {
+        return rc_d_has_start_link(rc_dir, "wg-home");
+    }
+    if Path::new(WG_GO_INIT_SCRIPT).exists() {
+        return rc_d_has_start_link(rc_dir, "wg-go");
+    }
+    if Path::new("/sys/class/net/wg0").exists() {
+        let net_uci = uci_dir.join("network");
+        if read_uci_section_exists(&net_uci, "wg0") {
+            return read_uci_option(&net_uci, "wg0", "disabled")
+                .as_deref()
+                .map(str::trim)
+                != Some("1");
+        }
+    }
+    false
+}
 
 static GEOIP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1366,7 +1407,7 @@ impl ZoraDispatcher {
             "mtu": backend.mtu(),
             "listening": listening,
             "service_running": service_running,
-            "enabled": true,
+            "enabled": probe_wg_autostart_enabled(&self.cfg.uci_dir),
         })
     }
 
@@ -1382,7 +1423,10 @@ impl ZoraDispatcher {
         }
 
         let action = param_str(params, "action", "").trim().to_ascii_lowercase();
-        if !matches!(action.as_str(), "start" | "stop" | "restart" | "reload") {
+        if !matches!(
+            action.as_str(),
+            "start" | "stop" | "restart" | "reload" | "enable" | "disable"
+        ) {
             return err_running(format!("unknown service action: {action}"));
         }
 
@@ -1403,12 +1447,13 @@ impl ZoraDispatcher {
                     || Path::new("/sys/class/net/wg0").exists()
                     || proc_find_pid_by_cmdline(&procs, "wireguard-go").is_some()
                     || proc_find_pid_by_cmdline(&procs, "wg-home/config.json").is_some();
+                let enabled = probe_wg_autostart_enabled(&self.cfg.uci_dir);
 
                 append_evlog(
                     &self.cfg.tmp_dir,
                     "info",
                     "wgservice",
-                    &format!("action={action} listening={listening}"),
+                    &format!("action={action} listening={listening} enabled={enabled}"),
                 );
                 json!({
                     "success": true,
@@ -1416,6 +1461,7 @@ impl ZoraDispatcher {
                     "action": action,
                     "listening": listening,
                     "service_running": service_running,
+                    "enabled": enabled,
                 })
             }
             Ok((code, _out, err)) => {
@@ -1516,25 +1562,26 @@ impl ZoraDispatcher {
         }
         let custom_url = param_str(params, "url", "").trim().to_string();
 
-        let (dl_id, url, expected_family, preset_filename) = if !preset_id.is_empty() {
-            let Some(pr) = GEOIP_PRESETS.iter().find(|p| p.id == preset_id) else {
-                return err_running(format!("unknown preset: {preset_id}"));
+        let (dl_id, url, expected_family, preset_filename) =
+            if !preset_id.is_empty() && !preset_id.eq_ignore_ascii_case("custom") {
+                let Some(pr) = GEOIP_PRESETS.iter().find(|p| p.id == preset_id) else {
+                    return err_running(format!("unknown preset: {preset_id}"));
+                };
+                (
+                    pr.id.to_string(),
+                    pr.url.to_string(),
+                    Some(pr.family),
+                    pr.filename.to_string(),
+                )
+            } else if !custom_url.is_empty() {
+                let safe = match validate_external_url(&custom_url) {
+                    Ok(u) => u,
+                    Err(e) => return err_running(e),
+                };
+                ("custom".to_string(), safe, None, String::new())
+            } else {
+                return err_running("preset_id or custom_url required");
             };
-            (
-                pr.id.to_string(),
-                pr.url.to_string(),
-                Some(pr.family),
-                pr.filename.to_string(),
-            )
-        } else if !custom_url.is_empty() {
-            let safe = match validate_external_url(&custom_url) {
-                Ok(u) => u,
-                Err(e) => return err_running(e),
-            };
-            ("custom".to_string(), safe, None, String::new())
-        } else {
-            return err_running("preset_id or custom_url required");
-        };
 
         // Always enforce SSRF guard even on preset URLs.
         let safe_url = match validate_external_url(&url) {
@@ -4561,7 +4608,7 @@ mod tests {
         let td = TestDir::new("wgsvc-tmp");
         let disp = make_dispatcher(sd.path(), td.path(), false).await;
 
-        for bad in ["", "enable", "disable", "status", "start;id", "../bin/sh"] {
+        for bad in ["", "status", "start;id", "../bin/sh"] {
             let r = disp.rpc_wgservice(&json!({"action": bad})).await;
             assert_eq!(r["success"], false, "must reject wgservice action '{bad}'");
             assert!(
@@ -4572,6 +4619,27 @@ mod tests {
                 "unexpected error for '{bad}': {r}"
             );
         }
+
+        for allowed in ["enable", "disable"] {
+            let r = disp.rpc_wgservice(&json!({"action": allowed})).await;
+            assert!(
+                !r["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("unknown service action"),
+                "wgservice allowlist must accept '{allowed}': {r}"
+            );
+        }
+
+        // Verify zero-fork rc.d start-link scanner directly
+        let rc_dir = td.path().join("rc.d");
+        fs::create_dir_all(&rc_dir).unwrap();
+        assert!(!rc_d_has_start_link(&rc_dir, "wg-home"));
+        fs::write(rc_dir.join("K10wg-home"), "").unwrap();
+        assert!(!rc_d_has_start_link(&rc_dir, "wg-home"));
+        fs::write(rc_dir.join("S99wg-home"), "").unwrap();
+        assert!(rc_d_has_start_link(&rc_dir, "wg-home"));
+        assert!(!rc_d_has_start_link(&rc_dir, "wg-go"));
     }
 
     #[tokio::test]
@@ -4667,6 +4735,19 @@ mod tests {
             .rpc_geoipdownload(&json!({"id": "unknown_preset"}))
             .await;
         assert_eq!(bad_preset["success"], false);
+
+        // id="custom" must fall through to custom URL SSRF validation (not "unknown preset: custom")
+        let custom_ssrf = disp
+            .rpc_geoipdownload(&json!({"id": "custom", "url": "http://127.0.0.1/ip.xdb"}))
+            .await;
+        assert_eq!(custom_ssrf["success"], false);
+        assert!(
+            !custom_ssrf["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unknown preset"),
+            "id='custom' must reach SSRF validation, got: {custom_ssrf}"
+        );
     }
 
     #[tokio::test]

@@ -34,8 +34,9 @@ use crate::state::{
     clean_geo_ip, de_bool_or_false, de_dev_4way_map, de_map_or_empty, de_opt_bool,
     de_opt_u64_lenient, de_string_or_default, de_u64_lenient, de_u64_map_or_empty,
     de_vec_or_empty, detect_wan_dev, format_local_day, is_private_or_special_ip,
-    mask_notify_url, normalize_mac, now_unix_secs, parse_day_ts, read_json_typed, read_meminfo,
-    read_storage_policy_for_mem, read_string_bounded, read_uci_option, MaybeObj,
+    is_private_or_special_ipv4, mask_notify_url, normalize_mac, now_unix_secs, parse_day_ts,
+    read_json_typed, read_meminfo, read_storage_policy_for_mem, read_string_bounded,
+    read_uci_option, MaybeObj,
 };
 
 /// ubus hard message ceiling (1 MiB) and safe payload budgets.
@@ -1398,6 +1399,29 @@ pub(crate) fn parse_stun_binding_response(packet: &[u8], txid: &[u8; 12]) -> Opt
     fallback
 }
 
+/// Pick the first public IPv4 target from resolved STUN addresses, rejecting
+/// loopback, RFC1918, link-local, CGNAT, multicast, and reserved ranges
+/// (runtime DNS-rebinding / SSRF guard).
+fn select_public_stun_v4<I>(addrs: I) -> Result<SocketAddr, &'static str>
+where
+    I: IntoIterator<Item = SocketAddr>,
+{
+    let mut saw_v4 = false;
+    for a in addrs {
+        if let IpAddr::V4(v4) = a.ip() {
+            saw_v4 = true;
+            if !is_private_or_special_ipv4(&v4) {
+                return Ok(a);
+            }
+        }
+    }
+    if saw_v4 {
+        Err("forbidden target ip")
+    } else {
+        Err("no ipv4 addr")
+    }
+}
+
 fn build_stun_binding_request(txid: &[u8; 12]) -> [u8; 20] {
     let mut pkt = [0u8; 20];
     pkt[0] = 0x00;
@@ -1862,9 +1886,25 @@ impl ZoraDispatcher {
             td.join("zora-dnshits-cursor.json"),
             td.join("zora-dnshits-cache.json"),
         ];
-        let dns_log_flash = vec![sd.join("dns-log.jsonl")];
+        let dns_log_flash_path = {
+            let gz = sd.join("dns-log.jsonl.gz");
+            if gz.exists() {
+                gz
+            } else {
+                sd.join("dns-log.jsonl")
+            }
+        };
+        let dns_log_flash = vec![dns_log_flash_path];
         let dns_log_tmpfs = vec![td.join("zora-dns-log.jsonl")];
-        let flow_log_flash = vec![sd.join("flow-log.jsonl")];
+        let flow_log_flash_path = {
+            let gz = sd.join("flow-log.jsonl.gz");
+            if gz.exists() {
+                gz
+            } else {
+                sd.join("flow-log.jsonl")
+            }
+        };
+        let flow_log_flash = vec![flow_log_flash_path];
         let flow_log_tmpfs = vec![td.join("zora-flow-log.jsonl")];
         let wan_pulse_flash = vec![sd.join("wan_pulse.json"), sd.join("wan_pulse_mins.json")];
         let wan_pulse_tmpfs = vec![
@@ -2265,36 +2305,38 @@ impl ZoraDispatcher {
             }
         }
 
-        // 1. /etc/zora/login.log (last 120 lines)
-        for line in tail_lines_bounded(&self.state_path("login.log"), 120, 256 * 1024) {
-            let mut parts = line.splitn(6, '|');
-            let (Some(ts_s), Some(kind), Some(result), Some(ip), Some(user), Some(detail)) = (
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-            ) else {
-                continue;
-            };
-            let Ok(ts) = ts_s.parse::<u64>() else {
-                continue;
-            };
-            let k = clean_evlog_str(kind, 32);
-            let r = clean_evlog_str(result, 32);
-            let ev = format!(
-                "{}_{}",
-                if k.is_empty() { "auth" } else { &k },
-                if r.is_empty() { "event" } else { &r }
-            );
-            let lv = if r == "failure" { "warn" } else { "info" };
-            let msg = format_auth_msg(ip, user, detail);
-            let meta = sanitize_evlog_meta(
-                Some(json!({ "ip": ip, "user": user, "kind": k, "result": r })),
-                0,
-            );
-            add_entry(ts, lv, "auth", &ev, &msg, meta);
+        // 1. Hot /tmp/zora-login.log + checkpointed /etc/zora/login.log (last 120 lines each, deduped)
+        for login_path in [self.tmp_path("zora-login.log"), self.state_path("login.log")] {
+            for line in tail_lines_bounded(&login_path, 120, 256 * 1024) {
+                let mut parts = line.splitn(6, '|');
+                let (Some(ts_s), Some(kind), Some(result), Some(ip), Some(user), Some(detail)) = (
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                ) else {
+                    continue;
+                };
+                let Ok(ts) = ts_s.parse::<u64>() else {
+                    continue;
+                };
+                let k = clean_evlog_str(kind, 32);
+                let r = clean_evlog_str(result, 32);
+                let ev = format!(
+                    "{}_{}",
+                    if k.is_empty() { "auth" } else { &k },
+                    if r.is_empty() { "event" } else { &r }
+                );
+                let lv = if r == "failure" { "warn" } else { "info" };
+                let msg = format_auth_msg(ip, user, detail);
+                let meta = sanitize_evlog_meta(
+                    Some(json!({ "ip": ip, "user": user, "kind": k, "result": r })),
+                    0,
+                );
+                add_entry(ts, lv, "auth", &ev, &msg, meta);
+            }
         }
 
         // 2. /etc/zora/block-audit.log (last 80 lines)
@@ -3256,8 +3298,15 @@ impl ZoraDispatcher {
                 }
                 new_devices = seen_new.len() as u64;
 
-                if let Some(login) = read_string_bounded(&self.state_path("login.log"), 512 * 1024)
-                {
+                let login_path = {
+                    let tmp_login = self.tmp_path("zora-login.log");
+                    if tmp_login.exists() {
+                        tmp_login
+                    } else {
+                        self.state_path("login.log")
+                    }
+                };
+                if let Some(login) = read_string_bounded(&login_path, 512 * 1024) {
                     for line in login.lines() {
                         let mut it = line.split('|');
                         if let (Some(ts_s), Some(_), Some(res)) = (it.next(), it.next(), it.next())
@@ -4003,7 +4052,13 @@ impl ZoraDispatcher {
             )
             .await;
             let addr_v4: Option<SocketAddr> = match resolve_res {
-                Ok(Ok(addrs)) => addrs.into_iter().find(|a| matches!(a.ip(), IpAddr::V4(_))),
+                Ok(Ok(addrs)) => match select_public_stun_v4(addrs) {
+                    Ok(a) => Some(a),
+                    Err(msg) => {
+                        records[idx].error = msg.to_string();
+                        None
+                    }
+                },
                 Ok(Err(e)) => {
                     records[idx].error = utf8_trunc(&e.to_string(), 60).to_string();
                     None
@@ -5319,5 +5374,77 @@ mod tests {
         assert_eq!(rep["preview"], true);
         assert_eq!(rep["sent"], 0);
         assert_eq!(rep["meta"]["total"], 0);
+    }
+
+    #[test]
+    fn test_select_public_stun_v4_ssrf_guard() {
+        let parse = |s: &str| s.parse::<SocketAddr>().unwrap();
+        for forbidden in [
+            "127.0.0.1:3478",
+            "10.0.0.1:3478",
+            "172.16.5.1:3478",
+            "192.168.1.1:3478",
+            "169.254.169.254:3478",
+            "100.64.0.1:3478",
+            "224.0.0.1:3478",
+            "0.0.0.0:3478",
+        ] {
+            assert_eq!(
+                select_public_stun_v4([parse(forbidden)]),
+                Err("forbidden target ip"),
+                "must reject private/special resolved IP {forbidden}"
+            );
+        }
+
+        // IPv6-only or empty resolution reports "no ipv4 addr"
+        assert_eq!(
+            select_public_stun_v4([parse("[2001:db8::1]:3478")]),
+            Err("no ipv4 addr")
+        );
+        assert_eq!(select_public_stun_v4(std::iter::empty()), Err("no ipv4 addr"));
+
+        // Mixed private + public returns the public IPv4 target
+        let pub_addr = parse("1.1.1.1:3478");
+        assert_eq!(
+            select_public_stun_v4([parse("127.0.0.1:3478"), parse("[::1]:3478"), pub_addr]),
+            Ok(pub_addr)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rpc_storagestatus_prefers_jsonl_gz_and_tmpfs_login_log() {
+        let td = TestDir::new("storage_gz");
+        let state_dir = td.path().join("state");
+        let tmp_dir = td.path().join("tmp");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Both .jsonl.gz and legacy .jsonl exist -> storagestatus must account .jsonl.gz
+        fs::write(state_dir.join("dns-log.jsonl.gz"), vec![0x1fu8; 42]).unwrap();
+        fs::write(state_dir.join("dns-log.jsonl"), vec![b'a'; 500]).unwrap();
+        fs::write(state_dir.join("flow-log.jsonl.gz"), vec![0x1fu8; 77]).unwrap();
+        fs::write(state_dir.join("flow-log.jsonl"), vec![b'b'; 800]).unwrap();
+
+        // Hot tmpfs zora-login.log merged into evloglist
+        fs::write(
+            tmp_dir.join("zora-login.log"),
+            "1700000500|ssh|failure|9.9.9.9|root|tmpfs auth\n",
+        )
+        .unwrap();
+
+        let d = build_dispatcher(&state_dir, &tmp_dir).await;
+        let res = d.rpc_storagestatus();
+        let items = res["items"].as_array().unwrap();
+        let dns_item = items.iter().find(|i| i["id"] == "dns_log").unwrap();
+        let flow_item = items.iter().find(|i| i["id"] == "flow_log").unwrap();
+        assert_eq!(dns_item["flash_bytes"], 42);
+        assert_eq!(flow_item["flash_bytes"], 77);
+        assert_eq!(res["flash_total_bytes"], 42 + 77);
+
+        let ev = d.rpc_evloglist(&json!({"source": "auth"}));
+        let ev_items = ev["entries"].as_array().unwrap();
+        assert!(ev_items
+            .iter()
+            .any(|e| e["msg"].as_str().unwrap_or("").contains("tmpfs auth")));
     }
 }
