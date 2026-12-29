@@ -3045,8 +3045,6 @@ html[data-zora-mode="dark"] .zora-pm-drill-item, html[data-darkmode="true"] .zor
 .zora-ut-stat-sep { color: var(--ink-muted); opacity: 0.55; }
 .zora-ut-steady { color: var(--ink-muted); white-space: nowrap; }
 .zora-ut-match { color: var(--accent); font-weight: 600; white-space: nowrap; }
-.zora-ut-controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-.zora-ut-controls .micro-pill.zora-range-trigger { height: var(--ctrl-h-xs); min-height: var(--ctrl-h-xs); font-size: var(--fs-xs); padding: 0 8px 0 9px; flex-shrink: 0; }
 .zora-ut-search-wrap { position: relative; width: 116px; flex-shrink: 0; display: flex; align-items: center; }
 .zora-ut-search-ico { position: absolute; left: 8px; color: var(--ink-muted); pointer-events: none; }
 .zora-ut-search { width: 100%; height: var(--ctrl-h-xs); padding: 0 7px 0 24px; border-radius: 7px; border: 1px solid var(--hairline); background: var(--surface-recessed); box-shadow: var(--well-shadow); color: var(--ink-primary); font-size: var(--fs-xs); outline: none; transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out); }
@@ -3140,8 +3138,7 @@ html[data-zora-mode="dark"] .zora-ut-empty, html[data-darkmode="true"] .zora-ut-
 	#zora-device-timeline-body { overflow-y: visible; }
 	.zora-ut-scroll { max-height: 400px; }
 	.zora-ut-bar { flex-wrap: wrap; }
-	.zora-ut-controls { width: 100%; }
-	.zora-ut-search-wrap { flex: 1; min-width: 0; width: auto; }
+	.zora-ut-search-wrap { width: 100%; }
 	.zora-ut-time { width: 58px; }
 	.zora-ut-ip, .zora-ut-mini-ts { display: none; }
 	.zora-ut-dur { font-size: var(--fs-xs); }
@@ -3916,7 +3913,9 @@ html[data-zora-mode="dark"] .zora-nt-channel, html[data-darkmode="true"] .zora-n
 }
 .zora-cal-preset.is-active { background-color: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .zora-cal-main { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.bento-widget-device_timeline .card-head-right .micro-pill.zora-range-trigger { padding: 0 8px 0 9px; }
 .zora-cal-nav { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.zora-cal-nav .zora-icon-pill { display: inline-flex; align-items: center; justify-content: center; padding: 0; line-height: 0; }
 .zora-cal-month { font-size: var(--fs-base); font-weight: 600; color: var(--ink-primary); }
 .zora-cal-wds { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; text-align: center; font-size: var(--fs-micro); font-weight: 600; color: var(--ink-muted); }
 .zora-cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); row-gap: 3px; }

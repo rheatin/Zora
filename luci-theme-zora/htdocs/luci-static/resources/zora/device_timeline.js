@@ -173,7 +173,7 @@ function spineHtml(dotCls) {
 return baseclass.extend({
 	create: function(ov) {
 		var inst = Object.create(this);
-		inst.ov = ov || null; inst.data = null; inst.mode = 'exact'; inst.kindFilter = 'all'; inst.timeFilter = 'all'; inst.customStartKey = ''; inst.customEndKey = ''; inst.searchQuery = '';
+		inst.ov = ov || null; inst.data = null; inst.mode = 'exact'; inst.kindFilter = 'all'; inst.timeFilter = 'today'; inst.customStartKey = ''; inst.customEndKey = ''; inst.searchQuery = '';
 		inst._cfg = { w: 6, h: 2 }; inst._renderedKey = ''; inst._renderedLang = null;
 		inst._lastRenderSig = ''; inst._lastBadgeSig = ''; inst._eventRefs = []; inst._shellMounted = false;
 		return inst;
@@ -183,6 +183,20 @@ return baseclass.extend({
 		var self = this, en = zi18n.isEn();
 		if (cfg) this._cfg = cfg;
 		meta = meta || {};
+		var rangeBtn = E('button', {
+			'type': 'button', 'id': 'zora-dt-range-btn', 'class': 'micro-pill zora-range-trigger',
+			'data-range-trigger': '1', 'aria-haspopup': 'dialog',
+			'title': en ? 'Filter by time range' : '按时间范围筛选',
+			'click': function(ev) { self._toggleRangePop(ev.currentTarget); }
+		}, [
+			E('span', { 'class': 'zora-range-trigger-lbl', 'id': 'zora-dt-range-lbl' }, timeFilterLabel(this.timeFilter, en, this.customStartKey, this.customEndKey)),
+			(function() {
+				var sp = E('span', { 'class': 'zora-range-trigger-chev', 'aria-hidden': 'true' });
+				sp.innerHTML = CHEV_SVG;
+				return sp;
+			})()
+		]);
+
 		var kindBtn = E('button', {
 			'type': 'button', 'id': 'zora-dt-kind-btn', 'class': 'micro-pill',
 			'title': en ? 'Filter events: All / Joined / Left' : '筛选事件类型：全部 / 上线 / 离线',
@@ -190,7 +204,7 @@ return baseclass.extend({
 		}, [E('span', { 'class': 'pill-mini-dot', 'aria-hidden': 'true' }), E('span', { 'id': 'zora-dt-kind-lbl' }, kindLabel(this.kindFilter, en))]);
 
 		var modeSeg = E('div', { 'class': 'seg-control zora-mini-seg', 'id': 'zora-dt-modes' },
-			['exact', '5m', '1h'].map(function(k) {
+			['exact', '1h'].map(function(k) {
 				return E('button', {
 					'type': 'button', 'class': 'seg-btn' + (self.mode === k ? ' is-active' : ''), 'data-dt-mode': k,
 					'click': function() { if (self.mode !== k) { self.mode = k; self._syncHeader(); self.render(); } }
@@ -203,7 +217,7 @@ return baseclass.extend({
 					E('h2', { 'class': 'card-title' }, meta.title || zi18n.t('card.device_timeline.title')),
 					E('span', { 'class': 'zora-card-status tabular', 'id': 'zora-dt-online-badge', 'style': 'color:var(--ok);' }, en ? '0 Online' : '0 在线')
 				]),
-				E('div', { 'class': 'card-head-right' }, [kindBtn, modeSeg])
+				E('div', { 'class': 'card-head-right' }, [rangeBtn, kindBtn, modeSeg])
 			]),
 			E('div', { 'class': 'bento-body', 'id': 'zora-device-timeline-body' })
 		]);
@@ -438,16 +452,11 @@ return baseclass.extend({
 		if (this._shellMounted && this._renderedLang === lang && box.querySelector('#zora-dt-scroll')) return;
 		this._renderedLang = lang;
 		var ph = en ? 'Filter client...' : '筛选终端...';
-		var rangeTip = en ? 'Filter by time range' : '按时间范围筛选';
 		box.innerHTML =
 			'<div class="zora-ut-wrap" id="zora-dt-wrap"><div class="zora-ut-bar"><div class="zora-ut-stats tabular" id="zora-dt-stats"></div>' +
-			'<div class="zora-ut-controls">' +
-			'<button type="button" id="zora-dt-range-btn" class="micro-pill zora-range-trigger" title="' + esc(rangeTip) + '" aria-haspopup="menu">' +
-			'<span class="zora-range-trigger-lbl" id="zora-dt-range-lbl">' + esc(timeFilterLabel(this.timeFilter, en, this.customStartKey, this.customEndKey)) + '</span>' +
-			'<span class="zora-range-trigger-chev" aria-hidden="true">' + CHEV_SVG + '</span></button>' +
 			'<div class="zora-ut-search-wrap"><svg class="zora-ut-search-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
 			'<input type="search" id="zora-dt-search" class="zora-ut-search" placeholder="' + esc(ph) + '" autocomplete="off" spellcheck="false" aria-label="' + esc(ph) + '">' +
-			'</div></div></div><div class="zora-ut-scroll" id="zora-dt-scroll"></div></div>';
+			'</div></div><div class="zora-ut-scroll" id="zora-dt-scroll"></div></div>';
 		var searchEl = box.querySelector('#zora-dt-search');
 		if (searchEl) {
 			searchEl.value = this.searchQuery || '';
@@ -462,8 +471,10 @@ return baseclass.extend({
 			box.addEventListener('click', function(e) {
 				var t = e.target;
 				if (!t || !t.closest) return;
-				var rbtn = t.closest('#zora-dt-range-btn');
-				if (rbtn) { self._toggleRangePop(rbtn); return; }
+				if (t.closest('[data-ut-show-all]')) {
+					self.timeFilter = 'all'; self.customStartKey = ''; self.customEndKey = '';
+					self._closeRangePop(); self._syncHeader(); self.render(); return;
+				}
 				if (t.closest('[data-ut-reset]')) {
 					self.kindFilter = 'all'; self.timeFilter = 'all'; self.customStartKey = ''; self.customEndKey = ''; self.searchQuery = '';
 					var inp = box.querySelector('#zora-dt-search'); if (inp) inp.value = '';
@@ -587,9 +598,12 @@ return baseclass.extend({
 		var renderKey = this.mode + '|' + this.kindFilter + '|' + this.timeFilter + '|' + this.customStartKey + '|' + this.customEndKey + '|' + this.searchQuery;
 		var prevScrollTop = (this._renderedKey === renderKey) ? scrollEl.scrollTop : 0;
 		this._syncHeader(snap);
-		var rangeLbl = box.querySelector('#zora-dt-range-lbl'), rangeBtn = box.querySelector('#zora-dt-range-btn');
+		var rangeLbl = byId(this.ov, 'zora-dt-range-lbl'), rangeBtn = byId(this.ov, 'zora-dt-range-btn');
 		if (rangeLbl) rangeLbl.textContent = timeFilterLabel(this.timeFilter, en, this.customStartKey, this.customEndKey);
-		if (rangeBtn) rangeBtn.classList.toggle('is-active', this.timeFilter !== 'all');
+		if (rangeBtn) {
+			rangeBtn.classList.toggle('is-active', this.timeFilter === 'custom');
+			rangeBtn.title = en ? 'Filter by time range' : '按时间范围筛选';
+		}
 
 		wrapEl.className = 'zora-ut-wrap is-h' + h + (w <= 4 ? ' is-w4' : (w >= 12 ? ' is-w12' : ''));
 		wrapEl.setAttribute('data-h', String(h)); wrapEl.setAttribute('data-w', String(w));
@@ -620,9 +634,18 @@ return baseclass.extend({
 				'<div class="zora-ut-empty-title">' + (en ? 'No Transitions in Past 24h' : '过去 24 小时无上下线变更') + '</div>' +
 				'<div class="zora-ut-empty-sub">' + (en ? (snap.summary.online + ' clients currently online with no state changes') : ('当前 ' + snap.summary.online + ' 台设备保持在线')) + '</div></div>';
 		} else if (filtered.length === 0) {
-			scrollEl.innerHTML = dom.emptyState(en ? 'No Matching Events' : '无匹配记录',
-				en ? 'No client state changes match the active filter' : '当前筛选条件下未命中任何记录',
-				'<button type="button" class="micro-pill" data-ut-reset="1">' + (en ? 'Reset Filter' : '重置筛选') + '</button>', 'zora-ut-empty is-filter');
+			if (this.timeFilter === 'today' && this.kindFilter === 'all' && !this.searchQuery && snap.events.length > 0) {
+				scrollEl.innerHTML = dom.emptyState(
+					en ? 'No Transitions Today Yet' : '今天暂无上下线变更',
+					en ? (snap.summary.online + ' clients online · ' + snap.events.length + ' retained earlier events') : ('当前 ' + snap.summary.online + ' 台在线 · 留存 ' + snap.events.length + ' 条历史记录'),
+					'<button type="button" class="micro-pill" data-ut-show-all="1">' + (en ? ('View All (' + snap.events.length + ')') : ('查看全部留存 (' + snap.events.length + ')')) + '</button>',
+					'zora-ut-empty is-filter'
+				);
+			} else {
+				scrollEl.innerHTML = dom.emptyState(en ? 'No Matching Events' : '无匹配记录',
+					en ? 'No client state changes match the active filter' : '当前筛选条件下未命中任何记录',
+					'<button type="button" class="micro-pill" data-ut-reset="1">' + (en ? 'Reset Filter' : '重置筛选') + '</button>', 'zora-ut-empty is-filter');
+			}
 		} else if (this.mode === 'exact') {
 			scrollEl.innerHTML = this._renderExactSections(filtered, snap);
 		} else {
