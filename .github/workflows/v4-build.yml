@@ -103,10 +103,10 @@ jobs:
             target: aarch64-unknown-linux-musl
             bpf_arch: arm64
             apt_pkgs: xz-utils
-            strip_cmd: aarch64-linux-musl-strip
-            cc_cmd: aarch64-linux-musl-gcc
-            ar_cmd: aarch64-linux-musl-ar
-            linker: aarch64-linux-musl-gcc
+            strip_cmd: aarch64-linux-strip
+            cc_cmd: aarch64-linux-gcc
+            ar_cmd: aarch64-linux-ar
+            linker: aarch64-linux-gcc
 
     steps:
       - name: Checkout
@@ -127,22 +127,23 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /opt/aarch64-musl
-          key: bootlin-aarch64-musl-stable-2025.08-1
+          key: bootlin-aarch64-musl-stable-2025.08-1-v2
 
       - name: Install Bootlin aarch64-musl toolchain
         if: matrix.arch == 'aarch64'
         run: |
           set -euo pipefail
-          if [ ! -x /opt/aarch64-musl/bin/aarch64-linux-musl-gcc ]; then
+          if [ ! -x /opt/aarch64-musl/bin/aarch64-linux-gcc ]; then
             TARBALL=/tmp/aarch64-musl.tar.xz
             curl -fsSL "https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/aarch64--musl--stable-2025.08-1.tar.xz" -o "$TARBALL"
             echo "defba831ffa1175236f137069333e21ed46d4d19feb5080a90cf248b6fc2cb08  $TARBALL" | sha256sum -c -
             tar -xJf "$TARBALL" --strip-components=1 -C /opt/aarch64-musl
             rm -f "$TARBALL"
-            ln -sf aarch64-linux-gcc /opt/aarch64-musl/bin/aarch64-linux-musl-gcc
-            ln -sf aarch64-linux-ar /opt/aarch64-musl/bin/aarch64-linux-musl-ar
-            ln -sf aarch64-linux-strip /opt/aarch64-musl/bin/aarch64-linux-musl-strip
+            if [ -x /opt/aarch64-musl/relocate-sdk.sh ]; then
+              sudo /opt/aarch64-musl/relocate-sdk.sh
+            fi
           fi
+          /opt/aarch64-musl/bin/aarch64-linux-gcc --version
           echo "/opt/aarch64-musl/bin" >> "$GITHUB_PATH"
 
       - name: Setup Rust target (${{ matrix.target }})
