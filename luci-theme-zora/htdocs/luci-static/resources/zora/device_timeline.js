@@ -13,6 +13,42 @@ var BUCKET_SECS = { '5m': 300, '1h': 3600 };
 var MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 var KIND_CYCLE = ['all', 'online', 'offline'];
 var MODE_LABELS = { exact: ['逐秒', 'Exact'], '5m': ['5分', '5m'], '1h': ['1时', '1h'] };
+var CHEV_SVG = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+
+function startOfDayTs(ts) {
+	var d = new Date((Number(ts) || 0) * 1000);
+	d.setHours(0, 0, 0, 0);
+	return Math.floor(d.getTime() / 1000);
+}
+
+function fmtShortMD(dk, en) {
+	var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dk || ''));
+	if (!m) return dk;
+	var mo = Number(m[2]), dy = Number(m[3]);
+	return en ? (MONTH_SHORT[mo - 1] + ' ' + dy) : (mo + '月' + dy + '日');
+}
+
+function timeFilterLabel(tf, en) {
+	if (!tf || tf === 'all') return en ? 'All Time' : '全部时间';
+	if (tf === 'today') return en ? 'Today' : '今天';
+	if (tf === 'yesterday') return en ? 'Yesterday' : '昨天';
+	if (tf === '24h') return en ? 'Last 24h' : '近 24 小时';
+	if (tf === '3d') return en ? 'Last 3d' : '近 3 天';
+	if (tf.indexOf('day:') === 0) return fmtShortMD(tf.slice(4), en);
+	return en ? 'All Time' : '全部时间';
+}
+
+function matchTimeFilter(evTs, tf, nowTs) {
+	if (!tf || tf === 'all') return true;
+	var ts = Number(evTs) || 0;
+	if (!ts) return false;
+	if (tf === '24h') return ts >= nowTs - 86400;
+	if (tf === '3d') return ts >= nowTs - 3 * 86400;
+	if (tf === 'today') return dateKey(ts) === dateKey(nowTs);
+	if (tf === 'yesterday') return dateKey(ts) === dateKey(startOfDayTs(nowTs) - 1);
+	if (tf.indexOf('day:') === 0) return dateKey(ts) === tf.slice(4);
+	return true;
+}
 
 function kindLabel(k, en) { return k === 'online' ? (en ? 'Joined' : '上线') : (k === 'offline' ? (en ? 'Left' : '离线') : (en ? 'All' : '全部')); }
 function modeLabel(m, en) { return MODE_LABELS[m] ? MODE_LABELS[m][en ? 1 : 0] : m; }
@@ -97,9 +133,10 @@ function spineHtml(dotCls) {
 return baseclass.extend({
 	create: function(ov) {
 		var inst = Object.create(this);
-		inst.ov = ov || null; inst.data = null; inst.mode = 'exact'; inst.kindFilter = 'all'; inst.searchQuery = '';
+		inst.ov = ov || null; inst.data = null; inst.mode = 'exact'; inst.kindFilter = 'all'; inst.timeFilter = 'all'; inst.searchQuery = '';
 		inst._cfg = { w: 6, h: 2 }; inst._renderedKey = ''; inst._renderedLang = null;
 		inst._lastRenderSig = ''; inst._lastBadgeSig = ''; inst._eventRefs = []; inst._shellMounted = false;
+		inst._rangePopEl = null; inst._rangePopOpen = false;
 		return inst;
 	},
 
@@ -246,16 +283,104 @@ return baseclass.extend({
 		});
 	},
 
+	_closeRangePop: function() {
+		this._rangePopOpen = false;
+		if (this._rangePopEl) this._rangePopEl.classList.remove('is-open');
+	},
+
+	_toggleRangePop: function(btn) {
+		if (!btn) return;
+		if (this._rangePopOpen) { this._closeRangePop(); return; }
+		var self = this, en = zi18n.isEn();
+		var snap = this._lastSnap || this._computeSnapshot();
+		var nowTs = snap.ts, events = snap.events || [];
+		var todayKey = dateKey(nowTs), yestKey = dateKey(startOfDayTs(nowTs) - 1);
+		var counts = { all: events.length, today: 0, yesterday: 0, '24h': 0, '3d': 0 };
+		var dayCounts = {};
+		for (var i = 0; i < events.length; i++) {
+			var ts = Number(events[i].ts) || 0, dk = dateKey(ts);
+			if (dk === todayKey) counts.today++;
+			else if (dk === yestKey) counts.yesterday++;
+			else if (dk) dayCounts[dk] = (dayCounts[dk] || 0) + 1;
+			if (ts >= nowTs - 86400) counts['24h']++;
+			if (ts >= nowTs - 3 * 86400) counts['3d']++;
+		}
+		var olderDays = Object.keys(dayCounts).sort().reverse();
+		if (!this._rangePopEl) {
+			var pop = document.createElement('div');
+			pop.id = 'zora-dt-range-pop';
+			pop.className = 'zora-ut-range-pop glass-overlay-panel';
+			pop.setAttribute('role', 'menu');
+			document.body.appendChild(pop);
+			pop.addEventListener('click', function(e) {
+				var it = e.target && e.target.closest && e.target.closest('[data-dt-range]');
+				if (!it) return;
+				var val = it.getAttribute('data-dt-range') || 'all';
+				self._closeRangePop();
+				if (self.timeFilter !== val) { self.timeFilter = val; self.render(); }
+			});
+			this._rangePopEl = pop;
+			if (!this._rangeDocBound) {
+				this._rangeDocBound = true;
+				document.addEventListener('click', function(e) {
+					if (!self._rangePopOpen) return;
+					var t = e.target;
+					if (t && t.closest && (t.closest('#zora-dt-range-pop') || t.closest('#zora-dt-range-btn'))) return;
+					self._closeRangePop();
+				});
+				document.addEventListener('keydown', function(e) {
+					if (e.key === 'Escape' && self._rangePopOpen) self._closeRangePop();
+				});
+			}
+		}
+		var itemHtml = function(val, lbl, cnt) {
+			var active = (self.timeFilter === val);
+			return '<button type="button" role="menuitemradio" aria-checked="' + (active ? 'true' : 'false') +
+				'" class="zora-ut-range-item' + (active ? ' is-active' : '') + (cnt === 0 && val !== 'all' ? ' is-empty' : '') +
+				'" data-dt-range="' + esc(val) + '"><span>' + esc(lbl) + '</span><span class="zora-ut-range-cnt tabular">' + cnt + '</span></button>';
+		};
+		var html = [
+			itemHtml('all', en ? 'All Time' : '全部时间', counts.all),
+			itemHtml('today', en ? 'Today' : '今天', counts.today),
+			itemHtml('yesterday', en ? 'Yesterday' : '昨天', counts.yesterday),
+			itemHtml('24h', en ? 'Last 24h' : '近 24 小时', counts['24h']),
+			itemHtml('3d', en ? 'Last 3d' : '近 3 天', counts['3d'])
+		];
+		if (olderDays.length > 0) {
+			html.push('<div class="zora-ut-range-sep" role="separator"></div>');
+			for (var d = 0; d < olderDays.length; d++) {
+				var dk2 = olderDays[d];
+				html.push(itemHtml('day:' + dk2, fmtShortMD(dk2, en), dayCounts[dk2]));
+			}
+		}
+		this._rangePopEl.innerHTML = html.join('');
+		var r = btn.getBoundingClientRect(), pw = 176, margin = 8;
+		var left = Math.min(Math.max(margin, r.right - pw), Math.max(margin, window.innerWidth - pw - margin));
+		this._rangePopEl.style.left = Math.round(left) + 'px';
+		this._rangePopEl.style.top = '0px';
+		var ph = Math.min(this._rangePopEl.scrollHeight || 220, 320, Math.floor(window.innerHeight * 0.6));
+		var below = window.innerHeight - r.bottom - margin;
+		var top = (below >= ph + 6 || r.top < ph + margin) ? Math.min(r.bottom + 6, Math.max(margin, window.innerHeight - ph - margin)) : Math.max(margin, r.top - ph - 6);
+		this._rangePopEl.style.top = Math.round(top) + 'px';
+		this._rangePopEl.classList.add('is-open');
+		this._rangePopOpen = true;
+	},
+
 	_ensureScaffold: function(box) {
 		var lang = zi18n.getLang(), en = (lang === 'en'), self = this;
 		if (this._shellMounted && this._renderedLang === lang && box.querySelector('#zora-dt-scroll')) return;
 		this._renderedLang = lang;
 		var ph = en ? 'Filter client...' : '筛选终端...';
+		var rangeTip = en ? 'Filter by time range' : '按时间范围筛选';
 		box.innerHTML =
 			'<div class="zora-ut-wrap" id="zora-dt-wrap"><div class="zora-ut-bar"><div class="zora-ut-stats tabular" id="zora-dt-stats"></div>' +
+			'<div class="zora-ut-controls">' +
+			'<button type="button" id="zora-dt-range-btn" class="micro-pill zora-range-trigger" title="' + esc(rangeTip) + '" aria-haspopup="menu">' +
+			'<span class="zora-range-trigger-lbl" id="zora-dt-range-lbl">' + esc(timeFilterLabel(this.timeFilter, en)) + '</span>' +
+			'<span class="zora-range-trigger-chev" aria-hidden="true">' + CHEV_SVG + '</span></button>' +
 			'<div class="zora-ut-search-wrap"><svg class="zora-ut-search-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
 			'<input type="search" id="zora-dt-search" class="zora-ut-search" placeholder="' + esc(ph) + '" autocomplete="off" spellcheck="false" aria-label="' + esc(ph) + '">' +
-			'</div></div><div class="zora-ut-scroll" id="zora-dt-scroll"></div></div>';
+			'</div></div></div><div class="zora-ut-scroll" id="zora-dt-scroll"></div></div>';
 		var searchEl = box.querySelector('#zora-dt-search');
 		if (searchEl) {
 			searchEl.value = this.searchQuery || '';
@@ -270,10 +395,12 @@ return baseclass.extend({
 			box.addEventListener('click', function(e) {
 				var t = e.target;
 				if (!t || !t.closest) return;
+				var rbtn = t.closest('#zora-dt-range-btn');
+				if (rbtn) { self._toggleRangePop(rbtn); return; }
 				if (t.closest('[data-ut-reset]')) {
-					self.kindFilter = 'all'; self.searchQuery = '';
+					self.kindFilter = 'all'; self.timeFilter = 'all'; self.searchQuery = '';
 					var inp = box.querySelector('#zora-dt-search'); if (inp) inp.value = '';
-					self._syncHeader(); self.render(); return;
+					self._closeRangePop(); self._syncHeader(); self.render(); return;
 				}
 				var row = t.closest('[data-ut-ev-idx]'); if (row) openRow(row);
 			});
@@ -286,10 +413,11 @@ return baseclass.extend({
 		this._shellMounted = true;
 	},
 
-	_filterEvents: function(events) {
-		var kind = this.kindFilter, q = (this.searchQuery || '').toLowerCase();
-		if (kind === 'all' && !q) return events;
+	_filterEvents: function(events, nowTs) {
+		var kind = this.kindFilter, tf = this.timeFilter, q = (this.searchQuery || '').toLowerCase();
+		if (kind === 'all' && (!tf || tf === 'all') && !q) return events;
 		return events.filter(function(ev) {
+			if (!matchTimeFilter(ev.ts, tf, nowTs)) return false;
 			if (kind !== 'all' && ev.kind !== kind) return false;
 			if (!q) return true;
 			return (devDisplayName(ev) + ' ' + (ev.name || '') + ' ' + (ev.ip || '') + ' ' + (ev.mac || '') + ' ' + (ev.vendor || '')).toLowerCase().indexOf(q) !== -1;
@@ -379,31 +507,44 @@ return baseclass.extend({
 		if (!wrapEl || !statsEl || !scrollEl) return;
 
 		var snap = this._computeSnapshot(), cfg = this._getCfg(), w = Number(cfg && cfg.w) || 6, h = Number(cfg && cfg.h) || 2;
+		this._lastSnap = snap;
 		var ev0 = snap.events[0] || null, iconParts = [];
 		for (var ii = 0, lim = Math.min(snap.events.length, 80); ii < lim; ii++) {
 			var ie = snap.events[ii];
 			iconParts.push(ie.mac + ':' + (ie.name || '') + ':' + (ie.ip || '') + ':' + (ie.icon || '') + ':' + (ie.device_type || ''));
 		}
-		var sig = [this.mode, this.kindFilter, this.searchQuery, lang, w, h, snap.summary.online, snap.summary.steady, snap.events24, snap.joins24, snap.leaves24,
+		var sig = [this.mode, this.kindFilter, this.timeFilter, this.searchQuery, lang, w, h, snap.summary.online, snap.summary.steady, snap.events24, snap.joins24, snap.leaves24,
 			snap.events.length, ev0 ? ev0.ts : 0, ev0 ? ev0.kind : '', Math.floor((snap.ts || 0) / 60), iconParts.join(',')].join('|');
 		if (sig === this._lastRenderSig && scrollEl.childNodes.length > 0) return;
 
-		var renderKey = this.mode + '|' + this.kindFilter + '|' + this.searchQuery;
+		var renderKey = this.mode + '|' + this.kindFilter + '|' + this.timeFilter + '|' + this.searchQuery;
 		var prevScrollTop = (this._renderedKey === renderKey) ? scrollEl.scrollTop : 0;
 		this._syncHeader(snap);
+		var rangeLbl = box.querySelector('#zora-dt-range-lbl'), rangeBtn = box.querySelector('#zora-dt-range-btn');
+		if (rangeLbl) rangeLbl.textContent = timeFilterLabel(this.timeFilter, en);
+		if (rangeBtn) rangeBtn.classList.toggle('is-active', this.timeFilter !== 'all');
 
 		wrapEl.className = 'zora-ut-wrap is-h' + h + (w <= 4 ? ' is-w4' : (w >= 12 ? ' is-w12' : ''));
 		wrapEl.setAttribute('data-h', String(h)); wrapEl.setAttribute('data-w', String(w));
 
-		var filtered = this._filterEvents(snap.events), isFiltered = (this.kindFilter !== 'all' || !!this.searchQuery);
+		var tfActive = (this.timeFilter && this.timeFilter !== 'all');
+		var timeEvents = tfActive ? snap.events.filter(function(ev) { return matchTimeFilter(ev.ts, this.timeFilter, snap.ts); }, this) : snap.events;
+		var filtered = this._filterEvents(snap.events, snap.ts), isFiltered = (this.kindFilter !== 'all' || tfActive || !!this.searchQuery);
+		var statTotal = tfActive ? timeEvents.length : snap.events24;
+		var statJoins = snap.joins24, statLeaves = snap.leaves24;
+		if (tfActive) {
+			statJoins = 0; statLeaves = 0;
+			for (var ti = 0; ti < timeEvents.length; ti++) { if (timeEvents[ti].kind === 'offline') statLeaves++; else statJoins++; }
+		}
+		var statPrefix = tfActive ? timeFilterLabel(this.timeFilter, en) : '24h';
 		statsEl.innerHTML =
-			'<span>' + (en ? ('24h <strong>' + snap.events24 + '</strong> events') : ('24h 变更 <strong>' + snap.events24 + '</strong> 次')) + '</span>' +
-			(snap.events.length > snap.events24 ? ('<span class="zora-ut-stat-sep">·</span><span>' + (en ? (snap.events.length + ' retained') : ('留存 ' + snap.events.length + ' 条')) + '</span>') : '') +
-			'<span class="zora-ut-stat-sep">·</span><span class="zora-ut-stat-up">↑ ' + snap.joins24 + (en ? ' Joined' : ' 上线') + '</span>' +
-			'<span class="zora-ut-stat-dn">↓ ' + snap.leaves24 + (en ? ' Left' : ' 离线') + '</span>' +
+			'<span>' + (en ? (esc(statPrefix) + ' <strong>' + statTotal + '</strong> events') : (esc(statPrefix) + ' 变更 <strong>' + statTotal + '</strong> 次')) + '</span>' +
+			(!tfActive && snap.events.length > snap.events24 ? ('<span class="zora-ut-stat-sep">·</span><span>' + (en ? (snap.events.length + ' retained') : ('留存 ' + snap.events.length + ' 条')) + '</span>') : '') +
+			'<span class="zora-ut-stat-sep">·</span><span class="zora-ut-stat-up">↑ ' + statJoins + (en ? ' Joined' : ' 上线') + '</span>' +
+			'<span class="zora-ut-stat-dn">↓ ' + statLeaves + (en ? ' Left' : ' 离线') + '</span>' +
 			(snap.summary.steady > 0 ? ('<span class="zora-ut-stat-sep zora-ut-steady-sep">·</span><span class="zora-ut-steady">' +
 				(en ? ('<strong>' + snap.summary.steady + '</strong> Steady (quiet)') : ('常驻 <strong>' + snap.summary.steady + '</strong> 台（已静默）')) + '</span>') : '') +
-			(isFiltered ? ('<span class="zora-ut-stat-sep">·</span><span class="zora-ut-match">' + (en ? (filtered.length + ' matched') : ('匹配 ' + filtered.length + ' 条')) + '</span>') : '');
+			(isFiltered && (this.kindFilter !== 'all' || !!this.searchQuery) ? ('<span class="zora-ut-stat-sep">·</span><span class="zora-ut-match">' + (en ? (filtered.length + ' matched') : ('匹配 ' + filtered.length + ' 条')) + '</span>') : '');
 
 		this._eventRefs = [];
 		if (snap.events.length === 0) {
