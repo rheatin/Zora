@@ -403,9 +403,10 @@ var PAIRS = {
 	// Time-Slice Drawer
 	'ts.src_minute_1m': ['1 分钟聚合快照', '1m Aggregated Snapshot'],
 	'ts.src_archive_1m': ['1 分钟磁盘归档', '1m Disk Archive'],
-	'ts.top_10': ['Top 10', 'Top 10'],
-	'ts.top_25': ['Top 25', 'Top 25'],
-	'ts.top_all': ['全部', 'All'],
+	'ts.show_more_apps': ['显示其余 {n} 个应用（共 {total}）', 'Show {n} more apps ({total} total)'],
+	'ts.show_more_flows': ['展开其余 {n} 条连接（已采样 {kept} / 共 {total}）', 'Show {n} more flows ({kept} sampled / {total} total)'],
+	'ts.show_more_dns': ['展开其余 {n} 条 DNS（共 {total}）', 'Show {n} more DNS ({total} total)'],
+	'ts.show_less': ['收起', 'Show less'],
 	'ts.shown_of': ['{shown} / 共 {total}', '{shown} of {total}'],
 	'ts.cap_note': ['单分钟上限 {cap}（共 {total}）', 'Per-min cap {cap} ({total} total)'],
 	'ts.retention_until': ['可回溯至 {time}（近 {hours}h）', 'History back to {time} ({hours}h)'],
