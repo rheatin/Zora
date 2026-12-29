@@ -3013,7 +3013,12 @@ return baseclass.extend({
 			var prevScroll = sigListEl.scrollTop; sigListEl.innerHTML = html; sigListEl.scrollTop = prevScroll;
 			if (animateName) {
 				var colEl = sigListEl.querySelector('[data-sig-collapse="1"]');
-				if (colEl) { void colEl.offsetHeight; requestAnimationFrame(function() { colEl.classList.add('is-open'); }); }
+				if (colEl) {
+					void colEl.offsetHeight;
+					requestAnimationFrame(function() {
+						requestAnimationFrame(function() { colEl.classList.add('is-open'); });
+					});
+				}
 			}
 
 			onClick('zora-sig-more-btn', function() { sigState.limit += 36; renderSigList(); });
@@ -3022,6 +3027,7 @@ return baseclass.extend({
 					if (ev.target && ev.target.closest && ev.target.closest('button') && ev.target.closest('button') !== el && el.tagName !== 'BUTTON') return;
 					ev.stopPropagation();
 					var nm = el.getAttribute('data-sig-toggle') || ''; if (!nm) return;
+					var seq = (sigState.expandSeq = (sigState.expandSeq || 0) + 1);
 					if (sigState.expanded === nm) {
 						sigState.expanded = null;
 						var itemEl = el.closest ? el.closest('.zora-sig-item') : null;
@@ -3050,8 +3056,26 @@ return baseclass.extend({
 						}
 						return;
 					}
-					sigState.expanded = nm; renderSigList(nm);
-					safeCall(zrpc.callSigList(nm)).then(function(r) { sigState.sigCache[nm] = packSigCache(r); if (sigState.expanded === nm) renderSigList(); });
+					var hasCached = Object.prototype.hasOwnProperty.call(sigState.sigCache, nm);
+					if (hasCached) {
+						var prevPacked = sigState.sigCache[nm], openedAt = Date.now();
+						sigState.expanded = nm; renderSigList(nm);
+						safeCall(zrpc.callSigList(nm)).then(function(r) {
+							var nextPacked = packSigCache(r);
+							sigState.sigCache[nm] = nextPacked;
+							if (sigState.expandSeq !== seq || sigState.expanded !== nm || !sigListEl.isConnected) return;
+							if (JSON.stringify(nextPacked) === JSON.stringify(prevPacked)) return;
+							var wait = Math.max(0, 340 - (Date.now() - openedAt));
+							if (wait > 0) setTimeout(function() { if (sigState.expandSeq === seq && sigState.expanded === nm && sigListEl.isConnected) renderSigList(); }, wait);
+							else renderSigList();
+						});
+					} else {
+						safeCall(zrpc.callSigList(nm)).then(function(r) {
+							sigState.sigCache[nm] = packSigCache(r);
+							if (sigState.expandSeq !== seq || !sigListEl.isConnected) return;
+							sigState.expanded = nm; renderSigList(nm);
+						});
+					}
 				});
 			});
 			sigListEl.querySelectorAll('[data-sig-quick-add]').forEach(function(btn) {
