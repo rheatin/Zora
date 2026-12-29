@@ -4377,7 +4377,7 @@ impl ZoraDispatcher {
         let feed_res = self.rpc_feedrefreshdue().await;
 
         // 4e. Dirty-gated 900s flash checkpoints for traffic, WAN pulse, presence, login.log (and 1h gz ringlogs)
-        self.sched_flush_checkpoints(false);
+        self.sched_flush_checkpoints(false).await;
 
         // 4f. Persist tickstate to tmpfs; only write to flash on meaningful state transitions
         let exp_count = exp
@@ -4592,7 +4592,7 @@ impl ZoraDispatcher {
     /// `wan_pulse_mins`, `presence`, `dnshits`, `login.log`) to flash every 900s,
     /// and gzip-compressed ring logs (`dns_log`, `flow_log`) every 3600s (or immediately
     /// when `force == true` on graceful shutdown).
-    pub(crate) fn sched_flush_checkpoints(&self, force: bool) {
+    pub(crate) async fn sched_flush_checkpoints(&self, force: bool) {
         if self.cfg.read_only {
             return;
         }
@@ -4639,7 +4639,7 @@ impl ZoraDispatcher {
             self.flush_live_traffic_snapshot();
         }
         self.flush_appstats_and_devapps(now, force);
-        self.flush_history_db(now, force);
+        self.flush_history_db_async(now, force).await;
     }
 
     /// Checkpoint `dns_log` and `flow_log` to gzip-compressed `<name>.jsonl.gz` on flash at
@@ -6081,7 +6081,7 @@ pub fn spawn_background_schedulers(
 
         // Final zero-loss WAL + dirty flash state checkpoint on graceful shutdown.
         let flushed = dispatcher.flush_wal_sync("shutdown");
-        dispatcher.sched_flush_checkpoints(true);
+        dispatcher.sched_flush_checkpoints(true).await;
         info!(flushed, "background schedulers stopped cleanly");
     })
 }
@@ -6270,7 +6270,7 @@ mod tests {
             "hot login appends must buffer in tmpfs before periodic flash checkpoint"
         );
         // Force checkpoint flushes zora-login.log -> flash login.log.
-        disp.sched_flush_checkpoints(true);
+        disp.sched_flush_checkpoints(true).await;
         let login_raw = fs::read_to_string(dir.state().join("login.log")).unwrap();
         assert!(login_raw.contains("|ssh_password|failure|203.0.113.77|admin|wrong password"));
         let evlog_raw = fs::read_to_string(dir.tmp().join("zora-events.log")).unwrap();
@@ -6702,7 +6702,7 @@ mod tests {
         let login_raw = fs::read_to_string(dir.tmp().join("zora-login.log")).unwrap();
         assert!(!login_raw.contains("::ffff:"));
         assert!(login_raw.contains("|10.20.30.55|root|bad pw"));
-        disp.sched_flush_checkpoints(true);
+        disp.sched_flush_checkpoints(true).await;
         let flash_login_raw = fs::read_to_string(dir.state().join("login.log")).unwrap();
         assert!(!flash_login_raw.contains("::ffff:"));
         assert!(flash_login_raw.contains("|10.20.30.55|root|bad pw"));
@@ -7450,7 +7450,7 @@ exec sleep 60
         }
 
         // Shutdown checkpoint (force=true) persists gzip-compressed /etc/zora/flow-log.jsonl.gz.
-        disp.sched_flush_checkpoints(true);
+        disp.sched_flush_checkpoints(true).await;
         let flash_gz = dir.state().join("flow-log.jsonl.gz");
         assert!(
             flash_gz.exists(),
@@ -7525,7 +7525,7 @@ exec sleep 60
             assert_eq!(entry.qtype, "A");
         }
 
-        disp.sched_flush_checkpoints(true);
+        disp.sched_flush_checkpoints(true).await;
         let dns_flash_gz = dir.state().join("dns-log.jsonl.gz");
         assert!(
             dns_flash_gz.exists(),
@@ -8189,7 +8189,7 @@ exec sleep 60
         assert_eq!(fs::metadata(&dests_tmp).unwrap().permissions().mode() & 0o777, 0o644);
 
         // Initial checkpoint flush writes unified appstats.json to flash with 0o644.
-        disp.sched_flush_checkpoints(false);
+        disp.sched_flush_checkpoints(false).await;
         assert!(appstats_path.exists());
         assert_eq!(fs::metadata(&appstats_path).unwrap().permissions().mode() & 0o777, 0o644);
 
@@ -8295,7 +8295,7 @@ exec sleep 60
         );
 
         // Forced checkpoint keeps unified appstats only (no legacy devapps split file).
-        disp.sched_flush_checkpoints(true);
+        disp.sched_flush_checkpoints(true).await;
         assert!(dir.state().join("appstats.json").exists());
         assert!(!dir.state().join("devapps.json").exists());
         assert!(!devapps_tmp.exists());
@@ -9309,7 +9309,7 @@ exec sleep 60
         );
 
         // Unified app ledger deltas must also conserve exact bytes across cadence transitions.
-        disp.sched_flush_checkpoints(true);
+        disp.sched_flush_checkpoints(true).await;
         let app_doc: crate::app_ledger::AppLedgerDoc = serde_json::from_value(
             Value::Object(read_json_object_fresh(
                 &dir.state().join("appstats.json"),
@@ -9587,7 +9587,7 @@ exec sleep 60
         )
         .unwrap();
 
-        let reset = disp.rpc_trafficreset();
+        let reset = disp.rpc_trafficreset().await;
         assert_eq!(reset["success"], json!(true));
         assert!(disp.flow_rates_2s.lock().unwrap().is_empty());
         assert!(disp.honk_pending_mem.lock().unwrap().is_empty());

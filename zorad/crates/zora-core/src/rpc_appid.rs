@@ -1733,13 +1733,7 @@ impl ZoraDispatcher {
             stream_find_app_ips(&self.state_path("app_ips.json"), &cname, &canon_app);
 
         let lookup = DeviceLookup::build(self);
-        let (ledger, _) = crate::app_ledger::load_ledger(
-            &self.tmp_path("zora-appstats.json"),
-            &self.state_path("appstats.json"),
-            &self.tmp_path("zora-devapps.json"),
-            &self.state_path("devapps.json"),
-            &today,
-        );
+        let ledger = self.load_ledger_merged_range(&today, None, None);
 
         let mut resolved_ip = req_ip;
         let mut resolved_mac = req_mac.clone();
@@ -2202,7 +2196,14 @@ impl ZoraDispatcher {
         let now_i64 = now as i64;
         let today = format_local_day(now_i64);
         let yday = format_local_day(now_i64 - 86_400);
-        let ledger = self.load_ledger_merged_range(&today, None, None);
+        let week_cutoff = crate::app_ledger::shift_day(&today, 6)
+            .unwrap_or_else(|| today.clone());
+        let (start_day, end_day) = match range {
+            "yesterday" => (yday.as_str(), yday.as_str()),
+            "week" => (week_cutoff.as_str(), today.as_str()),
+            _ => (today.as_str(), today.as_str()),
+        };
+        let ledger = self.load_ledger_merged_range(&today, Some(start_day), Some(end_day));
         let lookup = DeviceLookup::build(self);
 
         let mut resolved_mac = normalize_mac(&param_str(params, "mac", "")).unwrap_or_default();
@@ -2245,8 +2246,6 @@ impl ZoraDispatcher {
         }
 
         let resolved_name = lookup.resolve_display_name(&resolved_ip, &resolved_mac);
-        let week_cutoff = crate::app_ledger::shift_day(&today, 6)
-            .unwrap_or_else(|| today.clone());
         let mut target_days: Vec<String> = Vec::new();
         match range {
             "yesterday" => target_days.push(yday.clone()),

@@ -142,7 +142,7 @@ pub struct ZoraDispatcher {
     /// Pure-RAM honkpoll state: seen/ct/wan baselines + live rates/ring.
     pub(crate) traffic_ram: Mutex<TrafficRamState>,
     /// Long-term SQLite WAL history engine (None in --read-only when no DB exists).
-    pub(crate) history_db: Mutex<Option<crate::history_db::HistoryDb>>,
+    pub(crate) history_db: Arc<Mutex<Option<crate::history_db::HistoryDb>>>,
     /// Monotonic epoch seconds of the last history.db batched checkpoint.
     pub(crate) last_history_db_flush_ts: AtomicU64,
     /// Async serializer preventing overlapping `rpc_honkpoll` executions from racing on RAM baselines.
@@ -262,7 +262,7 @@ impl ZoraDispatcher {
             last_timeslice_archive_ts: AtomicU64::new(0),
             honk_pending_legacy_cleaned: AtomicBool::new(false),
             traffic_ram: Mutex::new(traffic_ram),
-            history_db: Mutex::new(history_db),
+            history_db: Arc::new(Mutex::new(history_db)),
             last_history_db_flush_ts: AtomicU64::new(now_sec),
             honkpoll_lock: tokio::sync::Mutex::new(()),
             last_1s_demand_ms: AtomicU64::new(0),
@@ -466,7 +466,8 @@ impl ZoraDispatcher {
         crate::state::app_hourly_keep_days_with_sqlite(app_days, self.history_db_active())
     }
 
-    /// Flush pending telemetry to SQLite in one batched transaction (900s cadence / shutdown).
+    /// Flush pending telemetry to SQLite in one batched transaction (unit-test sync helper).
+    #[cfg(test)]
     pub(crate) fn flush_history_db(&self, now: u64, force: bool) {
         if self.cfg.read_only {
             return;
@@ -491,33 +492,90 @@ impl ZoraDispatcher {
         }
     }
 
-    pub(crate) fn apply_history_retention(&self, now: u64, policy: &crate::state::StoragePolicy) {
+    /// Offload batched SQLite checkpoint (and shutdown TRUNCATE + incremental_vacuum)
+    /// to Tokio's blocking pool so the 2-thread async worker pool never stalls.
+    pub(crate) async fn flush_history_db_async(&self, now: u64, force: bool) {
         if self.cfg.read_only {
             return;
         }
-        let mut guard = self
-            .history_db
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(db) = guard.as_mut() {
-            if let Err(e) = db.apply_retention(now, policy) {
-                warn!(error = %e, "history.db retention failed");
+        let last = self.last_history_db_flush_ts.load(Ordering::Acquire);
+        if !force && last > 0 && now.saturating_sub(last) < 900 {
+            return;
+        }
+        let db_arc = Arc::clone(&self.history_db);
+        let state_dir = self.cfg.state_dir.clone();
+        let tmp_dir = self.cfg.tmp_dir.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let policy = crate::state::read_storage_policy(&state_dir);
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.flush_checkpoint(&state_dir, &tmp_dir, now, &policy, force)
+                    .map(|()| true)
+            } else {
+                Ok(false)
             }
+        })
+        .await;
+        match res {
+            Ok(Ok(true)) => {
+                self.last_history_db_flush_ts
+                    .store(now.max(1), Ordering::Release);
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!(error = %e, "history.db checkpoint failed"),
+            Err(e) => warn!(error = %e, "history.db checkpoint blocking task failed"),
         }
     }
 
-    pub(crate) fn clear_history_db_target(&self, target: &str) -> u64 {
+    /// Offload SQLite retention pruning + incremental_vacuum to Tokio's blocking pool.
+    pub(crate) async fn apply_history_db_retention_async(
+        &self,
+        now: u64,
+        policy: crate::state::StoragePolicy,
+    ) {
+        if self.cfg.read_only {
+            return;
+        }
+        let db_arc = Arc::clone(&self.history_db);
+        let res = tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.apply_retention(now, &policy)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, "history.db retention failed"),
+            Err(e) => warn!(error = %e, "history.db retention blocking task failed"),
+        }
+    }
+
+    /// Offload SQLite table clear + WAL TRUNCATE + VACUUM to Tokio's blocking pool.
+    pub(crate) async fn clear_history_db_target_async(&self, target: &str) -> u64 {
         if self.cfg.read_only {
             return 0;
         }
-        let mut guard = self
-            .history_db
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(db) = guard.as_mut() {
-            return db.clear_target(target).unwrap_or(0);
+        let db_arc = Arc::clone(&self.history_db);
+        let target = target.to_string();
+        match tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.clear_target(&target).unwrap_or(0)
+            } else {
+                0
+            }
+        })
+        .await
+        {
+            Ok(freed) => freed,
+            Err(e) => {
+                warn!(error = %e, "history.db clear blocking task failed");
+                0
+            }
         }
-        0
     }
 
     pub(crate) fn history_delete_app(&self, name: &str) {
@@ -1279,12 +1337,9 @@ impl ZoraDispatcher {
             "knownadd" => Ok(self.rpc_knownadd(&params)),
             "evlogclear" => Ok(self.rpc_evlogclear()),
             "evlogdebug" => Ok(self.rpc_evlogdebug(&params)),
-            "storageclean" => Ok(self.rpc_storageclean(&params)),
-            "storagepolicyset" => Ok(self.rpc_storagepolicyset(&params)),
             "importconfig" => Ok(self.rpc_importconfig(&params)),
             "importfile" => Ok(self.rpc_importfile(&params)),
             "wallpaperupload" => Ok(self.rpc_wallpaperupload(&params)),
-            "trafficreset" => Ok(self.rpc_trafficreset()),
             // M3A Notify / Alerts / Auto-Ban / Trusted Proxies (sync)
             "notifyadd" => Ok(self.rpc_notifyadd(&params)),
             "notifydel" => Ok(self.rpc_notifydel(&params)),
@@ -1325,6 +1380,9 @@ impl ZoraDispatcher {
         match method {
             // M3A async
             "featuresset" => Box::pin(async move { Ok(self.rpc_featuresset(&params).await) }),
+            "storageclean" => Box::pin(async move { Ok(self.rpc_storageclean(&params).await) }),
+            "storagepolicyset" => Box::pin(async move { Ok(self.rpc_storagepolicyset(&params).await) }),
+            "trafficreset" => Box::pin(async move { Ok(self.rpc_trafficreset().await) }),
             "wallpaperrefresh" => Box::pin(async move { Ok(self.rpc_wallpaperrefresh(&params).await) }),
             "updateapply" => Box::pin(async move { Ok(self.rpc_updateapply(&params).await) }),
             "notifytest" => Box::pin(async move { Ok(self.rpc_notifytest(&params).await) }),

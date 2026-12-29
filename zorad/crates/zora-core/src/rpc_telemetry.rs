@@ -585,12 +585,28 @@ impl ZoraDispatcher {
         let (_, _, _, hr, _) = local_ymdh_min(now);
         let now_hour = format!("{hr:02}");
 
-        let hist = read_traffic_hist_for_ip(&self.tmp_path("zora-traffic-hist.json"), &norm_ip)
+        let mut hist = read_traffic_hist_for_ip(&self.tmp_path("zora-traffic-hist.json"), &norm_ip)
             .filter(|h| !h.days.is_empty() || !h.hours.is_empty())
             .or_else(|| {
                 read_traffic_hist_for_ip(&self.state_path("traffic_history.json"), &norm_ip)
             })
             .unwrap_or_default();
+        {
+            let guard = self
+                .history_db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_ref() {
+                for row in db.load_traffic_hours() {
+                    let dev_arr = row.dev.get(&norm_ip).copied();
+                    hist.hours.entry(row.key).or_insert(dev_arr);
+                }
+                for row in db.load_traffic_days() {
+                    let dev_arr = row.dev.get(&norm_ip).copied();
+                    hist.days.entry(row.key).or_insert(dev_arr);
+                }
+            }
+        }
 
         let live = self.current_live_traffic();
         let has_live = live.ts > 0

@@ -183,7 +183,7 @@ impl HistoryDb {
             .map_err(|e| format!("history.db busy_timeout failed: {e}"))?;
         // auto_vacuum must be enabled before entering WAL/create-table on a fresh DB.
         conn.execute_batch(
-            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-2000; PRAGMA wal_autocheckpoint=1000;",
         )
         .map_err(|e| format!("history.db pragmas failed: {e}"))?;
         conn.execute_batch(SCHEMA_SQL)
@@ -697,14 +697,30 @@ impl HistoryDb {
             ..AppLedgerDoc::default()
         };
         let mut days: BTreeMap<String, AppLedgerDay> = BTreeMap::new();
-        let range_sql = "WHERE (?1 IS NULL OR day_key >= ?1) AND (?2 IS NULL OR day_key <= ?2)";
+        let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2);
+        let where_sql = match (&start_day, &end_day) {
+            (Some(s), Some(e)) => {
+                bind_params.push(s);
+                bind_params.push(e);
+                "WHERE day_key >= ?1 AND day_key <= ?2"
+            }
+            (Some(s), None) => {
+                bind_params.push(s);
+                "WHERE day_key >= ?1"
+            }
+            (None, Some(e)) => {
+                bind_params.push(e);
+                "WHERE day_key <= ?1"
+            }
+            (None, None) => "",
+        };
 
         // Devices
         let sql = format!(
-            "SELECT day_key, dev_key, ip, mac FROM ledger_devices {range_sql} ORDER BY day_key, dev_key"
+            "SELECT day_key, dev_key, ip, mac FROM ledger_devices {where_sql} ORDER BY day_key, dev_key"
         );
         if let Ok(mut stmt) = self.conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(params![start_day, end_day], |r| {
+            if let Ok(rows) = stmt.query_map(bind_params.as_slice(), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -722,10 +738,10 @@ impl HistoryDb {
         }
         // Lasts
         let sql = format!(
-            "SELECT day_key, dev_key, app, last_ts FROM app_lasts {range_sql} ORDER BY day_key"
+            "SELECT day_key, dev_key, app, last_ts FROM app_lasts {where_sql} ORDER BY day_key"
         );
         if let Ok(mut stmt) = self.conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(params![start_day, end_day], |r| {
+            if let Ok(rows) = stmt.query_map(bind_params.as_slice(), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -745,9 +761,9 @@ impl HistoryDb {
         }
         // Low legacy bytes
         let sql =
-            format!("SELECT day_key, app, bytes FROM app_low {range_sql} ORDER BY day_key");
+            format!("SELECT day_key, app, bytes FROM app_low {where_sql} ORDER BY day_key");
         if let Ok(mut stmt) = self.conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(params![start_day, end_day], |r| {
+            if let Ok(rows) = stmt.query_map(bind_params.as_slice(), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -761,10 +777,10 @@ impl HistoryDb {
         }
         // Hourly rows
         let sql = format!(
-            "SELECT day_key, hour, dev_key, app, b, u, d, dd, du, pd, pu, m FROM app_hourly {range_sql} ORDER BY day_key, hour"
+            "SELECT day_key, hour, dev_key, app, b, u, d, dd, du, pd, pu, m FROM app_hourly {where_sql} ORDER BY day_key, hour"
         );
         if let Ok(mut stmt) = self.conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(params![start_day, end_day], |r| {
+            if let Ok(rows) = stmt.query_map(bind_params.as_slice(), |r| {
                 let row = AppRow {
                     b: r.get::<_, i64>(4)?.max(0) as u64,
                     u: r.get::<_, i64>(5)?.max(0) as u64,
@@ -800,10 +816,10 @@ impl HistoryDb {
         }
         // Daily rows
         let sql = format!(
-            "SELECT day_key, dev_key, app, b, u, d, dd, du, pd, pu, m FROM app_daily {range_sql} ORDER BY day_key"
+            "SELECT day_key, dev_key, app, b, u, d, dd, du, pd, pu, m FROM app_daily {where_sql} ORDER BY day_key"
         );
         if let Ok(mut stmt) = self.conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(params![start_day, end_day], |r| {
+            if let Ok(rows) = stmt.query_map(bind_params.as_slice(), |r| {
                 let row = AppRow {
                     b: r.get::<_, i64>(3)?.max(0) as u64,
                     u: r.get::<_, i64>(4)?.max(0) as u64,

@@ -4812,7 +4812,9 @@ mod tests {
             read_only: false,
         };
         let disp = ZoraDispatcher::new(cfg, geoip, ebpf);
-        let pol = disp.rpc_storagepolicyset(&json!({ "payload": { "timeslice_archive_days": 30 } }));
+        let pol = disp
+            .rpc_storagepolicyset(&json!({ "payload": { "timeslice_archive_days": 30 } }))
+            .await;
         assert_eq!(pol["success"], true);
 
         let base_ts: u64 = 1_767_000_000;

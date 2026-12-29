@@ -1615,7 +1615,7 @@ impl ZoraDispatcher {
     // =========================================================================
     // 9. storageclean
     // =========================================================================
-    pub(crate) fn rpc_storageclean(&self, params: &Value) -> Value {
+    pub(crate) async fn rpc_storageclean(&self, params: &Value) -> Value {
         if let Err(e) = self.ensure_writable("storageclean") {
             return json!({"success": false, "error": e});
         }
@@ -1631,8 +1631,10 @@ impl ZoraDispatcher {
         };
         let _ = match target.as_str() {
             "traffic" | "presence" | "appstats" | "devapps" | "history" | "history_db"
-            | "historydb" | "history-db" | "sqlite" => self.clear_history_db_target(&target),
-            "all" => self.clear_history_db_target("history"),
+            | "historydb" | "history-db" | "sqlite" => {
+                self.clear_history_db_target_async(&target).await
+            }
+            "all" => self.clear_history_db_target_async("history").await,
             _ => 0,
         };
         let db_after = crate::history_db::db_total_bytes(&db_path);
@@ -1892,7 +1894,7 @@ impl ZoraDispatcher {
     // =========================================================================
     // 10. storagepolicyset
     // =========================================================================
-    pub(crate) fn rpc_storagepolicyset(&self, params: &Value) -> Value {
+    pub(crate) async fn rpc_storagepolicyset(&self, params: &Value) -> Value {
         if let Err(e) = self.ensure_writable("storagepolicyset") {
             return json!({"success": false, "error": e});
         }
@@ -2028,7 +2030,7 @@ impl ZoraDispatcher {
             crate::timeslice::prune_archive_dir(&archive_dir, pol.timeslice_archive_days, now);
         }
 
-        self.apply_history_retention(now_unix_secs(), &pol);
+        self.apply_history_db_retention_async(now_unix_secs(), pol).await;
         append_evlog(
             &self.cfg.tmp_dir,
             "info",
@@ -2715,13 +2717,14 @@ impl ZoraDispatcher {
     // =========================================================================
     // 16. trafficreset
     // =========================================================================
-    pub(crate) fn rpc_trafficreset(&self) -> Value {
+    pub(crate) async fn rpc_trafficreset(&self) -> Value {
         if let Err(e) = self.ensure_writable("trafficreset") {
             return json!({"success": false, "error": e});
         }
         if let Err(e) = self.reset_traffic_files_inner() {
             return err_resp(e);
         }
+        let _ = self.clear_history_db_target_async("traffic").await;
         self.cache.clear();
         self.summaries.clear();
         self.snapshots.clear();
@@ -2789,7 +2792,6 @@ impl ZoraDispatcher {
             self.invalidate_path(&p);
         }
         self.reset_traffic_ram_state();
-        let _ = self.clear_history_db_target("traffic");
         Ok(())
     }
 }
@@ -2943,11 +2945,13 @@ mod tests {
             ("evlogdebug", disp.rpc_evlogdebug(&json!({"enabled": true}))),
             (
                 "storageclean",
-                disp.rpc_storageclean(&json!({"target": "all", "confirm": "yes"})),
+                disp.rpc_storageclean(&json!({"target": "all", "confirm": "yes"}))
+                    .await,
             ),
             (
                 "storagepolicyset",
-                disp.rpc_storagepolicyset(&json!({"payload": "{\"app_days\":14}"})),
+                disp.rpc_storagepolicyset(&json!({"payload": "{\"app_days\":14}"}))
+                    .await,
             ),
             (
                 "importconfig",
@@ -2969,7 +2973,7 @@ mod tests {
                 "updateapply",
                 disp.rpc_updateapply(&json!({"version": "3.10.2"})).await,
             ),
-            ("trafficreset", disp.rpc_trafficreset()),
+            ("trafficreset", disp.rpc_trafficreset().await),
         ];
 
         for (name, res) in checks {
@@ -3675,10 +3679,11 @@ mod tests {
         let disp = build_dispatcher(&td, false).await;
 
         // Require confirm
-        let no_confirm = disp.rpc_storageclean(&json!({"target": "all"}));
+        let no_confirm = disp.rpc_storageclean(&json!({"target": "all"})).await;
         assert_eq!(no_confirm["success"], false);
-        let false_confirm =
-            disp.rpc_storageclean(&json!({"target": "all", "confirm": "no"}));
+        let false_confirm = disp
+            .rpc_storageclean(&json!({"target": "all", "confirm": "no"}))
+            .await;
         assert_eq!(false_confirm["success"], false);
 
         // Seed files across state_dir, tmp_dir, and wal_dir
@@ -3709,12 +3714,15 @@ mod tests {
 
         // storagepolicyset rejects unknown field and clamps valid fields
         assert_eq!(
-            disp.rpc_storagepolicyset(&json!({"payload": {"bogus_field": 5}}))["success"],
+            disp.rpc_storagepolicyset(&json!({"payload": {"bogus_field": 5}}))
+                .await["success"],
             false
         );
-        let pol_res = disp.rpc_storagepolicyset(&json!({
-            "payload": {"app_days": 1, "ledger_days": 7, "log_max_kb": 999999}
-        }));
+        let pol_res = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": {"app_days": 1, "ledger_days": 7, "log_max_kb": 999999}
+            }))
+            .await;
         assert_eq!(pol_res["success"], true);
         assert_eq!(pol_res["policy"]["app_days"], 3); // clamped to min 3
         assert_eq!(pol_res["policy"]["log_max_kb"], 16384); // clamped to max 16384
@@ -3725,20 +3733,25 @@ mod tests {
         assert_eq!(st_after_pol["days"].as_object().unwrap().len(), 3);
 
         // Clean appstats preserves proxyledger
-        let cl_app =
-            disp.rpc_storageclean(&json!({"target": "appstats", "confirm": "yes"}));
+        let cl_app = disp
+            .rpc_storageclean(&json!({"target": "appstats", "confirm": "yes"}))
+            .await;
         assert_eq!(cl_app["success"], true);
         let st_after_app = read_json_object_fresh(&disp.state_path("appstats.json"));
         assert!(st_after_app["days"].as_object().unwrap().is_empty());
         assert_eq!(st_after_app["proxy"]["Proxy"], 900);
 
         // Clean wal specifically
-        let cl_wal = disp.rpc_storageclean(&json!({"target": "wal", "confirm": true}));
+        let cl_wal = disp
+            .rpc_storageclean(&json!({"target": "wal", "confirm": true}))
+            .await;
         assert_eq!(cl_wal["success"], true);
         assert!(!disp.cfg.wal_dir.join("delta.wal").exists());
 
         // Clean all
-        let cl_all = disp.rpc_storageclean(&json!({"target": "all", "confirm": "yes"}));
+        let cl_all = disp
+            .rpc_storageclean(&json!({"target": "all", "confirm": "yes"}))
+            .await;
         assert_eq!(cl_all["success"], true);
         assert!(!disp.state_path("presence.json").exists());
         assert!(!disp.state_path("dnshits.json").exists());
@@ -3802,14 +3815,16 @@ mod tests {
         }
 
         // storagepolicyset clamps dns_log_max_rows / flow_log_max_rows to 500..=20000 and resizes live rings
-        let pol_res = disp.rpc_storagepolicyset(&json!({
-            "payload": {
-                "dns_log_max_rows": 100,
-                "flow_log_max_rows": 999999,
-                "timeslice_1m_hours": 99,
-                "timeslice_1m_max_flows": 5
-            }
-        }));
+        let pol_res = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": {
+                    "dns_log_max_rows": 100,
+                    "flow_log_max_rows": 999999,
+                    "timeslice_1m_hours": 99,
+                    "timeslice_1m_max_flows": 5
+                }
+            }))
+            .await;
         assert_eq!(pol_res["success"], true);
         assert_eq!(pol_res["policy"]["dns_log_max_rows"], 500);
         assert_eq!(pol_res["policy"]["flow_log_max_rows"], 20000);
@@ -3829,13 +3844,15 @@ mod tests {
 
         // Shrink flow_log_max_rows to 500 and disable timeslice_1m (hours=0) -> resizes/clears live rings;
         // timeslice_1m_max_flows=250 is now accepted within 10..=500.
-        let pol_res2 = disp.rpc_storagepolicyset(&json!({
-            "payload": {
-                "flow_log_max_rows": 500,
-                "timeslice_1m_hours": 0,
-                "timeslice_1m_max_flows": 250
-            }
-        }));
+        let pol_res2 = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": {
+                    "flow_log_max_rows": 500,
+                    "timeslice_1m_hours": 0,
+                    "timeslice_1m_max_flows": 250
+                }
+            }))
+            .await;
         assert_eq!(pol_res2["success"], true);
         assert_eq!(pol_res2["policy"]["flow_log_max_rows"], 500);
         assert_eq!(pol_res2["policy"]["timeslice_1m_hours"], 0);
@@ -3846,11 +3863,13 @@ mod tests {
         assert!(!disp.tmp_path("zora-timeslice-1m.json").exists());
 
         // Upper clamp for timeslice_1m_max_flows is 500.
-        let pol_res2_cap = disp.rpc_storagepolicyset(&json!({
-            "payload": {
-                "timeslice_1m_max_flows": 999
-            }
-        }));
+        let pol_res2_cap = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": {
+                    "timeslice_1m_max_flows": 999
+                }
+            }))
+            .await;
         assert_eq!(pol_res2_cap["success"], true);
         assert_eq!(pol_res2_cap["policy"]["timeslice_1m_max_flows"], 500);
         assert_eq!(disp.minute_slice_ring.lock().unwrap().max_flows(), 500);
@@ -3865,12 +3884,14 @@ mod tests {
         fs::write(arch_dir.join(format!("{d_today}.jsonl.gz")), b"recent-gz").unwrap();
         fs::write(arch_dir.join(format!("{d_old}.jsonl.gz")), b"expired-gz").unwrap();
 
-        let pol_res3 = disp.rpc_storagepolicyset(&json!({
-            "payload": {
-                "timeslice_1m_hours": 0,
-                "timeslice_archive_days": 999
-            }
-        }));
+        let pol_res3 = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": {
+                    "timeslice_1m_hours": 0,
+                    "timeslice_archive_days": 999
+                }
+            }))
+            .await;
         assert_eq!(pol_res3["success"], true);
         assert_eq!(pol_res3["policy"]["timeslice_archive_days"], 365);
         assert_eq!(
@@ -3880,30 +3901,35 @@ mod tests {
         assert!(arch_dir.join(format!("{d_old}.jsonl.gz")).exists());
 
         // Shrinking timeslice_archive_days to 7 immediately prunes the 20d old archive file
-        let pol_res4 = disp.rpc_storagepolicyset(&json!({
-            "payload": {
-                "timeslice_archive_days": 7
-            }
-        }));
+        let pol_res4 = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": {
+                    "timeslice_archive_days": 7
+                }
+            }))
+            .await;
         assert_eq!(pol_res4["success"], true);
         assert_eq!(pol_res4["policy"]["timeslice_archive_days"], 7);
         assert!(arch_dir.join(format!("{d_today}.jsonl.gz")).exists());
         assert!(!arch_dir.join(format!("{d_old}.jsonl.gz")).exists());
 
         // storageclean target=timeslice_archive deletes remaining archive files and reports freed_bytes
-        let cl_arch =
-            disp.rpc_storageclean(&json!({"target": "timeslice_archive", "confirm": "yes"}));
+        let cl_arch = disp
+            .rpc_storageclean(&json!({"target": "timeslice_archive", "confirm": "yes"}))
+            .await;
         assert_eq!(cl_arch["success"], true);
         assert_eq!(cl_arch["freed_bytes"], 9);
         assert!(!arch_dir.join(format!("{d_today}.jsonl.gz")).exists());
 
         // Disable archive again so subsequent tests see clean defaults
-        let pol_res5 = disp.rpc_storagepolicyset(&json!({
-            "payload": {
-                "timeslice_1m_hours": 0,
-                "timeslice_archive_days": 0
-            }
-        }));
+        let pol_res5 = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": {
+                    "timeslice_1m_hours": 0,
+                    "timeslice_archive_days": 0
+                }
+            }))
+            .await;
         assert_eq!(pol_res5["policy"]["timeslice_archive_days"], 0);
         assert_eq!(disp.minute_slice_ring.lock().unwrap().max_frames(), 0);
 
@@ -3913,7 +3939,9 @@ mod tests {
             + stat_file_bytes(&disp.state_path("dns-log.jsonl"))
             + stat_file_bytes(&disp.state_path("dns-log.jsonl.gz"));
         assert!(dns_expected_bytes > 0);
-        let cl_dns = disp.rpc_storageclean(&json!({"target": "dns_log", "confirm": "yes"}));
+        let cl_dns = disp
+            .rpc_storageclean(&json!({"target": "dns_log", "confirm": "yes"}))
+            .await;
         assert_eq!(cl_dns["success"], true);
         assert_eq!(cl_dns["freed_bytes"].as_u64().unwrap(), dns_expected_bytes);
         assert!(disp.dns_log.lock().unwrap().is_empty());
@@ -3927,7 +3955,9 @@ mod tests {
             + stat_file_bytes(&disp.state_path("flow-log.jsonl"))
             + stat_file_bytes(&disp.state_path("flow-log.jsonl.gz"));
         assert!(flow_expected_bytes > 0);
-        let cl_flow = disp.rpc_storageclean(&json!({"target": "flowlog", "confirm": true}));
+        let cl_flow = disp
+            .rpc_storageclean(&json!({"target": "flowlog", "confirm": true}))
+            .await;
         assert_eq!(cl_flow["success"], true);
         assert_eq!(
             cl_flow["freed_bytes"].as_u64().unwrap(),
@@ -3945,7 +3975,8 @@ mod tests {
             g.flush_tmp_if_due(1_700_000_700, 0, true, false);
         }
         assert_eq!(
-            disp.rpc_storageclean(&json!({"target": "dns-log", "confirm": true}))["success"],
+            disp.rpc_storageclean(&json!({"target": "dns-log", "confirm": true}))
+                .await["success"],
             true
         );
         assert!(disp.dns_log.lock().unwrap().is_empty());
@@ -3956,7 +3987,8 @@ mod tests {
             g.flush_tmp_if_due(1_700_000_700, 0, true, false);
         }
         assert_eq!(
-            disp.rpc_storageclean(&json!({"target": "flow-log", "confirm": true}))["success"],
+            disp.rpc_storageclean(&json!({"target": "flow-log", "confirm": true}))
+                .await["success"],
             true
         );
         assert!(disp.flow_log.lock().unwrap().is_empty());
@@ -3973,7 +4005,9 @@ mod tests {
         }
         write_bytes_atomic(&disp.state_path("dns-log.jsonl.gz"), b"gz-all-dns", 0o644).unwrap();
         write_bytes_atomic(&disp.state_path("flow-log.jsonl.gz"), b"gz-all-flow", 0o644).unwrap();
-        let cl_all = disp.rpc_storageclean(&json!({"target": "all", "confirm": "yes"}));
+        let cl_all = disp
+            .rpc_storageclean(&json!({"target": "all", "confirm": "yes"}))
+            .await;
         assert_eq!(cl_all["success"], true);
         assert!(disp.dns_log.lock().unwrap().is_empty());
         assert!(disp.flow_log.lock().unwrap().is_empty());
@@ -4201,7 +4235,7 @@ mod tests {
         .unwrap();
         write_json_atomic(&disp.tmp_path("zora-traffic-live.json"), &json!({"pts": [1]}), 0o644)
             .unwrap();
-        let tr = disp.rpc_trafficreset();
+        let tr = disp.rpc_trafficreset().await;
         assert_eq!(tr["success"], true);
         assert_eq!(tr["reset"], true);
         assert!(!disp.tmp_path("zora-traffic-live.json").exists());
@@ -4252,13 +4286,15 @@ mod tests {
         assert_eq!(disp.minute_slice_ring.lock().unwrap().bucket_sec(), 60);
 
         // Expand 2s ring to 15m (450 frames) and switch rollup bucket to 10s (input 12 snaps to 10)
-        let res1 = disp.rpc_storagepolicyset(&json!({
-            "payload": {
-                "timeslice_2s_minutes": 15,
-                "timeslice_bucket_sec": 12,
-                "timeslice_1m_hours": 6
-            }
-        }));
+        let res1 = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": {
+                    "timeslice_2s_minutes": 15,
+                    "timeslice_bucket_sec": 12,
+                    "timeslice_1m_hours": 6
+                }
+            }))
+            .await;
         assert_eq!(res1["success"], true);
         assert_eq!(res1["policy"]["timeslice_2s_minutes"], 15);
         assert_eq!(res1["policy"]["timeslice_bucket_sec"], 10);
@@ -4308,12 +4344,14 @@ mod tests {
         // Shrink 2s ring back to 5m (clamped from 1 -> 5 => 150 2s cap, 300s retain window, 300 1s ceiling)
         // and switch bucket 10s -> 30s (input 25 snaps to 30):
         // must immediately evict frames older than 300s from newest frame and seal the in-progress 10s frame without restart!
-        let res2 = disp.rpc_storagepolicyset(&json!({
-            "payload": {
-                "timeslice_2s_minutes": 1,
-                "timeslice_bucket_sec": 25
-            }
-        }));
+        let res2 = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": {
+                    "timeslice_2s_minutes": 1,
+                    "timeslice_bucket_sec": 25
+                }
+            }))
+            .await;
         assert_eq!(res2["success"], true);
         assert_eq!(res2["policy"]["timeslice_2s_minutes"], 5);
         assert_eq!(res2["policy"]["timeslice_bucket_sec"], 30);
@@ -4349,12 +4387,14 @@ mod tests {
         assert_eq!(slice["retention"]["snapshot_2s_minutes"], 5);
 
         // Upper clamps: 2s minutes > 60 clamps to 60, bucket_sec > 45 snaps to 60
-        let res3 = disp.rpc_storagepolicyset(&json!({
-            "payload": {
-                "timeslice_2s_minutes": 999,
-                "timeslice_bucket_sec": 999
-            }
-        }));
+        let res3 = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": {
+                    "timeslice_2s_minutes": 999,
+                    "timeslice_bucket_sec": 999
+                }
+            }))
+            .await;
         assert_eq!(res3["success"], true);
         assert_eq!(res3["policy"]["timeslice_2s_minutes"], 60);
         assert_eq!(res3["policy"]["timeslice_bucket_sec"], 60);
@@ -4422,15 +4462,21 @@ mod tests {
         };
         assert_eq!(counts(), (1, 1, 1, 1, 1));
 
-        let cl_traffic = disp.rpc_storageclean(&json!({"target": "traffic", "confirm": "yes"}));
+        let cl_traffic = disp
+            .rpc_storageclean(&json!({"target": "traffic", "confirm": "yes"}))
+            .await;
         assert_eq!(cl_traffic["success"], true);
         assert_eq!(counts(), (0, 0, 0, 1, 1));
 
-        let cl_app = disp.rpc_storageclean(&json!({"target": "appstats", "confirm": "yes"}));
+        let cl_app = disp
+            .rpc_storageclean(&json!({"target": "appstats", "confirm": "yes"}))
+            .await;
         assert_eq!(cl_app["success"], true);
         assert_eq!(counts(), (0, 0, 0, 0, 1));
 
-        let cl_pres = disp.rpc_storageclean(&json!({"target": "presence", "confirm": "yes"}));
+        let cl_pres = disp
+            .rpc_storageclean(&json!({"target": "presence", "confirm": "yes"}))
+            .await;
         assert_eq!(cl_pres["success"], true);
         assert_eq!(counts(), (0, 0, 0, 0, 0));
 
@@ -4462,7 +4508,9 @@ mod tests {
         disp.flush_history_db(now, true);
         assert_eq!(counts(), (1, 1, 1, 1, 1));
 
-        let cl_all = disp.rpc_storageclean(&json!({"target": "all", "confirm": "yes"}));
+        let cl_all = disp
+            .rpc_storageclean(&json!({"target": "all", "confirm": "yes"}))
+            .await;
         assert_eq!(cl_all["success"], true);
         assert_eq!(counts(), (0, 0, 0, 0, 0));
 
@@ -4485,7 +4533,7 @@ mod tests {
         disp.flush_history_db(now, true);
         let (m, h, d, _, _) = counts();
         assert!(m > 0 && h > 0 && d > 0);
-        let reset = disp.rpc_trafficreset();
+        let reset = disp.rpc_trafficreset().await;
         assert_eq!(reset["success"], true);
         let (m, h, d, _, _) = counts();
         assert_eq!((m, h, d), (0, 0, 0));
@@ -4499,9 +4547,11 @@ mod tests {
         let disp = build_dispatcher(&td, false).await;
 
         // Expand to 15m (450 2s cap -> 900 1s ceiling, 900s window) and seed 400 1s frames.
-        let res_expand = disp.rpc_storagepolicyset(&json!({
-            "payload": { "timeslice_2s_minutes": 15 }
-        }));
+        let res_expand = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": { "timeslice_2s_minutes": 15 }
+            }))
+            .await;
         assert_eq!(res_expand["success"], true);
         {
             let mut sring = disp.snapshot_ring.lock().unwrap();
@@ -4526,9 +4576,11 @@ mod tests {
         // Shrink policy to 5m (new_2s_cap = 150, 2x ceiling = 300, retain_secs = 300).
         // Must trim frames older than retain_secs while preserving all 300 1s frames within 5m
         // instead of cutting the window in half to 150 frames.
-        let res_shrink = disp.rpc_storagepolicyset(&json!({
-            "payload": { "timeslice_2s_minutes": 5 }
-        }));
+        let res_shrink = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": { "timeslice_2s_minutes": 5 }
+            }))
+            .await;
         assert_eq!(res_shrink["success"], true);
         assert_eq!(disp.snapshot_2s_cap.load(Ordering::Relaxed), 150);
         {
@@ -4554,9 +4606,11 @@ mod tests {
             }
             assert_eq!(sring.len(), 100);
         }
-        let res_sparse = disp.rpc_storagepolicyset(&json!({
-            "payload": { "timeslice_2s_minutes": 5 }
-        }));
+        let res_sparse = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": { "timeslice_2s_minutes": 5 }
+            }))
+            .await;
         assert_eq!(res_sparse["success"], true);
         {
             let sring = disp.snapshot_ring.lock().unwrap();
