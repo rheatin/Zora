@@ -640,6 +640,9 @@ return view.extend({
 		if (typeof remotePrefs.wallpaper_url === 'string' && typeof zrpc.setCustomWallpaperUrl === 'function' && !hasLS('zora_wallpaper_url') && remotePrefs.wallpaper_url) {
 			zrpc.setCustomWallpaperUrl(remotePrefs.wallpaper_url, true);
 		}
+		if ((remotePrefs.surface === 'flat' || remotePrefs.surface === 'liquid') && !hasLS('zora_surface')) {
+			if (typeof zrpc.applySurfaceMode === 'function') zrpc.applySurfaceMode(remotePrefs.surface);
+		}
 		if (remotePrefs.poll_sec !== undefined && remotePrefs.poll_sec !== null && remotePrefs.poll_sec !== '') {
 			var pSec = Number(remotePrefs.poll_sec);
 			var pNorm = (pSec === 1 || pSec === 2 || pSec === 5) ? pSec : 2;
@@ -6190,6 +6193,13 @@ return view.extend({
 				if (window.ZoraShell && window.ZoraShell.syncThemeButton) window.ZoraShell.syncThemeButton();
 				if (window.ZoraShell && window.ZoraShell.syncStudioUI) window.ZoraShell.syncStudioUI();
 				window.dispatchEvent(new CustomEvent('zora:theme-changed', { detail: { pref: p, mode: resolved } }));
+			} else if (ev.key === 'zora_surface') {
+				if (typeof zrpc.applySurfaceMode === 'function') zrpc.applySurfaceMode(ev.newValue || 'flat');
+				else {
+					var sf = String(ev.newValue || '').trim().toLowerCase() === 'liquid' ? 'liquid' : 'flat';
+					document.documentElement.setAttribute('data-zora-surface', sf);
+					window.dispatchEvent(new CustomEvent('zora:surface-changed', { detail: { surface: sf } }));
+				}
 			}
 		});
 		window.addEventListener('resize', function() {

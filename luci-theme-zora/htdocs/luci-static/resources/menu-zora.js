@@ -719,6 +719,7 @@ function buildOverlayMarkup(ver, hasCore) {
 		'<div id="zora-studio-sub" class="zora-overlay-sub">Zora v' + escHtml(ver) + ' · ' + escHtml(Ltxt('浅色 / 深色 / 自动', 'Light / Dark / Auto')) + '</div></div>' +
 		'<button type="button" class="btn-ghost is-sm" id="zora-studio-close">' + escHtml(T('common.close')) + '</button></div><div style="display:flex;flex-direction:column;gap:14px;">' +
 		grp('zora-studio-lbl-theme', T('studio.theme_mode'), segBtns('data-zora-set-pref', [['light', T('nav.theme_light')], ['dark', T('nav.theme_dark')], ['auto', T('nav.theme_auto')]])) +
+		grp('zora-studio-lbl-surface', T('surface.label'), segBtns('data-zora-set-surface', [['flat', T('surface.flat')], ['liquid', T('surface.liquid')]])) +
 		grp('zora-studio-lbl-wallpaper', T('wallpaper.label'), segBtns('data-zora-set-wallpaper', [['solid', T('wallpaper.solid')], ['bing', T('wallpaper.bing')], ['custom', T('wallpaper.custom')]])) +
 		coreControls +
 		'<div class="switch-row" style="flex-direction:column;align-items:stretch;gap:10px;"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
@@ -870,7 +871,7 @@ function initFrostedWallpaper() {
 		new MutationObserver(function() {
 			clearTimeout(mutTimer);
 			mutTimer = setTimeout(update, 30);
-		}).observe(r, { attributes: true, attributeFilter: ['data-zora-wallpaper', 'data-zora-mode', 'data-darkmode', 'style'] });
+		}).observe(r, { attributes: true, attributeFilter: ['data-zora-wallpaper', 'data-zora-surface', 'data-zora-mode', 'data-darkmode', 'style'] });
 	}
 }
 
@@ -1075,6 +1076,7 @@ return baseclass.extend({
 		initFrostedWallpaper();
 		window.addEventListener('zora:lang-changed', function() { self.syncShellLocale(); });
 		window.addEventListener('zora:wallpaper-changed', function() { self.syncStudioUI(); });
+		window.addEventListener('zora:surface-changed', function() { self.syncStudioUI(); });
 		window.addEventListener('zora:poll-changed', function() { self.syncStudioUI(); });
 		window.addEventListener('zora:slow-poll-changed', function() { self.syncStudioUI(); });
 
@@ -1360,6 +1362,13 @@ return baseclass.extend({
 		var menuFilter = byId('zora-menu-filter');
 		if (menuFilter) menuFilter.addEventListener('input', function() { self.renderMenuGrid(); });
 		root.querySelectorAll('[data-zora-set-pref]').forEach(function(b) { b.addEventListener('click', function() { self.setThemePref(b.getAttribute('data-zora-set-pref')); }); });
+		root.querySelectorAll('[data-zora-set-surface]').forEach(function(b) {
+			b.addEventListener('click', function() {
+				var m = b.getAttribute('data-zora-set-surface') === 'liquid' ? 'liquid' : 'flat';
+				self.setSurfacePref(m);
+				self.showToast(T(m === 'liquid' ? 'surface.switched_liquid' : 'surface.switched_flat'), 'ok');
+			});
+		});
 		root.querySelectorAll('[data-zora-set-wallpaper]').forEach(function(b) {
 			b.addEventListener('click', function() {
 				var m = b.getAttribute('data-zora-set-wallpaper'); self.setWallpaperPref(m);
@@ -1657,7 +1666,7 @@ return baseclass.extend({
 
 		[['zora-menu-drawer-title', T('cmd.menu_title')], ['zora-menu-drawer-sub', T('cmd.menu_sub')], ['zora-menu-close', T('common.close')],
 		 ['zora-studio-title', T('studio.appearance_title')], ['zora-studio-sub', 'Zora v' + ver + ' · ' + Ltxt('浅色 / 深色 / 自动', 'Light / Dark / Auto')], ['zora-studio-close', T('common.close')],
-		 ['zora-studio-lbl-theme', T('studio.theme_mode')], ['zora-studio-lbl-wallpaper', T('wallpaper.label')], ['zora-studio-lbl-poll', T('studio.poll_interval')], ['zora-studio-lbl-slow-poll', T('studio.slow_poll_interval')],
+		 ['zora-studio-lbl-theme', T('studio.theme_mode')], ['zora-studio-lbl-surface', T('surface.label')], ['zora-studio-lbl-wallpaper', T('wallpaper.label')], ['zora-studio-lbl-poll', T('studio.poll_interval')], ['zora-studio-lbl-slow-poll', T('studio.slow_poll_interval')],
 		 ['zora-studio-lbl-bento-title', Ltxt('首页布局', 'Home Layout')], ['zora-studio-lbl-bento-desc', Ltxt('重置所有卡片列宽、行高与显隐状态', 'Reset card widths, heights, and visibility')],
 		 ['zora-studio-reset-bento', T('studio.reset_layout')], ['zora-studio-lbl-fallback-title', Ltxt('主题回退', 'Theme Fallback')],
 		 ['zora-studio-lbl-fallback-desc', Ltxt('通过 UCI 切回官方默认主题，不触碰 fw4 / dnsmasq', 'Switch back to official theme via UCI without touching fw4 or dnsmasq')],
@@ -1666,6 +1675,7 @@ return baseclass.extend({
 		var sysLink = byId('zora-studio-sys-link');
 		if (sysLink) sysLink.innerHTML = escHtml(Ltxt('系统主机名与时区', 'System Hostname & Timezone')) + ' ' + SVG_EXT;
 		[['[data-zora-set-pref="light"]', T('nav.theme_light')], ['[data-zora-set-pref="dark"]', T('nav.theme_dark')], ['[data-zora-set-pref="auto"]', T('nav.theme_auto')],
+		 ['[data-zora-set-surface="flat"]', T('surface.flat')], ['[data-zora-set-surface="liquid"]', T('surface.liquid')],
 		 ['[data-zora-set-wallpaper="solid"]', T('wallpaper.solid')], ['[data-zora-set-wallpaper="bing"]', T('wallpaper.bing')], ['[data-zora-set-wallpaper="custom"]', T('wallpaper.custom')]
 		].forEach(function(p) { var el = document.querySelector(p[0]); if (el) el.textContent = p[1]; });
 		if (byId('zora-update-modal')) this.renderUpdateModal();
@@ -1695,6 +1705,27 @@ return baseclass.extend({
 		this.syncStudioUI();
 		window.dispatchEvent(new CustomEvent('zora:wallpaper-changed', { detail: { wallpaper: m } }));
 	},
+	getSurfacePref: function() {
+		if (zrpc && typeof zrpc.getSurfaceMode === 'function') return zrpc.getSurfaceMode();
+		var attr = document.documentElement.getAttribute('data-zora-surface');
+		if (attr === 'flat' || attr === 'liquid') return attr;
+		try { var ls = localStorage.getItem('zora_surface'); if (ls === 'flat' || ls === 'liquid') return ls; } catch (e) {}
+		return 'flat';
+	},
+	setSurfacePref: function(mode) {
+		var m = String(mode || '').trim().toLowerCase() === 'liquid' ? 'liquid' : 'flat';
+		if (zrpc && typeof zrpc.setSurfaceMode === 'function') {
+			zrpc.setSurfaceMode(m);
+		} else {
+			try { localStorage.setItem('zora_surface', m); } catch (e) {}
+			document.documentElement.setAttribute('data-zora-surface', m);
+			if (hasZoraCore() && zrpc && typeof zrpc.callPrefsSet === 'function') {
+				try { zrpc.callPrefsSet(JSON.stringify({ surface: m })).catch(function() {}); } catch (e) {}
+			}
+			window.dispatchEvent(new CustomEvent('zora:surface-changed', { detail: { surface: m } }));
+		}
+		this.syncStudioUI();
+	},
 
 	scheduleAutoUpdateCheck: function() {
 		var self = this;
@@ -1711,11 +1742,12 @@ return baseclass.extend({
 	},
 
 	syncStudioUI: function() {
-		var pref = this.getThemePref(), wp = this.getWallpaperPref(), pollSec = 2, slowPollSec = 15;
+		var pref = this.getThemePref(), surface = this.getSurfacePref(), wp = this.getWallpaperPref(), pollSec = 2, slowPollSec = 15;
 		try { var pv = Number(localStorage.getItem('zora_poll_sec') || '2'); if (pv === 1 || pv === 2 || pv === 5) pollSec = pv; } catch (e) {}
 		if (typeof zrpc.getSlowPollIntervalSec === 'function') slowPollSec = zrpc.getSlowPollIntervalSec();
 		else { try { var svRaw = localStorage.getItem('zora_slow_poll_sec'); if (svRaw !== null && svRaw !== '') { var sv = Number(svRaw); if (sv === 5 || sv === 15 || sv === 30) slowPollSec = sv; else localStorage.setItem('zora_slow_poll_sec', '15'); } } catch (e) {} }
 		document.querySelectorAll('[data-zora-set-pref]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-zora-set-pref') === pref); });
+		document.querySelectorAll('[data-zora-set-surface]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-zora-set-surface') === surface); });
 		document.querySelectorAll('[data-zora-set-wallpaper]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-zora-set-wallpaper') === wp); });
 		document.querySelectorAll('[data-zora-set-poll]').forEach(function(b) { b.classList.toggle('is-active', Number(b.getAttribute('data-zora-set-poll')) === pollSec); });
 		document.querySelectorAll('[data-zora-set-slow-poll]').forEach(function(b) { b.classList.toggle('is-active', Number(b.getAttribute('data-zora-set-slow-poll')) === slowPollSec); });
@@ -1937,6 +1969,11 @@ return baseclass.extend({
 			{ id: 'act:menu', icon: 'view', group: actGroup, title: Ltxt('打开系统全部菜单 (状态 / 系统 / 服务 / 网络 / VPN)', 'Open All System Menus'), kbd: 'Menu', search: 'menu all categories status system services network vpn 全部菜单 分类', run: function() { self.openMenuDrawer(); } },
 			{ id: 'act:lang', icon: 'action', group: actGroup, title: Ltxt('切换界面语言 (中文 / English)', 'Switch Language (中文 / English)'), kbd: 'Lang', search: 'language lang zh en english chinese 语言 切换', run: function() { self.toggleLanguage(); } },
 			{ id: 'act:theme', icon: 'action', group: actGroup, title: T('nav.theme_cycle'), kbd: 'Theme', search: 'theme dark light auto system mode 浅色 深色 自动 跟随系统 切换', run: function() { self.cycleTheme(); } },
+			{ id: 'act:surface', icon: 'action', group: actGroup, title: T('surface.label') + ' (' + T('surface.flat') + ' / ' + T('surface.liquid') + ')', kbd: 'Glass', search: 'surface liquid glass flat style 材质 液态玻璃 玻璃 毛玻璃', run: function() {
+				var next = self.getSurfacePref() === 'liquid' ? 'flat' : 'liquid';
+				self.setSurfacePref(next);
+				self.showToast(T(next === 'liquid' ? 'surface.switched_liquid' : 'surface.switched_flat'), 'ok');
+			} },
 			{ id: 'act:studio', icon: 'view', group: actGroup, title: Ltxt('打开 Zora 外观设置与主题回退 (Bootstrap)', 'Open Appearance & Theme Fallback'), kbd: 'Theme', search: 'studio theme fallback bootstrap 外观 回退 主题', run: function() { self.openStudio(); } }
 		];
 		if (hasCore) {

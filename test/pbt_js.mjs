@@ -2711,7 +2711,7 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 
 	// 6) Rust PREF_KEYS + strict validators + tests.
 	assert.ok(rpcRust.includes('"palette",') && rpcRust.includes('"palette_custom",') && rpcRust.includes('"iface_colors",') && rpcRust.includes('"site_probes",') && rpcRust.includes('"stun_servers",'), 'PREF_KEYS must export palette keys, site_probes, and stun_servers');
-	assert.ok(rpcRust.includes('const PREF_KEYS: [&str; 18]'), 'PREF_KEYS length must be 18');
+	assert.ok(rpcRust.includes('const PREF_KEYS: [&str; 19]'), 'PREF_KEYS length must be 19');
 	assert.ok(rpcRust.includes('fn is_hex_rgb(s: &str) -> bool') && rpcRust.includes('obj.len() > 32') && rpcRust.includes('"invalid palette_custom"') && rpcRust.includes('"invalid iface_colors"'), 'Rust validation for palette_custom/iface_colors missing');
 	assert.ok(rpcRust.includes('test_prefsset_palette_custom_and_iface_colors_validation'), 'Rust palette validation test missing');
 });
@@ -2843,6 +2843,56 @@ check('P6.25 Apps custom date calendar + AutoDirect manual policy group route_to
 	assert.ok(overviewSrc.includes("zrpc.callAppStats('custom', res.startDate, res.endDate)"), 'Apps calendar Apply must query custom start/end');
 	assert.ok(widgetsSrc.includes("callAutoDirectAct('route_to', domName, grp)") && widgetsSrc.includes('zora-ad-route-pop') && widgetsSrc.includes("Array.isArray(d.groups)"), 'AutoDirect row must open dynamic policy group routing menu');
 	assert.ok(css.includes('.zora-ad-route-pop') && /zora-ad-route-item\s*\{[^}]*flex-shrink:\s*0[^}]*min-height:\s*32px/.test(css) && css.includes('.zora-apps-cal-btn'), 'CSS styles for route menu (non-shrinking 32px items) and apps calendar missing');
+});
+
+check('P6.26 Optional Liquid Glass surface: SSR seed, pre-paint hydration, Light/Dark & reduced-transparency CSS', () => {
+	const headerSrc = fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/ucode/template/themes/zora/header.ut'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const rules = parseCssRules(css);
+
+	// 1) header.ut SSR reads pj.surface from ui_prefs.json and seeds data-zora-surface on <html>.
+	assert.ok(/let\s+srv_surface\s*=\s*'flat'/.test(headerSrc), 'header.ut must initialize srv_surface to flat');
+	assert.ok(/pj\.surface\s*==\s*'flat'\s*\|\|\s*pj\.surface\s*==\s*'liquid'/.test(headerSrc), 'header.ut must validate pj.surface against flat|liquid');
+	assert.ok(/<html\b[^>]*data-zora-surface="\{\{\s*srv_surface\s*\}\}"/.test(headerSrc), 'header.ut <html> root must seed data-zora-surface from srv_surface');
+
+	// 2) Pre-paint script hydrates zora_surface from localStorage BEFORE cascade.css loads (zero FOUC).
+	const headEnd = headerSrc.indexOf('</head>');
+	const surfPrepaintIdx = headerSrc.indexOf("localStorage.getItem('zora_surface')");
+	const cssLinkIdx = headerSrc.indexOf('rel="stylesheet" href="{{ media }}/cascade.css');
+	assert.ok(surfPrepaintIdx > 0 && cssLinkIdx > surfPrepaintIdx && surfPrepaintIdx < headEnd, 'zora_surface pre-paint must run inside <head> before cascade.css');
+	assert.ok(/r\.setAttribute\('data-zora-surface',\s*lsSurf\)/.test(headerSrc), 'pre-paint must apply validated localStorage zora_surface');
+
+	// 3) cascade.css defines html[data-zora-surface="liquid"] Light, Dark, ambient mesh, and prefers-reduced-transparency overrides.
+	const liquidLight = rules.find((r) => !r.media && r.selectors.includes('html[data-zora-surface="liquid"]'));
+	assert.ok(liquidLight, 'cascade.css missing Light html[data-zora-surface="liquid"] token block');
+	assert.ok(liquidLight.decls['--card-backdrop'] && liquidLight.decls['--rail-backdrop'] && liquidLight.decls['--card-fill'], 'Light liquid block must define backdrop and fill tokens');
+
+	const liquidDark = rules.find((r) => !r.media && r.selectors.includes('html[data-zora-mode="dark"][data-zora-surface="liquid"]'));
+	assert.ok(liquidDark, 'cascade.css missing Dark html[data-zora-mode="dark"][data-zora-surface="liquid"] token block');
+	assert.ok(liquidDark.decls['--card-backdrop'] && liquidDark.decls['--card-fill'] && liquidDark.decls['--rim-top'], 'Dark liquid block must define backdrop, fill, and rim tokens');
+
+	const hasMeshLight = rules.some((r) => !r.media && r.selectors.some((s) => s.includes('html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] body')) && /radial-gradient/i.test(r.decls['background'] || ''));
+	const hasMeshDark = rules.some((r) => !r.media && r.selectors.some((s) => s.includes('html[data-zora-mode="dark"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] body')) && /radial-gradient/i.test(r.decls['background'] || ''));
+	assert.ok(hasMeshLight && hasMeshDark, 'cascade.css must define Light and Dark ambient radial mesh canvases for liquid + solid');
+
+	const rtLight = rules.find((r) => /prefers-reduced-transparency:\s*reduce/i.test(r.media) && r.selectors.includes('html[data-zora-surface="liquid"]'));
+	const rtDark = rules.find((r) => /prefers-reduced-transparency:\s*reduce/i.test(r.media) && r.selectors.includes('html[data-zora-mode="dark"][data-zora-surface="liquid"]'));
+	assert.ok(rtLight && rtLight.decls['--card-backdrop'] === 'none' && rtLight.decls['--rail-backdrop'] === 'none', 'prefers-reduced-transparency must override Light liquid tokens');
+	assert.ok(rtDark && rtDark.decls['--card-backdrop'] === 'none' && rtDark.decls['--rail-backdrop'] === 'none', 'prefers-reduced-transparency must override Dark liquid tokens');
+	const rtBlurOff = rules.some((r) => /prefers-reduced-transparency:\s*reduce/i.test(r.media) && r.selectors.some((s) => s.includes('html[data-zora-surface="liquid"]')) && /none/i.test(r.decls['backdrop-filter'] || ''));
+	assert.ok(rtBlurOff, 'prefers-reduced-transparency must explicitly disable backdrop-filter on liquid surfaces');
+
+	// 4) Backend PREF_KEYS (Rust + Lua) and UI controls (menu-zora.js + settings.js) wire "surface".
+	const rpcRust = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/rpc_write_config.rs'), 'utf8');
+	const appsLua = fs.readFileSync(path.join(REPO_ROOT, 'root/usr/lib/lua/zora/apps.lua'), 'utf8');
+	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const rustPrefKeysMatch = rpcRust.match(/const\s+PREF_KEYS:\s*\[&str;\s*\d+\]\s*=\s*\[[\s\S]*?\];/);
+	assert.ok(rustPrefKeysMatch && rustPrefKeysMatch[0].includes('"surface"'), 'rpc_write_config.rs PREF_KEYS must include "surface"');
+	const luaPrefKeysMatch = appsLua.match(/local\s+PREF_KEYS\s*=\s*\{[^}]*\}/);
+	assert.ok(luaPrefKeysMatch && /\bsurface\s*=\s*true\b/.test(luaPrefKeysMatch[0]), 'apps.lua PREF_KEYS must include surface = true');
+	assert.ok(menuSrc.includes('data-zora-set-surface'), 'menu-zora.js must wire data-zora-set-surface');
+	assert.ok(settingsSrc.includes('data-set-surface'), 'settings.js must wire data-set-surface');
 });
 
 // ============================================================================

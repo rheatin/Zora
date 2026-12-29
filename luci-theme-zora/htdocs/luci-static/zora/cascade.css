@@ -4446,3 +4446,316 @@ html[data-zora-mode="dark"] .zora-check-item.is-opt, html[data-darkmode="true"] 
 }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-diag-probe-row { background: rgba(255, 255, 255, 0.032); border-color: rgba(255, 255, 255, 0.06); }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-diag-probe-tag { background: rgba(255, 255, 255, 0.05); border-color: rgba(255, 255, 255, 0.08); }
+
+/* === 11. OPTIONAL LIQUID GLASS SURFACE (html[data-zora-surface="liquid"]) === */
+/* Scoped strictly to [data-zora-surface="liquid"] so default flat mode stays 100% pixel-identical. */
+html[data-zora-surface="liquid"] {
+	--glass-blur-1: blur(22px) saturate(185%) brightness(1.04);
+	--glass-blur-2: blur(26px) saturate(195%) brightness(1.05);
+	--glass-blur-3: blur(28px) saturate(190%);
+	--card-backdrop: var(--glass-blur-1);
+	--rail-backdrop: var(--glass-blur-2);
+	--canvas-bg: #eef3fa;
+	--ink-primary: #171B24;
+	--ink-secondary: #4C5566;
+	--ink-muted: #6A7487;
+	--btn-ink: rgba(23, 27, 36, 0.90);
+	--rim-top: rgba(255, 255, 255, 0.92);
+	--rim-bottom: rgba(255, 255, 255, 0.38);
+	--card-bg: rgba(252, 254, 255, 0.62);
+	/* Keep exactly 2 gradient layers on --card-fill/--rail-fill so desktop data-zora-frosted="1" keeps var(--zora-frosted-bg) in fixed slot 3. */
+	--card-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.50) 0%, rgba(255, 255, 255, 0.06) 44%, rgba(255, 255, 255, 0) 100%), linear-gradient(168deg, rgba(255, 255, 255, 0.68) 0%, rgba(244, 248, 255, 0.54) 100%);
+	--card-border: rgba(255, 255, 255, 0.56);
+	--card-inset-glow: inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 -1px 0 rgba(255, 255, 255, 0.26), inset 0 0 24px rgba(255, 255, 255, 0.18);
+	--card-shadow: 0 10px 30px -12px rgba(22, 34, 62, 0.14), 0 2px 8px -2px rgba(22, 34, 62, 0.06);
+	--rail-bg: rgba(252, 254, 255, 0.68);
+	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.56) 0%, rgba(255, 255, 255, 0.08) 48%, rgba(255, 255, 255, 0) 100%), linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(245, 249, 255, 0.60) 100%);
+	--rail-border: rgba(255, 255, 255, 0.62);
+	--rail-shadow: 0 12px 32px -12px rgba(22, 34, 62, 0.16), 0 2px 6px rgba(22, 34, 62, 0.06);
+	--topbar-shadow: 0 12px 30px -12px rgba(22, 34, 62, 0.15), 0 2px 6px rgba(22, 34, 62, 0.06);
+	--dock-shadow: 0 20px 44px -12px rgba(22, 34, 62, 0.22), 0 4px 12px -2px rgba(22, 34, 62, 0.08);
+	--overlay-bg: rgba(250, 252, 255, 0.76);
+	--overlay-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.52) 0%, rgba(255, 255, 255, 0.08) 40%, rgba(255, 255, 255, 0) 100%), linear-gradient(170deg, rgba(252, 254, 255, 0.80) 0%, rgba(244, 248, 255, 0.70) 100%);
+	--overlay-border: rgba(255, 255, 255, 0.64);
+	--overlay-shadow: 0 24px 56px -14px rgba(18, 28, 52, 0.22), 0 4px 14px -2px rgba(18, 28, 52, 0.08);
+	--popover-bg: var(--overlay-fill);
+	--surface-pure: rgba(255, 255, 255, 0.58);
+	--surface-recessed: rgba(24, 36, 62, 0.055);
+	--surface-recessed-hover: rgba(24, 36, 62, 0.095);
+	--surface-well: rgba(24, 36, 62, 0.052);
+	--well-shadow: inset 0 1px 2px rgba(20, 32, 58, 0.08), 0 1px 0 rgba(255, 255, 255, 0.78);
+	--hairline: rgba(26, 38, 66, 0.095);
+	--hairline-strong: rgba(26, 38, 66, 0.17);
+	--pill-raised-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, rgba(246, 250, 255, 0.78) 100%);
+	--pill-raised-border: rgba(255, 255, 255, 0.74);
+	--pill-raised-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 2px 8px -2px rgba(22, 34, 62, 0.12);
+	--pill-flat-bg: rgba(255, 255, 255, 0.36);
+	--pill-flat-border: rgba(255, 255, 255, 0.52);
+	--pill-flat-hover: rgba(255, 255, 255, 0.68);
+	--pill-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0) 68%);
+	--pill-hover-bg: rgba(255, 255, 255, 0.78);
+	--btn-ghost-bg: rgba(255, 255, 255, 0.48);
+	--btn-ghost-bg-hover: rgba(255, 255, 255, 0.78);
+	--btn-ghost-border: rgba(255, 255, 255, 0.60);
+	--btn-ghost-border-hover: rgba(255, 255, 255, 0.84);
+	--btn-ghost-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88), 0 2px 6px -2px rgba(22, 34, 62, 0.08);
+	--btn-ghost-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 4px 12px -3px rgba(22, 34, 62, 0.12);
+	--fade-mask: linear-gradient(to top, rgba(244, 248, 255, 0.94) 12%, rgba(244, 248, 255, 0) 100%);
+}
+
+html[data-zora-mode="dark"][data-zora-surface="liquid"],
+html[data-darkmode="true"][data-zora-surface="liquid"] {
+	--glass-blur-1: blur(22px) saturate(185%) brightness(1.04);
+	--glass-blur-2: blur(26px) saturate(195%) brightness(1.05);
+	--glass-blur-3: blur(28px) saturate(190%);
+	--card-backdrop: var(--glass-blur-1);
+	--rail-backdrop: var(--glass-blur-2);
+	--canvas-bg: #0b0f18;
+	--ink-primary: #F1F5FD;
+	--ink-secondary: #B4C0D4;
+	--ink-muted: #8492AA;
+	--btn-ink: rgba(241, 245, 253, 0.92);
+	--rim-top: rgba(255, 255, 255, 0.22);
+	--rim-bottom: rgba(148, 197, 255, 0.12);
+	--card-bg: rgba(24, 30, 44, 0.52);
+	--card-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.015) 42%, rgba(255, 255, 255, 0) 100%), linear-gradient(168deg, rgba(30, 36, 52, 0.56) 0%, rgba(18, 22, 34, 0.44) 100%);
+	--card-border: rgba(255, 255, 255, 0.14);
+	--card-inset-glow: inset 0 1px 0 rgba(255, 255, 255, 0.20), inset 0 -1px 0 rgba(125, 211, 252, 0.08), inset 0 0 24px rgba(255, 255, 255, 0.03);
+	--card-shadow: 0 14px 36px -12px rgba(2, 6, 18, 0.58), 0 2px 8px -2px rgba(2, 6, 18, 0.34);
+	--rail-bg: rgba(26, 32, 48, 0.60);
+	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.02) 48%, rgba(255, 255, 255, 0) 100%), linear-gradient(180deg, rgba(32, 39, 56, 0.64) 0%, rgba(19, 24, 38, 0.52) 100%);
+	--rail-border: rgba(255, 255, 255, 0.16);
+	--rail-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 14px 36px -12px rgba(2, 6, 18, 0.62), 0 2px 8px rgba(2, 6, 18, 0.36);
+	--topbar-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 14px 34px -12px rgba(2, 6, 18, 0.58), 0 2px 8px rgba(2, 6, 18, 0.34);
+	--dock-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 22px 48px -12px rgba(2, 6, 18, 0.72), 0 4px 12px rgba(2, 6, 18, 0.42);
+	--overlay-bg: rgba(24, 30, 44, 0.74);
+	--overlay-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 40%, rgba(255, 255, 255, 0) 100%), linear-gradient(170deg, rgba(30, 36, 52, 0.76) 0%, rgba(17, 21, 34, 0.68) 100%);
+	--overlay-border: rgba(255, 255, 255, 0.17);
+	--overlay-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 26px 60px -14px rgba(0, 4, 14, 0.74);
+	--popover-bg: var(--overlay-fill);
+	--surface-pure: rgba(255, 255, 255, 0.075);
+	--surface-recessed: rgba(6, 10, 22, 0.36);
+	--surface-recessed-hover: rgba(255, 255, 255, 0.11);
+	--surface-well: rgba(6, 10, 22, 0.40);
+	--well-shadow: inset 0 1px 2px rgba(0, 4, 14, 0.48), 0 1px 0 rgba(255, 255, 255, 0.08);
+	--hairline: rgba(210, 226, 255, 0.11);
+	--hairline-strong: rgba(210, 226, 255, 0.20);
+	--pill-raised-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.19) 0%, rgba(255, 255, 255, 0.09) 100%);
+	--pill-raised-border: rgba(255, 255, 255, 0.22);
+	--pill-raised-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 4px 12px -3px rgba(2, 6, 18, 0.44);
+	--pill-flat-bg: rgba(255, 255, 255, 0.065);
+	--pill-flat-border: rgba(255, 255, 255, 0.12);
+	--pill-flat-hover: rgba(255, 255, 255, 0.13);
+	--pill-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0) 68%);
+	--pill-hover-bg: rgba(255, 255, 255, 0.15);
+	--btn-ghost-bg: rgba(255, 255, 255, 0.075);
+	--btn-ghost-bg-hover: rgba(255, 255, 255, 0.15);
+	--btn-ghost-border: rgba(255, 255, 255, 0.14);
+	--btn-ghost-border-hover: rgba(255, 255, 255, 0.24);
+	--btn-ghost-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 2px 8px -2px rgba(2, 6, 18, 0.34);
+	--btn-ghost-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 4px 12px -2px rgba(2, 6, 18, 0.42);
+	--fade-mask: linear-gradient(to top, rgba(20, 25, 38, 0.94) 12%, rgba(20, 25, 38, 0) 100%);
+}
+
+/* Liquid Glass over photo wallpapers (Bing / Custom): slightly denser translucent tint for WCAG AA readability while preserving desktop data-zora-frosted="1" */
+html[data-zora-surface="liquid"][data-zora-wallpaper="bing"],
+html[data-zora-surface="liquid"][data-zora-wallpaper="custom"] {
+	--card-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.04) 44%, rgba(255, 255, 255, 0) 100%), linear-gradient(168deg, rgba(255, 255, 255, 0.72) 0%, rgba(246, 250, 255, 0.60) 100%);
+	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.48) 0%, rgba(255, 255, 255, 0.06) 48%, rgba(255, 255, 255, 0) 100%), linear-gradient(180deg, rgba(255, 255, 255, 0.76) 0%, rgba(246, 250, 255, 0.66) 100%);
+}
+html[data-zora-mode="dark"][data-zora-surface="liquid"][data-zora-wallpaper="bing"],
+html[data-darkmode="true"][data-zora-surface="liquid"][data-zora-wallpaper="bing"],
+html[data-zora-mode="dark"][data-zora-surface="liquid"][data-zora-wallpaper="custom"],
+html[data-darkmode="true"][data-zora-surface="liquid"][data-zora-wallpaper="custom"] {
+	--card-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0.01) 42%, rgba(255, 255, 255, 0) 100%), linear-gradient(168deg, rgba(24, 30, 44, 0.66) 0%, rgba(14, 18, 28, 0.56) 100%);
+	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 48%, rgba(255, 255, 255, 0) 100%), linear-gradient(180deg, rgba(26, 32, 48, 0.72) 0%, rgba(15, 20, 32, 0.62) 100%);
+}
+
+/* Ambient Mesh Canvas for Liquid Glass + Solid Wallpaper (replaces matte paper grain with luminous refractive depth) */
+html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] body,
+html[data-zora-surface="liquid"]:not([data-zora-wallpaper]) body {
+	background:
+		radial-gradient(62% 54% at 12% 10%, rgba(147, 197, 253, 0.34) 0%, rgba(147, 197, 253, 0) 68%),
+		radial-gradient(56% 52% at 88% 14%, rgba(167, 243, 208, 0.28) 0%, rgba(167, 243, 208, 0) 66%),
+		radial-gradient(58% 54% at 78% 86%, rgba(216, 180, 254, 0.26) 0%, rgba(216, 180, 254, 0) 68%),
+		radial-gradient(52% 48% at 18% 88%, rgba(253, 230, 138, 0.18) 0%, rgba(253, 230, 138, 0) 65%),
+		#eef3fa;
+	background-attachment: fixed;
+}
+html[data-zora-mode="dark"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] body,
+html[data-darkmode="true"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] body,
+html[data-zora-mode="dark"][data-zora-surface="liquid"]:not([data-zora-wallpaper]) body,
+html[data-darkmode="true"][data-zora-surface="liquid"]:not([data-zora-wallpaper]) body {
+	background:
+		radial-gradient(62% 54% at 14% 12%, rgba(56, 189, 248, 0.20) 0%, rgba(56, 189, 248, 0) 68%),
+		radial-gradient(58% 52% at 86% 16%, rgba(99, 102, 241, 0.22) 0%, rgba(99, 102, 241, 0) 66%),
+		radial-gradient(56% 54% at 78% 86%, rgba(16, 185, 129, 0.15) 0%, rgba(16, 185, 129, 0) 68%),
+		radial-gradient(52% 48% at 18% 86%, rgba(168, 85, 247, 0.14) 0%, rgba(168, 85, 247, 0) 65%),
+		#0b0f18;
+	background-attachment: fixed;
+}
+@media (max-width: 760px) {
+	html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] body,
+	html[data-zora-surface="liquid"]:not([data-zora-wallpaper]) body {
+		background-attachment: scroll;
+	}
+}
+/* Disable cotton paper grain in Liquid + Solid mode so the mesh remains silky glass */
+html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] body::before,
+html[data-zora-surface="liquid"]:not([data-zora-wallpaper]) body::before,
+html[data-zora-mode="dark"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] body::before,
+html[data-darkmode="true"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] body::before,
+html[data-zora-mode="dark"][data-zora-surface="liquid"]:not([data-zora-wallpaper]) body::before,
+html[data-darkmode="true"][data-zora-surface="liquid"]:not([data-zora-wallpaper]) body::before {
+	background-image: none;
+	opacity: 0;
+}
+
+/* Restore 24px liquid glass geometry, full specular rim, and inset glow even on Solid wallpaper */
+html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] .bento-card,
+html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section) {
+	border-radius: 24px;
+	box-shadow: var(--card-shadow);
+}
+html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] .bento-card::after,
+html[data-zora-mode="dark"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] .bento-card::after,
+html[data-darkmode="true"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] .bento-card::after {
+	background: var(--card-fill);
+	box-shadow: var(--card-inset-glow);
+}
+html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section),
+html[data-zora-mode="dark"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section),
+html[data-darkmode="true"][data-zora-surface="liquid"][data-zora-wallpaper="solid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section) {
+	background: var(--card-fill);
+	box-shadow: var(--card-inset-glow), var(--card-shadow);
+}
+html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] .bento-card::before,
+html[data-zora-surface="liquid"][data-zora-wallpaper="solid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section)::before {
+	box-shadow: inset 0 1px 0 var(--rim-top), inset 0 -1px 0 var(--rim-bottom);
+}
+
+/* Coherent translucent inner glass controls (drawer cards/wells, segmented tracks, ghost buttons, pills) */
+html[data-zora-surface="liquid"] .zora-drawer-card {
+	background: linear-gradient(180deg, rgba(255, 255, 255, 0.66) 0%, rgba(246, 250, 255, 0.48) 100%);
+	border-color: rgba(255, 255, 255, 0.62);
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88), 0 4px 14px -4px rgba(22, 34, 62, 0.10);
+}
+html[data-zora-mode="dark"][data-zora-surface="liquid"] .zora-drawer-card,
+html[data-darkmode="true"][data-zora-surface="liquid"] .zora-drawer-card {
+	background: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.04) 100%);
+	border-color: rgba(255, 255, 255, 0.14);
+	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 6px 18px -6px rgba(2, 6, 18, 0.46);
+}
+html[data-zora-surface="liquid"] .zora-drawer-well,
+html[data-zora-surface="liquid"] .seg,
+html[data-zora-surface="liquid"] .seg-control,
+html[data-zora-surface="liquid"] .zora-dh-seg,
+html[data-zora-surface="liquid"] .zora-settings-pills {
+	background: rgba(255, 255, 255, 0.34);
+	border-color: rgba(255, 255, 255, 0.50);
+	box-shadow: inset 0 1px 2px rgba(20, 32, 58, 0.08), 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+html[data-zora-mode="dark"][data-zora-surface="liquid"] .zora-drawer-well,
+html[data-darkmode="true"][data-zora-surface="liquid"] .zora-drawer-well,
+html[data-zora-mode="dark"][data-zora-surface="liquid"] .seg,
+html[data-darkmode="true"][data-zora-surface="liquid"] .seg,
+html[data-zora-mode="dark"][data-zora-surface="liquid"] .seg-control,
+html[data-darkmode="true"][data-zora-surface="liquid"] .seg-control,
+html[data-zora-mode="dark"][data-zora-surface="liquid"] .zora-dh-seg,
+html[data-darkmode="true"][data-zora-surface="liquid"] .zora-dh-seg,
+html[data-zora-mode="dark"][data-zora-surface="liquid"] .zora-settings-pills,
+html[data-darkmode="true"][data-zora-surface="liquid"] .zora-settings-pills {
+	background: rgba(6, 10, 22, 0.38);
+	border-color: rgba(255, 255, 255, 0.12);
+	box-shadow: inset 0 1px 2px rgba(0, 4, 14, 0.48), 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+html[data-zora-surface="liquid"] .btn-ghost:not(.is-bare):not(.is-ico):not(.is-danger-txt),
+html[data-zora-surface="liquid"] .zora-pill {
+	background-color: var(--btn-ghost-bg);
+	background-image: var(--pill-sheen);
+	border-color: var(--btn-ghost-border);
+	box-shadow: var(--btn-ghost-shadow);
+}
+@media (hover: hover) and (pointer: fine) {
+	html[data-zora-surface="liquid"] .btn-ghost:not(.is-bare):not(.is-ico):not(.is-danger-txt):hover:not([disabled]),
+	html[data-zora-surface="liquid"] .zora-pill:hover {
+		background-color: var(--btn-ghost-bg-hover);
+		border-color: var(--btn-ghost-border-hover);
+		box-shadow: var(--btn-ghost-shadow-hover);
+	}
+}
+
+/* Accessibility: Reduced Transparency ALWAYS disables Liquid Glass blur and restores solid surfaces */
+@media (prefers-reduced-transparency: reduce) {
+	html[data-zora-surface="liquid"] {
+		--glass-blur-1: none;
+		--glass-blur-2: none;
+		--glass-blur-3: none;
+		--card-backdrop: none;
+		--rail-backdrop: none;
+		--card-bg: #F8FAFD;
+		--card-fill: #F8FAFD;
+		--rail-bg: #F8FAFD;
+		--rail-fill: #F8FAFD;
+		--overlay-bg: #F8FAFD;
+		--overlay-fill: #F8FAFD;
+		--popover-bg: #F8FAFD;
+		--card-border: var(--hairline-strong);
+		--rail-border: var(--hairline-strong);
+		--overlay-border: var(--hairline-strong);
+		--card-inset-glow: none;
+		--surface-recessed: #E7EDF6;
+		--surface-well: #DFE7F3;
+		--btn-ghost-bg: #FFFFFF;
+		--btn-ghost-border: var(--hairline-strong);
+	}
+	html[data-zora-mode="dark"][data-zora-surface="liquid"],
+	html[data-darkmode="true"][data-zora-surface="liquid"] {
+		--glass-blur-1: none;
+		--glass-blur-2: none;
+		--glass-blur-3: none;
+		--card-backdrop: none;
+		--rail-backdrop: none;
+		--card-bg: #171C28;
+		--card-fill: #171C28;
+		--rail-bg: #171C28;
+		--rail-fill: #171C28;
+		--overlay-bg: #1B2130;
+		--overlay-fill: #1B2130;
+		--popover-bg: #1B2130;
+		--card-border: var(--hairline-strong);
+		--rail-border: var(--hairline-strong);
+		--overlay-border: var(--hairline-strong);
+		--card-inset-glow: none;
+		--surface-recessed: #202738;
+		--surface-well: #121722;
+		--btn-ghost-bg: #1F2636;
+		--btn-ghost-border: var(--hairline-strong);
+	}
+	html[data-zora-surface="liquid"] .bento-card::after,
+	html[data-zora-surface="liquid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section),
+	html[data-zora-surface="liquid"] .zora-topbar::before,
+	html[data-zora-surface="liquid"] .zora-bottom-dock::after,
+	html[data-zora-surface="liquid"] .bento-edit-toolbar,
+	html[data-zora-surface="liquid"] .cbi-page-actions,
+	html[data-zora-surface="liquid"] .glass-overlay-panel,
+	html[data-zora-surface="liquid"] .zora-drawer-card,
+	html[data-zora-surface="liquid"] .zora-drawer-well,
+	html[data-zora-surface="liquid"] .seg,
+	html[data-zora-surface="liquid"] .seg-control,
+	html[data-zora-surface="liquid"] .zora-pill,
+	html[data-zora-surface="liquid"] .zora-theme-only-card {
+		backdrop-filter: none !important;
+		-webkit-backdrop-filter: none !important;
+		background-image: none !important;
+		background-color: var(--card-bg) !important;
+	}
+	html[data-zora-surface="liquid"] .zora-drawer-well,
+	html[data-zora-surface="liquid"] .seg,
+	html[data-zora-surface="liquid"] .seg-control {
+		background-color: var(--surface-recessed) !important;
+	}
+	html[data-zora-surface="liquid"] .glass-overlay-panel {
+		background-color: var(--overlay-bg) !important;
+	}
+}
