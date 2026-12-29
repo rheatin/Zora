@@ -2021,6 +2021,7 @@ impl ZoraDispatcher {
         if let Err(msg) = self.ensure_writable("honkpoll") {
             return json!({ "success": false, "running": true, "error": msg });
         }
+        let _poll_guard = self.honkpoll_lock.lock().await;
 
         let info = self.honk.detect_engine().await;
         let conns_live = if info.engine != "none" {
@@ -2057,7 +2058,6 @@ impl ZoraDispatcher {
             prev_seen,
             prev_ct,
             prev_wan,
-            prev_capped,
             mut ring,
         ) = {
             let mut ram = self
@@ -2071,7 +2071,6 @@ impl ZoraDispatcher {
                 std::mem::take(&mut ram.seen),
                 std::mem::take(&mut ram.ct),
                 ram.wan.take(),
-                ram.live.capped.clone(),
                 ram.live.ring.clone(),
             )
         };
@@ -2499,7 +2498,7 @@ impl ZoraDispatcher {
             }
         }
 
-        let new_live = TrafficLiveSlim {
+        let mut new_live = TrafficLiveSlim {
             ts: now,
             dt: dt_secs_rounded,
             dt_ms: dt_ms_u,
@@ -2517,7 +2516,7 @@ impl ZoraDispatcher {
                     .map(|(k, v)| (k, LenientU64(v)))
                     .collect(),
             ),
-            capped: prev_capped,
+            capped: HashMap::new(),
             ring,
         };
         let (committed, snapshot_doc) = {
@@ -2528,6 +2527,8 @@ impl ZoraDispatcher {
             if ram.reset_epoch != reset_epoch {
                 (false, None)
             } else {
+                // Preserve live capped-client mutations applied while unlocked during conntrack scan.
+                new_live.capped = std::mem::take(&mut ram.live.capped);
                 ram.seen = cur_seen;
                 ram.ct = cur_ct;
                 ram.wan = new_wan;
@@ -4486,6 +4487,16 @@ impl ZoraDispatcher {
                 .unwrap_or_else(|e| e.into_inner());
             g.stat_key = None;
             g.snapshot = Arc::new(BlockedDomainsSnapshot::default());
+            {
+                let mut ring = self
+                    .snapshot_ring
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                crate::timeslice::resize_snapshot_ring(
+                    &mut ring,
+                    crate::timeslice::SNAPSHOT_RING_CAP,
+                );
+            }
         }
         warn!(
             rss_kb,
@@ -8689,6 +8700,19 @@ exec sleep 60
         let disp = build_test_dispatcher(&dir, false).await;
         let snap = disp.load_blocked_domains_snapshot();
         assert_eq!(snap.blocked.len(), 1);
+        {
+            let mut sring = disp.snapshot_ring.lock().unwrap();
+            for i in 0..240u64 {
+                sring.push_back(TickSnapshot {
+                    ts: 20_000 + i,
+                    dt_ms: 1000,
+                    dn_bytes: 100,
+                    dn_bps: 100,
+                    ..TickSnapshot::default()
+                });
+            }
+            assert_eq!(sring.len(), 240);
+        }
 
         // On 2 GB router (2048 MB -> soft=160 MiB, hard=245 MiB):
         // Normal 61-90 MiB RSS must produce 0 watermark hits.
@@ -8696,13 +8720,14 @@ exec sleep 60
         assert!(!disp.enforce_adaptive_memory_watermark_for(90_000, 2048, 1055));
         assert!(!disp.enforce_adaptive_memory_watermark_for(160 * 1024, 2048, 1110));
 
-        // Crossing soft (>160 MiB) triggers once, preserving blocked_domains_cache.
+        // Crossing soft (>160 MiB) triggers once, preserving blocked_domains_cache & snapshot_ring.
         assert!(disp.enforce_adaptive_memory_watermark_for(160 * 1024 + 512, 2048, 2000));
         {
             let guard = disp.blocked_domains_cache.lock().unwrap();
             assert!(guard.stat_key.is_some());
             assert_eq!(guard.snapshot.blocked.len(), 1);
         }
+        assert_eq!(disp.snapshot_ring.lock().unwrap().len(), 240);
 
         // Within 120s soft cooldown -> skipped (no thrashing).
         assert!(!disp.enforce_adaptive_memory_watermark_for(165 * 1024, 2048, 2055));
@@ -8714,7 +8739,8 @@ exec sleep 60
             assert!(guard.stat_key.is_some());
         }
 
-        // Crossing hard (>245 MiB) respects 60s minimum cooldown, then clears blocked_domains_cache.
+        // Crossing hard (>245 MiB) respects 60s minimum cooldown, then clears blocked_domains_cache
+        // and trims snapshot_ring down to SNAPSHOT_RING_CAP (150 frames).
         assert!(!disp.enforce_adaptive_memory_watermark_for(246 * 1024, 2048, 2179));
         assert!(disp.enforce_adaptive_memory_watermark_for(246 * 1024, 2048, 2180));
         {
@@ -8722,6 +8748,10 @@ exec sleep 60
             assert!(guard.stat_key.is_none());
             assert!(guard.snapshot.blocked.is_empty());
         }
+        assert_eq!(
+            disp.snapshot_ring.lock().unwrap().len(),
+            crate::timeslice::SNAPSHOT_RING_CAP
+        );
 
         // On 256/512/1024 MB routers (soft=96 MiB), 97 MiB triggers once cooldown passes,
         // while on 4096 MB (soft=160 MiB, hard=256 MiB), 150 MiB does not trigger.
@@ -9627,6 +9657,56 @@ exec sleep 60
         assert_eq!(live2.ts, now);
         assert_eq!(live2.dt, 2);
         assert_eq!(live2.dt_ms, 2000);
+    }
+
+    #[tokio::test]
+    async fn test_honkpoll_preserves_live_capped_and_serializes_concurrent_polls() {
+        let dir = TestDir::new("honkpoll-capped-and-lock");
+        let disp = Arc::new(build_test_dispatcher(&dir, false).await);
+        let t0 = now_unix_secs();
+        let base_ms = 50_000u64;
+
+        // Initial cold baseline poll.
+        let r0 = disp.honkpoll_with_conns_at(t0, base_ms, "honk", &[]);
+        assert_eq!(r0["success"], json!(true));
+
+        // Populate capped clients via replace_live_capped_set and verify honkpoll_with_conns_at preserves them.
+        let mut capped = std::collections::BTreeSet::new();
+        capped.insert("192.168.1.42".to_string());
+        capped.insert("192.168.1.99".to_string());
+        assert!(disp.replace_live_capped_set(&capped));
+
+        let r1 = disp.honkpoll_with_conns_at(t0 + 1, base_ms + 1000, "honk", &[]);
+        assert_eq!(r1["success"], json!(true));
+        let live1 = disp.current_live_traffic();
+        assert_eq!(live1.capped.get("192.168.1.42"), Some(&true));
+        assert_eq!(live1.capped.get("192.168.1.99"), Some(&true));
+        assert_eq!(live1.capped.len(), 2);
+
+        // Remove one IP via clear_live_capped_ip and verify subsequent honkpoll preserves the removal.
+        disp.clear_live_capped_ip("192.168.1.42");
+        let r2 = disp.honkpoll_with_conns_at(t0 + 2, base_ms + 2000, "honk", &[]);
+        assert_eq!(r2["success"], json!(true));
+        let live2 = disp.current_live_traffic();
+        assert!(!live2.capped.contains_key("192.168.1.42"));
+        assert_eq!(live2.capped.get("192.168.1.99"), Some(&true));
+        assert_eq!(live2.capped.len(), 1);
+
+        // Verify honkpoll_lock serializes rpc_honkpoll: while the lock is held, rpc_honkpoll waits
+        // rather than racing on traffic_ram baselines, and succeeds cleanly once released.
+        let guard = disp.honkpoll_lock.lock().await;
+        let disp_bg = Arc::clone(&disp);
+        let handle = tokio::spawn(async move { disp_bg.rpc_honkpoll().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !handle.is_finished(),
+            "rpc_honkpoll must wait on honkpoll_lock instead of racing"
+        );
+        drop(guard);
+        let res = handle.await.unwrap();
+        assert_eq!(res["success"], json!(true));
+        let live3 = disp.current_live_traffic();
+        assert_eq!(live3.capped.get("192.168.1.99"), Some(&true));
     }
 
 }

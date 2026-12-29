@@ -598,7 +598,7 @@ return view.extend({
 		if (this.surface === 'settings') {
 			return safeCall(zrpc.callCapabilities()).then(function(cap) {
 				cap = cap || {};
-				self._applyLiveCapabilities(cap);
+				if (Object.keys(cap).length) self._applyLiveCapabilities(cap);
 				return Promise.all([safeCall(zrpc.hydrateRemotePrefs()), safeCall(zrpc.callList('0'))]).then(function(r) {
 					var inv = r[1] || {};
 					if (!Object.keys(cap).length && !Object.keys(inv).length) { self.themeOnly = true; return []; }
@@ -639,7 +639,8 @@ return view.extend({
 	},
 
 	_applyLiveCapabilities: function(caps) {
-		var ok = !!(caps && caps.supports_1s_sampling === true);
+		if (!caps || typeof caps !== 'object' || !Object.keys(caps).length) return;
+		var ok = caps.supports_1s_sampling === true;
 		if (typeof zrpc.setLive1sSupport === 'function') zrpc.setLive1sSupport(ok);
 		this._supports1s = ok;
 		if (this.settingsCtrl && caps) this.settingsCtrl.caps = caps;
