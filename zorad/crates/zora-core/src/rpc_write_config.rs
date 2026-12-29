@@ -2763,6 +2763,7 @@ impl ZoraDispatcher {
             let _ = fs::remove_file(&p);
             self.invalidate_path(&p);
         }
+        self.reset_traffic_ram_state();
         Ok(())
     }
 }

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
@@ -32,8 +32,8 @@ use crate::params::{param_bool, param_csv, param_i64, param_str, param_usize};
 use crate::ringlog::{DnsLogEntry, FlowLogEntry, PersistentRingLog};
 use crate::snapshot::SnapshotHub;
 use crate::state::{
-    adaptive_memory_limits_kb, de_bool_map_or_empty, de_bool_or_false, de_dev_4way_map,
-    de_map_or_empty, de_opt_bool, de_opt_map, de_opt_number, de_opt_string, de_opt_u64_lenient,
+    adaptive_memory_limits_kb, de_bool_or_false, de_dev_4way_map,
+    de_opt_bool, de_opt_map, de_opt_string,
     de_string_or_default, de_u64_lenient, de_u64_map_or_empty, de_vec_or_empty, collect_lan_devs,
     detect_wan_dev, detect_wan_devs, extract_ep_ip, format_local_day, format_local_hour,
     is_excluded_lan_dev, is_private_or_special_ip, is_private_or_special_ipv6,
@@ -47,13 +47,16 @@ use crate::state::{
     read_uci_section_exists, read_uci_static_hosts, read_uptime_secs, read_wg_uapi_socket,
     scan_procs, snapshot_2s_cap, statvfs_storage, udp_port_listening, JsonFileCache, MaybeObj,
     MemoryCredibility,
-    ProcEntry, SummaryCache, TelemetryTruncation,
+    ProcEntry, SummaryCache, TelemetryTruncation, TrafficLiveSlim, TrafficRamState,
 };
-use crate::write_util::{append_evlog, read_json_object_fresh};
+use crate::write_util::{append_evlog, read_json_object_fresh, write_json_atomic};
 use crate::wal::{
     WalConfig, WalDnsSample, WalIpSample, WalStatus, WalStore, WAL_COMPACT_BYTES,
 };
 use crate::{is_allowed_external, is_write_method, ubus_method_specs};
+
+/// How long a 1s sampling demand stays active after the last subscriber request.
+pub(crate) const LIVE_1S_DEMAND_TTL_MS: u64 = 15_000;
 
 /// Runtime path configuration for [`ZoraDispatcher`]. All paths are strictly read-only in M1
 /// except the isolated tmpfs WAL directory (`wal_dir`).
@@ -136,6 +139,12 @@ pub struct ZoraDispatcher {
     pub(crate) last_watermark_evict_ts: AtomicU64,
     pub(crate) last_timeslice_archive_ts: AtomicU64,
     pub(crate) honk_pending_legacy_cleaned: AtomicBool,
+    /// Pure-RAM honkpoll state: seen/ct/wan baselines + live rates/ring.
+    pub(crate) traffic_ram: Mutex<TrafficRamState>,
+    /// Monotonic milliseconds of the last active 1s live-sampling demand.
+    pub(crate) last_1s_demand_ms: AtomicU64,
+    /// Monotonic anchor for sub-second sample dt and demand TTL math.
+    pub(crate) started_at: Instant,
 }
 
 impl ZoraDispatcher {
@@ -192,6 +201,21 @@ impl ZoraDispatcher {
                 sp.timeslice_bucket_sec,
             ),
         ));
+        let mut traffic_ram = TrafficRamState::default();
+        let now_sec = now_unix_secs();
+        if let Some(mut live) =
+            read_json_typed::<TrafficLiveSlim>(&cfg.tmp_dir.join("zora-traffic-live.json"))
+        {
+            if live.ts > 0 && now_sec.saturating_sub(live.ts) <= 120 {
+                if live.dt_ms == 0 {
+                    live.dt_ms = live.dt.max(1).saturating_mul(1000);
+                }
+                if live.dt == 0 && live.dt_ms > 0 {
+                    live.dt = ((live.dt_ms + 500) / 1000).max(1);
+                }
+                traffic_ram.live = live;
+            }
+        }
         Self {
             cfg,
             cache,
@@ -222,6 +246,9 @@ impl ZoraDispatcher {
             last_watermark_evict_ts: AtomicU64::new(0),
             last_timeslice_archive_ts: AtomicU64::new(0),
             honk_pending_legacy_cleaned: AtomicBool::new(false),
+            traffic_ram: Mutex::new(traffic_ram),
+            last_1s_demand_ms: AtomicU64::new(0),
+            started_at: Instant::now(),
         }
     }
 
@@ -237,6 +264,163 @@ impl ZoraDispatcher {
     /// Returns `true` while the in-process `logread -f` brute-force watcher child is alive.
     pub fn logread_alive(&self) -> bool {
         self.logread_alive.load(Ordering::Acquire)
+    }
+
+    /// Monotonic milliseconds since this dispatcher was constructed (never wall-clock jitter).
+    pub(crate) fn mono_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// Mark an active 1s live-sampling demand at the current monotonic instant.
+    pub(crate) fn note_1s_demand(&self) {
+        self.note_1s_demand_at(self.mono_ms());
+    }
+
+    pub(crate) fn note_1s_demand_at(&self, now_ms: u64) {
+        self.last_1s_demand_ms.store(now_ms.max(1), Ordering::Release);
+    }
+
+    pub(crate) fn is_1s_demand_active(&self) -> bool {
+        self.is_1s_demand_active_at(self.mono_ms())
+    }
+
+    pub(crate) fn is_1s_demand_active_at(&self, now_ms: u64) -> bool {
+        let last = self.last_1s_demand_ms.load(Ordering::Acquire);
+        last > 0 && now_ms.saturating_sub(last) <= LIVE_1S_DEMAND_TTL_MS
+    }
+
+    /// Actual scheduler sample cadence at a given monotonic instant: 1s while demanded, else 2s.
+    #[cfg(test)]
+    pub(crate) fn active_live_sample_sec_at(&self, now_ms: u64) -> u64 {
+        if self.is_1s_demand_active_at(now_ms) {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Actual scheduler sample cadence right now: 1s while a subscriber demands it, else 2s.
+    pub(crate) fn active_live_sample_sec(&self) -> u64 {
+        if self.is_1s_demand_active() {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Return the authoritative live traffic snapshot from RAM (lazy-seeding from an existing
+    /// tmpfs snapshot only when RAM has never been populated, e.g. offline tests or a fresh boot).
+    pub(crate) fn current_live_traffic(&self) -> TrafficLiveSlim {
+        let disk_path = self.tmp_path("zora-traffic-live.json");
+        let mut ram = self
+            .traffic_ram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ram.live.ts == 0
+            && ram.live.bps.is_empty()
+            && ram.live.conns.is_empty()
+            && ram.live.ring.is_empty()
+        {
+            if let Some(live) = read_json_typed::<TrafficLiveSlim>(&disk_path) {
+                ram.live = live;
+            }
+        }
+        ram.live.clone()
+    }
+
+    /// Flush the current in-RAM live traffic snapshot to `/tmp/zora-traffic-live.json`
+    /// for external inspectors. Throttling is enforced by callers; this method always writes.
+    pub(crate) fn flush_live_traffic_snapshot(&self) -> bool {
+        if self.cfg.read_only {
+            return false;
+        }
+        let path = self.tmp_path("zora-traffic-live.json");
+        let doc = {
+            let ram = self
+                .traffic_ram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ram.live.ts == 0
+                && ram.live.bps.is_empty()
+                && ram.live.conns.is_empty()
+                && ram.live.ring.is_empty()
+            {
+                return false;
+            }
+            serde_json::to_value(&ram.live).unwrap_or(Value::Null)
+        };
+        if write_json_atomic(&path, &doc, 0o644).is_ok() {
+            self.cache.invalidate(&path);
+            let now_ms = self.mono_ms();
+            let mut ram = self
+                .traffic_ram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ram.last_live_snapshot_write_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replace the in-RAM capped-client set and mirror the live snapshot when it changed.
+    pub(crate) fn replace_live_capped_set(
+        &self,
+        capped: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        let _ = self.current_live_traffic();
+        let new_map: HashMap<String, bool> =
+            capped.iter().map(|ip| (ip.clone(), true)).collect();
+        let changed = {
+            let mut ram = self
+                .traffic_ram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ram.live.capped == new_map {
+                false
+            } else {
+                ram.live.capped = new_map;
+                ram.generation = ram.generation.wrapping_add(1);
+                true
+            }
+        };
+        if changed {
+            self.flush_live_traffic_snapshot();
+        }
+        changed
+    }
+
+    pub(crate) fn clear_live_capped_ip(&self, ip: &str) {
+        let _ = self.current_live_traffic();
+        let removed = {
+            let mut ram = self
+                .traffic_ram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let removed = ram.live.capped.remove(ip).is_some();
+            if removed {
+                ram.generation = ram.generation.wrapping_add(1);
+            }
+            removed
+        };
+        if removed {
+            self.flush_live_traffic_snapshot();
+        }
+    }
+
+    /// Reset pure-RAM traffic state (used by `trafficreset`).
+    pub(crate) fn reset_traffic_ram_state(&self) {
+        let mut ram = self
+            .traffic_ram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ram.seen.clear();
+        ram.ct.clear();
+        ram.wan = None;
+        ram.live = TrafficLiveSlim::default();
+        ram.last_sample_ms = None;
+        ram.last_live_snapshot_write_ms = 0;
+        ram.generation = ram.generation.wrapping_add(1);
     }
 
     /// Synchronously flush dirty kernel eBPF IP counters and DNS samples to the Delta WAL.
@@ -1287,6 +1471,8 @@ impl ZoraDispatcher {
             "mem_mb": mem_mb,
             "mem_total_mb": mem_mb,
             "recommend_full": recommend_full,
+            "supports_1s_sampling": true,
+            "live_sample_sec": if self.cfg.read_only { 2 } else { self.active_live_sample_sec() },
             "ebpf": {
                 "active": ebpf_st.active,
                 "degraded_reason": ebpf_st.degraded_reason,
@@ -1772,6 +1958,11 @@ impl ZoraDispatcher {
     // 5. trafficlive
     // =========================================================================
     async fn rpc_trafficlive(&self, params: &Value) -> Value {
+        let want_1s = param_bool(params, "want_1s", false)
+            || param_str(params, "poll_sec", "") == "1";
+        if want_1s {
+            self.note_1s_demand();
+        }
         let range = param_str(params, "range", "today");
         let day_raw = param_str(params, "day", "");
         let day_sel = if is_yyyy_mm_dd(&day_raw) {
@@ -1785,10 +1976,18 @@ impl ZoraDispatcher {
             .or_else(|| (!start_at.is_empty()).then(|| start_at.parse::<i64>().ok()).flatten());
         let e_ts = param_i64(params, "end_ts")
             .or_else(|| (!end_at.is_empty()).then(|| end_at.parse::<i64>().ok()).flatten());
+        let live_generation = {
+            let ram = self
+                .traffic_ram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ram.generation
+        };
         let cache_key = format!(
-            "{range}|{day_sel}|{start_at}|{end_at}|{}|{}",
+            "{range}|{day_sel}|{start_at}|{end_at}|{}|{}|{live_generation}|{}",
             s_ts.map(|v| v.to_string()).unwrap_or_default(),
             e_ts.map(|v| v.to_string()).unwrap_or_default(),
+            if want_1s { 1 } else { 0 },
         );
         self.snapshots
             .trafficlive
@@ -1812,8 +2011,7 @@ impl ZoraDispatcher {
         let e_ts = param_i64(params, "end_ts")
             .or_else(|| (!end_at.is_empty()).then(|| end_at.parse::<i64>().ok()).flatten());
 
-        let live: TrafficLiveSlim =
-            read_json_typed(&self.tmp_path("zora-traffic-live.json")).unwrap_or_default();
+        let live = self.current_live_traffic();
         let hist: TrafficHistSlim =
             read_json_typed::<TrafficHistSlim>(&self.tmp_path("zora-traffic-hist.json"))
                 .filter(|h| h.hours.is_some() || h.days.is_some())
@@ -2175,7 +2373,8 @@ impl ZoraDispatcher {
             "ct_max": read_u64_file(Path::new("/proc/sys/net/netfilter/nf_conntrack_max")).unwrap_or(262144),
         });
 
-        let live_ring: Vec<TrafficRingSampleSlim> = if !is_hist { live.ring } else { Vec::new() };
+        let live_ring = if !is_hist { live.ring } else { Vec::new() };
+        let sample_sec = self.active_live_sample_sec();
 
         json!({
             "success": true,
@@ -2188,6 +2387,9 @@ impl ZoraDispatcher {
             "end_ts": e_ts,
             "ts": now,
             "sample_ts": live.ts,
+            "sample_sec": sample_sec,
+            "dt": live.dt,
+            "dt_ms": live.dt_ms,
             "wan_dev": detect_wan_dev(),
             "lan_dev": lan_info.primary_dev,
             "lan_devs": lan_info.devs,
@@ -3072,22 +3274,10 @@ impl ZoraDispatcher {
             dev_by_mac.insert(dv.mac.clone(), dv);
         }
 
-        let live: Option<TrafficLiveNoRingSlim> =
-            read_json_typed(&self.tmp_path("zora-traffic-live.json"));
-        let live_fresh = live
-            .as_ref()
-            .map(|l| l.ts > 0 && now.saturating_sub(l.ts) <= 120)
-            .unwrap_or(false);
-        let live_bps = if live_fresh {
-            live.as_ref().map(|l| &l.bps)
-        } else {
-            None
-        };
-        let live_conns = if live_fresh {
-            live.as_ref().map(|l| &l.conns)
-        } else {
-            None
-        };
+        let live = self.current_live_traffic();
+        let live_fresh = live.ts > 0 && now.saturating_sub(live.ts) <= 120;
+        let live_bps = if live_fresh { Some(&live.bps) } else { None };
+        let live_conns = if live_fresh { Some(&live.conns) } else { None };
 
         let hist: Option<TrafficHistHoursSlim> =
             read_json_typed::<TrafficHistHoursSlim>(&self.tmp_path("zora-traffic-hist.json"))
@@ -5663,6 +5853,12 @@ impl RpcDispatcher for ZoraDispatcher {
             "ebpf": ebpf,
         })
     }
+
+    fn note_live_demand(&self, want_1s: bool) {
+        if want_1s {
+            self.note_1s_demand();
+        }
+    }
 }
 
 // =============================================================================
@@ -5677,111 +5873,6 @@ struct DnsIpEntrySlim {
     t: u64,
     #[serde(default, deserialize_with = "de_string_or_default")]
     a: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct TrafficBpsSlim {
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    du: u64,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    dd: u64,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    pu: u64,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    pd: u64,
-}
-
-#[derive(Debug, Default, Deserialize, Serialize)]
-struct TrafficRingSampleSlim {
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    ts: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "de_opt_number"
-    )]
-    dt: Option<serde_json::Number>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "de_opt_u64_lenient"
-    )]
-    dn: Option<u64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "de_opt_u64_lenient"
-    )]
-    up: Option<u64>,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    dd: u64,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    du: u64,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    pd: u64,
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    pu: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "de_opt_u64_lenient"
-    )]
-    bdd: Option<u64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "de_opt_u64_lenient"
-    )]
-    bdu: Option<u64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "de_opt_u64_lenient"
-    )]
-    bpd: Option<u64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "de_opt_u64_lenient"
-    )]
-    bpu: Option<u64>,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct LenientU64(u64);
-
-impl<'de> Deserialize<'de> for LenientU64 {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        de_u64_lenient(de).map(Self)
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct TrafficLiveSlim {
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    ts: u64,
-    #[serde(default, deserialize_with = "de_map_or_empty")]
-    bps: HashMap<String, MaybeObj<TrafficBpsSlim>>,
-    #[serde(default, deserialize_with = "de_u64_map_or_empty")]
-    conns: HashMap<String, u64>,
-    #[serde(default, deserialize_with = "de_opt_map")]
-    direct_conns: Option<HashMap<String, LenientU64>>,
-    #[serde(default, deserialize_with = "de_opt_map")]
-    proxy_conns: Option<HashMap<String, LenientU64>>,
-    #[serde(default, deserialize_with = "de_bool_map_or_empty")]
-    capped: HashMap<String, bool>,
-    #[serde(default, deserialize_with = "de_vec_or_empty")]
-    ring: Vec<TrafficRingSampleSlim>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct TrafficLiveNoRingSlim {
-    #[serde(default, deserialize_with = "de_u64_lenient")]
-    ts: u64,
-    #[serde(default, deserialize_with = "de_map_or_empty")]
-    bps: HashMap<String, MaybeObj<TrafficBpsSlim>>,
-    #[serde(default, deserialize_with = "de_u64_map_or_empty")]
-    conns: HashMap<String, u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -60,6 +60,8 @@ pub trait RpcDispatcher: Send + Sync {
         params: serde_json::Value,
     ) -> Result<serde_json::Value, RpcDispatchError>;
     async fn ws_snapshot(&self) -> serde_json::Value;
+    /// Optional hint that a live subscriber currently wants 1s sampling (no-op by default).
+    fn note_live_demand(&self, _want_1s: bool) {}
 }
 
 #[derive(Debug, thiserror::Error)]

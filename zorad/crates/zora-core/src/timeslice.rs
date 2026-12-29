@@ -210,6 +210,14 @@ impl SliceLatency {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct TickSnapshot {
     pub ts: u64,
+    /// Actual sample interval in milliseconds (0 => legacy default 2s).
+    #[serde(default)]
+    pub dt_ms: u64,
+    /// Exact raw bytes observed in this interval (used for lossless rollups when dt_ms > 0).
+    #[serde(default)]
+    pub dn_bytes: u64,
+    #[serde(default)]
+    pub up_bytes: u64,
     pub dn_bps: u64,
     pub up_bps: u64,
     pub clients: Vec<SliceClient>,
@@ -368,6 +376,8 @@ struct MinuteAccumulator {
     ts: u64,
     bucket_sec: u32,
     last_ts: u64,
+    last_tick_ms: u64,
+    explicit_elapsed_ms: u64,
     samples: u32,
     dn_bytes: u64,
     up_bytes: u64,
@@ -389,6 +399,8 @@ impl MinuteAccumulator {
             ts: bucket_ts,
             bucket_sec: bucket_sec.max(1),
             last_ts: bucket_ts,
+            last_tick_ms: 0,
+            explicit_elapsed_ms: 0,
             samples: 0,
             dn_bytes: 0,
             up_bytes: 0,
@@ -406,15 +418,35 @@ impl MinuteAccumulator {
     }
 
     fn feed(&mut self, snap: &TickSnapshot, latency: Option<SliceLatency>, max_flows: usize) {
-        let tick_sec = TICK_INTERVAL_SEC as u128;
+        let tick_ms = if snap.dt_ms > 0 {
+            snap.dt_ms as u128
+        } else {
+            (TICK_INTERVAL_SEC as u128) * 1000
+        };
+        let scale = |bps: u64| -> u128 { (bps as u128).saturating_mul(tick_ms) / 1000 };
+        let tick_ms_u64 = tick_ms.min(u64::MAX as u128) as u64;
+        self.last_tick_ms = tick_ms_u64;
+        if snap.dt_ms > 0 {
+            self.explicit_elapsed_ms = self.explicit_elapsed_ms.saturating_add(tick_ms_u64);
+        }
         self.samples = self.samples.saturating_add(1);
         self.last_ts = self.last_ts.max(snap.ts);
+        let total_dn = if snap.dt_ms > 0 {
+            snap.dn_bytes as u128
+        } else {
+            snap.dn_bps as u128 * (TICK_INTERVAL_SEC as u128)
+        };
+        let total_up = if snap.dt_ms > 0 {
+            snap.up_bytes as u128
+        } else {
+            snap.up_bps as u128 * (TICK_INTERVAL_SEC as u128)
+        };
         self.dn_bytes = self
             .dn_bytes
-            .saturating_add(snap.dn_bps.saturating_mul(TICK_INTERVAL_SEC));
+            .saturating_add(total_dn.min(u64::MAX as u128) as u64);
         self.up_bytes = self
             .up_bytes
-            .saturating_add(snap.up_bps.saturating_mul(TICK_INTERVAL_SEC));
+            .saturating_add(total_up.min(u64::MAX as u128) as u64);
         self.max_tick_clients = self
             .max_tick_clients
             .max(snap.total_clients.max(snap.clients.len()));
@@ -436,19 +468,19 @@ impl MinuteAccumulator {
             }
             acc.total_bytes = acc
                 .total_bytes
-                .saturating_add((c.total_bps as u128).saturating_mul(tick_sec));
+                .saturating_add(scale(c.total_bps));
             acc.direct_bytes = acc
                 .direct_bytes
-                .saturating_add((c.direct_bps as u128).saturating_mul(tick_sec));
+                .saturating_add(scale(c.direct_bps));
             acc.proxy_bytes = acc
                 .proxy_bytes
-                .saturating_add((c.proxy_bps as u128).saturating_mul(tick_sec));
+                .saturating_add(scale(c.proxy_bps));
             acc.dn_bytes = acc
                 .dn_bytes
-                .saturating_add((c.dn_bps as u128).saturating_mul(tick_sec));
+                .saturating_add(scale(c.dn_bps));
             acc.up_bytes = acc
                 .up_bytes
-                .saturating_add((c.up_bps as u128).saturating_mul(tick_sec));
+                .saturating_add(scale(c.up_bps));
             acc.bytes = acc.bytes.saturating_add(c.bytes);
             for a in &c.apps {
                 let aacc = acc.apps.entry(a.app.clone()).or_default();
@@ -457,19 +489,19 @@ impl MinuteAccumulator {
                 }
                 aacc.dn_bytes = aacc
                     .dn_bytes
-                    .saturating_add((a.dn_bps as u128).saturating_mul(tick_sec));
+                    .saturating_add(scale(a.dn_bps));
                 aacc.up_bytes = aacc
                     .up_bytes
-                    .saturating_add((a.up_bps as u128).saturating_mul(tick_sec));
+                    .saturating_add(scale(a.up_bps));
                 aacc.total_bytes = aacc
                     .total_bytes
-                    .saturating_add((a.total_bps as u128).saturating_mul(tick_sec));
+                    .saturating_add(scale(a.total_bps));
                 aacc.direct_bytes = aacc
                     .direct_bytes
-                    .saturating_add((a.direct_bps as u128).saturating_mul(tick_sec));
+                    .saturating_add(scale(a.direct_bps));
                 aacc.proxy_bytes = aacc
                     .proxy_bytes
-                    .saturating_add((a.proxy_bps as u128).saturating_mul(tick_sec));
+                    .saturating_add(scale(a.proxy_bps));
                 aacc.bytes = aacc.bytes.saturating_add(a.bytes);
                 aacc.is_direct |= a.is_direct;
                 aacc.is_proxy |= a.is_proxy;
@@ -488,7 +520,7 @@ impl MinuteAccumulator {
             }
             acc.total_bytes = acc
                 .total_bytes
-                .saturating_add((a.total_bps as u128).saturating_mul(tick_sec));
+                .saturating_add(scale(a.total_bps));
         }
 
         let flow_acc_cap = max_flows.saturating_mul(6).max(300);
@@ -508,10 +540,10 @@ impl MinuteAccumulator {
             acc.is_final |= f.is_final;
             acc.dn_bytes = acc
                 .dn_bytes
-                .saturating_add((f.dn_bps as u128).saturating_mul(tick_sec));
+                .saturating_add(scale(f.dn_bps));
             acc.up_bytes = acc
                 .up_bytes
-                .saturating_add((f.up_bps as u128).saturating_mul(tick_sec));
+                .saturating_add(scale(f.up_bps));
             acc.bytes = acc.bytes.saturating_add(f.bytes);
         }
 
@@ -524,12 +556,19 @@ impl MinuteAccumulator {
         let bsec = self.bucket_sec.max(1) as u64;
         let elapsed_sec: u64 = if sealed {
             bsec
+        } else if self.explicit_elapsed_ms > 0 {
+            self.explicit_elapsed_ms.div_ceil(1000).clamp(1, bsec)
         } else {
-            self.last_ts
+            let last_ms = self
+                .last_tick_ms
+                .max(TICK_INTERVAL_SEC * 1000);
+            let elapsed_ms = self
+                .last_ts
                 .saturating_sub(self.ts)
-                .saturating_add(TICK_INTERVAL_SEC)
-                .max((self.samples as u64).saturating_mul(TICK_INTERVAL_SEC))
-                .clamp(TICK_INTERVAL_SEC, bsec)
+                .saturating_mul(1000)
+                .saturating_add(last_ms)
+                .max((self.samples as u64).saturating_mul(last_ms));
+            elapsed_ms.div_ceil(1000).clamp(1, bsec)
         };
         let div = elapsed_sec as u128;
         let total_clients = self
@@ -1731,7 +1770,9 @@ pub fn record_tick_snapshot_with_limits(
         if snap.ts < last.ts {
             return;
         }
-        if snap.ts == last.ts || snap.ts.saturating_sub(last.ts) < 2 {
+        if snap.ts == last.ts
+            || (snap.ts.saturating_sub(last.ts) < 2 && snap.dt_ms == 0 && last.dt_ms == 0)
+        {
             ring.pop_back();
         }
     }
@@ -3082,6 +3123,9 @@ mod tests {
         let rolled1 = mring.record_tick(
             &TickSnapshot {
                 ts: 1202,
+                dt_ms: 0,
+                dn_bytes: 0,
+                up_bytes: 0,
                 dn_bps: 100,
                 up_bps: 20,
                 clients: vec![c10_t1],
@@ -3123,6 +3167,9 @@ mod tests {
         let rolled2 = mring.record_tick(
             &TickSnapshot {
                 ts: 1210,
+                dt_ms: 0,
+                dn_bytes: 0,
+                up_bytes: 0,
                 dn_bps: 300,
                 up_bps: 60,
                 clients: vec![c10_t2, client("192.168.1.11", 50)],
@@ -3200,6 +3247,9 @@ mod tests {
         mring.record_tick(
             &TickSnapshot {
                 ts: 3010,
+                dt_ms: 0,
+                dn_bytes: 0,
+                up_bytes: 0,
                 dn_bps: 200,
                 up_bps: 40,
                 clients: vec![c1],
@@ -3228,6 +3278,9 @@ mod tests {
         assert!(mring.record_tick(
             &TickSnapshot {
                 ts: 3070,
+                dt_ms: 0,
+                dn_bytes: 0,
+                up_bytes: 0,
                 dn_bps: 400,
                 up_bps: 80,
                 clients: vec![c2, c3],
@@ -3300,6 +3353,9 @@ mod tests {
             mring.record_tick(
                 &TickSnapshot {
                     ts,
+                    dt_ms: 0,
+                    dn_bytes: 0,
+                    up_bytes: 0,
                     dn_bps: 100 + m * 50,
                     up_bps: 20,
                     clients: vec![client("192.168.1.10", 100 + m * 50)],
@@ -3603,6 +3659,9 @@ mod tests {
             mring.record_tick(
                 &TickSnapshot {
                     ts: base_ts + m * 60 + 5,
+                    dt_ms: 0,
+                    dn_bytes: 0,
+                    up_bytes: 0,
                     dn_bps: 100 + m * 10,
                     up_bps: 20,
                     clients: vec![client("192.168.1.50", 120 + m * 10)],
@@ -3957,6 +4016,9 @@ mod tests {
         mring.record_tick(
             &TickSnapshot {
                 ts: 1804,
+                dt_ms: 0,
+                dn_bytes: 0,
+                up_bytes: 0,
                 dn_bps: 3000,
                 up_bps: 600,
                 clients: vec![c],
@@ -4138,6 +4200,9 @@ mod tests {
             mring.record_tick(
                 &TickSnapshot {
                     ts: base_ts + 60 + i * 2,
+                    dt_ms: 0,
+                    dn_bytes: 0,
+                    up_bytes: 0,
                     dn_bps: 300,
                     up_bps: 0,
                     clients: vec![c],
@@ -4283,6 +4348,9 @@ mod tests {
             mring_inner.record_tick(
                 &TickSnapshot {
                     ts: base_ts + 60 + i * 2,
+                    dt_ms: 0,
+                    dn_bytes: 0,
+                    up_bytes: 0,
                     dn_bps: 300,
                     up_bps: 0,
                     clients: vec![c_hot],
@@ -4510,6 +4578,9 @@ mod tests {
                 mring.record_tick(
                     &TickSnapshot {
                         ts: base_ts + 60 + i * 2,
+                        dt_ms: 0,
+                        dn_bytes: 0,
+                        up_bytes: 0,
                         dn_bps: 300,
                         up_bps: 0,
                         clients: vec![c_hot],
