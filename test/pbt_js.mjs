@@ -4655,8 +4655,10 @@ await checkAsync('P6.37b modules fail-closed unsigned, strict UI URL and postMes
 	sb2.ctx.document.getElementById = (id) => elems[id] || null;
 	sb2.ctx.ZoraShell = { confirm: () => confirmDef.promise, showToast: () => {} };
 
+	assert.equal(isSafeUiUrl('/luci-static/zora-modules/zora.example.probe/ui/index.html', 'zora.example.probe'), true);
+	assert.equal(isSafeUiUrl('/luci-static/zora-modules/zora.example.probe/ui/../x.html', 'zora.example.probe'), false);
 	ctrl.openModuleViewer('zora.example.probe');
-	assert.equal(elems['zora-mod-iframe'].src, '/api/v1/modules/zora.example.probe/ui/index.html', 'ui_entry ui/index.html must not duplicate /ui/ui/');
+	assert.equal(elems['zora-mod-iframe'].src, '/luci-static/zora-modules/zora.example.probe/ui/index.html', 'ui_entry ui/index.html must not duplicate /ui/ui/');
 	assert.equal(elems['zora-mod-viewer-card'].hidden, false);
 	assert.equal(bus.count('message'), 1, 'opening viewer must register one message listener');
 

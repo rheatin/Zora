@@ -71,19 +71,24 @@ function isSafeUiUrl(url, id) {
 	var u = String(url || '').trim();
 	if (!u || u.charAt(0) !== '/' || u.charAt(1) === '/') return false;
 	if (/[\s\\\u0000-\u001f?#]/.test(u)) return false;
-	var encId = '';
+	var bases = ['/api/v1/modules/', '/luci-static/zora-modules/'];
+	var matchedBase = '', encId = '';
+	for (var bi = 0; bi < bases.length; bi++) {
+		if (u.indexOf(bases[bi]) === 0) { matchedBase = bases[bi]; break; }
+	}
+	if (!matchedBase) return false;
 	if (id != null && String(id) !== '') {
 		var sid = String(id);
 		if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(sid)) return false;
 		encId = encodeURIComponent(sid);
 	} else {
-		var mm = /^\/api\/v1\/modules\/([^\/]+)\//.exec(u);
-		if (!mm) return false;
-		try { var did = decodeURIComponent(mm[1]); } catch (e) { return false; }
+		var rest0 = u.slice(matchedBase.length), sl = rest0.indexOf('/');
+		if (sl <= 0) return false;
+		encId = rest0.slice(0, sl);
+		try { var did = decodeURIComponent(encId); } catch (e) { return false; }
 		if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(did)) return false;
-		encId = mm[1];
 	}
-	var prefix = '/api/v1/modules/' + encId + '/';
+	var prefix = matchedBase + encId + '/';
 	if (u.indexOf(prefix) !== 0) return false;
 	var rest = u.slice(prefix.length);
 	if (!rest) return false;
@@ -345,12 +350,15 @@ return baseclass.extend({
 		if (!viewerCard || !host) return;
 		var entry = moduleUiEntry(mod), rawUrl = String(mod.ui_url || mod.uiUrl || '').trim();
 		if (entry.indexOf('ui/') === 0) entry = entry.slice(3);
-		var url = rawUrl || (entry ? '/api/v1/modules/' + encodeURIComponent(moduleIdOf(mod)) + '/ui/' + entry.split('/').map(encodeURIComponent).join('/') : '');
+		var isLuci = (typeof location !== 'undefined' && location && String(location.pathname || '').indexOf('/cgi-bin/luci') === 0);
+		var uiBase = isLuci ? '/luci-static/zora-modules/' : '/api/v1/modules/';
+		var url = rawUrl || (entry ? uiBase + encodeURIComponent(moduleIdOf(mod)) + '/ui/' + entry.split('/').map(encodeURIComponent).join('/') : '');
 		if (!isSafeUiUrl(url, moduleIdOf(mod))) {
 			toast(L('模块 UI 地址无效或未提供', 'Module UI URL is missing or unsafe'), 'warn');
 			return;
 		}
 		this.closeModuleViewer();
+		if (typeof this._closeAutoDirectConfig === 'function') this._closeAutoDirectConfig();
 		var name = String(mod.name || mod.title || moduleIdOf(mod));
 		if (titleEl) titleEl.textContent = name + ' · ' + L('模块界面', 'Module UI');
 		var csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; form-action 'none'";
