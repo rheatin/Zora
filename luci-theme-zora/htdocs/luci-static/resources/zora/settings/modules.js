@@ -364,11 +364,23 @@ return baseclass.extend({
 		var csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; form-action 'none'";
 		// Do not set iframe `csp=` (CSPEE): uhttpd does not echo a matching HTTP CSP header, which makes Chromium block the frame.
 		// Isolation is enforced via `sandbox="allow-scripts"` (opaque null origin, no cookies/storage/same-origin access).
-		host.innerHTML = '<iframe id="zora-mod-iframe" class="zora-mod-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer" data-intended-csp="' + esc(csp) + '" title="' + esc(name) + '" style="width:100%;min-height:460px;border:1px solid var(--hairline);border-radius:12px;background:var(--surface-pure);"></iframe>';
+		host.innerHTML = '<iframe id="zora-mod-iframe" class="zora-mod-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer" data-intended-csp="' + esc(csp) + '" title="' + esc(name) + '" style="width:100%;min-height:460px;border:0;border-radius:14px;background:transparent;"></iframe>';
 		var iframe = gEl('zora-mod-iframe');
-		if (iframe) iframe.src = url;
+		var postTheme = function() {
+			if (!iframe || !iframe.contentWindow) return;
+			var mode = (document && document.documentElement && document.documentElement.getAttribute('data-zora-mode')) || 'dark';
+			try { iframe.contentWindow.postMessage({ type: 'zora-theme', mode: mode === 'light' ? 'light' : 'dark' }, '*'); } catch (e) {}
+		};
+		if (iframe) {
+			if (typeof iframe.addEventListener === 'function') iframe.addEventListener('load', postTheme);
+			iframe.src = url;
+		}
 		viewerCard.hidden = false;
 		this._activeModuleViewer = { id: moduleIdOf(mod), mod: mod, iframe: iframe };
+		this._moduleThemeHandler = postTheme;
+		if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+			window.addEventListener('zora:theme-changed', postTheme);
+		}
 		var onMessage = function(ev) {
 			if (self._destroyed || self.section !== 'modules') return;
 			var active = self._activeModuleViewer;
@@ -434,7 +446,11 @@ return baseclass.extend({
 		if (this._moduleMsgHandler && typeof window !== 'undefined' && window && typeof window.removeEventListener === 'function') {
 			try { window.removeEventListener('message', this._moduleMsgHandler); } catch (e) {}
 		}
+		if (this._moduleThemeHandler && typeof window !== 'undefined' && window && typeof window.removeEventListener === 'function') {
+			try { window.removeEventListener('zora:theme-changed', this._moduleThemeHandler); } catch (e) {}
+		}
 		this._moduleMsgHandler = null;
+		this._moduleThemeHandler = null;
 		this._activeModuleViewer = null;
 		var host = gEl('zora-mod-viewer-host');
 		if (host) host.innerHTML = '';
