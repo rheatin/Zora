@@ -1,0 +1,1067 @@
+openapi: 3.1.0
+info:
+  title: Zora v4 External Panel API
+  version: 4.4.0
+  summary: Authenticated HTTP and WebSocket contract for zorad panels and integrations.
+  description: >-
+    External Panel API served by zorad on the loopback address 127.0.0.1:9530 by default
+    (typically reverse-proxied behind Lucky on :1443). Every /api/v1 route except GET
+    /api/v1/health requires authentication. HTTP RPC and schema endpoints use Bearer tokens
+    (readonly or admin scope). WebSockets use a single-use 30 second ticket or first-frame auth.
+    Error responses use the ErrorResponse shape {"success": false, "error": "..."}.
+    Write RPCs require an admin token and are rejected in --read-only shadow mode.
+    The 10 internal-only RPC methods are permanently blocked over the external API.
+    Responses larger than or equal to 1024 bytes are transparently gzip-compressed when
+    Accept-Encoding includes gzip (q=0 disables it). GET /api/v1/schema and read-only RPC
+    responses emit a weak ETag (W/"<16 hex>") and support If-None-Match -> 304 Not Modified;
+    write RPCs never emit ETag or 304. CORS is strict (no "*" wildcard) and OPTIONS preflight
+    returns 204 No Content. Unknown /api/v1/* paths hit the JSON fallback with 404 Not Found.
+    PR #24 storage fields sqlite_only, history_mode, storage_tier, active_history_db_path,
+    configured_history_db_path and restart_required are exposed by capabilities and storagestatus.
+    Module broker endpoints under /api/v1/modules are PLANNED for PR #27 and are marked
+    x-status: planned; they are not live on this branch.
+  contact:
+    name: Zora
+    url: https://github.com/rheatin/Zora
+servers:
+  - url: http://127.0.0.1:9530
+    description: Local loopback External Panel API (default bind).
+  - url: https://zora.example.com:1443
+    description: Example Lucky TLS reverse proxy in front of 127.0.0.1:9530.
+security:
+  - BearerAuth: []
+tags:
+  - name: System
+    description: Public health and CORS behavior.
+  - name: Schema
+    description: Live RPC catalog endpoint.
+  - name: RPC
+    description: Scoped JSON-RPC-style method dispatch over HTTP.
+  - name: WebSocket
+    description: Ticket issuance and 1 Hz telemetry streaming.
+  - name: Modules Planned
+    description: Planned PR #27 module broker endpoints; not implemented on this branch.
+paths:
+  /api/v1/health:
+    get:
+      operationId: getHealth
+      tags:
+        - System
+      summary: Public liveness probe
+      description: >-
+        Unauthenticated minimal liveness probe. Returns only service identity and version;
+        leaks no LAN or client data. Does not emit ETag or gzip compression.
+      security: []
+      responses:
+        '200':
+          description: zorad is alive.
+          headers:
+            Vary:
+              $ref: '#/components/headers/Vary'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+    options:
+      operationId: optionsHealth
+      tags:
+        - System
+      summary: CORS preflight for health
+      security: []
+      responses:
+        '204':
+          $ref: '#/components/responses/CorsPreflight'
+  /api/v1/schema:
+    get:
+      operationId: getSchema
+      tags:
+        - Schema
+      summary: Get the live external RPC catalog
+      description: >-
+        Returns the authoritative machine-readable catalog of externally exposed RPC methods
+        (read_only_count read-only methods, write_count admin write methods, internal_count
+        blocked internal methods). Internal-only methods are omitted from methods.
+        Emits weak ETag and supports If-None-Match -> 304; gzip applies when response >= 1024 B.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/AcceptEncoding'
+      responses:
+        '200':
+          description: Current RPC schema descriptor.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Vary:
+              $ref: '#/components/headers/Vary'
+            Content-Encoding:
+              $ref: '#/components/headers/ContentEncoding'
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SchemaResponse'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    options:
+      operationId: optionsSchema
+      tags:
+        - Schema
+      summary: CORS preflight for schema
+      security: []
+      responses:
+        '204':
+          $ref: '#/components/responses/CorsPreflight'
+  /api/v1/rpc/{method}:
+    post:
+      operationId: invokeRpc
+      tags:
+        - RPC
+      summary: Invoke an external RPC method
+      description: >-
+        Dispatches a single externally allowed Zora RPC method. An empty body is treated as {}.
+        A non-empty body must be a JSON object (max 1 MiB). Any valid token may call read-only
+        methods such as capabilities, syshealth, storagestatus, trafficlive, ebpfstats,
+        modules_snapshot and proxymap; write methods require an admin token. The 10 internal-only
+        methods (ensure_dnsmasq, exportfile, feedrefreshdue, honkpoll, logevent, ouienrich, probe,
+        qosrefresh, tick, wanpulsesample) and any unknown method return 403 over this API.
+        Read-only methods emit a weak ETag and support 304; write methods never emit ETag.
+        Responses >= 1024 B are gzip-compressed when Accept-Encoding includes gzip.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Method'
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/AcceptEncoding'
+      requestBody:
+        required: false
+        description: JSON object of RPC parameters; empty/whitespace body is treated as {}.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RpcRequest'
+      x-rpc-methods:
+        capabilities:
+          read_only: true
+          response_schema: '#/components/schemas/CapabilitiesResponse'
+        storagestatus:
+          read_only: true
+          response_schema: '#/components/schemas/StorageStatusResponse'
+        syshealth:
+          read_only: true
+        trafficlive:
+          read_only: true
+        ebpfstats:
+          read_only: true
+        modules_snapshot:
+          read_only: true
+        proxymap:
+          read_only: true
+        trafficreset:
+          read_only: false
+      responses:
+        '200':
+          description: RPC result JSON (method-specific object).
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Vary:
+              $ref: '#/components/headers/Vary'
+            Content-Encoding:
+              $ref: '#/components/headers/ContentEncoding'
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RpcResponse'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    options:
+      operationId: optionsRpc
+      tags:
+        - RPC
+      summary: CORS preflight for RPC dispatch
+      security: []
+      responses:
+        '204':
+          $ref: '#/components/responses/CorsPreflight'
+  /api/v1/ws-ticket:
+    post:
+      operationId: createWsTicket
+      tags:
+        - WebSocket
+      summary: Mint a single-use WebSocket ticket
+      description: >-
+        Issues an opaque single-use ticket bound to the bearer token scope, valid for 30 seconds
+        (max 64 pending tickets). Pass it to GET /api/v1/ws?ticket=<ticket>; permanent bearer
+        tokens are forbidden in WebSocket query strings.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Single-use WebSocket ticket.
+          headers:
+            Vary:
+              $ref: '#/components/headers/Vary'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WsTicketResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/TicketCapacityExceeded'
+    options:
+      operationId: optionsWsTicket
+      tags:
+        - WebSocket
+      summary: CORS preflight for ws-ticket
+      security: []
+      responses:
+        '204':
+          $ref: '#/components/responses/CorsPreflight'
+  /api/v1/ws:
+    get:
+      operationId: connectWebSocket
+      tags:
+        - WebSocket
+      summary: Upgrade to the real-time telemetry WebSocket
+      description: >-
+        WebSocket upgrade endpoint (not a JSON HTTP response after 101 Switching Protocols).
+        Authenticate with a single-use ?ticket= obtained from POST /api/v1/ws-ticket, or after
+        upgrade send the first text frame within 3 seconds: {"type":"auth","token":"zora_tok_..."}.
+        A ?token= query parameter is forbidden and returns 400; bad Origin returns 403; invalid or
+        expired ticket returns 401; exceeding max_ws_clients (default 16) returns 503; repeated auth
+        failures return 429. Failed first-frame auth closes with WebSocket code 4001. Server sends
+        auth_ok, then full telemetry frames (type telemetry, mode full, seq, data) and RFC 7396 delta
+        frames (type telemetry, mode delta, seq, base_seq, patch), forcing a full checkpoint every
+        30 ticks. Clients may send {"type":"resync"} or subscribe with delta, want_1s, interval,
+        poll_sec or sample_sec. Default broadcast cadence is 1 Hz; want_1s requests 1 second live
+        sampling demand when supported.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/WsTicketQuery'
+      responses:
+        '101':
+          description: Switching Protocols; WebSocket telemetry stream established.
+          headers:
+            Upgrade:
+              schema:
+                type: string
+                example: websocket
+            Connection:
+              schema:
+                type: string
+                example: Upgrade
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/WsInvalidTicket'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    options:
+      operationId: optionsWebSocket
+      tags:
+        - WebSocket
+      summary: CORS preflight for WebSocket upgrade
+      security: []
+      responses:
+        '204':
+          $ref: '#/components/responses/CorsPreflight'
+  /api/v1/modules:
+    x-status: planned
+    get:
+      x-status: planned
+      operationId: listModulesPlanned
+      tags:
+        - Modules Planned
+      summary: '[PLANNED PR #27] List installed modules'
+      description: >-
+        PLANNED ONLY (PR #27 module broker, not implemented on this branch). Will correspond to
+        module_list over the fixed UDS broker. Marked x-status: planned.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Planned module inventory response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModuleListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/modules/{id}/status:
+    x-status: planned
+    get:
+      x-status: planned
+      operationId: getModuleStatusPlanned
+      tags:
+        - Modules Planned
+      summary: '[PLANNED PR #27] Get module status'
+      description: >-
+        PLANNED ONLY (PR #27 module broker, not implemented on this branch). Will correspond to
+        module_status for the fixed module id. Marked x-status: planned.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ModuleId'
+      responses:
+        '200':
+          description: Planned module status response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModuleStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/modules/{id}/{action}:
+    x-status: planned
+    post:
+      x-status: planned
+      operationId: invokeModuleActionPlanned
+      tags:
+        - Modules Planned
+      summary: '[PLANNED PR #27] Invoke a module broker action'
+      description: >-
+        PLANNED ONLY (PR #27 module broker, not implemented on this branch). Will route a fixed
+        module action via module_read for read_actions on readonly tokens and module_write for
+        admin tokens; undeclared actions or ACL mismatches return 403, invalid action tokens return
+        400, unknown modules return 404. Marked x-status: planned.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ModuleId'
+        - $ref: '#/components/parameters/ModuleAction'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModuleActionRequest'
+      responses:
+        '200':
+          description: Planned module action result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModuleActionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: 'zora_tok_<base64url>'
+      description: >-
+        Permanent API token stored in /etc/zora/api_tokens.json (SHA-256 hashes only) with
+        readonly or admin scope. Never pass this token in a WebSocket query string.
+  parameters:
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      description: RFC 9110 weak comparison list or * used for 304 Not Modified on schema/read-only RPCs.
+      schema:
+        type: string
+    AcceptEncoding:
+      name: Accept-Encoding
+      in: header
+      required: false
+      description: gzip is honored for response bodies >= 1024 bytes unless q=0 disables it.
+      schema:
+        type: string
+        example: gzip
+    Method:
+      name: method
+      in: path
+      required: true
+      description: Externally allowed RPC method name (GET /api/v1/schema lists all methods).
+      schema:
+        type: string
+        example: capabilities
+    WsTicketQuery:
+      name: ticket
+      in: query
+      required: false
+      description: Single-use 30 second ticket from POST /api/v1/ws-ticket; omit for first-frame auth.
+      schema:
+        type: string
+    ModuleId:
+      name: id
+      in: path
+      required: true
+      description: Planned module identifier (safe token).
+      schema:
+        type: string
+        pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+    ModuleAction:
+      name: action
+      in: path
+      required: true
+      description: Planned module action token (read_actions or write_actions).
+      schema:
+        type: string
+        pattern: '^[a-z0-9_][a-z0-9_-]{0,63}$'
+  headers:
+    ETag:
+      description: >-
+        RFC 9110 weak ETag W/"<16 hex>" computed from SHA-256 of the uncompressed JSON body.
+        Emitted on GET /api/v1/schema and read-only POST /api/v1/rpc/{method}; never on write RPCs.
+      schema:
+        type: string
+        pattern: '^W/"[0-9a-f]{16}"$'
+        example: 'W/"0123456789abcdef"'
+    Vary:
+      description: Caching variance; includes Accept-Encoding and/or Origin as applicable.
+      schema:
+        type: string
+        example: Accept-Encoding, Origin
+    ContentEncoding:
+      description: Present with value gzip when the response body was compressed.
+      schema:
+        type: string
+        enum:
+          - gzip
+    ContentLength:
+      description: Byte length of the transmitted (possibly gzipped) payload.
+      schema:
+        type: integer
+        minimum: 0
+    WWWAuthenticate:
+      description: Bearer challenge on missing or invalid bearer token.
+      schema:
+        type: string
+        example: Bearer
+    RetryAfter:
+      description: Seconds until the auth-failure rate-limit window resets.
+      schema:
+        type: integer
+        minimum: 1
+    AccessControlAllowOrigin:
+      description: Exact whitelisted Origin; the "*" wildcard is never emitted.
+      schema:
+        type: string
+    AccessControlMaxAge:
+      description: Preflight cache lifetime in seconds (600).
+      schema:
+        type: integer
+        example: 600
+  responses:
+    BadRequest:
+      description: Invalid JSON body, non-object JSON body, or forbidden WebSocket query token.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Missing or invalid Authorization Bearer token.
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    WsInvalidTicket:
+      description: Invalid or expired single-use WebSocket ticket.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: >-
+        RPC method not allowed over external API (including internal-only methods), readonly token
+        invoking a write RPC, or disallowed WebSocket Origin.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Resource not found or unregistered /api/v1 endpoint JSON fallback.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    PayloadTooLarge:
+      description: Request body exceeds the 1 MiB external API limit.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    TooManyRequests:
+      description: Too many failed authentication attempts within the 60 second window.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InternalError:
+      description: Dispatcher error, JSON serialization failure, or WebSocket ticket/issue failure.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    TicketCapacityExceeded:
+      description: Too many pending WebSocket tickets (max 64).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ServiceUnavailable:
+      description: Maximum concurrent WebSocket clients reached (default 16).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotModified:
+      description: Weak ETag matched If-None-Match; empty response body.
+      headers:
+        ETag:
+          $ref: '#/components/headers/ETag'
+        Vary:
+          $ref: '#/components/headers/Vary'
+    CorsPreflight:
+      description: CORS OPTIONS preflight answered by middleware with no body.
+      headers:
+        Vary:
+          $ref: '#/components/headers/Vary'
+        Access-Control-Allow-Origin:
+          $ref: '#/components/headers/AccessControlAllowOrigin'
+        Access-Control-Allow-Methods:
+          schema:
+            type: string
+            example: GET, POST, OPTIONS
+        Access-Control-Allow-Headers:
+          schema:
+            type: string
+            example: Authorization, Content-Type, If-None-Match
+        Access-Control-Expose-Headers:
+          schema:
+            type: string
+            example: ETag
+        Access-Control-Max-Age:
+          $ref: '#/components/headers/AccessControlMaxAge'
+  schemas:
+    ErrorResponse:
+      type: object
+      description: Uniform error envelope used by all HTTP/API errors.
+      properties:
+        success:
+          type: boolean
+          const: false
+        error:
+          type: string
+      required:
+        - success
+        - error
+      additionalProperties: false
+    HealthResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+          const: true
+        service:
+          type: string
+          const: zorad
+        version:
+          type: string
+          example: 4.4.0
+      required:
+        - ok
+        - service
+        - version
+      additionalProperties: false
+    RpcMethodSpec:
+      type: object
+      properties:
+        read_only:
+          type: boolean
+        params:
+          type: object
+          additionalProperties:
+            type: string
+      required:
+        - read_only
+        - params
+      additionalProperties: false
+    SchemaResponse:
+      type: object
+      description: Live descriptor returned by GET /api/v1/schema.
+      properties:
+        success:
+          type: boolean
+          const: true
+        engine:
+          type: string
+          const: zorad-v4
+        milestone:
+          type: string
+          example: M3
+        read_only:
+          type: boolean
+          description: Whether the daemon is running in --read-only shadow mode.
+        read_only_count:
+          type: integer
+          minimum: 0
+        write_count:
+          type: integer
+          minimum: 0
+        internal_count:
+          type: integer
+          minimum: 0
+        methods:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/RpcMethodSpec'
+      required:
+        - success
+        - engine
+        - milestone
+        - read_only
+        - read_only_count
+        - write_count
+        - internal_count
+        - methods
+      additionalProperties: false
+    RpcRequest:
+      type: object
+      description: Arbitrary RPC parameter object; empty request body is treated as {}.
+      additionalProperties: true
+    RpcResponse:
+      type: object
+      description: Method-specific JSON result object. Read-only methods may return ETag; writes never do.
+      additionalProperties: true
+    CapabilitiesResponse:
+      type: object
+      description: >-
+        Response shape for the read-only capabilities RPC (also embedded in panel snapshots),
+        including PR #24 SQLite-only history and storage tier fields.
+      properties:
+        success:
+          type: boolean
+        running:
+          type: boolean
+        proxy_engine:
+          type: string
+        proxy_label:
+          type: string
+        proxy_active:
+          type: boolean
+        autodirect:
+          type: boolean
+        autodirect_reason:
+          type: string
+        dns_learn:
+          type: boolean
+        dns_learn_reason:
+          type: string
+        domain_log:
+          type: boolean
+        qosmate:
+          type: boolean
+        wg_home:
+          type: boolean
+        lucky:
+          type: boolean
+        tunnels:
+          type: array
+          items:
+            type: string
+        features:
+          type: object
+          additionalProperties: true
+        mem_mb:
+          type: integer
+          minimum: 0
+        mem_total_mb:
+          type: integer
+          minimum: 0
+        recommend_full:
+          type: boolean
+        supports_1s_sampling:
+          type: boolean
+        live_sample_sec:
+          type: integer
+          enum:
+            - 1
+            - 2
+        sqlite_only:
+          type: boolean
+          description: PR #24 true when all long-term history is SQLite-only (no JSON history rewrites).
+        history_mode:
+          type: string
+          enum:
+            - sqlite
+            - json
+          description: PR #24 history backend mode.
+        storage_tier:
+          type: string
+          enum:
+            - tiny
+            - balanced
+            - archive
+          description: PR #24 adaptive storage tier from RAM and free flash.
+        history_db_path:
+          type: string
+          description: PR #24 active history.db path.
+        active_history_db_path:
+          type: string
+          description: PR #24 active history.db path actually opened by the daemon.
+        configured_history_db_path:
+          type: string
+          description: PR #24 configured history.db path (differs until live migration/restart).
+        restart_required:
+          type: boolean
+          description: PR #24 true when active_history_db_path differs from configured_history_db_path.
+        ebpf:
+          type: object
+          additionalProperties: true
+        deps:
+          type: object
+          additionalProperties: true
+      required:
+        - success
+        - running
+        - proxy_engine
+        - proxy_active
+        - supports_1s_sampling
+        - live_sample_sec
+        - sqlite_only
+        - history_mode
+        - storage_tier
+        - history_db_path
+        - active_history_db_path
+        - configured_history_db_path
+        - restart_required
+        - ebpf
+        - deps
+      additionalProperties: true
+    StorageStatusResponse:
+      type: object
+      description: >-
+        Response shape for the read-only storagestatus RPC, exposing PR #24 SQLite-only history
+        mode, storage tier, active/configured history DB paths and restart_required.
+      properties:
+        success:
+          type: boolean
+        running:
+          type: boolean
+        ok:
+          type: boolean
+        sqlite_only:
+          type: boolean
+          description: PR #24 true when JSON history dual-writes are disabled.
+        history_mode:
+          type: string
+          enum:
+            - sqlite
+            - json
+          description: PR #24 history backend mode.
+        storage_tier:
+          type: string
+          enum:
+            - tiny
+            - balanced
+            - archive
+          description: PR #24 adaptive storage tier.
+        history_db_path:
+          type: string
+          description: PR #24 active history.db path.
+        active_history_db_path:
+          type: string
+          description: PR #24 currently open history.db path.
+        configured_history_db_path:
+          type: string
+          description: PR #24 configured history.db path.
+        restart_required:
+          type: boolean
+          description: PR #24 true if active and configured paths differ.
+        flash_total_bytes:
+          type: integer
+          minimum: 0
+        tmpfs_total_bytes:
+          type: integer
+          minimum: 0
+        policy:
+          type: object
+          additionalProperties: true
+        timeslice_1m:
+          type: object
+          additionalProperties: true
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+      required:
+        - success
+        - running
+        - ok
+        - sqlite_only
+        - history_mode
+        - storage_tier
+        - history_db_path
+        - active_history_db_path
+        - configured_history_db_path
+        - restart_required
+        - flash_total_bytes
+        - tmpfs_total_bytes
+        - policy
+        - timeslice_1m
+        - items
+      additionalProperties: true
+    TelemetrySnapshot:
+      type: object
+      description: Telemetry snapshot payload pushed by the WebSocket publisher.
+      properties:
+        type:
+          type: string
+          const: telemetry
+        ts:
+          type: integer
+          minimum: 0
+        status:
+          type: object
+          additionalProperties: true
+        trafficlive:
+          type: object
+          additionalProperties: true
+        ebpf:
+          type: object
+          additionalProperties: true
+      required:
+        - type
+        - ts
+        - status
+        - trafficlive
+        - ebpf
+      additionalProperties: false
+    WsTicketResponse:
+      type: object
+      properties:
+        ticket:
+          type: string
+          description: Opaque single-use ticket consumed on WebSocket upgrade.
+        expires_in:
+          type: integer
+          description: Ticket lifetime in seconds (30).
+          example: 30
+      required:
+        - ticket
+        - expires_in
+      additionalProperties: false
+    WsAuthRequest:
+      type: object
+      description: First text frame for WebSocket authentication when no ticket is supplied.
+      properties:
+        type:
+          type: string
+          const: auth
+        token:
+          type: string
+          description: Permanent Bearer token (zora_tok_...).
+      required:
+        - type
+        - token
+      additionalProperties: false
+    WsAuthOkFrame:
+      type: object
+      properties:
+        type:
+          type: string
+          const: auth_ok
+        scope:
+          type: string
+          enum:
+            - readonly
+            - admin
+      required:
+        - type
+        - scope
+      additionalProperties: false
+    WsSubscribeRequest:
+      type: object
+      description: Client control frame to toggle delta mode or request 1s live sampling.
+      properties:
+        type:
+          type: string
+          const: subscribe
+        delta:
+          type: boolean
+        want_1s:
+          type: boolean
+        interval:
+          type: integer
+        poll_sec:
+          type: integer
+        sample_sec:
+          type: integer
+      required:
+        - type
+      additionalProperties: false
+    WsResyncRequest:
+      type: object
+      description: Client control frame requesting an immediate full telemetry snapshot.
+      properties:
+        type:
+          type: string
+          const: resync
+      required:
+        - type
+      additionalProperties: false
+    WsTelemetryFullFrame:
+      type: object
+      properties:
+        type:
+          type: string
+          const: telemetry
+        mode:
+          type: string
+          const: full
+        seq:
+          type: integer
+          minimum: 0
+        data:
+          $ref: '#/components/schemas/TelemetrySnapshot'
+      required:
+        - type
+        - mode
+        - seq
+        - data
+      additionalProperties: false
+    WsTelemetryDeltaFrame:
+      type: object
+      properties:
+        type:
+          type: string
+          const: telemetry
+        mode:
+          type: string
+          const: delta
+        seq:
+          type: integer
+          minimum: 0
+        base_seq:
+          type: integer
+          minimum: 0
+        patch:
+          type: object
+          additionalProperties: true
+      required:
+        - type
+        - mode
+        - seq
+        - base_seq
+        - patch
+      additionalProperties: false
+    ModuleListResponse:
+      type: object
+      description: PLANNED PR #27 module inventory response (not implemented on this branch).
+      x-status: planned
+      properties:
+        success:
+          type: boolean
+        modules:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+      required:
+        - success
+        - modules
+      additionalProperties: true
+    ModuleStatusResponse:
+      type: object
+      description: PLANNED PR #27 module status response (not implemented on this branch).
+      x-status: planned
+      properties:
+        success:
+          type: boolean
+        id:
+          type: string
+        status:
+          type: string
+        running:
+          type: boolean
+      required:
+        - success
+        - id
+        - status
+      additionalProperties: true
+    ModuleActionRequest:
+      type: object
+      description: PLANNED PR #27 module action parameters (not implemented on this branch).
+      x-status: planned
+      properties:
+        params:
+          type: object
+          additionalProperties: true
+      additionalProperties: true
+    ModuleActionResponse:
+      type: object
+      description: PLANNED PR #27 module action result (not implemented on this branch).
+      x-status: planned
+      properties:
+        success:
+          type: boolean
+        id:
+          type: string
+        action:
+          type: string
+        result:
+          type: object
+          additionalProperties: true
+      required:
+        - success
+      additionalProperties: true
