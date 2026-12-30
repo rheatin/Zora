@@ -159,9 +159,14 @@ return baseclass.extend({
 			this.buildGeoipCardInner(this.geoipData || {}) +
 		'</article>';
 
-		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' + adPresetsHtml + appidPresetsHtml + geoipCardHtml +
-			secCard(L('添加订阅', 'Add Feed'), L('支持 IP/CIDR、DNS 广告拦截、应用特征、Geosite 与应用扩展包；支持本地上传', 'Supports IP/CIDR, DNS AdBlock, AppID signatures, Geosite, or URL packs; local upload supported'), addBody, { noStack: true }) +
-			secCard(L('订阅列表', 'Feeds'), L('定时刷新仅增量更新集合，不重载 fw4 防火墙', 'Scheduled updates reconcile sets in-place without reloading fw4'), listBody, { badges: dom.badge(String(feeds.length), 'tabular'), noStack: true, style: 'grid-column:1 / -1;' }) +
+		var listCardHtml = secCard(L('订阅列表', 'Feeds'), L('定时刷新仅增量更新集合，不重载 fw4 防火墙', 'Scheduled updates reconcile sets in-place without reloading fw4'), listBody, { badges: dom.badge(String(feeds.length), 'tabular'), noStack: true, style: 'grid-column:1 / -1;' });
+		var addCardHtml = secCard(L('添加订阅', 'Add Feed'), L('支持 IP/CIDR、DNS 广告拦截、应用特征、Geosite 与应用扩展包；支持本地上传', 'Supports IP/CIDR, DNS AdBlock, AppID signatures, Geosite, or URL packs; local upload supported'), addBody, { noStack: true });
+		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' +
+			listCardHtml +
+			'<div class="zora-masonry-2">' +
+				'<div class="zora-masonry-col">' + adPresetsHtml + geoipCardHtml + '</div>' +
+				'<div class="zora-masonry-col">' + appidPresetsHtml + addCardHtml + '</div>' +
+			'</div>' +
 		'</div>';
 		this.bindGeoipHandlers();
 

@@ -3615,7 +3615,9 @@ fn alloc_wg_peer_ip(addrs: &[String], peers: &[WgFullPeer]) -> Option<(String, S
 async fn generate_wg_keypair() -> Result<(String, String), String> {
     let (code, out, err) = run_cmd_bounded("wg", &["genkey"], 5)
         .await
-        .map_err(|_| "WireGuard keypair generation failed: wg binary unavailable".to_string())?;
+        .map_err(|_| {
+            "WireGuard keypair generation failed: wireguard-tools (wg) not installed — run 'apk add wireguard-tools'".to_string()
+        })?;
     if code != 0 {
         return Err(format!(
             "WireGuard keypair generation failed: wg genkey rc={code} {}",

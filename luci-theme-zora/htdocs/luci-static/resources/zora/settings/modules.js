@@ -374,11 +374,13 @@ function renderCatalogSourcesInnerHtml(catState) {
 			'<button type="button" class="btn-tactile is-sm" data-cat-add-src="1">' + esc(L('添加源', 'Add Source')) + '</button>' +
 		'</div>' +
 	'</div>' +
-	'<div class="zora-cat-legacy-row">' +
-		'<span class="zora-cat-legacy-lbl">' + esc(L('单源快捷地址', 'Primary URL')) + '</span>' +
-		'<input type="url" class="zora-input mono" id="zora-cat-url" value="' + esc(urlVal) + '" placeholder="' + esc(DEFAULT_CATALOG_URL) + '" aria-label="' + esc(L('模块目录 HTTPS 地址', 'Module catalog HTTPS URL')) + '">' +
-		'<button type="button" class="btn-ghost is-sm" data-cat-save-url="1">' + esc(L('保存源', 'Save Source')) + '</button>' +
-	'</div>' +
+	'<details class="zora-cat-legacy-details">' +
+		'<summary class="zora-cat-legacy-summary">' + esc(L('高级：单源快捷地址', 'Advanced: Primary URL')) + '</summary>' +
+		'<div class="zora-cat-legacy-row">' +
+			'<input type="url" class="zora-input mono" id="zora-cat-url" value="' + esc(urlVal) + '" placeholder="' + esc(DEFAULT_CATALOG_URL) + '" aria-label="' + esc(L('模块目录 HTTPS 地址', 'Module catalog HTTPS URL')) + '">' +
+			'<button type="button" class="btn-ghost is-sm" data-cat-save-url="1">' + esc(L('保存源', 'Save Source')) + '</button>' +
+		'</div>' +
+	'</details>' +
 	'<div class="zora-cat-sec-note">' + esc(L('安全提示：仅官方 Ed25519 签名源可下发原生 LuCI 卡片；自定义源需配置受信任公钥，或安装时手动确认未签名风险。', 'Security note: only Official Ed25519-signed sources deliver native LuCI cards; custom sources require a trusted pubkey or explicit unsigned confirmation.')) + '</div>';
 }
 function queryInCatBody(ctrl, selector) {

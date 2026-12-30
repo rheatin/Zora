@@ -259,10 +259,10 @@ return baseclass.extend({
 						'</div>' +
 						'<div class="zora-set-stack">' +
 							'<div class="zora-form-grid-2">' +
-								'<label class="zora-field"><span>' + esc(L('CT 阈值 (%)', 'Conntrack (%)')) + '</span><input type="number" class="zora-input" id="zora-ac-ct" min="20" max="99" value="' + esc(ac.ct_pct !== undefined ? ac.ct_pct : 80) + '"></label>' +
-								'<label class="zora-field"><span>' + esc(L('可用内存 (MB)', 'Min Free Mem (MB)')) + '</span><input type="number" class="zora-input" id="zora-ac-mem" min="32" max="1500" value="' + esc(ac.mem_avail_mb !== undefined ? ac.mem_avail_mb : 200) + '"></label>' +
-								'<label class="zora-field"><span>' + esc(L('冷却时间 (分)', 'Cooldown (min)')) + '</span><input type="number" class="zora-input" id="zora-ac-syscd" min="5" max="1440" value="' + esc(ac.sys_cooldown_min !== undefined ? ac.sys_cooldown_min : 30) + '"></label>' +
-								'<label class="zora-field"><span>' + esc(L('1:11 丢包阈值', '1:11 Drop Min')) + '</span><input type="number" class="zora-input" id="zora-ac-qosdrop" min="1" max="1000" value="' + esc(ac.qos_rt_drop_min !== undefined ? ac.qos_rt_drop_min : 1) + '"></label>' +
+								'<label class="zora-field"><span>' + esc(L('CT 阈值 (%)', 'Conntrack (%)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-ct', min: 20, max: 99, step: 1, value: ac.ct_pct !== undefined ? ac.ct_pct : 80 }) + '</label>' +
+								'<label class="zora-field"><span>' + esc(L('可用内存 (MB)', 'Min Free Mem (MB)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-mem', min: 32, max: 1500, step: 10, value: ac.mem_avail_mb !== undefined ? ac.mem_avail_mb : 200 }) + '</label>' +
+								'<label class="zora-field"><span>' + esc(L('冷却时间 (分)', 'Cooldown (min)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-syscd', min: 5, max: 1440, step: 5, value: ac.sys_cooldown_min !== undefined ? ac.sys_cooldown_min : 30 }) + '</label>' +
+								'<label class="zora-field"><span>' + esc(L('1:11 丢包阈值', '1:11 Drop Min')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-qosdrop', min: 1, max: 1000, step: 1, value: ac.qos_rt_drop_min !== undefined ? ac.qos_rt_drop_min : 1 }) + '</label>' +
 							'</div>' +
 							'<div class="zora-chip-toggles">' +
 								'<label class="zora-check-pill' + (ac.oom_enabled !== false ? ' is-on' : '') + '"><input type="checkbox" id="zora-ac-oom" ' + (ac.oom_enabled !== false ? 'checked' : '') + '><span>' + esc(L('OOM 杀进程告警', 'OOM Kill Alert')) + '</span></label>' +
