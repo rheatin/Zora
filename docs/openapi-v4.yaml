@@ -18,8 +18,7 @@ info:
     returns 204 No Content. Unknown /api/v1/* paths hit the JSON fallback with 404 Not Found.
     PR #24 storage fields sqlite_only, history_mode, storage_tier, active_history_db_path,
     configured_history_db_path and restart_required are exposed by capabilities and storagestatus.
-    Module broker endpoints under /api/v1/modules are PLANNED for PR #27 and are marked
-    x-status: planned; they are not live on this branch.
+    Module broker endpoints under /api/v1/modules are live and enforce manifest read/write ACLs.
   contact:
     name: Zora
     url: https://github.com/rheatin/Zora
@@ -39,8 +38,8 @@ tags:
     description: Scoped JSON-RPC-style method dispatch over HTTP.
   - name: WebSocket
     description: Ticket issuance and 1 Hz telemetry streaming.
-  - name: Modules Planned
-    description: Planned PR #27 module broker endpoints; not implemented on this branch.
+  - name: Modules
+    description: Live fixed module broker endpoints enforcing manifest read/write ACLs.
 paths:
   /api/v1/health:
     get:
@@ -298,21 +297,19 @@ paths:
         '204':
           $ref: '#/components/responses/CorsPreflight'
   /api/v1/modules:
-    x-status: planned
     get:
-      x-status: planned
-      operationId: listModulesPlanned
+      operationId: listModules
       tags:
-        - Modules Planned
-      summary: '[PLANNED PR #27] List installed modules'
+        - Modules
+      summary: List registered L1 and L2 modules
       description: >-
-        PLANNED ONLY (PR #27 module broker, not implemented on this branch). Will correspond to
-        module_list over the fixed UDS broker. Marked x-status: planned.
+        List all built-in L1 modules (e.g. zora.autodirect) and supervised L2 UDS modules loaded
+        from /etc/zora/modules.d/*.json via module_list.
       security:
         - BearerAuth: []
       responses:
         '200':
-          description: Planned module inventory response.
+          description: Module inventory response.
           content:
             application/json:
               schema:
@@ -324,27 +321,26 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/modules/{id}/status:
-    x-status: planned
     get:
-      x-status: planned
-      operationId: getModuleStatusPlanned
+      operationId: getModuleStatus
       tags:
-        - Modules Planned
-      summary: '[PLANNED PR #27] Get module status'
+        - Modules
+      summary: Get module status
       description: >-
-        PLANNED ONLY (PR #27 module broker, not implemented on this branch). Will correspond to
-        module_status for the fixed module id. Marked x-status: planned.
+        Return module health, manifest metadata, and supervisor state via module_status.
       security:
         - BearerAuth: []
       parameters:
         - $ref: '#/components/parameters/ModuleId'
       responses:
         '200':
-          description: Planned module status response.
+          description: Module status response.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ModuleStatusResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -354,18 +350,15 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/modules/{id}/{action}:
-    x-status: planned
     post:
-      x-status: planned
-      operationId: invokeModuleActionPlanned
+      operationId: invokeModuleAction
       tags:
-        - Modules Planned
-      summary: '[PLANNED PR #27] Invoke a module broker action'
+        - Modules
+      summary: Invoke a module broker action
       description: >-
-        PLANNED ONLY (PR #27 module broker, not implemented on this branch). Will route a fixed
-        module action via module_read for read_actions on readonly tokens and module_write for
-        admin tokens; undeclared actions or ACL mismatches return 403, invalid action tokens return
-        400, unknown modules return 404. Marked x-status: planned.
+        Route a fixed module action via module_read for read_actions on readonly tokens and
+        module_write for admin tokens; undeclared actions or ACL mismatches return 403, invalid
+        action or module identifiers return 400, and unknown modules return 404.
       security:
         - BearerAuth: []
       parameters:
@@ -379,7 +372,7 @@ paths:
               $ref: '#/components/schemas/ModuleActionRequest'
       responses:
         '200':
-          description: Planned module action result.
+          description: Module action result.
           content:
             application/json:
               schema:

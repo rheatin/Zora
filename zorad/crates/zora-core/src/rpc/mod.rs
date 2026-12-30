@@ -165,6 +165,14 @@ pub struct ZoraDispatcher {
     pub(crate) last_1s_demand_ms: AtomicU64,
     /// Monotonic anchor for sub-second sample dt and demand TTL math.
     pub(crate) started_at: Instant,
+    /// High-churn SQLite logs.db + BlobStore bridge (tier-aware).
+    pub(crate) logs_bridge: Arc<crate::logs_bridge::LogsBridge>,
+    /// Opaque device identity, shared-MAC detector, and reversible merge resolver.
+    pub(crate) device_resolver: Mutex<zora_device_id::DeviceResolver>,
+    /// Linux ctnetlink primary flow counter collector with graceful procfs fallback.
+    pub(crate) ctnetlink: Mutex<crate::ctnetlink_bridge::CtNetlinkBridge>,
+    /// Fixed module broker hosting built-in L1 modules (AutoDirect) and supervised L2 UDS modules.
+    pub(crate) module_broker: Arc<crate::module_broker::ModuleBroker>,
 }
 
 impl ZoraDispatcher {
@@ -259,6 +267,29 @@ impl ZoraDispatcher {
         let startup_supports_1s =
             !cfg.read_only && startup_tier != crate::state::StorageTier::Tiny;
         let startup_tier_code = Self::encode_storage_tier(startup_tier);
+        let history_dir = history_path
+            .parent()
+            .unwrap_or(&cfg.state_dir)
+            .to_path_buf();
+        let logs_bridge = Arc::new(crate::logs_bridge::LogsBridge::open(
+            startup_tier,
+            &history_dir,
+            &cfg.tmp_dir,
+            cfg.read_only,
+        ));
+        let mut device_resolver = zora_device_id::DeviceResolver::new();
+        if let Some(ref db) = history_db {
+            let aliases = db.load_device_aliases();
+            crate::device_id_bridge::hydrate_aliases(&mut device_resolver, &aliases);
+        }
+        let ctnetlink = crate::ctnetlink_bridge::CtNetlinkBridge::new(
+            cfg.run_nft_selfcheck && cfg.conntrack_path == Path::new("/proc/net/nf_conntrack"),
+        );
+        let module_broker = Arc::new(crate::module_broker::ModuleBroker::new(
+            cfg.state_dir.clone(),
+            cfg.tmp_dir.clone(),
+            cfg.read_only,
+        ));
         let disp = Self {
             cfg,
             cache,
@@ -317,6 +348,10 @@ impl ZoraDispatcher {
             honkpoll_lock: tokio::sync::Mutex::new(()),
             last_1s_demand_ms: AtomicU64::new(0),
             started_at: Instant::now(),
+            logs_bridge,
+            device_resolver: Mutex::new(device_resolver),
+            ctnetlink: Mutex::new(ctnetlink),
+            module_broker,
         };
         if sqlite_only && !disp.cfg.read_only {
             disp.restore_sqlite_only_hot_state(now_sec);
@@ -1455,5 +1490,171 @@ impl ZoraDispatcher {
 
     pub(crate) fn feature_enabled(&self, feat: &Value, key: &str) -> bool {
         feat.get(key).and_then(|v| v.as_bool()).unwrap_or(true)
+    }
+
+    pub(crate) fn rpc_doctor(&self) -> Value {
+        let ct_src = self
+            .ctnetlink
+            .lock()
+            .map(|c| c.active_source())
+            .unwrap_or("procfs");
+        crate::ops::run_doctor(
+            &self.cfg.state_dir,
+            &self.cfg.tmp_dir,
+            Some(ct_src),
+            Some(self.ebpf.is_active()),
+            Some(self.module_broker.doctor_summary()),
+        )
+    }
+
+    pub(crate) fn rpc_module_list(&self) -> Value {
+        self.module_broker.list()
+    }
+
+    pub(crate) fn rpc_module_status(&self, params: &Value) -> Result<Value, String> {
+        let id = params.get("id").and_then(Value::as_str).unwrap_or("");
+        self.module_broker
+            .status(id)
+            .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
+    }
+
+    pub(crate) fn rpc_module_read(&self, params: &Value) -> Result<Value, String> {
+        let id = params.get("id").and_then(Value::as_str).unwrap_or("");
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("");
+        let action_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
+        self.module_broker
+            .read(id, action, &action_params)
+            .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
+    }
+
+    pub(crate) fn rpc_module_write(&self, params: &Value) -> Result<Value, String> {
+        let id = params.get("id").and_then(Value::as_str).unwrap_or("");
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("");
+        let action_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
+        let allow_read_for_admin = params
+            .get("_allow_read_for_admin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.module_broker
+            .write(id, action, &action_params, allow_read_for_admin)
+            .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
+    }
+
+    pub(crate) fn rpc_module_manage(&self, params: &Value) -> Result<Value, String> {
+        self.module_broker
+            .manage(params)
+            .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
+    }
+
+    pub(crate) fn rpc_devicemerge(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("devicemerge") {
+            return json!({ "success": false, "error": e });
+        }
+        let src_raw = params.get("src_id").and_then(Value::as_str).unwrap_or("").trim();
+        let dst_raw = params.get("dst_id").and_then(Value::as_str).unwrap_or("").trim();
+        if src_raw.is_empty() || dst_raw.is_empty() {
+            return json!({ "success": false, "error": "src_id and dst_id are required" });
+        }
+        let src_id = match zora_device_id::DeviceId::parse(src_raw) {
+            Ok(id) => id,
+            Err(e) => return json!({ "success": false, "error": e.to_string() }),
+        };
+        let dst_id = match zora_device_id::DeviceId::parse(dst_raw) {
+            Ok(id) => id,
+            Err(e) => return json!({ "success": false, "error": e.to_string() }),
+        };
+        let merge_res = {
+            let mut resolver = self.device_resolver.lock().unwrap_or_else(|e| e.into_inner());
+            resolver.merge(&src_id, &dst_id, Instant::now())
+        };
+        let record = match merge_res {
+            Ok(r) => r,
+            Err(e) => return json!({ "success": false, "error": e.to_string() }),
+        };
+        let now_unix = now_unix_secs();
+        let alias_row = crate::history_db::DeviceAliasRow {
+            alias_key: record.alias_key.clone(),
+            src_id: record.src_id.as_str().to_string(),
+            dst_id: record.dst_id.as_str().to_string(),
+            merged_at_unix: now_unix,
+            snapshot_json: "{}".to_string(),
+        };
+        if let Ok(mut guard) = self.history_db.lock() {
+            if let Some(db) = guard.as_mut() {
+                if let Err(e) = db.upsert_device_alias(&alias_row) {
+                    warn!(error = %e, "persist device_alias failed");
+                }
+            }
+        }
+        let canonical = {
+            let resolver = self.device_resolver.lock().unwrap_or_else(|e| e.into_inner());
+            resolver
+                .resolve_record(&record.dst_id)
+                .map(crate::device_id_bridge::record_to_json)
+                .unwrap_or(Value::Null)
+        };
+        json!({
+            "success": true,
+            "alias_key": record.alias_key,
+            "src_id": record.src_id.as_str(),
+            "dst_id": record.dst_id.as_str(),
+            "device": canonical,
+        })
+    }
+
+    pub(crate) fn rpc_devicemergeundo(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("devicemergeundo") {
+            return json!({ "success": false, "error": e });
+        }
+        let alias_key = params
+            .get("alias_key")
+            .or_else(|| params.get("src_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if alias_key.is_empty() {
+            return json!({ "success": false, "error": "alias_key is required" });
+        }
+        let undo_res = {
+            let mut resolver = self.device_resolver.lock().unwrap_or_else(|e| e.into_inner());
+            resolver.undo_merge(alias_key)
+        };
+        if let Err(e) = undo_res {
+            return json!({ "success": false, "error": e.to_string() });
+        }
+        if let Ok(mut guard) = self.history_db.lock() {
+            if let Some(db) = guard.as_mut() {
+                let _ = db.delete_device_alias(alias_key);
+            }
+        }
+        json!({ "success": true, "alias_key": alias_key })
+    }
+
+    pub(crate) fn rpc_devicepinmode(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("devicepinmode") {
+            return json!({ "success": false, "error": e });
+        }
+        let id_raw = params.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        let mode_raw = params.get("mode").and_then(Value::as_str).unwrap_or("");
+        if id_raw.is_empty() {
+            return json!({ "success": false, "error": "id is required" });
+        }
+        let pin = match crate::device_id_bridge::parse_pin_mode(mode_raw) {
+            Ok(p) => p,
+            Err(e) => return json!({ "success": false, "error": e }),
+        };
+        let dev_id = match zora_device_id::DeviceId::parse(id_raw) {
+            Ok(id) => id,
+            Err(e) => return json!({ "success": false, "error": e.to_string() }),
+        };
+        let mut resolver = self.device_resolver.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = resolver.set_pinned_mode(&dev_id, pin, Instant::now()) {
+            return json!({ "success": false, "error": e.to_string() });
+        }
+        let rec_json = resolver
+            .resolve_record(&dev_id)
+            .map(crate::device_id_bridge::record_to_json)
+            .unwrap_or(Value::Null);
+        json!({ "success": true, "device": rec_json })
     }
 }

@@ -21,7 +21,7 @@ use crate::rpc::{
 };
 use crate::state::{
     clean_geo_ip, detect_wan_dev, format_local_day, format_local_hour, is_private_or_special_ip,
-    now_unix_secs, read_conntrack_entries, read_global_ipv6, read_json_typed,
+    now_unix_secs, read_global_ipv6, read_json_typed,
     read_storage_policy, read_storage_policy_for_mem, read_string_bounded, read_u64_file,
     LenientU64, SeenFlowBytes, TrafficBaseline, TrafficBpsSlim, TrafficLiveSlim,
     TrafficRingSampleSlim,
@@ -592,9 +592,14 @@ impl ZoraDispatcher {
         // Retain recently seen flows so short-gap polls don't double-count.
         retain_recent_seen_flows(&mut cur_seen, prev_seen, mono_sec, HONK_RETAIN_SEC, HONK_SEEN_MAX);
 
-        // 1b. Direct traffic via /proc/net/nf_conntrack (pure-RAM baseline)
+        // 1b. Direct traffic via Linux ctnetlink primary (graceful fallback to /proc/net/nf_conntrack)
         let ct_cold = cold_start || prev_ct.is_empty();
-        let ct_entries = read_conntrack_entries(&self.cfg.conntrack_path);
+        let ct_entries = self
+            .ctnetlink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_entries(&self.cfg.conntrack_path)
+            .0;
         let mut cur_ct: HashMap<String, SeenFlowBytes> =
             HashMap::with_capacity(ct_entries.len().min(CT_SEEN_MAX));
 
@@ -1059,6 +1064,7 @@ impl ZoraDispatcher {
         {
             let mut fl = self.flow_log.lock().unwrap_or_else(|e| e.into_inner());
             if !closed_flows.is_empty() {
+                self.logs_bridge.enqueue_flows(&closed_flows);
                 fl.extend(closed_flows);
             }
             fl.flush_tmp_if_due(mono_sec, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
@@ -1346,6 +1352,7 @@ impl ZoraDispatcher {
                             && entry.ts.abs_diff(prev.ts) <= 2
                     });
                 if !dup {
+                    self.logs_bridge.enqueue_dns(&entry);
                     log.push(entry);
                 }
             }

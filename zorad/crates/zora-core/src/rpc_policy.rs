@@ -1077,8 +1077,10 @@ impl ZoraDispatcher {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let script_installed = Path::new("/usr/sbin/zora-autodirect").exists();
-        let jq_installed = Path::new("/usr/bin/jq").exists() || Path::new("/bin/jq").exists();
+        // AutoDirect now runs in-process as built-in L1 Rust module `zora.autodirect`
+        // (zero shell script / jq / curl hard dependency; legacy flags kept true for API parity).
+        let script_installed = true;
+        let jq_installed = true;
 
         match engine_info.engine.as_str() {
             "honk" => {

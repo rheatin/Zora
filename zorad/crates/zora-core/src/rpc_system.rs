@@ -2766,6 +2766,30 @@ impl ZoraDispatcher {
             "cleanable": true,
         }));
 
+        // 9c. logs_db (high-churn WAL SQLite logs.db + BlobStore)
+        let logs_db_bytes = self.logs_bridge.disk_bytes();
+        let (logs_dns_n, logs_flow_n, logs_ev_n) = self.logs_bridge.counts();
+        let logs_db_path = self.logs_bridge.path();
+        let logs_loc = if self.logs_bridge.tier_str() == "tiny" {
+            "tmpfs"
+        } else {
+            "flash"
+        };
+        items.push(json!({
+            "id": "logs_db",
+            "location": logs_loc,
+            "path": logs_db_path.to_string_lossy(),
+            "tier": self.logs_bridge.tier_str(),
+            "active": self.logs_bridge.is_active(),
+            "flash_bytes": if logs_loc == "flash" { logs_db_bytes } else { 0 },
+            "tmpfs_bytes": if logs_loc == "tmpfs" { logs_db_bytes } else { 0 },
+            "bytes": logs_db_bytes,
+            "dns_rows": logs_dns_n,
+            "flow_rows": logs_flow_n,
+            "evlog_rows": logs_ev_n,
+            "cleanable": true,
+        }));
+
         // 10. legacy (only when bytes > 0)
         push_item(
             &mut items,
@@ -2784,8 +2808,13 @@ impl ZoraDispatcher {
             .values()
             .copied()
             .sum::<u64>()
-            .saturating_add(archive_bytes);
-        let tmpfs_total: u64 = seen_tmpfs.values().copied().sum();
+            .saturating_add(archive_bytes)
+            .saturating_add(if logs_loc == "flash" { logs_db_bytes } else { 0 });
+        let tmpfs_total: u64 = seen_tmpfs
+            .values()
+            .copied()
+            .sum::<u64>()
+            .saturating_add(if logs_loc == "tmpfs" { logs_db_bytes } else { 0 });
         let snapshot_2s_frames = self
             .snapshot_ring
             .lock()
@@ -2822,6 +2851,8 @@ impl ZoraDispatcher {
             "history_db_path": active_history_path.to_string_lossy(),
             "active_history_db_path": active_history_path.to_string_lossy(),
             "configured_history_db_path": configured_history_path.to_string_lossy(),
+            "logs_db_path": logs_db_path.to_string_lossy(),
+            "logs_db_bytes": logs_db_bytes,
             "restart_required": active_history_path != configured_history_path,
             "flash_total_bytes": flash_total,
             "tmpfs_total_bytes": tmpfs_total,
@@ -5334,7 +5365,8 @@ mod tests {
         assert_eq!(res["running"], true);
 
         let db_bytes = crate::history_db::db_total_bytes(&state_dir.join(crate::history_db::HISTORY_DB_FILE));
-        let expected_flash = appstats_json.len() as u64 + 11 + 2 + db_bytes; // appstats + traffic_history + fakeip + history.db
+        let logs_bytes = res["logs_db_bytes"].as_u64().unwrap();
+        let expected_flash = appstats_json.len() as u64 + 11 + 2 + db_bytes + logs_bytes; // appstats + traffic_history + fakeip + history.db + logs.db
         assert_eq!(res["flash_total_bytes"].as_u64().unwrap(), expected_flash);
         assert_eq!(res["tmpfs_total_bytes"].as_u64().unwrap(), 9);
 
@@ -5423,9 +5455,10 @@ mod tests {
         assert_eq!(res["policy"]["dns_log_max_rows"], 1200);
         assert_eq!(res["policy"]["flow_log_max_rows"], 3500);
         let db_bytes = crate::history_db::db_total_bytes(&state_dir.join(crate::history_db::HISTORY_DB_FILE));
+        let logs_bytes = res["logs_db_bytes"].as_u64().unwrap();
         assert_eq!(
             res["flash_total_bytes"].as_u64().unwrap(),
-            dns_flash_sz + flow_flash_sz + db_bytes
+            dns_flash_sz + flow_flash_sz + db_bytes + logs_bytes
         );
         assert_eq!(
             res["tmpfs_total_bytes"].as_u64().unwrap(),
@@ -6242,7 +6275,8 @@ mod tests {
         assert_eq!(dns_item["flash_bytes"], 42);
         assert_eq!(flow_item["flash_bytes"], 77);
         let db_bytes = crate::history_db::db_total_bytes(&state_dir.join(crate::history_db::HISTORY_DB_FILE));
-        assert_eq!(res["flash_total_bytes"], 42 + 77 + db_bytes);
+        let logs_bytes = res["logs_db_bytes"].as_u64().unwrap();
+        assert_eq!(res["flash_total_bytes"], 42 + 77 + db_bytes + logs_bytes);
 
         let ev = d.rpc_evloglist(&json!({"source": "auth"}));
         let ev_items = ev["entries"].as_array().unwrap();

@@ -164,6 +164,9 @@ pub fn build_router(state: Arc<ApiState>, web_dir: Option<PathBuf>) -> Router {
         .route("/rpc/{method}", post(rpc_handler))
         .route("/ws-ticket", post(ws_ticket_handler))
         .route("/ws", get(ws_handler))
+        .route("/modules", get(modules_list_handler))
+        .route("/modules/{id}/status", get(module_status_handler))
+        .route("/modules/{id}/{action}", post(module_action_handler))
         .fallback(api_not_found)
         .layer(DefaultBodyLimit::max(MAX_RPC_BODY_BYTES));
 
@@ -293,14 +296,104 @@ async fn rpc_handler(
 
     match state.dispatcher.dispatch(&method, params).await {
         Ok(result) => json_response(&result, &headers, !is_write),
-        Err(err) => {
-            let status = if (400..600).contains(&err.code) {
-                StatusCode::from_u16(err.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            json_error(status, err.message)
+        Err(err) => dispatch_error_response(err),
+    }
+}
+
+fn dispatch_error_response(err: crate::RpcDispatchError) -> Response {
+    let status = if (400..600).contains(&err.code) {
+        StatusCode::from_u16(err.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    json_error(status, err.message)
+}
+
+async fn modules_list_handler(
+    State(state): State<Arc<ApiState>>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate_bearer(&state, peer_ip, &headers) {
+        return resp;
+    }
+    match state.dispatcher.dispatch("module_list", json!({})).await {
+        Ok(result) => json_response(&result, &headers, true),
+        Err(err) => dispatch_error_response(err),
+    }
+}
+
+async fn module_status_handler(
+    State(state): State<Arc<ApiState>>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = authenticate_bearer(&state, peer_ip, &headers) {
+        return resp;
+    }
+    match state
+        .dispatcher
+        .dispatch("module_status", json!({ "id": id }))
+        .await
+    {
+        Ok(result) => json_response(&result, &headers, true),
+        Err(err) => dispatch_error_response(err),
+    }
+}
+
+async fn module_action_handler(
+    State(state): State<Arc<ApiState>>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    AxumPath((id, action)): AxumPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let scope = match authenticate_bearer(&state, peer_ip, &headers) {
+        Ok(scope) => scope,
+        Err(resp) => return resp,
+    };
+    let action_params = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        json!({})
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(val) if val.is_object() => val,
+            Ok(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "request body must be a JSON object",
+                );
+            }
+            Err(_) => {
+                return json_error(StatusCode::BAD_REQUEST, "invalid JSON request body");
+            }
         }
+    };
+    let (method, payload, cacheable) = if scope == TokenScope::Admin {
+        (
+            "module_write",
+            json!({
+                "id": id,
+                "action": action,
+                "params": action_params,
+                "_allow_read_for_admin": true,
+            }),
+            false,
+        )
+    } else {
+        (
+            "module_read",
+            json!({
+                "id": id,
+                "action": action,
+                "params": action_params,
+            }),
+            false,
+        )
+    };
+    match state.dispatcher.dispatch(method, payload).await {
+        Ok(result) => json_response(&result, &headers, cacheable),
+        Err(err) => dispatch_error_response(err),
     }
 }
 
@@ -1139,5 +1232,83 @@ mod tests {
         let resp = fx.app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get(header::ETAG).is_none());
+    }
+
+    #[tokio::test]
+    async fn module_broker_routes_enforce_auth_scope_and_json_body() {
+        let fx = make_fixture(vec![]);
+
+        // 1. Unauthenticated request to /api/v1/modules rejected with 401.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/modules")
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Readonly GET /api/v1/modules dispatches module_list with weak ETag.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/modules")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::ETAG).is_some());
+        let body = read_json(resp).await;
+        assert_eq!(body["method"], "module_list");
+
+        // 3. Readonly GET /api/v1/modules/{id}/status dispatches module_status.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/modules/zora.autodirect/status")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["method"], "module_status");
+        assert_eq!(body["params"]["id"], "zora.autodirect");
+
+        // 4. Readonly POST /api/v1/modules/{id}/{action} routes to module_read.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/modules/zora.autodirect/view")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .body(Body::from(r#"{"limit":10}"#))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["method"], "module_read");
+        assert_eq!(body["params"]["id"], "zora.autodirect");
+        assert_eq!(body["params"]["action"], "view");
+        assert_eq!(body["params"]["params"]["limit"], 10);
+
+        // 5. Admin POST /api/v1/modules/{id}/{action} routes to module_write with admin read fallback.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/modules/zora.autodirect/run")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["method"], "module_write");
+        assert_eq!(body["params"]["_allow_read_for_admin"], true);
+
+        // 6. Non-object JSON body rejected with 400.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/modules/zora.autodirect/run")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .body(Body::from("[1,2,3]"))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }

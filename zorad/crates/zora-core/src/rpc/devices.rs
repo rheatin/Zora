@@ -978,9 +978,24 @@ impl ZoraDispatcher {
             }
         }
 
-        order
+        let rows: Vec<DeviceRow> = order
             .into_iter()
             .filter_map(|m| by_mac.remove(&m))
-            .collect()
+            .collect();
+        if let Ok(mut resolver) = self.device_resolver.lock() {
+            let now_inst = std::time::Instant::now();
+            for row in &rows {
+                if !row.mac.is_empty() && !row.ip.is_empty() {
+                    let _ = crate::device_id_bridge::observe_device_ip(
+                        &mut resolver,
+                        &row.mac,
+                        &row.ip,
+                        now_inst,
+                    );
+                }
+            }
+            resolver.refresh_modes(now_inst);
+        }
+        rows
     }
 }

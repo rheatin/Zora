@@ -1641,8 +1641,13 @@ impl ZoraDispatcher {
             }
             "all" => {
                 let _ = self.clear_history_db_target_async("history").await;
+                freed = freed.saturating_add(self.logs_bridge.clear_target_async("all").await);
                 self.reset_appstats_memory(true);
                 let _ = self.reset_traffic_files_inner(false);
+            }
+            "logs_db" | "dns_log" | "dnslog" | "dns-log" | "flow_log" | "flowlog" | "flow-log"
+            | "evlog" | "events" => {
+                freed = freed.saturating_add(self.logs_bridge.clear_target_async(&target).await);
             }
             "appstats" | "devapps" => {
                 let _ = self.clear_history_db_target_async(&target).await;
@@ -2636,11 +2641,31 @@ impl ZoraDispatcher {
         if let Err(e) = self.ensure_writable("updateapply") {
             return json!({"success": false, "error": e});
         }
-        self.updateapply_with_bin(params, Path::new(UPDATE_BIN_PATH))
-            .await
+        // Prefer in-process binary `zorad update <ver>` (retiring legacy shell zora-update);
+        // fall back to UPDATE_BIN_PATH only if explicitly installed as a custom wrapper.
+        let exe = std::env::current_exe()
+            .ok()
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("/usr/sbin/zorad"));
+        if exe.is_file() {
+            self.updateapply_with_bin_args(params, &exe, &["update"])
+                .await
+        } else {
+            self.updateapply_with_bin(params, Path::new(UPDATE_BIN_PATH))
+                .await
+        }
     }
 
     pub(crate) async fn updateapply_with_bin(&self, params: &Value, bin_path: &Path) -> Value {
+        self.updateapply_with_bin_args(params, bin_path, &[]).await
+    }
+
+    async fn updateapply_with_bin_args(
+        &self,
+        params: &Value,
+        bin_path: &Path,
+        prefix_args: &[&str],
+    ) -> Value {
         let cur = self.current_version();
         let mut raw_tag = param_str(params, "version", "").trim().to_string();
         if raw_tag.is_empty() {
@@ -2742,7 +2767,8 @@ impl ZoraDispatcher {
         };
 
         let mut cmd = Command::new(bin_path);
-        cmd.arg(&ver)
+        cmd.args(prefix_args)
+            .arg(&ver)
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
@@ -4054,7 +4080,7 @@ mod tests {
             .rpc_storageclean(&json!({"target": "dns_log", "confirm": "yes"}))
             .await;
         assert_eq!(cl_dns["success"], true);
-        assert_eq!(cl_dns["freed_bytes"].as_u64().unwrap(), dns_expected_bytes);
+        assert!(cl_dns["freed_bytes"].as_u64().unwrap() >= dns_expected_bytes);
         assert!(disp.dns_log.lock().unwrap().is_empty());
         assert!(!disp.tmp_path("zora-dns-log.jsonl").exists());
         assert!(!disp.state_path("dns-log.jsonl").exists());

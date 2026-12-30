@@ -955,7 +955,7 @@ impl ZoraDispatcher {
                     && now.abs_diff(e.ts) <= 2
             });
             if !dup {
-                log.push(DnsLogEntry {
+                let entry = DnsLogEntry {
                     ts: now,
                     client_ip: dq.client_ip.clone(),
                     client_name,
@@ -965,7 +965,9 @@ impl ZoraDispatcher {
                     rcode: 0,
                     answers: Vec::new(),
                     source: "dnsmasq".to_string(),
-                });
+                };
+                self.logs_bridge.enqueue_dns(&entry);
+                log.push(entry);
             }
             log.flush_tmp_if_due(mono_now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
         }
