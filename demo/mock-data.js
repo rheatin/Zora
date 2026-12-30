@@ -31,7 +31,7 @@
 	/* Realistic household traffic curve (0.18 at 04:00 -> 1.35 at 21:00). */
 	function diurnal(hour) {
 		var h = ((Number(hour) % 24) + 24) % 24;
-		if (h >= 1 && h <= 6) return 0.16 + 0.04 * Math.sin(h);
+		if (h >= 0 && h <= 6) return 0.16 + 0.04 * Math.sin(h);
 		if (h <= 9) return 0.25 + (h - 6) * 0.16;
 		if (h <= 12) return 0.72 + 0.12 * Math.sin((h - 9) / 1.5);
 		if (h <= 14) return 0.92;
@@ -472,16 +472,36 @@
 		} else if (range === '7d') {
 			series = daily.slice(0, 7).reverse().map(function (d) { return { label: d.day.slice(5), key: d.day, ts: d.ts, dd: d.dd, du: d.du, pd: d.pd, pu: d.pu }; });
 			devScale = 6.6;
-		} else if (range === '30d') {
+		} else if (range === 'this_week') {
+			var wday = new Date().getDay();
+			var isoW = wday === 0 ? 7 : wday;
+			series = daily.slice(0, isoW).reverse().map(function (d) { return { label: d.day.slice(5), key: d.day, ts: d.ts, dd: d.dd, du: d.du, pd: d.pd, pu: d.pu }; });
+			devScale = Math.max(1, isoW);
+		} else if (range === 'this_month') {
+			var mday = Math.min(daily.length, new Date().getDate());
+			series = daily.slice(0, Math.max(1, mday)).reverse().map(function (d) { return { label: d.day.slice(5), key: d.day, ts: d.ts, dd: d.dd, du: d.du, pd: d.pd, pu: d.pu }; });
+			devScale = Math.max(1, mday);
+		} else if (range === '30d' || range === 'all') {
 			series = daily.slice().reverse().map(function (d) { return { label: d.day.slice(5), key: d.day, ts: d.ts, dd: d.dd, du: d.du, pd: d.pd, pu: d.pu }; });
-			devScale = 27.4;
+			devScale = range === 'all' ? 30 : 27.4;
 		} else if (range === 'day' && p.day) {
 			var dp = String(p.day).split('-');
 			var dts = dp.length === 3 ? Math.floor(new Date(Number(dp[0]), Number(dp[1]) - 1, Number(dp[2])).getTime() / 1000) : todayStart;
 			series = buildDayBuckets(dts, dts >= todayStart ? new Date().getHours() : 23);
 			devScale = 0.92;
-		} else if (range === 'custom' && p.start_ts && p.end_ts) {
-			var st = Number(p.start_ts), et = Number(p.end_ts);
+		} else if (range === 'custom' && (p.start_ts && p.end_ts || p.start_at || p.end_at)) {
+			var parseDemoBound = function (raw, isEnd) {
+				var s = String(raw || '').trim();
+				var m = /^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}))?$/.exec(s);
+				if (!m) return 0;
+				var hr = m[4] != null ? Number(m[4]) : (isEnd ? 23 : 0);
+				var mn = (m[4] != null && isEnd) ? 59 : (isEnd ? 59 : 0);
+				return Math.floor(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), hr, mn, isEnd ? 59 : 0).getTime() / 1000);
+			};
+			var st = p.start_ts ? Number(p.start_ts) : parseDemoBound(p.start_at || p.end_at, false);
+			var et = p.end_ts ? Number(p.end_ts) : parseDemoBound(p.end_at || p.start_at, true);
+			if (!st || !et) { st = todayStart; et = NOW(); }
+			if (st > et) { var tmp = st; st = et; et = tmp; }
 			if (et - st <= 86400 * 2) {
 				var base = Math.floor(st / 3600) * 3600;
 				for (var t = base; t <= et; t += 3600) {
