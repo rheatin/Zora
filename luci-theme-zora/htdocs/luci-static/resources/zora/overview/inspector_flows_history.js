@@ -35,7 +35,6 @@ return baseclass.extend({
 					'<span class="zora-df-cnt mono tabular is-hidden" data-df="cnt"></span>' +
 				'</div>' +
 				'<div class="zora-df-head-right">' +
-					'<span class="zora-df-subrate mono tabular is-hidden" data-df="subrate"></span>' +
 					hBtn('zora-df-pause-btn is-hidden', SVG_LIVE_PAUSE + '<span>' + esc(T('insp.flows_pause')) + '</span>', { 'data-df-pause': '1', 'aria-pressed': 'false', title: T('insp.flows_pause_tip') }) +
 					'<span class="zora-df-hint" data-df="hint">' + esc(T('insp.flows_expand')) + '</span>' +
 				'</div>' +
@@ -52,7 +51,6 @@ return baseclass.extend({
 		var bodyEl = box.querySelector('[data-df="body"]');
 		var listEl = box.querySelector('[data-df="list"]');
 		var cntEl = box.querySelector('[data-df="cnt"]');
-		var subrateEl = box.querySelector('[data-df="subrate"]');
 		var pauseBtn = box.querySelector('[data-df-pause]');
 		var hintEl = box.querySelector('[data-df="hint"]');
 
@@ -89,30 +87,6 @@ return baseclass.extend({
 				var showCnt = expanded && hasLoaded;
 				cntEl.classList.toggle('is-hidden', !showCnt);
 				if (showCnt) setTextIf(cntEl, String(flows.length));
-			}
-			if (subrateEl) {
-				var dnSum = 0, upSum = 0;
-				if (expanded && hasLoaded) {
-					for (var i = 0; i < flows.length; i++) {
-						dnSum += Number(flows[i] && flows[i].dn_bps) || 0;
-						upSum += Number(flows[i] && flows[i].up_bps) || 0;
-					}
-				}
-				var showSub = expanded && hasLoaded && (dnSum + upSum > 0);
-				subrateEl.classList.toggle('is-hidden', !showSub);
-				if (showSub) {
-					var subParts = [];
-					if (dnSum > 0) subParts.push('<span class="zora-dir-dn">&darr; ' + esc(fmtRate(dnSum)) + '</span>');
-					if (upSum > 0) subParts.push('<span class="zora-dir-up">&uarr; ' + esc(fmtRate(upSum)) + '</span>');
-					var subHtml = subParts.join('<span class="zora-df-sep">&middot;</span>');
-					if (subrateEl._dfSubHtml !== subHtml) {
-						subrateEl._dfSubHtml = subHtml;
-						subrateEl.innerHTML = subHtml;
-					}
-					var subTip = T('insp.flows_subtotal_tip', { dn: fmtRate(dnSum), up: fmtRate(upSum) });
-					setTitleIf(subrateEl, subTip);
-					setAttrIf(subrateEl, 'data-tip', subTip);
-				}
 			}
 		};
 
@@ -155,15 +129,18 @@ return baseclass.extend({
 				var rawApp = String(f.app || '').trim();
 				var appTxt = (rawApp && rawApp !== '未识别' && rawApp !== 'Unclassified') ? formatAppName(rawApp) : '';
 
-				var line2Parts = ['<span class="zora-df-proto mono">' + esc(proto) + '</span>'];
+				var line2Meta = ['<span class="zora-df-proto mono">' + esc(proto) + '</span>'];
 				if (dstAddr) {
-					line2Parts.push(hBtn('zora-df-ip-copy mono tabular', esc(dstAddr), { 'data-df-copy': dstAddr, title: T('insp.flows_copy_tip', { addr: dstAddr }) }));
+					line2Meta.push(hBtn('zora-df-ip-copy mono tabular', esc(dstAddr), { 'data-df-copy': dstAddr, title: T('insp.flows_copy_tip', { addr: dstAddr }) }));
 				} else {
-					line2Parts.push('<span class="zora-df-dash mono">—</span>');
+					line2Meta.push('<span class="zora-df-dash mono">—</span>');
 				}
 				if (dstGeoHtml) {
-					line2Parts.push('<span class="zora-df-geo" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span>');
+					line2Meta.push('<span class="zora-df-geo" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span>');
 				}
+				var pillsHtml =
+					(appTxt ? ('<span class="zora-df-app" title="' + esc(appTxt) + '">' + zicons.appBadgeHTML(rawApp, String(f.class || ''), 14, 'is-micro') + '<span class="zora-df-app-txt">' + esc(appTxt) + '</span></span>') : '') +
+					'<span class="zora-df-route ' + routeCls + '" title="' + esc(routeTxt) + '">' + esc(routeTxt) + '</span>';
 
 				var rightHtml = liveBps > 0
 					? buildLiveRatePillHtml(upBps, dnBps)
@@ -174,10 +151,11 @@ return baseclass.extend({
 						'<div class="zora-df-line1">' +
 							(liveBps > 0 ? '<span class="zora-lf-live-dot" aria-hidden="true"></span>' : '') +
 							'<span class="zora-df-target mono" title="' + esc(targetTip) + '">' + esc(target) + '</span>' +
-							'<span class="zora-df-route ' + routeCls + '" title="' + esc(routeTxt) + '">' + esc(routeTxt) + '</span>' +
-							(appTxt ? ('<span class="zora-df-app" title="' + esc(appTxt) + '">' + zicons.appBadgeHTML(rawApp, String(f.class || ''), 12, 'is-micro') + '<span class="zora-df-app-txt">' + esc(appTxt) + '</span></span>') : '') +
 						'</div>' +
-						'<div class="zora-df-line2 tabular">' + line2Parts.join('<span class="zora-df-sep">&middot;</span>') + '</div>' +
+						'<div class="zora-df-line2 tabular">' +
+							pillsHtml +
+							'<span class="zora-df-meta">' + line2Meta.join('<span class="zora-df-sep">&middot;</span>') + '</span>' +
+						'</div>' +
 					'</div>' +
 					'<div class="zora-df-right">' + rightHtml + '</div>' +
 				'</div>';
