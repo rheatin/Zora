@@ -313,7 +313,7 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
                 s("want_1s"),
             ],
         ),
-        MethodSpec::new("liveflows", vec![s("limit"), s("mode"), s("ip")]),
+        MethodSpec::new("liveflows", vec![s("limit"), s("mode"), s("ip"), s("proto")]),
         MethodSpec::new("proxymap", vec![]),
         MethodSpec::new("modules_snapshot", vec![s("wants")]),
         MethodSpec::new("devicetimeline", vec![]),
@@ -350,6 +350,7 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
                 s("app"),
                 s("offset"),
                 s("limit"),
+                s("proto"),
             ],
         ),
         // M2 AppID (5)

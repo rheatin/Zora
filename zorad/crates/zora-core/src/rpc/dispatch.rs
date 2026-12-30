@@ -330,7 +330,7 @@ impl ZoraDispatcher {
                     }
                 }
 
-                let live_flows_params = json!({ "limit": 30, "mode": "all" });
+                let live_flows_params = json!({ "limit": 30, "mode": "all", "proto": "" });
                 let (
                     mut live_flows_val,
                     mut proxy_map_val,

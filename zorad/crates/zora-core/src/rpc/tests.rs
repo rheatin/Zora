@@ -1607,6 +1607,107 @@ async fn test_liveflows_prefers_fresh_flow_rates_2s_on_first_sight() {
 }
 
 #[tokio::test]
+async fn test_liveflows_filters_proto_before_limit_and_isolates_cache_keys() {
+    let state_td = TestDir::new("lf-proto-state");
+    let tmp_td = TestDir::new("lf-proto-tmp");
+    let sd = state_td.path();
+    let td = tmp_td.path();
+
+    fs::write(
+        td.join("zora-lan.json"),
+        r#"{"primary_dev":"br-lan","primary_ip":"192.168.1.5","devs":["br-lan"],"subnets":[{"ip":"192.168.1.5","plen":24,"cidr":"192.168.1.0/24"}]}"#,
+    )
+    .unwrap();
+
+    // 6 high-byte TCP:443 flows, 2 lower-byte UDP:443 (QUIC) flows, 1 UDP:53 flow, 1 ICMP flow.
+    // With limit=5, unfiltered top-5 are all TCP; proto=quic/udp/icmp MUST filter BEFORE limit!
+    fs::write(
+        td.join("nf_conntrack"),
+        concat!(
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=1.1.1.1 sport=50001 dport=443 packets=50 bytes=30000 src=1.1.1.1 dst=192.168.1.20 sport=443 dport=50001 packets=50 bytes=30000 [ASSURED]\n",
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=1.1.1.2 sport=50002 dport=443 packets=50 bytes=25000 src=1.1.1.2 dst=192.168.1.20 sport=443 dport=50002 packets=50 bytes=25000 [ASSURED]\n",
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=1.1.1.3 sport=50003 dport=443 packets=50 bytes=20000 src=1.1.1.3 dst=192.168.1.20 sport=443 dport=50003 packets=50 bytes=20000 [ASSURED]\n",
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=1.1.1.4 sport=50004 dport=443 packets=50 bytes=15000 src=1.1.1.4 dst=192.168.1.20 sport=443 dport=50004 packets=50 bytes=15000 [ASSURED]\n",
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=1.1.1.5 sport=50005 dport=443 packets=50 bytes=10000 src=1.1.1.5 dst=192.168.1.20 sport=443 dport=50005 packets=50 bytes=10000 [ASSURED]\n",
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=1.1.1.6 sport=50006 dport=443 packets=50 bytes=5000 src=1.1.1.6 dst=192.168.1.20 sport=443 dport=50006 packets=50 bytes=5000 [ASSURED]\n",
+            "ipv4 2 udp 17 180 src=192.168.1.20 dst=8.8.4.4 sport=51001 dport=443 packets=10 bytes=400 src=8.8.4.4 dst=192.168.1.20 sport=443 dport=51001 packets=10 bytes=800 [ASSURED]\n",
+            "ipv4 2 udp 17 180 src=192.168.1.20 dst=8.8.8.8 sport=51002 dport=443 packets=8 bytes=300 src=8.8.8.8 dst=192.168.1.20 sport=443 dport=51002 packets=8 bytes=600 [ASSURED]\n",
+            "ipv4 2 udp 17 30 src=192.168.1.20 dst=9.9.9.9 sport=51003 dport=53 packets=2 bytes=100 src=9.9.9.9 dst=192.168.1.20 sport=53 dport=51003 packets=2 bytes=300 [ASSURED]\n",
+            "ipv4 2 icmp 1 30 src=192.168.1.20 dst=1.0.0.1 type=8 code=0 id=1 packets=2 bytes=168 src=1.0.0.1 dst=192.168.1.20 type=0 code=0 id=1 packets=2 bytes=168\n",
+        ),
+    )
+    .unwrap();
+
+    let disp = build_test_dispatcher(sd, td).await;
+    let none_eng = ProxyEngineInfo::default();
+
+    // Schema exposes optional `proto` parameter on both liveflows and flowlog.
+    let schema = rpc_schema_json();
+    assert_eq!(schema["methods"]["liveflows"]["params"]["proto"], "string");
+    assert_eq!(schema["methods"]["flowlog"]["params"]["proto"], "string");
+
+    // 1-5. Direct build_liveflows: filter proto BEFORE applying limit=5.
+    // Run via a single await site + Box::pin so unoptimized debug builds stay well under 2 MiB stack.
+    let direct_cases = [
+        (json!({ "limit": 5, "mode": "all" }), 10usize, 5usize, "tcp"),
+        (
+            json!({ "limit": 5, "mode": "all", "proto": "quic" }),
+            2,
+            2,
+            "quic",
+        ),
+        (
+            json!({ "limit": 5, "mode": "all", "proto": "udp" }),
+            3,
+            3,
+            "udp",
+        ),
+        (
+            json!({ "limit": 5, "mode": "all", "proto": "tcp" }),
+            6,
+            5,
+            "tcp",
+        ),
+        (
+            json!({ "limit": 5, "mode": "all", "proto": "icmp" }),
+            1,
+            1,
+            "icmp",
+        ),
+    ];
+    for (params, exp_matched, exp_len, kind) in direct_cases {
+        let res = Box::pin(disp.build_liveflows(&none_eng, &params)).await;
+        assert_eq!(res["total_active"], 10);
+        assert_eq!(res["matched"], exp_matched);
+        let flows = res["flows"].as_array().unwrap();
+        assert_eq!(flows.len(), exp_len);
+        match kind {
+            "quic" => assert!(flows
+                .iter()
+                .all(|f| f["network"] == "udp" && f["dst_port"] == 443)),
+            "tcp" => assert!(flows.iter().all(|f| f["network"] == "tcp")),
+            "udp" => assert!(flows.iter().all(|f| f["network"] == "udp")),
+            "icmp" => assert_eq!(flows[0]["network"], "icmp"),
+            _ => unreachable!(),
+        }
+    }
+
+    // 6. rpc_liveflows via RpcDispatcher::dispatch must NOT collide in cache across proto values.
+    let dispatch_cases = [
+        (json!({ "limit": 5, "mode": "all" }), 10usize, 5usize),
+        (json!({ "limit": 5, "mode": "all", "proto": "QUIC" }), 2, 2),
+        (json!({ "limit": 5, "mode": "all", "proto": "udp" }), 3, 3),
+    ];
+    for (params, exp_matched, exp_len) in dispatch_cases {
+        let res = RpcDispatcher::dispatch(&disp, "liveflows", params)
+            .await
+            .unwrap();
+        assert_eq!(res["matched"], exp_matched);
+        assert_eq!(res["flows"].as_array().unwrap().len(), exp_len);
+    }
+}
+
+#[tokio::test]
 async fn test_syshealth_cpu_pct_wan_loc_lan_subnets_and_storage_mount() {
     let state_td = TestDir::new("sh-parity-state");
     let tmp_td = TestDir::new("sh-parity-tmp");
@@ -2119,6 +2220,22 @@ async fn test_rpc_dnslog_and_flowlog_dispatch() {
     assert_eq!(fl_filtered["entries"].as_array().unwrap().len(), 1);
     assert_eq!(fl_filtered["entries"][0]["domain"], "github.com");
     assert_eq!(fl_filtered["entries"][0]["bytes"], 2000);
+
+    // Filter flowlog by proto="quic" (matches udp:443 bilibili.com, excludes tcp:443 github.com)
+    let fl_quic = RpcDispatcher::dispatch(&disp, "flowlog", json!({ "proto": "quic" }))
+        .await
+        .unwrap();
+    assert_eq!(fl_quic["success"], true);
+    assert_eq!(fl_quic["matched"], 1);
+    assert_eq!(fl_quic["entries"][0]["domain"], "bilibili.com");
+    assert_eq!(fl_quic["stats"]["total"], 3);
+
+    // Text search q="quic" matches udp:443 entry over RPC
+    let fl_q_quic = UbusHandler::invoke(&disp, "flowlog", json!({ "q": "quic" }))
+        .await
+        .unwrap();
+    assert_eq!(fl_q_quic["matched"], 1);
+    assert_eq!(fl_q_quic["entries"][0]["domain"], "bilibili.com");
 }
 
 #[tokio::test]

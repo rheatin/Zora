@@ -46,10 +46,11 @@ impl ZoraDispatcher {
         let client = param_str(params, "client", "");
         let mode = param_str(params, "mode", "");
         let app = param_str(params, "app", "");
+        let proto = param_str(params, "proto", "");
         let offset = param_usize(params, "offset", 0);
         let limit = param_usize(params, "limit", 50);
         let guard = self.flow_log.lock().unwrap_or_else(|e| e.into_inner());
-        crate::ringlog::query_flow_log(&guard, &q, &client, &mode, &app, offset, limit)
+        crate::ringlog::query_flow_log(&guard, &q, &client, &mode, &app, &proto, offset, limit)
     }
 
     /// Non-blocking read of the latest cached WAN pulse latency sample for 1m time-slice tagging.
@@ -897,13 +898,19 @@ impl ZoraDispatcher {
             _ => "all",
         };
         let filter_ip = param_str(params, "ip", "").trim().to_string();
-        let cache_key = format!("{limit}|{filter_mode}|{filter_ip}");
+        let proto_raw = param_str(params, "proto", "").trim().to_ascii_lowercase();
+        let filter_proto = if proto_raw == "all" {
+            String::new()
+        } else {
+            proto_raw
+        };
+        let cache_key = format!("{limit}|{filter_mode}|{filter_ip}|{filter_proto}");
 
         self.snapshots
             .liveflows
             .get_or_refresh(&cache_key, || async {
                 let engine_info = self.honk.detect_engine().await;
-                self.build_liveflows(&engine_info, params).await
+                Box::pin(self.build_liveflows(&engine_info, params)).await
             })
             .await
     }
@@ -916,6 +923,12 @@ impl ZoraDispatcher {
             _ => "all",
         };
         let filter_ip = param_str(params, "ip", "").trim().to_string();
+        let proto_raw = param_str(params, "proto", "").trim().to_ascii_lowercase();
+        let filter_proto = if proto_raw == "all" {
+            String::new()
+        } else {
+            proto_raw
+        };
 
         let lan_info = self.read_lan_info();
         let app_matcher = self.summaries.apps_matcher(&self.state_path("apps.json"));
@@ -973,6 +986,15 @@ impl ZoraDispatcher {
                 return;
             }
             if !filter_ip.is_empty() && item.src_ip != filter_ip && item.dst_ip != filter_ip {
+                return;
+            }
+            if !filter_proto.is_empty()
+                && !crate::ringlog::matches_proto_filter(
+                    &item.network,
+                    item.dst_port,
+                    &filter_proto,
+                )
+            {
                 return;
             }
             filtered.push(item);
