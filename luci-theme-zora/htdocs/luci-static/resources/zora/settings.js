@@ -109,6 +109,8 @@ var settingsProto = {
 		self._flowLogState = { q: '', client: '', mode: 'all', app: '', offset: 0, limit: 50, total: 0, matched: 0, max_rows: 2000, stats: {}, entries: [], running: true };
 		self.geoipData = {};
 		self.caps = {};
+		self._renderSeq = 0;
+		self._destroyed = false;
 		self.wallpaperMeta = null; self._wpFetched = false; self.rootEl = null; self.bodyEl = null; self.pillsEl = null;
 		self._onOpenLogs = function(ev) {
 			var d = (ev && ev.detail) || {};
@@ -139,6 +141,7 @@ var settingsProto = {
 	},
 
 	openLogsSubtab: function(subtab) {
+		if (this._destroyed) return;
 		var sub = normalizeLogsSubtab(subtab);
 		window._zoraPendingLogsSubtab = sub;
 		this._logsSubtab = sub;
@@ -158,11 +161,16 @@ var settingsProto = {
 		this.section = normalizeSection(initialSection || this.section);
 		if (!this._boundGlobalSync) {
 			this._boundGlobalSync = true;
-			var syncApp = function() { if (self.section === 'appearance' && self.bodyEl && self.hostEl && !self.hostEl.hidden) self.syncAppearanceSegments(); };
+			var syncApp = function() {
+				if (self._destroyed) return;
+				if (self.section === 'appearance' && self.bodyEl && self.hostEl && !self.hostEl.hidden && _settingsTabModules.appearance)
+					self.syncAppearanceSegments();
+			};
 			var onPollChanged = function(ev) {
+				if (self._destroyed) return;
 				syncApp();
 				var k = ev && ev.detail && ev.detail.key;
-				if (!k || k === 'evlog_poll_sec') self.syncLogsPollTimer();
+				if (_settingsTabModules.logs && (!k || k === 'evlog_poll_sec')) self.syncLogsPollTimer();
 			};
 			window.addEventListener('zora:theme-changed', syncApp);
 			window.addEventListener('zora:poll-changed', onPollChanged);
@@ -175,8 +183,8 @@ var settingsProto = {
 				if (d && d.id) window._zoraSettingsAnchor = d;
 				if (self.hostEl && !self.hostEl.hidden) self._consumePendingAnchor();
 			});
-			window.addEventListener('zora:lang-changed', function() { if (self.hostEl && !self.hostEl.hidden) { self.buildShell(); self.switchSection(self.section, true); } });
-			window.addEventListener('zora:subview-changed', function(ev) { if ((ev && ev.detail ? ev.detail : {}).sub !== 'settings') { self.stopLogsPoll(); self.stopGeoipPoll(); } });
+			window.addEventListener('zora:lang-changed', function() { if (self._destroyed) return; if (self.hostEl && !self.hostEl.hidden) { self.buildShell(); self.switchSection(self.section, true); } });
+			window.addEventListener('zora:subview-changed', function(ev) { if (self._destroyed) return; if ((ev && ev.detail ? ev.detail : {}).sub !== 'settings') { self.stopLogsPoll(); self.stopGeoipPoll(); } });
 		}
 		if (!this._verFetched) {
 			this._verFetched = true;
@@ -326,8 +334,11 @@ var settingsProto = {
 	},
 
 	destroy: function() {
+		this._destroyed = true;
+		this._renderSeq++;
 		if (this._colorPicker) { try { this._colorPicker.close(); } catch (e) {} this._colorPicker = null; }
 		if (this._onOpenLogs) { window.removeEventListener('zora:open-logs', this._onOpenLogs); this._onOpenLogs = null; }
+		if (this._onOpenSettings) { window.removeEventListener('zora:open-settings', this._onOpenSettings); this._onOpenSettings = null; }
 		if (this._dirtyObserver) { try { this._dirtyObserver.disconnect(); } catch (e) {} this._dirtyObserver = null; }
 		if (this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = null; }
 		this.stopGeoipPoll();
@@ -338,9 +349,9 @@ var settingsProto = {
 	},
 
 	revertDirtyChanges: function() {
-		var name = SECTION_RENDERERS[this.section];
+		if (this._destroyed) return Promise.resolve();
 		this.clearDirtyState();
-		if (name && typeof this[name] === 'function') this[name](true);
+		return this.renderSection(this.section, true);
 	},
 
 	saveDirtyCards: function() {
@@ -407,28 +418,32 @@ var settingsProto = {
 
 	renderSection: function(sec, silent) {
 		var self = this;
+		if (this._destroyed) return Promise.resolve();
 		var name = SECTION_RENDERERS[sec];
 		if (!name) return Promise.resolve();
+		var reqId = ++this._renderSeq;
 		this.clearDirtyState();
 		var loaded = _settingsTabModules[sec];
 		if (loaded && typeof loaded[name] === 'function') {
+			if (this._destroyed || reqId !== this._renderSeq) return Promise.resolve();
 			try {
 				var r = loaded[name].call(this, silent);
+				if (this._destroyed || reqId !== this._renderSeq) return Promise.resolve();
 				return Promise.resolve(r);
 			} catch (err) {
-				renderSettingsTabError(this, sec, err);
+				if (!this._destroyed && reqId === this._renderSeq) renderSettingsTabError(this, sec, err);
 				return Promise.resolve();
 			}
 		}
 		renderSettingsTabLoading(this, sec);
 		var reqSec = sec;
 		return loadSettingsTab(sec).then(function(mod) {
-			if (self.section !== reqSec) return;
+			if (self._destroyed || reqId !== self._renderSeq || self.section !== reqSec) return;
 			var fn = (mod && typeof mod[name] === 'function') ? mod[name] : self[name];
 			if (typeof fn !== 'function') throw new Error('Settings renderer missing: ' + sec + '.' + name);
 			return fn.call(self, silent);
 		}).catch(function(err) {
-			if (self.section !== reqSec) return;
+			if (self._destroyed || reqId !== self._renderSeq || self.section !== reqSec) return;
 			renderSettingsTabError(self, reqSec, err);
 			return Promise.resolve();
 		});
@@ -449,6 +464,7 @@ var settingsProto = {
 	},
 
 	switchSection: function(rawSec, silent, forceDiscard) {
+		if (this._destroyed) return Promise.resolve();
 		var self = this, sec = normalizeSection(rawSec);
 		if (!silent && !forceDiscard && this.section && this.section !== sec && this.hasDirtyChanges()) {
 			this.confirmDiscard(
