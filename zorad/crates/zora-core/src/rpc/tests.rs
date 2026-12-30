@@ -190,7 +190,7 @@ fn test_external_allowlist_and_internal_blocklist() {
     }
 
     assert!(!is_allowed_external("unknown_method"));
-    assert_eq!(KNOWN_WRITE_RPCS.len(), 93);
+    assert_eq!(KNOWN_WRITE_RPCS.len(), 95);
     assert!(is_allowed_external("block"));
     assert!(is_allowed_external("ipadd"));
     for &w in KNOWN_WRITE_RPCS {
@@ -203,7 +203,7 @@ fn test_external_allowlist_and_internal_blocklist() {
             "M3 write RPC '{w}' must be classified as write"
         );
     }
-    assert_eq!(ubus_method_specs().len(), 175);
+    assert_eq!(ubus_method_specs().len(), 177);
 }
 
 #[test]
@@ -1131,11 +1131,11 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
     }
     assert_eq!(unique_ro.len(), 72);
 
-    // 2. ubus_method_specs() covers all 175 RPCs; rpc_schema_json() exposes 165 external RPCs.
+    // 2. ubus_method_specs() covers all 177 RPCs; rpc_schema_json() exposes 167 external RPCs.
     let specs = ubus_method_specs();
-    assert_eq!(specs.len(), 175);
+    assert_eq!(specs.len(), 177);
     let spec_names: HashSet<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(spec_names.len(), 175);
+    assert_eq!(spec_names.len(), 177);
     for &m in &unique_ro {
         assert!(spec_names.contains(m), "ubus_method_specs missing '{m}'");
     }
@@ -1146,10 +1146,10 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
     assert_eq!(schema["milestone"], "M3");
     assert_eq!(schema["read_only"], false);
     assert_eq!(schema["read_only_count"], 72);
-    assert_eq!(schema["write_count"], 93);
+    assert_eq!(schema["write_count"], 95);
     assert_eq!(schema["internal_count"], 10);
     let methods = schema["methods"].as_object().unwrap();
-    assert_eq!(methods.len(), 165);
+    assert_eq!(methods.len(), 167);
     for &m in &unique_ro {
         let meta = methods
             .get(m)
@@ -1172,8 +1172,8 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
         assert!(spec_names.contains(internal));
     }
 
-    // 4. All 93 KNOWN_WRITE_RPCS exposed externally with write classification (Admin RBAC).
-    assert_eq!(KNOWN_WRITE_RPCS.len(), 93);
+    // 4. All 95 KNOWN_WRITE_RPCS exposed externally with write classification (Admin RBAC).
+    assert_eq!(KNOWN_WRITE_RPCS.len(), 95);
     for &w in KNOWN_WRITE_RPCS {
         assert!(
             is_allowed_external(w),
@@ -2382,4 +2382,121 @@ async fn test_modules_snapshot_parallel_preserves_aliases_and_unknown_filtering(
     assert!(mods.contains_key("proxymap"));
     assert!(mods.contains_key("devicetimeline"));
     assert!(!mods.contains_key("unknown_mod"));
+}
+
+#[tokio::test]
+async fn test_backupcreate_backuprestore_and_seam_compat_rpcs() {
+    let state_td = TestDir::new("seam-state");
+    let tmp_td = TestDir::new("seam-tmp");
+    let sd = state_td.path();
+    let td = tmp_td.path();
+
+    fs::write(sd.join("version"), "4.4.0\n").unwrap();
+    fs::write(
+        td.join("dhcp.leases"),
+        "1893456000 aa:bb:cc:dd:ee:01 192.168.1.11 phone *\n\
+         1893456000 aa:bb:cc:dd:ee:02 192.168.1.12 laptop *\n",
+    )
+    .unwrap();
+    let disp = build_test_dispatcher(sd, td).await;
+
+    // 1. backupcreate all / history / logs
+    let bak_all = disp.rpc_backupcreate(&json!({})).await;
+    assert_eq!(bak_all["success"], true);
+    assert_eq!(bak_all["kind"], "all");
+    assert!(bak_all["bytes"].as_u64().unwrap() > 0);
+
+    let bak_hist = disp.rpc_backupcreate(&json!({ "kind": "history" })).await;
+    assert_eq!(bak_hist["success"], true);
+    assert_eq!(bak_hist["kind"], "history");
+
+    let bak_logs = disp.rpc_backupcreate(&json!({ "kind": "logs" })).await;
+    assert_eq!(bak_logs["success"], true);
+    assert_eq!(bak_logs["kind"], "logs");
+
+    // 2. backuprestore rejects path traversal and symlink escapes outside uploads/backups.
+    let outside = td.join("outside.tar.gz");
+    fs::write(&outside, b"not-allowed").unwrap();
+    let bad_trav = disp
+        .rpc_backuprestore(&json!({ "source": "../outside.tar.gz" }))
+        .await;
+    assert_eq!(bad_trav["success"], false);
+    #[cfg(unix)]
+    {
+        let link = sd.join("backups").join("escape.tar.gz");
+        let _ = std::os::unix::fs::symlink(&outside, &link);
+        let bad_sym = disp
+            .rpc_backuprestore(&json!({ "source": link.display().to_string() }))
+            .await;
+        assert_eq!(bad_sym["success"], false);
+    }
+
+    // 3. Valid backuprestore for tar.gz, history .db, and logs .db succeed cleanly.
+    let res_all = disp
+        .rpc_backuprestore(&json!({ "source": bak_all["path"] }))
+        .await;
+    assert_eq!(res_all["success"], true);
+    let res_hist = disp
+        .rpc_backuprestore(&json!({ "kind": "history", "source": bak_hist["path"] }))
+        .await;
+    assert_eq!(res_hist["success"], true);
+    let res_logs = disp
+        .rpc_backuprestore(&json!({ "kind": "logs", "source": bak_logs["path"] }))
+        .await;
+    assert_eq!(res_logs["success"], true);
+
+    // 4. Module broker fallback keys & stringified JSON params (invalid JSON -> HTTP 400).
+    let st = disp
+        .rpc_module_status(&json!({ "module": "zora.autodirect" }))
+        .unwrap();
+    assert_eq!(st["enabled"], true);
+    assert_eq!(st["verified"], true);
+    assert!(st["limits"]["max_rss_mb"].as_u64().unwrap() > 0);
+    let rd_str = disp
+        .rpc_module_read(&json!({ "module": "zora.autodirect", "action": "status", "params": "{}" }))
+        .unwrap();
+    assert_eq!(rd_str["success"], true);
+    let bad_json = disp
+        .rpc_module_read(&json!({ "id": "zora.autodirect", "action": "status", "params": "{bad" }))
+        .unwrap_err();
+    assert!(bad_json.starts_with("[HTTP 400]"));
+
+    // 5. Device identity enrichment on list & fallback keys on devicepinmode / devicemerge.
+    let list_res = disp.rpc_list(&json!({}));
+    let devs = list_res["devices"].as_array().unwrap();
+    assert_eq!(devs.len(), 2);
+    let id0 = devs[0]["device_id"].as_str().unwrap().to_string();
+    let id1 = devs[1]["device_id"].as_str().unwrap().to_string();
+    assert!(id0.starts_with("dev_"));
+    assert_eq!(devs[0]["identity_mode"], "mac");
+
+    let pin_res = disp.rpc_devicepinmode(&json!({ "device_id": id0, "mode": "ip" }));
+    assert_eq!(pin_res["success"], true);
+    assert_eq!(pin_res["device"]["identity_mode"], "ip");
+
+    let merge_res = disp.rpc_devicemerge(&json!({ "source_id": id0, "target_id": id1 }));
+    assert_eq!(merge_res["success"], true);
+    let alias_key = merge_res["alias_key"].as_str().unwrap().to_string();
+    let list_after = disp.rpc_list(&json!({}));
+    assert!(list_after["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["alias_key"] == alias_key && d["merged"] == true));
+
+    // 6. storagestatus logs_db rows & storageclean("logs_db") zeroing logs_db_bytes.
+    let st_before = disp.rpc_storagestatus();
+    let logs_item = st_before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "logs_db")
+        .unwrap();
+    assert!(logs_item.get("rows").is_some());
+    let clean = disp
+        .rpc_storageclean(&json!({ "target": "logs_db", "confirm": "yes" }))
+        .await;
+    assert_eq!(clean["success"], true);
+    let st_after = disp.rpc_storagestatus();
+    assert_eq!(st_after["logs_db_bytes"], 0);
 }

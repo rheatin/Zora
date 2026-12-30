@@ -765,7 +765,27 @@ impl ZoraDispatcher {
         }
 
         rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let devices: Vec<Value> = rows.into_iter().map(|(_, _, v)| v).collect();
+        let mut devices: Vec<Value> = rows.into_iter().map(|(_, _, v)| v).collect();
+        if let Ok(mut resolver) = self.device_resolver.lock() {
+            let now_inst = std::time::Instant::now();
+            for dev in &mut devices {
+                let mac = dev.get("mac").and_then(Value::as_str).unwrap_or("");
+                let ip = dev.get("ip").and_then(Value::as_str).unwrap_or("");
+                if !mac.is_empty() && !ip.is_empty() {
+                    let _ = crate::device_id_bridge::observe_device_ip(
+                        &mut resolver,
+                        mac,
+                        ip,
+                        now_inst,
+                    );
+                }
+                let ident =
+                    crate::device_id_bridge::resolve_identity_for_device(&resolver, mac, ip);
+                if let Some(obj) = dev.as_object_mut() {
+                    crate::device_id_bridge::insert_identity_fields(obj, &ident);
+                }
+            }
+        }
 
         let lan_info = self.read_lan_info();
         let ct_count =

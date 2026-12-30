@@ -2787,6 +2787,7 @@ impl ZoraDispatcher {
             "dns_rows": logs_dns_n,
             "flow_rows": logs_flow_n,
             "evlog_rows": logs_ev_n,
+            "rows": logs_dns_n.saturating_add(logs_flow_n).saturating_add(logs_ev_n),
             "cleanable": true,
         }));
 

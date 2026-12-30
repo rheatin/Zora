@@ -232,7 +232,7 @@ return baseclass.extend({
 		if (!d.available) {
 			bodyHtml = '<article class="bento-card zora-set-card" id="zora-modules-unavailable" style="grid-column:1 / -1;">' +
 				'<div class="card-head"><div><h2 class="card-title">' + esc(L('模块', 'Modules')) + '</h2>' +
-				'<p class="zora-card-desc">' + esc(L('模块 broker 暂不可用（后端尚未接入或返回未找到）。', 'The module broker is unavailable (backend not wired yet or returned not found).')) + '</p></div>' +
+				'<p class="zora-card-desc">' + esc(L('模块 broker 暂不可用，请检查后端状态或重试。', 'Module broker unavailable. Check backend status or retry.')) + '</p></div>' +
 				'<button type="button" class="btn-tactile" data-mod-retry="1">' + esc(L('重试', 'Retry')) + '</button></div>' +
 				(d.error ? '<div class="zora-muted-note mono" style="font-size:11.5px;color:var(--danger);">' + esc(d.error) + '</div>' : '') +
 				'</article>';
@@ -282,7 +282,7 @@ return baseclass.extend({
 		});
 	},
 
-	handleModuleAction: function(action, id) {
+	handleModuleAction: function(action, id, path) {
 		var self = this;
 		var mod = findModule(this, String(id || ''));
 		if (!mod || !action) return Promise.resolve();
@@ -291,7 +291,7 @@ return baseclass.extend({
 				toast(L('模块管理 RPC 不可用', 'Module manage RPC unavailable'), 'warn');
 				return Promise.resolve();
 			}
-			return Promise.resolve(zrpc.callModuleManage(action, id, '{}')).then(function(res) {
+			return Promise.resolve(zrpc.callModuleManage(action, id, path ? String(path) : '')).then(function(res) {
 				if (res && res.success === false) throw new Error(res.error || res.message || L('模块操作失败', 'Module action failed'));
 				if (self._destroyed) return;
 				toast(L('模块 ' + id + ' 已执行 ' + action, 'Module ' + id + ' ' + action + ' completed'), 'ok');

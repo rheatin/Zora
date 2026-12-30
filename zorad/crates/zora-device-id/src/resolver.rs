@@ -537,6 +537,10 @@ impl DeviceResolver {
         self.merges.get(alias_key)
     }
 
+    pub fn active_merges(&self) -> impl Iterator<Item = &MergeRecord> {
+        self.merges.values()
+    }
+
     pub fn active_merge_count(&self) -> usize {
         self.merges.len()
     }

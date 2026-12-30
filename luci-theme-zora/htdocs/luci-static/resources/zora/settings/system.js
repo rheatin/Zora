@@ -231,14 +231,18 @@ return baseclass.extend({
 				if (!r.ok) throw new Error(L('快照上传失败', 'Snapshot upload failed'));
 				return zrpc.callBackupRestore(kind, uploadName);
 			}).then(function(res) {
-				if (res && res.success === false) throw new Error(res.error || res.message || L('快照恢复失败', 'Restore failed'));
-				toast(L('SQLite 快照已恢复', 'SQLite snapshot restored'), 'ok');
+				if (!res || res.success === false || res.ok === false) throw new Error((res && (res.error || res.message)) || L('快照恢复失败', 'Restore failed'));
+				var detail = [];
+				var where = res.path || res.file || res.snapshot;
+				if (where) detail.push(String(where));
+				if (res.bytes != null && isFinite(Number(res.bytes)) && Number(res.bytes) > 0) detail.push(fmtBytes(Number(res.bytes)));
+				toast(L('SQLite 快照已恢复', 'SQLite snapshot restored') + (detail.length ? (' · ' + detail.join(' · ')) : ''), 'ok');
 				if (!self._destroyed && self.section === 'system') self.renderSystem(true);
 			}).catch(function(e) {
-				toast(L('快照恢复失败: ', 'Restore failed: ') + ((e && e.message) || ''), 'danger');
+				toast(L('快照恢复失败: ', 'Restore failed: ') + ((e && e.message) || L('未知错误', 'Unknown error')), 'danger');
 			});
 		}).catch(function(e) {
-			toast(L('快照恢复失败: ', 'Restore failed: ') + ((e && e.message) || ''), 'danger');
+			toast(L('快照恢复失败: ', 'Restore failed: ') + ((e && e.message) || L('未知错误', 'Unknown error')), 'danger');
 		}).finally(reset);
 	},
 
@@ -251,7 +255,7 @@ return baseclass.extend({
 			return {
 				available: false,
 				summary: L('不可用', 'Unavailable'),
-				listHtml: '<div class="zora-muted-note" id="zora-doctor-unavailable">' + esc(errText || L('doctor RPC 暂不可用（后端尚未接入或返回错误）。', 'doctor RPC unavailable (backend not wired yet or returned an error).')) + '</div>'
+				listHtml: '<div class="zora-muted-note" id="zora-doctor-unavailable">' + esc(errText || L('doctor RPC 暂不可用或返回错误。', 'doctor RPC unavailable or returned an error.')) + '</div>'
 			};
 		}
 		var checks = Array.isArray(d.checks) ? d.checks : [];
@@ -320,18 +324,87 @@ return baseclass.extend({
 			});
 			return { text: out.length ? out.join(' · ') : L('未报告', 'Not reported'), ok: ok };
 		};
+		var describeFlowOffload = function(raw) {
+			if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return describe(raw);
+			var ok = (typeof raw.ok === 'boolean') ? raw.ok : (typeof raw.healthy === 'boolean' ? raw.healthy : (typeof raw.passed === 'boolean' ? raw.passed : null));
+			var info = (raw.info && typeof raw.info === 'object' && !Array.isArray(raw.info)) ? raw.info : raw;
+			var sw = info.software_offload != null ? info.software_offload : (info.software != null ? info.software : raw.software);
+			var hw = info.hardware_offload != null ? info.hardware_offload : (info.hardware != null ? info.hardware : raw.hardware);
+			var act = info.offload_active != null ? info.offload_active : (info.active != null ? info.active : raw.active);
+			var mode = info.mode != null ? info.mode : raw.mode;
+			var ctSrc = info.conntrack_source != null ? info.conntrack_source : raw.conntrack_source;
+			var note = info.note || raw.detail || raw.message || '';
+			var bits = [];
+			if (act != null) bits.push('active=' + (act ? 'true' : 'false'));
+			if (sw != null) bits.push('software=' + (sw ? 'on' : 'off'));
+			if (hw != null) bits.push('hardware=' + (hw ? 'on' : 'off'));
+			if (mode != null && String(mode).trim()) bits.push('mode=' + String(mode).trim());
+			if (ctSrc != null && String(ctSrc).trim()) bits.push('conntrack=' + String(ctSrc).trim());
+			if (typeof note === 'string' && note.trim()) bits.push(note.trim());
+			if (bits.length) {
+				if (ok == null && (act != null || sw != null || hw != null)) ok = true;
+				return { text: bits.join(' · '), ok: ok };
+			}
+			return describe(raw);
+		};
+		var describeCollectors = function() {
+			var ctVal = pickOrCheck(['ctnetlink', 'ct_netlink'], ['ctnetlink']);
+			var ebpfVal = pickOrCheck(['ebpf', 'ebpf_stats', 'ebpf_active'], ['ebpf', 'ebpf_stats']);
+			if (ctVal != null || ebpfVal != null) return joinVals([ctVal, ebpfVal]);
+			var tel = pickOrCheck(['telemetry_collectors', 'collectors'], ['telemetry_collectors', 'collectors']);
+			if (tel == null || typeof tel !== 'object' || Array.isArray(tel)) return describe(tel);
+			var ok = (typeof tel.ok === 'boolean') ? tel.ok : (typeof tel.healthy === 'boolean' ? tel.healthy : null);
+			var info = (tel.info && typeof tel.info === 'object' && !Array.isArray(tel.info)) ? tel.info : tel;
+			var ctSrc = info.conntrack_source != null ? info.conntrack_source : tel.conntrack_source;
+			var ebpfAct = info.ebpf_active != null ? info.ebpf_active : tel.ebpf_active;
+			var bits = [];
+			if (ctSrc != null && String(ctSrc).trim()) bits.push('conntrack=' + String(ctSrc).trim());
+			if (ebpfAct != null) bits.push('ebpf=' + (ebpfAct ? 'active' : 'inactive'));
+			if (tel.detail && String(tel.detail).trim()) bits.push(String(tel.detail).trim());
+			if (bits.length) return { text: bits.join(' · '), ok: ok };
+			return describe(tel);
+		};
+		var describeStorageTier = function() {
+			var direct = pickOrCheck(['storage_tier', 'tier', 'history_tier'], ['storage_tier', 'tier']);
+			if (direct != null) return describe(direct);
+			var res = pickOrCheck(['resources'], ['resources']);
+			if (res == null || typeof res !== 'object' || Array.isArray(res)) return describe(res);
+			var ok = (typeof res.ok === 'boolean') ? res.ok : (typeof res.healthy === 'boolean' ? res.healthy : null);
+			var info = (res.info && typeof res.info === 'object' && !Array.isArray(res.info)) ? res.info : res;
+			var tier = info.storage_tier != null ? info.storage_tier : (info.tier != null ? info.tier : (res.storage_tier != null ? res.storage_tier : res.tier));
+			var memMb = info.mem_total_mb != null ? info.mem_total_mb : res.mem_total_mb;
+			var memKb = info.mem_total_kb != null ? info.mem_total_kb : res.mem_total_kb;
+			var availKb = info.mem_avail_kb != null ? info.mem_avail_kb : res.mem_avail_kb;
+			var ovFree = info.overlay_free_mb != null ? info.overlay_free_mb : res.overlay_free_mb;
+			var bits = [];
+			if (tier != null && String(tier).trim()) bits.push('tier=' + String(tier).trim());
+			if (memMb != null && isFinite(Number(memMb))) bits.push('RAM ' + Math.round(Number(memMb)) + ' MB');
+			else if (memKb != null && isFinite(Number(memKb))) {
+				var totMb = Math.round(Number(memKb) / 1024);
+				if (availKb != null && isFinite(Number(availKb))) bits.push('RAM ' + Math.round(Number(availKb) / 1024) + '/' + totMb + ' MB');
+				else bits.push('RAM ' + totMb + ' MB');
+			}
+			if (ovFree != null && isFinite(Number(ovFree))) bits.push('overlay ' + Math.round(Number(ovFree)) + ' MB free');
+			if (res.detail && String(res.detail).trim()) bits.push(String(res.detail).trim());
+			if (bits.length) {
+				if (ok == null && tier != null) ok = /^(tiny|balanced|archive)/.test(String(tier).trim().toLowerCase()) ? true : null;
+				return { text: bits.join(' · '), ok: ok };
+			}
+			return describe(res);
+		};
 		var sqliteInfo = pickOrCheck(['sqlite', 'history_db'], ['sqlite', 'history_db']);
-		var walVal = (sqliteInfo && typeof sqliteInfo === 'object') ? (sqliteInfo.wal || sqliteInfo.wal_check || sqliteInfo.wal_ok) : pickOrCheck(['wal', 'wal_check'], ['wal', 'wal_check']);
-		var qcVal = (sqliteInfo && typeof sqliteInfo === 'object') ? (sqliteInfo.quick_check || sqliteInfo.quick_check_ok || sqliteInfo.integrity) : pickOrCheck(['quick_check', 'quick_check_ok'], ['quick_check', 'quick_check_ok']);
+		var walVal = (sqliteInfo && typeof sqliteInfo === 'object') ? (sqliteInfo.wal != null ? sqliteInfo.wal : (sqliteInfo.wal_check != null ? sqliteInfo.wal_check : sqliteInfo.wal_ok)) : null;
+		var qcVal = (sqliteInfo && typeof sqliteInfo === 'object') ? (sqliteInfo.quick_check != null ? sqliteInfo.quick_check : (sqliteInfo.quick_check_ok != null ? sqliteInfo.quick_check_ok : sqliteInfo.integrity)) : null;
 		if (walVal == null) walVal = pickOrCheck(['wal', 'wal_check'], ['wal', 'wal_check']);
 		if (qcVal == null) qcVal = pickOrCheck(['quick_check', 'quick_check_ok'], ['quick_check', 'quick_check_ok']);
+		var walRowVal = (walVal != null || qcVal != null) ? joinVals([walVal, qcVal]) : describe(sqliteInfo);
 		var rows = [
-			{ id: 'wal_quick_check', label: L('WAL / quick_check', 'WAL / quick_check'), val: joinVals([walVal, qcVal]) },
+			{ id: 'wal_quick_check', label: L('WAL / quick_check', 'WAL / quick_check'), val: walRowVal },
 			{ id: 'logs_db', label: L('logs.db', 'logs.db'), val: describe(pickOrCheck(['logs_db', 'logsDb'], ['logs_db', 'logsdb', 'logs_quick_check'])) },
-			{ id: 'flow_offloading', label: L('Flow Offloading', 'Flow Offloading'), val: describe(pickOrCheck(['flow_offloading', 'flow_offload', 'offload'], ['flow_offloading', 'flow_offload', 'offload'])) },
-			{ id: 'ctnetlink_ebpf', label: L('ctnetlink / eBPF', 'ctnetlink / eBPF'), val: joinVals([pickOrCheck(['ctnetlink', 'ct_netlink'], ['ctnetlink']), pickOrCheck(['ebpf', 'ebpf_stats', 'ebpf_active'], ['ebpf', 'ebpf_stats'])]) },
+			{ id: 'flow_offloading', label: L('Flow Offloading', 'Flow Offloading'), val: describeFlowOffload(pickOrCheck(['flow_offloading', 'flow_offload', 'offload'], ['flow_offloading', 'flow_offload', 'offload'])) },
+			{ id: 'ctnetlink_ebpf', label: L('ctnetlink / eBPF', 'ctnetlink / eBPF'), val: describeCollectors() },
 			{ id: 'proxy_core', label: L('Proxy Core', 'Proxy Core'), val: describe(pickOrCheck(['proxy_core', 'proxy', 'proxy_engine', 'proxyengine'], ['proxy_core', 'proxy', 'proxyengine'])) },
-			{ id: 'storage_tier', label: L('Storage Tier', 'Storage Tier'), val: describe(pickOrCheck(['storage_tier', 'tier', 'history_tier'], ['storage_tier', 'tier'])) }
+			{ id: 'storage_tier', label: L('Storage Tier', 'Storage Tier'), val: describeStorageTier() }
 		];
 		var okCount = 0, badCount = 0, unknownCount = 0;
 		var rowsHtml = rows.map(function(r) {
@@ -2093,11 +2166,12 @@ return baseclass.extend({
 				}
 				dbBackupCreate.disabled = true;
 				zrpc.callBackupCreate(kind).then(function(res) {
-					if (res && res.success === false) throw new Error(res.error || res.message || L('快照创建失败', 'Snapshot failed'));
-					var where = res && (res.path || res.snapshot || res.file);
-					toast(L('SQLite 快照已创建', 'SQLite snapshot created') + (where ? (' · ' + where) : ''), 'ok');
+					if (!res || res.success === false || res.ok === false) throw new Error((res && (res.error || res.message)) || L('快照创建失败', 'Snapshot failed'));
+					var where = res.path || res.file || res.snapshot;
+					var size = (res.bytes != null && isFinite(Number(res.bytes)) && Number(res.bytes) > 0) ? (' (' + fmtBytes(Number(res.bytes)) + ')') : '';
+					toast(L('SQLite 快照已创建', 'SQLite snapshot created') + (where ? (' · ' + where) : '') + size, 'ok');
 				}).catch(function(e) {
-					toast(L('快照创建失败: ', 'Snapshot failed: ') + ((e && e.message) || ''), 'danger');
+					toast(L('快照创建失败: ', 'Snapshot failed: ') + ((e && e.message) || L('未知错误', 'Unknown error')), 'danger');
 				}).finally(function() { dbBackupCreate.disabled = false; });
 			});
 		}

@@ -88,6 +88,119 @@ pub(crate) fn resolve_nft_matches_for_mac(
     Err(format!("invalid device identifier or MAC: {trimmed}"))
 }
 
+/// Compact device identity metadata emitted on device inventory / timeline / traffic rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DeviceIdentityView {
+    pub device_id: String,
+    pub identity_mode: &'static str,
+    pub alias_key: String,
+    pub merged: bool,
+}
+
+/// Resolve canonical `device_id`, `identity_mode`, and active merge `alias_key`
+/// for a device identified by `(mac_raw, ip_raw)`.
+pub(crate) fn resolve_identity_for_device(
+    resolver: &DeviceResolver,
+    mac_raw: &str,
+    ip_raw: &str,
+) -> DeviceIdentityView {
+    let v4 = parse_ipv4(ip_raw.trim()).ok();
+    let v6 = if v4.is_none() {
+        parse_ipv6(ip_raw.trim()).ok()
+    } else {
+        None
+    };
+    let mac = parse_mac(mac_raw.trim()).ok();
+
+    let rec = v4
+        .and_then(|ip| resolver.record_by_ipv4(ip))
+        .or_else(|| v6.and_then(|ip| resolver.record_by_ipv6(ip)))
+        .or_else(|| {
+            mac.and_then(|m| {
+                let recs = resolver.records_for_mac(&m);
+                if let Some(ip4) = v4 {
+                    if let Some(exact) = recs.iter().find(|r| r.ipv4s.contains(&ip4)) {
+                        return Some(*exact);
+                    }
+                }
+                recs.into_iter().next()
+            })
+        });
+
+    if let Some(rec) = rec {
+        let mode_str = match rec.identity_mode {
+            IdentityMode::Mac => "mac",
+            IdentityMode::Ip => "ip",
+        };
+        let mut merge_keys: Vec<&str> = resolver
+            .active_merges()
+            .filter(|m| m.dst_id == rec.device_id || m.src_id == rec.device_id)
+            .map(|m| m.alias_key.as_str())
+            .collect();
+        merge_keys.sort_unstable();
+        let alias_key = merge_keys.first().copied().unwrap_or("").to_string();
+        let merged = !alias_key.is_empty();
+        return DeviceIdentityView {
+            device_id: rec.device_id.as_str().to_string(),
+            identity_mode: mode_str,
+            alias_key,
+            merged,
+        };
+    }
+
+    // Deterministic fallback for offline or IP-only entries not yet observed in resolver.
+    if let Some(m) = mac {
+        if m.is_docker() {
+            if let Some(ip4) = v4 {
+                return DeviceIdentityView {
+                    device_id: DeviceId::for_ipv4(ip4).as_str().to_string(),
+                    identity_mode: "ip",
+                    alias_key: String::new(),
+                    merged: false,
+                };
+            }
+        }
+        return DeviceIdentityView {
+            device_id: DeviceId::for_mac(m).as_str().to_string(),
+            identity_mode: if m.is_docker() { "ip" } else { "mac" },
+            alias_key: String::new(),
+            merged: false,
+        };
+    }
+    if let Some(ip4) = v4 {
+        return DeviceIdentityView {
+            device_id: DeviceId::for_ipv4(ip4).as_str().to_string(),
+            identity_mode: "ip",
+            alias_key: String::new(),
+            merged: false,
+        };
+    }
+    if let Some(ip6) = v6 {
+        return DeviceIdentityView {
+            device_id: DeviceId::for_ipv6(ip6).as_str().to_string(),
+            identity_mode: "ip",
+            alias_key: String::new(),
+            merged: false,
+        };
+    }
+    DeviceIdentityView::default()
+}
+
+/// Insert `device_id`, `identity_mode`, `alias_key` (plus `merge_key` and `merged` when aliased)
+/// into an emitted JSON object for device feeds (`list`, `devicetimeline`, `trafficlive`).
+pub(crate) fn insert_identity_fields(
+    obj: &mut serde_json::Map<String, Value>,
+    ident: &DeviceIdentityView,
+) {
+    obj.insert("device_id".to_string(), json!(ident.device_id));
+    obj.insert("identity_mode".to_string(), json!(ident.identity_mode));
+    obj.insert("alias_key".to_string(), json!(ident.alias_key));
+    if ident.merged {
+        obj.insert("merge_key".to_string(), json!(ident.alias_key));
+        obj.insert("merged".to_string(), json!(true));
+    }
+}
+
 /// Serialize a `DeviceRecord` into a compact JSON view for RPC responses.
 pub(crate) fn record_to_json(rec: &DeviceRecord) -> Value {
     let mode_str = match rec.identity_mode {

@@ -95,7 +95,7 @@ return baseclass.extend({
 				up: Number(fallbackDev.up || ((fallbackDev.direct_up || 0) + (fallbackDev.proxy_up || 0))), direct: Number(fallbackDev.direct || 0), proxy: Number(fallbackDev.proxy || 0),
 				conns: Number(fallbackDev.conns || 0), rule: fallbackDev.rule || null,
 				device_id: fallbackDev.device_id || fallbackDev.deviceId || '', identity_mode: fallbackDev.identity_mode || fallbackDev.identityMode || '',
-				alias_key: fallbackDev.alias_key || fallbackDev.merge_key || '', merge_key: fallbackDev.merge_key || '',
+				alias_key: fallbackDev.alias_key || fallbackDev.merge_key || fallbackDev.merge_alias || '', merge_key: fallbackDev.merge_key || '',
 				merged: !!fallbackDev.merged, merged_from: fallbackDev.merged_from || null
 			};
 		}
@@ -105,9 +105,11 @@ return baseclass.extend({
 				icon: inv.icon || '', ingress: inv.ingress || (fallbackDev && fallbackDev.ingress) || '', ingress_tag: inv.ingress_tag || (fallbackDev && fallbackDev.ingress_tag) || '',
 				name: inv.host || inv.vendor || inv.ip || inv.mac || '', blocked: !!inv.blocked, is_new: !!inv.is_new,
 				dn_bps: 0, up_bps: 0, dn: 0, up: 0, direct: 0, proxy: 0, conns: 0, rule: null,
-				device_id: inv.device_id || inv.deviceId || '', identity_mode: inv.identity_mode || inv.identityMode || '',
-				alias_key: inv.alias_key || inv.merge_key || inv.merge_alias || '', merge_key: inv.merge_key || '',
-				merged: !!inv.merged, merged_from: inv.merged_from || null
+				device_id: inv.device_id || inv.deviceId || (fallbackDev && (fallbackDev.device_id || fallbackDev.deviceId)) || '',
+				identity_mode: inv.identity_mode || inv.identityMode || (fallbackDev && (fallbackDev.identity_mode || fallbackDev.identityMode)) || '',
+				alias_key: inv.alias_key || inv.merge_key || inv.merge_alias || (fallbackDev && (fallbackDev.alias_key || fallbackDev.merge_key || fallbackDev.merge_alias)) || '',
+				merge_key: inv.merge_key || (fallbackDev && fallbackDev.merge_key) || '',
+				merged: !!(inv.merged || (fallbackDev && fallbackDev.merged)), merged_from: inv.merged_from || (fallbackDev && fallbackDev.merged_from) || null
 			};
 		}
 		var rawHost = (inv && inv.host) || '', vendor = (inv && inv.vendor) || '';
@@ -244,7 +246,7 @@ return baseclass.extend({
 		var deviceId = String(dev.device_id || dev.deviceId || '').trim();
 		var identityMode = String(dev.identity_mode || dev.identityMode || '').trim().toLowerCase();
 		var modeNorm = identityMode === 'ip' ? 'ip' : (identityMode === 'mac' ? 'mac' : '');
-		var mergeKey = String(dev.alias_key || dev.merge_key || dev.merge_alias || (dev.merge && dev.merge.alias_key) || '').trim();
+		var mergeKey = String(dev.alias_key || dev.merge_key || dev.merge_alias || (dev.merge && dev.merge.alias_key) || (Array.isArray(dev.alias_keys) && dev.alias_keys[0]) || '').trim();
 		var isMerged = !!(dev.merged || dev.merged_from || mergeKey);
 		var isCurrentIdentityInspector = function() {
 			if (!self.drawerEl || !self.drawerEl.classList || !self.drawerEl.classList.contains('is-open')) return false;
@@ -289,7 +291,7 @@ return baseclass.extend({
 				(dev.mac ? ('<div class="zora-drawer-sec is-divided"><div class="zora-drawer-sec-head"><span>' + Ltxt('设备备注名称', 'Client Alias') + '</span></div><div class="zora-inline-form"><input type="text" class="zora-input" id="zora-insp-rename-inp" value="' + esc(dev.rawHost || '') + '" placeholder="' + esc(dev.vendor ? (Ltxt('输入设备名称 (厂商: ', 'Client name (Vendor: ') + dev.vendor + ')') : Ltxt('输入设备名称，留空清除', 'Enter alias (blank to clear)')) + '"><button type="button" class="btn-tactile" id="zora-insp-rename-btn">' + Ltxt('改名', 'Rename') + '</button></div></div>') : '') +
 				((deviceId || modeNorm || mergeKey || isMerged || dev.mac || dev.ip) ? ('<div class="zora-drawer-sec is-divided" id="zora-insp-identity-box" style="gap:8px;">' +
 					'<div class="zora-drawer-sec-head"><span>' + Ltxt('设备身份与合并', 'Device Identity & Merge') + '</span></div>' +
-					'<div class="zora-muted-note mono" style="font-size:11.5px;">device_id: ' + esc(deviceId || Ltxt('未提供', 'unavailable')) + ' · identity_mode: ' + esc(modeNorm || Ltxt('未提供', 'unavailable')) + '</div>' +
+					'<div class="zora-muted-note mono" id="zora-insp-identity-meta" style="font-size:11.5px;">device_id: ' + esc(deviceId || Ltxt('未提供', 'unavailable')) + ' · identity_mode: ' + esc(modeNorm || Ltxt('未提供', 'unavailable')) + '</div>' +
 					'<div class="zora-inline-form">' +
 						'<button type="button" class="btn-tactile is-sm' + (modeNorm === 'mac' ? ' is-primary' : '') + '" id="zora-insp-pin-mac" data-insp-pin="mac">' + Ltxt('固定 MAC', 'Pin MAC') + '</button>' +
 						'<button type="button" class="btn-tactile is-sm' + (modeNorm === 'ip' ? ' is-primary' : '') + '" id="zora-insp-pin-ip" data-insp-pin="ip">' + Ltxt('固定 IP', 'Pin IP') + '</button>' +
@@ -377,10 +379,13 @@ return baseclass.extend({
 						return runIdentity(btn, Ltxt('身份模式已更新', 'Identity mode updated'), function() {
 							if (typeof zrpc.callDevicePinMode !== 'function') throw new Error(Ltxt('devicepinmode RPC 不可用', 'devicepinmode RPC unavailable'));
 							return zrpc.callDevicePinMode(deviceId, mode);
-						}, function() {
-							dev.identity_mode = mode;
+						}, function(res) {
+							var nextMode = (res && res.device && res.device.identity_mode) ? String(res.device.identity_mode).toLowerCase() : mode;
+							dev.identity_mode = nextMode;
 							renderIdentityBadges();
-							identityBox.querySelectorAll('[data-insp-pin]').forEach(function(x) { x.classList.toggle('is-primary', x.getAttribute('data-insp-pin') === mode); });
+							var metaNote = dom.byId('zora-insp-identity-meta');
+							if (metaNote) metaNote.textContent = 'device_id: ' + (deviceId || Ltxt('未提供', 'unavailable')) + ' · identity_mode: ' + (nextMode || Ltxt('未提供', 'unavailable'));
+							identityBox.querySelectorAll('[data-insp-pin]').forEach(function(x) { x.classList.toggle('is-primary', x.getAttribute('data-insp-pin') === nextMode); });
 							if (typeof self.fetchAllDashboardData === 'function') return self.fetchAllDashboardData(true).then(function() { if (typeof self.updateAllWidgets === 'function') self.updateAllWidgets(true); }).catch(function() {});
 							return null;
 						});

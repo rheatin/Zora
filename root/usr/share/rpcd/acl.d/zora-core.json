@@ -174,7 +174,9 @@
 					"module_manage",
 					"devicemerge",
 					"devicemergeundo",
-					"devicepinmode"
+					"devicepinmode",
+					"backupcreate",
+					"backuprestore"
 				]
 			}
 		}

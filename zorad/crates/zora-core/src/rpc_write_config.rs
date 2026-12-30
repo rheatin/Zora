@@ -1645,8 +1645,8 @@ impl ZoraDispatcher {
                 self.reset_appstats_memory(true);
                 let _ = self.reset_traffic_files_inner(false);
             }
-            "logs_db" | "dns_log" | "dnslog" | "dns-log" | "flow_log" | "flowlog" | "flow-log"
-            | "evlog" | "events" => {
+            "logs_db" | "logs-db" | "logsdb" | "dns_log" | "dnslog" | "dns-log" | "flow_log"
+            | "flowlog" | "flow-log" | "evlog" | "events" => {
                 freed = freed.saturating_add(self.logs_bridge.clear_target_async(&target).await);
             }
             "appstats" | "devapps" => {
@@ -1918,6 +1918,7 @@ impl ZoraDispatcher {
                     td.join("zora-app-dests.json"),
                 ]))
             }
+            "logs_db" | "logs-db" | "logsdb" => Ok(0),
             "all" => {
                 let mut total = 0u64;
                 for sub in [

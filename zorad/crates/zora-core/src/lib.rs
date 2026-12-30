@@ -240,12 +240,14 @@ pub const KNOWN_WRITE_RPCS: &[&str] = &[
     "geoipset",
     "geoipdownload",
     "geoipdel",
-    // Module Broker & Device Identity (5)
+    // Module Broker, Device Identity & Backup/Restore (7)
     "module_write",
     "module_manage",
     "devicemerge",
     "devicemergeundo",
     "devicepinmode",
+    "backupcreate",
+    "backuprestore",
 ];
 
 /// Returns `true` if `method` is in the hard-blocked internal-only list.
@@ -610,7 +612,7 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("domaintoggle", vec![s("on_")]),
         MethodSpec::new("domainpause", vec![s("seconds")]),
         MethodSpec::new("domaintogglelog", vec![s("on_")]),
-        // Module Broker, Ops Diagnostics & Device Identity (9)
+        // Module Broker, Ops Diagnostics, Device Identity & Backup/Restore (11)
         MethodSpec::new("doctor", vec![]),
         MethodSpec::new("module_list", vec![]),
         MethodSpec::new("module_status", vec![s("id")]),
@@ -620,6 +622,8 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("devicemerge", vec![s("src_id"), s("dst_id")]),
         MethodSpec::new("devicemergeundo", vec![s("alias_key"), s("src_id")]),
         MethodSpec::new("devicepinmode", vec![s("id"), s("mode")]),
+        MethodSpec::new("backupcreate", vec![s("kind")]),
+        MethodSpec::new("backuprestore", vec![s("kind"), s("source")]),
         // Internal-Only Local ubus Methods (10 — NEVER exposed externally on :9530)
         MethodSpec::new("ensure_dnsmasq", vec![]),
         MethodSpec::new("exportfile", vec![]),

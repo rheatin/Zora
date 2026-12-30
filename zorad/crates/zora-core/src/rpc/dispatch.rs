@@ -179,6 +179,8 @@ impl ZoraDispatcher {
             "featuresset" => Box::pin(async move { Ok(self.rpc_featuresset(&params).await) }),
             "storageclean" => Box::pin(async move { Ok(self.rpc_storageclean(&params).await) }),
             "storagepolicyset" => Box::pin(async move { Ok(self.rpc_storagepolicyset(&params).await) }),
+            "backupcreate" => Box::pin(async move { Ok(self.rpc_backupcreate(&params).await) }),
+            "backuprestore" => Box::pin(async move { Ok(self.rpc_backuprestore(&params).await) }),
             "trafficreset" => Box::pin(async move { Ok(self.rpc_trafficreset().await) }),
             "wallpaperrefresh" => Box::pin(async move { Ok(self.rpc_wallpaperrefresh(&params).await) }),
             "updateapply" => Box::pin(async move { Ok(self.rpc_updateapply(&params).await) }),
@@ -716,6 +718,12 @@ impl RpcDispatcher for ZoraDispatcher {
 
     fn wants_1s_broadcast(&self) -> bool {
         !self.cfg.read_only && self.is_1s_demand_active()
+    }
+
+    fn resolve_module_ui_root(&self, id: &str) -> Result<std::path::PathBuf, RpcDispatchError> {
+        self.module_broker
+            .resolve_ui_root(id)
+            .map_err(|e| RpcDispatchError::new(e.status, e.message))
     }
 }
 

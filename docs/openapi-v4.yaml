@@ -349,6 +349,76 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/modules/{id}/ui/{path}:
+    get:
+      operationId: getModuleUiAsset
+      tags:
+        - Modules
+      summary: Serve sandboxed static UI asset for a verified module
+      description: >-
+        Serves a static file strictly confined beneath the module's verified ui/ directory.
+        Canonicalizes both ui_root and target path, rejecting traversal, symlink escapes,
+        and unsigned or disabled modules with 403 Forbidden. Emits strict sandboxed CSP,
+        Allow-CSP-From, X-Content-Type-Options: nosniff, and Referrer-Policy: no-referrer.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ModuleId'
+        - $ref: '#/components/parameters/ModuleUiPath'
+      responses:
+        '200':
+          description: Sandboxed module static UI asset.
+          headers:
+            Content-Security-Policy:
+              schema:
+                type: string
+            Allow-CSP-From:
+              schema:
+                type: string
+                example: '*'
+            X-Content-Type-Options:
+              schema:
+                type: string
+                example: nosniff
+            Referrer-Policy:
+              schema:
+                type: string
+                example: no-referrer
+          content:
+            text/html:
+              schema:
+                type: string
+            application/javascript:
+              schema:
+                type: string
+            text/css:
+              schema:
+                type: string
+            image/svg+xml:
+              schema:
+                type: string
+            image/png:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
   /api/v1/modules/{id}/{action}:
     post:
       operationId: invokeModuleAction
@@ -431,18 +501,26 @@ components:
       name: id
       in: path
       required: true
-      description: Planned module identifier (safe token).
+      description: Registered module identifier (safe token).
       schema:
         type: string
         pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+    ModuleUiPath:
+      name: path
+      in: path
+      required: true
+      description: Relative static asset path strictly confined inside the module's verified ui/ directory.
+      schema:
+        type: string
+        example: index.html
     ModuleAction:
       name: action
       in: path
       required: true
-      description: Planned module action token (read_actions or write_actions).
+      description: Module action token declared in read_actions or write_actions.
       schema:
         type: string
-        pattern: '^[a-z0-9_][a-z0-9_-]{0,63}$'
+        pattern: '^[a-z0-9][a-z0-9._:-]{0,63}$'
   headers:
     ETag:
       description: >-
@@ -1000,11 +1078,13 @@ components:
       additionalProperties: false
     ModuleListResponse:
       type: object
-      description: PLANNED PR #27 module inventory response (not implemented on this branch).
-      x-status: planned
+      description: Registered L1 and L2 module inventory returned by GET /api/v1/modules.
       properties:
         success:
           type: boolean
+        count:
+          type: integer
+          minimum: 0
         modules:
           type: array
           items:
@@ -1016,35 +1096,83 @@ components:
       additionalProperties: true
     ModuleStatusResponse:
       type: object
-      description: PLANNED PR #27 module status response (not implemented on this branch).
-      x-status: planned
+      description: Module health, manifest metadata, enabled/verified status, and resource limits.
       properties:
         success:
           type: boolean
         id:
           type: string
-        status:
+        name:
           type: string
-        running:
+        description:
+          type: string
+        version:
+          type: string
+        kind:
+          type: string
+          enum:
+            - l1
+            - l2
+        state:
+          type: string
+          enum:
+            - running
+            - stopped
+            - disabled
+            - circuit_open
+        enabled:
           type: boolean
+        verified:
+          type: boolean
+        limits:
+          type: object
+          properties:
+            mem_mb:
+              type: integer
+              minimum: 1
+            max_rss_mb:
+              type: integer
+              minimum: 1
+            rpc_timeout_ms:
+              type: integer
+              minimum: 10
+            timeout_ms:
+              type: integer
+              minimum: 10
+            job_timeout_ms:
+              type: integer
+              minimum: 10
+          additionalProperties: true
+        read_actions:
+          type: array
+          items:
+            type: string
+        write_actions:
+          type: array
+          items:
+            type: string
+        ui_entry:
+          type:
+            - string
+            - 'null'
+        details:
+          type: object
+          additionalProperties: true
       required:
         - success
         - id
-        - status
+        - state
+        - enabled
+        - verified
+        - limits
       additionalProperties: true
     ModuleActionRequest:
       type: object
-      description: PLANNED PR #27 module action parameters (not implemented on this branch).
-      x-status: planned
-      properties:
-        params:
-          type: object
-          additionalProperties: true
+      description: Direct JSON parameter object passed to the module action; empty body is treated as {}.
       additionalProperties: true
     ModuleActionResponse:
       type: object
-      description: PLANNED PR #27 module action result (not implemented on this branch).
-      x-status: planned
+      description: Module action execution result returned by POST /api/v1/modules/{id}/{action}.
       properties:
         success:
           type: boolean
@@ -1052,9 +1180,12 @@ components:
           type: string
         action:
           type: string
-        result:
+        data:
           type: object
           additionalProperties: true
       required:
         - success
+        - id
+        - action
+        - data
       additionalProperties: true

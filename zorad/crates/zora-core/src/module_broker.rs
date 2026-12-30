@@ -5,7 +5,7 @@
 //! authorize_write, authorize_admin}`, fail-closed Ed25519 signature policy on L2 manifests,
 //! and `SO_PEERCRED` verification on Linux UDS connections.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -20,11 +20,12 @@ use zora_module::uds::{
 };
 use zora_module::{
     is_safe_action, is_valid_module_id, validate_manifest, Ed25519Verifier, ErrorCode,
-    ModuleContext, ModuleError, ModuleKind, ModuleManifest, MonotonicClock, PackageInstaller,
-    Supervisor, Verifier, ZoraModule,
+    ModuleContext, ModuleError, ModuleKind, ModuleLimits, ModuleManifest, MonotonicClock,
+    PackageInstaller, Supervisor, Verifier, ZoraModule,
 };
 
 use crate::autodirect_l1::AutoDirectModule;
+use crate::write_util::write_json_atomic;
 
 /// Structured broker error carrying an HTTP-compatible status code (`400`/`403`/`404`/`500`).
 #[derive(Debug, Clone)]
@@ -88,6 +89,7 @@ pub(crate) struct ModuleBroker {
     modules_dir: PathBuf,
     l1: Mutex<BTreeMap<String, Box<dyn ZoraModule>>>,
     l2: Mutex<BTreeMap<String, L2Entry>>,
+    disabled: Mutex<BTreeSet<String>>,
     clock: MonotonicClock,
     read_only: bool,
 }
@@ -95,10 +97,13 @@ pub(crate) struct ModuleBroker {
 impl ModuleBroker {
     pub(crate) fn new(state_dir: PathBuf, tmp_dir: PathBuf, read_only: bool) -> Self {
         let modules_dir = state_dir.join("modules.d");
+        let disabled_set = load_disabled_modules(&state_dir);
         let mut l1_map: BTreeMap<String, Box<dyn ZoraModule>> = BTreeMap::new();
         let mut ad = AutoDirectModule::new(state_dir.clone(), tmp_dir);
-        let ctx = ModuleContext::new(&state_dir, ad.id());
-        let _ = ad.start(&ctx);
+        if !disabled_set.contains(ad.id()) {
+            let ctx = ModuleContext::new(&state_dir, ad.id());
+            let _ = ad.start(&ctx);
+        }
         l1_map.insert(ad.id().to_string(), Box::new(ad));
 
         let broker = Self {
@@ -106,11 +111,73 @@ impl ModuleBroker {
             modules_dir,
             l1: Mutex::new(l1_map),
             l2: Mutex::new(BTreeMap::new()),
+            disabled: Mutex::new(disabled_set),
             clock: MonotonicClock::new(),
             read_only,
         };
         broker.reload_l2_manifests();
         broker
+    }
+
+    pub(crate) fn is_enabled(&self, id: &str) -> bool {
+        !self
+            .disabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+
+    fn save_disabled(&self, set: &BTreeSet<String>) -> Result<(), BrokerRpcError> {
+        let arr: Vec<&str> = set.iter().map(String::as_str).collect();
+        write_json_atomic(
+            &self.state_dir.join("modules_disabled.json"),
+            &json!(arr),
+            0o644,
+        )
+        .map_err(|e| BrokerRpcError {
+            status: 500,
+            code: "EIO",
+            message: format!("persist modules_disabled.json failed: {e}"),
+        })
+    }
+
+    /// Resolve the confined `ui/` directory for a verified and enabled module.
+    pub(crate) fn resolve_ui_root(&self, id: &str) -> Result<PathBuf, BrokerRpcError> {
+        if !is_valid_module_id(id) {
+            return Err(BrokerRpcError::bad_request(format!(
+                "invalid module id '{id}'"
+            )));
+        }
+        let verified = {
+            let l1 = self.l1.lock().unwrap_or_else(|e| e.into_inner());
+            if l1.contains_key(id) {
+                Some(true)
+            } else {
+                drop(l1);
+                let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+                l2.get(id).map(|e| e.verified)
+            }
+        };
+        let Some(is_verified) = verified else {
+            return Err(BrokerRpcError::not_found(format!("unknown module '{id}'")));
+        };
+        if !self.is_enabled(id) {
+            return Err(BrokerRpcError::forbidden(format!(
+                "module '{id}' is disabled"
+            )));
+        }
+        if !is_verified {
+            return Err(BrokerRpcError::forbidden(format!(
+                "module '{id}' is unsigned or unverified"
+            )));
+        }
+        let ui_dir = self.state_dir.join("modules").join(id).join("ui");
+        if !ui_dir.is_dir() {
+            return Err(BrokerRpcError::not_found(format!(
+                "module '{id}' has no ui directory"
+            )));
+        }
+        Ok(ui_dir)
     }
 
     /// Load validated L2 manifests from `<state_dir>/modules.d/*.json`.
@@ -184,42 +251,61 @@ impl ModuleBroker {
 
     /// `module_list` — list all registered L1 built-in and L2 supervised modules.
     pub(crate) fn list(&self) -> Value {
+        let disabled = self
+            .disabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut items = Vec::new();
         {
             let l1 = self.l1.lock().unwrap_or_else(|e| e.into_inner());
             for m in l1.values() {
                 let mf = m.manifest();
+                let enabled = !disabled.contains(&mf.id);
+                let (name, description) = module_display_meta(&mf.id, mf.kind);
                 items.push(json!({
                     "id": mf.id,
+                    "name": name,
+                    "description": description,
                     "version": mf.version,
                     "kind": mf.kind.as_str(),
-                    "state": "running",
+                    "state": if enabled { "running" } else { "disabled" },
+                    "enabled": enabled,
+                    "verified": true,
+                    "limits": limits_to_json(&mf.limits),
                     "read_actions": mf.read_actions,
                     "write_actions": mf.write_actions,
                     "ui_entry": mf.ui_entry,
-                    "verified": true,
                 }));
             }
         }
         {
             let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
             for e in l2.values() {
-                let state = if e.supervisor.is_tripped() {
+                let enabled = !disabled.contains(&e.manifest.id);
+                let state = if !enabled {
+                    "disabled"
+                } else if e.supervisor.is_tripped() {
                     "circuit_open"
                 } else if e.socket_path.exists() {
                     "running"
                 } else {
                     "stopped"
                 };
+                let (name, description) = module_display_meta(&e.manifest.id, e.manifest.kind);
                 items.push(json!({
                     "id": e.manifest.id,
+                    "name": name,
+                    "description": description,
                     "version": e.manifest.version,
                     "kind": e.manifest.kind.as_str(),
                     "state": state,
+                    "enabled": enabled,
+                    "verified": e.verified,
+                    "limits": limits_to_json(&e.manifest.limits),
                     "read_actions": e.manifest.read_actions,
                     "write_actions": e.manifest.write_actions,
                     "ui_entry": e.manifest.ui_entry,
-                    "verified": e.verified,
                 }));
             }
         }
@@ -237,22 +323,33 @@ impl ModuleBroker {
                 "invalid module id '{id}'"
             )));
         }
+        let enabled = self.is_enabled(id);
         {
             let mut l1 = self.l1.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = l1.get_mut(id) {
                 let mf = m.manifest().clone();
                 let ctx = ModuleContext::new(&self.state_dir, &mf.id);
-                let details = m
-                    .read("status", &json!({}), &ctx)
-                    .unwrap_or_else(|_| json!({}));
+                let details = if enabled {
+                    m.read("status", &json!({}), &ctx)
+                        .unwrap_or_else(|_| json!({}))
+                } else {
+                    json!({})
+                };
+                let (name, description) = module_display_meta(&mf.id, mf.kind);
                 return Ok(json!({
                     "success": true,
                     "id": mf.id,
+                    "name": name,
+                    "description": description,
                     "version": mf.version,
                     "kind": mf.kind.as_str(),
-                    "state": "running",
+                    "state": if enabled { "running" } else { "disabled" },
+                    "enabled": enabled,
+                    "verified": true,
+                    "limits": limits_to_json(&mf.limits),
                     "read_actions": mf.read_actions,
                     "write_actions": mf.write_actions,
+                    "ui_entry": mf.ui_entry,
                     "details": details,
                 }));
             }
@@ -261,7 +358,9 @@ impl ModuleBroker {
         let Some(entry) = l2.get_mut(id) else {
             return Err(BrokerRpcError::not_found(format!("unknown module '{id}'")));
         };
-        let state = if entry.supervisor.is_tripped() {
+        let state = if !enabled {
+            "disabled"
+        } else if entry.supervisor.is_tripped() {
             "circuit_open"
         } else if entry.socket_path.exists() {
             "running"
@@ -276,16 +375,22 @@ impl ModuleBroker {
         } else {
             json!({})
         };
+        let (name, description) = module_display_meta(&entry.manifest.id, entry.manifest.kind);
         Ok(json!({
             "success": true,
             "id": entry.manifest.id,
+            "name": name,
+            "description": description,
             "version": entry.manifest.version,
             "kind": entry.manifest.kind.as_str(),
             "state": state,
+            "enabled": enabled,
             "verified": entry.verified,
+            "limits": limits_to_json(&entry.manifest.limits),
             "crashes_in_window": entry.supervisor.crashes_in_window(self.clock.now_secs()),
             "read_actions": entry.manifest.read_actions,
             "write_actions": entry.manifest.write_actions,
+            "ui_entry": entry.manifest.ui_entry,
             "details": details,
         }))
     }
@@ -293,6 +398,11 @@ impl ModuleBroker {
     /// `module_read` — enforce `authorize_read` ACL and invoke a declared read action.
     pub(crate) fn read(&self, id: &str, action: &str, params: &Value) -> Result<Value, BrokerRpcError> {
         validate_id_and_action(id, action)?;
+        if !self.is_enabled(id) {
+            return Err(BrokerRpcError::forbidden(format!(
+                "module '{id}' is disabled"
+            )));
+        }
         {
             let mut l1 = self.l1.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = l1.get_mut(id) {
@@ -335,6 +445,11 @@ impl ModuleBroker {
         allow_read_for_admin: bool,
     ) -> Result<Value, BrokerRpcError> {
         validate_id_and_action(id, action)?;
+        if !self.is_enabled(id) {
+            return Err(BrokerRpcError::forbidden(format!(
+                "module '{id}' is disabled"
+            )));
+        }
         {
             let mut l1 = self.l1.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = l1.get_mut(id) {
@@ -406,7 +521,7 @@ impl ModuleBroker {
         unwrap_l2_data(id, action, resp)
     }
 
-    /// `module_manage` — admin lifecycle operations (`reload`, `rollback`, `install`).
+    /// `module_manage` — admin lifecycle operations (`reload`, `rollback`, `install`, `enable`, `disable`).
     pub(crate) fn manage(&self, params: &Value) -> Result<Value, BrokerRpcError> {
         if self.read_only {
             return Err(BrokerRpcError::forbidden(
@@ -418,27 +533,106 @@ impl ModuleBroker {
             .or_else(|| params.get("action"))
             .and_then(Value::as_str)
             .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let target_id = params
+            .get("id")
+            .or_else(|| params.get("module"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
             .trim();
-        match op {
+        let path_val = params
+            .get("path")
+            .or_else(|| params.get("payload"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        match op.as_str() {
             "reload" => {
                 let count = self.reload_l2_manifests();
                 Ok(json!({ "success": true, "op": "reload", "l2_loaded": count }))
             }
+            "enable" => {
+                if !is_valid_module_id(target_id) {
+                    return Err(BrokerRpcError::bad_request("invalid module id"));
+                }
+                let mut found_l1 = false;
+                {
+                    let mut l1 = self.l1.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(m) = l1.get_mut(target_id) {
+                        found_l1 = true;
+                        let ctx = ModuleContext::new(&self.state_dir, target_id);
+                        let _ = m.start(&ctx);
+                    }
+                }
+                if !found_l1 {
+                    let mut l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(entry) = l2.get_mut(target_id) else {
+                        return Err(BrokerRpcError::not_found(format!(
+                            "unknown module '{target_id}'"
+                        )));
+                    };
+                    if entry.supervisor.is_tripped() {
+                        entry.supervisor = Supervisor::default();
+                    }
+                }
+                let mut set = self.disabled.lock().unwrap_or_else(|e| e.into_inner());
+                set.remove(target_id);
+                self.save_disabled(&set)?;
+                Ok(json!({
+                    "success": true,
+                    "op": "enable",
+                    "id": target_id,
+                    "enabled": true,
+                }))
+            }
+            "disable" => {
+                if !is_valid_module_id(target_id) {
+                    return Err(BrokerRpcError::bad_request("invalid module id"));
+                }
+                let mut found_l1 = false;
+                {
+                    let mut l1 = self.l1.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(m) = l1.get_mut(target_id) {
+                        found_l1 = true;
+                        let ctx = ModuleContext::new(&self.state_dir, target_id);
+                        let _ = m.stop(&ctx);
+                    }
+                }
+                if !found_l1 {
+                    let mut l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(entry) = l2.get_mut(target_id) else {
+                        return Err(BrokerRpcError::not_found(format!(
+                            "unknown module '{target_id}'"
+                        )));
+                    };
+                    if entry.socket_path.exists() {
+                        let _ = self.call_l2_socket(entry, &WireRequest::Stop);
+                    }
+                }
+                let mut set = self.disabled.lock().unwrap_or_else(|e| e.into_inner());
+                set.insert(target_id.to_string());
+                self.save_disabled(&set)?;
+                Ok(json!({
+                    "success": true,
+                    "op": "disable",
+                    "id": target_id,
+                    "enabled": false,
+                }))
+            }
             "rollback" => {
-                let id = params.get("id").and_then(Value::as_str).unwrap_or("");
-                if !is_valid_module_id(id) {
+                if !is_valid_module_id(target_id) {
                     return Err(BrokerRpcError::bad_request("invalid module id"));
                 }
                 let installer = PackageInstaller::new(self.state_dir.join("modules"));
                 installer
-                    .rollback(id)
+                    .rollback(target_id)
                     .map_err(|e| BrokerRpcError::from_module_err(&e))?;
                 let _ = self.reload_l2_manifests();
-                Ok(json!({ "success": true, "op": "rollback", "id": id }))
+                Ok(json!({ "success": true, "op": "rollback", "id": target_id }))
             }
             "install" => {
-                let src = params.get("path").and_then(Value::as_str).unwrap_or("");
-                if src.is_empty() {
+                if path_val.is_empty() {
                     return Err(BrokerRpcError::bad_request("install requires 'path'"));
                 }
                 let mut installer = PackageInstaller::new(self.state_dir.join("modules"));
@@ -446,7 +640,7 @@ impl ModuleBroker {
                     installer = installer.with_verifier(std::sync::Arc::new(v));
                 }
                 let report = installer
-                    .install_from_dir(Path::new(src), |_| Ok(()))
+                    .install_from_dir(Path::new(path_val), |_| Ok(()))
                     .map_err(|e| BrokerRpcError::from_module_err(&e))?;
                 let _ = self.reload_l2_manifests();
                 Ok(json!({
@@ -558,6 +752,55 @@ fn unwrap_l2_data(id: &str, action: &str, resp: WireResponse) -> Result<Value, B
     }
 }
 
+fn module_display_meta(id: &str, kind: ModuleKind) -> (String, &'static str) {
+    match id {
+        "zora.autodirect" => (
+            "AutoDirect".to_string(),
+            "Built-in L1 passive direct-routing engine for Honk, Mihomo, and sing-box",
+        ),
+        _ => (
+            id.to_string(),
+            match kind {
+                ModuleKind::L1 => "Built-in L1 module",
+                ModuleKind::L2 => "Supervised L2 UDS module",
+            },
+        ),
+    }
+}
+
+fn limits_to_json(limits: &ModuleLimits) -> Value {
+    json!({
+        "mem_mb": limits.mem_mb,
+        "max_rss_mb": limits.mem_mb,
+        "rpc_timeout_ms": limits.rpc_timeout_ms,
+        "timeout_ms": limits.rpc_timeout_ms,
+        "job_timeout_ms": limits.job_timeout_ms,
+    })
+}
+
+fn load_disabled_modules(state_dir: &Path) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    let Ok(raw) = fs::read_to_string(state_dir.join("modules_disabled.json")) else {
+        return set;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return set;
+    };
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("disabled").and_then(Value::as_array));
+    if let Some(items) = arr {
+        for item in items {
+            if let Some(id) = item.as_str().map(str::trim) {
+                if is_valid_module_id(id) {
+                    set.insert(id.to_string());
+                }
+            }
+        }
+    }
+    set
+}
+
 /// Load optional trusted Ed25519 public key (64 hex chars) from `<state_dir>/module-pubkey.hex`.
 fn load_trusted_verifier(state_dir: &Path) -> Option<Ed25519Verifier> {
     let raw = fs::read_to_string(state_dir.join("module-pubkey.hex")).ok()?;
@@ -604,6 +847,44 @@ mod tests {
             .write("zora.autodirect", "add_member", &json!({"target": "example.com"}), false)
             .unwrap();
         assert_eq!(ok["data"]["success"], json!(true));
+
+        // Enriched metadata & limits fields are populated on list & status.
+        let m0 = &list["modules"][0];
+        assert_eq!(m0["name"], json!("AutoDirect"));
+        assert_eq!(m0["enabled"], json!(true));
+        assert_eq!(m0["verified"], json!(true));
+        assert_eq!(m0["limits"]["max_rss_mb"], json!(32));
+        assert_eq!(m0["limits"]["timeout_ms"], json!(2000));
+        assert_eq!(st["name"], json!("AutoDirect"));
+        assert_eq!(st["enabled"], json!(true));
+        assert_eq!(st["verified"], json!(true));
+        assert_eq!(st["limits"]["max_rss_mb"], json!(32));
+
+        // Disable via fallback keys (`action` + `module`), verify persistence & 403 refusal.
+        let dis = broker
+            .manage(&json!({ "action": "disable", "module": "zora.autodirect" }))
+            .unwrap();
+        assert_eq!(dis["enabled"], json!(false));
+        assert!(dir.join("modules_disabled.json").is_file());
+        assert_eq!(broker.status("zora.autodirect").unwrap()["state"], json!("disabled"));
+        assert_eq!(broker.status("zora.autodirect").unwrap()["enabled"], json!(false));
+        assert_eq!(
+            broker.read("zora.autodirect", "status", &json!({})).unwrap_err().status,
+            403
+        );
+        assert_eq!(
+            broker.write("zora.autodirect", "add_member", &json!({"target": "a.com"}), false).unwrap_err().status,
+            403
+        );
+
+        // Fresh broker reloads persisted disabled state, then re-enables cleanly.
+        let broker2 = ModuleBroker::new(dir.clone(), dir.clone(), false);
+        assert!(!broker2.is_enabled("zora.autodirect"));
+        let en = broker2
+            .manage(&json!({ "op": "enable", "id": "zora.autodirect" }))
+            .unwrap();
+        assert_eq!(en["enabled"], json!(true));
+        assert!(broker2.read("zora.autodirect", "status", &json!({})).is_ok());
 
         // Invalid ID -> 400; unknown ID -> 404.
         assert_eq!(broker.status("../bad").unwrap_err().status, 400);

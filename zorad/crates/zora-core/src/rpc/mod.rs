@@ -1512,25 +1512,25 @@ impl ZoraDispatcher {
     }
 
     pub(crate) fn rpc_module_status(&self, params: &Value) -> Result<Value, String> {
-        let id = params.get("id").and_then(Value::as_str).unwrap_or("");
+        let id = extract_module_id(params);
         self.module_broker
             .status(id)
             .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
     }
 
     pub(crate) fn rpc_module_read(&self, params: &Value) -> Result<Value, String> {
-        let id = params.get("id").and_then(Value::as_str).unwrap_or("");
-        let action = params.get("action").and_then(Value::as_str).unwrap_or("");
-        let action_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
+        let id = extract_module_id(params);
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("").trim();
+        let action_params = extract_module_params(params)?;
         self.module_broker
             .read(id, action, &action_params)
             .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
     }
 
     pub(crate) fn rpc_module_write(&self, params: &Value) -> Result<Value, String> {
-        let id = params.get("id").and_then(Value::as_str).unwrap_or("");
-        let action = params.get("action").and_then(Value::as_str).unwrap_or("");
-        let action_params = params.get("params").cloned().unwrap_or_else(|| json!({}));
+        let id = extract_module_id(params);
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("").trim();
+        let action_params = extract_module_params(params)?;
         let allow_read_for_admin = params
             .get("_allow_read_for_admin")
             .and_then(Value::as_bool)
@@ -1546,12 +1546,355 @@ impl ZoraDispatcher {
             .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
     }
 
+    pub(crate) async fn rpc_backupcreate(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("backupcreate") {
+            return json!({ "success": false, "error": e });
+        }
+        let kind_raw = params
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("all")
+            .trim()
+            .to_ascii_lowercase();
+        let kind = if kind_raw.is_empty() {
+            "all".to_string()
+        } else {
+            kind_raw
+        };
+        if !matches!(kind.as_str(), "all" | "history" | "logs") {
+            return json!({
+                "success": false,
+                "error": format!("invalid backup kind '{kind}': expected all, history, or logs"),
+            });
+        }
+        if matches!(kind.as_str(), "all" | "logs") {
+            let _ = self.logs_bridge.flush_pending_async().await;
+        }
+
+        let state_dir = self.cfg.state_dir.clone();
+        let tmp_dir = self.cfg.tmp_dir.clone();
+        let hist_db = Arc::clone(&self.history_db);
+        let active_hist_path = self.active_history_db_path();
+        let logs_bridge = Arc::clone(&self.logs_bridge);
+        let kind_for_task = kind.clone();
+
+        let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+            use std::os::unix::fs::PermissionsExt;
+            let backups_dir = state_dir.join("backups");
+            fs::create_dir_all(&backups_dir)
+                .map_err(|e| format!("create backups dir failed: {e}"))?;
+            let ts = now_unix_secs();
+            match kind_for_task.as_str() {
+                "all" => {
+                    let file = format!("zora-backup-{ts}.tar.gz");
+                    let out_path = backups_dir.join(&file);
+                    crate::ops::run_backup(&state_dir, &tmp_dir, &out_path)?;
+                    let bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                    Ok(json!({
+                        "success": true,
+                        "kind": "all",
+                        "path": out_path.display().to_string(),
+                        "file": file,
+                        "bytes": bytes,
+                    }))
+                }
+                "history" => {
+                    let file = format!("zora-history-{ts}.db");
+                    let out_path = backups_dir.join(&file);
+                    let tmp_out = backups_dir.join(format!(".{file}.tmp.{}", std::process::id()));
+                    let snap_res = {
+                        let mut guard = hist_db.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(db) = guard.as_mut() {
+                            db.vacuum_into(&tmp_out)
+                        } else if active_hist_path.is_file() {
+                            let mut db = crate::history_db::HistoryDb::open_writable(&active_hist_path)?;
+                            db.vacuum_into(&tmp_out)
+                        } else {
+                            Err("history.db is not active".to_string())
+                        }
+                    };
+                    if let Err(e) = snap_res {
+                        let _ = fs::remove_file(&tmp_out);
+                        return Err(e);
+                    }
+                    if let Err(e) = crate::ops::verify_sqlite_integrity(&tmp_out) {
+                        let _ = fs::remove_file(&tmp_out);
+                        return Err(e);
+                    }
+                    let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o600));
+                    if let Err(e) = fs::rename(&tmp_out, &out_path) {
+                        let _ = fs::remove_file(&tmp_out);
+                        return Err(format!("rename history snapshot failed: {e}"));
+                    }
+                    let bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                    Ok(json!({
+                        "success": true,
+                        "kind": "history",
+                        "path": out_path.display().to_string(),
+                        "file": file,
+                        "bytes": bytes,
+                    }))
+                }
+                "logs" => {
+                    let file = format!("zora-logs-{ts}.db");
+                    let out_path = backups_dir.join(&file);
+                    logs_bridge.backup_into(&out_path)?;
+                    if let Err(e) = crate::ops::verify_sqlite_integrity(&out_path) {
+                        let _ = fs::remove_file(&out_path);
+                        return Err(e);
+                    }
+                    let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o600));
+                    let bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                    Ok(json!({
+                        "success": true,
+                        "kind": "logs",
+                        "path": out_path.display().to_string(),
+                        "file": file,
+                        "bytes": bytes,
+                    }))
+                }
+                other => Err(format!("invalid backup kind '{other}'")),
+            }
+        })
+        .await;
+
+        match res {
+            Ok(Ok(val)) => {
+                append_evlog(
+                    &self.cfg.tmp_dir,
+                    "info",
+                    "action",
+                    &format!(
+                        "backupcreate: kind={} file={} bytes={}",
+                        kind,
+                        val.get("file").and_then(Value::as_str).unwrap_or(""),
+                        val.get("bytes").and_then(Value::as_u64).unwrap_or(0)
+                    ),
+                );
+                val
+            }
+            Ok(Err(e)) => json!({ "success": false, "error": e }),
+            Err(e) => json!({ "success": false, "error": format!("backup task failed: {e}") }),
+        }
+    }
+
+    pub(crate) async fn rpc_backuprestore(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("backuprestore") {
+            return json!({ "success": false, "error": e });
+        }
+        let source = params
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let kind = params
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if source.is_empty() {
+            return json!({ "success": false, "error": "source is required" });
+        }
+
+        let state_dir = self.cfg.state_dir.clone();
+        let tmp_dir = self.cfg.tmp_dir.clone();
+        let hist_db = Arc::clone(&self.history_db);
+        let active_hist_path = self.active_history_db_path();
+        let logs_bridge = Arc::clone(&self.logs_bridge);
+
+        struct RestoreOutcome {
+            response: Value,
+            new_hist_path: Option<PathBuf>,
+            sqlite_only: Option<bool>,
+            aliases: Option<Vec<crate::history_db::DeviceAliasRow>>,
+        }
+
+        let res = tokio::task::spawn_blocking(move || -> Result<RestoreOutcome, String> {
+            let canon_source = crate::ops::resolve_confined_backup_source(&state_dir, &source)?;
+            let fname = canon_source
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if fname.ends_with(".tar.gz") || fname.ends_with(".tgz") {
+                if !kind.is_empty() && kind != "all" {
+                    return Err(format!(
+                        "tar.gz archive restore requires kind='all' (got '{kind}')"
+                    ));
+                }
+                // Verify archive manifest, SHA-256 of every file, JSON syntax, and SQLite integrity
+                // BEFORE closing any live DB handles.
+                crate::ops::run_restore(&state_dir, &tmp_dir, &canon_source, true)?;
+
+                let mut hist_guard = hist_db.lock().unwrap_or_else(|e| e.into_inner());
+                drop(hist_guard.take());
+                logs_bridge.close_handles();
+
+                let restore_res = crate::ops::run_restore(&state_dir, &tmp_dir, &canon_source, false);
+
+                // Always reopen live history_db and logs_bridge handles cleanly after restore attempt.
+                let pol = crate::state::read_storage_policy(&state_dir);
+                let new_hist_path = crate::state::resolve_history_db_path(&state_dir, &pol);
+                let mut sqlite_only = None;
+                let mut aliases = None;
+                match crate::history_db::HistoryDb::open_writable(&new_hist_path) {
+                    Ok(db) => {
+                        sqlite_only = Some(db.sqlite_only_enabled());
+                        aliases = Some(db.load_device_aliases());
+                        *hist_guard = Some(db);
+                    }
+                    Err(e) => warn!(error = %e, "reopen history.db after tar.gz restore failed"),
+                }
+                drop(hist_guard);
+                if let Err(e) = logs_bridge.reopen() {
+                    warn!(error = %e, "reopen logs.db after tar.gz restore failed");
+                }
+
+                let inner = restore_res?;
+                let mut response = json!({
+                    "success": true,
+                    "kind": "all",
+                    "source": canon_source.display().to_string(),
+                    "restored_files": inner.get("restored_files").and_then(Value::as_u64).unwrap_or(0),
+                    "schema_version": inner.get("schema_version").and_then(Value::as_u64).unwrap_or(1),
+                });
+                if let Some(obj) = response.as_object_mut() {
+                    obj.insert("dry_run".to_string(), json!(false));
+                }
+                return Ok(RestoreOutcome {
+                    response,
+                    new_hist_path: Some(new_hist_path),
+                    sqlite_only,
+                    aliases,
+                });
+            }
+
+            if fname.ends_with(".db") {
+                let eff_kind = match kind.as_str() {
+                    "history" => "history",
+                    "logs" => "logs",
+                    "" if fname.starts_with("zora-history-") => "history",
+                    "" if fname.starts_with("zora-logs-") => "logs",
+                    _ => {
+                        return Err(
+                            "restoring a .db file requires kind='history' or kind='logs'"
+                                .to_string(),
+                        );
+                    }
+                };
+                // Verify PRAGMA integrity_check == ok BEFORE touching live DB handles.
+                crate::ops::verify_sqlite_integrity(&canon_source)?;
+
+                if eff_kind == "history" {
+                    let mut hist_guard = hist_db.lock().unwrap_or_else(|e| e.into_inner());
+                    drop(hist_guard.take());
+                    crate::ops::remove_sqlite_sidecars(&active_hist_path);
+                    let bytes = match crate::ops::copy_file_atomic(&canon_source, &active_hist_path, 0o644) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            if let Ok(prev) = crate::history_db::HistoryDb::open_writable(&active_hist_path) {
+                                *hist_guard = Some(prev);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let new_db = crate::history_db::HistoryDb::open_writable(&active_hist_path)?;
+                    let sqlite_only = new_db.sqlite_only_enabled();
+                    let aliases = new_db.load_device_aliases();
+                    *hist_guard = Some(new_db);
+                    return Ok(RestoreOutcome {
+                        response: json!({
+                            "success": true,
+                            "kind": "history",
+                            "source": canon_source.display().to_string(),
+                            "target": active_hist_path.display().to_string(),
+                            "bytes": bytes,
+                        }),
+                        new_hist_path: Some(active_hist_path),
+                        sqlite_only: Some(sqlite_only),
+                        aliases: Some(aliases),
+                    });
+                }
+
+                // eff_kind == "logs"
+                let bytes = logs_bridge.replace_db_from_file(&canon_source)?;
+                return Ok(RestoreOutcome {
+                    response: json!({
+                        "success": true,
+                        "kind": "logs",
+                        "source": canon_source.display().to_string(),
+                        "target": logs_bridge.path().display().to_string(),
+                        "bytes": bytes,
+                    }),
+                    new_hist_path: None,
+                    sqlite_only: None,
+                    aliases: None,
+                });
+            }
+
+            Err(format!(
+                "unsupported backup file '{}' (expected .tar.gz or .db)",
+                fname
+            ))
+        })
+        .await;
+
+        match res {
+            Ok(Ok(outcome)) => {
+                if let Some(p) = outcome.new_hist_path {
+                    let mut w = self
+                        .history_db_path
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *w = p;
+                }
+                if let Some(so) = outcome.sqlite_only {
+                    self.sqlite_only_history.store(so, Ordering::Release);
+                }
+                if let Some(aliases) = outcome.aliases {
+                    if let Ok(mut resolver) = self.device_resolver.lock() {
+                        crate::device_id_bridge::hydrate_aliases(&mut resolver, &aliases);
+                    }
+                }
+                self.cache.clear();
+                self.summaries.clear();
+                self.snapshots.clear();
+                append_evlog(
+                    &self.cfg.tmp_dir,
+                    "info",
+                    "action",
+                    &format!(
+                        "backuprestore: kind={} source={}",
+                        outcome.response.get("kind").and_then(Value::as_str).unwrap_or(""),
+                        outcome.response.get("source").and_then(Value::as_str).unwrap_or("")
+                    ),
+                );
+                outcome.response
+            }
+            Ok(Err(e)) => json!({ "success": false, "error": e }),
+            Err(e) => json!({ "success": false, "error": format!("restore task failed: {e}") }),
+        }
+    }
+
     pub(crate) fn rpc_devicemerge(&self, params: &Value) -> Value {
         if let Err(e) = self.ensure_writable("devicemerge") {
             return json!({ "success": false, "error": e });
         }
-        let src_raw = params.get("src_id").and_then(Value::as_str).unwrap_or("").trim();
-        let dst_raw = params.get("dst_id").and_then(Value::as_str).unwrap_or("").trim();
+        let src_raw = params
+            .get("src_id")
+            .or_else(|| params.get("source_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let dst_raw = params
+            .get("dst_id")
+            .or_else(|| params.get("target_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if src_raw.is_empty() || dst_raw.is_empty() {
             return json!({ "success": false, "error": "src_id and dst_id are required" });
         }
@@ -1608,6 +1951,7 @@ impl ZoraDispatcher {
         }
         let alias_key = params
             .get("alias_key")
+            .or_else(|| params.get("merge_key"))
             .or_else(|| params.get("src_id"))
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -1634,7 +1978,12 @@ impl ZoraDispatcher {
         if let Err(e) = self.ensure_writable("devicepinmode") {
             return json!({ "success": false, "error": e });
         }
-        let id_raw = params.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        let id_raw = params
+            .get("id")
+            .or_else(|| params.get("device_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let mode_raw = params.get("mode").and_then(Value::as_str).unwrap_or("");
         if id_raw.is_empty() {
             return json!({ "success": false, "error": "id is required" });
@@ -1656,5 +2005,32 @@ impl ZoraDispatcher {
             .map(crate::device_id_bridge::record_to_json)
             .unwrap_or(Value::Null);
         json!({ "success": true, "device": rec_json })
+    }
+}
+
+fn extract_module_id(params: &Value) -> &str {
+    params
+        .get("id")
+        .or_else(|| params.get("module"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+}
+
+fn extract_module_params(params: &Value) -> Result<Value, String> {
+    match params.get("params") {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(json!({}));
+            }
+            match serde_json::from_str::<Value>(t) {
+                Ok(v) if v.is_object() => Ok(v),
+                Ok(_) => Err("[HTTP 400] module params JSON must be an object".to_string()),
+                Err(e) => Err(format!("[HTTP 400] invalid module params JSON: {e}")),
+            }
+        }
+        Some(other) => Ok(other.clone()),
     }
 }

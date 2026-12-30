@@ -38,7 +38,9 @@ pub const SERVICE_NAME: &str = "zorad";
 pub const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_RPC_BODY_BYTES: usize = 1024 * 1024;
+const MAX_MODULE_UI_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const GZIP_MIN_BYTES: usize = 1024;
+const MODULE_UI_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; form-action 'none'; sandbox allow-scripts";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiConfigFile {
@@ -166,6 +168,7 @@ pub fn build_router(state: Arc<ApiState>, web_dir: Option<PathBuf>) -> Router {
         .route("/ws", get(ws_handler))
         .route("/modules", get(modules_list_handler))
         .route("/modules/{id}/status", get(module_status_handler))
+        .route("/modules/{id}/ui/{*path}", get(module_ui_handler))
         .route("/modules/{id}/{action}", post(module_action_handler))
         .fallback(api_not_found)
         .layer(DefaultBodyLimit::max(MAX_RPC_BODY_BYTES));
@@ -339,6 +342,145 @@ async fn module_status_handler(
     {
         Ok(result) => json_response(&result, &headers, true),
         Err(err) => dispatch_error_response(err),
+    }
+}
+
+async fn module_ui_handler(
+    State(state): State<Arc<ApiState>>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    AxumPath((id, raw_path)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = authenticate_bearer(&state, peer_ip, &headers) {
+        return resp;
+    }
+
+    let ui_root = match state.dispatcher.resolve_module_ui_root(&id) {
+        Ok(dir) => dir,
+        Err(err) => return dispatch_error_response(err),
+    };
+
+    let rel = raw_path.trim_start_matches('/');
+    if rel.is_empty() {
+        return json_error(StatusCode::NOT_FOUND, "module UI asset not found");
+    }
+    if rel.contains('\0') || rel.contains('\\') || Path::new(rel).is_absolute() {
+        return json_error(StatusCode::FORBIDDEN, "module UI path traversal rejected");
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return json_error(StatusCode::FORBIDDEN, "module UI path traversal rejected");
+        }
+    }
+
+    let Ok(canon_root) = std::fs::canonicalize(&ui_root) else {
+        return json_error(StatusCode::NOT_FOUND, "module UI directory not found");
+    };
+    if !canon_root.is_dir() {
+        return json_error(StatusCode::NOT_FOUND, "module UI directory not found");
+    }
+
+    // Walk every component first to reject symlinks escaping `canon_root` with 403
+    // even when the symlink points to a non-existent target outside `ui/`.
+    let mut cur = canon_root.clone();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let Ok(canon_link) = std::fs::canonicalize(&cur) else {
+                        return json_error(
+                            StatusCode::FORBIDDEN,
+                            "module UI symlink escape rejected",
+                        );
+                    };
+                    if !canon_link.starts_with(&canon_root) || canon_link == canon_root {
+                        return json_error(
+                            StatusCode::FORBIDDEN,
+                            "module UI symlink escape rejected",
+                        );
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return json_error(StatusCode::NOT_FOUND, "module UI asset not found");
+            }
+            Err(_) => {
+                return json_error(StatusCode::FORBIDDEN, "module UI path access denied");
+            }
+        }
+    }
+
+    let candidate = canon_root.join(rel);
+    let Ok(canon_target) = std::fs::canonicalize(&candidate) else {
+        return json_error(StatusCode::NOT_FOUND, "module UI asset not found");
+    };
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        return json_error(StatusCode::FORBIDDEN, "module UI path escapes ui root");
+    }
+    let Ok(meta) = std::fs::metadata(&canon_target) else {
+        return json_error(StatusCode::NOT_FOUND, "module UI asset not found");
+    };
+    if !meta.is_file() {
+        return json_error(StatusCode::NOT_FOUND, "module UI asset not found");
+    }
+    if meta.len() > MAX_MODULE_UI_FILE_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "module UI asset exceeds size limit",
+        );
+    }
+
+    let read_path = canon_target.clone();
+    let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || std::fs::read(&read_path)).await else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to read module UI asset",
+        );
+    };
+
+    let content_type = module_ui_content_type(&canon_target);
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(MODULE_UI_CSP),
+        )
+        .header(
+            header::HeaderName::from_static("allow-csp-from"),
+            HeaderValue::from_static("*"),
+        )
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    if let Ok(len_val) = HeaderValue::from_str(&bytes.len().to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, len_val);
+    }
+    builder
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn module_ui_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
     }
 }
 
@@ -1310,5 +1452,184 @@ mod tests {
             .unwrap();
         let resp = fx.app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn module_ui_sandbox_serves_assets_with_csp_and_rejects_traversal() {
+        struct UiMockDispatcher {
+            ui_root: PathBuf,
+        }
+
+        #[async_trait::async_trait]
+        impl RpcDispatcher for UiMockDispatcher {
+            fn schema(&self) -> Value {
+                json!({})
+            }
+            fn is_allowed_external(&self, _method: &str) -> bool {
+                false
+            }
+            fn is_write_method(&self, _method: &str) -> bool {
+                false
+            }
+            async fn dispatch(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> Result<Value, RpcDispatchError> {
+                Err(RpcDispatchError::new(403, "forbidden"))
+            }
+            async fn ws_snapshot(&self) -> Value {
+                json!({})
+            }
+            fn resolve_module_ui_root(&self, id: &str) -> Result<PathBuf, RpcDispatchError> {
+                match id {
+                    "zora.demo" => Ok(self.ui_root.clone()),
+                    "zora.disabled" => Err(RpcDispatchError::new(403, "module is disabled")),
+                    "zora.unsigned" => Err(RpcDispatchError::new(403, "module is unsigned")),
+                    _ => Err(RpcDispatchError::new(404, "unknown module")),
+                }
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "zora-api-mod-ui-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ui_root = base.join("modules/zora.demo/ui");
+        std::fs::create_dir_all(ui_root.join("sub")).unwrap();
+        std::fs::write(ui_root.join("index.html"), "<h1>Hello</h1>").unwrap();
+        std::fs::write(ui_root.join("sub/app.js"), "console.log(1);").unwrap();
+        std::fs::write(base.join("secret.txt"), "TOP_SECRET").unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(
+                base.join("secret.txt"),
+                ui_root.join("escape.html"),
+            );
+        }
+
+        let ro = TokenStore::generate_token("ro", TokenScope::Readonly).expect("ro token");
+        let store = Arc::new(TokenStore::from_records(vec![ro.record.clone()]));
+        let (ws_tx, _) = broadcast::channel(8);
+        let state = Arc::new(ApiState::new(
+            Arc::new(UiMockDispatcher {
+                ui_root: ui_root.clone(),
+            }),
+            store,
+            vec![],
+            ws_tx,
+            8,
+        ));
+        let app = build_router(Arc::clone(&state), None);
+
+        // 1. Valid UI HTML serves with exact CSP, Allow-CSP-From, nosniff, and no-referrer.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/modules/zora.demo/ui/index.html")
+            .header(header::AUTHORIZATION, format!("Bearer {}", ro.raw_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(MODULE_UI_CSP)
+        );
+        assert_eq!(
+            resp.headers()
+                .get("allow-csp-from")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"<h1>Hello</h1>");
+
+        // 2. Nested JS file serves with application/javascript; charset=utf-8.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/modules/zora.demo/ui/sub/app.js")
+            .header(header::AUTHORIZATION, format!("Bearer {}", ro.raw_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+
+        // 3. Path traversal attempts (%2e%2e) rejected with 403 Forbidden.
+        for bad_uri in [
+            "/api/v1/modules/zora.demo/ui/%2e%2e/%2e%2e/%2e%2e/secret.txt",
+            "/api/v1/modules/zora.demo/ui/sub/%2e%2e/%2e%2e/%2e%2e/secret.txt",
+            "/api/v1/modules/zora.demo/ui/..%5csecret.txt",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(bad_uri)
+                .header(header::AUTHORIZATION, format!("Bearer {}", ro.raw_token))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "uri={bad_uri}");
+        }
+
+        // 4. Symlink escaping ui/ root rejected with 403 Forbidden.
+        #[cfg(unix)]
+        {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/modules/zora.demo/ui/escape.html")
+                .header(header::AUTHORIZATION, format!("Bearer {}", ro.raw_token))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // 5. Disabled / unsigned module rejected with 403; missing asset returns 404.
+        for forbidden_mod in ["zora.disabled", "zora.unsigned"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/modules/{forbidden_mod}/ui/index.html"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", ro.raw_token))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "mod={forbidden_mod}");
+        }
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/modules/zora.demo/ui/missing.html")
+            .header(header::AUTHORIZATION, format!("Bearer {}", ro.raw_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

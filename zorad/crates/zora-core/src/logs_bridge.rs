@@ -251,8 +251,17 @@ impl LogsBridge {
             return (0, 0, 0);
         }
         let db_arc = Arc::clone(&self.db);
+        let path = self.path();
+        let tier = self.current_logs_tier();
         tokio::task::spawn_blocking(move || {
             let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                let mut cfg = LogsDbConfig::new(&path);
+                cfg.cache_size = default_cache_size_for_tier(tier);
+                if let Ok(reopened) = LogsDb::open(cfg) {
+                    *guard = Some(reopened);
+                }
+            }
             let Some(db) = guard.as_mut() else {
                 return (0, 0, 0);
             };
@@ -359,6 +368,21 @@ impl LogsBridge {
         .unwrap_or_default()
     }
 
+    fn current_logs_tier(&self) -> LogsTier {
+        match self.tier_code.load(Ordering::Acquire) {
+            0 => LogsTier::Tiny,
+            2 => LogsTier::Archive,
+            _ => LogsTier::Balanced,
+        }
+    }
+
+    fn blob_path(&self) -> PathBuf {
+        let p = self.path();
+        p.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("timeslice-blobs.db")
+    }
+
     #[allow(dead_code)]
     pub(crate) fn put_timeslice_blob(
         &self,
@@ -370,6 +394,11 @@ impl LogsBridge {
             return Ok(());
         }
         let mut guard = self.blobs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            if let Ok(store) = BlobStore::open(self.blob_path()) {
+                *guard = Some(store);
+            }
+        }
         let Some(store) = guard.as_mut() else {
             return Ok(());
         };
@@ -417,13 +446,125 @@ impl LogsBridge {
         guard.as_ref().map(|db| db.quick_check_ok().unwrap_or(false))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn backup_into(&self, dest: &Path) -> Result<(), String> {
-        let guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() && !self.read_only {
+            let path = self.path();
+            let mut cfg = LogsDbConfig::new(&path);
+            cfg.cache_size = default_cache_size_for_tier(self.current_logs_tier());
+            if let Ok(reopened) = LogsDb::open(cfg) {
+                *guard = Some(reopened);
+            }
+        }
         let Some(db) = guard.as_ref() else {
             return Err("logs.db is not active".to_string());
         };
         db.backup_into(dest).map_err(|e| e.to_string())
+    }
+
+    /// Drop open `LogsDb` and `BlobStore` handles before an external atomic DB replacement.
+    pub(crate) fn close_handles(&self) {
+        self.pending_dns.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending_flow.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending_evlog.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut blobs_guard = self.blobs.lock().unwrap_or_else(|e| e.into_inner());
+        drop(db_guard.take());
+        drop(blobs_guard.take());
+    }
+
+    /// Reopen live `LogsDb` and `BlobStore` handles (e.g. after `.tar.gz` restore).
+    pub(crate) fn reopen(&self) -> Result<(), String> {
+        let path = self.path();
+        let blob_path = self.blob_path();
+        let tier = self.current_logs_tier();
+        let mut db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut blobs_guard = self.blobs.lock().unwrap_or_else(|e| e.into_inner());
+        drop(db_guard.take());
+        drop(blobs_guard.take());
+        if self.read_only {
+            if path.is_file() {
+                *db_guard = LogsDb::open_read_only_snapshot(&path).ok();
+            }
+            if blob_path.is_file() {
+                *blobs_guard = BlobStore::open_with_config(
+                    BlobStoreConfig::new(&blob_path)
+                        .read_only(true)
+                        .immutable_snapshot(true),
+                )
+                .ok();
+            }
+            return Ok(());
+        }
+        let mut cfg = LogsDbConfig::new(&path);
+        cfg.cache_size = default_cache_size_for_tier(tier);
+        let reopened = LogsDb::open(cfg).map_err(|e| format!("reopen logs.db failed: {e}"))?;
+        *db_guard = Some(reopened);
+        *blobs_guard = BlobStore::open(&blob_path).ok();
+        Ok(())
+    }
+
+    /// Atomically replace the live `logs.db` with a verified snapshot file and reopen cleanly.
+    pub(crate) fn replace_db_from_file(&self, src: &Path) -> Result<u64, String> {
+        if self.read_only {
+            return Err("logs.db restore blocked in --read-only mode".to_string());
+        }
+        self.pending_dns.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending_flow.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending_evlog.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        let path = self.path();
+        let tier = self.current_logs_tier();
+        let mut db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        drop(db_guard.take());
+        crate::ops::remove_sqlite_sidecars(&path);
+        let copied = match crate::ops::copy_file_atomic(src, &path, 0o644) {
+            Ok(n) => n,
+            Err(e) => {
+                let mut cfg = LogsDbConfig::new(&path);
+                cfg.cache_size = default_cache_size_for_tier(tier);
+                if let Ok(prev) = LogsDb::open(cfg) {
+                    *db_guard = Some(prev);
+                }
+                return Err(e);
+            }
+        };
+        let mut cfg = LogsDbConfig::new(&path);
+        cfg.cache_size = default_cache_size_for_tier(tier);
+        let reopened = LogsDb::open(cfg).map_err(|e| format!("reopen restored logs.db failed: {e}"))?;
+        *db_guard = Some(reopened);
+        Ok(copied)
+    }
+
+    /// Delete `logs.db{,-wal,-shm,-journal}` and `timeslice-blobs.db{,-wal,-shm,-journal}` so
+    /// `disk_bytes()` zeroes out cleanly; handles reopen lazily on the next write/flush.
+    pub(crate) async fn clear_all(&self) -> u64 {
+        if self.read_only {
+            return 0;
+        }
+        self.pending_dns.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending_flow.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending_evlog.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let before = self.disk_bytes();
+        let db_arc = Arc::clone(&self.db);
+        let blobs_arc = Arc::clone(&self.blobs);
+        let path = self.path();
+        let blob_path = self.blob_path();
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut db_guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let mut blobs_guard = blobs_arc.lock().unwrap_or_else(|e| e.into_inner());
+            drop(db_guard.take());
+            drop(blobs_guard.take());
+            for base in [&path, &blob_path] {
+                let _ = fs::remove_file(base);
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    let _ = fs::remove_file(PathBuf::from(format!("{}{}", base.display(), suffix)));
+                }
+            }
+        })
+        .await;
+        let after = self.disk_bytes();
+        before.saturating_sub(after)
     }
 
     /// Clear rows from `logs.db` cleanly by setting temporary `max_rows = 0` or pruning.
@@ -431,42 +572,23 @@ impl LogsBridge {
         if self.read_only {
             return 0;
         }
-        let target = target.to_string();
-        if matches!(target.as_str(), "dns_log" | "dnslog" | "dns-log" | "all" | "logs_db") {
+        if matches!(target, "all" | "logs_db" | "logs-db" | "logsdb") {
+            return self.clear_all().await;
+        }
+        if matches!(target, "dns_log" | "dnslog" | "dns-log") {
             self.pending_dns.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if matches!(target.as_str(), "flow_log" | "flowlog" | "flow-log" | "all" | "logs_db") {
+        if matches!(target, "flow_log" | "flowlog" | "flow-log") {
             self.pending_flow.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if matches!(target.as_str(), "evlog" | "events" | "all" | "logs_db") {
+        if matches!(target, "evlog" | "events") {
             self.pending_evlog.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         let before = self.disk_bytes();
         let db_arc = Arc::clone(&self.db);
-        let path = self.path();
-        let tier = match self.tier_code.load(Ordering::Acquire) {
-            0 => LogsTier::Tiny,
-            2 => LogsTier::Archive,
-            _ => LogsTier::Balanced,
-        };
         let _ = tokio::task::spawn_blocking(move || {
             let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(target.as_str(), "all" | "logs_db") {
-                // Reopen fresh DB cleanly when wiping all logs.
-                drop(guard.take());
-                for p in [
-                    path.clone(),
-                    PathBuf::from(format!("{}-wal", path.display())),
-                    PathBuf::from(format!("{}-shm", path.display())),
-                ] {
-                    let _ = fs::remove_file(p);
-                }
-                let mut cfg = LogsDbConfig::new(&path);
-                cfg.cache_size = default_cache_size_for_tier(tier);
-                if let Ok(reopened) = LogsDb::open(cfg) {
-                    *guard = Some(reopened);
-                }
-            } else if let Some(db) = guard.as_mut() {
+            if let Some(db) = guard.as_mut() {
                 let _ = db.prune_and_vacuum_at(i64::MAX / 2);
                 let _ = db.checkpoint_truncate();
             }
@@ -588,6 +710,22 @@ mod tests {
         assert_eq!(ro_bak.count_dns().unwrap(), 1);
         assert_eq!(ro_bak.count_flow().unwrap(), 1);
         assert_eq!(ro_bak.count_evlog().unwrap(), 1);
+
+        // Storing a timeslice blob then calling clear_all() removes both logs.db and timeslice-blobs.db.
+        bridge
+            .put_timeslice_blob("2026-12-30", b"{\"ok\":true}", 1_767_000_030)
+            .unwrap();
+        assert!(bridge.disk_bytes() > 0);
+        let freed = bridge.clear_all().await;
+        assert!(freed > 0);
+        assert_eq!(bridge.disk_bytes(), 0);
+        assert_eq!(bridge.counts(), (0, 0, 0));
+
+        // Subsequent flush lazily reopens logs.db cleanly.
+        bridge.enqueue_evlog(1_767_000_040, "info", "system", "", "after clear", "{}");
+        let (_, _, ev_after) = bridge.flush_pending_async().await;
+        assert_eq!(ev_after, 1);
+        assert_eq!(bridge.counts(), (0, 0, 1));
 
         let _ = fs::remove_dir_all(&root);
     }

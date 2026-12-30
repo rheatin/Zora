@@ -471,7 +471,7 @@ pub fn run_restore(
     result
 }
 
-fn verify_sqlite_integrity(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_sqlite_integrity(path: &Path) -> Result<(), String> {
     let conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -496,10 +496,124 @@ fn verify_sqlite_integrity(path: &Path) -> Result<(), String> {
     }
 }
 
-fn remove_sqlite_sidecars(db_path: &Path) {
+pub(crate) fn remove_sqlite_sidecars(db_path: &Path) {
     for suffix in ["-wal", "-shm", "-journal"] {
         let _ = fs::remove_file(PathBuf::from(format!("{}{}", db_path.display(), suffix)));
     }
+}
+
+/// Atomically copy a source file onto `dst` using streaming I/O (constant RAM)
+/// via a temporary file in `dst`'s parent directory, `sync_all`, chmod, and `rename`.
+pub(crate) fn copy_file_atomic(src: &Path, dst: &Path, mode: u32) -> Result<u64, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("create dir {} failed: {e}", parent.display()))?;
+    let fname = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("zora.db");
+    let tmp = parent.join(format!(
+        ".{fname}.restore.tmp.{}.{}",
+        std::process::id(),
+        now_unix_secs()
+    ));
+    let mut reader =
+        fs::File::open(src).map_err(|e| format!("open source {} failed: {e}", src.display()))?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| format!("create temp {} failed: {e}", tmp.display()))?;
+    let copied = match std::io::copy(&mut reader, &mut writer) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(writer);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("copy to {} failed: {e}", tmp.display()));
+        }
+    };
+    if let Err(e) = writer.sync_all() {
+        drop(writer);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("fsync {} failed: {e}", tmp.display()));
+    }
+    drop(writer);
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("atomic replace {} failed: {e}", dst.display()));
+    }
+    if let Ok(dir_f) = fs::File::open(parent) {
+        let _ = dir_f.sync_all();
+    }
+    Ok(copied)
+}
+
+/// Strictly confine a `backuprestore` `source` path inside `<state_dir>/uploads` or
+/// `<state_dir>/backups`, rejecting missing files, `..` traversal, and symlinks escaping those dirs.
+pub(crate) fn resolve_confined_backup_source(
+    state_dir: &Path,
+    raw_source: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_source.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("source path is required".to_string());
+    }
+    if trimmed.contains('\\') {
+        return Err("source path must not contain backslashes".to_string());
+    }
+    let raw_path = Path::new(trimmed);
+    for comp in raw_path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("source path traversal ('..') is forbidden".to_string());
+        }
+    }
+
+    let uploads_root = state_dir.join("uploads");
+    let backups_root = state_dir.join("backups");
+    let allowed_roots: Vec<PathBuf> = [&uploads_root, &backups_root]
+        .iter()
+        .filter_map(|r| r.is_dir().then(|| fs::canonicalize(r).ok()).flatten())
+        .collect();
+    if allowed_roots.is_empty() {
+        return Err("no uploads or backups directory exists".to_string());
+    }
+
+    let candidates: Vec<PathBuf> = if raw_path.is_absolute() {
+        vec![raw_path.to_path_buf()]
+    } else if trimmed.starts_with("uploads/") || trimmed.starts_with("backups/") {
+        vec![state_dir.join(raw_path)]
+    } else {
+        vec![uploads_root.join(raw_path), backups_root.join(raw_path)]
+    };
+
+    for cand in candidates {
+        let Ok(canon) = fs::canonicalize(&cand) else {
+            continue;
+        };
+        let confined = allowed_roots
+            .iter()
+            .any(|root| canon.starts_with(root) && canon != *root);
+        if !confined {
+            return Err(format!(
+                "source '{}' escapes allowed uploads/backups directories",
+                trimmed
+            ));
+        }
+        if !canon.is_file() {
+            return Err(format!("source '{}' is not a regular file", trimmed));
+        }
+        return Ok(canon);
+    }
+
+    Err(format!(
+        "backup source '{}' not found inside uploads or backups",
+        trimmed
+    ))
 }
 
 /// Collect a sanitized diagnostic bundle `.tar.gz`, strictly redacting all secrets,

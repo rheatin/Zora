@@ -4720,6 +4720,54 @@ await checkAsync('P6.37e i18n static keys used by wired frontend exist in PAIRS'
 	assert.ok(Object.prototype.hasOwnProperty.call(zi18n.DICT.zh, 'settings.modules_full') && Object.prototype.hasOwnProperty.call(zi18n.DICT.en, 'settings.modules_full'), 'settings.modules_full must exist in zh/en PAIRS');
 });
 
+await checkAsync('P6.37f v4 RPC MethodSpec param alignment and ops.rs doctor checks[] mapping', async () => {
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	for (const expected of [
+		"callModuleStatus: ['module_status', 'id']",
+		"callModuleRead: ['module_read', 'id,action,params']",
+		"callModuleWrite: ['module_write', 'id,action,params', 1]",
+		"callModuleManage: ['module_manage', 'op,id,path', 1]",
+		"callDevicePinMode: ['devicepinmode', 'id,mode', 1]",
+		"callDeviceMerge: ['devicemerge', 'src_id,dst_id', 1]",
+		"callDeviceMergeUndo: ['devicemergeundo', 'alias_key', 1]",
+		"callDoctor: ['doctor']",
+		"callBackupCreate: ['backupcreate', 'kind', 1]",
+		"callBackupRestore: ['backuprestore', 'kind,source', 1]"
+	]) {
+		assert.ok(rpcSrc.includes(expected), `rpc.js must align MethodSpec params: ${expected}`);
+	}
+
+	const sb = createLuciSandbox();
+	const systemMod = sb.load('zora.settings.system');
+	const ctrl = Object.create(systemMod);
+	const realDoctor = {
+		success: true,
+		healthy: true,
+		status: 'ok',
+		version: '4.0.0',
+		ts: 1735516800,
+		checks: [
+			{ name: 'history_db', ok: true, path: '/etc/zora/history.db', detail: 'quick_check ok' },
+			{ name: 'logs_db', ok: true, path: '/etc/zora/logs.db', detail: 'quick_check ok' },
+			{ name: 'flow_offload', ok: true, info: { software_offload: true, hardware_offload: false, offload_active: true, note: 'hw bypassed' } },
+			{ name: 'telemetry_collectors', ok: true, conntrack_source: 'ctnetlink', ebpf_active: true },
+			{ name: 'modules', ok: true, info: { l1_count: 1, l2_manifests: 0 } },
+			{ name: 'proxy_core', ok: true, engine: 'honk' },
+			{ name: 'resources', ok: true, storage_tier: 'archive', mem_total_kb: 2048000, mem_avail_kb: 1536000, state_dir: '/etc/zora', tmp_dir: '/tmp' }
+		]
+	};
+	const parts = ctrl.buildDoctorParts(realDoctor);
+	assert.equal(parts.available, true);
+	assert.ok(/Healthy|全部正常/.test(parts.summary), `expected healthy summary, got: ${parts.summary}`);
+	assert.ok(!/Not reported|未报告|Reported|已报告/.test(parts.listHtml), `all 6 ops.rs checks must map cleanly without fallback: ${parts.listHtml}`);
+	for (const needle of ['quick_check ok', '/etc/zora/logs.db', 'software=on', 'hardware=off', 'conntrack=ctnetlink', 'ebpf=active', 'engine=honk', 'tier=archive', 'RAM 1500/2000 MB']) {
+		assert.ok(parts.listHtml.includes(needle), `doctor HTML missing mapped detail: ${needle}`);
+	}
+	const flatParts = ctrl.buildDoctorParts({ ok: true, wal: 'ok', quick_check: 'ok', tier: 'balanced' });
+	assert.equal(flatParts.available, true);
+	assert.ok(flatParts.listHtml.includes('balanced'), 'flat backward-compatible doctor shape must still render tier');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

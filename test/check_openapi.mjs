@@ -330,7 +330,9 @@ function parseYaml(text) {
 }
 
 function normalizePath(p) {
-  return p.replace(/:([A-Za-z0-9_]+)/g, '{$1}');
+  return p
+    .replace(/\{\*([A-Za-z0-9_]+)\}/g, '{$1}')
+    .replace(/:([A-Za-z0-9_]+)/g, '{$1}');
 }
 
 function extractRouterRoutes(source) {
@@ -536,6 +538,7 @@ function main() {
   const moduleBrokerPaths = [
     ['get', '/api/v1/modules'],
     ['get', '/api/v1/modules/{id}/status'],
+    ['get', '/api/v1/modules/{id}/ui/{path}'],
     ['post', '/api/v1/modules/{id}/{action}'],
   ];
   for (const [method, modPath] of moduleBrokerPaths) {

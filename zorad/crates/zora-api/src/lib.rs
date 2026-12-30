@@ -66,6 +66,10 @@ pub trait RpcDispatcher: Send + Sync {
     fn wants_1s_broadcast(&self) -> bool {
         false
     }
+    /// Resolve the verified `ui/` root directory for an enabled module ID.
+    fn resolve_module_ui_root(&self, _id: &str) -> Result<std::path::PathBuf, RpcDispatchError> {
+        Err(RpcDispatchError::new(404, "module UI not found"))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

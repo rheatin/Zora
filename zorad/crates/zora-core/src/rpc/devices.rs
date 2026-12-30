@@ -417,6 +417,27 @@ impl ZoraDispatcher {
                 })
         });
 
+        if let Ok(mut resolver) = self.device_resolver.lock() {
+            let now_inst = std::time::Instant::now();
+            for dev in &mut devices_tmp {
+                let mac = dev.get("mac").and_then(Value::as_str).unwrap_or("");
+                let ip = dev.get("ip").and_then(Value::as_str).unwrap_or("");
+                if !mac.is_empty() && !ip.is_empty() {
+                    let _ = crate::device_id_bridge::observe_device_ip(
+                        &mut resolver,
+                        mac,
+                        ip,
+                        now_inst,
+                    );
+                }
+                let ident =
+                    crate::device_id_bridge::resolve_identity_for_device(&resolver, mac, ip);
+                if let Some(obj) = dev.as_object_mut() {
+                    crate::device_id_bridge::insert_identity_fields(obj, &ident);
+                }
+            }
+        }
+
         let total_devices = devices_tmp.len();
         json!({
             "success": true,
@@ -448,7 +469,7 @@ impl ZoraDispatcher {
         let _probe_ignored_in_m1 = param_bool(params, "probe", false);
         let rows = self.collect_devices_readonly();
         let mut blocked_count = 0usize;
-        let devices: Vec<Value> = rows
+        let mut devices: Vec<Value> = rows
             .into_iter()
             .map(|d| {
                 if d.blocked {
@@ -474,6 +495,17 @@ impl ZoraDispatcher {
                 })
             })
             .collect();
+        if let Ok(resolver) = self.device_resolver.lock() {
+            for dev in &mut devices {
+                let mac = dev.get("mac").and_then(Value::as_str).unwrap_or("");
+                let ip = dev.get("ip").and_then(Value::as_str).unwrap_or("");
+                let ident =
+                    crate::device_id_bridge::resolve_identity_for_device(&resolver, mac, ip);
+                if let Some(obj) = dev.as_object_mut() {
+                    crate::device_id_bridge::insert_identity_fields(obj, &ident);
+                }
+            }
+        }
 
         json!({
             "success": true,

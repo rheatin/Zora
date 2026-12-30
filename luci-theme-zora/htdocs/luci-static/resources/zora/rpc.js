@@ -489,10 +489,10 @@ var RPC_DEFS = {
 	callFeaturesGet: ['featuresget'], callFeaturesSet: ['featuresset', 'payload', 1],
 	callGeoipStatus: ['geoipstatus'], callGeoipSet: ['geoipset', 'payload', 1],
 	callGeoipDownload: ['geoipdownload', 'id,url', 1], callGeoipDel: ['geoipdel', 'target', 1],
-	callModuleList: ['module_list'], callModuleStatus: ['module_status', 'module'],
-	callModuleRead: ['module_read', 'module,action,params'], callModuleWrite: ['module_write', 'module,action,params', 1],
-	callModuleManage: ['module_manage', 'action,module,payload', 1],
-	callDevicePinMode: ['devicepinmode', 'device_id,mode', 1], callDeviceMerge: ['devicemerge', 'source_id,target_id', 1],
+	callModuleList: ['module_list'], callModuleStatus: ['module_status', 'id'],
+	callModuleRead: ['module_read', 'id,action,params'], callModuleWrite: ['module_write', 'id,action,params', 1],
+	callModuleManage: ['module_manage', 'op,id,path', 1],
+	callDevicePinMode: ['devicepinmode', 'id,mode', 1], callDeviceMerge: ['devicemerge', 'src_id,dst_id', 1],
 	callDeviceMergeUndo: ['devicemergeundo', 'alias_key', 1],
 	callDoctor: ['doctor'], callBackupCreate: ['backupcreate', 'kind', 1], callBackupRestore: ['backuprestore', 'kind,source', 1]
 };
