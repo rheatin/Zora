@@ -12,8 +12,11 @@
 
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +26,8 @@ use zora_module::{is_safe_relative_path, ErrorCode, ModuleError};
 use crate::drivers::normalize_mac_token;
 
 pub const DEFAULT_SSH_TIMEOUT_SECS: u64 = 5;
-pub const MAX_SSH_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Keep SSH stdout comfortably below the 1 MiB L2 UDS frame cap.
+pub const MAX_SSH_OUTPUT_BYTES: usize = 768 * 1024;
 
 /// SSH target configuration for one access point.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,15 +327,61 @@ fn resolve_key_path(data_root: &Path, rel: &str) -> Result<PathBuf, ModuleError>
                 cur = next;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // Allow a not-yet-created leaf inside an existing real directory;
-                // runtime SSH will fail cleanly if the key is still missing. Any
-                // existing ancestor symlink was already rejected above.
-                return Ok(next);
+                if is_leaf {
+                    // Allow a not-yet-created leaf inside an existing real directory;
+                    // runtime SSH will fail cleanly if the key is still missing.
+                    return Ok(next);
+                }
+                return Err(ModuleError::enoent(
+                    "SSH key_file parent directory not found",
+                ));
             }
             Err(e) => return Err(ModuleError::from_io("stat SSH key path", e)),
         }
     }
     Err(ModuleError::eacces("invalid SSH key path"))
+}
+
+fn ensure_known_hosts_file(data_root: &Path) -> Result<PathBuf, ModuleError> {
+    let root_meta = fs::symlink_metadata(data_root)
+        .map_err(|e| ModuleError::from_io("stat module data dir", e))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(ModuleError::eacces(
+            "module data dir must be a real directory",
+        ));
+    }
+    let root_canon = fs::canonicalize(data_root)
+        .map_err(|e| ModuleError::from_io("canonicalize module data dir", e))?;
+    let path = root_canon.join("known_hosts");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(ModuleError::eacces(
+                "known_hosts must be a regular file (symlinks rejected)",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ModuleError::from_io("stat known_hosts", e)),
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| ModuleError::from_io("open known_hosts", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ModuleError::from_io("fstat known_hosts", e))?;
+    if !meta.is_file() {
+        return Err(ModuleError::eacces("known_hosts must be a regular file"));
+    }
+    drop(file);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| ModuleError::from_io("chmod known_hosts 0600", e))?;
+    Ok(path)
 }
 
 #[derive(Debug, Clone)]
@@ -340,15 +390,18 @@ struct ValidatedTarget {
     port: u16,
     user: String,
     key_path: Option<PathBuf>,
+    known_hosts_path: PathBuf,
 }
 
 impl ValidatedTarget {
     fn destination(&self) -> String {
-        if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("{}@[{}]", self.user, self.host)
-        } else {
-            format!("{}@{}", self.user, self.host)
-        }
+        // OpenSSH CLI expects unbracketed IPv6 after `user@` (`user@::1`).
+        let host = self
+            .host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&self.host);
+        format!("{}@{}", self.user, host)
     }
 }
 
@@ -384,11 +437,13 @@ impl SshRunner {
             }
             None => None,
         };
+        let known_hosts_path = ensure_known_hosts_file(&self.data_root)?;
         Ok(ValidatedTarget {
             host,
             port: target.port,
             user,
             key_path,
+            known_hosts_path,
         })
     }
 
@@ -412,10 +467,18 @@ impl SshRunner {
         let timeout_secs = self.policy.timeout.as_secs().max(1);
         let mut args: Vec<String> = Vec::new();
         args.push("-T".to_string());
+        // Ignore system/user ssh_config so ProxyCommand, ForwardAgent and other
+        // host options cannot be injected from outside this module.
+        args.push("-F".to_string());
+        args.push("/dev/null".to_string());
         for option in [
             "BatchMode=yes".to_string(),
             "IdentitiesOnly=yes".to_string(),
             "StrictHostKeyChecking=accept-new".to_string(),
+            format!(
+                "UserKnownHostsFile={}",
+                vt.known_hosts_path.to_string_lossy()
+            ),
             format!("ConnectTimeout={timeout_secs}"),
         ] {
             args.push("-o".to_string());
@@ -438,6 +501,7 @@ impl SshRunner {
             args.push("-p".to_string());
             args.push(vt.port.to_string());
         }
+        args.push("--".to_string());
         args.push(vt.destination());
         args.push(remote);
         Ok(args)
@@ -505,19 +569,55 @@ impl SshRunner {
             .spawn()
             .map_err(|e| ModuleError::from_io("spawn ssh", e))?;
 
+        let read_error = Arc::new(AtomicBool::new(false));
+        let stdout_err_flag = Arc::clone(&read_error);
         let stdout_handle = child
             .stdout
             .take()
-            .map(|pipe| thread::spawn(move || read_capped(pipe)))
+            .map(|pipe| {
+                thread::spawn(move || {
+                    let res = read_capped(pipe);
+                    if res.is_err() {
+                        stdout_err_flag.store(true, Ordering::Release);
+                    }
+                    res
+                })
+            })
             .ok_or_else(|| ModuleError::eio("ssh stdout pipe unavailable"))?;
+        let stderr_err_flag = Arc::clone(&read_error);
         let stderr_handle = child
             .stderr
             .take()
-            .map(|pipe| thread::spawn(move || read_capped(pipe)))
+            .map(|pipe| {
+                thread::spawn(move || {
+                    let res = read_capped(pipe);
+                    if res.is_err() {
+                        stderr_err_flag.store(true, Ordering::Release);
+                    }
+                    res
+                })
+            })
             .ok_or_else(|| ModuleError::eio("ssh stderr pipe unavailable"))?;
 
         let started = Instant::now();
         let status = loop {
+            if read_error.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let out_res = stdout_handle
+                    .join()
+                    .map_err(|_| ModuleError::eio("ssh stdout reader panicked"))?;
+                let err_res = stderr_handle
+                    .join()
+                    .map_err(|_| ModuleError::eio("ssh stderr reader panicked"))?;
+                if let Err(e) = out_res {
+                    return Err(ModuleError::from_io("read ssh stdout", e));
+                }
+                if let Err(e) = err_res {
+                    return Err(ModuleError::from_io("read ssh stderr", e));
+                }
+                return Err(ModuleError::eio("ssh output exceeded byte cap"));
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
@@ -621,8 +721,16 @@ mod tests {
         let base_args = base_runner
             .build_args(&target, &SshCommand::QcaListSta { iface: "wlan0".into() })
             .expect("base args");
+        assert!(has_pair(&base_args, "-F", "/dev/null"));
         assert!(has_pair(&base_args, "-o", "BatchMode=yes"));
         assert!(has_pair(&base_args, "-o", "IdentitiesOnly=yes"));
+        let known_hosts = fs::canonicalize(root.join("known_hosts"))
+            .expect("known_hosts created inside confined data dir");
+        assert!(base_args
+            .iter()
+            .any(|a| a == &format!("UserKnownHostsFile={}", known_hosts.display())));
+        let known_meta = fs::symlink_metadata(&known_hosts).expect("stat known_hosts");
+        assert_eq!(known_meta.permissions().mode() & 0o777, 0o600);
         let canonical_key = fs::canonicalize(&key_path).expect("canonical key path");
         assert!(has_pair(
             &base_args,
@@ -630,6 +738,8 @@ mod tests {
             &canonical_key.to_string_lossy()
         ));
         assert!(has_pair(&base_args, "-p", "2222"));
+        let dash_idx = base_args.iter().position(|a| a == "--").expect("-- separator");
+        assert_eq!(base_args.get(dash_idx + 1).map(String::as_str), Some("zora-test@192.0.2.10"));
         assert_eq!(
             base_args.last().map(String::as_str),
             Some("wlanconfig wlan0 list sta")
@@ -657,7 +767,41 @@ mod tests {
             "PubkeyAcceptedAlgorithms=+ssh-rsa"
         ));
         assert_eq!(legacy_args.last().map(String::as_str), Some("iw dev"));
+
+        // IPv6 destinations must be unbracketed for the OpenSSH CLI.
+        let ipv6_target = SshTarget::new("[::1]", "zora-test");
+        let ipv6_args = base_runner
+            .build_args(&ipv6_target, &SshCommand::IwDev)
+            .expect("ipv6 args");
+        let dash = ipv6_args.iter().position(|a| a == "--").expect("--");
+        assert_eq!(ipv6_args.get(dash + 1).map(String::as_str), Some("zora-test@::1"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_key_path_rejects_missing_intermediate_directory_with_enoent() {
+        let root = temp_root("key-missing-dir");
+        let runner = SshRunner::new(&root, SshPolicy::default());
+        let target = SshTarget::new("192.0.2.10", "zora-test")
+            .with_key_file("missing-dir/id_ed25519");
+        let err = runner
+            .build_args(&target, &SshCommand::IwDev)
+            .expect_err("missing intermediate dir must fail");
+        assert_eq!(err.code, ErrorCode::Enoent);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ssh_output_cap_is_below_uds_frame_limit_and_read_capped_rejects_overflow() {
+        assert_eq!(MAX_SSH_OUTPUT_BYTES, 768 * 1024);
+        const {
+            assert!(MAX_SSH_OUTPUT_BYTES < zora_module::uds::MAX_FRAME_BYTES);
+        }
+        let mut too_big = std::io::repeat(b'x').take((MAX_SSH_OUTPUT_BYTES + 1) as u64);
+        let err = read_capped(&mut too_big).expect_err("oversized output rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let mut exact = std::io::repeat(b'x').take(MAX_SSH_OUTPUT_BYTES as u64);
+        assert_eq!(read_capped(&mut exact).expect("exact cap allowed").len(), MAX_SSH_OUTPUT_BYTES);
     }
 
     #[test]

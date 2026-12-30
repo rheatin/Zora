@@ -13,8 +13,8 @@ pub mod drivers;
 pub mod ssh;
 
 use std::fs;
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +41,8 @@ pub const MANIFEST_JSON: &str = include_str!("../manifest.json");
 
 const APS_REL: &str = "data/aps.json";
 const APS_TMP_REL: &str = "data/aps.json.tmp";
+pub const MAX_APS: usize = 64;
+pub const MAX_APS_JSON_BYTES: usize = 256 * 1024;
 
 fn default_ap_port() -> u16 {
     22
@@ -256,6 +258,11 @@ impl ApModule {
             .ok_or_else(|| ModuleError::eio("module data dir not initialized"))?;
         let payload = serde_json::to_vec_pretty(&json!({ "aps": self.aps }))
             .map_err(|e| ModuleError::eio(format!("serialize aps.json: {e}")))?;
+        if payload.len() > MAX_APS_JSON_BYTES {
+            return Err(ModuleError::einval(format!(
+                "data/aps.json exceeds {MAX_APS_JSON_BYTES} byte cap"
+            )));
+        }
         let aps_path = root.join(APS_REL);
         if let Ok(meta) = fs::symlink_metadata(&aps_path) {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -264,288 +271,40 @@ impl ApModule {
                 ));
             }
         }
-        confined
-            .write(APS_TMP_REL, &payload)
-            .map_err(|e| ModuleError::from_io("write data/aps.json.tmp", e))?;
         let tmp_path = root.join(APS_TMP_REL);
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        let mut file = confined
+            .open_write(APS_TMP_REL)
+            .map_err(|e| ModuleError::from_io("open data/aps.json.tmp", e))?;
+        file.write_all(&payload)
+            .map_err(|e| ModuleError::from_io("write data/aps.json.tmp", e))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| ModuleError::from_io("chmod data/aps.json.tmp 0600", e))?;
+        file.sync_all()
+            .map_err(|e| ModuleError::from_io("sync data/aps.json.tmp", e))?;
+        drop(file);
         fs::rename(&tmp_path, &aps_path)
             .map_err(|e| ModuleError::from_io("activate data/aps.json", e))?;
         Ok(())
     }
 
-    fn ap_summary(&self, ap: &ApConfig) -> Value {
-        json!({
-            "id": ap.id,
-            "name": ap.name,
-            "host": ap.host,
-            "port": ap.port,
-            "user": ap.user,
-            "driver": ap.driver.as_deref().unwrap_or("auto"),
-            "ifaces": ap.ifaces,
-            "key_configured": ap.key_file.is_some(),
-            "allow_legacy_ssh_rsa": ap.allow_legacy_ssh_rsa || self.config.allow_legacy_ssh_rsa,
-            "model": ap.model,
-        })
-    }
-
-    fn filter_aps<'a>(&'a self, params: &Value) -> Vec<&'a ApConfig> {
-        let filter_id = params
-            .get("ap_id")
-            .or_else(|| params.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        self.aps
-            .iter()
-            .filter(|ap| filter_id.is_none_or(|id| ap.id == id))
-            .collect()
-    }
-
-    fn driver_for_ap(&self, ap: &ApConfig) -> Result<Box<dyn ApDriver>, ModuleError> {
-        let explicit = ap.driver.as_deref();
-        if explicit.is_some() {
-            return detect_driver(explicit, &DriverProbe::default());
-        }
-        if let Some(fixture_dir) = &self.config.fixture_dir {
-            let detected = detect_fixture_driver(fixture_dir);
-            return detect_driver(detected, &DriverProbe::default());
-        }
-        detect_driver(
-            None,
-            &DriverProbe {
-                has_wlanconfig: false,
-                has_iw: true,
-            },
-        )
-    }
-
-    fn ssh_runner_for_ap(&self, ap: &ApConfig) -> Result<SshRunner, ModuleError> {
-        let root = self
+    fn prepare_read_snapshot(&mut self) -> Result<ApSnapshot, ModuleError> {
+        self.ensure_initialized()?;
+        self.requests = self.requests.saturating_add(1);
+        let data_root = self
             .data_root
-            .as_ref()
+            .clone()
             .ok_or_else(|| ModuleError::eio("module data root not initialized"))?;
-        let policy = SshPolicy {
-            allow_writes: self.config.allow_writes,
-            allow_legacy_ssh_rsa: self.config.allow_legacy_ssh_rsa
-                || ap.allow_legacy_ssh_rsa,
-            timeout: Duration::from_millis(self.manifest.limits.rpc_timeout_ms),
-        };
-        Ok(SshRunner::new(root.join("data"), policy))
-    }
-
-    fn target_for_ap(ap: &ApConfig) -> SshTarget {
-        SshTarget {
-            host: ap.host.clone(),
-            port: ap.port,
-            user: ap.user.clone(),
-            key_file: ap.key_file.clone(),
-        }
-    }
-
-    fn run_read_command(
-        &self,
-        ap: &ApConfig,
-        command: &SshCommand,
-    ) -> Result<String, ModuleError> {
-        if self.config.fixture_dir.is_some() {
-            return self.fixture_read(ap, command);
-        }
-        let runner = self.ssh_runner_for_ap(ap)?;
-        let target = Self::target_for_ap(ap);
-        runner.run_read(&target, command)
-    }
-
-    fn fixture_read(&self, ap: &ApConfig, command: &SshCommand) -> Result<String, ModuleError> {
-        let dir = self
-            .config
-            .fixture_dir
-            .as_ref()
-            .ok_or_else(|| ModuleError::eio("fixture mode is not enabled"))?;
-        let candidates: Vec<String> = match command {
-            SshCommand::SystemHealth => vec![
-                format!("health_{}.txt", ap.id),
-                "health.txt".to_string(),
-                "rd08_health.txt".to_string(),
-                "system_health.txt".to_string(),
-            ],
-            SshCommand::IwDev => vec![
-                format!("iw_dev_{}.txt", ap.id),
-                "iw_dev.txt".to_string(),
-                "rd08_iw_dev.txt".to_string(),
-            ],
-            SshCommand::QcaListSta { iface } => vec![
-                format!("stations_{iface}.txt"),
-                format!("wlanconfig_{iface}.txt"),
-                format!("qca_list_sta_{iface}.txt"),
-                "rd08_wlanconfig_list_sta.txt".to_string(),
-                "stations.txt".to_string(),
-                "wlanconfig.txt".to_string(),
-            ],
-            SshCommand::IwStationDump { iface } => vec![
-                format!("iw_stations_{iface}.txt"),
-                format!("iw_station_dump_{iface}.txt"),
-                "mtk_iw_station_dump.txt".to_string(),
-                format!("stations_{iface}.txt"),
-                "iw_stations.txt".to_string(),
-                "stations.txt".to_string(),
-            ],
-            SshCommand::StaKick { .. } | SshCommand::LedSet { .. } => {
-                return Err(ModuleError::eacces(
-                    "fixture mode is read-only for destructive commands",
-                ));
-            }
-        };
-        for name in candidates {
-            if !is_safe_fixture_name(&name) {
-                continue;
-            }
-            let path = dir.join(&name);
-            if path.is_file() {
-                return fs::read_to_string(&path)
-                    .map_err(|e| ModuleError::from_io("read fixture file", e));
-            }
-        }
-        match command {
-            SshCommand::QcaListSta { .. } | SshCommand::IwStationDump { .. } => Ok(String::new()),
-            _ => Err(ModuleError::enoent(format!(
-                "fixture file not found for '{}'",
-                command.action()
-            ))),
-        }
+        Ok(ApSnapshot {
+            config: self.config.clone(),
+            data_root,
+            rpc_timeout_ms: self.manifest.limits.rpc_timeout_ms,
+            aps: self.aps.clone(),
+        })
     }
 
     fn read_action(&mut self, action: &str, params: &Value) -> Result<Value, ModuleError> {
-        self.ensure_initialized()?;
-        self.requests = self.requests.saturating_add(1);
-        match action {
-            "ap_list" => Ok(self.read_ap_list()),
-            "ap_health" => self.read_ap_health(params),
-            "ap_radios" => self.read_ap_radios(params),
-            "ap_stations" => self.read_ap_stations(params),
-            _ => Err(ModuleError::eacces(format!(
-                "unsupported read action '{action}'"
-            ))),
-        }
-    }
-
-    fn read_ap_list(&self) -> Value {
-        let aps: Vec<Value> = self.aps.iter().map(|ap| self.ap_summary(ap)).collect();
-        json!({
-            "aps": aps,
-            "count": self.aps.len(),
-            "fixture_mode": self.config.fixture_dir.is_some(),
-            "writes_enabled": self.config.allow_writes,
-        })
-    }
-
-    fn read_ap_health(&self, params: &Value) -> Result<Value, ModuleError> {
-        let aps = self.filter_aps(params);
-        let mut health = Vec::with_capacity(aps.len());
-        for ap in aps {
-            let driver = match self.driver_for_ap(ap) {
-                Ok(d) => d,
-                Err(err) => {
-                    health.push(offline_health(ap, "auto", &err.to_string()));
-                    continue;
-                }
-            };
-            match self.run_read_command(ap, &SshCommand::SystemHealth) {
-                Ok(output) => health.push(driver.parse_health(&ap.id, &output)),
-                Err(err) => health.push(offline_health(ap, driver.id(), &err.to_string())),
-            }
-        }
-        Ok(json!({
-            "aps": health,
-            "count": health.len(),
-        }))
-    }
-
-    fn read_ap_radios(&self, params: &Value) -> Result<Value, ModuleError> {
-        let aps = self.filter_aps(params);
-        let iface_filter = params
-            .get("iface")
-            .and_then(Value::as_str)
-            .map(validate_iface)
-            .transpose()?;
-        let mut radios: Vec<ApRadio> = Vec::new();
-        for ap in aps {
-            let driver = self.driver_for_ap(ap)?;
-            let output = self
-                .run_read_command(ap, &SshCommand::IwDev)
-                .map_err(|e| ModuleError::new(e.code, format!("AP '{}': {}", ap.id, e.message)))?;
-            let parsed = driver.parse_radios(&ap.id, &output);
-            for radio in parsed {
-                if iface_filter
-                    .as_deref()
-                    .is_none_or(|iface| radio.iface == iface)
-                {
-                    radios.push(radio);
-                }
-            }
-        }
-        Ok(json!({
-            "radios": radios,
-            "count": radios.len(),
-        }))
-    }
-
-    fn read_ap_stations(&self, params: &Value) -> Result<Value, ModuleError> {
-        let aps = self.filter_aps(params);
-        let iface_filter = params
-            .get("iface")
-            .and_then(Value::as_str)
-            .map(validate_iface)
-            .transpose()?;
-        let mut stations: Vec<ApStation> = Vec::new();
-        for ap in aps {
-            let driver = self.driver_for_ap(ap)?;
-            let mut radio_bands: Vec<(String, Option<String>)> = Vec::new();
-            let mut ifaces = ap.ifaces.clone();
-            if ifaces.is_empty() {
-                match self.run_read_command(ap, &SshCommand::IwDev) {
-                    Ok(output) => {
-                        for radio in driver.parse_radios(&ap.id, &output) {
-                            radio_bands.push((radio.iface.clone(), radio.band.clone()));
-                            if !ifaces.contains(&radio.iface) {
-                                ifaces.push(radio.iface);
-                            }
-                        }
-                    }
-                    Err(_) if self.config.fixture_dir.is_some() => {
-                        if let Some(dir) = &self.config.fixture_dir {
-                            ifaces = fixture_station_ifaces(dir);
-                        }
-                    }
-                    Err(err) => {
-                        return Err(ModuleError::new(
-                            err.code,
-                            format!("AP '{}': {}", ap.id, err.message),
-                        ));
-                    }
-                }
-            }
-            for iface in ifaces {
-                if let Some(filter) = &iface_filter {
-                    if &iface != filter {
-                        continue;
-                    }
-                }
-                let command = driver.station_command(&iface);
-                let output = self.run_read_command(ap, &command).map_err(|e| {
-                    ModuleError::new(e.code, format!("AP '{}' iface '{iface}': {}", ap.id, e.message))
-                })?;
-                let band_hint = radio_bands
-                    .iter()
-                    .find(|(name, _)| name == &iface)
-                    .and_then(|(_, band)| band.as_deref());
-                stations.extend(driver.parse_stations(&ap.id, &iface, &output, band_hint));
-            }
-        }
-        Ok(json!({
-            "stations": stations,
-            "count": stations.len(),
-        }))
+        let snapshot = self.prepare_read_snapshot()?;
+        snapshot.read_action(action, params)
     }
 
     fn write_action(&mut self, action: &str, params: &Value) -> Result<Value, ModuleError> {
@@ -642,13 +401,18 @@ impl ApModule {
         if let Some(existing) = self.aps.iter_mut().find(|ap| ap.id == cfg.id) {
             *existing = cfg.clone();
         } else {
+            if self.aps.len() >= MAX_APS {
+                return Err(ModuleError::einval(format!(
+                    "too many APs (max {MAX_APS})"
+                )));
+            }
             self.aps.push(cfg.clone());
         }
         self.persist_aps()?;
         Ok(json!({
             "success": true,
             "id": cfg.id,
-            "ap": self.ap_summary(&cfg),
+            "ap": ap_summary_for(&self.config, &cfg),
         }))
     }
 
@@ -692,8 +456,17 @@ impl ApModule {
             .iter()
             .find(|ap| ap.id == id)
             .ok_or_else(|| ModuleError::enoent(format!("unknown AP '{id}'")))?;
-        let driver = self.driver_for_ap(ap)?;
-        let runner = self.ssh_runner_for_ap(ap)?;
+        let driver = driver_for_ap_for(&self.config, ap)?;
+        let root = self
+            .data_root
+            .as_ref()
+            .ok_or_else(|| ModuleError::eio("module data root not initialized"))?;
+        let runner = ssh_runner_for_ap_for(
+            &self.config,
+            root,
+            self.manifest.limits.rpc_timeout_ms,
+            ap,
+        );
         if !driver.supports_write_action(action) {
             return Err(ModuleError::new(
                 ErrorCode::Enosys,
@@ -732,7 +505,7 @@ impl ApModule {
                 )));
             }
         };
-        let target = Self::target_for_ap(ap);
+        let target = target_for_ap(ap);
         runner.run_write_command(&target, &command, true)?;
         Ok(json!({
             "success": true,
@@ -752,6 +525,321 @@ impl ApModule {
             "read_only": !self.config.allow_writes,
             "limits": self.manifest.limits,
         })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ApSnapshot {
+    config: ApModuleConfig,
+    data_root: PathBuf,
+    rpc_timeout_ms: u64,
+    aps: Vec<ApConfig>,
+}
+
+fn ap_summary_for(config: &ApModuleConfig, ap: &ApConfig) -> Value {
+    json!({
+        "id": ap.id,
+        "name": ap.name,
+        "host": ap.host,
+        "port": ap.port,
+        "user": ap.user,
+        "driver": ap.driver.as_deref().unwrap_or("auto"),
+        "ifaces": ap.ifaces,
+        "key_configured": ap.key_file.is_some(),
+        "allow_legacy_ssh_rsa": ap.allow_legacy_ssh_rsa || config.allow_legacy_ssh_rsa,
+        "model": ap.model,
+    })
+}
+
+fn filter_aps_for<'a>(aps: &'a [ApConfig], params: &Value) -> Vec<&'a ApConfig> {
+    let filter_id = params
+        .get("ap_id")
+        .or_else(|| params.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    aps.iter()
+        .filter(|ap| filter_id.is_none_or(|id| ap.id == id))
+        .collect()
+}
+
+fn driver_for_ap_for(
+    config: &ApModuleConfig,
+    ap: &ApConfig,
+) -> Result<Box<dyn ApDriver>, ModuleError> {
+    let explicit = ap.driver.as_deref();
+    if explicit.is_some() {
+        return detect_driver(explicit, &DriverProbe::default());
+    }
+    if let Some(fixture_dir) = &config.fixture_dir {
+        let detected = detect_fixture_driver(fixture_dir);
+        return detect_driver(detected, &DriverProbe::default());
+    }
+    detect_driver(
+        None,
+        &DriverProbe {
+            has_wlanconfig: false,
+            has_iw: true,
+        },
+    )
+}
+
+fn ssh_runner_for_ap_for(
+    config: &ApModuleConfig,
+    data_root: &Path,
+    rpc_timeout_ms: u64,
+    ap: &ApConfig,
+) -> SshRunner {
+    let policy = SshPolicy {
+        allow_writes: config.allow_writes,
+        allow_legacy_ssh_rsa: config.allow_legacy_ssh_rsa || ap.allow_legacy_ssh_rsa,
+        timeout: Duration::from_millis(rpc_timeout_ms),
+    };
+    SshRunner::new(data_root.join("data"), policy)
+}
+
+fn target_for_ap(ap: &ApConfig) -> SshTarget {
+    SshTarget {
+        host: ap.host.clone(),
+        port: ap.port,
+        user: ap.user.clone(),
+        key_file: ap.key_file.clone(),
+    }
+}
+
+impl ApSnapshot {
+    fn run_read_command(
+        &self,
+        ap: &ApConfig,
+        command: &SshCommand,
+    ) -> Result<String, ModuleError> {
+        if self.config.fixture_dir.is_some() {
+            return self.fixture_read(ap, command);
+        }
+        let runner = ssh_runner_for_ap_for(
+            &self.config,
+            &self.data_root,
+            self.rpc_timeout_ms,
+            ap,
+        );
+        let target = target_for_ap(ap);
+        runner.run_read(&target, command)
+    }
+
+    fn fixture_read(&self, ap: &ApConfig, command: &SshCommand) -> Result<String, ModuleError> {
+        let dir = self
+            .config
+            .fixture_dir
+            .as_ref()
+            .ok_or_else(|| ModuleError::eio("fixture mode is not enabled"))?;
+        let candidates: Vec<String> = match command {
+            SshCommand::SystemHealth => vec![
+                format!("health_{}.txt", ap.id),
+                "health.txt".to_string(),
+                "rd08_health.txt".to_string(),
+                "system_health.txt".to_string(),
+            ],
+            SshCommand::IwDev => vec![
+                format!("iw_dev_{}.txt", ap.id),
+                "iw_dev.txt".to_string(),
+                "rd08_iw_dev.txt".to_string(),
+            ],
+            SshCommand::QcaListSta { iface } => vec![
+                format!("stations_{iface}.txt"),
+                format!("wlanconfig_{iface}.txt"),
+                format!("qca_list_sta_{iface}.txt"),
+                "rd08_wlanconfig_list_sta.txt".to_string(),
+                "stations.txt".to_string(),
+                "wlanconfig.txt".to_string(),
+            ],
+            SshCommand::IwStationDump { iface } => vec![
+                format!("iw_stations_{iface}.txt"),
+                format!("iw_station_dump_{iface}.txt"),
+                "mtk_iw_station_dump.txt".to_string(),
+                format!("stations_{iface}.txt"),
+                "iw_stations.txt".to_string(),
+                "stations.txt".to_string(),
+            ],
+            SshCommand::StaKick { .. } | SshCommand::LedSet { .. } => {
+                return Err(ModuleError::eacces(
+                    "fixture mode is read-only for destructive commands",
+                ));
+            }
+        };
+        for name in candidates {
+            if !is_safe_fixture_name(&name) {
+                continue;
+            }
+            let path = dir.join(&name);
+            if path.is_file() {
+                return fs::read_to_string(&path)
+                    .map_err(|e| ModuleError::from_io("read fixture file", e));
+            }
+        }
+        Err(ModuleError::enoent(format!(
+            "fixture file not found for '{}'",
+            command.action()
+        )))
+    }
+
+    fn read_action(&self, action: &str, params: &Value) -> Result<Value, ModuleError> {
+        match action {
+            "ap_list" => Ok(self.read_ap_list()),
+            "ap_health" => self.read_ap_health(params),
+            "ap_radios" => self.read_ap_radios(params),
+            "ap_stations" => self.read_ap_stations(params),
+            _ => Err(ModuleError::eacces(format!(
+                "unsupported read action '{action}'"
+            ))),
+        }
+    }
+
+    fn read_ap_list(&self) -> Value {
+        let aps: Vec<Value> = self
+            .aps
+            .iter()
+            .map(|ap| ap_summary_for(&self.config, ap))
+            .collect();
+        json!({
+            "aps": aps,
+            "count": self.aps.len(),
+            "fixture_mode": self.config.fixture_dir.is_some(),
+            "writes_enabled": self.config.allow_writes,
+        })
+    }
+
+    fn read_ap_health(&self, params: &Value) -> Result<Value, ModuleError> {
+        let aps = filter_aps_for(&self.aps, params);
+        let mut health = Vec::with_capacity(aps.len());
+        for ap in aps {
+            let driver = match driver_for_ap_for(&self.config, ap) {
+                Ok(d) => d,
+                Err(err) => {
+                    health.push(offline_health(ap, "auto", &err.to_string()));
+                    continue;
+                }
+            };
+            match self.run_read_command(ap, &SshCommand::SystemHealth) {
+                Ok(output) => health.push(driver.parse_health(&ap.id, &output)),
+                Err(err) => health.push(offline_health(ap, driver.id(), &err.to_string())),
+            }
+        }
+        Ok(json!({
+            "aps": health,
+            "count": health.len(),
+        }))
+    }
+
+    fn read_ap_radios(&self, params: &Value) -> Result<Value, ModuleError> {
+        let aps = filter_aps_for(&self.aps, params);
+        let iface_filter = params
+            .get("iface")
+            .and_then(Value::as_str)
+            .map(validate_iface)
+            .transpose()?;
+        let mut radios: Vec<ApRadio> = Vec::new();
+        let mut errors: Vec<Value> = Vec::new();
+        for ap in aps {
+            let driver = match driver_for_ap_for(&self.config, ap) {
+                Ok(d) => d,
+                Err(err) => {
+                    errors.push(json!({"ap_id": ap.id, "error": err.to_string()}));
+                    continue;
+                }
+            };
+            let output = match self.run_read_command(ap, &SshCommand::IwDev) {
+                Ok(output) => output,
+                Err(err) => {
+                    errors.push(json!({"ap_id": ap.id, "error": err.to_string()}));
+                    continue;
+                }
+            };
+            for radio in driver.parse_radios(&ap.id, &output) {
+                if iface_filter
+                    .as_deref()
+                    .is_none_or(|iface| radio.iface == iface)
+                {
+                    radios.push(radio);
+                }
+            }
+        }
+        Ok(json!({
+            "radios": radios,
+            "count": radios.len(),
+            "errors": errors,
+        }))
+    }
+
+    fn read_ap_stations(&self, params: &Value) -> Result<Value, ModuleError> {
+        let aps = filter_aps_for(&self.aps, params);
+        let iface_filter = params
+            .get("iface")
+            .and_then(Value::as_str)
+            .map(validate_iface)
+            .transpose()?;
+        let mut stations: Vec<ApStation> = Vec::new();
+        let mut errors: Vec<Value> = Vec::new();
+        for ap in aps {
+            let driver = match driver_for_ap_for(&self.config, ap) {
+                Ok(d) => d,
+                Err(err) => {
+                    errors.push(json!({"ap_id": ap.id, "error": err.to_string()}));
+                    continue;
+                }
+            };
+            let mut radio_bands: Vec<(String, Option<String>)> = Vec::new();
+            let mut ifaces = ap.ifaces.clone();
+            if ifaces.is_empty() {
+                match self.run_read_command(ap, &SshCommand::IwDev) {
+                    Ok(output) => {
+                        for radio in driver.parse_radios(&ap.id, &output) {
+                            radio_bands.push((radio.iface.clone(), radio.band.clone()));
+                            if !ifaces.contains(&radio.iface) {
+                                ifaces.push(radio.iface);
+                            }
+                        }
+                    }
+                    Err(_) if self.config.fixture_dir.is_some() => {
+                        if let Some(dir) = &self.config.fixture_dir {
+                            ifaces = fixture_station_ifaces(dir);
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(json!({"ap_id": ap.id, "error": err.to_string()}));
+                        continue;
+                    }
+                }
+            }
+            for iface in ifaces {
+                if let Some(filter) = &iface_filter {
+                    if &iface != filter {
+                        continue;
+                    }
+                }
+                let command = driver.station_command(&iface);
+                let output = match self.run_read_command(ap, &command) {
+                    Ok(output) => output,
+                    Err(err) => {
+                        errors.push(json!({
+                            "ap_id": ap.id,
+                            "iface": iface,
+                            "error": err.to_string()
+                        }));
+                        continue;
+                    }
+                };
+                let band_hint = radio_bands
+                    .iter()
+                    .find(|(name, _)| name == &iface)
+                    .and_then(|(_, band)| band.as_deref());
+                stations.extend(driver.parse_stations(&ap.id, &iface, &output, band_hint));
+            }
+        }
+        Ok(json!({
+            "stations": stations,
+            "count": stations.len(),
+            "errors": errors,
+        }))
     }
 }
 
@@ -800,11 +888,17 @@ impl ZoraModule for ApModule {
 
 fn prepare_module_root(root: &Path) -> Result<PathBuf, ModuleError> {
     let mut created_root = false;
+    let uid = unsafe { libc::getuid() };
     match fs::symlink_metadata(root) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(ModuleError::eacces(
                     "module data root must be a real directory",
+                ));
+            }
+            if meta.uid() != uid {
+                return Err(ModuleError::eacces(
+                    "module data root must be owned by the current uid",
                 ));
             }
         }
@@ -829,6 +923,11 @@ fn prepare_module_root(root: &Path) -> Result<PathBuf, ModuleError> {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(ModuleError::eacces("data/ must be a real directory"));
             }
+            if meta.uid() != uid {
+                return Err(ModuleError::eacces(
+                    "data/ must be owned by the current uid",
+                ));
+            }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
@@ -845,6 +944,11 @@ fn prepare_module_root(root: &Path) -> Result<PathBuf, ModuleError> {
 }
 
 fn parse_aps_bytes(bytes: &[u8]) -> Result<Vec<ApConfig>, ModuleError> {
+    if bytes.len() > MAX_APS_JSON_BYTES {
+        return Err(ModuleError::einval(format!(
+            "data/aps.json exceeds {MAX_APS_JSON_BYTES} byte cap"
+        )));
+    }
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|e| ModuleError::einval(format!("invalid AP config JSON: {e}")))?;
     let items = match &value {
@@ -856,6 +960,11 @@ fn parse_aps_bytes(bytes: &[u8]) -> Result<Vec<ApConfig>, ModuleError> {
             .ok_or_else(|| ModuleError::einval("AP config object requires 'aps' array"))?,
         _ => return Err(ModuleError::einval("AP config must be array or object")),
     };
+    if items.len() > MAX_APS {
+        return Err(ModuleError::einval(format!(
+            "too many APs (max {MAX_APS})"
+        )));
+    }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let raw: ApConfig = serde_json::from_value(item)
@@ -873,8 +982,27 @@ fn parse_aps_bytes(bytes: &[u8]) -> Result<Vec<ApConfig>, ModuleError> {
 }
 
 fn load_aps_from_confined(confined: &ConfinedDir) -> Result<Vec<ApConfig>, ModuleError> {
-    match confined.read(APS_REL) {
-        Ok(bytes) => parse_aps_bytes(&bytes),
+    match confined.open_read(APS_REL) {
+        Ok(file) => {
+            if let Ok(meta) = file.metadata() {
+                if meta.len() > MAX_APS_JSON_BYTES as u64 {
+                    return Err(ModuleError::einval(format!(
+                        "data/aps.json exceeds {MAX_APS_JSON_BYTES} byte cap"
+                    )));
+                }
+            }
+            let mut limited = file.take((MAX_APS_JSON_BYTES + 1) as u64);
+            let mut bytes = Vec::new();
+            limited
+                .read_to_end(&mut bytes)
+                .map_err(|e| ModuleError::from_io("read data/aps.json", e))?;
+            if bytes.len() > MAX_APS_JSON_BYTES {
+                return Err(ModuleError::einval(format!(
+                    "data/aps.json exceeds {MAX_APS_JSON_BYTES} byte cap"
+                )));
+            }
+            parse_aps_bytes(&bytes)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(ModuleError::from_io("read data/aps.json", e)),
     }
@@ -884,6 +1012,11 @@ fn load_fixture_aps(dir: &Path) -> Result<Vec<ApConfig>, ModuleError> {
     let path = dir.join("aps.json");
     if path.is_file() {
         let bytes = fs::read(&path).map_err(|e| ModuleError::from_io("read fixture aps.json", e))?;
+        if bytes.len() > MAX_APS_JSON_BYTES {
+            return Err(ModuleError::einval(format!(
+                "fixture aps.json exceeds {MAX_APS_JSON_BYTES} byte cap"
+            )));
+        }
         return parse_aps_bytes(&bytes);
     }
     if fixture_dir_has_data(dir) {
@@ -1093,6 +1226,38 @@ pub fn serve_connection(
     }
 }
 
+fn handle_request_shared(
+    module: &Arc<Mutex<ApModule>>,
+    request: &WireRequest,
+) -> WireResponse {
+    match request {
+        WireRequest::Read { action, params } => {
+            let manifest = module_manifest();
+            if let Err(err) = authorize_read(&manifest, action) {
+                return WireResponse::from_error(&err);
+            }
+            // Snapshot config/AP list under the mutex and drop the guard before
+            // any blocking SSH/fixture I/O so one slow AP cannot stall other
+            // connections (status, ap_list, other AP reads).
+            let snapshot = {
+                let mut guard = module.lock().unwrap_or_else(|e| e.into_inner());
+                guard.prepare_read_snapshot()
+            };
+            match snapshot {
+                Ok(snapshot) => match snapshot.read_action(action, params) {
+                    Ok(data) => WireResponse::Read { data },
+                    Err(err) => map_error(err),
+                },
+                Err(err) => map_error(err),
+            }
+        }
+        _ => {
+            let mut guard = module.lock().unwrap_or_else(|e| e.into_inner());
+            handle_request(&mut guard, request)
+        }
+    }
+}
+
 /// Serve one connected L2 client sharing module state with other connections.
 pub fn serve_connection_shared(
     mut stream: UnixStream,
@@ -1104,10 +1269,7 @@ pub fn serve_connection_shared(
             return Ok(());
         };
         let is_stop = matches!(request, WireRequest::Stop);
-        let response = {
-            let mut guard = module.lock().unwrap_or_else(|e| e.into_inner());
-            handle_request(&mut guard, &request)
-        };
+        let response = handle_request_shared(&module, &request);
         write_frame(&mut stream, &response)?;
         if is_stop {
             shutdown.store(true, Ordering::SeqCst);
@@ -1503,6 +1665,165 @@ mod tests {
         }
     }
 
+    fn ap_json(id: &str, host: &str, ifaces: &[&str]) -> Value {
+        json!({
+            "id": id,
+            "name": id,
+            "host": host,
+            "port": 22,
+            "user": "zora-test",
+            "driver": "iw_nl80211",
+            "ifaces": ifaces,
+            "key_file": null,
+            "allow_legacy_ssh_rsa": false,
+            "model": "fixture"
+        })
+    }
+
+    #[test]
+    fn max_aps_and_aps_json_size_caps_are_enforced() {
+        let mut items = Vec::new();
+        for i in 0..=MAX_APS {
+            items.push(ap_json(&format!("ap-{i}"), "192.0.2.10", &["wlan0"]));
+        }
+        let too_many = serde_json::to_vec(&json!({"aps": items})).expect("json");
+        let err = parse_aps_bytes(&too_many).expect_err("65 APs must be rejected");
+        assert_eq!(err.code, ErrorCode::Einval);
+
+        let mut items64 = Vec::new();
+        for i in 0..MAX_APS {
+            items64.push(ap_json(&format!("ap-{i}"), "192.0.2.10", &["wlan0"]));
+        }
+        let exactly = serde_json::to_vec(&json!({"aps": items64})).expect("json");
+        assert_eq!(
+            parse_aps_bytes(&exactly).expect("64 APs allowed").len(),
+            MAX_APS
+        );
+
+        let oversized = vec![b' '; MAX_APS_JSON_BYTES + 1];
+        let err = parse_aps_bytes(&oversized).expect_err("oversized config rejected");
+        assert_eq!(err.code, ErrorCode::Einval);
+
+        // load_aps_from_confined and upsert_ap both enforce the limits.
+        let td = TempRoot::new("max-aps");
+        fs::create_dir_all(td.0.join("data")).expect("data dir");
+        fs::write(td.0.join("data/aps.json"), &exactly).expect("seed 64 APs");
+        let mut module = ApModule::new(ApModuleConfig::new(&td.0));
+        let ctx = ModuleContext::new(&td.0, MODULE_ID);
+        module.start(&ctx).expect("start with 64 APs");
+        let resp = handle_request(
+            &mut module,
+            &WireRequest::Write {
+                action: "ap_upsert".into(),
+                params: ap_json("ap-extra", "192.0.2.11", &["wlan0"]),
+            },
+        );
+        match resp {
+            WireResponse::Error { code, message } => {
+                assert_eq!(code, "EINVAL");
+                assert!(message.contains("max 64"));
+            }
+            other => panic!("unexpected 65th upsert response: {other:?}"),
+        }
+
+        let td_over = TempRoot::new("oversized-aps");
+        fs::create_dir_all(td_over.0.join("data")).expect("data dir");
+        fs::write(
+            td_over.0.join("data/aps.json"),
+            vec![b'x'; MAX_APS_JSON_BYTES + 1],
+        )
+        .expect("seed oversized");
+        let mut over_module = ApModule::new(ApModuleConfig::new(&td_over.0));
+        let over_ctx = ModuleContext::new(&td_over.0, MODULE_ID);
+        let err = over_module
+            .start(&over_ctx)
+            .expect_err("oversized aps.json must fail");
+        assert_eq!(err.code, ErrorCode::Einval);
+    }
+
+    #[test]
+    fn per_ap_offline_errors_are_isolated_for_radios_and_stations() {
+        let td = TempRoot::new("isolate");
+        let fixture = td.0.join("fixture");
+        fs::create_dir_all(&fixture).expect("fixture dir");
+        let repo_fixture = fixture_dir();
+        fs::copy(
+            repo_fixture.join("iw_dev.txt"),
+            fixture.join("iw_dev_good.txt"),
+        )
+        .expect("copy iw_dev");
+        fs::copy(
+            repo_fixture.join("mtk_iw_station_dump.txt"),
+            fixture.join("iw_stations_wlan0.txt"),
+        )
+        .expect("copy stations");
+        fs::create_dir_all(td.0.join("data")).expect("data dir");
+        fs::write(
+            td.0.join("data/aps.json"),
+            serde_json::to_vec(&json!({
+                "aps": [
+                    ap_json("good", "192.0.2.10", &["wlan0"]),
+                    ap_json("bad", "192.0.2.11", &["wlan9"])
+                ]
+            }))
+            .expect("json"),
+        )
+        .expect("seed aps");
+        let mut module = ApModule::new(
+            ApModuleConfig::new(&td.0).with_fixture_dir(&fixture),
+        );
+        let ctx = ModuleContext::new(&td.0, MODULE_ID);
+        module.start(&ctx).expect("start");
+
+        let radios = handle_request(
+            &mut module,
+            &WireRequest::Read {
+                action: "ap_radios".into(),
+                params: json!({}),
+            },
+        );
+        match radios {
+            WireResponse::Read { data } => {
+                assert_eq!(data["count"], json!(2), "good AP radios still returned");
+                assert_eq!(data["errors"].as_array().map(Vec::len), Some(1));
+                assert_eq!(data["errors"][0]["ap_id"], json!("bad"));
+            }
+            other => panic!("unexpected radios response: {other:?}"),
+        }
+
+        let stations = handle_request(
+            &mut module,
+            &WireRequest::Read {
+                action: "ap_stations".into(),
+                params: json!({}),
+            },
+        );
+        match stations {
+            WireResponse::Read { data } => {
+                assert_eq!(data["count"], json!(1), "good AP stations still returned");
+                assert_eq!(data["errors"].as_array().map(Vec::len), Some(1));
+                assert_eq!(data["errors"][0]["ap_id"], json!("bad"));
+                assert_eq!(data["errors"][0]["iface"], json!("wlan9"));
+            }
+            other => panic!("unexpected stations response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ui_bridge_node_test_unwraps_broker_envelope_and_times_out() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui_bridge.mjs");
+        let output = std::process::Command::new("node")
+            .arg(&script)
+            .output()
+            .expect("run node ui bridge test");
+        assert!(
+            output.status.success(),
+            "node ui bridge test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn ui_assets_are_csp_safe_and_use_text_content_only() {
         let html = include_str!("../ui/index.html");
@@ -1519,6 +1840,12 @@ mod tests {
         assert!(js.contains("ap_radios"));
         assert!(js.contains("ap_stations"));
         assert!(js.contains("textContent"));
+        assert!(js.contains("function payloadOf"));
+        assert!(js.contains("payloadOf(results[0])"));
+        assert!(js.contains("REQUEST_TIMEOUT_MS"));
+        assert!(js.contains("setTimeout"));
+        assert!(js.contains("clearTimeout"));
+        assert!(js.contains("timed out"));
         assert!(!js.contains("innerHTML"), "UI must never use innerHTML");
         let css = include_str!("../ui/style.css");
         assert!(css.contains("prefers-color-scheme: dark"));

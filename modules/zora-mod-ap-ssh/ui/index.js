@@ -5,8 +5,21 @@
   'use strict';
 
   var MODULE_ID = 'zora.ap.ssh';
+  var REQUEST_TIMEOUT_MS = 15000;
   var pending = Object.create(null);
   var seq = 0;
+
+  // The host broker wraps module_read responses as
+  // { success, id, action, data: <module_data> }. Unwrap that envelope while
+  // remaining tolerant of direct module_data in standalone fixture tests.
+  function payloadOf(r) {
+    if (r && typeof r === 'object' && Object.prototype.hasOwnProperty.call(r, 'data') &&
+        r.data && typeof r.data === 'object' && !Array.isArray(r.data) &&
+        (r.success === true || r.id !== undefined || r.action !== undefined)) {
+      return r.data;
+    }
+    return (r && typeof r === 'object') ? r : {};
+  }
 
   function byId(id) {
     return document.getElementById(id);
@@ -65,7 +78,13 @@
   function request(action, params) {
     return new Promise(function (resolve, reject) {
       var requestId = ++seq;
-      pending[requestId] = { resolve: resolve, reject: reject };
+      var timer = setTimeout(function () {
+        var slot = pending[requestId];
+        if (!slot) return;
+        delete pending[requestId];
+        slot.reject(new Error('module request timed out: ' + action));
+      }, REQUEST_TIMEOUT_MS);
+      pending[requestId] = { resolve: resolve, reject: reject, timer: timer };
       var target = (window.parent && window.parent !== window) ? window.parent : window;
       try {
         target.postMessage({
@@ -76,7 +95,11 @@
           params: params || {}
         }, '*');
       } catch (err) {
-        delete pending[requestId];
+        var slot = pending[requestId];
+        if (slot) {
+          clearTimeout(slot.timer);
+          delete pending[requestId];
+        }
         reject(err);
       }
     });
@@ -92,6 +115,7 @@
     }
     var slot = pending[msg.requestId];
     if (!slot) return;
+    clearTimeout(slot.timer);
     delete pending[msg.requestId];
     if (msg.ok) slot.resolve(msg.data);
     else slot.reject(new Error(msg.error || 'module request failed'));
@@ -265,10 +289,10 @@
       request('ap_radios', {}),
       request('ap_stations', {})
     ]).then(function (results) {
-      var list = results[0] || {};
-      var health = results[1] || {};
-      var radios = results[2] || {};
-      var stations = results[3] || {};
+      var list = payloadOf(results[0]);
+      var health = payloadOf(results[1]);
+      var radios = payloadOf(results[2]);
+      var stations = payloadOf(results[3]);
       state.aps = Array.isArray(list.aps) ? list.aps : [];
       state.health = Array.isArray(health.aps) ? health.aps : [];
       state.radios = Array.isArray(radios.radios) ? radios.radios : [];
@@ -291,6 +315,8 @@
   window.ZoraApSshUI = {
     request: request,
     refresh: refresh,
+    payloadOf: payloadOf,
+    REQUEST_TIMEOUT_MS: REQUEST_TIMEOUT_MS,
     getState: function () { return state; }
   };
 

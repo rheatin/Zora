@@ -169,6 +169,9 @@ pub fn parse_iw_station_dump(
         }
         match key.as_str() {
             "signal" => {
+                // `iw` brackets contain per-chain RSSI readings (e.g.
+                // `[-55, -42] dBm`), not temporal min/max samples. Normalize
+                // across chains into min_rssi/max_rssi for the shared schema.
                 station.rssi = parse_i32_token(value);
                 let (min, max) = parse_bracket_range(value);
                 station.min_rssi = min;

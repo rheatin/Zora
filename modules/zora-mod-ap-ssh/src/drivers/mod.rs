@@ -245,55 +245,70 @@ pub(crate) fn parse_u32_token(raw: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
-pub(crate) fn parse_i32_token(raw: &str) -> Option<i32> {
-    let s = raw.trim();
-    let mut token = String::new();
-    for (idx, ch) in s.char_indices() {
-        if ch.is_ascii_digit() || (idx == 0 && (ch == '-' || ch == '+')) {
-            token.push(ch);
-        } else if !token.is_empty() {
-            break;
-        }
+fn scan_number_token(raw: &str, allow_dot: bool) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && !bytes[i].is_ascii_digit() {
+        i += 1;
     }
-    if token.is_empty() || token == "-" || token == "+" {
+    if i >= bytes.len() {
         return None;
     }
+    let mut token = String::new();
+    if i > 0 && (bytes[i - 1] == b'-' || bytes[i - 1] == b'+') {
+        token.push(bytes[i - 1] as char);
+    }
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        token.push(bytes[i] as char);
+        i += 1;
+    }
+    if allow_dot && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+        token.push('.');
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            token.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    Some(token)
+}
+
+pub(crate) fn parse_i32_token(raw: &str) -> Option<i32> {
+    let token = scan_number_token(raw.trim(), false)?;
     token.parse::<i32>().ok()
 }
 
 pub(crate) fn parse_f64_token(raw: &str) -> Option<f64> {
-    let s = raw.trim();
-    let mut token = String::new();
-    for (idx, ch) in s.char_indices() {
-        if ch.is_ascii_digit() || ch == '.' || (idx == 0 && (ch == '-' || ch == '+')) {
-            token.push(ch);
-        } else if !token.is_empty() {
-            break;
-        }
-    }
+    let token = scan_number_token(raw.trim(), true)?;
     let value = token.parse::<f64>().ok()?;
     value.is_finite().then_some(value)
 }
 
 pub(crate) fn parse_rate_mbps(raw: &str) -> Option<f64> {
     let s = raw.trim();
-    for (idx, ch) in s.char_indices() {
-        if ch.is_ascii_digit() {
-            let mut token = String::new();
-            for c in s[idx..].chars() {
-                if c.is_ascii_digit() || c == '.' {
-                    token.push(c);
-                } else {
-                    break;
-                }
-            }
-            let value = token.parse::<f64>().ok()?;
-            if value > 0.0 && value.is_finite() {
-                return Some(value);
-            }
-        }
+    let token = scan_number_token(s, true)?;
+    let value = token.parse::<f64>().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
     }
-    None
+    // Find the suffix immediately after the numeric token.
+    let mut i = 0usize;
+    let bytes = s.as_bytes();
+    while i < bytes.len() && !bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mult = match bytes.get(i).map(|b| b.to_ascii_lowercase()) {
+        Some(b'k') => 0.001,
+        Some(b'g') => 1000.0,
+        _ => 1.0,
+    };
+    Some(value * mult)
 }
 
 pub(crate) fn parse_assoc_time_sec(raw: &str) -> Option<u64> {
@@ -338,6 +353,8 @@ pub(crate) fn format_assoc_time(secs: u64) -> String {
     format!("{h}:{m:02}:{s:02}")
 }
 
+/// Parse an `iw` per-chain signal bracket such as `[-55, -42] dBm` (or a
+/// 3-4 chain Wi-Fi 6/7 list) into normalized `(min, max)` values.
 pub(crate) fn parse_bracket_range(raw: &str) -> (Option<i32>, Option<i32>) {
     let Some(start) = raw.find('[') else {
         return (None, None);
@@ -346,14 +363,17 @@ pub(crate) fn parse_bracket_range(raw: &str) -> (Option<i32>, Option<i32>) {
         return (None, None);
     };
     let inner = &raw[start + 1..start + 1 + end_rel];
-    let parts: Vec<&str> = inner.split(',').collect();
-    if parts.len() != 2 {
+    let values: Vec<i32> = inner
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .filter_map(parse_i32_token)
+        .collect();
+    if values.is_empty() {
         return (None, None);
     }
-    (
-        parse_i32_token(parts[0]),
-        parse_i32_token(parts[1]),
-    )
+    let min = values.iter().copied().min();
+    let max = values.iter().copied().max();
+    (min, max)
 }
 
 pub(crate) fn parse_band_from_freq(freq_mhz: u64) -> Option<String> {
@@ -613,32 +633,43 @@ fn parse_uptime_line(line: &str, health: &mut ApHealth) {
             health.loadavg = Some(load.to_string());
         }
     }
-    let Some(up_pos) = line.find(" up ") else {
+    let after = if let Some(up_pos) = line.find(" up ") {
+        &line[up_pos + 4..]
+    } else if let Some(rest) = line.strip_prefix("up ") {
+        rest
+    } else {
         return;
     };
-    let after = &line[up_pos + 4..];
-    let time_part = after
-        .split(",  load average")
-        .next()
-        .unwrap_or(after)
-        .split(" load average")
-        .next()
-        .unwrap_or(after)
-        .trim();
-    // Typical uptime: "up 2 days,  3:04" or "up 3:04" (hours:minutes).
-    let core = time_part
-        .rsplit(',')
-        .next()
-        .map(str::trim)
-        .unwrap_or(time_part);
-    let days = time_part
-        .split_whitespace()
-        .find(|tok| tok.chars().all(|c| c.is_ascii_digit()))
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    let mut total = 0u64;
-    if core.contains(':') {
-        let parts: Vec<&str> = core.split(':').collect();
+    let time_part = if let Some(cut) = after.to_ascii_lowercase().find("load average") {
+        &after[..cut]
+    } else {
+        after
+    };
+    let time_part = time_part.trim().trim_end_matches(',').trim();
+    if time_part.is_empty() {
+        return;
+    }
+    let mut rest = time_part;
+    let mut days = 0u64;
+    // BusyBox/OpenWrt uptime formats include "up 45 min", "up 2 days, 3:04",
+    // "up 2 days, 15 min", and "up 3:04". Only consume a leading day count
+    // when followed by the word day/days so "45 min" is never read as 45 days.
+    let lower = rest.to_ascii_lowercase();
+    if let Some(day_pos) = lower.find("day") {
+        let before = rest[..day_pos].trim_end();
+        if let Some(num) = before.split_whitespace().last().and_then(|v| v.parse::<u64>().ok()) {
+            days = num;
+            let mut skip = day_pos + 3;
+            if lower.as_bytes().get(skip) == Some(&b's') {
+                skip += 1;
+            }
+            rest = rest[skip..].trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+        }
+    }
+    let rest = rest.trim().trim_end_matches(',').trim();
+    let mut total = days.saturating_mul(86400);
+    if rest.contains(':') {
+        let parts: Vec<&str> = rest.split(':').collect();
         let mut nums = Vec::with_capacity(parts.len());
         for part in parts {
             let digits: String = part.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -660,10 +691,18 @@ fn parse_uptime_line(line: &str, health: &mut ApHealth) {
             }
             _ => {}
         }
-    } else if let Some(mins) = parse_u32_token(core) {
-        total = total.saturating_add(u64::from(mins) * 60);
+    } else if !rest.is_empty() {
+        let mut tokens = rest.split_whitespace();
+        if let Some(amount) = tokens.next().and_then(parse_u32_token) {
+            let unit = tokens.next().unwrap_or("min").to_ascii_lowercase();
+            let secs = if unit.starts_with("sec") {
+                u64::from(amount)
+            } else {
+                u64::from(amount).saturating_mul(60)
+            };
+            total = total.saturating_add(secs);
+        }
     }
-    total = total.saturating_add(days.saturating_mul(86400));
     if total > 0 {
         health.uptime_sec = Some(total);
     }
@@ -740,7 +779,12 @@ mod tests {
     #[test]
     fn helpers_parse_rates_time_and_band() {
         assert_eq!(parse_rate_mbps("2401M"), Some(2401.0));
+        assert_eq!(parse_rate_mbps("2.4G"), Some(2400.0));
+        assert_eq!(parse_rate_mbps("800K"), Some(0.8));
         assert_eq!(parse_rate_mbps("1200.5 MBit/s VHT"), Some(1200.5));
+        assert_eq!(parse_i32_token("abc -42"), Some(-42));
+        assert_eq!(parse_f64_token("abc -42.5"), Some(-42.5));
+        assert_eq!(parse_bracket_range("-48 [-55, -45, -40] dBm"), (Some(-55), Some(-40)));
         assert_eq!(parse_assoc_time_sec("0:12:34"), Some(754));
         assert_eq!(parse_assoc_time_sec("1:02:03"), Some(3723));
         assert_eq!(format_assoc_time(312), "0:05:12");
@@ -750,5 +794,30 @@ mod tests {
             normalize_mac_token("02-00-00-00-00-01").as_deref(),
             Some("02:00:00:00:00:01")
         );
+    }
+
+    #[test]
+    fn busybox_single_space_uptime_formats() {
+        let h = parse_health_output(
+            "ap",
+            "qca_wlanconfig",
+            " 12:34:56 up 45 min, load average: 0.10, 0.20, 0.30\n",
+        );
+        assert_eq!(h.uptime_sec, Some(45 * 60));
+        assert_eq!(h.loadavg.as_deref(), Some("0.10, 0.20, 0.30"));
+
+        let h = parse_health_output(
+            "ap",
+            "qca_wlanconfig",
+            "__ZORA_UPTIME__\n 12:34:56 up 2 days, 3:04, load average: 0.1, 0.2, 0.3\n",
+        );
+        assert_eq!(h.uptime_sec, Some(2 * 86400 + 3 * 3600 + 4 * 60));
+
+        let h = parse_health_output(
+            "ap",
+            "qca_wlanconfig",
+            " 12:34:56 up 2 days, 15 min, load average: 0.1, 0.2, 0.3\n",
+        );
+        assert_eq!(h.uptime_sec, Some(2 * 86400 + 15 * 60));
     }
 }

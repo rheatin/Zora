@@ -195,28 +195,46 @@ fn apply_column(station: &mut ApStation, column: &str, value: &str) {
 }
 
 fn split_detail_line(line: &str) -> Option<(String, String)> {
-    let colon = line.find(':');
-    let equals = line.find('=');
-    let sep = match (colon, equals) {
-        (Some(c), Some(e)) => Some(c.min(e)),
-        (Some(c), None) => Some(c),
-        (None, Some(e)) => Some(e),
-        (None, None) => None,
-    };
-    if let Some(pos) = sep {
-        let key = normalize_column(&line[..pos]);
-        let value = line[pos + 1..].trim().to_string();
-        if !key.is_empty() && !value.is_empty() {
-            return Some((key, value));
+    // Multi-word detail keys from RD08 detail blocks (e.g. "Operating band 6GHz").
+    let lower = line.to_ascii_lowercase();
+    for prefix in ["operating band", "operating_band", "operating-band"] {
+        if lower.starts_with(prefix) {
+            let rest = line[prefix.len()..]
+                .trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace())
+                .trim();
+            if !rest.is_empty() {
+                return Some(("OPERATINGBAND".to_string(), rest.to_string()));
+            }
         }
     }
-    let mut parts = line.splitn(2, char::is_whitespace);
-    let key = normalize_column(parts.next()?);
-    let value = parts.next()?.trim().to_string();
-    if key.is_empty() || value.is_empty() {
+    let colon = line.find(':');
+    let equals = line.find('=');
+    let ws = line.find(char::is_whitespace);
+    // Prefer an explicit ':'/'=' separator unless a whitespace separator comes
+    // first (e.g. "ADDR 02:00:..." where the MAC itself contains colons).
+    let sep_pos = match (colon, equals, ws) {
+        (Some(c), Some(e), Some(w)) if w < c.min(e) => w,
+        (Some(c), Some(e), _) => c.min(e),
+        (Some(c), None, Some(w)) if w < c => w,
+        (Some(c), None, _) => c,
+        (None, Some(e), Some(w)) if w < e => w,
+        (None, Some(e), _) => e,
+        (None, None, Some(w)) => w,
+        (None, None, None) => return None,
+    };
+    let key = normalize_column(&line[..sep_pos]);
+    if key.is_empty() {
         return None;
     }
-    Some((key, value))
+    let mut value = line[sep_pos..].trim_start();
+    if value.starts_with(':') || value.starts_with('=') {
+        value = value[1..].trim_start();
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some((key, value.to_string()))
 }
 
 /// Parse `wlanconfig <iface> list sta` table rows plus detail blocks.
@@ -229,6 +247,7 @@ pub fn parse_wlanconfig_list_sta(
     let mut stations: Vec<ApStation> = Vec::new();
     let mut header: Option<HashMap<String, usize>> = None;
     let mut current_idx: Option<usize> = None;
+    let default_cols = default_columns();
 
     for raw_line in output.lines() {
         let line = raw_line.trim();
@@ -249,10 +268,10 @@ pub fn parse_wlanconfig_list_sta(
                     continue;
                 }
                 let mut station = new_station(ap_id, iface, mac, band_hint);
-                let columns = header.clone().unwrap_or_else(default_columns);
+                let columns = header.as_ref().unwrap_or(&default_cols);
                 for (column, idx) in columns {
-                    if let Some(value) = tokens.get(idx) {
-                        apply_column(&mut station, &column, value);
+                    if let Some(value) = tokens.get(*idx) {
+                        apply_column(&mut station, column, value);
                     }
                 }
                 if station.addr.is_empty() {
@@ -274,7 +293,7 @@ pub fn parse_wlanconfig_list_sta(
         let Some((key, value)) = split_detail_line(line) else {
             continue;
         };
-        if matches!(key.as_str(), "ADDR" | "MAC" | "ADDRESS") {
+        if matches!(key.as_str(), "ADDR" | "MAC" | "ADDRESS" | "STATION" | "STA") {
             if let Some(mac) = normalize_mac_token(&value) {
                 if let Some(idx) = stations.iter().position(|s| s.mac == mac) {
                     current_idx = Some(idx);
@@ -319,6 +338,17 @@ mod tests {
         assert_eq!(first.snr, Some(36.0));
         assert_eq!(first.band.as_deref(), Some("6GHz"));
         assert_eq!(first.mlo.as_deref(), Some("2 links"));
+    }
+
+    #[test]
+    fn detail_blocks_match_whitespace_and_multiline_keys() {
+        let output = "ADDR 02:00:00:00:00:01\nSNR 36\nOperating band 6GHz\nMLO 2 links\n";
+        let stations = parse_wlanconfig_list_sta(output, "ap", "wlan0", None);
+        assert_eq!(stations.len(), 1);
+        assert_eq!(stations[0].mac, "02:00:00:00:00:01");
+        assert_eq!(stations[0].snr, Some(36.0));
+        assert_eq!(stations[0].band.as_deref(), Some("6GHz"));
+        assert_eq!(stations[0].mlo.as_deref(), Some("2 links"));
     }
 
     #[test]

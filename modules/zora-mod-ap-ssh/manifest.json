@@ -6,7 +6,7 @@
   "write_actions": ["ap_upsert", "ap_remove", "sta_kick", "led_set"],
   "allowed_paths": ["data"],
   "ui_entry": "ui/index.html",
-  "sha256": "db74fff2ab382e96660ae0a091ce0ed01abeb4d8e6a12fc7077a464aff32337b",
+  "sha256": "f721a422b43e2e453c8099ac09bddd8bcdc6fa3dbb08c72617dab338403a5465",
   "signature": null,
   "limits": {
     "mem_mb": 32,
