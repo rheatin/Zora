@@ -30,8 +30,9 @@ pub use broker::{
 };
 pub use catalog::{
     compare_semver, is_safe_https_url, is_zorad_compatible, validate_catalog,
-    CatalogArchArtifact, CatalogIndex, CatalogModule, CATALOG_SCHEMA_VERSION, MAX_ARCHIVE_BYTES,
-    MAX_CATALOG_BYTES, MAX_UNPACKED_BYTES, SUPPORTED_ARCHES,
+    CatalogArchArtifact, CatalogIndex, CatalogModule, CatalogVersion, CATALOG_SCHEMA_VERSION,
+    MAX_ARCHIVE_BYTES, MAX_CATALOG_BYTES, MAX_MODULE_VERSIONS, MAX_UNPACKED_BYTES,
+    SUPPORTED_ARCHES,
 };
 pub use error::{ErrorCode, ModuleError};
 pub use installer::{

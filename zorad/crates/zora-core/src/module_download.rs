@@ -865,6 +865,25 @@ pub(crate) fn has_prev_version(state_dir: &Path, id: &str) -> bool {
     is_valid_module_id(id) && state_dir.join("modules").join(".prev").join(id).is_dir()
 }
 
+/// Read non-empty `version` from `<state_dir>/modules/.prev/<id>/manifest.json`.
+pub(crate) fn read_prev_version(state_dir: &Path, id: &str) -> Option<String> {
+    if !is_valid_module_id(id) {
+        return None;
+    }
+    let manifest_path = state_dir
+        .join("modules")
+        .join(".prev")
+        .join(id)
+        .join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Current host arch mapped to catalog artifact keys (`x86_64` / `aarch64`).
 pub(crate) const fn host_arch() -> &'static str {
     std::env::consts::ARCH
@@ -1059,6 +1078,38 @@ mod tests {
         assert_eq!(detect_luci_module_name(&mod_dir), None);
         assert!(sync_luci_assets_to(&mod_dir, &luci_root).unwrap().is_empty());
         assert!(!luci_root.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_read_prev_version_reads_manifest_accurately() {
+        let dir = unique_tmp("prev-ver");
+        let id = "zora.ap.ssh";
+
+        // Missing directory or invalid module ID returns None.
+        assert_eq!(read_prev_version(&dir, id), None);
+        assert_eq!(read_prev_version(&dir, "../escape"), None);
+
+        let prev_dir = dir.join("modules").join(".prev").join(id);
+        fs::create_dir_all(&prev_dir).unwrap();
+        assert!(has_prev_version(&dir, id));
+        assert_eq!(read_prev_version(&dir, id), None);
+
+        // Malformed JSON or empty/whitespace version returns None.
+        fs::write(prev_dir.join("manifest.json"), b"{not-json").unwrap();
+        assert_eq!(read_prev_version(&dir, id), None);
+
+        fs::write(prev_dir.join("manifest.json"), r#"{"id":"zora.ap.ssh","version":"   "}"#).unwrap();
+        assert_eq!(read_prev_version(&dir, id), None);
+
+        // Valid manifest returns trimmed non-empty version string.
+        fs::write(
+            prev_dir.join("manifest.json"),
+            r#"{"id":"zora.ap.ssh","version":"0.1.1"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_prev_version(&dir, id), Some("0.1.1".to_string()));
 
         let _ = fs::remove_dir_all(&dir);
     }

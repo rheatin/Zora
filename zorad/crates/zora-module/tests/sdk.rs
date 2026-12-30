@@ -710,6 +710,7 @@ fn catalog_validation_signing_and_semver_compatibility() {
             homepage: Some("https://github.com/rheatin/zora-modules".to_string()),
             changelog: Some("Fix KB memory and qca_wlanconfig columns".to_string()),
             artifacts,
+            versions: Vec::new(),
         }],
         signature: None,
     };

@@ -20,6 +20,7 @@ pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 pub const MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_CATALOG_MODULES: usize = 256;
+pub const MAX_MODULE_VERSIONS: usize = 20;
 pub const SUPPORTED_ARCHES: [&str; 2] = ["x86_64", "aarch64"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,18 @@ pub struct CatalogArchArtifact {
     pub size_bytes: u64,
     #[serde(default)]
     pub signature: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogVersion {
+    pub version: String,
+    #[serde(default)]
+    pub min_zorad_version: Option<String>,
+    #[serde(default)]
+    pub changelog: Option<String>,
+    #[serde(default)]
+    pub artifacts: BTreeMap<String, CatalogArchArtifact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +65,8 @@ pub struct CatalogModule {
     pub changelog: Option<String>,
     #[serde(default)]
     pub artifacts: BTreeMap<String, CatalogArchArtifact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<CatalogVersion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +156,57 @@ impl CatalogIndex {
                     art.signature.as_deref().unwrap_or("").as_bytes(),
                 );
             }
+            // Only extend signing bytes when `versions` is non-empty so signed v1
+            // catalogs without `versions` remain 100% byte-identical.
+            if !m.versions.is_empty() {
+                push_bytes(
+                    &mut out,
+                    "version_count",
+                    m.versions.len().to_string().as_bytes(),
+                );
+                for v in &m.versions {
+                    push_bytes(&mut out, "hist_version", v.version.as_bytes());
+                    push_bytes(
+                        &mut out,
+                        "hist_min_zorad_version",
+                        v.min_zorad_version.as_deref().unwrap_or("").as_bytes(),
+                    );
+                    push_bytes(
+                        &mut out,
+                        "hist_changelog",
+                        v.changelog.as_deref().unwrap_or("").as_bytes(),
+                    );
+                    push_bytes(
+                        &mut out,
+                        "hist_artifact_count",
+                        v.artifacts.len().to_string().as_bytes(),
+                    );
+                    for (arch, art) in &v.artifacts {
+                        push_bytes(&mut out, "hist_arch", arch.as_bytes());
+                        push_bytes(&mut out, "hist_url", art.url.as_bytes());
+                        push_bytes(
+                            &mut out,
+                            "hist_archive_sha256",
+                            art.archive_sha256.to_ascii_lowercase().as_bytes(),
+                        );
+                        push_bytes(
+                            &mut out,
+                            "hist_package_sha256",
+                            art.package_sha256.to_ascii_lowercase().as_bytes(),
+                        );
+                        push_bytes(
+                            &mut out,
+                            "hist_size_bytes",
+                            art.size_bytes.to_string().as_bytes(),
+                        );
+                        push_bytes(
+                            &mut out,
+                            "hist_artifact_sig",
+                            art.signature.as_deref().unwrap_or("").as_bytes(),
+                        );
+                    }
+                }
+            }
         }
         out
     }
@@ -183,6 +249,55 @@ pub fn is_safe_https_url(raw: &str) -> bool {
 
 fn is_clean_text(s: &str, max_len: usize) -> bool {
     s.len() <= max_len && !s.chars().any(|c| c.is_control())
+}
+
+fn validate_artifacts(
+    label: &str,
+    artifacts: &BTreeMap<String, CatalogArchArtifact>,
+) -> Result<(), ModuleError> {
+    if artifacts.is_empty() {
+        return Err(ModuleError::einval(format!(
+            "catalog module '{label}' has no artifacts"
+        )));
+    }
+    for (arch, art) in artifacts {
+        if !SUPPORTED_ARCHES.contains(&arch.as_str()) {
+            return Err(ModuleError::einval(format!(
+                "unsupported arch '{arch}' for '{label}'"
+            )));
+        }
+        if !is_safe_https_url(&art.url) {
+            return Err(ModuleError::einval(format!(
+                "artifact URL for '{label}/{arch}' must be valid https://"
+            )));
+        }
+        if !is_hex64_lower(&art.archive_sha256) {
+            return Err(ModuleError::einval(format!(
+                "archive_sha256 for '{label}/{arch}' must be 64 lowercase hex chars"
+            )));
+        }
+        if !is_hex64_lower(&art.package_sha256) {
+            return Err(ModuleError::einval(format!(
+                "package_sha256 for '{label}/{arch}' must be 64 lowercase hex chars"
+            )));
+        }
+        if art.size_bytes == 0 || art.size_bytes > MAX_ARCHIVE_BYTES {
+            return Err(ModuleError::einval(format!(
+                "size_bytes for '{label}/{arch}' must be 1..={MAX_ARCHIVE_BYTES}"
+            )));
+        }
+        if let Some(sig) = art.signature.as_deref() {
+            if sig.is_empty()
+                || sig.len() > 256
+                || sig.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(ModuleError::einval(format!(
+                    "invalid artifact signature format for '{label}/{arch}'"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_catalog(index: &CatalogIndex) -> Result<(), ModuleError> {
@@ -267,51 +382,44 @@ pub fn validate_catalog(index: &CatalogIndex) -> Result<(), ModuleError> {
                 )));
             }
         }
-        if m.artifacts.is_empty() {
+        validate_artifacts(&m.id, &m.artifacts)?;
+        if m.versions.len() > MAX_MODULE_VERSIONS {
             return Err(ModuleError::einval(format!(
-                "catalog module '{}' has no artifacts",
+                "catalog module '{}' exceeds {MAX_MODULE_VERSIONS} versions",
                 m.id
             )));
         }
-        for (arch, art) in &m.artifacts {
-            if !SUPPORTED_ARCHES.contains(&arch.as_str()) {
+        let mut seen_versions = HashSet::with_capacity(m.versions.len());
+        for v in &m.versions {
+            if !is_safe_version(&v.version) {
                 return Err(ModuleError::einval(format!(
-                    "unsupported arch '{arch}' for '{}'",
-                    m.id
+                    "invalid catalog version '{}' in versions[] for '{}'",
+                    v.version, m.id
                 )));
             }
-            if !is_safe_https_url(&art.url) {
+            if !seen_versions.insert(v.version.as_str()) {
                 return Err(ModuleError::einval(format!(
-                    "artifact URL for '{}/{}' must be valid https://",
-                    m.id, arch
+                    "duplicate catalog version '{}' for '{}'",
+                    v.version, m.id
                 )));
             }
-            if !is_hex64_lower(&art.archive_sha256) {
-                return Err(ModuleError::einval(format!(
-                    "archive_sha256 for '{}/{}' must be 64 lowercase hex chars",
-                    m.id, arch
-                )));
-            }
-            if !is_hex64_lower(&art.package_sha256) {
-                return Err(ModuleError::einval(format!(
-                    "package_sha256 for '{}/{}' must be 64 lowercase hex chars",
-                    m.id, arch
-                )));
-            }
-            if art.size_bytes == 0 || art.size_bytes > MAX_ARCHIVE_BYTES {
-                return Err(ModuleError::einval(format!(
-                    "size_bytes for '{}/{}' must be 1..={MAX_ARCHIVE_BYTES}",
-                    m.id, arch
-                )));
-            }
-            if let Some(sig) = art.signature.as_deref() {
-                if sig.is_empty() || sig.len() > 256 || sig.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            if let Some(min_v) = v.min_zorad_version.as_deref() {
+                if !min_v.is_empty() && !is_safe_version(min_v) {
                     return Err(ModuleError::einval(format!(
-                        "invalid artifact signature format for '{}/{}'",
-                        m.id, arch
+                        "invalid min_zorad_version '{min_v}' for '{}@{}'",
+                        m.id, v.version
                     )));
                 }
             }
+            if let Some(cl) = v.changelog.as_deref() {
+                if cl.len() > 2048 || cl.chars().any(|c| c.is_control() && c != '\n') {
+                    return Err(ModuleError::einval(format!(
+                        "invalid changelog for '{}@{}'",
+                        m.id, v.version
+                    )));
+                }
+            }
+            validate_artifacts(&format!("{}@{}", m.id, v.version), &v.artifacts)?;
         }
     }
     Ok(())
@@ -360,5 +468,204 @@ pub fn is_zorad_compatible(current_zorad_version: &str, min_zorad_version: Optio
         Some(Ordering::Greater | Ordering::Equal) => true,
         Some(Ordering::Less) => false,
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use crate::verifier::hex_encode;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn sample_artifact(ver: &str) -> BTreeMap<String, CatalogArchArtifact> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "x86_64".to_string(),
+            CatalogArchArtifact {
+                url: format!(
+                    "https://github.com/rheatin/zora-modules/releases/download/v{ver}/zora-mod-ap-ssh-{ver}-x86_64-musl.tar.gz"
+                ),
+                archive_sha256: "a".repeat(64),
+                package_sha256: "b".repeat(64),
+                size_bytes: 512_000,
+                signature: None,
+            },
+        );
+        map
+    }
+
+    #[test]
+    fn test_v1_catalog_without_versions_byte_identical_signing_bytes_and_verifies() {
+        let v1_json = format!(
+            r#"{{
+              "schema_version": 1,
+              "generated_at": 1798625000,
+              "modules": [{{
+                "id": "zora.ap.ssh",
+                "name": "AP SSH",
+                "description": "Read-only AP telemetry over SSH",
+                "version": "0.1.1",
+                "kind": "l2",
+                "scope": "remote",
+                "min_zorad_version": "4.4.0",
+                "homepage": "https://github.com/rheatin/zora-modules",
+                "changelog": "Initial release",
+                "artifacts": {{
+                  "x86_64": {{
+                    "url": "https://github.com/rheatin/zora-modules/releases/download/v0.1.1/zora-mod-ap-ssh-0.1.1-x86_64-musl.tar.gz",
+                    "archive_sha256": "{a}",
+                    "package_sha256": "{b}",
+                    "size_bytes": 512000
+                  }}
+                }}
+              }}]
+            }}"#,
+            a = "a".repeat(64),
+            b = "b".repeat(64),
+        );
+
+        let mut index: CatalogIndex = serde_json::from_str(&v1_json).unwrap();
+        assert!(index.modules[0].versions.is_empty());
+        validate_catalog(&index).unwrap();
+
+        // Manually construct exact legacy v1 signing_bytes layout (no version_count bytes).
+        fn push_v1(out: &mut Vec<u8>, label: &str, value: &[u8]) {
+            out.extend_from_slice(label.as_bytes());
+            out.push(b'\n');
+            out.extend_from_slice(&(value.len() as u64).to_be_bytes());
+            out.extend_from_slice(value);
+        }
+        let mut expected_v1 = Vec::new();
+        push_v1(&mut expected_v1, "zora-catalog-v1", b"");
+        push_v1(&mut expected_v1, "schema_version", b"1");
+        push_v1(&mut expected_v1, "generated_at", b"1798625000");
+        push_v1(&mut expected_v1, "module_count", b"1");
+        push_v1(&mut expected_v1, "id", b"zora.ap.ssh");
+        push_v1(&mut expected_v1, "name", b"AP SSH");
+        push_v1(&mut expected_v1, "description", b"Read-only AP telemetry over SSH");
+        push_v1(&mut expected_v1, "version", b"0.1.1");
+        push_v1(&mut expected_v1, "kind", b"l2");
+        push_v1(&mut expected_v1, "scope", b"remote");
+        push_v1(&mut expected_v1, "min_zorad_version", b"4.4.0");
+        push_v1(&mut expected_v1, "homepage", b"https://github.com/rheatin/zora-modules");
+        push_v1(&mut expected_v1, "changelog", b"Initial release");
+        push_v1(&mut expected_v1, "artifact_count", b"1");
+        push_v1(&mut expected_v1, "arch", b"x86_64");
+        push_v1(
+            &mut expected_v1,
+            "url",
+            b"https://github.com/rheatin/zora-modules/releases/download/v0.1.1/zora-mod-ap-ssh-0.1.1-x86_64-musl.tar.gz",
+        );
+        push_v1(&mut expected_v1, "archive_sha256", "a".repeat(64).as_bytes());
+        push_v1(&mut expected_v1, "package_sha256", "b".repeat(64).as_bytes());
+        push_v1(&mut expected_v1, "size_bytes", b"512000");
+        push_v1(&mut expected_v1, "artifact_sig", b"");
+
+        assert_eq!(
+            index.signing_bytes(),
+            expected_v1,
+            "v1 catalog without versions must produce byte-identical signing_bytes"
+        );
+
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let verifier = Ed25519Verifier::new(signing_key.verifying_key().to_bytes()).unwrap();
+        let sig = signing_key.sign(&expected_v1);
+        index.signature = Some(hex_encode(&sig.to_bytes()));
+        assert!(index.verify_signature(&verifier).is_ok());
+
+        // Serializing skips empty `versions`.
+        let reserialized = serde_json::to_string(&index).unwrap();
+        assert!(!reserialized.contains("\"versions\""));
+    }
+
+    #[test]
+    fn test_catalog_with_versions_validates_signs_verifies_and_rejects_invalid() {
+        let mut index = CatalogIndex {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            generated_at: 1_798_625_000,
+            modules: vec![CatalogModule {
+                id: "zora.ap.ssh".to_string(),
+                name: "AP SSH".to_string(),
+                description: "Read-only AP telemetry over SSH".to_string(),
+                version: "0.1.2".to_string(),
+                kind: ModuleKind::L2,
+                scope: ModuleScope::Remote,
+                min_zorad_version: Some("4.4.0".to_string()),
+                homepage: Some("https://github.com/rheatin/zora-modules".to_string()),
+                changelog: Some("Add multi-version support".to_string()),
+                artifacts: sample_artifact("0.1.2"),
+                versions: vec![
+                    CatalogVersion {
+                        version: "0.1.2".to_string(),
+                        min_zorad_version: Some("4.4.0".to_string()),
+                        changelog: Some("Add multi-version support".to_string()),
+                        artifacts: sample_artifact("0.1.2"),
+                    },
+                    CatalogVersion {
+                        version: "0.1.1".to_string(),
+                        min_zorad_version: Some("4.4.0".to_string()),
+                        changelog: Some("Fix KB memory".to_string()),
+                        artifacts: sample_artifact("0.1.1"),
+                    },
+                ],
+            }],
+            signature: None,
+        };
+        validate_catalog(&index).unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[19u8; 32]);
+        let verifier = Ed25519Verifier::new(signing_key.verifying_key().to_bytes()).unwrap();
+        let sig = signing_key.sign(&index.signing_bytes());
+        index.signature = Some(hex_encode(&sig.to_bytes()));
+        assert!(index.verify_signature(&verifier).is_ok());
+
+        // Tampering with a historical version entry invalidates signature.
+        let mut tampered = index.clone();
+        tampered.modules[0].versions[1].changelog = Some("Tampered".to_string());
+        assert_eq!(
+            tampered.verify_signature(&verifier).unwrap_err().code,
+            ErrorCode::Esignature
+        );
+
+        // Empty version rejected.
+        let mut empty_ver = index.clone();
+        empty_ver.modules[0].versions[1].version = String::new();
+        assert!(validate_catalog(&empty_ver).is_err());
+
+        // Duplicate version rejected.
+        let mut dup_ver = index.clone();
+        dup_ver.modules[0].versions[1].version = "0.1.2".to_string();
+        assert!(validate_catalog(&dup_ver).is_err());
+
+        // Non-HTTPS artifact URL in versions[] rejected.
+        let mut bad_url = index.clone();
+        bad_url.modules[0].versions[1]
+            .artifacts
+            .get_mut("x86_64")
+            .unwrap()
+            .url = "http://insecure.example/mod.tar.gz".to_string();
+        assert!(validate_catalog(&bad_url).is_err());
+
+        // Bad sha256 in versions[] rejected.
+        let mut bad_sha = index.clone();
+        bad_sha.modules[0].versions[1]
+            .artifacts
+            .get_mut("x86_64")
+            .unwrap()
+            .archive_sha256 = "not-hex".to_string();
+        assert!(validate_catalog(&bad_sha).is_err());
+
+        // Exceeding MAX_MODULE_VERSIONS (20) rejected.
+        let mut too_many = index.clone();
+        too_many.modules[0].versions = (0..=MAX_MODULE_VERSIONS)
+            .map(|i| CatalogVersion {
+                version: format!("0.1.{i}"),
+                min_zorad_version: None,
+                changelog: None,
+                artifacts: sample_artifact(&format!("0.1.{i}")),
+            })
+            .collect();
+        assert!(validate_catalog(&too_many).is_err());
     }
 }

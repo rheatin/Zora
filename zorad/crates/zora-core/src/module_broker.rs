@@ -22,10 +22,10 @@ use zora_module::uds::{
     WireRequest, WireResponse,
 };
 use zora_module::{
-    compare_semver, is_safe_action, is_safe_https_url, is_valid_module_id, is_zorad_compatible,
-    validate_manifest, CatalogIndex, Ed25519Verifier, ErrorCode, ModuleContext, ModuleError,
-    ModuleKind, ModuleLimits, ModuleManifest, MonotonicClock, PackageInstaller, Supervisor,
-    Verifier, ZoraModule,
+    compare_semver, is_safe_action, is_safe_https_url, is_safe_version, is_valid_module_id,
+    is_zorad_compatible, validate_manifest, CatalogArchArtifact, CatalogIndex, CatalogModule,
+    Ed25519Verifier, ErrorCode, ModuleContext, ModuleError, ModuleKind, ModuleLimits,
+    ModuleManifest, MonotonicClock, PackageInstaller, Supervisor, Verifier, ZoraModule,
 };
 
 use crate::autodirect_l1::AutoDirectModule;
@@ -33,9 +33,10 @@ use crate::module_download::{
     check_free_space, create_stage_dir, default_source_name, detect_luci_module_name,
     fetch_and_verify_catalog, fetch_https_bytes, has_prev_version, host_arch,
     install_and_control_procd, load_trusted_verifiers, make_source_id, normalize_pubkey_hex,
-    read_catalog_sources, read_catalog_url, remove_luci_assets, save_catalog_sources,
-    save_catalog_url, sync_luci_assets, uninstall_module_files, verifiers_for_source,
-    verify_and_extract_archive, CatalogSource, MAX_CATALOG_SOURCES, OFFICIAL_MODULES_CATALOG_URL,
+    read_catalog_sources, read_catalog_url, read_prev_version, remove_luci_assets,
+    save_catalog_sources, save_catalog_url, sync_luci_assets, uninstall_module_files,
+    verifiers_for_source, verify_and_extract_archive, CatalogSource, MAX_CATALOG_SOURCES,
+    OFFICIAL_MODULES_CATALOG_URL,
 };
 use crate::write_util::{write_json_atomic, write_text_atomic};
 
@@ -415,6 +416,7 @@ impl ModuleBroker {
                     "source": "builtin",
                     "min_zorad_version": mf.min_zorad_version,
                     "has_prev": false,
+                    "prev_version": Value::Null,
                     "state": if enabled { "running" } else { "disabled" },
                     "enabled": enabled,
                     "verified": true,
@@ -449,6 +451,7 @@ impl ModuleBroker {
                     "source": "installed",
                     "min_zorad_version": e.manifest.min_zorad_version,
                     "has_prev": has_prev_version(&self.state_dir, &e.manifest.id),
+                    "prev_version": read_prev_version(&self.state_dir, &e.manifest.id),
                     "state": state,
                     "enabled": enabled,
                     "verified": e.verified,
@@ -497,6 +500,7 @@ impl ModuleBroker {
                     "scope": mf.scope.as_str(),
                     "source": "builtin",
                     "has_prev": false,
+                    "prev_version": Value::Null,
                     "state": if enabled { "running" } else { "disabled" },
                     "enabled": enabled,
                     "verified": true,
@@ -547,6 +551,7 @@ impl ModuleBroker {
             "scope": entry.manifest.scope.as_str(),
             "source": "installed",
             "has_prev": has_prev_version(&self.state_dir, &entry.manifest.id),
+            "prev_version": read_prev_version(&self.state_dir, &entry.manifest.id),
             "state": state,
             "enabled": enabled,
             "verified": entry.verified,
@@ -1220,6 +1225,18 @@ impl ModuleBroker {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let requested_version_opt = opt_val("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(ref req_ver) = requested_version_opt {
+                    if !is_safe_version(req_ver) {
+                        return Err(BrokerRpcError::bad_request(format!(
+                            "invalid requested module version '{req_ver}'"
+                        )));
+                    }
+                }
                 let all_sources = read_catalog_sources(&self.state_dir);
                 let candidate_sources: Vec<CatalogSource> = if let Some(sid) = source_id_opt {
                     let Some(found) = all_sources.iter().find(|s| s.id == sid) else {
@@ -1310,15 +1327,18 @@ impl ModuleBroker {
                             }
                         };
 
-                        if !is_zorad_compatible(zorad_ver, entry.min_zorad_version.as_deref()) {
+                        let (target_ver, target_min_zorad, target_artifacts) =
+                            resolve_catalog_version(&entry, requested_version_opt.as_deref())?;
+
+                        if !is_zorad_compatible(zorad_ver, target_min_zorad) {
                             return Err(ModuleError::einval(format!(
-                                "module '{id_owned}' requires zorad >= {}",
-                                entry.min_zorad_version.as_deref().unwrap_or("unknown")
+                                "module '{id_owned}@{target_ver}' requires zorad >= {}",
+                                target_min_zorad.unwrap_or("unknown")
                             )));
                         }
-                        let art = entry.artifacts.get(arch).ok_or_else(|| {
+                        let art = target_artifacts.get(arch).ok_or_else(|| {
                             ModuleError::einval(format!(
-                                "module '{id_owned}' has no artifact for arch '{arch}'"
+                                "module '{id_owned}@{target_ver}' has no artifact for arch '{arch}'"
                             ))
                         })?;
                         let required = art
@@ -1662,6 +1682,49 @@ fn load_disabled_modules(state_dir: &Path) -> BTreeSet<String> {
     set
 }
 
+type ResolvedCatalogVersion<'a> = (
+    &'a str,
+    Option<&'a str>,
+    &'a BTreeMap<String, CatalogArchArtifact>,
+);
+
+/// Resolve the target `(version, min_zorad_version, artifacts)` for a remote install/upgrade.
+/// Returns `ENOENT` (HTTP 404) if a requested historical version is absent from `entry.versions`.
+fn resolve_catalog_version<'a>(
+    entry: &'a CatalogModule,
+    requested_version: Option<&str>,
+) -> Result<ResolvedCatalogVersion<'a>, ModuleError> {
+    let Some(req) = requested_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((
+            entry.version.as_str(),
+            entry.min_zorad_version.as_deref(),
+            &entry.artifacts,
+        ));
+    };
+    let req_norm = req.strip_prefix('v').unwrap_or(req);
+    let top_norm = entry.version.strip_prefix('v').unwrap_or(&entry.version);
+    if entry.version == req || top_norm == req_norm {
+        return Ok((
+            entry.version.as_str(),
+            entry.min_zorad_version.as_deref(),
+            &entry.artifacts,
+        ));
+    }
+    if let Some(found) = entry.versions.iter().find(|v| {
+        v.version == req || v.version.strip_prefix('v').unwrap_or(&v.version) == req_norm
+    }) {
+        return Ok((
+            found.version.as_str(),
+            found.min_zorad_version.as_deref(),
+            &found.artifacts,
+        ));
+    }
+    Err(ModuleError::enoent(format!(
+        "version '{req}' of module '{}' not found in catalog",
+        entry.id
+    )))
+}
+
 fn build_merged_catalog_response(
     catalog_url: &str,
     all_sources: &[CatalogSource],
@@ -1710,6 +1773,35 @@ fn build_merged_catalog_response(
                         == Some(std::cmp::Ordering::Less);
                     let compatible =
                         is_zorad_compatible(zorad_ver, m.min_zorad_version.as_deref());
+                    let versions_json: Vec<Value> = if !m.versions.is_empty() {
+                        m.versions
+                            .iter()
+                            .map(|v| {
+                                let v_art = v.artifacts.get(arch);
+                                let v_compat =
+                                    is_zorad_compatible(zorad_ver, v.min_zorad_version.as_deref());
+                                json!({
+                                    "version": v.version,
+                                    "changelog": v.changelog,
+                                    "min_zorad_version": v.min_zorad_version,
+                                    "compatible": v_compat,
+                                    "arch_supported": v_art.is_some(),
+                                    "size_bytes": v_art.map(|a| a.size_bytes),
+                                    "archive_sha256": v_art.map(|a| a.archive_sha256.clone()),
+                                })
+                            })
+                            .collect()
+                    } else {
+                        vec![json!({
+                            "version": m.version,
+                            "changelog": m.changelog,
+                            "min_zorad_version": m.min_zorad_version,
+                            "compatible": compatible,
+                            "arch_supported": art.is_some(),
+                            "size_bytes": art.map(|a| a.size_bytes),
+                            "archive_sha256": art.map(|a| a.archive_sha256.clone()),
+                        })]
+                    };
                     modules_json.push(json!({
                         "id": m.id,
                         "name": m.name,
@@ -1733,6 +1825,7 @@ fn build_merged_catalog_response(
                         "verified": verified,
                         "size_bytes": art.map(|a| a.size_bytes),
                         "archive_sha256": art.map(|a| a.archive_sha256.clone()),
+                        "versions": versions_json,
                     }));
                 }
             }
@@ -1831,11 +1924,13 @@ mod tests {
         assert_eq!(m0["name"], json!("AutoDirect"));
         assert_eq!(m0["enabled"], json!(true));
         assert_eq!(m0["verified"], json!(true));
+        assert_eq!(m0["prev_version"], Value::Null);
         assert_eq!(m0["limits"]["max_rss_mb"], json!(32));
         assert_eq!(m0["limits"]["timeout_ms"], json!(2000));
         assert_eq!(st["name"], json!("AutoDirect"));
         assert_eq!(st["enabled"], json!(true));
         assert_eq!(st["verified"], json!(true));
+        assert_eq!(st["prev_version"], Value::Null);
         assert_eq!(st["limits"]["max_rss_mb"], json!(32));
 
         // Disable via fallback keys (`action` + `module`), verify persistence & 403 refusal.
@@ -2123,7 +2218,7 @@ mod tests {
 
     #[test]
     fn test_multi_source_catalog_merge_prefers_official_and_handles_failures() {
-        use zora_module::{CatalogArchArtifact, CatalogModule, ModuleScope};
+        use zora_module::ModuleScope;
 
         let make_mod = |id: &str, name: &str, ver: &str| {
             let mut artifacts = BTreeMap::new();
@@ -2148,6 +2243,7 @@ mod tests {
                 homepage: None,
                 changelog: None,
                 artifacts,
+                versions: Vec::new(),
             }
         };
 
@@ -2218,12 +2314,19 @@ mod tests {
         let mods = resp["modules"].as_array().unwrap();
         assert_eq!(mods.len(), 3);
 
-        // Official wins on duplicate ID `zora.shared`.
+        // Official wins on duplicate ID `zora.shared` and falls back to 1-element versions[].
         let shared = mods.iter().find(|m| m["id"] == "zora.shared").unwrap();
         assert_eq!(shared["version"], json!("2.0.0"));
         assert_eq!(shared["name"], json!("Official Shared"));
         assert_eq!(shared["source_id"], json!("official"));
         assert_eq!(shared["source_official"], json!(true));
+        let shared_vers = shared["versions"].as_array().unwrap();
+        assert_eq!(shared_vers.len(), 1);
+        assert_eq!(shared_vers[0]["version"], json!("2.0.0"));
+        assert_eq!(shared_vers[0]["compatible"], json!(true));
+        assert_eq!(shared_vers[0]["arch_supported"], json!(true));
+        assert_eq!(shared_vers[0]["size_bytes"], json!(1024));
+        assert_eq!(shared_vers[0]["archive_sha256"], json!("a".repeat(64)));
 
         // Unique custom module is kept and tagged with its custom source metadata.
         let custom = mods.iter().find(|m| m["id"] == "zora.only_custom").unwrap();
@@ -2257,5 +2360,162 @@ mod tests {
         assert_eq!(all_fail["count"], json!(0));
         assert_eq!(all_fail["error"], json!("offline"));
         assert_eq!(all_fail["source_results"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_catalog_versions_merged_response_resolution_and_l2_prev_version() {
+        use zora_module::catalog::CatalogVersion;
+        use zora_module::ModuleScope;
+
+        let make_art = |arch: &str, ver: &str, sha: char, size: u64| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                arch.to_string(),
+                CatalogArchArtifact {
+                    url: format!("https://dl.example/zora-ap-ssh-{ver}-{arch}.tar.gz"),
+                    archive_sha256: sha.to_string().repeat(64),
+                    package_sha256: "f".repeat(64),
+                    size_bytes: size,
+                    signature: None,
+                },
+            );
+            map
+        };
+
+        let cat_mod = CatalogModule {
+            id: "zora.ap.ssh".to_string(),
+            name: "AP SSH".to_string(),
+            description: "AP telemetry".to_string(),
+            version: "0.2.0".to_string(),
+            kind: ModuleKind::L2,
+            scope: ModuleScope::Remote,
+            min_zorad_version: Some("4.4.0".to_string()),
+            homepage: None,
+            changelog: Some("v0.2.0 release".to_string()),
+            artifacts: make_art("x86_64", "0.2.0", '2', 2048),
+            versions: vec![
+                CatalogVersion {
+                    version: "0.2.0".to_string(),
+                    min_zorad_version: Some("4.4.0".to_string()),
+                    changelog: Some("v0.2.0 release".to_string()),
+                    artifacts: make_art("x86_64", "0.2.0", '2', 2048),
+                },
+                CatalogVersion {
+                    version: "0.1.1".to_string(),
+                    min_zorad_version: Some("4.4.0".to_string()),
+                    changelog: Some("v0.1.1 fix".to_string()),
+                    artifacts: make_art("x86_64", "0.1.1", '1', 1536),
+                },
+                CatalogVersion {
+                    version: "0.3.0-next".to_string(),
+                    min_zorad_version: Some("5.0.0".to_string()),
+                    changelog: Some("future".to_string()),
+                    artifacts: make_art("aarch64", "0.3.0-next", '3', 3072),
+                },
+            ],
+        };
+
+        // Verify resolve_catalog_version (default, top-level, historical, v-prefix, 404 missing).
+        let (v_def, _, a_def) = resolve_catalog_version(&cat_mod, None).unwrap();
+        assert_eq!(v_def, "0.2.0");
+        assert_eq!(a_def["x86_64"].size_bytes, 2048);
+
+        let (v_hist, min_hist, a_hist) = resolve_catalog_version(&cat_mod, Some("0.1.1")).unwrap();
+        assert_eq!(v_hist, "0.1.1");
+        assert_eq!(min_hist, Some("4.4.0"));
+        assert_eq!(a_hist["x86_64"].size_bytes, 1536);
+
+        let (v_pref, _, _) = resolve_catalog_version(&cat_mod, Some("v0.1.1")).unwrap();
+        assert_eq!(v_pref, "0.1.1");
+
+        let miss_err = resolve_catalog_version(&cat_mod, Some("9.9.9")).unwrap_err();
+        assert_eq!(miss_err.code, ErrorCode::Enoent);
+        assert_eq!(BrokerRpcError::from_module_err(&miss_err).status, 404);
+
+        // Verify build_merged_catalog_response exposes versions[] with per-version compat & arch flags.
+        let off_src = crate::module_download::official_catalog_source();
+        let resp = build_merged_catalog_response(
+            OFFICIAL_MODULES_CATALOG_URL,
+            std::slice::from_ref(&off_src),
+            vec![FetchedSourceCatalog {
+                source: off_src.clone(),
+                result: Ok((
+                    CatalogIndex {
+                        schema_version: 1,
+                        generated_at: 1_798_625_000,
+                        modules: vec![cat_mod],
+                        signature: None,
+                    },
+                    true,
+                )),
+            }],
+            &BTreeMap::from([("zora.ap.ssh".to_string(), "0.1.1".to_string())]),
+            "x86_64",
+            "4.4.0",
+        );
+
+        let m = &resp["modules"][0];
+        let vers = m["versions"].as_array().unwrap();
+        assert_eq!(vers.len(), 3);
+        assert_eq!(vers[0]["version"], json!("0.2.0"));
+        assert_eq!(vers[0]["compatible"], json!(true));
+        assert_eq!(vers[0]["arch_supported"], json!(true));
+        assert_eq!(vers[0]["size_bytes"], json!(2048));
+        assert_eq!(vers[0]["archive_sha256"], json!("2".repeat(64)));
+
+        assert_eq!(vers[1]["version"], json!("0.1.1"));
+        assert_eq!(vers[1]["changelog"], json!("v0.1.1 fix"));
+        assert_eq!(vers[1]["min_zorad_version"], json!("4.4.0"));
+        assert_eq!(vers[1]["compatible"], json!(true));
+        assert_eq!(vers[1]["arch_supported"], json!(true));
+        assert_eq!(vers[1]["size_bytes"], json!(1536));
+
+        assert_eq!(vers[2]["version"], json!("0.3.0-next"));
+        assert_eq!(vers[2]["compatible"], json!(false));
+        assert_eq!(vers[2]["arch_supported"], json!(false));
+        assert_eq!(vers[2]["size_bytes"], Value::Null);
+        assert_eq!(vers[2]["archive_sha256"], Value::Null);
+
+        // Verify list() and status() emit prev_version for installed L2 modules with .prev/.
+        let dir = std::env::temp_dir().join(format!(
+            "zora-broker-prev-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("modules.d")).unwrap();
+        fs::write(dir.join("modules.d/.allow_unsigned"), b"").unwrap();
+        fs::write(
+            dir.join("modules.d/zora.ap.ssh.json"),
+            r#"{"id":"zora.ap.ssh","version":"0.2.0","kind":"l2","read_actions":["status"],"write_actions":[],"allowed_paths":["data"],"ui_entry":null,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","signature":null,"limits":{"mem_mb":16,"rpc_timeout_ms":2000,"job_timeout_ms":5000}}"#,
+        )
+        .unwrap();
+        let prev_dir = dir.join("modules/.prev/zora.ap.ssh");
+        fs::create_dir_all(&prev_dir).unwrap();
+        fs::write(
+            prev_dir.join("manifest.json"),
+            r#"{"id":"zora.ap.ssh","version":"0.1.1"}"#,
+        )
+        .unwrap();
+
+        let broker = ModuleBroker::new(dir.clone(), dir.clone(), false);
+        let list = broker.list();
+        let l2_item = list["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "zora.ap.ssh")
+            .unwrap();
+        assert_eq!(l2_item["has_prev"], json!(true));
+        assert_eq!(l2_item["prev_version"], json!("0.1.1"));
+
+        let st = broker.status("zora.ap.ssh").await.unwrap();
+        assert_eq!(st["has_prev"], json!(true));
+        assert_eq!(st["prev_version"], json!("0.1.1"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
