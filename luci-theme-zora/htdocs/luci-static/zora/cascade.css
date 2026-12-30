@@ -2476,7 +2476,19 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 html[data-zora-mode="dark"] .zora-proto-tag.is-tcp, html[data-darkmode="true"] .zora-proto-tag.is-tcp { background: rgba(255, 255, 255, 0.06); color: var(--ink-muted); }
 .zora-proto-tag.is-udp { font-weight: 600; color: var(--ink-primary); background: rgba(15, 23, 42, 0.12); }
 html[data-zora-mode="dark"] .zora-proto-tag.is-udp, html[data-darkmode="true"] .zora-proto-tag.is-udp { background: rgba(255, 255, 255, 0.15); color: var(--ink-primary); }
+.zora-proto-tag.is-quic { font-weight: 600; color: var(--ink-primary); background: rgba(15, 23, 42, 0.16); }
+html[data-zora-mode="dark"] .zora-proto-tag.is-quic, html[data-darkmode="true"] .zora-proto-tag.is-quic { background: rgba(255, 255, 255, 0.20); color: var(--ink-primary); }
+.zora-proto-tag.is-other { font-weight: 500; color: var(--ink-secondary); background: rgba(15, 23, 42, 0.08); }
+html[data-zora-mode="dark"] .zora-proto-tag.is-other, html[data-darkmode="true"] .zora-proto-tag.is-other { background: rgba(255, 255, 255, 0.10); color: var(--ink-secondary); }
 .zora-lf-meta > .zora-proto-tag { overflow: visible; text-overflow: clip; flex-shrink: 0; }
+.zora-lf-proto-sel, #maincontent select.zora-lf-proto-sel { appearance: none; -webkit-appearance: none; height: 26px; min-height: 26px; width: auto; max-width: 96px; padding: 0 22px 0 9px !important; border-radius: 999px; font-family: inherit; font-size: var(--fs-xs); font-weight: var(--fw-medium); line-height: 1; color: var(--ink-secondary); background-color: var(--surface-recessed); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='%236A7487' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 7px center; background-size: 11px 11px; border: 1px solid var(--hairline); box-shadow: none; white-space: nowrap; flex-shrink: 0; cursor: pointer; outline: none; transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out); }
+html[data-zora-mode="dark"] .zora-lf-proto-sel, html[data-darkmode="true"] .zora-lf-proto-sel, html[data-zora-mode="dark"] #maincontent select.zora-lf-proto-sel, html[data-darkmode="true"] #maincontent select.zora-lf-proto-sel { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='%239CA3AF' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E"); }
+.zora-lf-proto-sel:focus-visible, #maincontent select.zora-lf-proto-sel:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.zora-cselect-wrap:has(> .zora-lf-proto-sel) { flex-shrink: 0; }
+.zora-cselect-wrap:has(> .zora-lf-proto-sel) > .zora-cselect-trigger { height: 26px; min-height: 26px; max-width: 102px; padding: 0 7px 0 9px; gap: 4px; border-radius: 999px; font-size: var(--fs-xs); font-weight: var(--fw-medium); color: var(--ink-secondary); background: var(--surface-recessed); border-color: var(--hairline); box-shadow: none; }
+@media (hover: hover) and (pointer: fine) {
+	.zora-lf-proto-sel:hover, #maincontent select.zora-lf-proto-sel:hover, .zora-cselect-wrap:has(> .zora-lf-proto-sel) > .zora-cselect-trigger:hover:not(:disabled) { color: var(--ink-primary); background-color: var(--surface-recessed-hover); border-color: var(--hairline-strong); box-shadow: none; }
+}
 .zora-lf-acts { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
 .zora-lf-acts .btn-ghost { background: transparent; border-color: transparent; box-shadow: none; }
 @media (hover: hover) and (pointer: fine) {
@@ -3591,6 +3603,14 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-df-pause-btn { display: inline-flex; align-items: center; gap: 4px; height: 22px; min-height: 22px; padding: 0 8px; border: 1px solid var(--btn-ghost-border); border-radius: var(--radius-pill); background: var(--btn-ghost-bg); color: var(--ink-secondary); font-family: inherit; font-size: var(--fs-micro); font-weight: var(--fw-medium); cursor: pointer; white-space: nowrap; flex-shrink: 0; transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out); }
 .zora-df-pause-btn svg { flex-shrink: 0; }
 .zora-df-pause-btn.is-paused { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 34%, transparent); color: var(--warn); }
+.zora-df-proto-sel, #maincontent select.zora-df-proto-sel { appearance: none; -webkit-appearance: none; height: 22px; min-height: 22px; width: auto; max-width: 88px; font-family: inherit; font-size: 11px; font-weight: var(--fw-medium); line-height: 1; padding: 0 20px 0 8px !important; border-radius: 999px; background-color: var(--surface-recessed); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%236A7487' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 6px center; background-size: 10px 10px; border: 1px solid var(--hairline); color: var(--ink-secondary); box-shadow: none; white-space: nowrap; flex-shrink: 0; cursor: pointer; outline: none; transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out); }
+html[data-zora-mode="dark"] .zora-df-proto-sel, html[data-darkmode="true"] .zora-df-proto-sel, html[data-zora-mode="dark"] #maincontent select.zora-df-proto-sel, html[data-darkmode="true"] #maincontent select.zora-df-proto-sel { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%239CA3AF' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E"); }
+.zora-df-proto-sel:focus-visible, #maincontent select.zora-df-proto-sel:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.zora-cselect-wrap:has(> .zora-df-proto-sel) { flex-shrink: 0; }
+.zora-cselect-wrap:has(> .zora-df-proto-sel) > .zora-cselect-trigger { height: 22px; min-height: 22px; max-width: 92px; padding: 0 6px 0 8px; gap: 3px; border-radius: 999px; font-size: 11px; font-weight: var(--fw-medium); color: var(--ink-secondary); background: var(--surface-recessed); border-color: var(--hairline); box-shadow: none; }
+@media (hover: hover) and (pointer: fine) {
+	.zora-df-proto-sel:hover, #maincontent select.zora-df-proto-sel:hover, .zora-cselect-wrap:has(> .zora-df-proto-sel) > .zora-cselect-trigger:hover:not(:disabled) { color: var(--ink-primary); background-color: var(--surface-recessed-hover); border-color: var(--hairline-strong); box-shadow: none; }
+}
 .zora-df-body { border-top: none; padding: 0 0 12px; min-width: 0; }
 .zora-df-list { display: flex; flex-direction: column; height: 320px; min-height: 320px; max-height: 320px; padding: 4px 6px; border-radius: 14px; background: var(--surface-well); border: 1px solid var(--hairline); box-shadow: var(--well-shadow); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
 .zora-df-list::-webkit-scrollbar { display: none; width: 0; height: 0; }
@@ -4281,6 +4301,9 @@ html[data-zora-mode="dark"][data-zora-wallpaper="bing"] .zora-login-aurora, html
 
 .zora-log-type { display: inline-flex; align-items: center; justify-content: center; padding: 1px 6px; border-radius: 6px; background: var(--surface-recessed); color: var(--ink-secondary); font-size: var(--fs-xs); font-weight: var(--fw-semibold); line-height: 1.45; }
 .zora-log-proto { display: inline-flex; align-items: center; justify-content: center; padding: 0 5px; border-radius: 5px; background: var(--surface-recessed); color: var(--ink-secondary); font-size: 10px; font-weight: var(--fw-semibold); line-height: 1.5; flex-shrink: 0; }
+.zora-log-proto.zora-proto-tag { height: 16px; padding: 1px 5.5px 0; font-size: 9.5px; line-height: 1; vertical-align: middle; }
+.zora-log-proto:has(> .zora-proto-tag) { padding: 0; background: transparent; border-radius: 0; line-height: 1; vertical-align: middle; }
+.zora-log-proto > .zora-proto-tag { vertical-align: middle; }
 
 .zora-log-pill { display: inline-flex; align-items: center; max-width: 210px; padding: 2px 8px; border-radius: 999px; font-size: var(--fs-xs); font-weight: var(--fw-semibold); line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: var(--surface-recessed); color: var(--ink-secondary); }
 .zora-log-pill.is-danger, .zora-log-pill.is-err { background: var(--danger-soft); color: var(--danger); }
@@ -4636,11 +4659,12 @@ html[data-zora-mode="dark"] .zora-check-item.is-opt, html[data-darkmode="true"] 
 html[data-zora-surface="liquid"] {
 	background-color: #ECEFF5;
 	--glass-blur-1: blur(18px) saturate(155%);
-	--glass-blur-2: blur(24px) saturate(180%);
+	--glass-blur-2: blur(14px) saturate(210%) brightness(1.04);
 	--glass-blur-3: blur(28px) saturate(170%);
 	/* Static cards run 0 live backdrop-filter in solid mode; floating/sticky rails & overlays keep live --glass-blur-*. */
 	--card-backdrop: none;
 	--rail-backdrop: var(--glass-blur-2);
+	--lg-o: 0;
 	--canvas-bg: #ECEFF5;
 	--ink-primary: #14161A;
 	--ink-secondary: #4D525B;
@@ -4654,11 +4678,11 @@ html[data-zora-surface="liquid"] {
 	--card-inset-glow: none;
 	--card-shadow: 0 14px 30px -14px rgba(0, 0, 0, 0.16), 0 1px 3px rgba(0, 0, 0, 0.05);
 	--rail-bg: rgba(255, 255, 255, 0.88);
-	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.50) 0%, rgba(248, 250, 253, 0.38) 100%);
+	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.44) 0%, rgba(255, 255, 255, 0.16) 46%, rgba(248, 250, 253, 0.28) 100%);
 	--rail-border: rgba(255, 255, 255, 0.76);
-	--topbar-shadow: 0 12px 28px -12px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.05);
-	--rail-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.68), inset 0 1px 1px rgba(255, 255, 255, 0.95), inset 0 -1px 1px rgba(255, 255, 255, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.08), 0 12px 28px -12px rgba(0, 0, 0, 0.14);
-	--dock-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.68), inset 0 1px 1px rgba(255, 255, 255, 0.95), inset 0 -1px 1px rgba(255, 255, 255, 0.58), 0 0 0 1px rgba(0, 0, 0, 0.09), 0 16px 36px -12px rgba(0, 0, 0, 0.20);
+	--topbar-shadow: 0 14px 32px -12px rgba(0, 0, 0, 0.15), 0 1px 3px rgba(0, 0, 0, 0.05);
+	--rail-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.58), inset 0 1px 1.5px rgba(255, 255, 255, 0.96), inset 1px 1px 0 rgba(255, 255, 255, 0.72), inset 0 -1px 1px rgba(255, 255, 255, 0.62), inset 0 12px 16px -10px rgba(255, 255, 255, 0.42), 0 0 0 0.75px rgba(0, 0, 0, 0.08), 0 14px 32px -12px rgba(0, 0, 0, 0.15);
+	--dock-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.60), inset 0 1px 1.5px rgba(255, 255, 255, 0.98), inset 1px 1px 0 rgba(255, 255, 255, 0.76), inset 0 -1px 1px rgba(255, 255, 255, 0.66), inset 0 12px 16px -10px rgba(255, 255, 255, 0.45), 0 0 0 0.75px rgba(0, 0, 0, 0.09), 0 18px 40px -12px rgba(0, 0, 0, 0.22);
 	--overlay-bg: rgba(250, 251, 252, 0.80);
 	--overlay-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.88) 0%, rgba(248, 250, 252, 0.78) 100%);
 	--overlay-border: rgba(255, 255, 255, 0.76);
@@ -4672,9 +4696,9 @@ html[data-zora-surface="liquid"] {
 	--well-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.07), 0 1px 0 rgba(255, 255, 255, 0.80);
 	--hairline: rgba(0, 0, 0, 0.08);
 	--hairline-strong: rgba(0, 0, 0, 0.14);
-	--pill-raised-bg: rgba(255, 255, 255, 0.88);
-	--pill-raised-border: rgba(255, 255, 255, 0.94);
-	--pill-raised-shadow: inset 0 1px 0 #ffffff, inset 0 -1px 0 #ffffff, 0 0 0 1px rgba(0, 0, 0, 0.09), 0 1px 3px rgba(0, 0, 0, 0.11);
+	--pill-raised-bg: rgba(255, 255, 255, 0.68);
+	--pill-raised-border: rgba(255, 255, 255, 0.90);
+	--pill-raised-shadow: inset 0 1px 1px #ffffff, inset 0 -1px 1px rgba(255, 255, 255, 0.72), inset 0 8px 10px -7px rgba(255, 255, 255, 0.55), 0 0 0 0.75px rgba(0, 0, 0, 0.08), 0 2px 6px -1px rgba(0, 0, 0, 0.12);
 	--pill-flat-bg: rgba(255, 255, 255, 0.50);
 	--pill-flat-border: rgba(0, 0, 0, 0.08);
 	--pill-flat-hover: rgba(255, 255, 255, 0.78);
@@ -4693,7 +4717,7 @@ html[data-zora-mode="dark"][data-zora-surface="liquid"],
 html[data-darkmode="true"][data-zora-surface="liquid"] {
 	background-color: #0C0E11;
 	--glass-blur-1: blur(18px) saturate(155%);
-	--glass-blur-2: blur(24px) saturate(180%);
+	--glass-blur-2: blur(14px) saturate(200%) brightness(1.08);
 	--glass-blur-3: blur(28px) saturate(170%);
 	--card-backdrop: none;
 	--rail-backdrop: var(--glass-blur-2);
@@ -4711,11 +4735,11 @@ html[data-darkmode="true"][data-zora-surface="liquid"] {
 	--card-inset-glow: none;
 	--card-shadow: 0 18px 36px -16px rgba(0, 0, 0, 0.66), 0 1px 3px rgba(0, 0, 0, 0.36);
 	--rail-bg: rgba(22, 24, 28, 0.86);
-	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0) 52%), linear-gradient(180deg, rgba(24, 26, 30, 0.42) 0%, rgba(18, 20, 24, 0.34) 100%);
+	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.03) 38%, rgba(255, 255, 255, 0) 64%), linear-gradient(180deg, rgba(30, 34, 42, 0.30) 0%, rgba(16, 19, 24, 0.24) 100%);
 	--rail-border: rgba(255, 255, 255, 0.13);
-	--topbar-shadow: 0 16px 34px -12px rgba(0, 0, 0, 0.62), 0 1px 3px rgba(0, 0, 0, 0.34);
-	--rail-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.11), inset 0 1px 1px rgba(255, 255, 255, 0.22), inset 0 -1px 1px rgba(255, 255, 255, 0.12), inset 0 10px 12px -9px rgba(255, 255, 255, 0.10), 0 0 0 1px rgba(0, 0, 0, 0.48), 0 16px 34px -12px rgba(0, 0, 0, 0.62);
-	--dock-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), inset 0 1px 1px rgba(255, 255, 255, 0.24), inset 0 -1px 1px rgba(255, 255, 255, 0.13), inset 0 10px 12px -9px rgba(255, 255, 255, 0.11), 0 0 0 1px rgba(0, 0, 0, 0.52), 0 22px 44px -12px rgba(0, 0, 0, 0.72);
+	--topbar-shadow: 0 18px 38px -12px rgba(0, 0, 0, 0.66), 0 1px 3px rgba(0, 0, 0, 0.36);
+	--rail-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), inset 0 1px 1.5px rgba(255, 255, 255, 0.34), inset 1px 1px 0 rgba(255, 255, 255, 0.18), inset 0 -1px 1px rgba(255, 255, 255, 0.16), inset 0 12px 16px -10px rgba(255, 255, 255, 0.14), 0 0 0 0.75px rgba(0, 0, 0, 0.56), 0 18px 38px -12px rgba(0, 0, 0, 0.66);
+	--dock-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.13), inset 0 1px 1.5px rgba(255, 255, 255, 0.36), inset 1px 1px 0 rgba(255, 255, 255, 0.20), inset 0 -1px 1px rgba(255, 255, 255, 0.18), inset 0 12px 16px -10px rgba(255, 255, 255, 0.15), 0 0 0 0.75px rgba(0, 0, 0, 0.60), 0 24px 48px -12px rgba(0, 0, 0, 0.76);
 	--overlay-bg: rgba(22, 24, 28, 0.78);
 	--overlay-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0) 36%), linear-gradient(180deg, rgba(26, 28, 32, 0.84) 0%, rgba(18, 20, 24, 0.80) 100%);
 	--overlay-border: rgba(255, 255, 255, 0.13);
@@ -4729,9 +4753,9 @@ html[data-darkmode="true"][data-zora-surface="liquid"] {
 	--well-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.50), 0 1px 0 rgba(255, 255, 255, 0.07);
 	--hairline: rgba(255, 255, 255, 0.09);
 	--hairline-strong: rgba(255, 255, 255, 0.16);
-	--pill-raised-bg: rgba(255, 255, 255, 0.115);
-	--pill-raised-border: rgba(255, 255, 255, 0.24);
-	--pill-raised-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), inset 0 -1px 0 rgba(255, 255, 255, 0.23), inset 0 6px 5px -5px rgba(255, 255, 255, 0.11), inset 0 -6px 5px -5px rgba(255, 255, 255, 0.10), 0.5px 0 0 rgba(0, 0, 0, 0.45), -0.5px 0 0 rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.26);
+	--pill-raised-bg: rgba(255, 255, 255, 0.14);
+	--pill-raised-border: rgba(255, 255, 255, 0.26);
+	--pill-raised-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.34), inset 0 -1px 1px rgba(255, 255, 255, 0.18), inset 0 7px 8px -6px rgba(255, 255, 255, 0.16), 0 0 0 0.75px rgba(0, 0, 0, 0.48), 0 2px 8px -1px rgba(0, 0, 0, 0.34);
 	--pill-flat-bg: rgba(255, 255, 255, 0.055);
 	--pill-flat-border: rgba(255, 255, 255, 0.11);
 	--pill-flat-hover: rgba(255, 255, 255, 0.12);
@@ -4752,7 +4776,7 @@ html[data-zora-surface="liquid"][data-zora-wallpaper="custom"] {
 	--card-backdrop: var(--glass-blur-1);
 	--rail-backdrop: var(--glass-blur-2);
 	--card-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0) 44%), linear-gradient(180deg, rgba(255, 255, 255, 0.78) 0%, rgba(248, 250, 252, 0.66) 100%);
-	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.36) 0%, rgba(255, 255, 255, 0) 48%), linear-gradient(180deg, rgba(255, 255, 255, 0.48) 0%, rgba(248, 250, 252, 0.36) 100%);
+	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.12) 48%, rgba(248, 250, 252, 0.26) 100%);
 }
 html[data-zora-mode="dark"][data-zora-surface="liquid"][data-zora-wallpaper="bing"],
 html[data-darkmode="true"][data-zora-surface="liquid"][data-zora-wallpaper="bing"],
@@ -4761,7 +4785,7 @@ html[data-darkmode="true"][data-zora-surface="liquid"][data-zora-wallpaper="cust
 	--card-backdrop: var(--glass-blur-1);
 	--rail-backdrop: var(--glass-blur-2);
 	--card-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0) 42%), linear-gradient(180deg, rgba(22, 24, 28, 0.76) 0%, rgba(15, 17, 20, 0.68) 100%);
-	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.055) 0%, rgba(255, 255, 255, 0) 48%), linear-gradient(180deg, rgba(24, 26, 30, 0.42) 0%, rgba(17, 19, 22, 0.32) 100%);
+	--rail-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.02) 42%, rgba(255, 255, 255, 0) 68%), linear-gradient(180deg, rgba(26, 30, 38, 0.32) 0%, rgba(14, 17, 22, 0.24) 100%);
 }
 
 /* Achromatic Studio Canvas for Liquid Glass: html holds base canvas color (zero navigation flash), body stays transparent with scroll attachment (so fixed z-index:-1 body::before stays visible for both studio radial falloff and photo wallpapers), and GPU-composited body::before renders the overhead radial glow with zero scroll repaints */
@@ -4826,8 +4850,7 @@ html[data-darkmode="true"][data-zora-surface="liquid"][data-zora-wallpaper="soli
 
 /* Single top-layer optical refraction & internal caustic on top (::before / .zora-topbar::after at z-index: 2) */
 html[data-zora-surface="liquid"] .bento-card::before,
-html[data-zora-surface="liquid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section)::before,
-html[data-zora-surface="liquid"] .zora-topbar::after {
+html[data-zora-surface="liquid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section)::before {
 	border: 0;
 	box-shadow:
 		inset 0 0 0 1px rgba(255, 255, 255, 0.68),
@@ -4838,9 +4861,7 @@ html[data-zora-surface="liquid"] .zora-topbar::after {
 html[data-zora-mode="dark"][data-zora-surface="liquid"] .bento-card::before,
 html[data-darkmode="true"][data-zora-surface="liquid"] .bento-card::before,
 html[data-zora-mode="dark"][data-zora-surface="liquid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section)::before,
-html[data-darkmode="true"][data-zora-surface="liquid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section)::before,
-html[data-zora-mode="dark"][data-zora-surface="liquid"] .zora-topbar::after,
-html[data-darkmode="true"][data-zora-surface="liquid"] .zora-topbar::after {
+html[data-darkmode="true"][data-zora-surface="liquid"] .cbi-section:not(:has(.oc)):not(.cbi-section .cbi-section):not(#modal_overlay .cbi-section)::before {
 	border: 0;
 	box-shadow:
 		inset 0 0 0 1px rgba(255, 255, 255, 0.11),
@@ -4848,6 +4869,28 @@ html[data-darkmode="true"][data-zora-surface="liquid"] .zora-topbar::after {
 		inset 0 -1px 1px rgba(255, 255, 255, 0.12),
 		inset 0 10px 12px -9px rgba(255, 255, 255, 0.10),
 		0 0 0 1px rgba(0, 0, 0, 0.48);
+}
+/* Dual-edge Fresnel specular rim for floating Liquid Glass topbar matching --rail-shadow & --dock-shadow */
+html[data-zora-surface="liquid"] .zora-topbar::after {
+	border: 0;
+	box-shadow:
+		inset 0 0 0 1px rgba(255, 255, 255, 0.58),
+		inset 0 1px 1.5px rgba(255, 255, 255, 0.96),
+		inset 1px 1px 0 rgba(255, 255, 255, 0.72),
+		inset 0 -1px 1px rgba(255, 255, 255, 0.62),
+		inset 0 12px 16px -10px rgba(255, 255, 255, 0.42),
+		0 0 0 0.75px rgba(0, 0, 0, 0.08);
+}
+html[data-zora-mode="dark"][data-zora-surface="liquid"] .zora-topbar::after,
+html[data-darkmode="true"][data-zora-surface="liquid"] .zora-topbar::after {
+	border: 0;
+	box-shadow:
+		inset 0 0 0 1px rgba(255, 255, 255, 0.12),
+		inset 0 1px 1.5px rgba(255, 255, 255, 0.34),
+		inset 1px 1px 0 rgba(255, 255, 255, 0.18),
+		inset 0 -1px 1px rgba(255, 255, 255, 0.16),
+		inset 0 12px 16px -10px rgba(255, 255, 255, 0.14),
+		0 0 0 0.75px rgba(0, 0, 0, 0.56);
 }
 
 /* Keep inert z-index: -1 backdrop layers GPU-promoted from frame 0 (prevents first-scroll sticky promotion flash) & use single smooth --dock-shadow rim */
@@ -4861,6 +4904,43 @@ html[data-zora-surface="liquid"] .zora-bottom-dock::after {
 	backdrop-filter: var(--glass-blur-2);
 	-webkit-backdrop-filter: var(--glass-blur-2);
 	transform: translateZ(0);
+}
+/* Interactive desktop pointer-tracking specular sheen on floating Liquid Glass rails (disabled on touch, reduced-motion, and reduced-transparency) */
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+	html[data-zora-surface="liquid"] .zora-topbar::before,
+	html[data-zora-surface="liquid"] .zora-bottom-dock::after,
+	html[data-zora-surface="liquid"] .bento-edit-toolbar {
+		background-image:
+			radial-gradient(220px circle at var(--lg-x, 50%) var(--lg-y, 0%), rgba(255, 255, 255, calc(var(--lg-o, 0) * 0.42)) 0%, rgba(255, 255, 255, 0) 70%),
+			var(--rail-fill);
+	}
+	html[data-zora-mode="dark"][data-zora-surface="liquid"] .zora-topbar::before,
+	html[data-darkmode="true"][data-zora-surface="liquid"] .zora-topbar::before,
+	html[data-zora-mode="dark"][data-zora-surface="liquid"] .zora-bottom-dock::after,
+	html[data-darkmode="true"][data-zora-surface="liquid"] .zora-bottom-dock::after,
+	html[data-zora-mode="dark"][data-zora-surface="liquid"] .bento-edit-toolbar,
+	html[data-darkmode="true"][data-zora-surface="liquid"] .bento-edit-toolbar {
+		background-image:
+			radial-gradient(220px circle at var(--lg-x, 50%) var(--lg-y, 0%), rgba(255, 255, 255, calc(var(--lg-o, 0) * 0.16)) 0%, rgba(255, 255, 255, 0) 70%),
+			var(--rail-fill);
+	}
+}
+/* Water-drop specular active capsules in Liquid Glass rails */
+html[data-zora-surface="liquid"] .tactile-pill.is-active,
+html[data-zora-surface="liquid"] .rail-btn.is-active {
+	background-color: var(--pill-raised-bg);
+	background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.52) 0%, rgba(255, 255, 255, 0.06) 54%, rgba(255, 255, 255, 0.18) 100%);
+	border-color: var(--pill-raised-border);
+	box-shadow: var(--pill-raised-shadow);
+}
+html[data-zora-mode="dark"][data-zora-surface="liquid"] .tactile-pill.is-active,
+html[data-darkmode="true"][data-zora-surface="liquid"] .tactile-pill.is-active,
+html[data-zora-mode="dark"][data-zora-surface="liquid"] .rail-btn.is-active,
+html[data-darkmode="true"][data-zora-surface="liquid"] .rail-btn.is-active {
+	background-color: var(--pill-raised-bg);
+	background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.02) 52%, rgba(255, 255, 255, 0.07) 100%);
+	border-color: var(--pill-raised-border);
+	box-shadow: var(--pill-raised-shadow);
 }
 
 /* Coherent neutral inner glass controls (drawer cards/wells, segmented tracks, ghost buttons, pills) */
