@@ -28,7 +28,9 @@ pub const NFCT_MSG_GET: u16 = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET a
 pub const NLM_F_REQUEST: u16 = 0x01;
 pub const NLM_F_MULTI: u16 = 0x02;
 pub const NLM_F_ACK: u16 = 0x04;
+pub const NLM_F_DUMP_INTR: u16 = 0x10;
 pub const NLM_F_REPLACE: u16 = 0x100;
+pub const NLM_F_EXCL: u16 = 0x200;
 pub const NLM_F_CREATE: u16 = 0x400;
 pub const NLM_F_DUMP: u16 = 0x300; // NLM_F_ROOT | NLM_F_MATCH
 
@@ -38,17 +40,20 @@ pub const NLMSG_DONE: u16 = 3;
 pub const NLA_F_NESTED: u16 = 0x8000;
 pub const NLA_TYPE_MASK: u16 = 0x3fff;
 
-// ctnetlink top-level attribute types.
+// ctnetlink top-level attribute types (Linux UAPI nfnetlink_conntrack.h).
 pub const CTA_TUPLE_ORIG: u16 = 1;
 pub const CTA_TUPLE_REPLY: u16 = 2;
 pub const CTA_STATUS: u16 = 3;
-pub const CTA_TIMEOUT: u16 = 4;
-pub const CTA_MARK: u16 = 5;
-pub const CTA_COUNTERS_ORIG: u16 = 6;
-pub const CTA_COUNTERS_REPLY: u16 = 7;
-pub const CTA_USE: u16 = 8;
-pub const CTA_ID: u16 = 9;
-pub const CTA_PROTOINFO: u16 = 11;
+pub const CTA_PROTOINFO: u16 = 4;
+pub const CTA_HELP: u16 = 5;
+pub const CTA_NAT_SRC: u16 = 6;
+pub const CTA_TIMEOUT: u16 = 7;
+pub const CTA_MARK: u16 = 8;
+pub const CTA_COUNTERS_ORIG: u16 = 9;
+pub const CTA_COUNTERS_REPLY: u16 = 10;
+pub const CTA_USE: u16 = 11;
+pub const CTA_ID: u16 = 12;
+pub const CTA_ZONE: u16 = 18;
 
 // tuple attrs.
 pub const CTA_TUPLE_IP: u16 = 1;
@@ -77,6 +82,7 @@ pub const CTA_COUNTERS_PACKETS: u16 = 1;
 pub const CTA_COUNTERS_BYTES: u16 = 2;
 pub const CTA_COUNTERS32_PACKETS: u16 = 3;
 pub const CTA_COUNTERS32_BYTES: u16 = 4;
+pub const CTA_COUNTERS_PAD: u16 = 5;
 
 // protocol info attrs.
 pub const CTA_PROTOINFO_TCP: u16 = 1;
@@ -158,8 +164,8 @@ pub struct CtEntry {
     pub family: u8,
     pub tuple_orig: CtTuple,
     pub tuple_reply: Option<CtTuple>,
-    pub counters_orig: CtCounters,
-    pub counters_reply: CtCounters,
+    pub counters_orig: Option<CtCounters>,
+    pub counters_reply: Option<CtCounters>,
     pub mark: u32,
     pub status: u32,
     pub timeout: u32,
@@ -332,7 +338,12 @@ fn parse_message_body(header: NetlinkHeader, body: &[u8]) -> Result<CtMessage> {
     let attrs_buf = &body[4..];
     let kind = match low {
         IPCTNL_MSG_CT_NEW => {
-            if header.flags & NLM_F_REPLACE != 0 {
+            // Linux ctnetlink uses CT_NEW for both new and update notifications.
+            // NLM_F_REPLACE, or absence of CREATE/EXCL/MULTI, denotes an update;
+            // dump responses carry NLM_F_MULTI and are classified as New.
+            if header.flags & NLM_F_REPLACE != 0
+                || header.flags & (NLM_F_CREATE | NLM_F_EXCL | NLM_F_MULTI) == 0
+            {
                 CtMessageKind::Update
             } else {
                 CtMessageKind::New
@@ -394,25 +405,30 @@ fn attrs_of(buf: &[u8], depth: u8) -> Result<Vec<Attr<'_>>> {
 }
 
 fn find_attr<'a>(attrs: &[Attr<'a>], typ: u16) -> Option<&'a [u8]> {
-    attrs.iter().find(|a| a.typ == typ).map(|a| a.payload)
+    // Linux nla_parse keeps the last matching attribute; mirror that semantics.
+    attrs
+        .iter()
+        .rev()
+        .find(|a| a.typ == typ)
+        .map(|a| a.payload)
 }
 
 fn parse_u8_attr(payload: &[u8], name: &'static str) -> Result<u8> {
-    payload
-        .first()
-        .copied()
-        .ok_or(Error::InvalidAttribute(name))
+    if payload.len() != 1 {
+        return Err(Error::InvalidAttribute(name));
+    }
+    Ok(payload[0])
 }
 
 fn parse_be16_attr(payload: &[u8], name: &'static str) -> Result<u16> {
-    if payload.len() < 2 {
+    if payload.len() != 2 {
         return Err(Error::InvalidAttribute(name));
     }
     Ok(u16::from_be_bytes([payload[0], payload[1]]))
 }
 
 fn parse_be32_attr(payload: &[u8], name: &'static str) -> Result<u32> {
-    if payload.len() < 4 {
+    if payload.len() != 4 {
         return Err(Error::InvalidAttribute(name));
     }
     Ok(u32::from_be_bytes([
@@ -421,7 +437,7 @@ fn parse_be32_attr(payload: &[u8], name: &'static str) -> Result<u32> {
 }
 
 fn parse_be64_attr(payload: &[u8], name: &'static str) -> Result<u64> {
-    if payload.len() < 8 {
+    if payload.len() != 8 {
         return Err(Error::InvalidAttribute(name));
     }
     Ok(u64::from_be_bytes([
@@ -583,14 +599,13 @@ fn parse_counters(payload: &[u8]) -> Result<CtCounters> {
 
 fn parse_tcp_state(payload: &[u8]) -> Result<Option<u8>> {
     let attrs = attrs_of(payload, 2)?;
+    // CTA_PROTOINFO_TCP (1) and CTA_PROTOINFO_TCP_STATE (1) share the numeric
+    // value 1 in different nesting levels; only the nested TCP attr is valid.
     if let Some(tcp) = find_attr(&attrs, CTA_PROTOINFO_TCP) {
         let inner = attrs_of(tcp, 3)?;
         if let Some(state) = find_attr(&inner, CTA_PROTOINFO_TCP_STATE) {
             return Ok(Some(parse_u8_attr(state, "CTA_PROTOINFO_TCP_STATE")?));
         }
-    }
-    if let Some(state) = find_attr(&attrs, CTA_PROTOINFO_TCP_STATE) {
-        return Ok(Some(parse_u8_attr(state, "CTA_PROTOINFO_TCP_STATE")?));
     }
     Ok(None)
 }
@@ -599,18 +614,32 @@ fn parse_ct_entry(attrs_buf: &[u8], genmsg: NfGenMsg) -> Result<CtEntry> {
     let attrs = attrs_of(attrs_buf, 0)?;
     let orig_payload = find_attr(&attrs, CTA_TUPLE_ORIG)
         .ok_or(Error::InvalidAttribute("entry missing CTA_TUPLE_ORIG"))?;
-    let tuple_orig = parse_tuple(orig_payload)?;
+    let mut tuple_orig = parse_tuple(orig_payload)?;
+    if genmsg.family != 0 && genmsg.family != tuple_orig.l3proto {
+        return Err(Error::InvalidFamily(genmsg.family));
+    }
     let tuple_reply = find_attr(&attrs, CTA_TUPLE_REPLY)
         .map(parse_tuple)
         .transpose()?;
+    if let Some(reply) = tuple_reply {
+        if reply.l3proto != tuple_orig.l3proto {
+            return Err(Error::InvalidMessage(
+                "orig/reply tuple address families differ",
+            ));
+        }
+    }
+    let top_zone = find_attr(&attrs, CTA_ZONE)
+        .map(|p| parse_be16_attr(p, "CTA_ZONE"))
+        .transpose()?;
+    if let Some(z) = top_zone {
+        tuple_orig.zone = z;
+    }
     let counters_orig = find_attr(&attrs, CTA_COUNTERS_ORIG)
         .map(parse_counters)
-        .transpose()?
-        .unwrap_or_default();
+        .transpose()?;
     let counters_reply = find_attr(&attrs, CTA_COUNTERS_REPLY)
         .map(parse_counters)
-        .transpose()?
-        .unwrap_or_default();
+        .transpose()?;
     let mark = find_attr(&attrs, CTA_MARK)
         .map(|p| parse_be32_attr(p, "CTA_MARK"))
         .transpose()?

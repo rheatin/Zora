@@ -3,6 +3,22 @@
 //! The tracker keys entries by `(ct_id, tuple_orig)`, keeps reusable buffers,
 //! uses `std::time::Instant` for staleness/rates (immune to NTP wall-clock
 //! jumps), and handles counter resets/CT ID reuse and full-dump pruning.
+//!
+//! ## Caller ordering & CTA_ID caveats
+//! - Prefer applying one complete, non-interrupted initial dump before processing
+//!   events, so event-only startup cannot transiently count pre-existing flows as
+//!   new transfers. Never feed a `DumpResult` with `enobufs`, `dump_intr`, or
+//!   `done == false` into `apply_dump`; retry the dump first.
+//! - Process observations in kernel/monotonic order. NEW/UPDATE events on an
+//!   existing key are idempotent deltas; DESTROY removes the tracked key after
+//!   accounting any final counter delta. A partial event with
+//!   `counters_orig`/`counters_reply == None` preserves the previous counters
+//!   (zero delta, no false counter reset).
+//! - `CTA_ID == 0` (or kernel-assigned IDs that are reused after conntrack table
+//!   churn) is tolerated because keys include `(ct_id, tuple_orig)`: same ID on a
+//!   different tuple is a distinct flow. Callers should not assume CTA_ID alone
+//!   is globally unique over time; DESTROY + NEW on the same key is treated as a
+//!   new baseline after removal.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -73,11 +89,15 @@ pub struct TrackerBatch<'a> {
 
 impl TrackerBatch<'_> {
     pub fn delta_bytes_sum(&self) -> u64 {
-        self.deltas.iter().map(|d| d.delta_bytes).sum()
+        self.deltas
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.delta_bytes))
     }
 
     pub fn delta_packets_sum(&self) -> u64 {
-        self.deltas.iter().map(|d| d.delta_packets).sum()
+        self.deltas
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.delta_packets))
     }
 }
 
@@ -225,10 +245,14 @@ impl Tracker {
             }
             CtEventKind::Destroy => {
                 if let Some(prev) = self.entries.remove(&key) {
-                    let (op, ob, o_reset) =
-                        counter_diff(prev.counters_orig, entry.counters_orig);
-                    let (rp, rb, r_reset) =
-                        counter_diff(prev.counters_reply, entry.counters_reply);
+                    let (op, ob, o_reset) = match entry.counters_orig {
+                        Some(cur) => counter_diff(prev.counters_orig, cur),
+                        None => (0, 0, false),
+                    };
+                    let (rp, rb, r_reset) = match entry.counters_reply {
+                        Some(cur) => counter_diff(prev.counters_reply, cur),
+                        None => (0, 0, false),
+                    };
                     let delta_packets = op.saturating_add(rp);
                     let delta_bytes = ob.saturating_add(rb);
                     let reset = o_reset || r_reset;
@@ -263,13 +287,25 @@ impl Tracker {
         dump_generation: Option<u64>,
     ) {
         if let Some(prev) = self.entries.get_mut(&key) {
-            let (op, ob, o_reset) = counter_diff(prev.counters_orig, entry.counters_orig);
-            let (rp, rb, r_reset) = counter_diff(prev.counters_reply, entry.counters_reply);
+            let (op, ob, o_reset) = match entry.counters_orig {
+                Some(cur) => {
+                    let d = counter_diff(prev.counters_orig, cur);
+                    prev.counters_orig = cur;
+                    d
+                }
+                None => (0, 0, false),
+            };
+            let (rp, rb, r_reset) = match entry.counters_reply {
+                Some(cur) => {
+                    let d = counter_diff(prev.counters_reply, cur);
+                    prev.counters_reply = cur;
+                    d
+                }
+                None => (0, 0, false),
+            };
             let delta_packets = op.saturating_add(rp);
             let delta_bytes = ob.saturating_add(rb);
             let reset = o_reset || r_reset;
-            prev.counters_orig = entry.counters_orig;
-            prev.counters_reply = entry.counters_reply;
             prev.tuple_reply = entry.tuple_reply;
             prev.mark = entry.mark;
             prev.status = entry.status;
@@ -294,8 +330,8 @@ impl Tracker {
                 });
             }
         } else {
-            let orig = entry.counters_orig;
-            let reply = entry.counters_reply;
+            let orig = entry.counters_orig.unwrap_or_default();
+            let reply = entry.counters_reply.unwrap_or_default();
             self.entries.insert(
                 key,
                 TrackedEntry {
@@ -373,23 +409,91 @@ pub struct FlowOffloadInfo {
 /// Detect software/hardware flow offload from an nftables ruleset fragment or
 /// an explicit flag (`"1"`, `"true"`, `"flow_offload"`, `"hw_offload"`, ...).
 pub fn detect_flow_offload(nft_ruleset_or_flag: &str) -> FlowOffloadInfo {
-    let lower = nft_ruleset_or_flag.to_ascii_lowercase();
+    let cleaned = strip_hash_comments(nft_ruleset_or_flag);
+    let lower = cleaned.to_ascii_lowercase();
     let trimmed = lower.trim();
-    let flag_true = matches!(trimmed, "1" | "true" | "on" | "yes" | "enabled");
-    let software_offload = flag_true
-        || lower.contains("flow add")
-        || lower.contains("flow_offload")
-        || lower.contains("flow offload")
-        || lower.contains("flowtable");
-    let hardware_offload = lower.contains("hw offload")
-        || lower.contains("hardware offload")
-        || lower.contains("hw_offload")
-        || lower.contains("flags offload");
+    let unquoted = trimmed.trim_matches(|c| c == '\'' || c == '"').trim();
+
+    // Explicit UCI/flag disable values always win (comments are already stripped).
+    let explicit_zero = matches!(unquoted, "0" | "false" | "off" | "no" | "disabled")
+        || lower.contains("flow_offload=0")
+        || lower.contains("flow_offload = 0")
+        || lower.contains("flow_offload='0'")
+        || lower.contains("flow_offload=\"0\"")
+        || lower.contains("flow_offload '0'")
+        || lower.contains("flow_offloading=0")
+        || lower.contains("flow_offloading '0'")
+        || lower.contains("flow_offloading 'off'");
+    if explicit_zero {
+        return FlowOffloadInfo::default();
+    }
+    let explicit_one = matches!(unquoted, "1" | "true" | "on" | "yes" | "enabled")
+        || lower.contains("flow_offload=1")
+        || lower.contains("flow_offload = 1")
+        || lower.contains("flow_offload='1'")
+        || lower.contains("flow_offload=\"1\"")
+        || lower.contains("flow_offload '1'")
+        || lower.contains("flow_offloading=1")
+        || lower.contains("flow_offloading '1'");
+
+    // Software flow offload requires an actual nft rule (`flow add @...` or
+    // `flow offload @...`) or an explicit enabled UCI flag. A bare `flowtable`
+    // declaration alone is not active software offload.
+    let software_offload = explicit_one
+        || lower.contains("flow add @")
+        || lower.contains("flow offload @");
+    // Hardware offload requires `flags offload` inside a `flowtable { ... }` block.
+    let hardware_offload = flowtable_has_hw_offload(&lower);
     FlowOffloadInfo {
         software_offload,
         hardware_offload,
         offload_active: software_offload || hardware_offload,
     }
+}
+
+fn strip_hash_comments(input: &str) -> String {
+    input
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn flowtable_has_hw_offload(lower: &str) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("flowtable") {
+        let start = search_from + rel;
+        let after = start + "flowtable".len();
+        let Some(open_rel) = lower[after..].find('{') else {
+            break;
+        };
+        let open = after + open_rel;
+        let bytes = lower.as_bytes();
+        let mut depth = 0usize;
+        let mut end = None;
+        for (idx, &b) in bytes.iter().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = end else {
+            return false;
+        };
+        let block = &lower[open..=close];
+        if block.contains("flags offload") {
+            return true;
+        }
+        search_from = close + 1;
+    }
+    false
 }
 
 /// Accounting guidance for callers when flow offload or honk TPROXY is active:

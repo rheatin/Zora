@@ -1,14 +1,41 @@
 use std::time::{Duration, Instant};
 
-use zora_ctnetlink::proto::{
-    CTA_COUNTERS_BYTES, CTA_COUNTERS_ORIG, CTA_COUNTERS_PACKETS, CTA_COUNTERS_REPLY,
-    CTA_COUNTERS32_BYTES, CTA_COUNTERS32_PACKETS, CTA_ID, CTA_IP_V4_DST, CTA_IP_V4_SRC,
-    CTA_IP_V6_DST, CTA_IP_V6_SRC, CTA_MARK, CTA_PROTO_DST_PORT, CTA_PROTO_ICMPV6_CODE,
-    CTA_PROTO_ICMPV6_ID, CTA_PROTO_ICMPV6_TYPE, CTA_PROTO_ICMP_CODE, CTA_PROTO_ICMP_ID,
-    CTA_PROTO_ICMP_TYPE, CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_PROTOINFO, CTA_PROTOINFO_TCP,
-    CTA_PROTOINFO_TCP_STATE, CTA_STATUS, CTA_TIMEOUT, CTA_TUPLE_IP, CTA_TUPLE_ORIG, CTA_TUPLE_PROTO,
-    CTA_TUPLE_REPLY, CTA_TUPLE_ZONE,
-};
+// Hardcoded Linux UAPI include/uapi/linux/netfilter/nfnetlink_conntrack.h
+// numeric IDs. Fixtures use these local constants (never proto::CTA_*); a
+// dedicated test asserts the crate constants match these exact values.
+const CTA_TUPLE_ORIG: u16 = 1;
+const CTA_TUPLE_REPLY: u16 = 2;
+const CTA_STATUS: u16 = 3;
+const CTA_PROTOINFO: u16 = 4;
+const CTA_TIMEOUT: u16 = 7;
+const CTA_MARK: u16 = 8;
+const CTA_COUNTERS_ORIG: u16 = 9;
+const CTA_COUNTERS_REPLY: u16 = 10;
+const CTA_ID: u16 = 12;
+const CTA_ZONE: u16 = 18;
+const CTA_TUPLE_IP: u16 = 1;
+const CTA_TUPLE_PROTO: u16 = 2;
+const CTA_TUPLE_ZONE: u16 = 3;
+const CTA_IP_V4_SRC: u16 = 1;
+const CTA_IP_V4_DST: u16 = 2;
+const CTA_IP_V6_SRC: u16 = 3;
+const CTA_IP_V6_DST: u16 = 4;
+const CTA_PROTO_NUM: u16 = 1;
+const CTA_PROTO_SRC_PORT: u16 = 2;
+const CTA_PROTO_DST_PORT: u16 = 3;
+const CTA_PROTO_ICMP_ID: u16 = 4;
+const CTA_PROTO_ICMP_TYPE: u16 = 5;
+const CTA_PROTO_ICMP_CODE: u16 = 6;
+const CTA_PROTO_ICMPV6_ID: u16 = 7;
+const CTA_PROTO_ICMPV6_TYPE: u16 = 8;
+const CTA_PROTO_ICMPV6_CODE: u16 = 9;
+const CTA_COUNTERS_PACKETS: u16 = 1;
+const CTA_COUNTERS_BYTES: u16 = 2;
+const CTA_COUNTERS32_PACKETS: u16 = 3;
+const CTA_COUNTERS32_BYTES: u16 = 4;
+const CTA_PROTOINFO_TCP: u16 = 1;
+const CTA_PROTOINFO_TCP_STATE: u16 = 1;
+const NEW_FLAGS: u16 = 0x600; // NLM_F_CREATE | NLM_F_EXCL
 use zora_ctnetlink::{
     detect_flow_offload, parse_netlink_messages, CtCounters, CtEntry, CtEventKind, CtMessageKind,
     CtTuple, Error, FlowKey, IpAddr, Tracker, AF_INET, AF_INET6, FLOW_OFFLOAD_ACCOUNTING_NOTE,
@@ -182,8 +209,8 @@ fn sample_entry(
             zone: 0,
         },
         tuple_reply: None,
-        counters_orig: CtCounters::new(packets, bytes),
-        counters_reply: CtCounters::default(),
+        counters_orig: Some(CtCounters::new(packets, bytes)),
+        counters_reply: Some(CtCounters::default()),
         mark,
         status: 0,
         timeout: 120,
@@ -208,7 +235,7 @@ fn parse_ipv4_tcp_with_nested_attrs_and_tcp_state() {
         7000,
         Some(3),
     );
-    let raw = nlmsg(NFCT_MSG_NEW, 0, &payload);
+    let raw = nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &payload);
     let msgs = parse_netlink_messages(&raw).unwrap();
     assert_eq!(msgs.len(), 1);
     let msg = &msgs[0];
@@ -223,8 +250,8 @@ fn parse_ipv4_tcp_with_nested_attrs_and_tcp_state() {
     assert_eq!(entry.tuple_orig.src_port, 51234);
     assert_eq!(entry.tuple_orig.dst_port, 443);
     assert!(entry.tuple_reply.is_some());
-    assert_eq!(entry.counters_orig, CtCounters::new(7, 7000));
-    assert_eq!(entry.counters_reply, CtCounters::new(1, 64));
+    assert_eq!(entry.counters_orig, Some(CtCounters::new(7, 7000)));
+    assert_eq!(entry.counters_reply, Some(CtCounters::new(1, 64)));
     assert_eq!(entry.mark, 0x55);
     assert_eq!(entry.status, 0x12345678);
     assert_eq!(entry.timeout, 600);
@@ -247,12 +274,12 @@ fn parse_ipv4_udp_and_icmp_and_counter32_fallback() {
         200,
         None,
     );
-    let entry = parsed_entry(&nlmsg(NFCT_MSG_NEW, 0, &payload));
+    let entry = parsed_entry(&nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &payload));
     assert_eq!(entry.tuple_orig.l4proto, 17);
     assert_eq!(entry.tuple_orig.src_port, 5353);
     assert_eq!(entry.tuple_orig.dst_port, 53);
     assert!(entry.tuple_reply.is_none());
-    assert_eq!(entry.counters_orig, CtCounters::new(2, 200));
+    assert_eq!(entry.counters_orig, Some(CtCounters::new(2, 200)));
 
     // ICMP with id/type/code.
     let icmp_orig = vec![
@@ -285,7 +312,7 @@ fn parse_ipv4_udp_and_icmp_and_counter32_fallback() {
         84,
         None,
     );
-    let icmp = parsed_entry(&nlmsg(NFCT_MSG_NEW, 0, &icmp_payload));
+    let icmp = parsed_entry(&nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &icmp_payload));
     assert_eq!(icmp.tuple_orig.l4proto, 1);
     assert_eq!(icmp.tuple_orig.icmp_id, Some(0x1234));
     assert_eq!(icmp.tuple_orig.icmp_type, Some(8));
@@ -303,10 +330,10 @@ fn parse_ipv4_udp_and_icmp_and_counter32_fallback() {
             ],
         ));
         payload.extend_from_slice(&nla(CTA_ID, &12u32.to_be_bytes()));
-        nlmsg(NFCT_MSG_NEW, 0, &payload)
+        nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &payload)
     };
     let e32 = parsed_entry(&payload32);
-    assert_eq!(e32.counters_orig, CtCounters::new(3, 333));
+    assert_eq!(e32.counters_orig, Some(CtCounters::new(3, 333)));
 }
 
 #[test]
@@ -380,7 +407,7 @@ fn parse_ipv6_tcp_and_icmpv6_ports() {
         120,
         None,
     );
-    let icmp6 = parsed_entry(&nlmsg(NFCT_MSG_NEW, 0, &icmp6_payload));
+    let icmp6 = parsed_entry(&nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &icmp6_payload));
     assert_eq!(icmp6.tuple_orig.l4proto, 58);
     assert_eq!(icmp6.tuple_orig.icmp_id, Some(0x00ab));
     assert_eq!(icmp6.tuple_orig.icmp_type, Some(128));
@@ -404,12 +431,12 @@ fn parser_skips_unknown_odd_padded_attrs_and_tuple_zone() {
     payload.extend_from_slice(&nla(2001, &[]));
     payload.extend_from_slice(&nla(CTA_MARK, &0x99u32.to_be_bytes()));
     payload.extend_from_slice(&nla(CTA_ID, &3u32.to_be_bytes()));
-    let raw = nlmsg(NFCT_MSG_NEW, 0, &payload);
+    let raw = nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &payload);
     let entry = parsed_entry(&raw);
     assert_eq!(entry.mark, 0x99);
     assert_eq!(entry.id, 3);
     assert_eq!(entry.tuple_orig.zone, 7);
-    assert_eq!(entry.counters_orig, CtCounters::new(5, 500));
+    assert_eq!(entry.counters_orig, Some(CtCounters::new(5, 500)));
 }
 
 #[test]
@@ -433,7 +460,7 @@ fn parser_rejects_malformed_truncated_len_zero_and_len_three_without_panics() {
     valid_payload.extend_from_slice(&nested(CTA_TUPLE_ORIG, &orig));
     valid_payload.extend_from_slice(&counters_attr(CTA_COUNTERS_ORIG, 1, 10));
     valid_payload.extend_from_slice(&nla(CTA_ID, &1u32.to_be_bytes()));
-    let valid_raw = nlmsg(NFCT_MSG_NEW, 0, &valid_payload);
+    let valid_raw = nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &valid_payload);
 
     for cut in 1..valid_raw.len() {
         assert!(
@@ -446,13 +473,13 @@ fn parser_rejects_malformed_truncated_len_zero_and_len_three_without_panics() {
     let mut bad_attr_payload = nfgenmsg(AF_INET);
     bad_attr_payload.extend_from_slice(&[3, 0, 1, 0]); // nla_len=3
     bad_attr_payload.resize(12, 0);
-    let bad_attr_raw = nlmsg(NFCT_MSG_NEW, 0, &bad_attr_payload);
+    let bad_attr_raw = nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &bad_attr_payload);
     assert!(parse_netlink_messages(&bad_attr_raw).is_err());
 
     // nla_len pointing beyond the message boundary.
     let mut over_payload = nfgenmsg(AF_INET);
     over_payload.extend_from_slice(&[40, 0, 1, 0]); // nla_len=40 but only 4 present
-    let over_raw = nlmsg(NFCT_MSG_NEW, 0, &over_payload);
+    let over_raw = nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &over_payload);
     assert!(parse_netlink_messages(&over_raw).is_err());
 
     // Attr with odd length missing required padding bytes.
@@ -509,7 +536,7 @@ fn multi_tick_dump_update_and_destroy_conserve_bytes_exactly() {
 
     // Next tick: A update +80, B unchanged -> only A delta emitted.
     let t1 = t0 + Duration::from_secs(2);
-    a.counters_orig = CtCounters::new(4, 180);
+    a.counters_orig = Some(CtCounters::new(4, 180));
     let batch = tracker.apply_dump(&[a.clone(), b.clone()], t1);
     assert_eq!(batch.deltas.len(), 1);
     assert_eq!(batch.deltas[0].event, CtEventKind::Update);
@@ -562,14 +589,14 @@ fn counter_reset_and_ct_id_reuse_are_handled_without_mixing() {
     assert_eq!(batch.delta_bytes_sum(), 1000);
 
     // Counter decrease = reset; delta is taken from zero (not silently dropped).
-    a.counters_orig = CtCounters::new(2, 120);
+    a.counters_orig = Some(CtCounters::new(2, 120));
     let batch = tracker.apply_dump(&[a.clone()], t0 + Duration::from_secs(1));
     assert_eq!(batch.deltas.len(), 1);
     assert!(batch.deltas[0].counter_reset);
     assert_eq!(batch.deltas[0].delta_bytes, 120);
     assert_eq!(batch.deltas[0].delta_packets, 2);
 
-    a.counters_orig = CtCounters::new(3, 150);
+    a.counters_orig = Some(CtCounters::new(3, 150));
     let batch = tracker.apply_dump(&[a.clone()], t0 + Duration::from_secs(2));
     assert!(!batch.deltas[0].counter_reset);
     assert_eq!(batch.deltas[0].delta_bytes, 30);
@@ -607,11 +634,28 @@ fn monotonic_instant_staleness_and_flow_offload_helpers() {
     let hw = detect_flow_offload(
         "flowtable ft { hook ingress priority 0; devices = { eth0 }; flags offload; }",
     );
-    assert!(hw.software_offload && hw.hardware_offload && hw.offload_active);
+    assert!(!hw.software_offload && hw.hardware_offload && hw.offload_active);
+    let both = detect_flow_offload(
+        "flowtable ft { hook ingress priority 0; devices = { eth0 }; flags offload; }\nchain forward { flow add @ft; }",
+    );
+    assert!(both.software_offload && both.hardware_offload && both.offload_active);
     let flag = detect_flow_offload("1");
     assert!(flag.offload_active && flag.software_offload);
     let off = detect_flow_offload("0");
     assert!(!off.offload_active && !off.software_offload && !off.hardware_offload);
+    for negative in [
+        "0",
+        "'0'",
+        "flow_offload='0'",
+        "option flow_offloading '0'",
+        "flowtable ft { hook ingress priority 0; devices = { eth0 }; }",
+        "# flow add @ft\n# flowtable ft { flags offload; }",
+        "chain forward { # flow add @ft\n type filter hook forward priority 0; }",
+    ] {
+        let info = detect_flow_offload(negative);
+        assert!(!info.offload_active, "must be inactive: {negative}");
+        assert!(!info.software_offload && !info.hardware_offload, "must be false: {negative}");
+    }
     assert!(FLOW_OFFLOAD_ACCOUNTING_NOTE.contains("honk"));
     assert!(FLOW_OFFLOAD_ACCOUNTING_NOTE.contains("double-counting"));
 }
@@ -627,7 +671,7 @@ fn optional_filter_separates_flows_and_prunes_out_of_scope_entries() {
 
     let t1 = t0 + Duration::from_secs(1);
     let mut direct2 = direct.clone();
-    direct2.counters_orig = CtCounters::new(2, 160);
+    direct2.counters_orig = Some(CtCounters::new(2, 160));
     let batch = tracker.apply_dump_with_filter(
         &[direct2.clone(), marked.clone()],
         t1,
@@ -656,7 +700,7 @@ fn tracker_reuses_hashmap_and_vec_buffers_across_ticks() {
             .enumerate()
             .map(|(i, e)| {
                 let mut x = e.clone();
-                x.counters_orig = CtCounters::new(1 + tick, 100 + tick * (i as u64 + 1));
+                x.counters_orig = Some(CtCounters::new(1 + tick, 100 + tick * (i as u64 + 1)));
                 x
             })
             .collect();
@@ -686,6 +730,12 @@ fn parser_constant_sanity_and_event_flag_classification() {
     let payload = entry_payload(AF_INET, &orig, None, 1, 0, 0, 1, 1, 1, None);
     let update = parse_netlink_messages(&nlmsg(NFCT_MSG_NEW, NLM_F_REPLACE, &payload)).unwrap();
     assert_eq!(update[0].kind, CtMessageKind::Update);
+    let no_flags = parse_netlink_messages(&nlmsg(NFCT_MSG_NEW, 0, &payload)).unwrap();
+    assert_eq!(no_flags[0].kind, CtMessageKind::Update);
+    let created = parse_netlink_messages(&nlmsg(NFCT_MSG_NEW, 0x400, &payload)).unwrap();
+    assert_eq!(created[0].kind, CtMessageKind::New);
+    let multi = parse_netlink_messages(&nlmsg(NFCT_MSG_NEW, NLM_F_MULTI, &payload)).unwrap();
+    assert_eq!(multi[0].kind, CtMessageKind::New);
     let destroy = parse_netlink_messages(&nlmsg(NFCT_MSG_DESTROY, NLM_F_REQUEST, &payload)).unwrap();
     assert_eq!(destroy[0].kind, CtMessageKind::Destroy);
     let dump_req = nlmsg(
@@ -695,6 +745,204 @@ fn parser_constant_sanity_and_event_flag_classification() {
     );
     let parsed_req = parse_netlink_messages(&dump_req).unwrap();
     assert!(matches!(parsed_req[0].kind, CtMessageKind::Other(_)));
+}
+
+#[test]
+fn uapi_cta_constants_match_linux_6_12_numeric_ids() {
+    use zora_ctnetlink::proto as p;
+    assert_eq!(p::CTA_TUPLE_ORIG, 1);
+    assert_eq!(p::CTA_TUPLE_REPLY, 2);
+    assert_eq!(p::CTA_STATUS, 3);
+    assert_eq!(p::CTA_PROTOINFO, 4);
+    assert_eq!(p::CTA_HELP, 5);
+    assert_eq!(p::CTA_NAT_SRC, 6);
+    assert_eq!(p::CTA_TIMEOUT, 7);
+    assert_eq!(p::CTA_MARK, 8);
+    assert_eq!(p::CTA_COUNTERS_ORIG, 9);
+    assert_eq!(p::CTA_COUNTERS_REPLY, 10);
+    assert_eq!(p::CTA_USE, 11);
+    assert_eq!(p::CTA_ID, 12);
+    assert_eq!(p::CTA_ZONE, 18);
+    assert_eq!(p::CTA_TUPLE_IP, 1);
+    assert_eq!(p::CTA_TUPLE_PROTO, 2);
+    assert_eq!(p::CTA_TUPLE_ZONE, 3);
+    assert_eq!(p::CTA_IP_V4_SRC, 1);
+    assert_eq!(p::CTA_IP_V4_DST, 2);
+    assert_eq!(p::CTA_IP_V6_SRC, 3);
+    assert_eq!(p::CTA_IP_V6_DST, 4);
+    assert_eq!(p::CTA_PROTO_NUM, 1);
+    assert_eq!(p::CTA_PROTO_SRC_PORT, 2);
+    assert_eq!(p::CTA_PROTO_DST_PORT, 3);
+    assert_eq!(p::CTA_PROTO_ICMP_ID, 4);
+    assert_eq!(p::CTA_PROTO_ICMP_TYPE, 5);
+    assert_eq!(p::CTA_PROTO_ICMP_CODE, 6);
+    assert_eq!(p::CTA_PROTO_ICMPV6_ID, 7);
+    assert_eq!(p::CTA_PROTO_ICMPV6_TYPE, 8);
+    assert_eq!(p::CTA_PROTO_ICMPV6_CODE, 9);
+    assert_eq!(p::CTA_COUNTERS_PACKETS, 1);
+    assert_eq!(p::CTA_COUNTERS_BYTES, 2);
+    assert_eq!(p::CTA_COUNTERS32_PACKETS, 3);
+    assert_eq!(p::CTA_COUNTERS32_BYTES, 4);
+    assert_eq!(p::CTA_COUNTERS_PAD, 5);
+    assert_eq!(p::CTA_PROTOINFO_TCP, 1);
+    assert_eq!(p::CTA_PROTOINFO_TCP_STATE, 1);
+}
+
+#[test]
+fn raw_linux_6_12_wire_fixture_with_counters_pad_and_top_zone() {
+    assert_eq!(CTA_ZONE, 18);
+    // Captured Linux 6.12 ctnetlink layout (x86_64 little-endian headers,
+    // network-byte-order payloads) with CTA_COUNTERS_PAD and top-level CTA_ZONE,
+    // and no CTA_TUPLE_ZONE (zone must fall back from CTA_ZONE).
+    const RAW: &[u8] = &[
+        0x04, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x44, 0x33, 0x22, 0x11,
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x34, 0x00, 0x01, 0x80,
+        0x14, 0x00, 0x01, 0x80, 0x08, 0x00, 0x01, 0x00, 0xc0, 0xa8, 0x01, 0x0a,
+        0x08, 0x00, 0x02, 0x00, 0x5d, 0xb8, 0xd8, 0x22, 0x1c, 0x00, 0x02, 0x80,
+        0x05, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00, 0x00, 0x06, 0x00, 0x02, 0x00,
+        0xc8, 0x22, 0x00, 0x00, 0x06, 0x00, 0x03, 0x00, 0x01, 0xbb, 0x00, 0x00,
+        0x34, 0x00, 0x02, 0x80, 0x14, 0x00, 0x01, 0x80, 0x08, 0x00, 0x01, 0x00,
+        0x5d, 0xb8, 0xd8, 0x22, 0x08, 0x00, 0x02, 0x00, 0xc0, 0xa8, 0x01, 0x0a,
+        0x1c, 0x00, 0x02, 0x80, 0x05, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00, 0x00,
+        0x06, 0x00, 0x02, 0x00, 0x01, 0xbb, 0x00, 0x00, 0x06, 0x00, 0x03, 0x00,
+        0xc8, 0x22, 0x00, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x8e,
+        0x10, 0x00, 0x04, 0x80, 0x0c, 0x00, 0x01, 0x80, 0x05, 0x00, 0x01, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0x08, 0x00, 0x07, 0x00, 0x00, 0x00, 0x02, 0x58,
+        0x08, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x45, 0x24, 0x00, 0x09, 0x80,
+        0x0c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07,
+        0x0c, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1b, 0x58,
+        0x08, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x00, 0x0a, 0x80,
+        0x0c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+        0x0c, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x88,
+        0x08, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x0b, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x08, 0x00, 0x0c, 0x00, 0x01, 0x02, 0x03, 0x04,
+        0x06, 0x00, 0x12, 0x00, 0x00, 0x07, 0x00, 0x00,
+    ];
+    let msgs = parse_netlink_messages(RAW).unwrap();
+    assert_eq!(msgs.len(), 1);
+    let msg = &msgs[0];
+    assert_eq!(msg.header.len as usize, RAW.len());
+    assert_eq!(msg.header.msg_type, 0x0100);
+    assert_eq!(msg.header.flags, 0x0002);
+    assert_eq!(msg.header.seq, 0x11223344);
+    assert_eq!(msg.kind, CtMessageKind::New);
+    let e = msg.entry.as_ref().unwrap();
+    assert_eq!(e.id, 0x01020304);
+    assert_eq!(e.family, AF_INET);
+    assert_eq!(e.zone, 7);
+    assert_eq!(e.tuple_orig.zone, 7, "CTA_ZONE must populate tuple zone fallback");
+    assert_eq!(e.tuple_orig.src, IpAddr::V4([192, 168, 1, 10]));
+    assert_eq!(e.tuple_orig.dst, IpAddr::V4([93, 184, 216, 34]));
+    assert_eq!(e.tuple_orig.src_port, 51234);
+    assert_eq!(e.tuple_orig.dst_port, 443);
+    assert_eq!(
+        e.tuple_reply.as_ref().unwrap().src,
+        IpAddr::V4([93, 184, 216, 34])
+    );
+    assert_eq!(e.counters_orig, Some(CtCounters::new(7, 7000)));
+    assert_eq!(e.counters_reply, Some(CtCounters::new(5, 5000)));
+    assert_eq!(e.mark, 0x45);
+    assert_eq!(e.status, 0x18e);
+    assert_eq!(e.timeout, 600);
+    assert_eq!(e.tcp_state, Some(3));
+}
+
+#[test]
+fn partial_counter_events_preserve_previous_counters_without_false_reset() {
+    let t0 = Instant::now();
+    let mut tracker = Tracker::new();
+    let mut full = sample_entry(500, 60, 6, 40000, 443, 10, 1000, 0);
+    let batch = tracker.apply_dump(&[full.clone()], t0);
+    assert_eq!(batch.delta_bytes_sum(), 1000);
+
+    // Partial UPDATE event without CTA_COUNTERS_* must not reset or double count.
+    let mut partial = full.clone();
+    partial.counters_orig = None;
+    partial.counters_reply = None;
+    partial.mark = 9;
+    let batch = tracker
+        .apply_event(CtEventKind::Update, Some(&partial), t0 + Duration::from_secs(1))
+        .unwrap();
+    assert!(batch.deltas.is_empty());
+    let key = FlowKey::from_entry(&full);
+    assert_eq!(tracker.entry_counters(&key), Some(CtCounters::new(10, 1000)));
+
+    // Later full counters continue from previous baseline (delta 50, not reset).
+    full.counters_orig = Some(CtCounters::new(12, 1050));
+    let batch = tracker
+        .apply_event(CtEventKind::Update, Some(&full), t0 + Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(batch.delta_bytes_sum(), 50);
+    assert!(!batch.deltas[0].counter_reset);
+
+    // DESTROY without counters emits zero delta and no false reset.
+    let batch = tracker
+        .apply_event(CtEventKind::Destroy, Some(&partial), t0 + Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(batch.deltas.len(), 1);
+    assert_eq!(batch.delta_bytes_sum(), 0);
+    assert!(!batch.deltas[0].counter_reset);
+    assert_eq!(batch.active_entries, 0);
+
+    // New entry without counters defaults to (0,0).
+    let mut zero = sample_entry(501, 61, 6, 40001, 443, 0, 0, 0);
+    zero.counters_orig = None;
+    zero.counters_reply = None;
+    let batch = tracker.apply_dump(&[zero], t0 + Duration::from_secs(4));
+    assert_eq!(batch.deltas.len(), 1);
+    assert_eq!(batch.delta_bytes_sum(), 0);
+}
+
+#[test]
+fn parser_uses_last_matching_attr_and_validates_family_and_scalar_lengths() {
+    let orig = tuple_children_v4([10, 0, 0, 1], [10, 0, 0, 2], 6, 1, 2);
+    let mut payload = nfgenmsg(AF_INET);
+    payload.extend_from_slice(&nested(CTA_TUPLE_ORIG, &orig));
+    payload.extend_from_slice(&nla(CTA_MARK, &1u32.to_be_bytes()));
+    payload.extend_from_slice(&nla(CTA_MARK, &2u32.to_be_bytes())); // last wins
+    payload.extend_from_slice(&nla(CTA_ID, &5u32.to_be_bytes()));
+    let e = parsed_entry(&nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &payload));
+    assert_eq!(e.mark, 2);
+
+    // genmsg family mismatching tuple_orig l3proto is rejected.
+    let mismatch = nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &{
+        let mut p = nfgenmsg(AF_INET6);
+        p.extend_from_slice(&nested(CTA_TUPLE_ORIG, &orig));
+        p.extend_from_slice(&nla(CTA_ID, &5u32.to_be_bytes()));
+        p
+    });
+    assert!(parse_netlink_messages(&mismatch).is_err());
+
+    // Scalar parser requires exact length (mark len 3 rejected).
+    let short_mark = nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &{
+        let mut p = nfgenmsg(AF_INET);
+        p.extend_from_slice(&nested(CTA_TUPLE_ORIG, &orig));
+        p.extend_from_slice(&nla(CTA_MARK, &[1u8, 2, 3]));
+        p
+    });
+    assert!(parse_netlink_messages(&short_mark).is_err());
+}
+
+#[test]
+fn dump_result_requires_done_without_intr_or_enobufs() {
+    use zora_ctnetlink::DumpResult;
+    let ok = DumpResult {
+        messages: vec![],
+        entries: vec![],
+        enobufs: false,
+        dump_intr: false,
+        done: true,
+    };
+    assert!(ok.is_usable_for_apply());
+    let mut intr = ok.clone();
+    intr.dump_intr = true;
+    assert!(!intr.is_usable_for_apply());
+    let mut enobufs = ok.clone();
+    enobufs.enobufs = true;
+    assert!(!enobufs.is_usable_for_apply());
+    let mut incomplete = ok;
+    incomplete.done = false;
+    assert!(!incomplete.is_usable_for_apply());
 }
 
 #[cfg(not(target_os = "linux"))]

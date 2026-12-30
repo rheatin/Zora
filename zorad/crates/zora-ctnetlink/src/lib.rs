@@ -25,7 +25,8 @@ pub use proto::{
     IpAddr, NfGenMsg, NetlinkHeader, AF_INET, AF_INET6, NFCT_MSG_DESTROY, NFCT_MSG_GET,
     NFCT_MSG_NEW, NFCT_MSG_UPDATE,
     NFNL_SUBSYS_CTNETLINK, NLA_F_NESTED, NLA_TYPE_MASK, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
-    NLM_F_MULTI, NLM_F_REPLACE, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR,
+    NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_MULTI, NLM_F_REPLACE, NLM_F_REQUEST, NLMSG_DONE,
+    NLMSG_ERROR,
 };
 pub use tracker::{
     detect_flow_offload, FlowDelta, FlowKey, FlowOffloadInfo, Tracker, TrackerBatch,

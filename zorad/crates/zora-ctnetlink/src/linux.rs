@@ -25,8 +25,18 @@ pub struct DumpResult {
     pub entries: Vec<CtEntry>,
     /// True when netlink reported ENOBUFS or a truncated dump; caller should retry.
     pub enobufs: bool,
+    /// True when NLM_F_DUMP_INTR was observed (interrupted dump); caller should retry.
+    pub dump_intr: bool,
     /// True when NLMSG_DONE was observed.
     pub done: bool,
+}
+
+impl DumpResult {
+    /// A dump is safe for `Tracker::apply_dump` only when it reached NLMSG_DONE
+    /// without ENOBUFS/truncation or NLM_F_DUMP_INTR interruption.
+    pub fn is_usable_for_apply(&self) -> bool {
+        self.done && !self.enobufs && !self.dump_intr
+    }
 }
 
 /// One non-blocking event receive batch.
@@ -60,12 +70,13 @@ mod platform {
 
     use crate::proto::{
         nlmsg_align, parse_netlink_messages, CtMessageKind, NFCT_MSG_GET, NLM_F_DUMP,
-        NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR,
+        NLM_F_DUMP_INTR, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR,
     };
 
     #[derive(Debug)]
     pub struct CtNetlinkClient {
         fd: RawFd,
+        seq: u32,
     }
 
     impl Drop for CtNetlinkClient {
@@ -102,6 +113,17 @@ mod platform {
             if fd < 0 {
                 return Err(fd_error("netlink socket"));
             }
+            // Optional receive-buffer bump for large dumps; failure is non-fatal.
+            let rcvbuf: libc::c_int = 1024 * 1024;
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    &rcvbuf as *const libc::c_int as *const libc::c_void,
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
             let addr = libc::sockaddr_nl {
                 nl_family: libc::AF_NETLINK as libc::sa_family_t,
                 nl_pad: 0,
@@ -122,13 +144,25 @@ mod platform {
                 }
                 return Err(err);
             }
-            Ok(Self { fd })
+            Ok(Self { fd, seq: 0 })
         }
 
         pub fn set_receive_timeout(&self, timeout: Duration) -> Result<()> {
+            if timeout.is_zero() {
+                return Err(Error::InvalidMessage(
+                    "receive timeout must be greater than zero",
+                ));
+            }
+            let micros = timeout.as_micros();
+            let secs = (micros / 1_000_000).min(i64::MAX as u128) as u64;
+            let mut usec = (micros % 1_000_000) as u32;
+            if secs == 0 && usec == 0 {
+                // Non-zero sub-microsecond timeout must not truncate to {0,0} (infinite).
+                usec = 1;
+            }
             let tv = libc::timeval {
-                tv_sec: timeout.as_secs() as _,
-                tv_usec: timeout.subsec_micros() as _,
+                tv_sec: secs as _,
+                tv_usec: usec as _,
             };
             let rc = unsafe {
                 libc::setsockopt(
@@ -145,7 +179,12 @@ mod platform {
             Ok(())
         }
 
-        fn send_dump_request(&self, seq: u32) -> Result<()> {
+        fn send_dump_request(&mut self) -> Result<u32> {
+            self.seq = self.seq.wrapping_add(1);
+            if self.seq == 0 {
+                self.seq = 1;
+            }
+            let seq = self.seq;
             // nlmsghdr (16) + nfgenmsg (4): AF_UNSPEC/version 0/res_id 0.
             let mut req = Vec::with_capacity(20);
             let msg_type = NFCT_MSG_GET;
@@ -183,26 +222,70 @@ mod platform {
             if sent as usize != req.len() {
                 return Err(Error::IoOther("short netlink dump send"));
             }
-            Ok(())
+            Ok(seq)
+        }
+
+        fn drain_pending(&mut self) -> Result<()> {
+            let mut buf = vec![0u8; 4096];
+            for _ in 0..4096 {
+                let mut iov = libc::iovec {
+                    iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+                    iov_len: buf.len(),
+                };
+                let mut from: libc::sockaddr_nl = unsafe { zeroed() };
+                let mut msg: libc::msghdr = unsafe { zeroed() };
+                msg.msg_name = &mut from as *mut libc::sockaddr_nl as *mut libc::c_void;
+                msg.msg_namelen = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+                msg.msg_iov = &mut iov as *mut libc::iovec;
+                msg.msg_iovlen = 1;
+                let n = unsafe { libc::recvmsg(self.fd, &mut msg, libc::MSG_DONTWAIT) };
+                if n < 0 {
+                    let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                        return Ok(());
+                    }
+                    if raw == libc::EINTR {
+                        continue;
+                    }
+                    return Err(Error::Io {
+                        context: "drain interrupted netlink dump",
+                        code: raw,
+                    });
+                }
+                if n == 0 {
+                    return Ok(());
+                }
+            }
+            Err(Error::Enobufs)
         }
 
         /// Send a full NFCT_MSG_GET dump and parse all responses until NLMSG_DONE.
         /// ENOBUFS / MSG_TRUNC sets `DumpResult::enobufs = true` so callers can retry.
         pub fn dump_conntrack(&mut self) -> Result<DumpResult> {
-            let seq = 1u32;
-            self.send_dump_request(seq)?;
+            let seq = self.send_dump_request()?;
             let mut recv_buf = vec![0u8; 64 * 1024];
             let mut messages = Vec::new();
             let mut entries = Vec::new();
             let mut enobufs = false;
+            let mut dump_intr = false;
             let mut done = false;
+            let mut iterations = 0usize;
 
-            for _ in 0..65_536 {
+            loop {
+                iterations += 1;
+                if iterations > 65_536 {
+                    return Err(Error::InvalidMessage(
+                        "netlink dump exceeded iteration safety limit before NLMSG_DONE",
+                    ));
+                }
                 let mut iov = libc::iovec {
                     iov_base: recv_buf.as_mut_ptr() as *mut libc::c_void,
                     iov_len: recv_buf.len(),
                 };
+                let mut from: libc::sockaddr_nl = unsafe { zeroed() };
                 let mut msg: libc::msghdr = unsafe { zeroed() };
+                msg.msg_name = &mut from as *mut libc::sockaddr_nl as *mut libc::c_void;
+                msg.msg_namelen = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
                 msg.msg_iov = &mut iov as *mut libc::iovec;
                 msg.msg_iovlen = 1;
                 let n = unsafe { libc::recvmsg(self.fd, &mut msg, 0) };
@@ -210,6 +293,8 @@ mod platform {
                     let err = std::io::Error::last_os_error();
                     let raw = err.raw_os_error().unwrap_or(0);
                     if raw == libc::ENOBUFS {
+                        // Drain remaining dump skbs before returning flagged result.
+                        self.drain_pending()?;
                         enobufs = true;
                         break;
                     }
@@ -225,21 +310,40 @@ mod platform {
                     });
                 }
                 if n == 0 {
-                    break;
+                    return Err(Error::InvalidMessage(
+                        "netlink dump recvmsg returned 0 before NLMSG_DONE",
+                    ));
+                }
+                if from.nl_pid != 0 {
+                    return Err(Error::InvalidMessage(
+                        "netlink dump source sockaddr nl_pid is not kernel 0",
+                    ));
                 }
                 if (msg.msg_flags & libc::MSG_TRUNC) != 0 {
+                    self.drain_pending()?;
                     enobufs = true;
                     break;
                 }
                 let parsed = parse_netlink_messages(&recv_buf[..n as usize])?;
                 for parsed_msg in parsed {
+                    if parsed_msg.header.seq != seq {
+                        return Err(Error::InvalidMessage(
+                            "netlink dump response sequence mismatch",
+                        ));
+                    }
+                    if parsed_msg.header.flags & NLM_F_DUMP_INTR != 0 {
+                        dump_intr = true;
+                    }
                     match parsed_msg.kind {
                         CtMessageKind::Done => {
                             done = true;
                         }
                         CtMessageKind::Error(code) => {
                             if code == -libc::ENOBUFS {
+                                self.drain_pending()?;
                                 enobufs = true;
+                            } else if code == -libc::EINTR {
+                                dump_intr = true;
                             } else if code != 0 {
                                 return Err(Error::Netlink(code));
                             }
@@ -255,14 +359,29 @@ mod platform {
                     }
                     messages.push(parsed_msg);
                 }
-                if done {
+                if done || enobufs {
                     break;
                 }
+            }
+            if !done && !enobufs {
+                if dump_intr {
+                    return Ok(DumpResult {
+                        messages,
+                        entries,
+                        enobufs: false,
+                        dump_intr: true,
+                        done: false,
+                    });
+                }
+                return Err(Error::InvalidMessage(
+                    "netlink dump ended without NLMSG_DONE",
+                ));
             }
             Ok(DumpResult {
                 messages,
                 entries,
                 enobufs,
+                dump_intr,
                 done,
             })
         }
@@ -278,14 +397,17 @@ mod platform {
             if buf.len() < MIN_BUF {
                 buf.resize(MIN_BUF, 0);
             }
-            let n = unsafe {
-                libc::recv(
-                    self.fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                    libc::MSG_DONTWAIT | libc::MSG_TRUNC,
-                )
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
             };
+            let mut from: libc::sockaddr_nl = unsafe { zeroed() };
+            let mut msg: libc::msghdr = unsafe { zeroed() };
+            msg.msg_name = &mut from as *mut libc::sockaddr_nl as *mut libc::c_void;
+            msg.msg_namelen = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+            msg.msg_iov = &mut iov as *mut libc::iovec;
+            msg.msg_iovlen = 1;
+            let n = unsafe { libc::recvmsg(self.fd, &mut msg, libc::MSG_DONTWAIT) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 let raw = err.raw_os_error().unwrap_or(0);
@@ -303,21 +425,26 @@ mod platform {
                     return Ok(None);
                 }
                 return Err(Error::Io {
-                    context: "netlink event recv",
+                    context: "netlink event recvmsg",
                     code: raw,
                 });
             }
-            let n = n as usize;
             if n == 0 {
                 return Ok(None);
             }
-            if n > buf.len() {
+            if from.nl_pid != 0 {
+                return Err(Error::InvalidMessage(
+                    "netlink event source sockaddr nl_pid is not kernel 0",
+                ));
+            }
+            if (msg.msg_flags & libc::MSG_TRUNC) != 0 || n as usize > buf.len() {
                 return Ok(Some(EventBatch {
                     messages: Vec::new(),
                     entries: Vec::new(),
                     enobufs: true,
                 }));
             }
+            let n = n as usize;
             let messages = parse_netlink_messages(&buf[..n])?;
             let mut entries = Vec::new();
             let mut enobufs = false;
