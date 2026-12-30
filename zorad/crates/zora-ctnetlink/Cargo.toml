@@ -1,0 +1,11 @@
+[package]
+name = "zora-ctnetlink"
+version = "4.4.0"
+edition = "2021"
+license = "MIT"
+description = "Lean pure-Rust Netlink conntrack (ctnetlink) parser, delta tracker and Linux transport for Zora v4"
+
+[workspace]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
