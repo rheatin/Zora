@@ -4862,8 +4862,37 @@ return baseclass.extend({
 		}).finally(function() { finishSpin(btn, startTs); });
 	},
 
+	_lookupApClient: function(macRaw) {
+		var mac = String(macRaw || '').trim().toLowerCase();
+		if (!mac || !this.ov) return null;
+		var ov = this.ov;
+		var inv = Array.isArray(ov.devInv) ? ov.devInv : [];
+		var devs = (ov.trafficClients && Array.isArray(ov.trafficClients.devices)) ? ov.trafficClients.devices : [];
+		var matchInv = null, matchDev = null;
+		for (var i = 0; i < inv.length; i++) {
+			if (String((inv[i] && inv[i].mac) || '').toLowerCase() === mac) { matchInv = inv[i]; break; }
+		}
+		for (var j = 0; j < devs.length; j++) {
+			if (String((devs[j] && devs[j].mac) || '').toLowerCase() === mac) { matchDev = devs[j]; break; }
+		}
+		if (!matchInv && !matchDev) return null;
+		var ip = (matchDev && matchDev.ip) || (matchInv && matchInv.ip) || '';
+		var name = (matchInv && (matchInv.alias || matchInv.host)) || (matchDev && (matchDev.alias || matchDev.name || matchDev.host)) || (matchInv && matchInv.vendor) || '';
+		return {
+			ip: ip,
+			mac: (matchInv && matchInv.mac) || (matchDev && matchDev.mac) || macRaw,
+			name: name,
+			vendor: (matchInv && matchInv.vendor) || (matchDev && matchDev.vendor) || '',
+			icon: (matchInv && matchInv.icon != null) ? matchInv.icon : ((matchDev && matchDev.icon) || ''),
+			device_type: (matchInv && matchInv.device_type) || (matchDev && matchDev.device_type) || '',
+			dn_bps: Number((matchDev && matchDev.dn_bps) || 0),
+			up_bps: Number((matchDev && matchDev.up_bps) || 0),
+			raw: matchDev || matchInv
+		};
+	},
+
 	updateAps: function() {
-		var ov = this.ov, box = ov.byId('zora-aps-body'), pill = ov.byId('zora-aps-pill');
+		var self = this, ov = this.ov, box = ov.byId('zora-aps-body'), pill = ov.byId('zora-aps-pill');
 		if (!box) return;
 		var en = zi18n.isEn(), d = this.data.aps;
 		if (!d) {
@@ -4879,64 +4908,254 @@ return baseclass.extend({
 		}
 		var aps = Array.isArray(d.aps) ? d.aps : [], health = Array.isArray(d.health) ? d.health : [];
 		var radios = Array.isArray(d.radios) ? d.radios : [], stations = Array.isArray(d.stations) ? d.stations : [];
-		var maxTemp = 0;
-		health.forEach(function(h) { var t = Number(h && h.max_temp_c); if (isFinite(t) && t > maxTemp) maxTemp = t; });
+		var hasRealMlo = function(v) {
+			var s = String(v == null ? '' : v).trim().toLowerCase();
+			return !!s && s !== 'none' && s !== 'disabled' && s !== 'false' && s !== '0' && s !== '-';
+		};
+		var maxTemp = 0, onlineCnt = 0;
+		health.forEach(function(h) {
+			if (h && String(h.status || '').toLowerCase() === 'online') onlineCnt++;
+			var t = Number(h && h.max_temp_c);
+			if (isFinite(t) && t > maxTemp) maxTemp = t;
+		});
 		if (pill) {
-			pill.className = 'badge-pill is-ok mono tabular';
-			pill.textContent = aps.length + ' AP' + (aps.length === 1 ? '' : 's') + (maxTemp > 0 ? (' · ' + Math.round(maxTemp) + '°C') : '') + (d.fixtureMode ? ' · Demo' : '');
+			var pillCls = onlineCnt === 0 ? '' : (maxTemp >= 80 ? 'is-danger' : (maxTemp >= 65 || onlineCnt < aps.length ? 'is-warn' : 'is-ok'));
+			pill.className = 'badge-pill mono tabular' + (pillCls ? ' ' + pillCls : '');
+			var bits = [aps.length + ' AP', stations.length + (en ? ' sta' : ' 终端')];
+			if (maxTemp > 0) bits.push(Math.round(maxTemp) + '°C');
+			if (d.fixtureMode) bits.push(en ? 'Demo' : '演示');
+			pill.textContent = bits.join(' · ');
 		}
 		if (!aps.length) {
-			box.innerHTML = emptyBox(en ? 'No AP configured yet. Add one in Settings → Modules.' : '暂未配置 AP，请在「设置 → 模块」中添加。');
+			box.innerHTML = emptyBox(en ? 'No AP configured yet. Click gear to add one.' : '暂未配置 AP，请点击右上角齿轮添加。');
 			return;
 		}
 		var fmtUp = function(sec) {
 			var n = Number(sec); if (!isFinite(n) || n <= 0) return '—';
 			var days = Math.floor(n / 86400), hrs = Math.floor((n % 86400) / 3600), mins = Math.floor((n % 3600) / 60);
-			return days > 0 ? (days + 'd ' + hrs + 'h') : (hrs > 0 ? (hrs + 'h ' + mins + 'm') : (mins + 'm'));
+			return days > 0 ? (days + 'd ' + hrs + 'h') : (hrs > 0 ? (hrs + 'h ' + mins + 'm') : (Math.max(1, mins) + 'm'));
 		};
+		var fmtMode = function(m) {
+			var s = String(m || '').toLowerCase();
+			if (s.indexOf('11be') >= 0 || s.indexOf('eht') >= 0) return 'Wi-Fi 7';
+			if (s.indexOf('11ax') >= 0 || s.indexOf('he') >= 0) return 'Wi-Fi 6';
+			if (s.indexOf('11ac') >= 0 || s.indexOf('vht') >= 0) return 'Wi-Fi 5';
+			if (s.indexOf('11n') >= 0 || s.indexOf('ht') >= 0) return 'Wi-Fi 4';
+			return m ? String(m).toUpperCase() : '';
+		};
+		var bandCls = function(b) {
+			var s = String(b || '').toLowerCase();
+			if (s.indexOf('6') >= 0) return 'is-6g';
+			if (s.indexOf('5') >= 0) return 'is-5g';
+			if (s.indexOf('2.4') >= 0 || s.indexOf('2g') >= 0) return 'is-2g';
+			return '';
+		};
+		var bandRank = function(b) {
+			var s = String(b || '').toLowerCase();
+			if (s.indexOf('6') >= 0) return 0;
+			if (s.indexOf('5') >= 0) return 1;
+			if (s.indexOf('2.4') >= 0 || s.indexOf('2g') >= 0) return 2;
+			return 3;
+		};
+		var rssiInfo = function(rssi) {
+			var v = Number(rssi);
+			if (!isFinite(v)) return { level: 0, cls: '', text: '—' };
+			if (v >= -55) return { level: 4, cls: 'is-ok', text: Math.round(v) + ' dBm' };
+			if (v >= -65) return { level: 3, cls: 'is-ok', text: Math.round(v) + ' dBm' };
+			if (v >= -75) return { level: 2, cls: 'is-warn', text: Math.round(v) + ' dBm' };
+			return { level: 1, cls: 'is-danger', text: Math.round(v) + ' dBm' };
+		};
+		var signalBarsHtml = function(info) {
+			var h = '';
+			for (var i = 1; i <= 4; i++) h += '<span class="zora-ap-bar' + (i <= info.level ? ' is-on' : '') + '"></span>';
+			return '<span class="zora-ap-bars ' + info.cls + '" aria-hidden="true">' + h + '</span>';
+		};
+		var wifiGlyphSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>';
+		var activeFilter = String(this._apsBandFilter || 'all');
 		var hById = {}; health.forEach(function(h) { if (h && h.ap_id) hById[h.ap_id] = h; });
+
 		var apHtml = aps.map(function(ap) {
 			var h = hById[ap.id] || {};
 			var online = String(h.status || '').toLowerCase() === 'online';
-			var apRadios = radios.filter(function(r) { return r.ap_id === ap.id; });
-			var apStas = stations.filter(function(s) { return s.ap_id === ap.id; });
-			var memTxt = (h.memory_used_mb != null && h.memory_total_mb) ? (Math.round(h.memory_used_mb) + '/' + Math.round(h.memory_total_mb) + 'M') : '—';
-			var tempTxt = (h.max_temp_c != null && isFinite(Number(h.max_temp_c))) ? (Number(h.max_temp_c).toFixed(1) + '°C') : '—';
-			var radioChips = apRadios.map(function(r) {
-				var label = [r.band || r.iface, r.channel != null ? ('CH' + r.channel) : '', r.width_mhz ? (r.width_mhz + 'M') : '', r.txpower_dbm != null ? (r.txpower_dbm + 'dBm') : ''].filter(Boolean).join(' · ');
-				return '<span class="badge-pill mono tabular">' + esc(label) + '</span>';
-			}).join('');
-			var staRows = apStas.slice(0, 6).map(function(s) {
-				var rssi = (s.rssi != null && isFinite(Number(s.rssi))) ? (Math.round(Number(s.rssi)) + 'dBm') : '—';
-				var rate = s.txrate || (s.txrate_mbps ? (s.txrate_mbps + 'M') : '—');
-				return '<div class="zora-compact-row" style="padding:5px 0;">' +
-					'<div class="zora-compact-main" style="gap:6px;flex-wrap:wrap;">' +
-						'<span class="mono" style="font-size:12px;">' + esc(s.mac || '—') + '</span>' +
-						(s.band ? '<span class="badge-pill is-xs mono">' + esc(s.band) + '</span>' : '') +
-						(s.mlo ? '<span class="badge-pill is-xs is-accent mono">MLO</span>' : '') +
+			var apRadios = radios.filter(function(r) { return r.ap_id === ap.id; }).slice().sort(function(a, b) { return bandRank(a.band) - bandRank(b.band); });
+			var allStas = stations.filter(function(s) { return s.ap_id === ap.id; }).slice().sort(function(a, b) {
+				var dr = bandRank(a.band) - bandRank(b.band);
+				if (dr !== 0) return dr;
+				return (Number(b.rssi) || -999) - (Number(a.rssi) || -999);
+			});
+			var mloCnt = allStas.filter(function(s) { return hasRealMlo(s.mlo); }).length;
+			var bandsPresent = [];
+			allStas.forEach(function(s) {
+				var b = String(s.band || '').trim();
+				if (b && bandsPresent.indexOf(b) < 0) bandsPresent.push(b);
+			});
+			bandsPresent.sort(function(a, b) { return bandRank(a) - bandRank(b); });
+			var validFilters = ['all'].concat(bandsPresent);
+			if (mloCnt > 0) validFilters.push('mlo');
+			var effFilter = validFilters.indexOf(activeFilter) >= 0 ? activeFilter : 'all';
+			var filteredStas = allStas.filter(function(s) {
+				if (effFilter === 'all') return true;
+				if (effFilter === 'mlo') return hasRealMlo(s.mlo);
+				return String(s.band || '').trim() === effFilter;
+			});
+
+			var memUsed = Number(h.memory_used_mb), memTot = Number(h.memory_total_mb);
+			var memPct = (isFinite(memUsed) && isFinite(memTot) && memTot > 0) ? Math.min(100, Math.round(memUsed * 100 / memTot)) : null;
+			var memCls = memPct != null ? (memPct >= 90 ? 'is-danger' : (memPct >= 75 ? 'is-warn' : '')) : '';
+			var tempNum = (h.max_temp_c != null && isFinite(Number(h.max_temp_c))) ? Number(h.max_temp_c) : null;
+			var tempCls = tempNum != null ? (tempNum >= 80 ? 'is-danger' : (tempNum >= 65 ? 'is-warn' : 'is-ok')) : '';
+			var tempTitle = Array.isArray(h.temperatures_c) && h.temperatures_c.length ? h.temperatures_c.map(function(x) { return Number(x).toFixed(1) + '°C'; }).join(' / ') : '';
+			var loadFirst = h.loadavg ? String(h.loadavg).split(',')[0].trim() : '';
+			var subMeta = [ap.model || '', ap.host || ''].filter(Boolean).join(' · ');
+
+			var kpiHtml =
+				'<div class="zora-ap-kpis">' +
+					'<div class="zora-ap-kpi">' +
+						'<span class="zora-ap-kpi-lbl">' + esc(en ? 'Uptime' : '运行') + '</span>' +
+						'<strong class="zora-ap-kpi-val mono tabular">' + esc(fmtUp(h.uptime_sec)) + '</strong>' +
+						'<span class="zora-ap-kpi-sub mono tabular"' + (h.loadavg ? (' title="Load ' + esc(h.loadavg) + '"') : '') + '>' + esc(loadFirst ? ((en ? 'Load ' : '负载 ') + loadFirst) : '—') + '</span>' +
 					'</div>' +
-					'<span class="mono tabular zora-muted-note" style="font-size:11.5px;">' + esc(rssi + ' · ' + rate) + '</span>' +
+					'<div class="zora-ap-kpi">' +
+						'<span class="zora-ap-kpi-lbl">' + esc(en ? 'Memory' : '内存') + '</span>' +
+						'<strong class="zora-ap-kpi-val mono tabular">' + esc(memPct != null ? (memPct + '%') : '—') + '</strong>' +
+						'<div class="zora-ap-bar-track"><div class="zora-ap-bar-fill ' + memCls + '" style="width:' + (memPct != null ? memPct : 0) + '%"></div></div>' +
+						'<span class="zora-ap-kpi-sub mono tabular">' + esc(memPct != null ? (Math.round(memUsed) + '/' + Math.round(memTot) + 'M') : '—') + '</span>' +
+					'</div>' +
+					'<div class="zora-ap-kpi">' +
+						'<span class="zora-ap-kpi-lbl">' + esc(en ? 'Temp' : '温度') + '</span>' +
+						'<strong class="zora-ap-kpi-val mono tabular ' + tempCls + '"' + (tempTitle ? (' title="' + esc(tempTitle) + '"') : '') + '>' + esc(tempNum != null ? (tempNum.toFixed(1) + '°C') : '—') + '</strong>' +
+						'<span class="zora-ap-kpi-sub mono tabular">' + esc(Array.isArray(h.temperatures_c) && h.temperatures_c.length > 1 ? (h.temperatures_c.length + (en ? ' sensors' : ' 探头')) : (en ? 'Peak' : '峰值')) + '</span>' +
+					'</div>' +
+					'<div class="zora-ap-kpi">' +
+						'<span class="zora-ap-kpi-lbl">' + esc(en ? 'Clients' : '终端') + '</span>' +
+						'<strong class="zora-ap-kpi-val mono tabular">' + esc(String(allStas.length)) + '</strong>' +
+						'<span class="zora-ap-kpi-sub mono tabular">' + esc(mloCnt > 0 ? (mloCnt + ' MLO') : (apRadios.length + (en ? ' radios' : ' 射频'))) + '</span>' +
+					'</div>' +
 				'</div>';
-			}).join('');
-			return '<div class="zora-drawer-card" style="padding:10px 12px;display:flex;flex-direction:column;gap:8px;">' +
-				'<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
-					'<div style="display:flex;align-items:center;gap:6px;min-width:0;">' +
-						'<span class="zora-status-dot" style="background:' + (online ? 'var(--ok)' : 'var(--ink-muted)') + ';"></span>' +
-						'<strong style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(ap.name || ap.id) + '</strong>' +
-						(h.driver ? '<span class="badge-pill is-xs mono">' + esc(h.driver) + '</span>' : '') +
+
+			var radiosHtml = apRadios.length ? ('<div class="zora-ap-radios">' + apRadios.map(function(r) {
+				var bc = bandCls(r.band);
+				var meshOn = String(r.mimesh || r.mesh || '').toLowerCase() === 'enabled';
+				var spec = [
+					r.channel != null ? ('CH' + r.channel) : '',
+					r.width_mhz ? (r.width_mhz + 'MHz') : '',
+					r.txpower_dbm != null ? (r.txpower_dbm + 'dBm') : ''
+				].filter(Boolean).join(' · ');
+				var metaRight = r.iface || '';
+				return '<div class="zora-ap-radio ' + bc + '">' +
+					'<div class="zora-ap-radio-top">' +
+						'<span class="zora-ap-band ' + bc + '">' + esc(r.band || r.iface || 'Wi-Fi') + '</span>' +
+						'<span class="zora-ap-ssid" title="' + esc(r.ssid || '') + '">' + esc(r.ssid || r.iface || '—') + '</span>' +
+						(meshOn ? '<span class="badge-pill is-xs is-ok">Mesh</span>' : '') +
+						(r.mld_addr ? ('<span class="badge-pill is-xs" title="MLD ' + esc(r.mld_addr) + '">MLD</span>') : '') +
 					'</div>' +
-					'<span class="badge-pill is-xs ' + (online ? 'is-ok' : '') + '">' + esc(online ? (en ? 'Online' : '在线') : (h.status || '—')) + '</span>' +
+					'<div class="zora-ap-radio-bot mono tabular">' +
+						'<span>' + esc(spec || '—') + '</span>' +
+						'<span class="zora-muted-note">' + esc(metaRight) + '</span>' +
+					'</div>' +
+				'</div>';
+			}).join('') + '</div>') : '';
+
+			var filterTabsHtml = '';
+			if (validFilters.length > 2 || (allStas.length > 0 && validFilters.length > 1)) {
+				filterTabsHtml = '<div class="seg-control zora-mini-seg zora-ap-filters">' + validFilters.map(function(fk) {
+					var label = fk === 'all' ? (en ? 'All' : '全部') : (fk === 'mlo' ? 'MLO' : fk);
+					return '<button type="button" class="seg-btn' + (effFilter === fk ? ' is-active' : '') + '" data-ap-filter="' + esc(fk) + '">' + esc(label) + '</button>';
+				}).join('') + '</div>';
+			}
+
+			var staRowsHtml = filteredStas.length ? filteredStas.map(function(s) {
+				var cli = self._lookupApClient(s.mac);
+				var ri = rssiInfo(s.rssi);
+				var gen = fmtMode(s.mode);
+				var mloReal = hasRealMlo(s.mlo);
+				var nssTxt = (s.tx_nss && s.rx_nss) ? (s.tx_nss + '×' + s.rx_nss) : '';
+				var txR = s.txrate || (s.txrate_mbps ? (Math.round(s.txrate_mbps) + 'M') : '');
+				var rxR = s.rxrate || (s.rxrate_mbps ? (Math.round(s.rxrate_mbps) + 'M') : '');
+				var rateTxt = (txR && rxR && txR !== rxR) ? ('↓' + txR + ' ↑' + rxR) : (txR || rxR || '—');
+				var icoHtml = cli ? zicons.deviceBadgeHTML(cli, 28, 'is-micro') : ('<span class="zora-ap-sta-ico">' + wifiGlyphSvg + '</span>');
+				var titleTxt = (cli && cli.name) ? cli.name : (s.mac || '—');
+				var metaParts = [];
+				if (cli && cli.ip) metaParts.push(cli.ip);
+				if (cli && cli.name && s.mac) metaParts.push(s.mac);
+				if (s.chan != null) metaParts.push('CH' + s.chan);
+				if (s.snr != null && isFinite(Number(s.snr))) metaParts.push('SNR ' + Math.round(Number(s.snr)) + 'dB');
+				if (s.assoc_time) metaParts.push(s.assoc_time);
+				else if (s.assoc_time_sec) metaParts.push(fmtUp(s.assoc_time_sec));
+				var clickable = !!(cli && (cli.ip || cli.mac));
+				return '<div class="zora-ap-sta-row' + (clickable ? ' is-interactive' : '') + '"' +
+					(clickable ? (' role="button" tabindex="0" data-ap-open-ip="' + esc(cli.ip || '') + '" data-ap-open-mac="' + esc(cli.mac || s.mac || '') + '"') : '') + '>' +
+					'<div class="zora-ap-sta-ico-wrap">' + icoHtml + '</div>' +
+					'<div class="zora-ap-sta-main">' +
+						'<div class="zora-ap-sta-top">' +
+							'<span class="zora-ap-sta-name' + (cli && cli.name ? '' : ' mono') + '">' + esc(titleTxt) + '</span>' +
+							(s.band ? ('<span class="zora-ap-band is-xs ' + bandCls(s.band) + '">' + esc(s.band) + '</span>') : '') +
+							(gen ? ('<span class="badge-pill is-xs">' + esc(gen) + '</span>') : '') +
+							(nssTxt ? ('<span class="badge-pill is-xs mono">' + esc(nssTxt) + '</span>') : '') +
+							(mloReal ? ('<span class="badge-pill is-xs is-accent mono" title="' + esc(String(s.mlo)) + '">MLO</span>') : '') +
+						'</div>' +
+						'<div class="zora-ap-sta-sub mono tabular">' + esc(metaParts.join(' · ') || (s.iface || '—')) + '</div>' +
+					'</div>' +
+					'<div class="zora-ap-sta-right">' +
+						'<div class="zora-ap-sig ' + ri.cls + '">' + signalBarsHtml(ri) + '<span class="mono tabular">' + esc(ri.text) + '</span></div>' +
+						'<div class="zora-ap-rate mono tabular">' + esc(rateTxt) + '</div>' +
+					'</div>' +
+				'</div>';
+			}).join('') : ('<div class="zora-ap-empty">' + esc(en ? 'No matching connected devices.' : '暂无匹配的连接设备。') + '</div>');
+
+			var demoHint = d.fixtureMode
+				? ('<button type="button" class="btn-ghost is-xs is-bare zora-ap-demo-link" data-ap-goto-cfg="1">' + esc(en ? 'Demo · Setup →' : '演示 · 去配置 →') + '</button>')
+				: '';
+
+			return '<div class="zora-ap-card">' +
+				'<div class="zora-ap-head">' +
+					'<div class="zora-ap-title-wrap" title="' + esc(h.driver ? ('driver: ' + h.driver) : '') + '">' +
+						'<span class="zora-status-dot ' + (online ? 'is-ok' : '') + '"></span>' +
+						'<strong class="zora-ap-name">' + esc(ap.name || ap.id) + '</strong>' +
+						(subMeta ? ('<span class="zora-ap-sub mono">' + esc(subMeta) + '</span>') : '') +
+					'</div>' +
+					'<div class="zora-ap-head-right">' +
+						demoHint +
+						'<span class="badge-pill is-xs ' + (online ? 'is-ok' : 'is-warn') + '">' + esc(online ? (en ? 'Online' : '在线') : (h.status || '—')) + '</span>' +
+					'</div>' +
 				'</div>' +
-				'<div class="mono tabular zora-muted-note" style="font-size:11.5px;display:flex;gap:10px;flex-wrap:wrap;">' +
-					'<span>' + esc(en ? 'Up ' : '运行 ') + esc(fmtUp(h.uptime_sec)) + '</span>' +
-					'<span>RAM ' + esc(memTxt) + '</span>' +
-					'<span>' + esc(en ? 'Temp ' : '温度 ') + esc(tempTxt) + '</span>' +
-					'<span>' + esc(apStas.length + (en ? ' clients' : ' 终端')) + '</span>' +
+				kpiHtml +
+				radiosHtml +
+				'<div class="zora-ap-stas">' +
+					'<div class="zora-ap-stas-head">' +
+						'<span class="zora-ap-section-lbl">' + esc(en ? 'Connected Devices' : '连接设备') + ' <span class="mono tabular zora-muted-note">(' + filteredStas.length + ')</span></span>' +
+						filterTabsHtml +
+					'</div>' +
+					'<div class="zora-ap-sta-list">' + staRowsHtml + '</div>' +
 				'</div>' +
-				(radioChips ? '<div style="display:flex;gap:5px;flex-wrap:wrap;">' + radioChips + '</div>' : '') +
-				(staRows ? '<div style="border-top:1px solid var(--hairline);padding-top:4px;">' + staRows + '</div>' : '') +
 			'</div>';
 		}).join('');
-		box.innerHTML = '<div style="display:flex;flex-direction:column;gap:8px;">' + apHtml + '</div>';
+
+		box.innerHTML = '<div class="zora-ap-stack">' + apHtml + '</div>';
+		if (!box._zoraApsBound) {
+			box._zoraApsBound = true;
+			box.addEventListener('click', function(ev) {
+				var t = ev.target;
+				if (!t || !t.closest) return;
+				var fb = t.closest('[data-ap-filter]');
+				if (fb) {
+					self._apsBandFilter = fb.getAttribute('data-ap-filter') || 'all';
+					self.updateAps();
+					return;
+				}
+				var cfgBtn = t.closest('[data-ap-goto-cfg]');
+				if (cfgBtn) {
+					window.__zoraPendingModuleConfig = 'zora.ap.ssh';
+					self.ov.switchSurface('settings', false, 'modules');
+					return;
+				}
+				var row = t.closest('[data-ap-open-ip], [data-ap-open-mac]');
+				if (row && self.ov && typeof self.ov.openInspector === 'function') {
+					var rip = row.getAttribute('data-ap-open-ip') || '';
+					var rmac = row.getAttribute('data-ap-open-mac') || '';
+					if (rip || rmac) self.ov.openInspector(rip, rmac, false);
+				}
+			});
+		}
 	}
 });
