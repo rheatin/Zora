@@ -244,9 +244,15 @@ return baseclass.extend({
 		var filtered = (domains || []).filter(function(d) { return !q || String(d.domain || '').toLowerCase().indexOf(q) !== -1; });
 		if (!filtered.length) return '<span class="zora-muted-note">' + esc(q ? L('暂无匹配的屏蔽域名', 'No matching blocked domains') : L('暂无屏蔽域名', 'No blocked domains')) + '</span>';
 		var disAttr = disabled ? (' disabled title="' + esc(L('请先在「系统 → 功能模块」中启用 DNS 广告防护', 'Enable DNS AdBlock in System → Modules first')) + '"') : '';
-		return filtered.slice(0, 180).map(function(d) {
+		var cap = (q || this._guardDomExpanded) ? 180 : 30;
+		var chips = filtered.slice(0, cap).map(function(d) {
 			return '<span class="zora-chip mono">' + esc(d.domain) + '<button type="button" class="zora-chip-x" data-del-dom="' + esc(d.domain) + '"' + disAttr + ' aria-label="' + esc(L('移除', 'Remove')) + '">' + CLOSE_SVG + '</button></span>';
 		}).join('');
+		if (filtered.length > cap) {
+			var remain = Math.min(filtered.length, 180) - cap;
+			if (remain > 0) chips += '<button type="button" class="btn-ghost is-xs" id="zora-g-dom-more" data-dom-show-more="1">' + esc(L('展开更多 (' + remain + ')', 'Show ' + remain + ' more')) + '</button>';
+		}
+		return chips;
 	},
 
 	renderDomainAllowChipsHtml: function(allowList, disabled) {
@@ -385,6 +391,13 @@ return baseclass.extend({
 
 		var domListBox = gEl('zora-g-dom-list'), domFilter = gEl('zora-g-dom-filter');
 		if (domListBox) domListBox.addEventListener('click', function(ev) {
+			var moreBtn = ev.target && ev.target.closest ? ev.target.closest('[data-dom-show-more]') : null;
+			if (moreBtn) {
+				self._guardDomExpanded = true;
+				var isFeatOff = !!(self.guardData && self.guardData.adguard && self.guardData.adguard.feature_enabled === false);
+				domListBox.innerHTML = self.renderDomainChipsHtml(curDomains, domFilter ? domFilter.value : '', isFeatOff);
+				return;
+			}
 			var btn = ev.target && ev.target.closest ? ev.target.closest('[data-del-dom]') : null;
 			if (!btn || btn.disabled) return;
 			var d = btn.getAttribute('data-del-dom');

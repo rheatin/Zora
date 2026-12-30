@@ -3349,7 +3349,6 @@ return baseclass.extend({
 		if (!box || box.offsetParent === null) return;
 		var card = box.closest ? box.closest('.bento-card') : null;
 		if (card && (card.hidden || card.offsetParent === null)) return;
-		if (box.querySelector('.zora-lf-row:hover')) return;
 		this._lfLiveBusy = true;
 		Promise.resolve(this.refreshLiveFlows(true, false)).then(function() {
 			self._lfLiveBusy = false;
@@ -3390,8 +3389,6 @@ return baseclass.extend({
 		this.updateLiveFlowsHeader();
 		var d = this.data.live_flows;
 		if (!d) { safeHtmlPatch(box, '_lfSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))) + cardLogLinkHtml('flows'); }); return; }
-		// Preserve hover & clickable action buttons while the user is inspecting a flow row
-		if (!this.flowsFrozen && !force && box.querySelector('.zora-lf-row:hover')) return;
 		var flows = Array.isArray(d.flows) ? d.flows : [];
 		if (!flows.length) { safeHtmlPatch(box, '_lfSig', 'empty:' + lang + ':' + this.flowsMode, function() { return emptyBox(en ? 'No active flows matching filter' : '当前筛选条件下暂无活跃连接') + cardLogLinkHtml('flows'); }); return; }
 

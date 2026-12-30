@@ -250,7 +250,7 @@ return baseclass.extend({
 				'<div class="card-head">' +
 					'<div style="min-width:0;flex:1;">' +
 						'<h2 class="card-title" id="zora-mod-viewer-title">' + esc(L('模块界面', 'Module UI')) + '</h2>' +
-						'<p class="zora-card-desc">' + esc(L('隔离 CSP iframe（仅 allow-scripts，无 same-origin），通过 postMessage 桥接固定 broker。', 'Sandboxed CSP iframe (allow-scripts only, no same-origin) bridged to the fixed broker via postMessage.')) + '</p>' +
+						'<p class="zora-card-desc">' + esc(L('插件在独立沙盒内运行，仅通过受控接口与后台通信。', 'Modules run in an isolated sandbox and communicate only through controlled APIs.')) + '</p>' +
 					'</div>' +
 					'<button type="button" class="btn-tactile" id="zora-mod-viewer-close">' + esc(L('关闭', 'Close')) + '</button>' +
 				'</div>' +

@@ -4845,9 +4845,13 @@ await checkAsync('P6.37f v4 RPC MethodSpec param alignment and ops.rs doctor che
 	const parts = ctrl.buildDoctorParts(realDoctor);
 	assert.equal(parts.available, true);
 	assert.ok(/Healthy|全部正常/.test(parts.summary), `expected healthy summary, got: ${parts.summary}`);
-	assert.ok(!/Not reported|未报告|Reported|已报告/.test(parts.listHtml), `all 6 ops.rs checks must map cleanly without fallback: ${parts.listHtml}`);
-	for (const needle of ['quick_check ok', '/etc/zora/logs.db', 'software=on', 'hardware=off', 'conntrack=ctnetlink', 'ebpf=active', 'engine=honk', 'tier=archive', 'RAM 1500/2000 MB']) {
-		assert.ok(parts.listHtml.includes(needle), `doctor HTML missing mapped detail: ${needle}`);
+	assert.ok(!/Not reported|未报告|Reported|已报告/.test(parts.listHtml), `all 7 ops.rs checks must map cleanly without fallback: ${parts.listHtml}`);
+	for (const needle of ['integrity OK', '完整性正常', '/etc/zora/history.db', '/etc/zora/logs.db', 'software', 'hardware', 'ctnetlink', 'eBPF', 'honk', '1.5 GB', '2.0 GB']) {
+		if (needle === 'integrity OK' || needle === '完整性正常') {
+			assert.ok(parts.listHtml.includes('integrity OK') || parts.listHtml.includes('完整性正常'), `doctor HTML missing DB integrity label: ${parts.listHtml}`);
+			continue;
+		}
+		assert.ok(parts.listHtml.includes(needle) || parts.listHtml.includes(needle === 'software' ? '软件' : needle === 'hardware' ? '硬件' : needle), `doctor HTML missing mapped detail: ${needle}`);
 	}
 	const flatParts = ctrl.buildDoctorParts({ ok: true, wal: 'ok', quick_check: 'ok', tier: 'balanced' });
 	assert.equal(flatParts.available, true);

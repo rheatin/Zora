@@ -1407,7 +1407,7 @@ var viewSpec = {
 			var ispOnly = gw.wan_isp || (gw.wan_loc && typeof gw.wan_loc === 'object' ? gw.wan_loc.isp : '');
 			var ispTxt = [locTxt, ispOnly].filter(Boolean).join(' · ');
 			var ispHtml = [locHtml, ispOnly ? esc(ispOnly) : ''].filter(Boolean).join(' · ');
-			var cnMs = (gw.wan_latency && gw.wan_latency.cn_ms != null) ? gw.wan_latency.cn_ms : gw.wan_latency_ms, hasPing = (cnMs != null && isFinite(Number(cnMs)));
+			var cnMs = (gw.wan_latency && gw.wan_latency.cn_ms != null) ? gw.wan_latency.cn_ms : gw.wan_latency_ms, hasPing = (cnMs != null && isFinite(Number(cnMs)) && Number(cnMs) > 0);
 			var wanMeta = [ispTxt, hasPing ? (Math.round(Number(cnMs)) + 'ms') : ''].filter(Boolean).join(' · '), lanIp = gw.lan_ip || window.location.hostname || '--';
 
 			var svcMap = {}, svcInstalled = 0, svcRunning = 0, svcDownNames = [];

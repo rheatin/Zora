@@ -331,19 +331,13 @@ return baseclass.extend({
 			var sw = info.software_offload != null ? info.software_offload : (info.software != null ? info.software : raw.software);
 			var hw = info.hardware_offload != null ? info.hardware_offload : (info.hardware != null ? info.hardware : raw.hardware);
 			var act = info.offload_active != null ? info.offload_active : (info.active != null ? info.active : raw.active);
-			var mode = info.mode != null ? info.mode : raw.mode;
-			var ctSrc = info.conntrack_source != null ? info.conntrack_source : raw.conntrack_source;
-			var note = info.note || raw.detail || raw.message || '';
-			var bits = [];
-			if (act != null) bits.push('active=' + (act ? 'true' : 'false'));
-			if (sw != null) bits.push('software=' + (sw ? 'on' : 'off'));
-			if (hw != null) bits.push('hardware=' + (hw ? 'on' : 'off'));
-			if (mode != null && String(mode).trim()) bits.push('mode=' + String(mode).trim());
-			if (ctSrc != null && String(ctSrc).trim()) bits.push('conntrack=' + String(ctSrc).trim());
-			if (typeof note === 'string' && note.trim()) bits.push(note.trim());
-			if (bits.length) {
-				if (ok == null && (act != null || sw != null || hw != null)) ok = true;
-				return { text: bits.join(' · '), ok: ok };
+			if (act != null || sw != null || hw != null) {
+				if (ok == null) ok = true;
+				var onTxt = function(v) { return v ? L('开', 'on') : L('关', 'off'); };
+				var msg = act
+					? L('已开启（软件 ' + onTxt(sw) + ' · 硬件 ' + onTxt(hw) + '）', 'Active (software ' + onTxt(sw) + ' · hardware ' + onTxt(hw) + ')')
+					: L('未开启（软件关 · 硬件关）', 'Off (software off · hardware off)');
+				return { text: msg, ok: ok };
 			}
 			return describe(raw);
 		};
@@ -358,11 +352,31 @@ return baseclass.extend({
 			var ctSrc = info.conntrack_source != null ? info.conntrack_source : tel.conntrack_source;
 			var ebpfAct = info.ebpf_active != null ? info.ebpf_active : tel.ebpf_active;
 			var bits = [];
-			if (ctSrc != null && String(ctSrc).trim()) bits.push('conntrack=' + String(ctSrc).trim());
-			if (ebpfAct != null) bits.push('ebpf=' + (ebpfAct ? 'active' : 'inactive'));
-			if (tel.detail && String(tel.detail).trim()) bits.push(String(tel.detail).trim());
+			if (ctSrc != null && String(ctSrc).trim()) bits.push(String(ctSrc).trim() + L(' 连接跟踪', ' conntrack'));
+			if (ebpfAct != null) bits.push('eBPF ' + (ebpfAct ? L('运行中', 'active') : L('未启用', 'inactive')));
 			if (bits.length) return { text: bits.join(' · '), ok: ok };
 			return describe(tel);
+		};
+		var describeDbCheck = function(raw, labelZh, labelEn) {
+			if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return describe(raw);
+			var ok = (typeof raw.ok === 'boolean') ? raw.ok : (typeof raw.healthy === 'boolean' ? raw.healthy : null);
+			var p = raw.path || raw.db_path || (raw.info && (raw.info.path || raw.info.db_path)) || '';
+			var det = String(raw.detail || raw.message || '').trim();
+			if (ok === true && (!det || /quick_check\s*ok/i.test(det))) {
+				return { text: L(labelZh + '完整性正常', labelEn + ' integrity OK'), ok: true, title: p ? String(p) : '' };
+			}
+			var r = describe(raw);
+			r.title = p ? String(p) : '';
+			return r;
+		};
+		var describeProxyCore = function(raw) {
+			if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return describe(raw);
+			var ok = (typeof raw.ok === 'boolean') ? raw.ok : (typeof raw.healthy === 'boolean' ? raw.healthy : null);
+			var eng = raw.engine || (raw.info && raw.info.engine) || '';
+			if (eng && String(eng).trim()) {
+				return { text: (ok === false ? L('异常：', 'Issue: ') : L('运行中：', 'Running: ')) + String(eng).trim(), ok: ok };
+			}
+			return describe(raw);
 		};
 		var describeStorageTier = function() {
 			var direct = pickOrCheck(['storage_tier', 'tier', 'history_tier'], ['storage_tier', 'tier']);
@@ -375,17 +389,19 @@ return baseclass.extend({
 			var memMb = info.mem_total_mb != null ? info.mem_total_mb : res.mem_total_mb;
 			var memKb = info.mem_total_kb != null ? info.mem_total_kb : res.mem_total_kb;
 			var availKb = info.mem_avail_kb != null ? info.mem_avail_kb : res.mem_avail_kb;
-			var ovFree = info.overlay_free_mb != null ? info.overlay_free_mb : res.overlay_free_mb;
+			var fmtMem = function(mb) { return mb >= 1024 ? ((mb / 1024).toFixed(1) + ' GB') : (Math.round(mb) + ' MB'); };
 			var bits = [];
-			if (tier != null && String(tier).trim()) bits.push('tier=' + String(tier).trim());
-			if (memMb != null && isFinite(Number(memMb))) bits.push('RAM ' + Math.round(Number(memMb)) + ' MB');
-			else if (memKb != null && isFinite(Number(memKb))) {
-				var totMb = Math.round(Number(memKb) / 1024);
-				if (availKb != null && isFinite(Number(availKb))) bits.push('RAM ' + Math.round(Number(availKb) / 1024) + '/' + totMb + ' MB');
-				else bits.push('RAM ' + totMb + ' MB');
+			if (tier != null && String(tier).trim()) {
+				var tk = String(tier).trim().toLowerCase();
+				var tLabel = tk === 'tiny' ? L('轻量档', 'Tiny') : (tk === 'balanced' ? L('均衡档', 'Balanced') : (tk === 'archive' ? L('归档档', 'Archive') : String(tier).trim()));
+				bits.push(tLabel);
 			}
-			if (ovFree != null && isFinite(Number(ovFree))) bits.push('overlay ' + Math.round(Number(ovFree)) + ' MB free');
-			if (res.detail && String(res.detail).trim()) bits.push(String(res.detail).trim());
+			if (memMb != null && isFinite(Number(memMb))) bits.push(L('内存 ', 'RAM ') + fmtMem(Number(memMb)));
+			else if (memKb != null && isFinite(Number(memKb))) {
+				var totMb = Number(memKb) / 1024;
+				if (availKb != null && isFinite(Number(availKb))) bits.push(L('可用内存 ', 'RAM free ') + fmtMem(Number(availKb) / 1024) + ' / ' + fmtMem(totMb));
+				else bits.push(L('内存 ', 'RAM ') + fmtMem(totMb));
+			}
 			if (bits.length) {
 				if (ok == null && tier != null) ok = /^(tiny|balanced|archive)/.test(String(tier).trim().toLowerCase()) ? true : null;
 				return { text: bits.join(' · '), ok: ok };
@@ -397,15 +413,28 @@ return baseclass.extend({
 		var qcVal = (sqliteInfo && typeof sqliteInfo === 'object') ? (sqliteInfo.quick_check != null ? sqliteInfo.quick_check : (sqliteInfo.quick_check_ok != null ? sqliteInfo.quick_check_ok : sqliteInfo.integrity)) : null;
 		if (walVal == null) walVal = pickOrCheck(['wal', 'wal_check'], ['wal', 'wal_check']);
 		if (qcVal == null) qcVal = pickOrCheck(['quick_check', 'quick_check_ok'], ['quick_check', 'quick_check_ok']);
-		var walRowVal = (walVal != null || qcVal != null) ? joinVals([walVal, qcVal]) : describe(sqliteInfo);
+		var walRowVal = (walVal != null || qcVal != null) ? joinVals([walVal, qcVal]) : describeDbCheck(sqliteInfo, '历史库', 'History DB');
 		var rows = [
-			{ id: 'wal_quick_check', label: L('WAL / quick_check', 'WAL / quick_check'), val: walRowVal },
-			{ id: 'logs_db', label: L('logs.db', 'logs.db'), val: describe(pickOrCheck(['logs_db', 'logsDb'], ['logs_db', 'logsdb', 'logs_quick_check'])) },
-			{ id: 'flow_offloading', label: L('Flow Offloading', 'Flow Offloading'), val: describeFlowOffload(pickOrCheck(['flow_offloading', 'flow_offload', 'offload'], ['flow_offloading', 'flow_offload', 'offload'])) },
-			{ id: 'ctnetlink_ebpf', label: L('ctnetlink / eBPF', 'ctnetlink / eBPF'), val: describeCollectors() },
-			{ id: 'proxy_core', label: L('Proxy Core', 'Proxy Core'), val: describe(pickOrCheck(['proxy_core', 'proxy', 'proxy_engine', 'proxyengine'], ['proxy_core', 'proxy', 'proxyengine'])) },
-			{ id: 'storage_tier', label: L('Storage Tier', 'Storage Tier'), val: describeStorageTier() }
+			{ id: 'wal_quick_check', label: L('历史库 (WAL / quick_check)', 'History DB (WAL / quick_check)'), val: walRowVal },
+			{ id: 'logs_db', label: L('日志库 (logs.db)', 'Logs DB (logs.db)'), val: describeDbCheck(pickOrCheck(['logs_db', 'logsDb'], ['logs_db', 'logsdb', 'logs_quick_check']), '日志库', 'Logs DB') },
+			{ id: 'flow_offloading', label: L('硬件/软件转发加速', 'Flow Offloading'), val: describeFlowOffload(pickOrCheck(['flow_offloading', 'flow_offload', 'offload'], ['flow_offloading', 'flow_offload', 'offload'])) },
+			{ id: 'ctnetlink_ebpf', label: L('采集引擎 (ctnetlink / eBPF)', 'Collectors (ctnetlink / eBPF)'), val: describeCollectors() },
+			{ id: 'proxy_core', label: L('代理内核', 'Proxy Core'), val: describeProxyCore(pickOrCheck(['proxy_core', 'proxy', 'proxy_engine', 'proxyengine'], ['proxy_core', 'proxy', 'proxyengine'])) },
+			{ id: 'storage_tier', label: L('存储档位与内存', 'Storage Tier & RAM'), val: describeStorageTier() }
 		];
+		var modsCheck = pickOrCheck(['modules'], ['modules']);
+		if (modsCheck && typeof modsCheck === 'object') {
+			var mi = (modsCheck.info && typeof modsCheck.info === 'object') ? modsCheck.info : modsCheck;
+			var l1n = Number(mi.l1_count || 0), l2n = Number(mi.l2_count || 0), trip = Number(mi.circuit_open || 0);
+			rows.push({
+				id: 'modules',
+				label: L('扩展模块', 'Modules'),
+				val: {
+					text: L('内置 ' + l1n + ' · 外部 ' + l2n + (trip ? (' · 熔断 ' + trip) : ''), l1n + ' built-in · ' + l2n + ' external' + (trip ? (' · ' + trip + ' tripped') : '')),
+					ok: typeof modsCheck.ok === 'boolean' ? modsCheck.ok : (trip === 0)
+				}
+			});
+		}
 		var okCount = 0, badCount = 0, unknownCount = 0;
 		var rowsHtml = rows.map(function(r) {
 			var ok = r.val.ok;
@@ -413,8 +442,9 @@ return baseclass.extend({
 			var cls = ok === true ? 'is-ok' : (ok === false ? 'is-bad' : 'is-opt');
 			var pill = ok === true ? L('正常', 'OK') : (ok === false ? L('异常', 'Issue') : L('未报告', 'N/A'));
 			var mark = ok === true ? '✓' : (ok === false ? '✗' : '–');
-			return '<div class="zora-check-item ' + cls + '" data-doctor-check="' + esc(r.id) + '" style="padding:8px 11px;">' +
-				'<div class="zora-check-left"><span class="zora-check-mark">' + mark + '</span><div><div class="zora-check-name">' + esc(r.label) + '</div><div class="zora-check-detail mono">' + esc(r.val.text) + '</div></div></div>' +
+			var titleAttr = r.val.title ? (' title="' + esc(r.val.title) + '"') : '';
+			return '<div class="zora-check-item ' + cls + '" data-doctor-check="' + esc(r.id) + '"' + titleAttr + ' style="padding:8px 11px;">' +
+				'<div class="zora-check-left"><span class="zora-check-mark">' + mark + '</span><div><div class="zora-check-name">' + esc(r.label) + '</div><div class="zora-check-detail">' + esc(r.val.text) + '</div></div></div>' +
 				'<span class="badge-pill is-xs ' + (ok === true ? 'is-ok' : (ok === false ? 'is-danger' : 'is-warn')) + '">' + esc(pill) + '</span></div>';
 		}).join('');
 		return {

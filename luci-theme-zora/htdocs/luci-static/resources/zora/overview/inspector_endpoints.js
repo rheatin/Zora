@@ -65,7 +65,6 @@ return baseclass.extend({
 				if (self._inspEpToken !== token) return;
 				self._inspEpBusy = false;
 				if (!document.body.contains(body)) return;
-				if (silent && self.drawerEl && self.drawerEl.querySelector('.zora-ep-row:hover, .zora-app-dev-card:hover')) return;
 				var drawerSc = self.drawerEl ? self.drawerEl.scrollTop : 0, bodySc = body.scrollTop;
 				res = res || {};
 				var resolvedApp = res.app || appName, resolvedCls = res.app_class || appClass || '';
@@ -260,10 +259,6 @@ return baseclass.extend({
 				if (self._inspEpToken !== token) return;
 				self._inspEpBusy = false;
 				if (!document.body.contains(body)) return;
-				if (silent && self.drawerEl && self.drawerEl.querySelector('.zora-ep-row:hover, .zora-app-dev-card:hover')) {
-					if (typeof doneCb === 'function') doneCb();
-					return;
-				}
 				var drawerSc = self.drawerEl ? self.drawerEl.scrollTop : 0, bodySc = body.scrollTop;
 				res = res || {};
 				var prevIp = resolvedIp;

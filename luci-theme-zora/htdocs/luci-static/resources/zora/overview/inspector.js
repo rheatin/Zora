@@ -286,19 +286,38 @@ return baseclass.extend({
 				'<section class="zora-dh-wrap" id="zora-insp-history" aria-label="' + esc(Ltxt('流量时光轴', 'Traffic Timeline')) + '"></section>' +
 				(!dev.mac && dev.ingress ? ('<div class="zora-drawer-stat-bar"><div class="switch-info"><span class="switch-title">' + Ltxt('隧道接入终端', 'Tunnel Ingress Peer') + ' ' + ingressTagHtml(dev) + '</span><span class="switch-desc">' + Ltxt('经由 ' + esc(dev.ingress_tag || dev.ingress) + ' 隧道连入 · 方向按家庭宽带出口统计（访问家里内网影音/NAS 计为宽带上传）', 'Connected via ' + esc(dev.ingress_tag || dev.ingress) + ' tunnel · Directions reflect home WAN exit (LAN media/NAS counts as WAN upload)') + '</span></div><button type="button" class="btn-ghost is-xs" id="zora-insp-tunnel-btn">' + Ltxt('隧道设置', 'Tunnel Settings') + '</button></div>') : '') +
 				(dev.mac ? ('<div class="zora-drawer-sec is-divided"><div class="zora-drawer-sec-head"><span>' + Ltxt('设备备注名称', 'Client Alias') + '</span></div><div class="zora-inline-form"><input type="text" class="zora-input" id="zora-insp-rename-inp" value="' + esc(dev.rawHost || '') + '" placeholder="' + esc(dev.vendor ? (Ltxt('输入设备名称 (厂商: ', 'Client name (Vendor: ') + dev.vendor + ')') : Ltxt('输入设备名称，留空清除', 'Enter alias (blank to clear)')) + '"><button type="button" class="btn-tactile" id="zora-insp-rename-btn">' + Ltxt('改名', 'Rename') + '</button></div></div>') : '') +
-				((deviceId || modeNorm || mergeKey || isMerged || dev.mac || dev.ip) ? ('<div class="zora-drawer-sec is-divided" id="zora-insp-identity-box" style="gap:8px;">' +
-					'<div class="zora-drawer-sec-head"><span>' + Ltxt('设备身份与合并', 'Device Identity & Merge') + '</span></div>' +
-					'<div class="zora-muted-note mono zora-insp-id-meta" id="zora-insp-identity-meta">device_id: ' + esc(deviceId || Ltxt('未提供', 'unavailable')) + ' · identity_mode: ' + esc(modeNorm || Ltxt('未提供', 'unavailable')) + '</div>' +
-					'<div class="zora-inline-form">' +
-						'<button type="button" class="btn-tactile is-sm' + (modeNorm === 'mac' ? ' is-primary' : '') + '" id="zora-insp-pin-mac" data-insp-pin="mac">' + Ltxt('固定 MAC', 'Pin MAC') + '</button>' +
-						'<button type="button" class="btn-tactile is-sm' + (modeNorm === 'ip' ? ' is-primary' : '') + '" id="zora-insp-pin-ip" data-insp-pin="ip">' + Ltxt('固定 IP', 'Pin IP') + '</button>' +
-					'</div>' +
-					'<div class="zora-inline-form">' +
-						'<input type="text" class="zora-input mono" id="zora-insp-merge-target" placeholder="' + esc(Ltxt('目标 device_id', 'Target device_id')) + '" aria-label="' + esc(Ltxt('目标 device_id', 'Target device_id')) + '">' +
-						'<button type="button" class="btn-tactile is-sm" id="zora-insp-merge-btn">' + Ltxt('合并设备', 'Merge') + '</button>' +
-						(mergeKey ? '<button type="button" class="btn-ghost is-sm is-danger-txt" id="zora-insp-merge-undo-btn">' + Ltxt('撤销合并', 'Undo Merge') + '</button>' : '') +
-					'</div>' +
-				'</div>') : '') +
+				((deviceId || modeNorm || mergeKey || isMerged || dev.mac || dev.ip) ? (function() {
+					var seenIds = {}, mergeOpts = ['<option value="">' + esc(Ltxt('选择要合并的目标设备…', 'Select target device…')) + '</option>'];
+					var addMergeCandidate = function(cand) {
+						if (!cand) return;
+						var cid = String(cand.device_id || cand.deviceId || '').trim();
+						if (!cid || cid === deviceId || seenIds[cid]) return;
+						seenIds[cid] = 1;
+						var cname = zrpc.stripEmoji(cand.host || cand.name || cand.vendor || '') || cand.ip || cand.mac || cid;
+						var cmeta = [cand.ip || '', cand.mac || ''].filter(Boolean).join(' · ');
+						mergeOpts.push('<option value="' + esc(cid) + '">' + esc(cname + (cmeta ? (' (' + cmeta + ')') : '')) + '</option>');
+					};
+					asArr(self.devInv).forEach(addMergeCandidate);
+					asArr(self.trafficClients && self.trafficClients.devices).forEach(addMergeCandidate);
+					return '<details class="zora-drawer-sec is-divided zora-insp-id-fold" id="zora-insp-identity-box">' +
+						'<summary class="zora-insp-id-summary"><span>' + Ltxt('设备身份与合并', 'Device Identity & Merge') + '</span><span class="zora-insp-id-fold-hint mono">' + esc(modeNorm || '') + '</span></summary>' +
+						'<div class="zora-insp-id-body">' +
+							'<div class="zora-insp-id-meta-row">' +
+								'<span class="zora-muted-note mono zora-insp-id-meta" id="zora-insp-identity-meta">device_id: ' + esc(deviceId || Ltxt('未提供', 'unavailable')) + ' · identity_mode: ' + esc(modeNorm || Ltxt('未提供', 'unavailable')) + '</span>' +
+								(deviceId ? '<button type="button" class="btn-ghost is-xs" id="zora-insp-id-copy">' + esc(Ltxt('复制', 'Copy')) + '</button>' : '') +
+							'</div>' +
+							'<div class="zora-inline-form">' +
+								'<button type="button" class="btn-tactile is-sm' + (modeNorm === 'mac' ? ' is-primary' : '') + '" id="zora-insp-pin-mac" data-insp-pin="mac">' + Ltxt('固定 MAC', 'Pin MAC') + '</button>' +
+								'<button type="button" class="btn-tactile is-sm' + (modeNorm === 'ip' ? ' is-primary' : '') + '" id="zora-insp-pin-ip" data-insp-pin="ip">' + Ltxt('固定 IP', 'Pin IP') + '</button>' +
+							'</div>' +
+							'<div class="zora-inline-form">' +
+								'<select class="zora-select" id="zora-insp-merge-target" aria-label="' + esc(Ltxt('目标设备', 'Target device')) + '">' + mergeOpts.join('') + '</select>' +
+								'<button type="button" class="btn-tactile is-sm" id="zora-insp-merge-btn">' + Ltxt('合并设备', 'Merge') + '</button>' +
+								(mergeKey ? '<button type="button" class="btn-ghost is-sm is-danger-txt" id="zora-insp-merge-undo-btn">' + Ltxt('撤销合并', 'Undo Merge') + '</button>' : '') +
+							'</div>' +
+						'</div>' +
+					'</details>';
+				})() : '') +
 				(dev.ip ? (
 					'<div class="zora-drawer-sec is-divided" id="zora-insp-limit-box" style="gap:12px;">' +
 						zui.buildLogSliderHtml({ inputId: 'zora-rng-dncap', label: Ltxt('下行限速', 'Download Limit'), value: initD, unit: 'Mbps', unitShort: 'M', max: 10000, stops: [0, 5, 10, 25, 50, 100, 300, 1000, 10000], labels: [Ltxt('不限', 'Unl'), '5M', '10M', '25M', '50M', '100M', '300M', '1G', '10G'] }) +
@@ -389,12 +408,14 @@ return baseclass.extend({
 					});
 				});
 			});
+			var idCopyBtn = dom.byId('zora-insp-id-copy');
+			if (idCopyBtn && deviceId) idCopyBtn.addEventListener('click', function() { if (F.copyText) F.copyText(deviceId, deviceId); });
 			var mergeBtn = dom.byId('zora-insp-merge-btn'), mergeInp = dom.byId('zora-insp-merge-target');
 			if (mergeBtn && mergeInp) {
 				mergeBtn.addEventListener('click', function() {
 					var targetId = String(mergeInp.value || '').trim();
 					if (!deviceId) { toast(Ltxt('后端未提供 device_id', 'Backend did not provide device_id'), 'warn'); return; }
-					if (!targetId) { toast(Ltxt('请输入目标 device_id', 'Enter a target device_id'), 'warn'); return; }
+					if (!targetId) { toast(Ltxt('请选择要合并的目标设备', 'Select a target device to merge into'), 'warn'); return; }
 					if (targetId === deviceId) { toast(Ltxt('不能合并到自身', 'Cannot merge a device into itself'), 'warn'); return; }
 					confirmIdentityAction(Ltxt('确认将 ' + deviceId + ' 合并到 ' + targetId + '？合并可撤销。', 'Merge ' + deviceId + ' into ' + targetId + '? This can be undone.'), {
 						title: Ltxt('合并设备', 'Merge Devices'), confirmText: Ltxt('合并', 'Merge')
@@ -509,7 +530,6 @@ return baseclass.extend({
 		if (top.kind === 'app' || top.kind === 'devapp') {
 			if (typeof this._inspEpRefresh !== 'function' || this._inspEpBusy) return;
 			if (this.livePaused || document.hidden || !this.drawerEl || !this.drawerEl.classList.contains('is-open')) return;
-			if (this.drawerEl.querySelector('.zora-ep-row:hover, .zora-app-dev-card:hover')) return;
 			this._inspEpRefresh();
 		}
 	},
