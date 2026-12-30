@@ -372,12 +372,10 @@ pub(crate) fn install_and_control_procd(
                 let _ = Command::new(&init_path).arg(op).status();
             }
         }
-        "remove" => {
-            if init_path.is_file() {
-                let _ = Command::new(&init_path).arg("stop").status();
-                let _ = Command::new(&init_path).arg("disable").status();
-                let _ = fs::remove_file(&init_path);
-            }
+        "remove" if init_path.is_file() => {
+            let _ = Command::new(&init_path).arg("stop").status();
+            let _ = Command::new(&init_path).arg("disable").status();
+            let _ = fs::remove_file(&init_path);
         }
         _ => {}
     }
