@@ -493,6 +493,28 @@ impl HistoryDb {
         Ok(())
     }
 
+    /// Copy the full committed database into a new file atomically using SQLite VACUUM INTO.
+    /// The caller supplies a non-existent target path and renames it into place only after success.
+    pub(crate) fn vacuum_into(&mut self, dest: &Path) -> Result<(), String> {
+        if !self.writable {
+            return Err("history.db is read-only".to_string());
+        }
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+        }
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let escaped = dest.to_string_lossy().replace('\'', "''");
+        if let Err(e) = self
+            .conn
+            .execute_batch(&format!("VACUUM INTO '{}'", escaped))
+        {
+            let _ = fs::remove_file(dest);
+            return Err(format!("VACUUM INTO failed: {e}"));
+        }
+        chmod_sqlite_files(dest);
+        Ok(())
+    }
+
     /// Replace proxy ledger tables transactionally (small config-like counters; mutation paths).
     pub(crate) fn replace_proxy_ledger(&mut self, ledger: &AppLedgerDoc) -> Result<(), String> {
         if !self.writable {
@@ -1889,6 +1911,15 @@ fn quick_check_existing(path: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Ok(());
     }
+    if fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
+        use std::io::Read;
+        let mut header = [0u8; 16];
+        let mut f = fs::File::open(path).map_err(|e| format!("open header failed: {e}"))?;
+        let ok = f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0";
+        if !ok {
+            return Err("invalid SQLite header".to_string());
+        }
+    }
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
@@ -1920,14 +1951,18 @@ fn quarantine_corrupt_db(path: &Path, _reason: &str) -> Result<PathBuf, String> 
     }
     for suffix in ["-wal", "-shm"] {
         let src = PathBuf::from(format!("{}{}", path.display(), suffix));
-        if src.exists() {
-            let mut dst = PathBuf::from(format!("{}.corrupt.{}", src.display(), ts));
-            let mut k = 1u64;
-            while dst.exists() {
-                dst = PathBuf::from(format!("{}.corrupt.{}.{}", src.display(), ts, k));
-                k += 1;
-            }
-            let _ = fs::rename(&src, &dst);
+        if !src.exists() {
+            continue;
+        }
+        let dst = PathBuf::from(format!("{}{}", backup.display(), suffix));
+        if let Err(rename_err) = fs::rename(&src, &dst) {
+            fs::remove_file(&src).map_err(|remove_err| {
+                format!(
+                    "cannot quarantine or remove {}{}: rename failed ({rename_err}); remove failed ({remove_err})",
+                    path.display(),
+                    suffix
+                )
+            })?;
         }
     }
     Ok(backup)
@@ -2429,6 +2464,37 @@ mod tests {
         assert!(!day.is_hourly());
         assert_eq!(day.app_rows()["M"].m, 1440);
         assert_eq!(day.app_rows()["M"].b, 200);
+    }
+
+
+    #[test]
+    fn test_quarantine_corrupt_db_moves_wal_and_shm_sidecars() {
+        let dir = TempRoot::new("corrupt-sidecars");
+        let path = dir.state().join(HISTORY_DB_FILE);
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let shm = PathBuf::from(format!("{}-shm", path.display()));
+        fs::write(&path, b"not a sqlite db").unwrap();
+        fs::write(&wal, b"corrupt-wal-bytes").unwrap();
+        fs::write(&shm, b"corrupt-shm-bytes").unwrap();
+        let _db = HistoryDb::open_writable(&path).expect("self-heal opens fresh DB");
+        assert!(path.exists(), "fresh healthy history.db must exist");
+        let mut backup = None;
+        for entry in fs::read_dir(dir.state()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("history.db.corrupt.")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+            {
+                backup = Some(entry.path());
+            }
+        }
+        let backup = backup.expect("main backup must exist");
+        assert_eq!(fs::read(&backup).unwrap(), b"not a sqlite db");
+        let backup_wal = PathBuf::from(format!("{}-wal", backup.display()));
+        let backup_shm = PathBuf::from(format!("{}-shm", backup.display()));
+        assert_eq!(fs::read(&backup_wal).unwrap(), b"corrupt-wal-bytes");
+        assert_eq!(fs::read(&backup_shm).unwrap(), b"corrupt-shm-bytes");
+        assert!(!wal.exists() || fs::read(&wal).map(|b| b != b"corrupt-wal-bytes").unwrap_or(true));
     }
 
 }

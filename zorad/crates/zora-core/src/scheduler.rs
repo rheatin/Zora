@@ -3152,8 +3152,10 @@ impl ZoraDispatcher {
                 let cur_bsec = mring.bucket_sec().max(1);
                 let hot_keep_frames = (3600 / cur_bsec as usize).max(1);
                 if mring.max_frames() < hot_keep_frames + 20 {
-                    let pol =
-                        read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
+                    let pol = read_storage_policy_for_mem(
+                        &self.cfg.state_dir,
+                        self.mem_total_mb.load(Ordering::Relaxed),
+                    );
                     if pol.timeslice_archive_days > 0 {
                         let cap = crate::timeslice::effective_minute_ring_cap_for_bucket(
                             pol.timeslice_1m_hours as u32,
@@ -3173,18 +3175,9 @@ impl ZoraDispatcher {
                 mring.max_flows()
             };
             let max_frames_2s = self.snapshot_2s_cap.load(Ordering::Relaxed);
-            // Keep the 2x frame ceiling only where on-demand 1s sampling is supported;
-            // tiny tier avoids the 2x ring expansion entirely.
-            let max_frames = if self.supports_1s_sampling() {
-                max_frames_2s.saturating_mul(2)
-            } else {
-                max_frames_2s
-            };
-            let retain_secs = if self.supports_1s_sampling() {
-                max_frames_2s.saturating_mul(2) as u64
-            } else {
-                max_frames_2s as u64
-            };
+            // Tiny/read-only keep 1x frames (no 2x 1s ring expansion) but always retain
+            // the full 2s-frame time window (e.g. 150 frames -> 300s).
+            let (max_frames, retain_secs) = self.snapshot_ring_limits(max_frames_2s);
             let mut ring = self
                 .snapshot_ring
                 .lock()
@@ -4562,6 +4555,7 @@ impl ZoraDispatcher {
         }
 
         let now = now_unix_secs();
+        self.refresh_storage_tier_cache(false, None);
 
         // 4a. Expire timed bans & evaluate active curfew schedules (never runs fw4 reload)
         let exp = self.rpc_expire().await;
@@ -4652,7 +4646,7 @@ impl ZoraDispatcher {
     /// (120s soft / 60s hard) so normal 61–90 MiB RSS on 2 GB routers has 0 hits and
     /// sustained pressure never spams `evlog` on every tick.
     pub(crate) fn enforce_adaptive_memory_watermark(&self, now_sec: u64) -> (MemoryCredibility, bool) {
-        let total_mb = read_meminfo().total_mb;
+        let total_mb = self.mem_total_mb.load(Ordering::Acquire);
         let (rss_kb, hwm_kb) = read_proc_self_memory_kb();
         let evicted = self.enforce_adaptive_memory_watermark_for(rss_kb, total_mb, now_sec);
         let (soft_limit_kb, hard_limit_kb) = adaptive_memory_limits_for_mem_mb(total_mb);
@@ -4946,7 +4940,10 @@ impl ZoraDispatcher {
         {
             return;
         }
-        let pol = read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
+        let pol = read_storage_policy_for_mem(
+            &self.cfg.state_dir,
+            self.mem_total_mb.load(Ordering::Relaxed),
+        );
         let bsec = crate::state::normalize_timeslice_bucket_sec(pol.timeslice_bucket_sec);
         let hot_keep_frames = (3600 / bsec as usize).max(1);
         let keep_hot = if force { 0 } else { hot_keep_frames };
@@ -5196,7 +5193,7 @@ impl ZoraDispatcher {
     /// `appstats_registry()` lock, preserves buffered RAM deltas, applies the mutation to a
     /// cloned in-memory ledger, writes both durable state and tmpfs atomically (`0o644`),
     /// retires legacy split files, and refreshes `ledger_key`.
-    pub(crate) fn mutate_app_ledger<R>(
+    pub(crate) async fn mutate_app_ledger<R>(
         &self,
         fallback_day: &str,
         mutate: impl FnOnce(&mut AppLedgerDoc) -> Result<(R, bool), String>,
@@ -5210,54 +5207,67 @@ impl ZoraDispatcher {
         let devapps_ckpt = self.state_path("devapps.json");
         let reg_key = (self.cfg.state_dir.clone(), self.cfg.tmp_dir.clone());
         let sqlite_only = self.sqlite_only_history();
-        let mut reg = appstats_registry()
-            .lock()
-        .unwrap_or_else(|e| e.into_inner());
-        let st = reg.entry(reg_key).or_default();
-        let migrated = if sqlite_only {
-            if !st.ledger_loaded {
-                st.ledger = AppLedgerDoc::new_v2(fallback_day);
-                st.ledger.day = fallback_day.to_string();
-                st.ledger_loaded = true;
-            }
-            false
-        } else {
-            st.sync_ledger_from_disk(
-                &appstats_tmp,
-                &appstats_ckpt,
-                &devapps_tmp,
-                &devapps_ckpt,
-                fallback_day,
-            )
-        };
-        let mut next = st.ledger.clone();
-        let (out, want_persist) = mutate(&mut next)?;
         if sqlite_only {
-            st.ledger = next;
-            st.ledger_loaded = true;
-            st.ledger_dirty = true;
-            st.ledger_ckpt_dirty = true;
-            let proxy_only = AppLedgerDoc {
-                proxy: st.ledger.proxy.clone(),
-                node: st.ledger.node.clone(),
-                ph: st.ledger.ph.clone(),
-                pdays: st.ledger.pdays.clone(),
-                ..AppLedgerDoc::default()
-            };
-            drop(reg);
-            if want_persist || migrated {
-                let mut guard = self
-                    .history_db
+            let (out, do_sync, proxy_only) = {
+                let mut reg = appstats_registry()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(db) = guard.as_mut() {
-                    if let Err(e) = db.replace_proxy_ledger(&proxy_only) {
-                        warn!(error = %e, "history.db proxy ledger sync failed");
+                let st = reg.entry(reg_key).or_default();
+                if !st.ledger_loaded {
+                    st.ledger = AppLedgerDoc::new_v2(fallback_day);
+                    st.ledger.day = fallback_day.to_string();
+                    st.ledger_loaded = true;
+                }
+                let mut next = st.ledger.clone();
+                let (out, want_persist) = mutate(&mut next)?;
+                st.ledger = next;
+                st.ledger_loaded = true;
+                st.ledger_dirty = true;
+                st.ledger_ckpt_dirty = true;
+                let proxy_only = AppLedgerDoc {
+                    proxy: st.ledger.proxy.clone(),
+                    node: st.ledger.node.clone(),
+                    ph: st.ledger.ph.clone(),
+                    pdays: st.ledger.pdays.clone(),
+                    ..AppLedgerDoc::default()
+                };
+                (out, want_persist, proxy_only)
+            };
+            if do_sync {
+                let db_arc = Arc::clone(&self.history_db);
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(db) = guard.as_mut() {
+                        db.replace_proxy_ledger(&proxy_only)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => warn!(error = %e, "history.db proxy ledger sync failed"),
+                    Err(e) => {
+                        warn!(error = %e, "history.db proxy ledger sync blocking task failed")
                     }
                 }
             }
             return Ok(out);
         }
+
+        let mut reg = appstats_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let st = reg.entry(reg_key).or_default();
+        let migrated = st.sync_ledger_from_disk(
+            &appstats_tmp,
+            &appstats_ckpt,
+            &devapps_tmp,
+            &devapps_ckpt,
+            fallback_day,
+        );
+        let mut next = st.ledger.clone();
+        let (out, want_persist) = mutate(&mut next)?;
         let persist = want_persist || migrated;
         if !persist {
             st.ledger = next;
@@ -6336,6 +6346,8 @@ pub fn spawn_background_schedulers(
                         }
                     }
                     _ = iv_1s.tick() => {
+                        // Throttled to once per 60s inside; normally only an atomic timestamp check.
+                        dispatcher.refresh_storage_tier_cache(false, None);
                         let now_ms = dispatcher.mono_ms();
                         let want_1s = dispatcher.supports_1s_sampling()
                             && dispatcher.is_1s_demand_active_at(now_ms);
@@ -9444,7 +9456,7 @@ exec sleep 60
         }
 
         // Mutating RPC must preserve the buffered delta while clearing proxy ledger fields.
-        let pruned = disp.rpc_proxyledgerprune(&json!({"mode": "all"}));
+        let pruned = disp.rpc_proxyledgerprune(&json!({"mode": "all"})).await;
         assert_eq!(pruned["success"], true);
         let st_after = serde_json::to_value(
             disp.load_ledger_merged_range(&today, Some(&today), Some(&today)),
@@ -10193,7 +10205,7 @@ exec sleep 60
         );
         disp.flush_appstats_and_devapps(now + 5, true);
         disp.sched_flush_checkpoints(true).await;
-        assert_eq!(disp.rpc_proxyledgerprune(&json!({"mode": "stale"}))["success"], true);
+        assert_eq!(disp.rpc_proxyledgerprune(&json!({"mode": "stale"})).await["success"], true);
         assert_eq!(
             disp.rpc_storagepolicyset(&json!({"payload": {"app_days": 14}}))
                 .await["success"],
@@ -10480,7 +10492,202 @@ exec sleep 60
             .unwrap();
         assert_eq!(caps2["history_db_path"], json!(alt_s));
         assert_eq!(caps2["sqlite_only"], json!(true));
-        assert_eq!(disp2.history_db_path, alt);
+        assert_eq!(disp2.active_history_db_path(), alt);
+    }
+
+
+    #[tokio::test]
+    async fn test_tiny_and_readonly_keep_full_snapshot_retention_window() {
+        // read_only: 1x frames cap, but full 2s-frame time window retained unconditionally.
+        let ro_dir = TestDir::new("snap-window-ro");
+        let ro = build_test_dispatcher(&ro_dir, true).await;
+        assert!(!ro.supports_1s_sampling());
+        assert_eq!(ro.snapshot_ring_limits(150), (150, 300));
+        assert_eq!(ro.snapshot_ring_limits(150), (150usize, 150u64 * 2));
+
+        // tiny tier: 1x frame cap, still full 300s retention; storagepolicyset resize keeps it.
+        let dir = TestDir::new("snap-window-tiny");
+        let disp = build_test_dispatcher(&dir, false).await;
+        disp.set_storage_tier_for_test(crate::state::StorageTier::Tiny);
+        assert!(!disp.supports_1s_sampling());
+        assert_eq!(disp.snapshot_ring_limits(150), (150, 300));
+        let base = 1_700_000_000u64;
+        {
+            let mut ring = disp.snapshot_ring.lock().unwrap();
+            ring.clear();
+            for i in 0..150u64 {
+                ring.push_back(crate::timeslice::TickSnapshot {
+                    ts: base + i * 2,
+                    dt_ms: 2000,
+                    dn_bytes: 0,
+                    up_bytes: 0,
+                    dn_bps: 1,
+                    up_bps: 1,
+                    clients: Vec::new(),
+                    apps: Vec::new(),
+                    flows: Vec::new(),
+                    total_clients: 0,
+                    total_apps: 0,
+                    total_flows: 0,
+                });
+            }
+        }
+        let res = disp
+            .rpc_storagepolicyset(&json!({"payload": {"app_days": 7}}))
+            .await;
+        assert_eq!(res["success"], true);
+        let ring = disp.snapshot_ring.lock().unwrap();
+        assert_eq!(ring.len(), 150, "tiny tier must keep 1x ring (no 2x expansion)");
+        assert_eq!(ring.front().unwrap().ts, base, "full 300s window must be retained");
+    }
+
+    #[tokio::test]
+    async fn test_history_db_path_live_migration_preserves_history_across_reopen_and_restart() {
+        let dir = TestDir::new("history-migrate");
+        let now = now_unix_secs();
+        let mac = "aa:bb:cc:dd:ee:10";
+        let disp = build_test_dispatcher(&dir, false).await;
+        disp.record_app_flow_deltas(
+            now,
+            &[FlowDeltaEvent {
+                dev_ip: "192.168.1.10".to_string(),
+                dst_ip: "93.184.216.34".to_string(),
+                domain: "video.example.com".to_string(),
+                app: "VideoApp".to_string(),
+                up: 100,
+                dn: 400,
+                is_proxy: true,
+                outbound: "Proxy".to_string(),
+                node: "HK-01".to_string(),
+            }],
+        );
+        write_json_atomic(
+            &dir.tmp().join("zora-presence.json"),
+            &json!({
+                "created_ts": now - 10,
+                "last_sample": now,
+                "last_flush": now,
+                "dirty": false,
+                "devs": {
+                    mac: {"mac": mac, "ip": "192.168.1.10", "name": "Laptop", "vendor": "Acme", "online": true,
+                          "online_since": now - 10, "offline_since": 0, "last_seen": now, "first_seen": now - 100,
+                          "slots": { ((now / 900) * 900).to_string(): 2u64 }}
+                },
+                "events": [{"ts": now - 5, "kind": "online", "mac": mac, "ip": "192.168.1.10", "name": "Laptop", "vendor": "Acme", "duration_s": 0, "inferred": false}]
+            }),
+            0o644,
+        )
+        .unwrap();
+        disp.flush_history_db(now + 1, true);
+        let old_path = disp.active_history_db_path();
+        assert_eq!(old_path, dir.state().join("history.db"));
+        assert_eq!(disp.rpc_appstats(&json!({"range": "today"}))["total_bytes"], json!(500));
+
+        // Failed switch must leave active DB + policy + history untouched.
+        let bad = disp
+            .rpc_storagepolicyset(&json!({"payload": {"history_db_path": "relative.db"}}))
+            .await;
+        assert_eq!(bad["success"], json!(false));
+        assert_eq!(disp.active_history_db_path(), old_path);
+        assert_eq!(disp.configured_history_db_path(), old_path);
+        assert_eq!(disp.rpc_appstats(&json!({"range": "today"}))["total_bytes"], json!(500));
+
+        // Live atomic migration + reopen swaps active DB and path immediately.
+        let alt_dir = dir.root.join("alt");
+        fs::create_dir_all(&alt_dir).unwrap();
+        let alt = alt_dir.join("history.db");
+        let alt_s = alt.to_string_lossy().into_owned();
+        let ok = disp
+            .rpc_storagepolicyset(&json!({"payload": {"history_db_path": alt_s}}))
+            .await;
+        assert_eq!(ok["success"], json!(true), "{ok}");
+        assert_eq!(disp.active_history_db_path(), alt);
+        assert_eq!(disp.configured_history_db_path(), alt);
+        assert!(alt.exists(), "migrated history.db must exist immediately");
+        assert_eq!(ok["storage"]["active_history_db_path"], json!(alt_s));
+        assert_eq!(ok["storage"]["configured_history_db_path"], json!(alt_s));
+        assert_eq!(ok["storage"]["restart_required"], json!(false));
+        let caps = zora_ubus::UbusHandler::invoke(disp.as_ref(), "capabilities", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(caps["active_history_db_path"], json!(alt_s));
+        assert_eq!(caps["configured_history_db_path"], json!(alt_s));
+        assert_eq!(caps["restart_required"], json!(false));
+        assert_eq!(disp.rpc_appstats(&json!({"range": "today"}))["total_bytes"], json!(500));
+        assert_eq!(
+            disp.rpc_devapps(&json!({"ip": "192.168.1.10", "range": "today"}))["total_bytes"],
+            json!(500)
+        );
+        assert_eq!(
+            disp.load_proxy_ledger_doc().proxy.get("Proxy").copied(),
+            Some(500)
+        );
+        let dt = zora_api::RpcDispatcher::dispatch(disp.as_ref(), "devicetimeline", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(dt["events"].as_array().unwrap().len(), 1);
+        assert!(old_path.exists(), "old DB is preserved as a safe backup");
+
+        // Restart opens the newly configured path and still sees all history.
+        drop(disp);
+        let disp2 = build_test_dispatcher(&dir, false).await;
+        assert_eq!(disp2.active_history_db_path(), alt);
+        assert_eq!(disp2.configured_history_db_path(), alt);
+        assert_eq!(disp2.rpc_appstats(&json!({"range": "today"}))["total_bytes"], json!(500));
+        assert_eq!(
+            disp2.rpc_devapps(&json!({"ip": "192.168.1.10", "range": "today"}))["total_bytes"],
+            json!(500)
+        );
+        assert_eq!(
+            disp2.load_proxy_ledger_doc().proxy.get("Proxy").copied(),
+            Some(500)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_readonly_sqlite_only_presence_falls_back_to_history_db_when_tmpfs_cold() {
+        let dir = TestDir::new("readonly-presence-db");
+        let now = now_unix_secs();
+        let mac = "aa:bb:cc:dd:ee:20";
+        write_json_atomic(
+            &dir.state().join("presence.json"),
+            &json!({
+                "created_ts": now - 10,
+                "last_sample": now,
+                "last_flush": now,
+                "dirty": false,
+                "devs": {
+                    mac: {"mac": mac, "ip": "192.168.1.20", "name": "Phone", "vendor": "Acme", "online": true,
+                          "online_since": now - 10, "offline_since": 0, "last_seen": now, "first_seen": now - 100,
+                          "slots": { ((now / 900) * 900).to_string(): 2u64 }}
+                },
+                "events": [{"ts": now - 5, "kind": "online", "mac": mac, "ip": "192.168.1.20", "name": "Phone", "vendor": "Acme", "duration_s": 0, "inferred": false}]
+            }),
+            0o644,
+        )
+        .unwrap();
+        let disp = build_test_dispatcher(&dir, false).await;
+        disp.flush_history_db(now + 1, true);
+        assert!(disp.sqlite_only_history());
+        let _ = fs::remove_file(dir.tmp().join("zora-presence.json"));
+        drop(disp);
+
+        let ro = build_test_dispatcher(&dir, true).await;
+        assert!(ro.sqlite_only_history());
+        assert!(!dir.tmp().join("zora-presence.json").exists());
+        let lite = ro.load_presence_lite().expect("db presence fallback for lite");
+        assert!(lite.devs.unwrap().contains_key(mac));
+        let full = ro.load_presence_full().expect("db presence fallback for full");
+        assert_eq!(full.events.len(), 1);
+        let dt = zora_api::RpcDispatcher::dispatch(ro.as_ref(), "devicetimeline", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(dt["events"].as_array().unwrap().len(), 1);
+        assert!(dt["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["mac"] == json!(mac)));
     }
 
 }

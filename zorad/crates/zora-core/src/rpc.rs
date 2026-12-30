@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader};
 use std::net::Ipv6Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -146,9 +146,17 @@ pub struct ZoraDispatcher {
     /// Monotonic epoch seconds of the last history.db batched checkpoint.
     pub(crate) last_history_db_flush_ts: AtomicU64,
     /// Active history.db path (default `<state_dir>/history.db` or policy override).
-    pub(crate) history_db_path: PathBuf,
+    pub(crate) history_db_path: std::sync::RwLock<PathBuf>,
     /// True once `history.db` imported legacy JSON (`meta.json_imported_v1=1`): JSON history dual-writes stop.
     pub(crate) sqlite_only_history: AtomicBool,
+    /// Cached total RAM MB sampled once at startup (never re-read on hot paths).
+    pub(crate) mem_total_mb: AtomicU64,
+    /// Cached adaptive StorageTier code (0=tiny, 1=balanced, 2=archive).
+    pub(crate) storage_tier_code: AtomicU8,
+    /// Cached supports-on-demand-1s flag derived from tier + read_only.
+    pub(crate) supports_1s_cached: AtomicBool,
+    /// Epoch seconds of the last storage-tier refresh.
+    pub(crate) last_tier_refresh_ts: AtomicU64,
     /// Async serializer preventing overlapping `rpc_honkpoll` executions from racing on RAM baselines.
     pub(crate) honkpoll_lock: tokio::sync::Mutex<()>,
     /// Monotonic milliseconds of the last active 1s live-sampling demand.
@@ -242,6 +250,17 @@ impl ZoraDispatcher {
             .as_ref()
             .map(|db| db.sqlite_only_enabled())
             .unwrap_or(false);
+        let startup_tier = crate::state::classify_storage_tier(
+            mem_mb,
+            crate::state::free_mb_for_path(&history_path),
+        );
+        let startup_supports_1s =
+            !cfg.read_only && startup_tier != crate::state::StorageTier::Tiny;
+        let startup_tier_code = match startup_tier {
+            crate::state::StorageTier::Tiny => 0u8,
+            crate::state::StorageTier::Balanced => 1u8,
+            crate::state::StorageTier::Archive => 2u8,
+        };
         let disp = Self {
             cfg,
             cache,
@@ -275,8 +294,12 @@ impl ZoraDispatcher {
             traffic_ram: Mutex::new(traffic_ram),
             history_db: Arc::new(Mutex::new(history_db)),
             last_history_db_flush_ts: AtomicU64::new(now_sec),
-            history_db_path: history_path,
+            history_db_path: std::sync::RwLock::new(history_path),
             sqlite_only_history: AtomicBool::new(sqlite_only),
+            mem_total_mb: AtomicU64::new(mem_mb),
+            storage_tier_code: AtomicU8::new(startup_tier_code),
+            supports_1s_cached: AtomicBool::new(startup_supports_1s),
+            last_tier_refresh_ts: AtomicU64::new(now_sec.max(1)),
             honkpoll_lock: tokio::sync::Mutex::new(()),
             last_1s_demand_ms: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -291,28 +314,89 @@ impl ZoraDispatcher {
         self.sqlite_only_history.load(Ordering::Acquire)
     }
 
+    /// Active history.db path currently opened by this dispatcher.
+    pub(crate) fn active_history_db_path(&self) -> PathBuf {
+        self.history_db_path
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Effective configured history.db path (policy override validated, else state default).
     pub(crate) fn configured_history_db_path(&self) -> PathBuf {
         let pol = crate::state::read_storage_policy(&self.cfg.state_dir);
         crate::state::resolve_history_db_path(&self.cfg.state_dir, &pol)
     }
 
-    /// Adaptive storage tier from RAM and free space on the history.db mount.
+    fn decode_storage_tier(code: u8) -> crate::state::StorageTier {
+        match code {
+            0 => crate::state::StorageTier::Tiny,
+            2 => crate::state::StorageTier::Archive,
+            _ => crate::state::StorageTier::Balanced,
+        }
+    }
+
+    fn encode_storage_tier(tier: crate::state::StorageTier) -> u8 {
+        match tier {
+            crate::state::StorageTier::Tiny => 0,
+            crate::state::StorageTier::Balanced => 1,
+            crate::state::StorageTier::Archive => 2,
+        }
+    }
+
+    /// Store a refreshed adaptive tier and derived 1s-sampling capability.
+    pub(crate) fn set_storage_tier_cached(&self, tier: crate::state::StorageTier) {
+        self.storage_tier_code
+            .store(Self::encode_storage_tier(tier), Ordering::Release);
+        self.supports_1s_cached.store(
+            !self.cfg.read_only && tier != crate::state::StorageTier::Tiny,
+            Ordering::Release,
+        );
+        self.last_tier_refresh_ts
+            .store(now_unix_secs().max(1), Ordering::Release);
+    }
+
+    /// Refresh tier cache at most once per 60s (or immediately when `force` is true).
+    pub(crate) fn refresh_storage_tier_cache(&self, force: bool, path_override: Option<&Path>) {
+        let now = now_unix_secs();
+        let last = self.last_tier_refresh_ts.load(Ordering::Acquire);
+        if !force && last > 0 && now.saturating_sub(last) < 60 {
+            return;
+        }
+        let path = path_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.configured_history_db_path());
+        let mem_mb = self.mem_total_mb.load(Ordering::Acquire);
+        let free_mb = crate::state::free_mb_for_path(&path);
+        let tier = crate::state::classify_storage_tier(mem_mb, free_mb);
+        self.set_storage_tier_cached(tier);
+    }
+
+    /// Adaptive storage tier from cached RAM + free space on the history.db mount.
     pub(crate) fn storage_tier(&self) -> &'static str {
-        let mem_mb = read_meminfo().total_mb;
-        let free_mb = crate::state::free_mb_for_path(&self.configured_history_db_path());
-        crate::state::classify_storage_tier(mem_mb, free_mb).as_str()
+        Self::decode_storage_tier(self.storage_tier_code.load(Ordering::Acquire)).as_str()
     }
 
     /// 1s live sampling requires writable non-readonly dispatcher and is disabled on tiny tier
-    /// to avoid the 2x snapshot ring expansion.
+    /// to avoid the 2x snapshot ring expansion. Reads the cached tier flag (zero disk/procfs).
     pub(crate) fn supports_1s_sampling(&self) -> bool {
-        if self.cfg.read_only {
-            return false;
-        }
-        let mem_mb = read_meminfo().total_mb;
-        let free_mb = crate::state::free_mb_for_path(&self.configured_history_db_path());
-        crate::state::classify_storage_tier(mem_mb, free_mb) != crate::state::StorageTier::Tiny
+        self.supports_1s_cached.load(Ordering::Acquire)
+    }
+
+    /// Shared snapshot-ring limits: only `max_frames` doubles for 1s sampling;
+    /// `retain_secs` is always the full 2-second frame window (`cap_2s * 2s`).
+    pub(crate) fn snapshot_ring_limits(&self, cap_2s: usize) -> (usize, u64) {
+        let max_frames = if self.supports_1s_sampling() {
+            cap_2s.saturating_mul(2)
+        } else {
+            cap_2s
+        };
+        (max_frames, cap_2s.saturating_mul(2) as u64)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_storage_tier_for_test(&self, tier: crate::state::StorageTier) {
+        self.set_storage_tier_cached(tier);
     }
 
     pub fn with_defaults(geoip: Arc<GeoIpManager>, ebpf: Arc<EbpfRuntime>) -> Self {
@@ -644,34 +728,174 @@ impl ZoraDispatcher {
         }
     }
 
-    pub(crate) fn history_delete_app(&self, name: &str) {
+    pub(crate) async fn history_delete_app(&self, name: &str) {
         if self.cfg.read_only || name.is_empty() {
             return;
         }
-        let mut guard = self
-            .history_db
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(db) = guard.as_mut() {
-            if let Err(e) = db.delete_app(name) {
-                warn!(error = %e, app = name, "history.db delete_app failed");
+        let db_arc = Arc::clone(&self.history_db);
+        let name = name.to_string();
+        let log_name = name.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.delete_app(&name)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, app = %log_name, "history.db delete_app failed"),
+            Err(e) => {
+                warn!(error = %e, app = %log_name, "history.db delete_app blocking task failed")
             }
         }
     }
 
-    pub(crate) fn history_rename_app(&self, old: &str, new: &str) {
+    pub(crate) async fn history_rename_app(&self, old: &str, new: &str) {
         if self.cfg.read_only || old.is_empty() || new.is_empty() || old == new {
             return;
         }
-        let mut guard = self
-            .history_db
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(db) = guard.as_mut() {
-            if let Err(e) = db.rename_app(old, new) {
-                warn!(error = %e, old, new, "history.db rename_app failed");
+        let db_arc = Arc::clone(&self.history_db);
+        let old = old.to_string();
+        let new = new.to_string();
+        let log_old = old.clone();
+        let log_new = new.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.rename_app(&old, &new)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!(error = %e, old = %log_old, new = %log_new, "history.db rename_app failed")
+            }
+            Err(e) => {
+                warn!(error = %e, old = %log_old, new = %log_new, "history.db rename_app blocking task failed")
             }
         }
+    }
+
+    /// Prepare a lossless DB copy at a temp file in `target`'s parent for live history_db_path
+    /// migration. The source DB stays open and untouched until `finalize_history_db_migration`.
+    pub(crate) async fn prepare_history_db_migration(
+        &self,
+        target: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let db_arc = Arc::clone(&self.history_db);
+        let target = target.to_path_buf();
+        let ts = now_unix_secs();
+        let mut temp = PathBuf::from(format!("{}.migrate.tmp.{}", target.display(), ts));
+        let mut n = 1u64;
+        while temp.exists() {
+            temp = PathBuf::from(format!(
+                "{}.migrate.tmp.{}.{}",
+                target.display(),
+                ts,
+                n
+            ));
+            n += 1;
+        }
+        let temp_for_cleanup = temp.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(db) = guard.as_mut() else {
+                return Ok(None);
+            };
+            db.vacuum_into(&temp)?;
+            Ok(Some(temp))
+        })
+        .await;
+        match res {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => {
+                let _ = fs::remove_file(&temp_for_cleanup);
+                Err(e)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&temp_for_cleanup);
+                Err(format!("history.db migration blocking task failed: {e}"))
+            }
+        }
+    }
+
+    /// Finalize a prepared history_db_path migration: atomically move the copy into place,
+    /// open it, and swap the active HistoryDb + path. On failure the old DB remains active
+    /// and any replaced target is restored from its `.bak.<ts>` copy.
+    pub(crate) async fn finalize_history_db_migration(
+        &self,
+        target: &Path,
+        temp: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let db_arc = Arc::clone(&self.history_db);
+        let target_owned = target.to_path_buf();
+        let target_for_swap = target_owned.clone();
+        let had_temp = temp.is_some();
+        let res = tokio::task::spawn_blocking(move || -> Result<crate::history_db::HistoryDb, String> {
+            let mut backup: Option<PathBuf> = None;
+            if let Some(tmp) = temp.as_ref() {
+                if !tmp.exists() {
+                    return Err("history.db migration temporary file is missing".to_string());
+                }
+                if target_owned.exists() {
+                    let ts = now_unix_secs();
+                    let mut b = PathBuf::from(format!("{}.bak.{}", target_owned.display(), ts));
+                    let mut n = 1u64;
+                    while b.exists() {
+                        b = PathBuf::from(format!("{}.bak.{}.{}", target_owned.display(), ts, n));
+                        n += 1;
+                    }
+                    fs::rename(&target_owned, &b)
+                        .map_err(|e| format!("cannot back up existing target history.db: {e}"))?;
+                    backup = Some(b);
+                }
+                if let Err(e) = fs::rename(tmp, &target_owned) {
+                    if let Some(b) = backup.as_ref() {
+                        let _ = fs::rename(b, &target_owned);
+                    }
+                    let _ = fs::remove_file(tmp);
+                    return Err(format!("cannot move migrated history.db into place: {e}"));
+                }
+            }
+            match crate::history_db::HistoryDb::open_writable(&target_owned) {
+                Ok(db) => Ok(db),
+                Err(e) => {
+                    if had_temp {
+                        let _ = fs::remove_file(&target_owned);
+                    }
+                    if let Some(b) = backup.as_ref() {
+                        let _ = fs::rename(b, &target_owned);
+                    }
+                    Err(format!("cannot open migrated history.db: {e}"))
+                }
+            }
+        })
+        .await
+        .map_err(|e| format!("history.db migration finalize blocking task failed: {e}"))?;
+        let new_db = res?;
+        let sqlite_only = new_db.sqlite_only_enabled();
+        {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(new_db);
+        }
+        {
+            let mut w = self
+                .history_db_path
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *w = target_for_swap;
+        }
+        self.sqlite_only_history
+            .store(sqlite_only, Ordering::Release);
+        self.last_history_db_flush_ts
+            .store(now_unix_secs().max(1), Ordering::Release);
+        Ok(())
     }
 
     /// Load the hot JSON ledger and seamlessly merge SQLite historical days/ranges without
@@ -1394,7 +1618,7 @@ impl ZoraDispatcher {
             .unwrap_or(now);
         let window_sec = (param_usize(params, "window_sec", 30).clamp(5, 3600)) as u64;
         let fallback_latency = self.lookup_wan_pulse_latency_near(ts, window_sec);
-        let pol = read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
+        let pol = read_storage_policy_for_mem(&self.cfg.state_dir, self.mem_total_mb.load(Ordering::Acquire));
         let archive_days = pol.timeslice_archive_days;
         let snapshot_2s_minutes = pol.timeslice_2s_minutes;
         let archive_dir = crate::timeslice::archive_dir_for(&self.cfg.state_dir);
@@ -1467,16 +1691,16 @@ impl ZoraDispatcher {
             "proxydel" => Ok(self.rpc_proxydel(&params)),
             // M3A Proxy / WireGuard / GeoIP (sync)
             "proxybudgetset" => Ok(self.rpc_proxybudgetset(&params)),
-            "proxyledgerprune" => Ok(self.rpc_proxyledgerprune(&params)),
+            "proxyledgerprune" => Ok(self.rpc_proxyledgerprune(&params).await),
             "wgrename" => Ok(self.rpc_wgrename(&params)),
             "geoipset" => Ok(self.rpc_geoipset(&params)),
             "geoipdel" => Ok(self.rpc_geoipdel(&params)),
             // M3A Apps / Feeds (sync)
-            "appdel" => Ok(self.rpc_appdel(&params)),
-            "appseed" => Ok(self.rpc_appseed()),
+            "appdel" => Ok(self.rpc_appdel(&params).await),
+            "appseed" => Ok(self.rpc_appseed().await),
             "sigadd" => Ok(self.rpc_sigadd(&params)),
             "sigdel" => Ok(self.rpc_sigdel(&params)),
-            "sigrestore" => Ok(self.rpc_sigrestore(&params)),
+            "sigrestore" => Ok(self.rpc_sigrestore(&params).await),
             "feedadd" => Ok(self.rpc_feedadd(&params)),
             "feedset" => Ok(self.rpc_feedset(&params)),
             // Internal-Only (sync)
@@ -1684,7 +1908,7 @@ impl ZoraDispatcher {
             })
             .unwrap_or_default();
 
-        let mem_mb = read_meminfo().total_mb;
+        let mem_mb = self.mem_total_mb.load(Ordering::Acquire);
         let ebpf_st = self.ebpf.stats();
         let recommend_full =
             feat.get("profile").and_then(|v| v.as_str()) == Some("light") && mem_mb >= 512;
@@ -1890,9 +2114,23 @@ impl ZoraDispatcher {
                 json!(if self.sqlite_only_history() { "sqlite" } else { "json" }),
             );
             obj.insert("storage_tier".to_string(), json!(self.storage_tier()));
+            let active_path = self.active_history_db_path();
+            let configured_path = self.configured_history_db_path();
             obj.insert(
                 "history_db_path".to_string(),
-                json!(self.configured_history_db_path().to_string_lossy()),
+                json!(active_path.to_string_lossy()),
+            );
+            obj.insert(
+                "active_history_db_path".to_string(),
+                json!(active_path.to_string_lossy()),
+            );
+            obj.insert(
+                "configured_history_db_path".to_string(),
+                json!(configured_path.to_string_lossy()),
+            );
+            obj.insert(
+                "restart_required".to_string(),
+                json!(active_path != configured_path),
             );
         }
         caps_out
@@ -5434,13 +5672,23 @@ impl ZoraDispatcher {
         out
     }
 
+    fn presence_state_from_db(&self) -> Option<Value> {
+        let guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|db| db.load_presence_state())
+    }
+
     pub(crate) fn load_presence_lite(&self) -> Option<PresenceLiteSlim> {
         let sqlite_only = self.sqlite_only_history();
         read_json_typed::<PresenceLiteSlim>(&self.tmp_path("zora-presence.json"))
             .filter(|v| v.devs.is_some())
             .or_else(|| {
                 if sqlite_only {
-                    None
+                    self.presence_state_from_db()
+                        .and_then(|v| serde_json::from_value::<PresenceLiteSlim>(v).ok())
+                        .filter(|v| v.devs.is_some())
                 } else {
                     read_json_typed::<PresenceLiteSlim>(&self.state_path("presence.json"))
                         .filter(|v| v.devs.is_some())
@@ -5454,7 +5702,9 @@ impl ZoraDispatcher {
             .filter(|v| v.devs.is_some())
             .or_else(|| {
                 if sqlite_only {
-                    None
+                    self.presence_state_from_db()
+                        .and_then(|v| serde_json::from_value::<PresenceFullSlim>(v).ok())
+                        .filter(|v| v.devs.is_some())
                 } else {
                     read_json_typed::<PresenceFullSlim>(&self.state_path("presence.json"))
                         .filter(|v| v.devs.is_some())

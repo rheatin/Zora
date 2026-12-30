@@ -2406,15 +2406,20 @@ impl ZoraDispatcher {
     // 1. storagestatus
     // -------------------------------------------------------------------------
     pub(crate) fn rpc_storagestatus(&self) -> Value {
-        let pol = read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
+        let pol = read_storage_policy_for_mem(
+            &self.cfg.state_dir,
+            self.mem_total_mb.load(std::sync::atomic::Ordering::Acquire),
+        );
         let sd = &self.cfg.state_dir;
         let td = &self.cfg.tmp_dir;
 
         let sqlite_only = self.sqlite_only_history();
         let appstat = sd.join("appstats.json");
         let appips = sd.join("app_ips.json");
+        let active_history_path = self.active_history_db_path();
+        let configured_history_path = self.configured_history_db_path();
         let history_db_flash =
-            crate::history_db::history_db_paths_at(&self.history_db_path);
+            crate::history_db::history_db_paths_at(&active_history_path);
 
         let traffic_flash = vec![sd.join("traffic_history.json"), sd.join("traffic_mins.json")];
         let traffic_tmpfs = vec![
@@ -2814,7 +2819,10 @@ impl ZoraDispatcher {
             "sqlite_only": sqlite_only,
             "history_mode": if sqlite_only { "sqlite" } else { "json" },
             "storage_tier": self.storage_tier(),
-            "history_db_path": self.configured_history_db_path().to_string_lossy(),
+            "history_db_path": active_history_path.to_string_lossy(),
+            "active_history_db_path": active_history_path.to_string_lossy(),
+            "configured_history_db_path": configured_history_path.to_string_lossy(),
+            "restart_required": active_history_path != configured_history_path,
             "flash_total_bytes": flash_total,
             "tmpfs_total_bytes": tmpfs_total,
             "policy": pol,

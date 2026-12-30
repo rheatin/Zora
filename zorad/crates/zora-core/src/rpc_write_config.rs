@@ -21,7 +21,7 @@ use crate::params::{param_bool, param_str};
 use crate::rpc::ZoraDispatcher;
 use crate::state::{
     is_private_or_special_ipv4, local_tm, normalize_mac, normalize_timeslice_bucket_sec,
-    now_unix_secs, pid_alive, read_meminfo, read_storage_policy_for_mem, read_string_bounded,
+    now_unix_secs, pid_alive, read_storage_policy_for_mem, read_string_bounded,
     read_trimmed, snapshot_2s_cap, StoragePolicy,
 };
 use crate::write_util::{
@@ -1625,9 +1625,9 @@ impl ZoraDispatcher {
             return err_resp("confirmation required: confirm=yes");
         }
         let target = param_str(params, "target", "").trim().to_ascii_lowercase();
-        let db_path = self.history_db_path.clone();
+        let db_path = self.active_history_db_path();
         let db_before = crate::history_db::db_total_bytes(&db_path);
-        let mut freed = match self.clean_storage_target(&target) {
+        let mut freed = match self.clean_storage_target(&target).await {
             Ok(bytes) => bytes,
             Err(e) => return err_resp(e),
         };
@@ -1701,7 +1701,7 @@ impl ZoraDispatcher {
         freed
     }
 
-    fn clean_storage_target(&self, target: &str) -> Result<u64, String> {
+    async fn clean_storage_target(&self, target: &str) -> Result<u64, String> {
         let sd = &self.cfg.state_dir;
         let td = &self.cfg.tmp_dir;
         let wd = &self.cfg.wal_dir;
@@ -1734,10 +1734,12 @@ impl ZoraDispatcher {
                     || dev_tmp.exists()
                     || dev_ckpt.exists();
                 let today = crate::state::format_local_day(now_unix_secs() as i64);
-                let _ = self.mutate_app_ledger(&today, |ledger| {
-                    let ch = ledger.clear_app_data();
-                    Ok((ch, ch || had_ledger))
-                });
+                let _ = self
+                    .mutate_app_ledger(&today, |ledger| {
+                        let ch = ledger.clear_app_data();
+                        Ok((ch, ch || had_ledger))
+                    })
+                    .await;
                 let _ = fs::remove_file(&dest_tmp);
                 self.invalidate_path(&dest_tmp);
                 let after = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
@@ -1833,7 +1835,8 @@ impl ZoraDispatcher {
                     ledger.ph.clear();
                     ledger.pdays.clear();
                     Ok((ch, ch))
-                })?;
+                })
+                .await?;
                 let after = stat_file_bytes(&appstat).saturating_add(stat_file_bytes(&appstat_tmp));
                 Ok(before.saturating_sub(after))
             }
@@ -1859,7 +1862,8 @@ impl ZoraDispatcher {
                     // Preserve proxy ledger fields (proxy, node, ph, pdays) only.
                     let ch = ledger.clear_app_data();
                     Ok((ch, ch || had_ledger))
-                })?;
+                })
+                .await?;
                 let _ = fs::remove_file(&dest_tmp);
                 self.invalidate_path(&dest_tmp);
                 if self.sqlite_only_history() {
@@ -1926,7 +1930,8 @@ impl ZoraDispatcher {
                     "appstats",
                     "wal",
                 ] {
-                    total = total.saturating_add(self.clean_storage_target(sub)?);
+                    total = total
+                        .saturating_add(Box::pin(self.clean_storage_target(sub)).await?);
                 }
                 Ok(total)
             }
@@ -1946,8 +1951,11 @@ impl ZoraDispatcher {
             Err(e) => return err_resp(e),
         };
 
-        let mut pol: StoragePolicy =
-            read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
+        let mut pol: StoragePolicy = read_storage_policy_for_mem(
+            &self.cfg.state_dir,
+            self.mem_total_mb.load(Ordering::Acquire),
+        );
+        let old_pol = pol.clone();
         for (k, v) in raw {
             if k == "history_db_path" {
                 let Some(raw_path) = v.as_str() else {
@@ -2003,10 +2011,43 @@ impl ZoraDispatcher {
             Ok(v) => v,
             Err(e) => return err_resp(format!("serialize policy failed: {e}")),
         };
-        if let Err(e) = write_json_atomic(&path, &pol_val, 0o644) {
-            return err_resp(format!("save failed: {e}"));
+        let old_path = self.active_history_db_path();
+        let new_path = crate::state::resolve_history_db_path(&self.cfg.state_dir, &pol);
+        let path_changed = new_path != old_path;
+        if path_changed {
+            // Flush all pending RAM/hot telemetry into the current DB before snapshotting it.
+            let flush_now = now_unix_secs();
+            self.flush_history_db_async(flush_now, true).await;
+            let prepared_temp = match self.prepare_history_db_migration(&new_path).await {
+                Ok(v) => v,
+                Err(e) => return err_resp(format!("history.db migration failed: {e}")),
+            };
+            if let Err(e) = write_json_atomic(&path, &pol_val, 0o644) {
+                if let Some(tmp) = prepared_temp.as_ref() {
+                    let _ = fs::remove_file(tmp);
+                }
+                return err_resp(format!("save failed: {e}"));
+            }
+            self.invalidate_path(&path);
+            if let Err(e) = self
+                .finalize_history_db_migration(&new_path, prepared_temp)
+                .await
+            {
+                // Leave the old active DB intact and roll the policy file back so a
+                // restart cannot strand history on a half-migrated path.
+                if let Ok(old_val) = serde_json::to_value(&old_pol) {
+                    let _ = write_json_atomic(&path, &old_val, 0o644);
+                    self.invalidate_path(&path);
+                }
+                return err_resp(format!("history.db migration reopen failed: {e}"));
+            }
+        } else {
+            if let Err(e) = write_json_atomic(&path, &pol_val, 0o644) {
+                return err_resp(format!("save failed: {e}"));
+            }
+            self.invalidate_path(&path);
         }
-        self.invalidate_path(&path);
+        self.refresh_storage_tier_cache(true, Some(&new_path));
 
         // Apply immediate retention pruning where applicable
         let mut warnings: Vec<&'static str> = Vec::new();
@@ -2025,6 +2066,7 @@ impl ZoraDispatcher {
                 );
                 Ok((retention, retention))
             })
+            .await
             .is_err()
         {
             warnings.push("appstat");
@@ -2065,8 +2107,7 @@ impl ZoraDispatcher {
         let new_2s_cap = snapshot_2s_cap(pol.timeslice_2s_minutes);
         self.snapshot_2s_cap.store(new_2s_cap, Ordering::Relaxed);
         if let Ok(mut g) = self.snapshot_ring.lock() {
-            let max_frames = new_2s_cap.saturating_mul(2);
-            let retain_secs = new_2s_cap.saturating_mul(2) as u64;
+            let (max_frames, retain_secs) = self.snapshot_ring_limits(new_2s_cap);
             crate::timeslice::resize_snapshot_ring_with_window(&mut g, max_frames, retain_secs);
         }
 

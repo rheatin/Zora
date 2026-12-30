@@ -2215,9 +2215,6 @@ pub fn validate_history_db_path(raw: &str, state_dir: &Path) -> Result<PathBuf, 
     if t.contains("..") && t.split('/').any(|c| c == "..") {
         return Err("history_db_path must not contain '..'".to_string());
     }
-    if t == ".." || t.starts_with("../") || t.contains("/../") || t.ends_with("/..") {
-        return Err("history_db_path must not contain '..'".to_string());
-    }
     let p = PathBuf::from(t);
     if !p.is_absolute() {
         return Err("history_db_path must be an absolute path".to_string());
@@ -2231,6 +2228,21 @@ pub fn validate_history_db_path(raw: &str, state_dir: &Path) -> Result<PathBuf, 
     let Some(parent) = p.parent() else {
         return Err("history_db_path parent directory missing".to_string());
     };
+    // Walk every ancestor component of the parent and reject symlinked parent dirs.
+    // Well-known OS root aliases (/var, /tmp, /etc on macOS) are allowed because the
+    // platform temp dir itself lives through them; any user-controlled symlink is rejected.
+    for anc in parent.ancestors() {
+        if let Ok(meta) = fs::symlink_metadata(anc) {
+            if meta.file_type().is_symlink()
+                && !matches!(
+                    anc.to_str(),
+                    Some("/var" | "/tmp" | "/etc" | "/private/tmp" | "/private/var" | "/private/etc")
+                )
+            {
+                return Err("history_db_path parent directory must not contain symlinks".to_string());
+            }
+        }
+    }
     let parent_meta = fs::metadata(parent)
         .map_err(|_| "history_db_path parent directory does not exist".to_string())?;
     if !parent_meta.is_dir() {
@@ -4351,6 +4363,15 @@ DISTRIB_DESCRIPTION='OpenWrt 25.12.6 r29000-abcdef'
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(validate_history_db_path(link.to_str().unwrap(), &dir).is_err());
         assert!(validate_history_db_path(dir.to_str().unwrap(), &dir).is_err());
+        // Symlinked parent directory must be rejected too.
+        let real_parent = dir.join("real_parent");
+        fs::create_dir_all(&real_parent).unwrap();
+        let link_parent = dir.join("link_parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let nested = link_parent.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let nested_db = nested.join("history.db");
+        assert!(validate_history_db_path(nested_db.to_str().unwrap(), &dir).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
