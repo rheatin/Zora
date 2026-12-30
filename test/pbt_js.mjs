@@ -5272,8 +5272,22 @@ check('P6.41 Symmetric 3-pill Latency range bar + Scheme B 4-way proto tags/filt
 	assert.ok(liquidLight && /blur\(\d+px\)\s+saturate\(\d+%\)\s+brightness\([\d.]+\)/.test(liquidLight.decls['--glass-blur-2'] || ''), 'liquid light --glass-blur-2 must define refractive blur + saturate + brightness');
 	assert.ok(liquidDark && /blur\(\d+px\)\s+saturate\(\d+%\)\s+brightness\([\d.]+\)/.test(liquidDark.decls['--glass-blur-2'] || ''), 'liquid dark --glass-blur-2 must define refractive blur + saturate + brightness');
 	assert.ok(rtLight && rtLight.decls['--rail-backdrop'] === 'none', 'prefers-reduced-transparency must keep --rail-backdrop: none');
-	assert.ok(/function initLiquidRailSheen\(\)/.test(menuSrc) && menuSrc.includes('initLiquidRailSheen();') && menuSrc.includes("'--lg-x'") && menuSrc.includes("'--lg-y'") && menuSrc.includes("'--lg-o'"), 'menu-zora.js must define and invoke initLiquidRailSheen()');
-	assert.ok(/@media \(hover: hover\) and \(pointer: fine\) and \(prefers-reduced-motion: no-preference\)\s*\{[\s\S]*?var\(--lg-x,\s*50%\) var\(--lg-y,\s*0%\)/.test(css), 'cascade.css must gate Liquid rail pointer sheen behind fine-pointer + no-reduced-motion');
+	assert.ok(!/initLiquidRailSheen/.test(menuSrc) && !menuSrc.includes('--lg-x') && !menuSrc.includes('--lg-y') && !menuSrc.includes('--lg-o'), 'menu-zora.js must not retain initLiquidRailSheen or --lg-* spotlight variables');
+	assert.ok(!css.includes('--lg-x') && !css.includes('--lg-y') && !css.includes('--lg-o'), 'cascade.css must not retain --lg-* pointer-tracking spotlight rules');
+	assert.ok(
+		liquidLight.decls['--rail-shadow'].includes('inset 0 1px 0.75px rgba(255, 255, 255, 0.82)') &&
+		liquidLight.decls['--rail-shadow'].includes('inset 0 -1px 0.75px rgba(255, 255, 255, 0.82)') &&
+		!liquidLight.decls['--rail-shadow'].includes('inset 0 12px 16px') &&
+		!liquidLight.decls['--rail-shadow'].includes('inset 1px 1px 0'),
+		'Light liquid --rail-shadow must use symmetrical top/bottom highlights without top fog or top-left skew'
+	);
+	assert.ok(
+		liquidDark.decls['--dock-shadow'].includes('inset 0 1px 0.75px rgba(255, 255, 255, 0.26)') &&
+		liquidDark.decls['--dock-shadow'].includes('inset 0 -1px 0.75px rgba(255, 255, 255, 0.26)') &&
+		!liquidDark.decls['--dock-shadow'].includes('inset 0 12px 16px') &&
+		!liquidDark.decls['--dock-shadow'].includes('inset 1px 1px 0'),
+		'Dark liquid --dock-shadow must use symmetrical top/bottom highlights without top fog or top-left skew'
+	);
 
 	const dirtyBarRule = css.match(/^\.zora-dirty-bar\s*\{([^}]*)\}/m);
 	assert.ok(dirtyBarRule && /backdrop-filter:\s*var\(--glass-blur-2\)/.test(dirtyBarRule[1]), '.zora-dirty-bar must apply backdrop-filter: var(--glass-blur-2)');
@@ -5287,6 +5301,41 @@ check('P6.41 Symmetric 3-pill Latency range bar + Scheme B 4-way proto tags/filt
 	assert.ok(/#zora-mod-cfg-drawer\s+\.zora-mod-drawer-card\s*>\s*\.card-head\s+\.card-title[\s\S]*?display:\s*none/.test(css), '#zora-mod-cfg-drawer .zora-mod-drawer-card must hide inner .card-title');
 	assert.ok(modulesSrc.includes('<article class="zora-set-card zora-mod-drawer-card" id="zora-ad-set-card" hidden></article>'), '#zora-ad-set-card must not carry bento-card');
 	assert.ok(modulesSrc.includes('<article class="zora-set-card zora-mod-drawer-card" id="zora-ext-mod-set-card" hidden></article>'), '#zora-ext-mod-set-card must not carry bento-card');
+});
+
+check('P6.42 Permanent invariant: every settings/<tab>.js method registered in settings.js TAB_METHODS + drawer error fallbacks', () => {
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const tabMatch = settingsSrc.match(/var\s+TAB_METHODS\s*=\s*(\{[\s\S]*?\n\});/);
+	assert.ok(tabMatch, 'settings.js must define TAB_METHODS');
+	const tabMethods = new Function('return (' + tabMatch[1] + ');')();
+
+	for (const [tab, registered] of Object.entries(tabMethods)) {
+		const tabPath = path.join(RESOURCES_DIR, 'zora/settings', tab + '.js');
+		const tabSrc = fs.readFileSync(tabPath, 'utf8');
+		const extIdx = tabSrc.lastIndexOf('return baseclass.extend({');
+		assert.ok(extIdx >= 0, `settings/${tab}.js must export via return baseclass.extend({`);
+		const body = tabSrc.slice(extIdx);
+		const exportedMethods = [];
+		for (const m of body.matchAll(/^\t([A-Za-z0-9_$]+)\s*:\s*function\s*\(/gm)) {
+			exportedMethods.push(m[1]);
+		}
+		assert.ok(exportedMethods.length > 0, `settings/${tab}.js must define at least one method`);
+		const missing = exportedMethods.filter((name) => !registered.includes(name));
+		assert.deepEqual(missing, [], `settings.js TAB_METHODS.${tab} is missing lazy delegates for: ${missing.join(', ')}`);
+	}
+
+	const modulesSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/modules.js'), 'utf8');
+	assert.ok(
+		modulesSrc.includes("throw new Error('Module UI missing openConfig: ' + reqPath);"),
+		'_openApConfig must throw when lazy module lacks openConfig so drawer renders an error instead of skeleton'
+	);
+	const adOpenIdx = modulesSrc.indexOf('_openAutoDirectConfig: function()');
+	const adPaintIdx = modulesSrc.indexOf('_paintAutoDirectConfigCard: function(', adOpenIdx);
+	const adOpenSlice = (adOpenIdx >= 0 && adPaintIdx > adOpenIdx) ? modulesSrc.slice(adOpenIdx, adPaintIdx) : '';
+	assert.ok(
+		adOpenSlice.includes('.catch(function(err)') && adOpenSlice.includes('card.innerHTML = \'<div class="zora-empty">\''),
+		'_openAutoDirectConfig must catch errors and render an error message instead of hanging on skeleton'
+	);
 });
 
 // ============================================================================

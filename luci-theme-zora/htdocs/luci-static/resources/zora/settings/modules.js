@@ -1326,7 +1326,9 @@ return baseclass.extend({
 		this._openConfigDrawer(targetId, targetName, targetId);
 		return loadLazyConfigModule(self, targetId, reqPath).then(function(mod) {
 			if (self._destroyed || self.section !== 'modules' || self._activeModuleConfig !== targetId) return;
-			if (mod && typeof mod.openConfig === 'function') return mod.openConfig(self, card);
+			if (!mod || typeof mod.openConfig !== 'function')
+				throw new Error('Module UI missing openConfig: ' + reqPath);
+			return mod.openConfig(self, card);
 		}).catch(function(err) {
 			if (self._destroyed || self.section !== 'modules') return;
 			card.innerHTML = '<div class="zora-empty">' + esc(L('加载模块配置失败: ', 'Failed to load module config: ') + ((err && err.message) || '')) + '</div>';
@@ -1354,7 +1356,7 @@ return baseclass.extend({
 	_openAutoDirectConfig: function() {
 		var self = this;
 		var card = gEl('zora-ad-set-card');
-		if (!card) return;
+		if (!card) return Promise.resolve();
 		this._closeApConfig({ keepDrawer: true });
 		this._activeModuleConfig = 'zora.autodirect';
 		card.hidden = false;
@@ -1362,14 +1364,19 @@ return baseclass.extend({
 		this._openConfigDrawer('zora.autodirect', L('自动直连', 'Auto-Direct'), 'zora.autodirect');
 		var reqSeq = (this._adCfgSeq || 0) + 1;
 		this._adCfgSeq = reqSeq;
-		Promise.all([
-			zrpc.callAutoDirectView().catch(function() { return null; }),
-			safeCall(zrpc.callCapabilities())
-		]).then(function(pair) {
+		return Promise.resolve().then(function() {
+			return Promise.all([
+				Promise.resolve(zrpc.callAutoDirectView()).catch(function() { return null; }),
+				safeCall(zrpc.callCapabilities())
+			]);
+		}).then(function(pair) {
 			if (self._destroyed || self.section !== 'modules' || self._adCfgSeq !== reqSeq || self._activeModuleConfig !== 'zora.autodirect') return;
 			if (pair[1] && typeof pair[1] === 'object') self.caps = pair[1];
 			self._adConfigData = pair[0] || {};
 			self._paintAutoDirectConfigCard(self._adConfigData);
+		}).catch(function(err) {
+			if (self._destroyed || self.section !== 'modules' || self._adCfgSeq !== reqSeq || self._activeModuleConfig !== 'zora.autodirect') return;
+			card.innerHTML = '<div class="zora-empty">' + esc(L('加载模块配置失败: ', 'Failed to load module config: ') + ((err && err.message) || '')) + '</div>';
 		});
 	},
 
