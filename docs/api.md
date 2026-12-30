@@ -1,19 +1,22 @@
 # Zora Core API 参考文档
 
-面向第三方仪表盘、自动化脚本与自定义前端的 **Zora Core API** 完整参考。内容与当前源码（`zorad/crates/zora-api` 与 `zorad/crates/zora-core/src/lib.rs`）保持一致。
+面向第三方仪表盘、自动化脚本与自定义前端的 **Zora Core API** 完整参考。内容与当前源码（`zorad/crates/zora-api` 与 `zorad/crates/zora-core/src/lib.rs`）保持一致；HTTP/WebSocket 的规范契约以 [`docs/openapi-v4.yaml`](openapi-v4.yaml)（OpenAPI 3.1，CI 由 `test/check_openapi.mjs` 校验）为准。
+
+> **运行时**：v4.x 纯 Rust `zorad`（11 包统一工作区：`zorad`、`zora-core`、`zora-ubus`、`zora-api`、`zora-ebpf`、`zora-geoip`、`zora-module`、`zora-module-example`、`zora-ctnetlink`、`zora-logs-db`、`zora-device-id`），零 Lua 运行时依赖；配置/规则仍为 JSON，长期遥测使用 SQLite WAL（`history.db`；独立高周转 `logs.db` crate 已实现、宿主接线进行中）。`luci-theme-zora` 的所有读写 RPC 永久走 `/ubus`，`:9530` WebSocket 仅作为显式启用的实时遥测流。
 
 ---
 
 ## 1. 双传输架构概览
 
-Zora Core（`zorad`）同时暴露两条传输通道，共用同一套 `RpcDispatcher` 与 **165 个 RPC 方法**：
+Zora Core（`zorad`）同时暴露两条传输通道，共用同一套 `RpcDispatcher` 与 **166 个 RPC 方法**：
 
 | 通道 | 默认入口 | 鉴权方式 | 可调用方法 | 适用场景 |
 | --- | --- | --- | --- | --- |
-| **External Panel HTTP / WebSocket API** | `http://127.0.0.1:9530/api/v1/*`（`--http-bind` 可改） | `Authorization: Bearer zora_tok_...`（WS 用 `?ticket=` 或首帧鉴权） | **155 个**（67 读 + 88 写；严禁 10 个内部方法） | 第三方 Web 面板、移动 App、监控脚本、Home Assistant 集成 |
-| **OpenWrt ubus / rpcd** | `ubus call zora.core <method> '{...}'` | LuCI / `rpcd` ACL 会话 | 全部 **165 个**（含 10 个本地内部调度方法） | `luci-theme-zora` 原版前端、本机 Shell 与守护脚本 |
+| **External Panel HTTP / WebSocket API** | `http://127.0.0.1:9530/api/v1/*`（`--http-bind` 可改） | `Authorization: Bearer zora_tok_...`（WS 用 `?ticket=` 或首帧鉴权） | **156 个**（68 读 + 88 写；严禁 10 个内部方法） | 第三方 Web 面板、移动 App、监控脚本、Home Assistant 集成 |
+| **OpenWrt ubus / rpcd** | `ubus call zora.core <method> '{...}'` | LuCI / `rpcd` ACL 会话 | 全部 **166 个**（含 10 个本地内部调度方法） | `luci-theme-zora` 原版前端、本机 Shell 与守护脚本 |
 
-> 实时自描述 Schema 始终以路由器运行态返回为准：调用 `GET /api/v1/schema` 即可拿到当前实例支持的全部 155 个外部方法、读写属性、参数名与 `--read-only` 影子模式状态。
+> 实时自描述 Schema 始终以路由器运行态返回为准：调用 `GET /api/v1/schema` 即可拿到当前实例支持的全部 156 个外部方法、读写属性、参数名与 `--read-only` 影子模式状态。
+> 规划中的模块 broker 路由（`/api/v1/modules...`）在 `docs/openapi-v4.yaml` 中标记为 `x-status: planned`，当前分支尚未接入；固定方法名为 `module_list` / `module_status` / `module_read` / `module_write` / `module_manage`（见 [`docs/module-sdk.md`](module-sdk.md)）。
 
 ---
 
@@ -55,6 +58,14 @@ zorad token revoke <ID>
 
 > 认证失败会触发按来源 IP 的限流保护，超限返回 **`429 Too Many Requests`** 与 `Retry-After` 响应头。
 
+### 2.3 存储与 SQLite 双库字段
+
+- **JSON 配置与规则**继续保存在 `/etc/zora/*.json`；仅长期遥测历史进入 SQLite。
+- **`history.db`**（`zora-core::history_db`，已接入）：SQLite WAL，保存 1m/1h/1d 流量、应用小时/日聚合、账本与在线状态历史；`meta.sqlite_only == "1"` 时启用 SQLite-only 历史（配置/规则 JSON 不受影响），900s 检查点与优雅退出时批写。
+- **`logs.db`**（`zora-logs-db` crate，宿主接线进行中）：独立高周转 WAL 库，隔离 `dns_log` / `flow_log` / `evlog` 环形表与 gzip 压缩 `timeslice_blobs`，避免日志写放大污染长期 `history.db`。
+- `capabilities` 与 `storagestatus` 暴露：`sqlite_only`、`history_mode`（`sqlite`/`json`）、`storage_tier`（`tiny`/`balanced`/`archive`）、`history_db_path`、`active_history_db_path`、`configured_history_db_path`、`restart_required`。
+- `--read-only` 影子模式永不创建/修改 `history.db`/`logs.db`，也不执行 JSON 导入或任何内核写入。
+
 ---
 
 ## 3. HTTP / WebSocket 端点参考
@@ -71,7 +82,7 @@ zorad token revoke <ID>
 | 端点 | 方法 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
 | `/api/v1/health` | `GET` | 无需鉴权 | 存活探针，返回 `{ "ok": true, "service": "zorad", "version": "4.4.0" }` |
-| `/api/v1/schema` | `GET` | Bearer (`readonly` / `admin`) | 返回全部 155 个外部 RPC 的 JSON Schema；支持弱 `ETag` / `304 Not Modified` 与 `gzip`（≥ 1 KB） |
+| `/api/v1/schema` | `GET` | Bearer (`readonly` / `admin`) | 返回全部 156 个外部 RPC 的 JSON Schema；支持弱 `ETag` / `304 Not Modified` 与 `gzip`（≥ 1 KB） |
 | `/api/v1/rpc/{method}` | `POST` | Bearer（写方法需 `admin`） | 调用单个 RPC 方法。请求体为 JSON 对象（空体等同 `{}`）；读方法支持弱 `ETag` / `304`，响应 ≥ 1 KB 自动 `gzip` |
 | `/api/v1/ws-ticket` | `POST` | Bearer (`readonly` / `admin`) | 签发一次性 WebSocket 票据 `{ "ticket": "...", "expires_in": ... }`（浏览器连接 WS 前使用） |
 | `/api/v1/ws` | `GET` (WS) | `?ticket=` 或首帧 `{ "type": "auth", "token": "..." }` | 1 Hz 实时遥测推送（支持 RFC 7396 JSON Merge Patch 增量帧） |
@@ -94,6 +105,8 @@ zorad token revoke <ID>
 - **两种合法鉴权方式**：
   1. 先 `POST /api/v1/ws-ticket` 换一次性票据，再用 `wss://<host>/api/v1/ws?ticket=<ticket>` 连接；
   2. 直接建立连接后，在 **3 秒内**发送首帧文本消息：`{"type":"auth","token":"zora_tok_..."}`（超时或失败以关闭码 **`4001`** 断开）。
+- **鉴权确认帧**：鉴权成功后服务端先发送 `{"type":"auth_ok","scope":"readonly"|"admin"}`，之后才开始遥测推送；客户端必须在收到 `auth_ok` 后才将 WS 视为已连接。
+- **客户端控制帧**：`{"type":"resync"}` 立即请求完整帧；`{"type":"subscribe","delta":bool,"want_1s":bool,"interval":N,"poll_sec":N,"sample_sec":N}` 控制增量模式与按需 1s 采样。
 - **推送帧格式**（默认每秒 1 帧，每 `30` 帧发一次完整检查点）：
   - 全量帧：
     ```json
@@ -128,7 +141,7 @@ export ZORA_TOKEN="zora_tok_your_token_here"
 # 1. 健康检查
 curl -s "$ZORA_API/api/v1/health"
 
-# 2. 拉取自描述 Schema（155 个外部方法）
+# 2. 拉取自描述 Schema（156 个外部方法）
 curl -s -H "Authorization: Bearer $ZORA_TOKEN" "$ZORA_API/api/v1/schema" | jq '.read_only_count, .write_count'
 
 # 3. 查询实时 4 向流量与在线设备快照
@@ -167,6 +180,7 @@ async function connectTelemetry(onState) {
   const wsUrl = API.replace(/^http/, 'ws') + `/api/v1/ws?ticket=${encodeURIComponent(ticket)}`;
   const ws = new WebSocket(wsUrl);
   let state = {};
+  let authed = false;
   const mergePatch = (base, patch) => {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return patch;
     const out = { ...(base && typeof base === 'object' ? base : {}) };
@@ -178,7 +192,8 @@ async function connectTelemetry(onState) {
   };
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
-    if (msg.type !== 'telemetry') return;
+    if (msg.type === 'auth_ok') { authed = true; return; }
+    if (!authed || msg.type !== 'telemetry') return;
     state = msg.mode === 'full' ? msg.data : mergePatch(state, msg.patch);
     onState(state, msg.seq);
   };
@@ -186,15 +201,15 @@ async function connectTelemetry(onState) {
 }
 ```
 
-> 安全提示：浏览器端公开访问时，切勿把 `admin` Token 写死在前端静态代码中；建议通过自建反代/BFF 注入鉴权，或仅分发 `readonly` Token 并在 `api_config.json` 配置精确的 `allowed_origins`。
+> 安全提示：浏览器端公开访问时，切勿把 `admin` Token 写死在前端静态代码中；建议通过自建反代/BFF 注入鉴权，或仅分发 `readonly` Token 并在 `api_config.json` 配置精确的 `allowed_origins`。`luci-theme-zora` 的 RPC 读写永久走 LuCI `/ubus`，仅可选消费该遥测 WS。
 
 ---
 
-## 5. RPC 方法全表（165 个）
+## 5. RPC 方法全表（166 个）
 
 所有参数在 `ubus_method_specs()` 中默认类型为 `string`（`wallpaperupload.seq` 为 `integer`）。通过 HTTP 调用时，按 `POST /api/v1/rpc/<方法名>` 发送 JSON 对象即可。
 
-### 5.1 只读方法（67 个 — `readonly` / `admin` 均可）
+### 5.1 只读方法（68 个 — `readonly` / `admin` 均可）
 
 #### M1 核心状态、代理与能力（18）
 
@@ -204,7 +219,7 @@ async function connectTelemetry(onState) {
 | `capabilities` | — |
 | `syshealth` | — |
 | `ipv6get` | — |
-| `trafficlive` | `range`, `day`, `start_at`, `end_at`, `start_ts`, `end_ts` |
+| `trafficlive` | `range`, `day`, `start_at`, `end_at`, `start_ts`, `end_ts`, `want_1s` |
 | `liveflows` | `limit`, `mode`, `ip` |
 | `proxymap` | — |
 | `modules_snapshot` | `wants`（逗号分隔，如 `live_chart,proxy_map,device_timeline`） |
@@ -256,7 +271,7 @@ async function connectTelemetry(onState) {
 | `blockaudit` | `limit` |
 | `loglist` | `limit` |
 
-#### M2 策略、QoS 与访问控制（12）
+#### M2 策略、QoS 与访问控制（13）
 
 | 方法 | 参数 |
 | --- | --- |
@@ -272,6 +287,7 @@ async function connectTelemetry(onState) {
 | `proxylist` | — |
 | `autoget` | — |
 | `autodirectview` | — |
+| `autodirectstatus` | — |
 
 #### M2 系统、存储、STUN 与更新（15）
 
@@ -327,6 +343,8 @@ async function connectTelemetry(onState) {
 
 ## 6. 相关文档
 
+- 规范 API 契约：[docs/openapi-v4.yaml](openapi-v4.yaml)（OpenAPI 3.1，模块 broker 端点为 planned）
+- 模块 SDK 与固定 broker：[docs/module-sdk.md](module-sdk.md)
 - 架构说明：[docs/v4-architecture.md](v4-architecture.md)
 - 前端解耦与主题架构：[docs/adr/0001-zero-react-hybrid-luci-theme-shell.md](adr/0001-zero-react-hybrid-luci-theme-shell.md) · [docs/adr/0002-two-package-capability-adaptive-architecture.md](adr/0002-two-package-capability-adaptive-architecture.md)
 - 静态演示站（Cloudflare Pages）：[demo/README.md](../demo/README.md)

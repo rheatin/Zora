@@ -46,11 +46,11 @@ Zora（`zora-core` / `zorad` + `luci-theme-zora`）面向 OpenWrt 23.05–25.12+
 ## 核心特性
 
 - **零构建 Liquid Glass 主题壳** — 原生 ucode + Vanilla JS，支持暗色 / 浅色 / 跟随系统、Flat / Liquid Glass 质感切换、纯色与壁纸、中英实时同步及移动端底部抽屉。
-- **纯 Rust + CO-RE eBPF 引擎（`zorad`）** — `6.2 MB` 静态 `musl` 二进制，Linux `6.6+` 零重定位 TCX 与 `honk` 共存，旧内核自动降级。
+- **纯 Rust + CO-RE eBPF 引擎（`zorad`）** — 静态 `musl` 二进制，零 Lua 运行时依赖；Linux `6.6+` 零重定位 TCX 与 `honk` 共存，旧内核自动降级为纯 Rust `AF_PACKET` cBPF / conntrack 采集。
 - **四向实时遥测与时刻透视** — 直连/代理 × 上/下行实时波形、离线世界拓扑、24 小时设备上下线动态，任意时间点一键下钻设备、应用、连接与 DNS。
-- **精准规则与零中断防护** — 独立 `nftables` 表（`inet zora_block` / `zora_limit` / `zora_tag`）与 `dnsmasq SIGHUP` 热加载，绝不触发 `fw4 reload`。
-- **能力自适应与安全回退** — 无代理、无 `qosmate`、无 `tcpdump` 均可优雅降级；支持 `luci-theme-bootstrap` 一键回退与 `/etc/init.d/zorad rollback` 回滚 v3 Lua。
-- **开放外部面板 API** — 内置 `:9530` HTTP/WebSocket API（155 个外部 RPC、Token 权限隔离、`1 Hz` RFC 7396 增量推送）。
+- **精准规则与零中断防护** — 独立 `nftables` 表（`inet zora_block` / `zora_limit` / `zora_tag`）与 `dnsmasq SIGHUP` 热加载，原子批处理 `nft -c -f -` 校验，绝不触发 `fw4 reload`。
+- **能力自适应与安全回退** — 无代理、无 `qosmate`、无 `tcpdump` 均可优雅降级；支持 `luci-theme-bootstrap` 一键回退与 `zorad` 服务状态诊断。
+- **开放外部面板 API** — 内置 `:9530` HTTP/WebSocket API（166 个 RPC，其中 156 个外部 RPC、Token 权限隔离、`1 Hz` RFC 7396 增量推送与 `auth_ok`/一次性票据鉴权）。
 
 ---
 
@@ -104,10 +104,10 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora
 <sub>没有 `curl` 可替换为 `wget -qO-`。支持 `--theme-only -y`（仅装主题，零后端依赖）、`--full --mirror https://ghfast.top/ -y`（镜像加速）、`--uninstall -y`（卸载并恢复 Bootstrap）。</sub>
 
 <details>
-<summary><strong>其他安装方式、热更新、回滚与卸载</strong></summary>
+<summary><strong>其他安装方式、热更新、诊断与卸载</strong></summary>
 
 #### OpenWrt 25.12+ 原生 `.apk`
-从 [GitHub Releases](https://github.com/rheatin/Zora/releases/latest) 下载对应架构（`x86_64` / `aarch64_cortex-a53`）包至 `/tmp`：
+`zora-core` 为架构专属包（`LUCI_PKGARCH:=$(ARCH_PACKAGES)`），已内含 `/usr/sbin/zorad`，零 Lua 依赖。从 [GitHub Releases](https://github.com/rheatin/Zora/releases/latest) 下载对应架构（`x86_64` / `aarch64_cortex-a53`）包至 `/tmp`：
 
 ```sh
 apk add --allow-untrusted /tmp/zora-core_*.apk /tmp/luci-theme-zora_*.apk
@@ -120,7 +120,7 @@ uci set luci.main.mediaurlbase='/luci-static/zora' && uci commit luci
 ```sh
 sha256sum -c zora-*.tar.gz.sha256
 tar -xzf zora-*.tar.gz && cd zora-*
-sh install.sh   # 可选参数：--theme-only | --v4 | --v3
+sh install.sh   # 可选参数：--theme-only | --no-start
 uci set luci.main.mediaurlbase='/luci-static/zora' && uci commit luci
 ```
 
@@ -131,8 +131,9 @@ uci set luci.main.mediaurlbase='/luci-static/zora' && uci commit luci
 ubus call zora.core updatecheck '{"force":true}'
 ubus call zora.core updateapply
 
-# 秒级回滚至 v3 Lua 后端（配置 100% 兼容）
-/etc/init.d/zorad rollback
+# 服务状态与诊断
+/etc/init.d/zorad status_detail
+ubus call zora.core selfcheck
 
 # 回退原版 Bootstrap 主题
 uci set luci.main.mediaurlbase='/luci-static/bootstrap' && uci commit luci
@@ -153,18 +154,18 @@ apk del luci-theme-zora zora-core   # 或在 tarball 目录执行 sh uninstall.s
 
 | 维度 | 说明 | 降级行为 |
 |---|---|---|
-| **架构** | `x86_64` / `aarch64` 静态 `musl` 二进制 | 其他架构可用 `install.sh --v3` 或 `--theme-only` |
+| **架构** | `x86_64` / `aarch64` 静态 `musl` 二进制（零 Lua） | 其他架构可用 `--theme-only` 仅安装主题 |
 | **OpenWrt** | 首选 `25.12+`（`apk`），兼容 `23.05 / 24.10`（`opkg`） | 安装脚本自动识别包管理器 |
-| **内核 / eBPF** | Linux `6.6+` 启用 `zora_tcx.bpf.o`（0 条 CO-RE 重定位） | `< 6.6` 自动回退 `conntrack` + `dnsmasq` / `tcpdump` |
-| **内存自适应** | 域名上限 `15k–150k`、RSS 水位线 `96–160 / 128–256 MiB` | 按 `/proc/meminfo` 自动缩放，可在设置微调 |
+| **内核 / eBPF** | Linux `6.6+` 启用 `zora_tcx.bpf.o`（0 条 CO-RE 重定位） | `< 6.6` / `--no-ebpf` 自动回退纯 Rust `AF_PACKET` cBPF + `conntrack` / dnsmasq |
+| **内存自适应** | 存储分层 `tiny / balanced / archive`、域名上限与 RSS 水位线自适应 | 按 RAM / 可用闪存自动缩放，可在设置微调 |
 | **核心组件** | `nftables`、`dnsmasq`、`rpcd`、`uhttpd-mod-ubus`、`curl`、`ca-bundle` | 仅主题模式只需 `luci-base` |
 
 ```sh
 # OpenWrt 25.12+ (apk) — 按需可选依赖
-apk add jq tcpdump wireguard-tools
+apk add tcpdump wireguard-tools
 
 # OpenWrt 23.05 / 24.10 (opkg) — 按需可选依赖
-opkg install jq tcpdump wireguard-tools
+opkg install tcpdump wireguard-tools
 ```
 
 </details>
@@ -185,13 +186,13 @@ opkg install jq tcpdump wireguard-tools
 | 延迟 `Latency` | 站点 HTTP 探针 + Proxy/WAN/DNS 延迟曲线 + 分流自检 | 无 `honk` 隐藏代理曲线 |
 | 应用 `Apps` | 被动 AppID 排行、`今日 / 7天 / 自定义`、按应用/设备 | 仅基于域名/IP，绝不纯端口猜 |
 | 连接 `Flows` | 实时四元组流、冻结、行内归类、一键封禁域名/IP | 无代理仅直连 conntrack |
-| 自动直连 `Auto-Direct` | 巡检兜底域名、直连测速、加入直连或指定策略组 | 写入需 `honk` + `jq`；其他代理只读 |
-| 安全 `Security` | 登录审计、待审新设备、24h 攻击源 GeoIP、规则对账 | 反代真实 IP 需 `zora-realip` |
+| 自动直连 `Auto-Direct` | 内置 L1 巡检兜底域名、直连测速、加入直连或指定策略组 | 写入需 `honk` 或兼容规则集；其他代理只读 |
+| 安全 `Security` | 登录审计、待审新设备、24h 攻击源 GeoIP、规则对账 | 反代真实 IP 需 `zorad realip-patch` |
 | 域名 `Domains` | DNSSEC、被动学习样本、拦截排行（`1h–All`）与放行 | 样本需 eBPF / `logqueries` / `tcpdump` |
 | 宵禁 `Curfew` | 设备分组、三档隔离范围、永久/定时断网、端口模板 | `inet zora_block` 开箱即用 |
 | 队列 `QoS` *(opt-in)* | 5 级 HFSC/CAKE 队列占比、DSCP 标记流与直连规则 | 需 `qosmate`；仅对直连流量生效 |
 
-**7 个右侧抽屉与全局能力**：终端/应用/终端-应用透视器、时刻透视（4 级回溯）、时段终端明细、拓扑节点与代理账本、分流 IP 自检、分组与端口规则、流归类/组件库/WG 二维码/热更新弹窗；全局支持 `⌘K` 命令面板、8 栏设置中心（外观、防护、订阅、流控、隧道、通知、系统、日志）。
+**7 个右侧抽屉与全局能力**：终端/应用/终端-应用透视器、时刻透视（4 级回溯）、时段终端明细、拓扑节点与代理账本、分流 IP 自检、分组与端口规则、流归类/组件库/WG 二维码/热更新弹窗；全局支持 `⌘K` 命令面板、8 栏设置中心（外观、防护、订阅、流控、隧道、通知、系统、日志；标签页模块按需懒加载）。
 
 </details>
 
@@ -200,11 +201,11 @@ opkg install jq tcpdump wireguard-tools
 
 ```mermaid
 flowchart LR
-    UI["luci-theme-zora<br/>Zero-Build JS / CSS"] <-->|"ubus / :9530 WS"| D["zorad (Rust)<br/>165 RPCs · Tokio"]
-    D <--> STORE["/etc/zora/*.json<br/>1h .jsonl.gz · tmpfs"]
+    UI["luci-theme-zora<br/>Zero-Build JS / CSS"] <-->|"ubus RPC（永久） / 可选 :9530 WS 遥测"| D["zorad (Rust)<br/>166 RPCs · Tokio"]
+    D <--> STORE["/etc/zora/*.json<br/>history.db (SQLite WAL) + logs.db + tmpfs"]
     D <--> PROXY["honk / OpenClash / sing-box"]
     D -->|"SIGHUP"| DNS["dnsmasq (2.93+)"]
-    D -->|"nft 增量对账"| K["eBPF TCX → zora_block → zora_limit → zora_tag (-160) → qosmate (-150)"]
+    D -->|"nft 原子批处理"| K["eBPF TCX → zora_block → zora_limit → zora_tag (-160) → qosmate (-150)"]
 ```
 
 | DSCP | HFSC 队列 | 典型流量 |
@@ -220,17 +221,19 @@ flowchart LR
 </details>
 
 <details>
-<summary><strong>实机资源基准（v4.4.0）</strong></summary>
+<summary><strong>实机资源基准（T4B final PVE 校准待完成）</strong></summary>
 
-实测环境：`OpenWrt 25.12.7 · Linux 6.12.122 · x86_64 · 2 GB RAM`（满载 `113,086` 拦截域名 / `2,361` 封禁 IP）：
+> **T4B final PVE benchmark 尚待重新校准。** 下表为此前的临时测量值，仅供容量规划参考，不代表当前分支的已验证数字；最终数字以 T4B PVE 复测为准。
 
-| 指标 | 实测值 |
+临时测量环境：`OpenWrt 25.12.7 · Linux 6.12.122 · x86_64 · 2 GB RAM`（满载 `113,086` 拦截域名 / `2,361` 封禁 IP）：
+
+| 指标 | 临时测量值（待校准） |
 |---|---|
 | 二进制体积 | `6.2 MB`（内嵌 `zora_tcx.bpf.o` `80 KB`） |
 | 常驻内存 | `VmRSS ~55.3 MiB` · `VmHWM ~70.7 MiB`（水位线 `158 / 238 MiB`） |
 | `modules_snapshot`（9 模块） | `7 ms` |
 | `appstats` / `dnsradar` / `snapshotslice` | `11 ms` / `10 ms` / `2 ms` |
-| 闪存保护 | 1h `.jsonl.gz` 环状日志 + tmpfs，约削减 95% 写盘 |
+| 闪存保护 | `history.db` 900s 批写 + tmpfs 高频采样；`logs.db` 高周转库（宿主接线进行中） |
 
 </details>
 
@@ -238,16 +241,16 @@ flowchart LR
 <summary><strong>常用诊断命令与测试</strong></summary>
 
 ```sh
-zorad status_detail
+/etc/init.d/zorad status_detail
 ubus call zora.core selfcheck
 ubus call zora.core syshealth
 nft list table inet zora_block
 nft list table inet zora_tag
 
-# 自动化测试
-cargo test --workspace
+# 自动化测试（在仓库根目录执行；cargo 需进入 zorad/）
+(cd zorad && cargo test --workspace)
+node test/check_openapi.mjs
 node test/pbt_js.mjs
-lua5.1 test/run_tests.lua
 ```
 
 </details>
@@ -256,8 +259,10 @@ lua5.1 test/run_tests.lua
 
 ## 文档与协议
 
-- [`docs/api.md`](docs/api.md) — 165 个 `zora.core` RPC 接口文档（`ubus` + `:9530` 外部面板 API）
+- [`docs/api.md`](docs/api.md) — 166 个 `zora.core` RPC 接口文档（`ubus` + `:9530` 外部面板 API）
+- [`docs/openapi-v4.yaml`](docs/openapi-v4.yaml) — External Panel API 规范契约（OpenAPI 3.1，模块 broker 端点标记为 planned）
 - [`docs/v4-architecture.md`](docs/v4-architecture.md) — v4 纯 Rust + CO-RE eBPF 架构与安全模型
+- [`docs/module-sdk.md`](docs/module-sdk.md) — L1 / L2 模块 SDK 与固定 broker 契约
 - [`demo/README.md`](demo/README.md) — 在线演示与本地静态预览说明
 - [`AGENTS.md`](AGENTS.md) — 实机约束、环境踩坑与验证手册
 - [`GLOSSARY.md`](GLOSSARY.md) — 领域术语表
