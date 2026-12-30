@@ -4552,19 +4552,21 @@ check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup ho
 	for (const method of ['module_list', 'module_status', 'module_read', 'module_write', 'module_manage']) {
 		assert.ok(rpcSrc.includes("['" + method + "'"), `rpc.js missing fixed broker RPC ${method}`);
 	}
+	const apModSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/modules/ap_ssh.js'), 'utf8');
 	for (const fn of ['callModuleList', 'callModuleStatus', 'callModuleRead', 'callModuleWrite', 'callModuleManage']) {
-		assert.ok(modulesSrc.includes('zrpc.' + fn), `settings/modules.js must call zrpc.${fn}`);
+		assert.ok(modulesSrc.includes('zrpc.' + fn) || apModSrc.includes('zrpc.' + fn), `modules UI must call zrpc.${fn}`);
 	}
 	assert.ok(!modulesSrc.includes('data-mod-ui') && !modulesSrc.includes('打开界面') && !modulesSrc.includes('<iframe'), 'settings/modules.js must only expose configuration panels, not an Open UI iframe viewer');
-	for (const needle of ['已安装模块', 'Installed Modules', '模块目录（可下载）', 'Module Catalog', '本地', '远程', 'catalog', 'set_catalog_url', 'upgrade', 'rollback', 'uninstall', 'purge_data', '已配私钥（留空保持不变）']) {
+	for (const needle of ['已安装模块', 'Installed Modules', '模块目录（可下载）', 'Module Catalog', '本地', '远程', 'catalog', 'set_catalog_url', 'upgrade', 'rollback', 'uninstall', 'purge_data']) {
 		assert.ok(modulesSrc.includes(needle), `settings/modules.js missing two-zone module manager hook: ${needle}`);
 	}
-	assert.ok(modulesSrc.includes('zora-ad-set-card') && modulesSrc.includes('zora-ap-set-card') && modulesSrc.includes('ap_upsert') && modulesSrc.includes('ap_remove'), 'settings/modules.js must provide native config cards for AutoDirect and AP SSH');
+	assert.ok(apModSrc.includes('已配私钥（留空保持不变）'), 'zora/modules/ap_ssh.js must preserve configured SSH key on blank input');
+	assert.ok(modulesSrc.includes('zora-ad-set-card') && modulesSrc.includes('zora-ap-set-card') && modulesSrc.includes('LAZY_CONFIG_MODULES') && apModSrc.includes('ap_upsert') && apModSrc.includes('ap_remove'), 'AutoDirect builtin and lazy AP SSH config module must be wired');
 	assert.ok(!widgetsSrc.includes('SVG_REFRESH'), 'widgets.js must not reference undefined SVG_REFRESH');
 	assert.ok(modulesSrc.includes('未签名') && modulesSrc.includes('Unsigned') && modulesSrc.includes('Enable Unsigned Module?') && modulesSrc.includes('zConfirm'), 'unsigned module enable must require explicit confirmation warning');
 	assert.ok(modulesSrc.includes('Install Unsigned Module?') && modulesSrc.includes('allow_unsigned'), 'unsigned catalog install must require explicit confirmation warning');
 	assert.ok(modulesSrc.includes('模块 broker 暂不可用') && modulesSrc.includes('尚未安装任何 L1 / L2 模块'), 'modules tab must handle broker unavailable and empty states');
-	assert.ok(!modulesSrc.includes('清除已配置私钥？'), 'AP SSH edit must no longer warn that blank key_file clears existing key');
+	assert.ok(!modulesSrc.includes('清除已配置私钥？') && !apModSrc.includes('清除已配置私钥？'), 'AP SSH edit must no longer warn that blank key_file clears existing key');
 
 	// 3) Doctor panel + safe SQLite VACUUM INTO backup/restore hooks
 	assert.ok(rpcSrc.includes("callDoctor: ['doctor']") && systemSrc.includes('zrpc.callDoctor()'), 'system.js must call doctor RPC');
@@ -4662,6 +4664,7 @@ await checkAsync('P6.37b modules fail-closed unsigned, two-zone catalog, and saf
 		}
 	});
 	const mod2 = sb2.load('zora.settings.modules');
+	sb2.ctx.window.L = { require: (name) => Promise.resolve(sb2.load(name)) };
 	const ctrl = Object.create(mod2);
 	ctrl.section = 'modules';
 	ctrl.bodyEl = makeFakeElement('div');
@@ -4851,7 +4854,8 @@ await checkAsync('P6.37g 3-lane non-blocking scheduler isolates slow plugins fro
 	const slowBody = ovSrc.slice(slowStart, slowEnd);
 	assert.ok(!slowBody.includes('callModuleRead'), 'fetchSlowDashboard must NEVER await external/L2 module_read RPCs');
 	assert.ok(ovSrc.includes('scheduleModulePoll: function(') && ovSrc.includes('nextRetryAt') && ovSrc.includes('timeoutMs'), 'overview.js must isolate external plugins with single-flight, timeout, and backoff');
-	assert.ok(ovSrc.includes('scheduleExternalModules: function('), 'overview.js must dispatch external modules on Lane C');
+	assert.ok(ovSrc.includes('scheduleExternalModules: function(') && ovSrc.includes('getExternalModules'), 'overview.js must dispatch external modules generically on Lane C');
+	assert.ok(!ovSrc.includes("'zora.ap.ssh'"), 'overview.js must NOT hardcode zora.ap.ssh');
 	assert.ok(ovSrc.includes('timingForScope') && ovSrc.includes('30000 : 15000') && ovSrc.includes('8000 : 4000'), 'scheduleExternalModules must pick default intervalMs/timeoutMs by scope (remote 30s/8s, local 15s/4s)');
 	assert.ok(!/Promise\.all\(\[this\.fetchFastTraffic\(\),\s*slowJob\]\)/.test(ovSrc), '1s fast poll must NEVER block on slow core dashboard refresh');
 	assert.ok(ovSrc.includes('deferMs') && ovSrc.includes('setTimeout(function()'), 'Lane C must defer outside current tick to avoid LuCI rpc.batch() head-of-line blocking');
@@ -4861,17 +4865,18 @@ await checkAsync('P6.37g 3-lane non-blocking scheduler isolates slow plugins fro
 await checkAsync('P6.37h decoupled client link metadata API and UniFi-style AP card convergence', async () => {
 	const ovSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
 	const wSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const apModSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/modules/ap_ssh.js'), 'utf8');
 	const cssSrc = fs.readFileSync(path.join(RESOURCES_DIR, '../zora/cascade.css'), 'utf8');
 
 	// Decoupling: Clients renderer reads normalized getClientMeta() only, zero AP plugin coupling.
 	const clStart = ovSrc.indexOf('updateClientsWidget: function(');
-	const clEnd = ovSrc.indexOf('updateLiveFlows: function(') > 0 ? ovSrc.indexOf('updateLiveFlows: function(') : ovSrc.indexOf('updateClientsHeader: function(');
 	const clPatchStart = ovSrc.indexOf('_patchClientCardEl: function(');
 	const clPatchEnd = ovSrc.indexOf('updateTrendHeader: function(');
 	const patchBody = (clPatchStart > 0 && clPatchEnd > clPatchStart) ? ovSrc.slice(clPatchStart, clPatchEnd) : ovSrc.slice(clPatchStart, clPatchStart + 4500);
 	assert.ok(patchBody.includes('this.getClientMeta(d.mac)'), '_patchClientCardEl must read normalized getClientMeta(d.mac)');
 	assert.ok(!patchBody.includes('zora.ap.ssh') && !patchBody.includes('ap_stations'), 'Clients renderer must stay decoupled from AP module');
 	assert.ok(clStart > 0 && (!ovSrc.slice(clStart, clPatchStart).includes('zora.ap.ssh')));
+	assert.ok(!wSrc.includes('ap_stations') && !wSrc.includes('ap_radios') && !wSrc.includes('ap_health'), 'widgets.js must NOT inline AP SSH RPC logic');
 
 	// Functional check on setClientMeta/getClientMeta merging & clearing
 	const fnStart = ovSrc.indexOf('setClientMeta: function(');
@@ -4887,11 +4892,11 @@ await checkAsync('P6.37h decoupled client link metadata API and UniFi-style AP c
 	assert.equal(metaObj.getClientMeta('aa:bb:cc:dd:ee:01'), null, 'clearing AP source must remove stale wireless badges');
 	assert.equal(metaObj.getClientMeta('aa:bb:cc:dd:ee:02').link, 'wired', 'clearing one source must preserve other sources');
 
-	// UniFi-style AP card: radio load share bar, collapsible station list, weak-signal jump
-	assert.ok(wSrc.includes('_publishApClientMeta: function(') && wSrc.includes("this.ov.setClientMeta('zora.ap.ssh'"), 'widgets.js must publish AP stations via decoupled setClientMeta');
-	assert.ok(wSrc.includes('zora-ap-radio-load') && wSrc.includes('zora-ap-radio-bar'), 'AP radio cards must show per-band client load & share bar');
-	assert.ok(wSrc.includes('data-ap-toggle-stas') && wSrc.includes('self._apsExpanded'), 'AP station list must be collapsible (default collapsed)');
-	assert.ok(wSrc.includes('data-ap-jump-weak'), 'AP card must offer weak-signal jump filter');
+	// UniFi-style AP card lives in lazy zora/modules/ap_ssh.js
+	assert.ok(apModSrc.includes('publishClientMeta: function(') && apModSrc.includes('ov.setClientMeta(MODULE_ID'), 'ap_ssh.js must publish AP stations via decoupled setClientMeta');
+	assert.ok(apModSrc.includes('zora-ap-radio-load') && apModSrc.includes('zora-ap-radio-bar'), 'AP radio cards must show per-band client load & share bar');
+	assert.ok(apModSrc.includes('data-ap-toggle-stas') && apModSrc.includes('host._apsExpanded'), 'AP station list must be collapsible (default collapsed)');
+	assert.ok(apModSrc.includes('data-ap-jump-weak'), 'AP card must offer weak-signal jump filter');
 	assert.ok(cssSrc.includes('.client-link-badge') && cssSrc.includes('.zora-ap-radio-bar'), 'cascade.css must style link badges and radio load bars');
 });
 

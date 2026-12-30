@@ -368,29 +368,15 @@ pub(crate) fn install_and_control_procd(
             }
         }
         "start" | "restart" | "stop" | "enable" | "disable" => {
-            // Also check legacy init name (e.g. zora-mod-ap-ssh for zora.ap.ssh).
-            let target = if init_path.is_file() {
-                Some(init_path)
-            } else {
-                let short = format!("zora-mod-{}", id.strip_prefix("zora.").unwrap_or(id).replace('.', "-"));
-                let alt = PathBuf::from(INIT_DIR).join(short);
-                if alt.is_file() { Some(alt) } else { None }
-            };
-            if let Some(p) = target {
-                let _ = Command::new(&p).arg(op).status();
+            if init_path.is_file() {
+                let _ = Command::new(&init_path).arg(op).status();
             }
         }
         "remove" => {
-            for name in [
-                procd_service_name(id),
-                format!("zora-mod-{}", id.strip_prefix("zora.").unwrap_or(id).replace('.', "-")),
-            ] {
-                let p = PathBuf::from(INIT_DIR).join(name);
-                if p.is_file() {
-                    let _ = Command::new(&p).arg("stop").status();
-                    let _ = Command::new(&p).arg("disable").status();
-                    let _ = fs::remove_file(&p);
-                }
+            if init_path.is_file() {
+                let _ = Command::new(&init_path).arg("stop").status();
+                let _ = Command::new(&init_path).arg("disable").status();
+                let _ = fs::remove_file(&init_path);
             }
         }
         _ => {}

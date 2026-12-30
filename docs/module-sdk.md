@@ -230,7 +230,7 @@ procd_set_param stderr 1
 
 ## 8. 静态 UI 与原生配置面板
 
-`Settings -> Modules`（`zora/settings/modules.js`）采用**双区管理器**（已安装模块 + 手动加载的远程模块目录），不渲染 `打开界面` / `<iframe>` 查看器，仅提供原生配置面板（`zora.autodirect`、`zora.ap.ssh`）。
+`Settings -> Modules`（`zora/settings/modules.js`）采用**双区管理器**（已安装模块 + 手动加载的远程模块目录），不渲染 `打开界面` / `<iframe>` 查看器。L1 内置模块（`zora.autodirect`）使用内置配置面板，L2 远程模块（如 `zora.ap.ssh`）的 Bento 卡片与配置面板统一拆分为独立的懒加载模块（`zora/modules/ap_ssh.js`），通过 `L.require('zora.modules.*')` 按需加载，并通过解耦的 `ov.setClientMeta(sourceId, map)` 向首页「终端」卡片发布有线/无线连接标识。
 
 外部面板若需使用后端静态托管端点，仍可通过 `GET /api/v1/modules/{id}/ui/{path}` 获取已验签/启用模块的静态文件（严格 `Content-Security-Policy`、`Allow-CSP-From: *`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`，单文件上限 4 MiB，禁止 `.svg` 入口，禁止 `connect-src` 外联）。模块 UI 永不接收 `host proxy secrets`、WireGuard 私钥或无限制的 `module_manage` 能力。
 

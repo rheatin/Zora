@@ -8,8 +8,22 @@
 'require zora.settings.shared as S';
 
 var esc = S.esc, safeCall = S.safeCall, fmtBytes = S.fmtBytes, fmtTime = S.fmtTime, toast = S.toast, AD_TRASH_SVG = S.AD_TRASH_SVG, L = S.L, zConfirm = S.zConfirm, gEl = S.gEl;
+var LAZY_CONFIG_MODULES = { 'zora.ap.ssh': 'zora.modules.ap_ssh' };
 var NATIVE_CONFIG_MODULES = { 'zora.autodirect': 1, 'zora.ap.ssh': 1 };
 var DEFAULT_CATALOG_URL = 'https://github.com/rheatin/zora-modules/releases/latest/download/index.json';
+
+function loadLazyConfigModule(ctrl, modId) {
+	var reqPath = LAZY_CONFIG_MODULES[modId];
+	if (!reqPath) return Promise.reject(new Error('No lazy config module for ' + modId));
+	if (!ctrl._lazyModCache) ctrl._lazyModCache = Object.create(null);
+	if (ctrl._lazyModCache[modId]) return Promise.resolve(ctrl._lazyModCache[modId]);
+	var Lref = (typeof window !== 'undefined' && window.L) || (typeof L !== 'undefined' ? L : null);
+	if (!Lref || typeof Lref.require !== 'function') return Promise.reject(new Error('L.require unavailable'));
+	return Promise.resolve(Lref.require(reqPath)).then(function(mod) {
+		ctrl._lazyModCache[modId] = mod;
+		return mod;
+	});
+}
 
 function asArray(v) { return Array.isArray(v) ? v : []; }
 function asObject(v) { return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {}; }
@@ -600,169 +614,37 @@ return baseclass.extend({
 	},
 
 	_closeApConfig: function() {
-		if (this._activeModuleConfig === 'zora.ap.ssh') this._activeModuleConfig = null;
 		var card = gEl('zora-ap-set-card');
+		var mod = this._lazyModCache && this._lazyModCache['zora.ap.ssh'];
+		if (mod && typeof mod.closeConfig === 'function') { mod.closeConfig(this, card); return; }
+		if (this._activeModuleConfig === 'zora.ap.ssh') this._activeModuleConfig = null;
 		if (card) { card.hidden = true; card.innerHTML = ''; }
 	},
 
 	_openApConfig: function() {
 		var self = this, card = gEl('zora-ap-set-card');
-		if (!card) return;
+		if (!card) return Promise.resolve();
 		this._closeAutoDirectConfig();
 		this._activeModuleConfig = 'zora.ap.ssh';
 		card.hidden = false;
-		card.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(L('正在加载 AP SSH 配置…', 'Loading AP SSH config…')) + '</div></div>';
-		var reqSeq = (this._apCfgSeq || 0) + 1;
-		this._apCfgSeq = reqSeq;
-		if (typeof zrpc.callModuleRead !== 'function') {
-			card.innerHTML = '<div class="zora-empty">' + esc(L('模块读取 RPC 不可用', 'module_read RPC unavailable')) + '</div>';
-			return Promise.resolve();
-		}
-		return safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_list', '{}')).then(function(res) {
-			if (self._destroyed || self.section !== 'modules' || self._apCfgSeq !== reqSeq || self._activeModuleConfig !== 'zora.ap.ssh') return;
-			self._apConfigData = (res && res.success !== false && res.data && typeof res.data === 'object') ? res.data : { aps: [], fixture_mode: false, error: responseError(res, '') };
-			self._paintApConfigCard(self._apConfigData);
-			try { card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
+		card.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(L('正在加载模块配置…', 'Loading module config…')) + '</div></div>';
+		return loadLazyConfigModule(self, 'zora.ap.ssh').then(function(mod) {
+			if (self._destroyed || self.section !== 'modules' || self._activeModuleConfig !== 'zora.ap.ssh') return;
+			if (mod && typeof mod.openConfig === 'function') return mod.openConfig(self, card);
+		}).catch(function(err) {
+			if (self._destroyed || self.section !== 'modules') return;
+			card.innerHTML = '<div class="zora-empty">' + esc(L('加载模块配置失败: ', 'Failed to load module config: ') + ((err && err.message) || '')) + '</div>';
 		});
 	},
 
 	_paintApConfigCard: function(dataInput) {
 		var self = this, card = gEl('zora-ap-set-card');
-		if (!card || this._destroyed || this.section !== 'modules') return;
-		var d = dataInput || {};
-		var aps = asArray(d.aps);
-		var fixture = !!d.fixture_mode;
-		var modeBadge = fixture
-			? '<span class="badge-pill is-warn">' + esc(L('演示数据', 'Fixture Mode')) + '</span>'
-			: '<span class="badge-pill is-ok">' + esc(L('实时 SSH', 'Live SSH')) + '</span>';
-		var rowsHtml = aps.length ? aps.map(function(ap) {
-			var id = String(ap.id || '');
-			var name = String(ap.name || id);
-			var host = String(ap.host || '');
-			var port = ap.port != null ? String(ap.port) : '22';
-			var user = String(ap.user || 'root');
-			var driver = String(ap.driver || 'auto');
-			return '<div class="zora-compact-row">' +
-				'<div class="zora-compact-main">' +
-					'<strong style="font-size:13px;">' + esc(name) + '</strong>' +
-					'<span class="badge-pill mono">' + esc(id) + '</span>' +
-					'<span class="badge-pill mono">' + esc(driver) + '</span>' +
-					(ap.key_configured ? ('<span class="badge-pill is-ok">' + esc(L('已配私钥', 'Key Set')) + '</span>') : '') +
-					(ap.allow_legacy_ssh_rsa ? '<span class="badge-pill mono">ssh-rsa</span>' : '') +
-					'<span class="zora-muted-note mono" style="font-size:11.5px;">' + esc(user + '@' + host + ':' + port) + '</span>' +
-				'</div>' +
-				'<div class="zora-btn-row">' +
-					'<button type="button" class="btn-ghost is-sm" data-ap-edit="' + esc(id) + '">' + esc(L('编辑', 'Edit')) + '</button>' +
-					'<button type="button" class="btn-ghost is-sm is-danger-txt" data-ap-del="' + esc(id) + '">' + esc(L('移除', 'Remove')) + '</button>' +
-				'</div>' +
-			'</div>';
-		}).join('') : '<div class="zora-muted-note">' + esc(L('尚未配置 AP，请在下方添加。', 'No AP configured yet. Add one below.')) + '</div>';
-		card.innerHTML =
-			'<div class="card-head">' +
-				'<div style="min-width:0;flex:1;">' +
-					'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-						'<h2 class="card-title">' + esc(L('无线 AP (SSH)', 'AP SSH')) + '</h2>' +
-						modeBadge +
-						'<span class="badge-pill mono">' + esc(aps.length + ' AP' + (aps.length === 1 ? '' : 's')) + '</span>' +
-					'</div>' +
-					'<p class="zora-card-desc">' + esc(L('配置 AP 只读 SSH 采集目标；运行状态请在首页 Bento「无线」卡片查看。', 'Configure read-only SSH targets; view live telemetry in the Overview APs Bento card.')) + '</p>' +
-				'</div>' +
-				'<div class="zora-btn-row">' +
-					'<button type="button" class="btn-ghost is-sm" id="zora-ap-set-close">' + esc(L('收起', 'Close')) + '</button>' +
-				'</div>' +
-			'</div>' +
-			'<div class="zora-set-stack" style="gap:12px;">' +
-				(fixture ? '<div class="zora-muted-note">' + esc(L('当前模块以演示模式启动（--fixture-dir），保存实机 AP 后需切换到 SSH 模式生效。', 'Module is running in fixture mode (--fixture-dir); live SSH polling activates once switched off fixtures.')) + '</div>' : '') +
-				'<div class="zora-list-stack" id="zora-ap-list">' + rowsHtml + '</div>' +
-				'<div class="zora-form-grid-2">' +
-					'<label class="zora-field"><span>' + esc(L('AP ID（小写字母/数字/连字符）', 'AP ID')) + '</span><input type="text" class="zora-input mono" id="zora-ap-id" placeholder="living-room"></label>' +
-					'<label class="zora-field"><span>' + esc(L('显示名称', 'Display Name')) + '</span><input type="text" class="zora-input" id="zora-ap-name" placeholder="' + esc(L('客厅 BE6500 Pro', 'Living Room AP')) + '"></label>' +
-					'<label class="zora-field"><span>' + esc(L('主机地址（IP / 主机名）', 'Host')) + '</span><input type="text" class="zora-input mono" id="zora-ap-host" placeholder="192.168.1.2"></label>' +
-					'<label class="zora-field"><span>' + esc(L('SSH 端口', 'SSH Port')) + '</span><input type="number" class="zora-input mono" id="zora-ap-port" min="1" max="65535" value="22"></label>' +
-					'<label class="zora-field"><span>' + esc(L('SSH 用户名', 'SSH User')) + '</span><input type="text" class="zora-input mono" id="zora-ap-user" value="root"></label>' +
-					'<label class="zora-field"><span>' + esc(L('解析驱动', 'Driver')) + '</span><select class="zora-select" id="zora-ap-driver"><option value="">' + esc(L('自动检测', 'Auto Detect')) + '</option><option value="qca_wlanconfig">qca_wlanconfig (Qualcomm)</option><option value="iw_nl80211">iw_nl80211 (Standard/MTK)</option></select></label>' +
-					'<label class="zora-field"><span>' + esc(L('私钥路径（相对 data/，可选）', 'Key File (relative to data/)')) + '</span><input type="text" class="zora-input mono" id="zora-ap-key" placeholder="id_ed25519"></label>' +
-					'<label class="zora-field"><span>' + esc(L('允许旧版 ssh-rsa', 'Allow Legacy ssh-rsa')) + '</span><div style="padding-top:6px;"><button type="button" class="zora-switch" id="zora-ap-legacy-rsa" role="switch" aria-checked="false"></button></div></label>' +
-				'</div>' +
-				'<div class="zora-btn-row">' +
-					'<button type="button" class="btn-tactile is-primary" id="zora-ap-save">' + esc(L('保存 AP', 'Save AP')) + '</button>' +
-					'<button type="button" class="btn-ghost" id="zora-ap-refresh">' + esc(L('刷新列表', 'Refresh')) + '</button>' +
-				'</div>' +
-			'</div>';
-		var legacySw = gEl('zora-ap-legacy-rsa');
-		if (legacySw) legacySw.addEventListener('click', function() {
-			legacySw.setAttribute('aria-checked', String(legacySw.getAttribute('aria-checked') !== 'true'));
-		});
-		var editingApKeySet = false;
-		var fillForm = function(ap) {
-			var setV = function(id, v) { var el = gEl(id); if (el) el.value = v == null ? '' : String(v); };
-			setV('zora-ap-id', ap.id || '');
-			setV('zora-ap-name', ap.name || '');
-			setV('zora-ap-host', ap.host || '');
-			setV('zora-ap-port', ap.port != null ? ap.port : 22);
-			setV('zora-ap-user', ap.user || 'root');
-			setV('zora-ap-driver', ap.driver || '');
-			setV('zora-ap-key', ap.key_file || '');
-			editingApKeySet = !!(ap.key_configured && !ap.key_file);
-			var keyEl = gEl('zora-ap-key');
-			if (keyEl) keyEl.placeholder = editingApKeySet ? L('已配私钥（留空保持不变）', 'Key configured (leave blank to keep)') : 'id_ed25519';
-			if (legacySw) legacySw.setAttribute('aria-checked', String(!!ap.allow_legacy_ssh_rsa));
-		};
-		card.querySelectorAll('[data-ap-edit]').forEach(function(btn) {
-			btn.addEventListener('click', function() {
-				var targetId = btn.getAttribute('data-ap-edit');
-				for (var i = 0; i < aps.length; i++) if (String(aps[i].id) === targetId) { fillForm(aps[i]); break; }
-			});
-		});
-		card.querySelectorAll('[data-ap-del]').forEach(function(btn) {
-			btn.addEventListener('click', function() {
-				var targetId = btn.getAttribute('data-ap-del');
-				if (!targetId || typeof zrpc.callModuleWrite !== 'function') return;
-				zConfirm(
-					L('确认移除 AP「' + targetId + '」？', 'Remove AP "' + targetId + '"?'),
-					{ title: L('移除 AP', 'Remove AP'), confirmText: L('移除', 'Remove'), danger: true }
-				).then(function(ok) {
-					if (!ok || self._destroyed || self.section !== 'modules') return;
-					return Promise.resolve(zrpc.callModuleWrite('zora.ap.ssh', 'ap_remove', JSON.stringify({ id: targetId }))).then(function(res) {
-						if (res && res.success === false) throw new Error(res.error || res.message || L('移除失败', 'Remove failed'));
-						toast(L('已移除 AP: ' + targetId, 'Removed AP: ' + targetId), 'ok');
-						return self._openApConfig();
-					}).catch(function(err) { toast(L('移除失败: ', 'Remove failed: ') + ((err && err.message) || ''), 'danger'); });
-				});
-			});
-		});
-		var refBtn = gEl('zora-ap-refresh');
-		if (refBtn) refBtn.addEventListener('click', function() { self._openApConfig(); });
-		var saveBtn = gEl('zora-ap-save');
-		if (saveBtn) saveBtn.addEventListener('click', function() {
-			if (typeof zrpc.callModuleWrite !== 'function') { toast(L('模块写入 RPC 不可用', 'module_write RPC unavailable'), 'warn'); return; }
-			var val = function(id) { var el = gEl(id); return el ? String(el.value || '').trim() : ''; };
-			var id = val('zora-ap-id'), host = val('zora-ap-host'), user = val('zora-ap-user') || 'root';
-			var portNum = Number(val('zora-ap-port') || '22');
-			if (!id || !host) { toast(L('请填写 AP ID 和主机地址', 'AP ID and host are required'), 'warn'); return; }
-			if (!isFinite(portNum) || portNum < 1 || portNum > 65535) { toast(L('SSH 端口需在 1–65535 之间', 'Port must be 1–65535'), 'warn'); return; }
-			var payload = {
-				id: id,
-				name: val('zora-ap-name'),
-				host: host,
-				port: Math.round(portNum),
-				user: user,
-				allow_legacy_ssh_rsa: legacySw ? (legacySw.getAttribute('aria-checked') === 'true') : false
-			};
-			var drv = val('zora-ap-driver'); if (drv) payload.driver = drv;
-			var key = val('zora-ap-key'); if (key) payload.key_file = key;
-			var doSave = function() {
-				saveBtn.disabled = true;
-				Promise.resolve(zrpc.callModuleWrite('zora.ap.ssh', 'ap_upsert', JSON.stringify(payload))).then(function(res) {
-					if (res && res.success === false) throw new Error(res.error || res.message || L('保存失败', 'Save failed'));
-					toast(L('已保存 AP: ' + id, 'Saved AP: ' + id), 'ok');
-					return self._openApConfig();
-				}).catch(function(err) {
-					toast(L('保存 AP 失败: ', 'Failed to save AP: ') + ((err && err.message) || ''), 'danger');
-				}).finally(function() { if (saveBtn) saveBtn.disabled = false; });
-			};
-			doSave();
-		});
+		if (!card) return;
+		var cached = this._lazyModCache && this._lazyModCache['zora.ap.ssh'];
+		if (cached && typeof cached.paintConfigCard === 'function') { cached.paintConfigCard(this, card, dataInput); return; }
+		loadLazyConfigModule(self, 'zora.ap.ssh').then(function(mod) {
+			if (mod && typeof mod.paintConfigCard === 'function') mod.paintConfigCard(self, card, dataInput);
+		}).catch(function() {});
 	},
 
 	_closeAutoDirectConfig: function() {
