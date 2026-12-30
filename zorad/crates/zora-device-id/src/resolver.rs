@@ -246,12 +246,17 @@ impl DeviceResolver {
                 self.write_base_record(updated);
                 return id;
             }
-            // Explicitly pinned device for this MAC may receive its IPv6.
+            // Only a single pinned-to-Mac device on a non-shared MAC may
+            // receive its IPv6; pinning one client on a shared repeater must
+            // never absorb every other client's IPv6 addresses.
+            let mac_shared_state = self.is_mac_shared_state(&mac);
             let pinned_ids: Vec<DeviceId> = self
                 .base_records
                 .values()
                 .filter(|r| {
-                    r.pinned_mode.is_some() && (r.primary_mac == mac || r.alias_macs.contains(&mac))
+                    r.pinned_mode == Some(IdentityMode::Mac)
+                        && !mac_shared_state
+                        && (r.primary_mac == mac || r.alias_macs.contains(&mac))
                 })
                 .map(|r| r.device_id.clone())
                 .collect();
@@ -330,6 +335,14 @@ impl DeviceResolver {
         ipv6: Option<Ipv6Addr>,
         now: Instant,
     ) -> Option<DeviceId> {
+        if !mac.is_client() {
+            return None;
+        }
+        if ipv4.is_some_and(|ip| !is_client_ipv4(&ip))
+            || ipv6.is_some_and(|ip| !is_client_ipv6(&ip))
+        {
+            return None;
+        }
         match (ipv4, ipv6) {
             (Some(v4), v6_opt) => {
                 let id = self.observe_ipv4(mac, v4, now);
@@ -589,21 +602,48 @@ impl DeviceResolver {
     }
 
     fn remove_base_record_clean(&mut self, id: &DeviceId) {
-        self.base_records.remove(id);
+        let removed_macs: Vec<MacAddr> = self
+            .base_records
+            .remove(id)
+            .map(|rec| {
+                let mut macs = vec![rec.primary_mac];
+                macs.extend(rec.alias_macs.iter().copied());
+                macs
+            })
+            .unwrap_or_default();
         self.records.remove(id);
+        self.clear_live_base_macs_if_unused(&removed_macs);
+    }
+
+    fn choose_eviction_victim(&self) -> Option<DeviceId> {
+        // Prefer unmerged, non-pinned devices first, then unpinned, then
+        // unmerged, and only finally any remaining oldest device.
+        let unpinned = |r: &&DeviceRecord| r.pinned_mode.is_none();
+        let unmerged = |r: &&DeviceRecord| !self.is_merged_id(&r.device_id);
+        self.base_records
+            .values()
+            .filter(|r| unpinned(r) && unmerged(r))
+            .min_by_key(|r| r.last_seen)
+            .or_else(|| {
+                self.base_records
+                    .values()
+                    .filter(unpinned)
+                    .min_by_key(|r| r.last_seen)
+            })
+            .or_else(|| {
+                self.base_records
+                    .values()
+                    .filter(unmerged)
+                    .min_by_key(|r| r.last_seen)
+            })
+            .or_else(|| self.base_records.values().min_by_key(|r| r.last_seen))
+            .map(|r| r.device_id.clone())
     }
 
     fn evict_if_needed(&mut self) {
         let limit = self.max_devices;
         while self.base_records.len() >= limit {
-            let victim = self
-                .base_records
-                .values()
-                .filter(|r| r.pinned_mode.is_none())
-                .min_by_key(|r| r.last_seen)
-                .or_else(|| self.base_records.values().min_by_key(|r| r.last_seen))
-                .map(|r| r.device_id.clone());
-            let Some(victim) = victim else {
+            let Some(victim) = self.choose_eviction_victim() else {
                 break;
             };
             self.remove_base_record_forced(&victim);
@@ -611,7 +651,15 @@ impl DeviceResolver {
     }
 
     fn remove_base_record_forced(&mut self, id: &DeviceId) {
-        self.base_records.remove(id);
+        let removed_macs: Vec<MacAddr> = self
+            .base_records
+            .remove(id)
+            .map(|rec| {
+                let mut macs = vec![rec.primary_mac];
+                macs.extend(rec.alias_macs.iter().copied());
+                macs
+            })
+            .unwrap_or_default();
         self.records.remove(id);
         let mut affected: BTreeSet<DeviceId> = BTreeSet::new();
         self.parents.retain(|src, dst| {
@@ -644,19 +692,30 @@ impl DeviceResolver {
                 self.recompute_root(&root);
             }
         }
-        self.recompute_all_roots();
+        self.clear_live_base_macs_if_unused(&removed_macs);
     }
 
-    fn recompute_all_roots(&mut self) {
-        let valid: HashSet<DeviceId> = self.base_records.keys().cloned().collect();
-        self.records.retain(|id, _| valid.contains(id));
-        let roots: BTreeSet<DeviceId> = self
-            .base_records
-            .keys()
-            .map(|id| self.canonical_id(id))
-            .collect();
-        for root in roots {
-            self.recompute_root(&root);
+    fn note_live_base_macs(&mut self, record: &DeviceRecord) {
+        let mut macs = Vec::with_capacity(1 + record.alias_macs.len());
+        macs.push(record.primary_mac);
+        macs.extend(record.alias_macs.iter().copied());
+        for mac in macs {
+            self.detector.mark_live_base_mac(mac);
+        }
+    }
+
+    fn clear_live_base_macs_if_unused(&mut self, macs: &[MacAddr]) {
+        let mut unique: Vec<MacAddr> = macs.to_vec();
+        unique.sort();
+        unique.dedup();
+        for mac in unique {
+            let still_live = self
+                .base_records
+                .values()
+                .any(|r| r.primary_mac == mac || r.alias_macs.contains(&mac));
+            if !still_live {
+                self.detector.remove_live_base_mac(mac);
+            }
         }
     }
 
@@ -665,6 +724,7 @@ impl DeviceResolver {
         if !self.base_records.contains_key(&id) {
             self.evict_if_needed();
         }
+        self.note_live_base_macs(&record);
         self.base_records.insert(id.clone(), record);
         let root = self.canonical_id(&id);
         self.recompute_root(&root);
@@ -702,6 +762,7 @@ impl DeviceResolver {
         let mut first_seen = root_base.first_seen;
         let mut last_seen = root_base.last_seen;
         let mut any_shared_or_docker = self.record_is_shared_or_docker(&root_base);
+        let mut any_pinned_ip = root_base.pinned_mode == Some(IdentityMode::Ip);
         let mut any_auto_ip = any_shared_or_docker
             || (root_base.pinned_mode.is_none() && root_base.identity_mode == IdentityMode::Ip);
 
@@ -715,6 +776,7 @@ impl DeviceResolver {
             v6.extend(rec.ipv6s.iter().copied());
             let is_sd = self.record_is_shared_or_docker(rec);
             any_shared_or_docker |= is_sd;
+            any_pinned_ip |= rec.pinned_mode == Some(IdentityMode::Ip);
             any_auto_ip |=
                 is_sd || (rec.pinned_mode.is_none() && rec.identity_mode == IdentityMode::Ip);
             first_seen = first_seen.min(rec.first_seen);
@@ -729,7 +791,7 @@ impl DeviceResolver {
         merged.identity_mode = match root_pin {
             Some(p) if member_records.len() == 1 => p,
             Some(IdentityMode::Ip) => IdentityMode::Ip,
-            Some(IdentityMode::Mac) if any_shared_or_docker => IdentityMode::Ip,
+            Some(IdentityMode::Mac) if any_shared_or_docker || any_pinned_ip => IdentityMode::Ip,
             Some(p) => p,
             None if any_shared_or_docker || any_auto_ip => IdentityMode::Ip,
             None => IdentityMode::Mac,

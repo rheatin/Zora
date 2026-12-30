@@ -116,6 +116,19 @@ fn strict_parsers_special_address_rejection_and_opaque_device_ids() {
     assert!(DeviceId::parse("aa:bb:cc:dd:ee:ff").is_err());
     assert!(DeviceId::parse("dev_short").is_err());
     assert_eq!(id, DeviceId::for_mac(mac_ok), "DeviceId must be stable");
+
+    // Special MACs/addresses are rejected by observe_dual too.
+    let mut resolver = DeviceResolver::new();
+    let t0 = Instant::now();
+    assert_eq!(
+        resolver.observe_dual(MacAddr::new([0; 6]), Some(ip4("192.168.1.2")), None, t0),
+        None
+    );
+    assert_eq!(
+        resolver.observe_dual(mac_ok, Some(Ipv4Addr::new(0, 0, 0, 0)), None, t0),
+        None
+    );
+    assert!(resolver.is_empty());
 }
 
 #[test]
@@ -371,6 +384,43 @@ fn shared_repeater_ipv6_isolation_and_dual_association() {
     assert!(rec.ipv6s.contains(&v6c));
     // v6a/v6b remain isolated even after re-reconciliation.
     assert_eq!(resolver.record_by_ipv6(v6a).unwrap().device_id, id_v6a);
+}
+
+#[test]
+fn shared_repeater_pinned_client_never_absorbs_other_client_ipv6() {
+    let t0 = Instant::now();
+    let repeater = mac("00:11:22:33:44:77");
+    let ip1 = ip4("192.168.1.74");
+    let ip2 = ip4("192.168.1.75");
+    let mut resolver = DeviceResolver::new();
+    resolver.observe_ipv4(repeater, ip1, t0);
+    resolver.observe_ipv4(repeater, ip2, t0);
+    resolver.refresh_modes(t0 + Duration::from_secs(31));
+    let pinned_id = resolver.record_by_ipv4(ip1).unwrap().device_id.clone();
+    resolver
+        .pin_mode(&pinned_id, IdentityMode::Mac, t0 + Duration::from_secs(32))
+        .unwrap();
+    assert_eq!(
+        resolver.record(&pinned_id).unwrap().pinned_mode,
+        Some(IdentityMode::Mac)
+    );
+
+    // Even though exactly one client is pinned Mac, shared-MAC IPv6 is keyed
+    // by IPv6 and never absorbed onto that pinned client record.
+    let v6_unknown = ip6("2001:db8::74:abcd");
+    let v6_id = resolver.observe_ipv6(repeater, v6_unknown, t0 + Duration::from_secs(33));
+    assert_ne!(v6_id, pinned_id);
+    assert!(
+        !resolver
+            .record(&pinned_id)
+            .unwrap()
+            .ipv6s
+            .contains(&v6_unknown),
+        "pinned shared-repeater client absorbed another client's IPv6"
+    );
+    let v6_rec = resolver.record(&v6_id).unwrap();
+    assert_eq!(v6_rec.identity_mode, IdentityMode::Ip);
+    assert_eq!(v6_rec.ipv6s, vec![v6_unknown]);
 }
 
 #[test]
@@ -947,4 +997,210 @@ fn detector_and_resolver_caps_bound_state() {
     assert!(resolver.len() <= 6, "resolver device cap exceeded");
     assert!(resolver.all_records().count() <= 6);
     assert!(resolver.tracked_mac_count() <= 4);
+}
+
+#[test]
+fn reversible_merge_conservation_and_exact_undo_with_cycle_rejection() {
+    let t0 = Instant::now();
+    let mut resolver = DeviceResolver::new();
+    let mac_a = mac("00:11:22:33:44:01");
+    let mac_b = mac("00:11:22:33:44:02");
+    let ip_a = ip4("192.168.1.101");
+    let ip_b = ip4("192.168.1.102");
+    let a = resolver
+        .observe_dual(mac_a, Some(ip_a), Some(ip6("2001:db8::101")), t0)
+        .unwrap();
+    let b = resolver
+        .observe_dual(mac_b, Some(ip_b), Some(ip6("2001:db8::102")), t0)
+        .unwrap();
+
+    let mut history: HashMap<DeviceId, u64> = HashMap::new();
+    history.insert(a.clone(), 100);
+    history.insert(b.clone(), 250);
+    assert_eq!(bytes_grouped_by_canonical(&resolver, &history)[&b], 250);
+
+    let merge = resolver.merge(&a, &b, t0 + Duration::from_secs(1)).unwrap();
+    assert_eq!(merge.src_id, a);
+    assert_eq!(merge.dst_id, b);
+    assert!(merge.alias_key.contains(&a.to_string()));
+    assert_eq!(merge.undo_snapshot.src_record.device_id, a);
+    assert_eq!(merge.undo_snapshot.dst_record.device_id, b);
+    assert_eq!(resolver.canonical_id(&a), b);
+    assert_eq!(resolver.canonical_id(&b), b);
+    let merged = resolver.resolve_record(&a).unwrap();
+    assert_eq!(merged.device_id, b);
+    assert!(merged.alias_macs.contains(&mac_a));
+    assert!(merged.ipv4s.contains(&ip_a) && merged.ipv4s.contains(&ip_b));
+    assert_eq!(merged.ipv6s.len(), 2);
+    let grouped = bytes_grouped_by_canonical(&resolver, &history);
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(grouped[&b], 350, "sum(merged) == sum(A) + sum(B)");
+    assert_eq!(grouped.values().sum::<u64>(), 350);
+
+    // Self-merge and reverse cycle are rejected.
+    assert_eq!(
+        resolver.merge(&a, &a, t0).unwrap_err(),
+        DeviceError::SelfMerge
+    );
+    assert_eq!(
+        resolver.merge(&b, &a, t0).unwrap_err(),
+        DeviceError::MergeCycle
+    );
+    assert_eq!(
+        resolver.canonical_id(&a),
+        b,
+        "rejected merge must not alter graph"
+    );
+
+    resolver.undo_merge(&merge.alias_key).unwrap();
+    assert_eq!(resolver.canonical_id(&a), a);
+    assert_eq!(resolver.canonical_id(&b), b);
+    let grouped = bytes_grouped_by_canonical(&resolver, &history);
+    assert_eq!(grouped[&a], 100, "exact original split restored for A");
+    assert_eq!(grouped[&b], 250, "exact original split restored for B");
+    let rec_a = resolver.record(&a).unwrap();
+    let rec_b = resolver.record(&b).unwrap();
+    assert_eq!(rec_a.ipv4s, vec![ip_a]);
+    assert_eq!(rec_b.ipv4s, vec![ip_b]);
+    assert_eq!(rec_b.alias_macs.len(), 0);
+    assert!(resolver.undo_merge(&merge.alias_key).is_err());
+}
+
+#[test]
+fn sibling_merge_undo_recomputes_remaining_children() {
+    let t0 = Instant::now();
+    let mut resolver = DeviceResolver::new();
+    let macs = [
+        mac("00:11:22:33:44:21"),
+        mac("00:11:22:33:44:22"),
+        mac("00:11:22:33:44:23"),
+    ];
+    let ips: Vec<Ipv4Addr> = ["192.168.1.21", "192.168.1.22", "192.168.1.23"]
+        .iter()
+        .map(|s| ip4(s))
+        .collect();
+    let a = resolver.observe_ipv4(macs[0], ips[0], t0);
+    let b = resolver.observe_ipv4(macs[1], ips[1], t0);
+    let x = resolver.observe_ipv4(macs[2], ips[2], t0);
+    let m1 = resolver.merge(&a, &b, t0).unwrap();
+    let m2 = resolver.merge(&x, &b, t0).unwrap();
+    assert_eq!(resolver.canonical_id(&a), b);
+    assert_eq!(resolver.canonical_id(&x), b);
+    assert_eq!(resolver.resolve_record(&b).unwrap().ipv4s.len(), 3);
+
+    // Undo A->B while X->B is still active: B keeps X and loses A.
+    resolver.undo_merge(&m1.alias_key).unwrap();
+    assert_eq!(resolver.canonical_id(&a), a);
+    assert_eq!(resolver.canonical_id(&x), b);
+    assert_eq!(resolver.canonical_id(&b), b);
+    let rec_b = resolver.resolve_record(&b).unwrap();
+    assert_eq!(rec_b.ipv4s, vec![ips[1], ips[2]]);
+    assert!(!rec_b.ipv4s.contains(&ips[0]));
+
+    resolver.undo_merge(&m2.alias_key).unwrap();
+    let rec_b = resolver.resolve_record(&b).unwrap();
+    assert_eq!(rec_b.ipv4s, vec![ips[1]]);
+    assert_eq!(resolver.canonical_records().len(), 3);
+}
+
+#[test]
+fn chain_merge_undo_older_link_first_keeps_remaining_subtree() {
+    let t0 = Instant::now();
+    let mut resolver = DeviceResolver::new();
+    let macs = [
+        mac("00:11:22:33:44:f1"),
+        mac("00:11:22:33:44:f2"),
+        mac("00:11:22:33:44:f3"),
+    ];
+    let ips: Vec<Ipv4Addr> = ["192.168.1.211", "192.168.1.212", "192.168.1.213"]
+        .iter()
+        .map(|s| ip4(s))
+        .collect();
+    let a = resolver.observe_ipv4(macs[0], ips[0], t0);
+    let b = resolver.observe_ipv4(macs[1], ips[1], t0);
+    let c = resolver.observe_ipv4(macs[2], ips[2], t0);
+    let m1 = resolver.merge(&a, &b, t0 + Duration::from_secs(1)).unwrap();
+    let m2 = resolver.merge(&b, &c, t0 + Duration::from_secs(2)).unwrap();
+    let mut history: HashMap<DeviceId, u64> = HashMap::new();
+    history.insert(a.clone(), 10);
+    history.insert(b.clone(), 20);
+    history.insert(c.clone(), 30);
+
+    // m1-first undo while B->C remains active: A separates, B/C stay merged.
+    resolver.undo_merge(&m1.alias_key).unwrap();
+    assert_eq!(resolver.canonical_id(&a), a);
+    assert_eq!(resolver.canonical_id(&b), c);
+    assert_eq!(resolver.canonical_id(&c), c);
+    let grouped = bytes_grouped_by_canonical(&resolver, &history);
+    assert_eq!(grouped[&a], 10);
+    assert_eq!(grouped[&c], 50);
+    assert_eq!(resolver.resolve_record(&b).unwrap().ipv4s.len(), 2);
+
+    // Then undo B->C: all three original devices split again.
+    resolver.undo_merge(&m2.alias_key).unwrap();
+    assert_eq!(resolver.canonical_id(&a), a);
+    assert_eq!(resolver.canonical_id(&b), b);
+    assert_eq!(resolver.canonical_id(&c), c);
+    let grouped = bytes_grouped_by_canonical(&resolver, &history);
+    assert_eq!(grouped[&a], 10);
+    assert_eq!(grouped[&b], 20);
+    assert_eq!(grouped[&c], 30);
+}
+
+#[test]
+fn pinned_ip_child_with_pinned_mac_root_merges_as_ip() {
+    let t0 = Instant::now();
+    let mut resolver = DeviceResolver::new();
+    let a = resolver.observe_ipv4(mac("00:11:22:33:44:31"), ip4("192.168.1.31"), t0);
+    let b = resolver.observe_ipv4(mac("00:11:22:33:44:32"), ip4("192.168.1.32"), t0);
+    resolver.pin_mode(&a, IdentityMode::Mac, t0).unwrap();
+    resolver.pin_mode(&b, IdentityMode::Ip, t0).unwrap();
+    let m = resolver.merge(&b, &a, t0 + Duration::from_secs(1)).unwrap();
+    let merged = resolver.resolve_record(&a).unwrap();
+    assert_eq!(merged.identity_mode, IdentityMode::Ip);
+    assert_eq!(merged.pinned_mode, Some(IdentityMode::Mac));
+
+    resolver.undo_merge(&m.alias_key).unwrap();
+    assert_eq!(
+        resolver.record(&a).unwrap().identity_mode,
+        IdentityMode::Mac
+    );
+    assert_eq!(
+        resolver.record(&a).unwrap().pinned_mode,
+        Some(IdentityMode::Mac)
+    );
+    assert_eq!(resolver.record(&b).unwrap().identity_mode, IdentityMode::Ip);
+    assert_eq!(
+        resolver.record(&b).unwrap().pinned_mode,
+        Some(IdentityMode::Ip)
+    );
+}
+
+#[test]
+fn known_shared_live_records_are_not_evicted_by_cap() {
+    let t0 = Instant::now();
+    let mut resolver = DeviceResolver::with_config_and_caps(ResolverConfig::default(), 2, 100);
+    let mut repeaters = Vec::new();
+    for i in 0..3u8 {
+        let r = mac(&format!("00:11:22:33:77:{:02x}", i + 1));
+        let ip_a = ip4(&format!("192.168.4.{}", 1 + i * 2));
+        let ip_b = ip4(&format!("192.168.4.{}", 2 + i * 2));
+        resolver.observe_ipv4(r, ip_a, t0);
+        resolver.observe_ipv4(r, ip_b, t0);
+        resolver.refresh_modes(t0 + Duration::from_secs(31));
+        assert_eq!(resolver.records_for_mac(&r).len(), 2);
+        repeaters.push(r);
+    }
+    assert_eq!(
+        resolver.known_shared_count(),
+        3,
+        "live shared repeaters must survive max_tracked_macs cap"
+    );
+    for r in &repeaters {
+        assert!(
+            resolver.is_mac_known_shared(r),
+            "live repeater evicted: {r}"
+        );
+        assert_eq!(resolver.records_for_mac(r).len(), 2);
+    }
 }

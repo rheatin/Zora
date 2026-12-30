@@ -322,6 +322,7 @@ pub struct SharedMacDetector {
     by_mac: HashMap<MacAddr, MacShareState>,
     known_shared: HashSet<MacAddr>,
     known_shared_order: VecDeque<MacAddr>,
+    live_base_macs: HashSet<MacAddr>,
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +365,7 @@ impl SharedMacDetector {
             by_mac: HashMap::new(),
             known_shared: HashSet::new(),
             known_shared_order: VecDeque::new(),
+            live_base_macs: HashSet::new(),
         }
     }
 
@@ -392,19 +394,59 @@ impl SharedMacDetector {
     }
 
     pub fn mark_known_shared(&mut self, mac: MacAddr) {
-        if !self.known_shared.insert(mac) {
+        if self.known_shared.contains(&mac) {
+            self.refresh_known_order(mac);
+            self.trim_known_shared();
             return;
         }
+        self.known_shared.insert(mac);
         self.known_shared_order.push_back(mac);
         self.trim_known_shared();
     }
 
+    /// Mark a MAC that currently has live DeviceResolver base record(s) so
+    /// known_shared LRU eviction never drops it.
+    pub fn mark_live_base_mac(&mut self, mac: MacAddr) {
+        self.live_base_macs.insert(mac);
+        if self.known_shared.contains(&mac) {
+            self.refresh_known_order(mac);
+        }
+    }
+
+    pub fn remove_live_base_mac(&mut self, mac: MacAddr) {
+        self.live_base_macs.remove(&mac);
+        self.trim_known_shared();
+    }
+
+    fn refresh_known_order(&mut self, mac: MacAddr) {
+        if !self.known_shared.contains(&mac) {
+            return;
+        }
+        self.known_shared_order.retain(|m| *m != mac);
+        self.known_shared_order.push_back(mac);
+    }
+
+    fn is_known_protected(&self, mac: &MacAddr) -> bool {
+        self.live_base_macs.contains(mac)
+            || self
+                .by_mac
+                .get(mac)
+                .map(|state| !state.active_ips.is_empty())
+                .unwrap_or(false)
+    }
+
     fn trim_known_shared(&mut self) {
         while self.known_shared_order.len() > self.max_tracked_macs {
-            if let Some(old) = self.known_shared_order.pop_front() {
-                self.known_shared.remove(&old);
-            } else {
+            let victim_pos = self
+                .known_shared_order
+                .iter()
+                .position(|mac| !self.is_known_protected(mac));
+            let Some(pos) = victim_pos else {
+                // All entries are live/active; do not evict live identity.
                 break;
+            };
+            if let Some(old) = self.known_shared_order.remove(pos) {
+                self.known_shared.remove(&old);
             }
         }
     }
@@ -557,5 +599,6 @@ impl SharedMacDetector {
         self.by_mac.remove(mac);
         self.known_shared.remove(mac);
         self.known_shared_order.retain(|m| m != mac);
+        self.live_base_macs.remove(mac);
     }
 }
