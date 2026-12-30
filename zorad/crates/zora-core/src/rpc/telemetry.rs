@@ -671,7 +671,6 @@ impl ZoraDispatcher {
         let (mut tot_du, mut tot_dd, mut tot_pu, mut tot_pd) = (0u64, 0u64, 0u64, 0u64);
         let (mut tot_du_bps, mut tot_dd_bps, mut tot_pu_bps, mut tot_pd_bps) = (0u64, 0u64, 0u64, 0u64);
         let (mut tot_direct_conns, mut tot_proxy_conns) = (0u64, 0u64);
-        let mut active_hosts = 0usize;
 
         for ip in all_ips {
             let a = agg_dev.get(&ip).copied().unwrap_or([0; 4]);
@@ -728,9 +727,6 @@ impl ZoraDispatcher {
             let mac = normalize_mac(raw_mac).unwrap_or_else(|| raw_mac.to_string());
 
             let is_online = dev.map(|d| d.online).unwrap_or(false) || (up_bps + dn_bps > 0);
-            if is_online {
-                active_hosts += 1;
-            }
 
             let name = (!mac.is_empty())
                 .then(|| names.get(&mac).cloned())
@@ -822,7 +818,7 @@ impl ZoraDispatcher {
         // Roll up merged device rows by canonical `device_id` so byte sums (dd+du+pd+pu),
         // bps, conns, and daily breakdowns are conserved exactly across merge and undo.
         let devices = rollup_merged_traffic_devices(devices);
-        active_hosts = devices
+        let active_hosts = devices
             .iter()
             .filter(|d| d.get("online").and_then(Value::as_bool).unwrap_or(false))
             .count();

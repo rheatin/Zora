@@ -438,8 +438,8 @@ impl ModuleBroker {
         } else {
             json!({})
         };
-        let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = l2.get(id) else {
+        let mut l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = l2.get_mut(id) else {
             return Err(BrokerRpcError::not_found(format!("unknown module '{id}'")));
         };
         let state = if !enabled {
