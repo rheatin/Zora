@@ -15,6 +15,7 @@ load_zorad_conf() {
 	ZORAD_MODE="primary"
 	ZORAD_HTTP="1"
 	ZORAD_HTTP_BIND="127.0.0.1:9530"
+	ZORAD_WEB_DIR=""
 	ZORAD_NICE="5"
 	ZORAD_OOM_SCORE_ADJ="300"
 	ZORAD_EXTRA_ARGS=""
@@ -75,6 +76,9 @@ start_service() {
 		procd_append_param command --no-http
 	else
 		procd_append_param command --http-bind "$ZORAD_HTTP_BIND"
+		if [ -n "$ZORAD_WEB_DIR" ]; then
+			procd_append_param command --web-dir "$ZORAD_WEB_DIR"
+		fi
 	fi
 	if [ -n "$ZORAD_EXTRA_ARGS" ]; then
 		# shellcheck disable=SC2086

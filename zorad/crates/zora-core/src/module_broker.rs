@@ -5,7 +5,7 @@
 //! authorize_write, authorize_admin}`, fail-closed Ed25519 signature policy on L2 manifests,
 //! and `SO_PEERCRED` verification on Linux UDS connections.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
@@ -22,23 +22,26 @@ use zora_module::uds::{
     WireRequest, WireResponse,
 };
 use zora_module::{
-    compare_semver, is_safe_action, is_valid_module_id, is_zorad_compatible, validate_manifest,
-    CatalogIndex, Ed25519Verifier, ErrorCode, ModuleContext, ModuleError, ModuleKind,
-    ModuleLimits, ModuleManifest, MonotonicClock, PackageInstaller, Supervisor, Verifier,
-    ZoraModule,
+    compare_semver, is_safe_action, is_safe_https_url, is_valid_module_id, is_zorad_compatible,
+    validate_manifest, CatalogIndex, Ed25519Verifier, ErrorCode, ModuleContext, ModuleError,
+    ModuleKind, ModuleLimits, ModuleManifest, MonotonicClock, PackageInstaller, Supervisor,
+    Verifier, ZoraModule,
 };
 
 use crate::autodirect_l1::AutoDirectModule;
 use crate::module_download::{
-    check_free_space, create_stage_dir, detect_luci_module_name, fetch_and_verify_catalog,
-    fetch_https_bytes, has_prev_version, host_arch, install_and_control_procd,
-    load_trusted_verifiers, read_catalog_url, remove_luci_assets, save_catalog_url,
-    sync_luci_assets, uninstall_module_files, verify_and_extract_archive,
+    check_free_space, create_stage_dir, default_source_name, detect_luci_module_name,
+    fetch_and_verify_catalog, fetch_https_bytes, has_prev_version, host_arch,
+    install_and_control_procd, load_trusted_verifiers, make_source_id, normalize_pubkey_hex,
+    read_catalog_sources, read_catalog_url, remove_luci_assets, save_catalog_sources,
+    save_catalog_url, sync_luci_assets, uninstall_module_files, verifiers_for_source,
+    verify_and_extract_archive, CatalogSource, MAX_CATALOG_SOURCES, OFFICIAL_MODULES_CATALOG_URL,
 };
 use crate::write_util::{write_json_atomic, write_text_atomic};
 
 const L2_SOCKET_DIR: &str = "/var/run/zora-modules";
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
+const CATALOG_CACHE_MAX_ENTRIES: usize = MAX_CATALOG_SOURCES * 2;
 
 /// Structured broker error carrying an HTTP-compatible status code (`400`/`403`/`404`/`500`).
 #[derive(Debug, Clone)]
@@ -99,9 +102,13 @@ struct L2Entry {
 
 struct CachedCatalog {
     fetched_at: Instant,
-    url: String,
     index: CatalogIndex,
     verified: bool,
+}
+
+struct FetchedSourceCatalog {
+    source: CatalogSource,
+    result: Result<(CatalogIndex, bool), String>,
 }
 
 pub(crate) struct ModuleBroker {
@@ -110,7 +117,7 @@ pub(crate) struct ModuleBroker {
     l1: Mutex<BTreeMap<String, Box<dyn ZoraModule>>>,
     l2: Mutex<BTreeMap<String, L2Entry>>,
     disabled: Mutex<BTreeSet<String>>,
-    catalog_cache: Mutex<Option<CachedCatalog>>,
+    catalog_cache: Mutex<HashMap<String, CachedCatalog>>,
     install_lock: tokio::sync::Mutex<()>,
     clock: MonotonicClock,
     read_only: bool,
@@ -134,13 +141,51 @@ impl ModuleBroker {
             l1: Mutex::new(l1_map),
             l2: Mutex::new(BTreeMap::new()),
             disabled: Mutex::new(disabled_set),
-            catalog_cache: Mutex::new(None),
+            catalog_cache: Mutex::new(HashMap::new()),
             install_lock: tokio::sync::Mutex::new(()),
             clock: MonotonicClock::new(),
             read_only,
         };
         broker.reload_l2_manifests();
         broker
+    }
+
+    fn clear_catalog_cache(&self) {
+        self.catalog_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn get_cached_catalog(&self, url: &str) -> Option<(CatalogIndex, bool)> {
+        self.catalog_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(url)
+            .filter(|c| c.fetched_at.elapsed() < CATALOG_CACHE_TTL)
+            .map(|c| (c.index.clone(), c.verified))
+    }
+
+    fn put_cached_catalog(&self, url: String, index: CatalogIndex, verified: bool) {
+        let mut cache = self.catalog_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, v| v.fetched_at.elapsed() < CATALOG_CACHE_TTL);
+        if !cache.contains_key(&url) && cache.len() >= CATALOG_CACHE_MAX_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(
+            url,
+            CachedCatalog {
+                fetched_at: Instant::now(),
+                index,
+                verified,
+            },
+        );
     }
 
     pub(crate) fn is_enabled(&self, id: &str) -> bool {
@@ -212,7 +257,14 @@ impl ModuleBroker {
     pub(crate) fn reload_l2_manifests(&self) -> usize {
         let mut loaded = BTreeMap::new();
         if let Ok(entries) = fs::read_dir(&self.modules_dir) {
-            let verifiers = load_trusted_verifiers(&self.state_dir);
+            let mut verifiers = load_trusted_verifiers(&self.state_dir);
+            for src in read_catalog_sources(&self.state_dir) {
+                if let Some(pk) = src.pubkey_hex.as_deref() {
+                    if let Ok(v) = Ed25519Verifier::from_hex(pk) {
+                        verifiers.push(v);
+                    }
+                }
+            }
             let allow_unsigned = self.state_dir.join("modules.d/.allow_unsigned").is_file();
 
             for ent in entries.flatten() {
@@ -642,8 +694,9 @@ impl ModuleBroker {
     }
 
     /// `module_manage` — admin lifecycle operations:
-    /// `catalog`, `set_catalog_url`, `install`, `upgrade`, `rollback`, `uninstall`,
-    /// `enable`, `disable`, `reload`.
+    /// `catalog`, `catalog_sources`, `catalog_add_source`, `catalog_remove_source`,
+    /// `catalog_toggle_source`, `set_catalog_url`, `install`, `upgrade`, `rollback`,
+    /// `uninstall`, `enable`, `disable`, `reload`.
     pub(crate) async fn manage(&self, params: &Value) -> Result<Value, BrokerRpcError> {
         if self.read_only {
             return Err(BrokerRpcError::forbidden(
@@ -682,9 +735,34 @@ impl ModuleBroker {
         let parse_bool = |key: &str| -> bool {
             match opt_val(key) {
                 Some(Value::Bool(b)) => *b,
-                Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+                Some(Value::String(s)) => {
+                    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                }
                 Some(Value::Number(n)) => n.as_u64() == Some(1),
                 _ => false,
+            }
+        };
+        let parse_opt_bool = |key: &str| -> Result<Option<bool>, BrokerRpcError> {
+            match opt_val(key) {
+                None => Ok(None),
+                Some(Value::Bool(b)) => Ok(Some(*b)),
+                Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" => Ok(Some(true)),
+                    "0" | "false" | "no" => Ok(Some(false)),
+                    other => Err(BrokerRpcError::bad_request(format!(
+                        "invalid boolean '{other}' for '{key}'"
+                    ))),
+                },
+                Some(Value::Number(n)) => match n.as_u64() {
+                    Some(1) => Ok(Some(true)),
+                    Some(0) => Ok(Some(false)),
+                    _ => Err(BrokerRpcError::bad_request(format!(
+                        "invalid numeric boolean for '{key}'"
+                    ))),
+                },
+                _ => Err(BrokerRpcError::bad_request(format!(
+                    "invalid boolean for '{key}'"
+                ))),
             }
         };
         let allow_unsigned_req = parse_bool("allow_unsigned")
@@ -695,15 +773,185 @@ impl ModuleBroker {
                 let count = self.reload_l2_manifests();
                 Ok(json!({ "success": true, "op": "reload", "l2_loaded": count }))
             }
+            "catalog_sources" => {
+                let sources = read_catalog_sources(&self.state_dir);
+                let catalog_url = read_catalog_url(&self.state_dir);
+                Ok(json!({
+                    "success": true,
+                    "op": "catalog_sources",
+                    "catalog_url": catalog_url,
+                    "sources": sources,
+                }))
+            }
+            "catalog_add_source" => {
+                let url = opt_val("url")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        if path_opts.is_none() && !path_val.is_empty() {
+                            Some(path_val)
+                        } else {
+                            None
+                        }
+                    })
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !is_safe_https_url(url) {
+                    return Err(BrokerRpcError::bad_request(
+                        "catalog source url must be a valid https:// URL",
+                    ));
+                }
+                let name_raw = opt_val("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if name_raw.len() > 80 || name_raw.chars().any(char::is_control) {
+                    return Err(BrokerRpcError::bad_request("invalid catalog source name"));
+                }
+                let name = if name_raw.is_empty() {
+                    default_source_name(url)
+                } else {
+                    name_raw.to_string()
+                };
+                let pubkey_hex =
+                    normalize_pubkey_hex(opt_val("pubkey_hex").and_then(Value::as_str))
+                        .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+
+                let mut sources = read_catalog_sources(&self.state_dir);
+                if sources.iter().any(|s| s.url == url) {
+                    return Err(BrokerRpcError::bad_request(
+                        "catalog source URL already exists",
+                    ));
+                }
+                if sources.len() >= MAX_CATALOG_SOURCES {
+                    return Err(BrokerRpcError::bad_request(format!(
+                        "maximum of {MAX_CATALOG_SOURCES} catalog sources reached"
+                    )));
+                }
+                let mut id = make_source_id(url);
+                if sources.iter().any(|s| s.id == id) {
+                    let mut n = 2u32;
+                    while sources.iter().any(|s| s.id == format!("{id}_{n}")) {
+                        n += 1;
+                    }
+                    id = format!("{id}_{n}");
+                }
+                let new_source = CatalogSource {
+                    id,
+                    name,
+                    url: url.to_string(),
+                    enabled: true,
+                    official: false,
+                    pubkey_hex,
+                };
+                sources.push(new_source.clone());
+                let saved = save_catalog_sources(&self.state_dir, &sources)
+                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                self.clear_catalog_cache();
+                let returned_source = saved
+                    .iter()
+                    .find(|s| s.id == new_source.id)
+                    .cloned()
+                    .unwrap_or(new_source);
+                Ok(json!({
+                    "success": true,
+                    "op": "catalog_add_source",
+                    "source": returned_source,
+                    "sources": saved,
+                }))
+            }
+            "catalog_remove_source" => {
+                let src_id = if !target_id.is_empty() {
+                    target_id
+                } else {
+                    opt_val("id")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            if path_opts.is_none() && !path_val.is_empty() {
+                                Some(path_val)
+                            } else {
+                                None
+                            }
+                        })
+                        .map(str::trim)
+                        .unwrap_or("")
+                };
+                if src_id.is_empty() {
+                    return Err(BrokerRpcError::bad_request("missing catalog source 'id'"));
+                }
+                if src_id == "official" {
+                    return Err(BrokerRpcError::bad_request(
+                        "official catalog source cannot be removed",
+                    ));
+                }
+                let mut sources = read_catalog_sources(&self.state_dir);
+                let before = sources.len();
+                sources.retain(|s| s.id != src_id);
+                if sources.len() == before {
+                    return Err(BrokerRpcError::not_found(format!(
+                        "catalog source '{src_id}' not found"
+                    )));
+                }
+                let saved = save_catalog_sources(&self.state_dir, &sources)
+                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                self.clear_catalog_cache();
+                Ok(json!({
+                    "success": true,
+                    "op": "catalog_remove_source",
+                    "sources": saved,
+                }))
+            }
+            "catalog_toggle_source" => {
+                let src_id = if !target_id.is_empty() {
+                    target_id
+                } else {
+                    opt_val("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                };
+                if src_id.is_empty() {
+                    return Err(BrokerRpcError::bad_request("missing catalog source 'id'"));
+                }
+                let enabled_opt = parse_opt_bool("enabled")?;
+                let mut sources = read_catalog_sources(&self.state_dir);
+                let Some(target) = sources.iter_mut().find(|s| s.id == src_id) else {
+                    return Err(BrokerRpcError::not_found(format!(
+                        "catalog source '{src_id}' not found"
+                    )));
+                };
+                target.enabled = enabled_opt.unwrap_or(!target.enabled);
+                let saved = save_catalog_sources(&self.state_dir, &sources)
+                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                self.clear_catalog_cache();
+                let updated = saved.iter().find(|s| s.id == src_id).cloned();
+                Ok(json!({
+                    "success": true,
+                    "op": "catalog_toggle_source",
+                    "source": updated,
+                    "sources": saved,
+                }))
+            }
             "set_catalog_url" => {
                 let url = opt_val("url")
                     .and_then(Value::as_str)
-                    .or_else(|| if path_opts.is_none() && !path_val.is_empty() { Some(path_val) } else { None })
+                    .or_else(|| {
+                        if path_opts.is_none() && !path_val.is_empty() {
+                            Some(path_val)
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or("");
                 let saved = save_catalog_url(&self.state_dir, url)
                     .map_err(|e| BrokerRpcError::from_module_err(&e))?;
-                *self.catalog_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                Ok(json!({ "success": true, "op": "set_catalog_url", "catalog_url": saved }))
+                self.clear_catalog_cache();
+                let sources = read_catalog_sources(&self.state_dir);
+                Ok(json!({
+                    "success": true,
+                    "op": "set_catalog_url",
+                    "catalog_url": saved,
+                    "sources": sources,
+                }))
             }
             "catalog" => {
                 let force_refresh = parse_bool("refresh");
@@ -711,96 +959,86 @@ impl ModuleBroker {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let url = url_override
-                    .map(str::to_string)
-                    .unwrap_or_else(|| read_catalog_url(&self.state_dir));
-                let cached = if !force_refresh {
-                    self.catalog_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .filter(|c| c.url == url && c.fetched_at.elapsed() < CATALOG_CACHE_TTL)
-                        .map(|c| (c.index.clone(), c.verified))
+                let all_sources = read_catalog_sources(&self.state_dir);
+                let active_sources: Vec<CatalogSource> = if let Some(override_url) = url_override {
+                    if !is_safe_https_url(override_url) {
+                        return Err(BrokerRpcError::bad_request(
+                            "catalog url must be a valid https:// URL",
+                        ));
+                    }
+                    if let Some(existing) = all_sources.iter().find(|s| s.url == override_url) {
+                        vec![existing.clone()]
+                    } else {
+                        let is_off = override_url == OFFICIAL_MODULES_CATALOG_URL;
+                        vec![CatalogSource {
+                            id: if is_off {
+                                "official".to_string()
+                            } else {
+                                make_source_id(override_url)
+                            },
+                            name: if is_off {
+                                "Official".to_string()
+                            } else {
+                                default_source_name(override_url)
+                            },
+                            url: override_url.to_string(),
+                            enabled: true,
+                            official: is_off,
+                            pubkey_hex: None,
+                        }]
+                    }
                 } else {
-                    None
+                    all_sources.iter().filter(|s| s.enabled).cloned().collect()
                 };
-                let (index, verified) = if let Some(pair) = cached {
-                    pair
-                } else {
-                    let verifiers = load_trusted_verifiers(&self.state_dir);
-                    let url_cl = url.clone();
-                    let fetched = tokio::task::spawn_blocking(move || {
-                        fetch_and_verify_catalog(&url_cl, &verifiers, allow_unsigned_req)
-                    })
-                    .await
-                    .map_err(|e| BrokerRpcError {
-                        status: 500,
-                        code: "EIO",
-                        message: format!("catalog fetch task failed: {e}"),
-                    })?
-                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
-                    *self.catalog_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(CachedCatalog {
-                            fetched_at: Instant::now(),
-                            url: url.clone(),
-                            index: fetched.0.clone(),
-                            verified: fetched.1,
-                        });
-                    fetched
-                };
+
+                let mut fetched_list = Vec::with_capacity(active_sources.len());
+                for src in active_sources {
+                    let cached = if !force_refresh {
+                        self.get_cached_catalog(&src.url)
+                    } else {
+                        None
+                    };
+                    let result = if let Some(pair) = cached {
+                        Ok(pair)
+                    } else {
+                        let verifiers = verifiers_for_source(&self.state_dir, &src);
+                        let url_cl = src.url.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            fetch_and_verify_catalog(&url_cl, &verifiers, allow_unsigned_req)
+                        })
+                        .await
+                        {
+                            Ok(Ok((index, verified))) => {
+                                self.put_cached_catalog(src.url.clone(), index.clone(), verified);
+                                Ok((index, verified))
+                            }
+                            Ok(Err(e)) => Err(e.message),
+                            Err(e) => Err(format!("catalog fetch task failed: {e}")),
+                        }
+                    };
+                    fetched_list.push(FetchedSourceCatalog {
+                        source: src,
+                        result,
+                    });
+                }
+
                 let installed_versions: BTreeMap<String, String> = {
                     let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
                     l2.iter()
                         .map(|(k, v)| (k.clone(), v.manifest.version.clone()))
                         .collect()
                 };
-                let arch = host_arch();
-                let zorad_ver = env!("CARGO_PKG_VERSION");
-                let modules_json: Vec<Value> = index
-                    .modules
-                    .iter()
-                    .map(|m| {
-                        let art = m.artifacts.get(arch);
-                        let inst_ver = installed_versions.get(&m.id).cloned();
-                        let update_available = inst_ver
-                            .as_deref()
-                            .and_then(|iv| compare_semver(iv, &m.version))
-                            == Some(std::cmp::Ordering::Less);
-                        let compatible =
-                            is_zorad_compatible(zorad_ver, m.min_zorad_version.as_deref());
-                        json!({
-                            "id": m.id,
-                            "name": m.name,
-                            "description": m.description,
-                            "version": m.version,
-                            "kind": m.kind.as_str(),
-                            "scope": m.scope.as_str(),
-                            "source": "catalog",
-                            "min_zorad_version": m.min_zorad_version,
-                            "homepage": m.homepage,
-                            "changelog": m.changelog,
-                            "arch": arch,
-                            "arch_supported": art.is_some(),
-                            "compatible": compatible,
-                            "installed_version": inst_ver,
-                            "update_available": update_available,
-                            "verified": verified,
-                            "size_bytes": art.map(|a| a.size_bytes),
-                            "archive_sha256": art.map(|a| a.archive_sha256.clone()),
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "success": true,
-                    "op": "catalog",
-                    "catalog_url": url,
-                    "arch": arch,
-                    "zorad_version": zorad_ver,
-                    "verified": verified,
-                    "generated_at": index.generated_at,
-                    "count": modules_json.len(),
-                    "modules": modules_json,
-                }))
+                let catalog_url = url_override
+                    .map(str::to_string)
+                    .unwrap_or_else(|| read_catalog_url(&self.state_dir));
+                Ok(build_merged_catalog_response(
+                    &catalog_url,
+                    &all_sources,
+                    fetched_list,
+                    &installed_versions,
+                    host_arch(),
+                    env!("CARGO_PKG_VERSION"),
+                ))
             }
             "enable" => {
                 if !is_valid_module_id(target_id) {
@@ -943,14 +1181,17 @@ impl ModuleBroker {
             "install" | "upgrade" => {
                 let _guard = self.install_lock.lock().await;
                 let root = self.state_dir.join("modules");
-                let verifiers = load_trusted_verifiers(&self.state_dir);
 
                 if !path_val.is_empty() && path_opts.is_none() && op == "install" {
+                    let verifiers = load_trusted_verifiers(&self.state_dir);
                     let report = self.install_from_local_dir(
                         Path::new(path_val),
                         &verifiers,
                         allow_unsigned_req,
                     )?;
+                    let installed_dir = self.state_dir.join("modules").join(&report.id);
+                    let luci_files = sync_luci_assets(&installed_dir)
+                        .map_err(|e| BrokerRpcError::from_module_err(&e))?;
                     self.sync_installed_manifest(&report.id)?;
                     let _ = install_and_control_procd(&report.id, &self.state_dir, "install_and_start");
                     let _ = self.reload_l2_manifests();
@@ -960,6 +1201,8 @@ impl ModuleBroker {
                         "id": report.id,
                         "version": report.version,
                         "files_installed": report.files_installed,
+                        "luci_files": luci_files,
+                        "ui_module": detect_luci_module_name(&installed_dir),
                     }));
                 }
 
@@ -968,58 +1211,148 @@ impl ModuleBroker {
                         "install/upgrade requires a valid module 'id' (or local 'path')",
                     ));
                 }
-                let url = read_catalog_url(&self.state_dir);
+
+                let source_id_opt = opt_val("source_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let source_url_opt = opt_val("source_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let all_sources = read_catalog_sources(&self.state_dir);
+                let candidate_sources: Vec<CatalogSource> = if let Some(sid) = source_id_opt {
+                    let Some(found) = all_sources.iter().find(|s| s.id == sid) else {
+                        return Err(BrokerRpcError::not_found(format!(
+                            "catalog source '{sid}' not found"
+                        )));
+                    };
+                    vec![found.clone()]
+                } else if let Some(surl) = source_url_opt {
+                    if !is_safe_https_url(surl) {
+                        return Err(BrokerRpcError::bad_request(
+                            "source_url must be a valid https:// URL",
+                        ));
+                    }
+                    if let Some(found) = all_sources.iter().find(|s| s.url == surl) {
+                        vec![found.clone()]
+                    } else {
+                        let is_off = surl == OFFICIAL_MODULES_CATALOG_URL;
+                        vec![CatalogSource {
+                            id: if is_off {
+                                "official".to_string()
+                            } else {
+                                make_source_id(surl)
+                            },
+                            name: if is_off {
+                                "Official".to_string()
+                            } else {
+                                default_source_name(surl)
+                            },
+                            url: surl.to_string(),
+                            enabled: true,
+                            official: is_off,
+                            pubkey_hex: None,
+                        }]
+                    }
+                } else {
+                    let enabled: Vec<CatalogSource> =
+                        all_sources.into_iter().filter(|s| s.enabled).collect();
+                    if enabled.is_empty() {
+                        return Err(BrokerRpcError::bad_request(
+                            "no enabled catalog sources configured",
+                        ));
+                    }
+                    enabled
+                };
+
                 let arch = host_arch();
                 let zorad_ver = env!("CARGO_PKG_VERSION");
                 let id_owned = target_id.to_string();
                 let state_cl = self.state_dir.clone();
 
-                let (report, verified) = tokio::task::spawn_blocking(move || -> Result<_, ModuleError> {
-                    let (index, cat_verified) =
-                        fetch_and_verify_catalog(&url, &verifiers, allow_unsigned_req)?;
-                    let entry = index
-                        .modules
-                        .into_iter()
-                        .find(|m| m.id == id_owned)
-                        .ok_or_else(|| ModuleError::enoent(format!("module '{id_owned}' not found in catalog")))?;
-                    if !is_zorad_compatible(zorad_ver, entry.min_zorad_version.as_deref()) {
-                        return Err(ModuleError::einval(format!(
-                            "module '{id_owned}' requires zorad >= {}",
-                            entry.min_zorad_version.as_deref().unwrap_or("unknown")
-                        )));
-                    }
-                    let art = entry.artifacts.get(arch).ok_or_else(|| {
-                        ModuleError::einval(format!("module '{id_owned}' has no artifact for arch '{arch}'"))
-                    })?;
-                    let required = art.size_bytes.saturating_mul(2).saturating_add(4 * 1024 * 1024);
-                    check_free_space(&state_cl, required)?;
-                    check_free_space(Path::new("/tmp"), required)?;
-                    let archive = fetch_https_bytes(&art.url, art.size_bytes as usize, 60)?;
-                    let stage_dir = create_stage_dir(Path::new("/tmp"), &id_owned)?;
-                    let extract_res =
-                        verify_and_extract_archive(&archive, &art.archive_sha256, &stage_dir);
-                    if let Err(e) = extract_res {
+                let (report, verified, used_src) =
+                    tokio::task::spawn_blocking(move || -> Result<_, ModuleError> {
+                        let mut resolved = None;
+                        let mut last_fetch_err: Option<ModuleError> = None;
+                        let mut any_catalog_ok = false;
+
+                        for src in candidate_sources {
+                            let verifiers = verifiers_for_source(&state_cl, &src);
+                            match fetch_and_verify_catalog(&src.url, &verifiers, allow_unsigned_req)
+                            {
+                                Ok((index, cat_verified)) => {
+                                    any_catalog_ok = true;
+                                    if let Some(entry) =
+                                        index.modules.into_iter().find(|m| m.id == id_owned)
+                                    {
+                                        resolved = Some((entry, src, verifiers, cat_verified));
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    last_fetch_err = Some(e);
+                                }
+                            }
+                        }
+
+                        let (entry, used_src, verifiers, cat_verified) = match resolved {
+                            Some(found) => found,
+                            None => {
+                                if !any_catalog_ok {
+                                    if let Some(err) = last_fetch_err {
+                                        return Err(err);
+                                    }
+                                }
+                                return Err(ModuleError::enoent(format!(
+                                    "module '{id_owned}' not found in catalog"
+                                )));
+                            }
+                        };
+
+                        if !is_zorad_compatible(zorad_ver, entry.min_zorad_version.as_deref()) {
+                            return Err(ModuleError::einval(format!(
+                                "module '{id_owned}' requires zorad >= {}",
+                                entry.min_zorad_version.as_deref().unwrap_or("unknown")
+                            )));
+                        }
+                        let art = entry.artifacts.get(arch).ok_or_else(|| {
+                            ModuleError::einval(format!(
+                                "module '{id_owned}' has no artifact for arch '{arch}'"
+                            ))
+                        })?;
+                        let required = art
+                            .size_bytes
+                            .saturating_mul(2)
+                            .saturating_add(4 * 1024 * 1024);
+                        check_free_space(&state_cl, required)?;
+                        check_free_space(Path::new("/tmp"), required)?;
+                        let archive = fetch_https_bytes(&art.url, art.size_bytes as usize, 60)?;
+                        let stage_dir = create_stage_dir(Path::new("/tmp"), &id_owned)?;
+                        let extract_res =
+                            verify_and_extract_archive(&archive, &art.archive_sha256, &stage_dir);
+                        if let Err(e) = extract_res {
+                            let _ = fs::remove_dir_all(&stage_dir);
+                            return Err(e);
+                        }
+                        let install_res = install_staged_with_data_preserve(
+                            &root,
+                            &id_owned,
+                            &stage_dir,
+                            &verifiers,
+                            allow_unsigned_req,
+                        );
                         let _ = fs::remove_dir_all(&stage_dir);
-                        return Err(e);
-                    }
-                    let install_res = install_staged_with_data_preserve(
-                        &root,
-                        &id_owned,
-                        &stage_dir,
-                        &verifiers,
-                        allow_unsigned_req,
-                    );
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    let rep = install_res?;
-                    Ok((rep, cat_verified))
-                })
-                .await
-                .map_err(|e| BrokerRpcError {
-                    status: 500,
-                    code: "EIO",
-                    message: format!("module install task failed: {e}"),
-                })?
-                .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                        let rep = install_res?;
+                        Ok((rep, cat_verified, used_src))
+                    })
+                    .await
+                    .map_err(|e| BrokerRpcError {
+                        status: 500,
+                        code: "EIO",
+                        message: format!("module install task failed: {e}"),
+                    })?
+                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
 
                 let installed_dir = self.state_dir.join("modules").join(&report.id);
                 let luci_files = sync_luci_assets(&installed_dir)
@@ -1036,6 +1369,10 @@ impl ModuleBroker {
                     "luci_files": luci_files,
                     "ui_module": detect_luci_module_name(&installed_dir),
                     "verified": verified,
+                    "source_id": used_src.id,
+                    "source_name": used_src.name,
+                    "source_url": used_src.url,
+                    "source_official": used_src.official,
                 }))
             }
             other => Err(BrokerRpcError::bad_request(format!(
@@ -1325,6 +1662,126 @@ fn load_disabled_modules(state_dir: &Path) -> BTreeSet<String> {
     set
 }
 
+fn build_merged_catalog_response(
+    catalog_url: &str,
+    all_sources: &[CatalogSource],
+    fetched: Vec<FetchedSourceCatalog>,
+    installed_versions: &BTreeMap<String, String>,
+    arch: &str,
+    zorad_ver: &str,
+) -> Value {
+    let mut source_results = Vec::with_capacity(fetched.len());
+    let mut modules_json = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut ok_count = 0usize;
+    let mut all_ok_verified = true;
+    let mut max_generated_at = 0u64;
+    let mut first_error: Option<String> = None;
+    let total_sources = fetched.len();
+
+    for item in fetched {
+        match item.result {
+            Ok((index, verified)) => {
+                ok_count += 1;
+                if !verified {
+                    all_ok_verified = false;
+                }
+                max_generated_at = max_generated_at.max(index.generated_at);
+                source_results.push(json!({
+                    "id": item.source.id,
+                    "name": item.source.name,
+                    "url": item.source.url,
+                    "official": item.source.official,
+                    "ok": true,
+                    "verified": verified,
+                    "count": index.modules.len(),
+                    "generated_at": index.generated_at,
+                    "error": Value::Null,
+                }));
+                for m in &index.modules {
+                    if !seen_ids.insert(m.id.clone()) {
+                        continue;
+                    }
+                    let art = m.artifacts.get(arch);
+                    let inst_ver = installed_versions.get(&m.id).cloned();
+                    let update_available = inst_ver
+                        .as_deref()
+                        .and_then(|iv| compare_semver(iv, &m.version))
+                        == Some(std::cmp::Ordering::Less);
+                    let compatible =
+                        is_zorad_compatible(zorad_ver, m.min_zorad_version.as_deref());
+                    modules_json.push(json!({
+                        "id": m.id,
+                        "name": m.name,
+                        "description": m.description,
+                        "version": m.version,
+                        "kind": m.kind.as_str(),
+                        "scope": m.scope.as_str(),
+                        "source": "catalog",
+                        "source_id": item.source.id,
+                        "source_name": item.source.name,
+                        "source_url": item.source.url,
+                        "source_official": item.source.official,
+                        "min_zorad_version": m.min_zorad_version,
+                        "homepage": m.homepage,
+                        "changelog": m.changelog,
+                        "arch": arch,
+                        "arch_supported": art.is_some(),
+                        "compatible": compatible,
+                        "installed_version": inst_ver,
+                        "update_available": update_available,
+                        "verified": verified,
+                        "size_bytes": art.map(|a| a.size_bytes),
+                        "archive_sha256": art.map(|a| a.archive_sha256.clone()),
+                    }));
+                }
+            }
+            Err(err_msg) => {
+                if first_error.is_none() {
+                    first_error = Some(err_msg.clone());
+                }
+                source_results.push(json!({
+                    "id": item.source.id,
+                    "name": item.source.name,
+                    "url": item.source.url,
+                    "official": item.source.official,
+                    "ok": false,
+                    "verified": false,
+                    "count": 0,
+                    "generated_at": 0,
+                    "error": err_msg,
+                }));
+            }
+        }
+    }
+
+    let (success, verified, error_opt) = if total_sources == 0 {
+        (true, false, None)
+    } else if ok_count > 0 {
+        (true, all_ok_verified, None)
+    } else {
+        (false, false, first_error)
+    };
+
+    let mut resp = json!({
+        "success": success,
+        "op": "catalog",
+        "catalog_url": catalog_url,
+        "arch": arch,
+        "zorad_version": zorad_ver,
+        "verified": verified,
+        "generated_at": max_generated_at,
+        "count": modules_json.len(),
+        "modules": modules_json,
+        "sources": all_sources,
+        "source_results": source_results,
+    });
+    if let Some(err) = error_opt {
+        resp["error"] = json!(err);
+    }
+    resp
+}
+
 // Trusted verifier loading moved to `crate::module_download::load_trusted_verifiers`.
 
 #[cfg(test)]
@@ -1479,22 +1936,21 @@ mod tests {
         uninstall_module_files(&dir, "zora.demo.mod", true).unwrap();
         assert!(!dir.join("modules/zora.demo.mod").exists());
 
-        // LuCI JS hot-delivery sync, detection, invalid-name rejection, and removal.
+        // LuCI JS hot-delivery enforces official-signature-only guard (unsigned rejected).
         let fake_mod = dir.join("modules/zora.demo.ui");
         let fake_luci_root = dir.join("www-modules");
         fs::create_dir_all(fake_mod.join("luci")).unwrap();
         fs::write(fake_mod.join("luci/demo_ui.js"), b"'use strict';\n").unwrap();
-        assert_eq!(
-            detect_luci_module_name(&fake_mod).as_deref(),
-            Some("zora.modules.demo_ui")
-        );
+        assert_eq!(detect_luci_module_name(&fake_mod), None);
         let synced = crate::module_download::sync_luci_assets_to(&fake_mod, &fake_luci_root).unwrap();
-        assert_eq!(synced, vec!["demo_ui.js".to_string()]);
-        assert!(fake_luci_root.join("demo_ui.js").is_file());
+        assert!(synced.is_empty());
+        assert!(!fake_luci_root.exists());
+        assert!(crate::module_download::is_valid_luci_js_name("demo_ui.js"));
+        assert!(!crate::module_download::is_valid_luci_js_name("Bad-Name.js"));
+        fs::create_dir_all(&fake_luci_root).unwrap();
+        fs::write(fake_luci_root.join("demo_ui.js"), b"'use strict';\n").unwrap();
         crate::module_download::remove_luci_assets_from(&fake_mod, &fake_luci_root);
         assert!(!fake_luci_root.join("demo_ui.js").exists());
-        fs::write(fake_mod.join("luci/Bad-Name.js"), b"x").unwrap();
-        assert!(crate::module_download::sync_luci_assets_to(&fake_mod, &fake_luci_root).is_err());
 
         // Read-only broker blocks all manage ops.
         let ro = ModuleBroker::new(dir.clone(), dir.clone(), true);
@@ -1502,5 +1958,304 @@ mod tests {
         assert_eq!(ro_err.status, 403);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_multi_source_manage_ops_add_toggle_remove_and_limits() {
+        const ALT_PUBKEY_HEX: &str =
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+        let dir = std::env::temp_dir().join(format!(
+            "zora-broker-ms-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let broker = ModuleBroker::new(dir.clone(), dir.clone(), false);
+
+        // Initial catalog_sources has only Official.
+        let listed = broker
+            .manage(&json!({ "op": "catalog_sources" }))
+            .await
+            .unwrap();
+        assert_eq!(listed["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["sources"][0]["id"], json!("official"));
+        assert_eq!(listed["sources"][0]["official"], json!(true));
+
+        // Reject insecure http:// and invalid pubkey_hex.
+        assert_eq!(
+            broker
+                .manage(&json!({
+                    "op": "catalog_add_source",
+                    "name": "Bad",
+                    "url": "http://bad.example/index.json"
+                }))
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            broker
+                .manage(&json!({
+                    "op": "catalog_add_source",
+                    "name": "BadKey",
+                    "url": "https://good.example/index.json",
+                    "pubkey_hex": "deadbeef"
+                }))
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        // Add custom source via JSON path opts (ubus style) with valid Ed25519 pubkey.
+        let added = broker
+            .manage(&json!({
+                "op": "catalog_add_source",
+                "id": "",
+                "path": json!({
+                    "name": "Community",
+                    "url": "https://community.example/index.json",
+                    "pubkey_hex": ALT_PUBKEY_HEX
+                }).to_string()
+            }))
+            .await
+            .unwrap();
+        let added_id = added["source"]["id"].as_str().unwrap().to_string();
+        assert!(added_id.starts_with("src_"));
+        assert_eq!(added["source"]["official"], json!(false));
+        assert_eq!(added["source"]["pubkey_hex"], json!(ALT_PUBKEY_HEX));
+        assert_eq!(added["sources"].as_array().unwrap().len(), 2);
+
+        // Reject duplicate URL (custom and official).
+        assert_eq!(
+            broker
+                .manage(&json!({
+                    "op": "catalog_add_source",
+                    "url": "https://community.example/index.json"
+                }))
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            broker
+                .manage(&json!({
+                    "op": "catalog_add_source",
+                    "url": OFFICIAL_MODULES_CATALOG_URL
+                }))
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        // Toggle custom source off, then back on.
+        let toggled = broker
+            .manage(&json!({
+                "op": "catalog_toggle_source",
+                "id": &added_id,
+                "path": r#"{"enabled":false}"#
+            }))
+            .await
+            .unwrap();
+        assert_eq!(toggled["source"]["enabled"], json!(false));
+        let toggled_on = broker
+            .manage(&json!({
+                "op": "catalog_toggle_source",
+                "id": &added_id,
+                "enabled": true
+            }))
+            .await
+            .unwrap();
+        assert_eq!(toggled_on["source"]["enabled"], json!(true));
+
+        // Official cannot be removed (400).
+        assert_eq!(
+            broker
+                .manage(&json!({ "op": "catalog_remove_source", "id": "official" }))
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        // Remove custom source cleanly.
+        let removed = broker
+            .manage(&json!({ "op": "catalog_remove_source", "id": &added_id }))
+            .await
+            .unwrap();
+        assert_eq!(removed["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(removed["sources"][0]["id"], json!("official"));
+
+        // Enforce MAX_CATALOG_SOURCES (8 = official + 7 custom).
+        for i in 0..(MAX_CATALOG_SOURCES - 1) {
+            broker
+                .manage(&json!({
+                    "op": "catalog_add_source",
+                    "name": format!("Mirror {i}"),
+                    "url": format!("https://m{i}.example/index.json")
+                }))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            broker
+                .manage(&json!({
+                    "op": "catalog_add_source",
+                    "name": "Overflow",
+                    "url": "https://overflow.example/index.json"
+                }))
+                .await
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multi_source_catalog_merge_prefers_official_and_handles_failures() {
+        use zora_module::{CatalogArchArtifact, CatalogModule, ModuleScope};
+
+        let make_mod = |id: &str, name: &str, ver: &str| {
+            let mut artifacts = BTreeMap::new();
+            artifacts.insert(
+                "x86_64".to_string(),
+                CatalogArchArtifact {
+                    url: format!("https://dl.example/{id}-{ver}.tar.gz"),
+                    archive_sha256: "a".repeat(64),
+                    package_sha256: "b".repeat(64),
+                    size_bytes: 1024,
+                    signature: None,
+                },
+            );
+            CatalogModule {
+                id: id.to_string(),
+                name: name.to_string(),
+                description: format!("{name} desc"),
+                version: ver.to_string(),
+                kind: ModuleKind::L2,
+                scope: ModuleScope::Local,
+                min_zorad_version: None,
+                homepage: None,
+                changelog: None,
+                artifacts,
+            }
+        };
+
+        let off_src = crate::module_download::official_catalog_source();
+        let custom_src = CatalogSource {
+            id: "src_11223344".into(),
+            name: "Community".into(),
+            url: "https://community.example/index.json".into(),
+            enabled: true,
+            official: false,
+            pubkey_hex: None,
+        };
+        let broken_src = CatalogSource {
+            id: "src_deadbeef".into(),
+            name: "Broken".into(),
+            url: "https://broken.example/index.json".into(),
+            enabled: true,
+            official: false,
+            pubkey_hex: None,
+        };
+        let all_sources = vec![off_src.clone(), custom_src.clone(), broken_src.clone()];
+
+        let off_index = CatalogIndex {
+            schema_version: 1,
+            generated_at: 1_700_000_100,
+            modules: vec![
+                make_mod("zora.shared", "Official Shared", "2.0.0"),
+                make_mod("zora.only_official", "Only Official", "1.0.0"),
+            ],
+            signature: None,
+        };
+        let custom_index = CatalogIndex {
+            schema_version: 1,
+            generated_at: 1_700_000_200,
+            modules: vec![
+                make_mod("zora.shared", "Shadowed Custom", "9.9.9"),
+                make_mod("zora.only_custom", "Only Custom", "1.2.0"),
+            ],
+            signature: None,
+        };
+
+        let resp = build_merged_catalog_response(
+            OFFICIAL_MODULES_CATALOG_URL,
+            &all_sources,
+            vec![
+                FetchedSourceCatalog {
+                    source: off_src.clone(),
+                    result: Ok((off_index, true)),
+                },
+                FetchedSourceCatalog {
+                    source: custom_src.clone(),
+                    result: Ok((custom_index, true)),
+                },
+                FetchedSourceCatalog {
+                    source: broken_src.clone(),
+                    result: Err("connection timed out".into()),
+                },
+            ],
+            &BTreeMap::new(),
+            "x86_64",
+            "4.4.0",
+        );
+
+        assert_eq!(resp["success"], json!(true));
+        assert_eq!(resp["verified"], json!(true));
+        assert_eq!(resp["generated_at"], json!(1_700_000_200));
+        assert_eq!(resp["count"], json!(3));
+        let mods = resp["modules"].as_array().unwrap();
+        assert_eq!(mods.len(), 3);
+
+        // Official wins on duplicate ID `zora.shared`.
+        let shared = mods.iter().find(|m| m["id"] == "zora.shared").unwrap();
+        assert_eq!(shared["version"], json!("2.0.0"));
+        assert_eq!(shared["name"], json!("Official Shared"));
+        assert_eq!(shared["source_id"], json!("official"));
+        assert_eq!(shared["source_official"], json!(true));
+
+        // Unique custom module is kept and tagged with its custom source metadata.
+        let custom = mods.iter().find(|m| m["id"] == "zora.only_custom").unwrap();
+        assert_eq!(custom["version"], json!("1.2.0"));
+        assert_eq!(custom["source_id"], json!("src_11223344"));
+        assert_eq!(custom["source_name"], json!("Community"));
+        assert_eq!(custom["source_url"], json!("https://community.example/index.json"));
+        assert_eq!(custom["source_official"], json!(false));
+
+        // Partial failure recorded cleanly in source_results.
+        let results = resp["source_results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["ok"], json!(true));
+        assert_eq!(results[1]["ok"], json!(true));
+        assert_eq!(results[2]["ok"], json!(false));
+        assert_eq!(results[2]["error"], json!("connection timed out"));
+
+        // All sources failing returns clean success=false with source_results and no panic.
+        let all_fail = build_merged_catalog_response(
+            OFFICIAL_MODULES_CATALOG_URL,
+            &all_sources,
+            vec![FetchedSourceCatalog {
+                source: broken_src,
+                result: Err("offline".into()),
+            }],
+            &BTreeMap::new(),
+            "x86_64",
+            "4.4.0",
+        );
+        assert_eq!(all_fail["success"], json!(false));
+        assert_eq!(all_fail["count"], json!(0));
+        assert_eq!(all_fail["error"], json!("offline"));
+        assert_eq!(all_fail["source_results"].as_array().unwrap().len(), 1);
     }
 }

@@ -338,17 +338,21 @@ function normalizePath(p) {
 function extractRouterRoutes(source) {
   const nestMatch = source.match(/\.nest\(\s*["']([^"']+)["']/);
   const prefix = nestMatch ? nestMatch[1].replace(/\/+$/, '') : '';
+  const apiStart = source.indexOf('let api_routes');
+  const nestAt = nestMatch ? nestMatch.index : -1;
+  const scanSource =
+    apiStart >= 0 && nestAt > apiStart ? source.slice(apiStart, nestAt) : source;
   const routes = [];
   let searchFrom = 0;
   while (true) {
-    const at = source.indexOf('.route(', searchFrom);
+    const at = scanSource.indexOf('.route(', searchFrom);
     if (at < 0) break;
     let i = at + '.route('.length;
     let depth = 1;
     let quote = null;
     let escaped = false;
-    while (i < source.length && depth > 0) {
-      const ch = source[i];
+    while (i < scanSource.length && depth > 0) {
+      const ch = scanSource[i];
       if (quote === '"') {
         if (escaped) escaped = false;
         else if (ch === '\\') escaped = true;
@@ -367,7 +371,7 @@ function extractRouterRoutes(source) {
       i += 1;
     }
     if (depth !== 0) fail('unbalanced .route() call in router.rs');
-    const args = source.slice(at + '.route('.length, i - 1);
+    const args = scanSource.slice(at + '.route('.length, i - 1);
     const pathMatch = args.match(/^\s*["']([^"']+)["']\s*,/);
     if (!pathMatch) {
       searchFrom = i;

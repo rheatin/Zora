@@ -1,12 +1,18 @@
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as AxumPath, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, State,
+};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -38,9 +44,14 @@ pub const SERVICE_NAME: &str = "zorad";
 pub const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_RPC_BODY_BYTES: usize = 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UPLOAD_QUOTA_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BACKUP_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MODULE_UI_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const GZIP_MIN_BYTES: usize = 1024;
 const MODULE_UI_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; form-action 'none'; sandbox allow-scripts";
+
+static UPLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiConfigFile {
@@ -50,6 +61,8 @@ pub struct ApiConfigFile {
     pub bind_addr: Option<String>,
     #[serde(default)]
     pub max_ws_clients: Option<usize>,
+    #[serde(default)]
+    pub web_dir: Option<String>,
 }
 
 impl ApiConfigFile {
@@ -164,6 +177,11 @@ pub fn build_router(state: Arc<ApiState>, web_dir: Option<PathBuf>) -> Router {
         .route("/health", get(health_handler))
         .route("/schema", get(schema_handler))
         .route("/rpc/{method}", post(rpc_handler))
+        .route(
+            "/upload/{kind}",
+            post(upload_handler).layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)),
+        )
+        .route("/backup/download/{file}", get(backup_download_handler))
         .route("/ws-ticket", post(ws_ticket_handler))
         .route("/ws", get(ws_handler))
         .route("/modules", get(modules_list_handler))
@@ -181,6 +199,10 @@ pub fn build_router(state: Arc<ApiState>, web_dir: Option<PathBuf>) -> Router {
         .with_state(Arc::clone(&state));
 
     if let Some(dir) = web_dir {
+        if should_serve_panel_index(&dir) {
+            let panel_html = dir.join("zora-panel.html");
+            app = app.route("/", get(move || panel_index_handler(panel_html.clone())));
+        }
         app = app.fallback_service(ServeDir::new(dir));
     }
 
@@ -304,6 +326,406 @@ async fn rpc_handler(
         Ok(result) => json_response(&result, &headers, !is_write),
         Err(err) => dispatch_error_response(err),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UploadQuery {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn is_valid_safe_filename(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_backup_filename(name: &str) -> bool {
+    is_valid_safe_filename(name)
+        && (name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".db"))
+}
+
+fn should_serve_panel_index_for(dir: &Path, has_panel_html: bool, has_index_html: bool) -> bool {
+    has_panel_html && (dir == Path::new("/www") || !has_index_html)
+}
+
+fn should_serve_panel_index(dir: &Path) -> bool {
+    should_serve_panel_index_for(
+        dir,
+        dir.join("zora-panel.html").is_file(),
+        dir.join("index.html").is_file(),
+    )
+}
+
+async fn panel_index_handler(panel_path: PathBuf) -> Response {
+    let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || std::fs::read(&panel_path)).await
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(len_val) = HeaderValue::from_str(&bytes.len().to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, len_val);
+    }
+    builder
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn upload_handler(
+    State(state): State<Arc<ApiState>>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    AxumPath(kind): AxumPath<String>,
+    query: Result<Query<UploadQuery>, QueryRejection>,
+    body: Bytes,
+) -> Response {
+    let scope = match authenticate_bearer(&state, peer_ip, &headers) {
+        Ok(scope) => scope,
+        Err(resp) => return resp,
+    };
+    if scope != TokenScope::Admin {
+        return json_error(StatusCode::FORBIDDEN, "admin token required for uploads");
+    }
+
+    if !matches!(kind.as_str(), "backup" | "feed" | "config") {
+        return json_error(StatusCode::BAD_REQUEST, "invalid upload kind");
+    }
+
+    let Some(name) = query
+        .ok()
+        .and_then(|Query(q)| q.name)
+        .filter(|n| is_valid_safe_filename(n))
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid name");
+    };
+
+    if body.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "empty upload body");
+    }
+    if body.len() > MAX_UPLOAD_BODY_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "upload body exceeds 16 MiB limit",
+        );
+    }
+
+    let Some(state_dir) = state.dispatcher.state_dir() else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "state directory unavailable",
+        );
+    };
+
+    let len = body.len();
+    let write_name = name.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<String, (StatusCode, &'static str)> {
+        let uploads_dir = state_dir.join("uploads");
+        match std::fs::symlink_metadata(&uploads_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "uploads directory must not be a symlink",
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "uploads path is not a directory",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&uploads_dir).map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to create uploads directory",
+                    )
+                })?;
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::set_permissions(
+                        &uploads_dir,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
+                if std::fs::symlink_metadata(&uploads_dir)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true)
+                {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "uploads directory must not be a symlink",
+                    ));
+                }
+            }
+            Err(_) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to inspect uploads directory",
+                ));
+            }
+        }
+
+        let dst = uploads_dir.join(&write_name);
+        match std::fs::symlink_metadata(&dst) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err((StatusCode::FORBIDDEN, "upload target must not be a symlink"));
+                }
+                if !meta.is_file() {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "upload target is not a regular file",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to inspect upload target",
+                ));
+            }
+        }
+
+        let mut used_bytes: u64 = 0;
+        let entries = std::fs::read_dir(&uploads_dir).map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to scan uploads directory",
+            )
+        })?;
+        for entry in entries.flatten() {
+            if entry.file_name() == OsStr::new(&write_name) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                if meta.file_type().is_file() {
+                    used_bytes = used_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+        if used_bytes.saturating_add(body.len() as u64) > MAX_UPLOAD_QUOTA_BYTES {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "upload quota exceeded"));
+        }
+
+        let seq = UPLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = uploads_dir.join(format!(
+            ".zora-upload.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        let mut tmp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to create temporary upload file",
+                )
+            })?;
+        if tmp_file.write_all(&body).is_err() || tmp_file.flush().is_err() {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to write upload payload",
+            ));
+        }
+        drop(tmp_file);
+
+        #[cfg(unix)]
+        if std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o644)).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to set upload permissions",
+            ));
+        }
+
+        if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err((StatusCode::FORBIDDEN, "upload target must not be a symlink"));
+            }
+        }
+
+        if std::fs::rename(&tmp_path, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to finalize upload file",
+            ));
+        }
+
+        Ok(dst.to_string_lossy().into_owned())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(dst_str)) => json_response(
+            &json!({
+                "success": true,
+                "ok": true,
+                "kind": kind,
+                "name": name,
+                "path": dst_str,
+                "bytes": len,
+            }),
+            &headers,
+            false,
+        ),
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "upload task failed"),
+    }
+}
+
+async fn backup_download_handler(
+    State(state): State<Arc<ApiState>>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    let scope = match authenticate_bearer(&state, peer_ip, &headers) {
+        Ok(scope) => scope,
+        Err(resp) => return resp,
+    };
+    if scope != TokenScope::Admin {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "admin token required for backup download",
+        );
+    }
+
+    if !is_valid_backup_filename(&file) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid backup filename");
+    }
+
+    let Some(state_dir) = state.dispatcher.state_dir() else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "state directory unavailable",
+        );
+    };
+
+    let read_file = file.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, (StatusCode, &'static str)> {
+        let backups_dir = state_dir.join("backups");
+        match std::fs::symlink_metadata(&backups_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "backups directory must not be a symlink",
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err((StatusCode::NOT_FOUND, "backup file not found"));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err((StatusCode::NOT_FOUND, "backup file not found"));
+            }
+            Err(_) => {
+                return Err((StatusCode::FORBIDDEN, "backups directory access denied"));
+            }
+        }
+
+        let Ok(canon_dir) = std::fs::canonicalize(&backups_dir) else {
+            return Err((StatusCode::NOT_FOUND, "backup file not found"));
+        };
+        let target = backups_dir.join(&read_file);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err((StatusCode::FORBIDDEN, "backup symlink rejected"));
+                }
+                if !meta.is_file() {
+                    return Err((StatusCode::NOT_FOUND, "backup file not found"));
+                }
+                if meta.len() > MAX_BACKUP_DOWNLOAD_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "backup file exceeds size limit",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err((StatusCode::NOT_FOUND, "backup file not found"));
+            }
+            Err(_) => {
+                return Err((StatusCode::FORBIDDEN, "backup file access denied"));
+            }
+        }
+
+        let Ok(canon_target) = std::fs::canonicalize(&target) else {
+            return Err((StatusCode::NOT_FOUND, "backup file not found"));
+        };
+        if !canon_target.starts_with(&canon_dir) || canon_target == canon_dir {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "backup path escapes backups directory",
+            ));
+        }
+
+        std::fs::read(&canon_target).map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to read backup file",
+            )
+        })
+    })
+    .await;
+
+    let bytes = match res {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err((status, msg))) => return json_error(status, msg),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "backup download task failed",
+            );
+        }
+    };
+
+    let content_type = if file.ends_with(".db") {
+        "application/vnd.sqlite3"
+    } else {
+        "application/gzip"
+    };
+    let disposition = format!("attachment; filename=\"{file}\"");
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(disp_val) = HeaderValue::from_str(&disposition) {
+        builder = builder.header(header::CONTENT_DISPOSITION, disp_val);
+    }
+    if let Ok(len_val) = HeaderValue::from_str(&bytes.len().to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, len_val);
+    }
+    builder
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn dispatch_error_response(err: crate::RpcDispatchError) -> Response {
@@ -795,7 +1217,7 @@ fn apply_cors_headers(headers: &mut HeaderMap, origin: &str, is_preflight: bool)
         );
         headers.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static("ETag"),
+            HeaderValue::from_static("ETag, Content-Disposition"),
         );
         if is_preflight {
             headers.insert(
@@ -1649,6 +2071,448 @@ mod tests {
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct StateDirMockDispatcher {
+        state_dir: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl RpcDispatcher for StateDirMockDispatcher {
+        fn schema(&self) -> Value {
+            json!({})
+        }
+        fn is_allowed_external(&self, _method: &str) -> bool {
+            false
+        }
+        fn is_write_method(&self, _method: &str) -> bool {
+            false
+        }
+        async fn dispatch(
+            &self,
+            _method: &str,
+            _params: Value,
+        ) -> Result<Value, RpcDispatchError> {
+            Err(RpcDispatchError::new(403, "forbidden"))
+        }
+        async fn ws_snapshot(&self) -> Value {
+            json!({})
+        }
+        fn state_dir(&self) -> Option<PathBuf> {
+            Some(self.state_dir.clone())
+        }
+    }
+
+    fn make_state_fixture(
+        state_dir: PathBuf,
+        allowed_origins: Vec<String>,
+        web_dir: Option<PathBuf>,
+    ) -> TestFixture {
+        let ro = TokenStore::generate_token("ro", TokenScope::Readonly).expect("ro token");
+        let admin = TokenStore::generate_token("admin", TokenScope::Admin).expect("admin token");
+        let store = Arc::new(TokenStore::from_records(vec![
+            ro.record.clone(),
+            admin.record.clone(),
+        ]));
+        let (ws_tx, _) = broadcast::channel(8);
+        let state = Arc::new(ApiState::new(
+            Arc::new(StateDirMockDispatcher { state_dir }),
+            store,
+            allowed_origins,
+            ws_tx,
+            8,
+        ));
+        let app = build_router(Arc::clone(&state), web_dir);
+        TestFixture {
+            app,
+            state,
+            ro_token: ro.raw_token,
+            admin_token: admin.raw_token,
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_endpoint_enforces_admin_validation_and_quota() {
+        let base = std::env::temp_dir().join(format!(
+            "zora-api-upload-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let fx = make_state_fixture(base.clone(), vec![], None);
+
+        // 1. Missing token -> 401; readonly token -> 403.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/upload/feed?name=list.txt")
+            .body(Body::from("hello"))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/upload/feed?name=list.txt")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .body(Body::from("hello"))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Invalid upload kind -> 400.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/upload/unknown?name=list.txt")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .body(Body::from("hello"))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert_eq!(body["error"], json!("invalid upload kind"));
+
+        // 3. Invalid or missing filename -> 400.
+        let long_name = format!("{}.txt", "a".repeat(61));
+        for uri in [
+            "/api/v1/upload/config",
+            "/api/v1/upload/config?name=.hidden",
+            "/api/v1/upload/config?name=..%2Fescape.json",
+            "/api/v1/upload/config?name=sub%2Ffile.json",
+            &format!("/api/v1/upload/config?name={long_name}"),
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+                .body(Body::from("data"))
+                .unwrap();
+            let resp = fx.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+            let body = read_json(resp).await;
+            assert_eq!(body["error"], json!("invalid name"), "uri={uri}");
+        }
+
+        // 4. Empty body -> 400.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/upload/backup?name=empty.tar.gz")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Payload > 1 MiB (outer RPC limit) succeeds under 16 MiB route override and sets 0644.
+        let big_payload = vec![b'Z'; 2 * 1024 * 1024];
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/upload/feed?name=big-feed.txt")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .body(Body::from(big_payload.clone()))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["success"], json!(true));
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["kind"], json!("feed"));
+        assert_eq!(body["name"], json!("big-feed.txt"));
+        assert_eq!(body["bytes"], json!(big_payload.len()));
+        let written_path = base.join("uploads").join("big-feed.txt");
+        assert_eq!(
+            body["path"],
+            json!(written_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(std::fs::read(&written_path).unwrap().len(), big_payload.len());
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&written_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
+
+        // 6. 32 MiB total quota enforced across other files, but overwriting an existing file excludes its old size.
+        let filler_path = base.join("uploads").join("filler.bin");
+        let filler = std::fs::File::create(&filler_path).unwrap();
+        filler.set_len(29 * 1024 * 1024).unwrap();
+        drop(filler);
+
+        // Current usage: 2 MiB (big-feed.txt) + 29 MiB (filler.bin) = 31 MiB.
+        // Adding a new 2 MiB file -> 33 MiB > 32 MiB -> 413.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/upload/backup?name=over-quota.tar.gz")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .body(Body::from(vec![b'X'; 2 * 1024 * 1024]))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = read_json(resp).await;
+        assert_eq!(body["error"], json!("upload quota exceeded"));
+
+        // Overwriting filler.bin (29 MiB excluded) with 2 MiB -> 2 + 2 = 4 MiB <= 32 MiB -> 200.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/upload/backup?name=filler.bin")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .body(Body::from(vec![b'Y'; 2 * 1024 * 1024]))
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 7. Symlink target inside uploads/ rejected with 403.
+        #[cfg(unix)]
+        {
+            let outside = base.join("outside.txt");
+            std::fs::write(&outside, "secret").unwrap();
+            std::os::unix::fs::symlink(&outside, base.join("uploads").join("sym.txt")).unwrap();
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/upload/config?name=sym.txt")
+                .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+                .body(Body::from("overwrite"))
+                .unwrap();
+            let resp = fx.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn backup_download_serves_valid_archive_and_rejects_traversal_or_readonly() {
+        let base = std::env::temp_dir().join(format!(
+            "zora-api-backup-dl-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let backups_dir = base.join("backups");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        std::fs::write(backups_dir.join("snap-1.tar.gz"), b"GZIP_ARCHIVE_DATA").unwrap();
+        std::fs::write(backups_dir.join("history.db"), b"SQLITE_DB_DATA").unwrap();
+        std::fs::write(base.join("secret.tar.gz"), b"OUTSIDE_SECRET").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                base.join("secret.tar.gz"),
+                backups_dir.join("escape.tar.gz"),
+            )
+            .unwrap();
+        }
+
+        let fx = make_state_fixture(
+            base.clone(),
+            vec!["https://panel.example.com".to_string()],
+            None,
+        );
+
+        // 1. Missing token -> 401; readonly token -> 403.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/backup/download/snap-1.tar.gz")
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/backup/download/snap-1.tar.gz")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.ro_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Bad extension or path traversal rejected with 400.
+        for bad in [
+            "/api/v1/backup/download/notes.txt",
+            "/api/v1/backup/download/..%2Fsecret.tar.gz",
+            "/api/v1/backup/download/.hidden.tar.gz",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(bad)
+                .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+                .body(Body::empty())
+                .unwrap();
+            let resp = fx.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={bad}");
+        }
+
+        // 3. Symlink escape inside backups/ rejected with 403; missing file returns 404.
+        #[cfg(unix)]
+        {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/backup/download/escape.tar.gz")
+                .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+                .body(Body::empty())
+                .unwrap();
+            let resp = fx.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/backup/download/missing.tar.gz")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 4. Valid .tar.gz download returns attachment headers + exposes Content-Disposition via CORS.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/backup/download/snap-1.tar.gz")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .header(header::ORIGIN, "https://panel.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/gzip")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment; filename=\"snap-1.tar.gz\"")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("ETag, Content-Disposition")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"GZIP_ARCHIVE_DATA");
+
+        // 5. Valid .db download returns application/vnd.sqlite3.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/backup/download/history.db")
+            .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/vnd.sqlite3")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment; filename=\"history.db\"")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"SQLITE_DB_DATA");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn web_dir_serves_zora_panel_html_at_root_without_clobbering_index_html() {
+        let base = std::env::temp_dir().join(format!(
+            "zora-api-webdir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Case 1: Built-in panel directory with zora-panel.html and no index.html -> GET / serves zora-panel.html.
+        let panel_dir = base.join("panel-only");
+        std::fs::create_dir_all(&panel_dir).unwrap();
+        std::fs::write(panel_dir.join("zora-panel.html"), "<html>ZORA_PANEL</html>").unwrap();
+        std::fs::write(panel_dir.join("app.js"), "console.log('zora');").unwrap();
+
+        let fx_panel = make_state_fixture(base.clone(), vec![], Some(panel_dir.clone()));
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx_panel.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"<html>ZORA_PANEL</html>");
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/app.js")
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx_panel.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"console.log('zora');");
+
+        // Case 2: Custom third-party panel dir with its own index.html -> GET / serves index.html, not clobbered.
+        let custom_dir = base.join("custom-spa");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(custom_dir.join("index.html"), "<html>CUSTOM_SPA</html>").unwrap();
+        std::fs::write(custom_dir.join("zora-panel.html"), "<html>ZORA_PANEL</html>").unwrap();
+
+        let fx_custom = make_state_fixture(base.clone(), vec![], Some(custom_dir.clone()));
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .body(Body::empty())
+            .unwrap();
+        let resp = fx_custom.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"<html>CUSTOM_SPA</html>");
+
+        // Case 3: OpenWrt /www still prioritizes zora-panel.html even when /www/index.html exists.
+        assert!(should_serve_panel_index_for(Path::new("/www"), true, true));
+        assert!(!should_serve_panel_index_for(
+            Path::new("/www"),
+            false,
+            true
+        ));
+        assert!(!should_serve_panel_index_for(&custom_dir, true, true));
+        assert!(should_serve_panel_index_for(&panel_dir, true, false));
+
+        // Case 4: ApiConfigFile parses optional web_dir field cleanly.
+        let cfg_path = base.join("api_config.json");
+        std::fs::write(&cfg_path, r#"{"web_dir":"/srv/community-panel"}"#).unwrap();
+        let loaded = ApiConfigFile::load(&cfg_path).expect("load api_config");
+        assert_eq!(loaded.web_dir.as_deref(), Some("/srv/community-panel"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

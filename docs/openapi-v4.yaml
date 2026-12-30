@@ -40,6 +40,8 @@ tags:
     description: Ticket issuance and 1 Hz telemetry streaming.
   - name: Modules
     description: Live fixed module broker endpoints enforcing manifest read/write ACLs.
+  - name: Files
+    description: Native binary file upload and backup archive download endpoints for standalone panels.
 paths:
   /api/v1/health:
     get:
@@ -201,6 +203,125 @@ paths:
       tags:
         - RPC
       summary: CORS preflight for RPC dispatch
+      security: []
+      responses:
+        '204':
+          $ref: '#/components/responses/CorsPreflight'
+  /api/v1/upload/{kind}:
+    post:
+      operationId: uploadFile
+      tags:
+        - Files
+      summary: Upload a raw binary file into state_dir/uploads
+      description: >-
+        Admin-only binary upload endpoint for standalone panels (max 16 MiB per upload,
+        32 MiB total regular-file quota in state_dir/uploads excluding an overwrite target).
+        Writes atomically via a temporary file with mode 0644 and rejects symlink directories
+        or targets.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UploadKind'
+        - $ref: '#/components/parameters/UploadName'
+      requestBody:
+        required: true
+        description: Non-empty raw binary file payload (max 16 MiB).
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: File stored atomically under state_dir/uploads.
+          headers:
+            Vary:
+              $ref: '#/components/headers/Vary'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    options:
+      operationId: optionsUpload
+      tags:
+        - Files
+      summary: CORS preflight for binary upload
+      security: []
+      responses:
+        '204':
+          $ref: '#/components/responses/CorsPreflight'
+  /api/v1/backup/download/{file}:
+    get:
+      operationId: downloadBackup
+      tags:
+        - Files
+      summary: Download a backup archive or SQLite snapshot
+      description: >-
+        Admin-only download endpoint for regular files inside state_dir/backups ending in
+        .tar.gz, .tgz, or .db. Canonicalizes both backups directory and target path, rejecting
+        symlinks and path escapes with 403 and missing files with 404.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BackupFile'
+      responses:
+        '200':
+          description: Binary backup archive or SQLite database attachment.
+          headers:
+            Content-Disposition:
+              $ref: '#/components/headers/ContentDisposition'
+            X-Content-Type-Options:
+              schema:
+                type: string
+                example: nosniff
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+            Content-Length:
+              $ref: '#/components/headers/ContentLength'
+            Vary:
+              $ref: '#/components/headers/Vary'
+          content:
+            application/gzip:
+              schema:
+                type: string
+                format: binary
+            application/vnd.sqlite3:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    options:
+      operationId: optionsBackupDownload
+      tags:
+        - Files
+      summary: CORS preflight for backup download
       security: []
       responses:
         '204':
@@ -558,6 +679,35 @@ components:
       schema:
         type: string
         pattern: '^[a-z0-9][a-z0-9._:-]{0,63}$'
+    UploadKind:
+      name: kind
+      in: path
+      required: true
+      description: Upload category accepted by POST /api/v1/upload/{kind}.
+      schema:
+        type: string
+        enum:
+          - backup
+          - feed
+          - config
+    UploadName:
+      name: name
+      in: query
+      required: true
+      description: Safe target filename stored under state_dir/uploads.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+        example: zora-backup.tar.gz
+    BackupFile:
+      name: file
+      in: path
+      required: true
+      description: Safe backup filename in state_dir/backups ending in .tar.gz, .tgz, or .db.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+        example: zora-backup-20260101.tar.gz
   headers:
     ETag:
       description: >-
@@ -602,6 +752,11 @@ components:
       schema:
         type: integer
         example: 600
+    ContentDisposition:
+      description: Attachment disposition header specifying the downloaded backup filename.
+      schema:
+        type: string
+        example: 'attachment; filename="zora-backup-20260101.tar.gz"'
   responses:
     BadRequest:
       description: Invalid JSON body, non-object JSON body, or forbidden WebSocket query token.
@@ -639,7 +794,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     PayloadTooLarge:
-      description: Request body exceeds the 1 MiB external API limit.
+      description: Request body exceeds size limit (1 MiB for RPC, 16 MiB per upload, 32 MiB upload quota).
       content:
         application/json:
           schema:
@@ -696,7 +851,7 @@ components:
         Access-Control-Expose-Headers:
           schema:
             type: string
-            example: ETag
+            example: ETag, Content-Disposition
         Access-Control-Max-Age:
           $ref: '#/components/headers/AccessControlMaxAge'
   schemas:
@@ -1226,3 +1381,34 @@ components:
         - action
         - data
       additionalProperties: true
+    UploadResponse:
+      type: object
+      description: Metadata returned after atomically writing an uploaded file under state_dir/uploads.
+      properties:
+        success:
+          type: boolean
+          const: true
+        ok:
+          type: boolean
+          const: true
+        kind:
+          type: string
+          enum:
+            - backup
+            - feed
+            - config
+        name:
+          type: string
+        path:
+          type: string
+        bytes:
+          type: integer
+          minimum: 1
+      required:
+        - success
+        - ok
+        - kind
+        - name
+        - path
+        - bytes
+      additionalProperties: false

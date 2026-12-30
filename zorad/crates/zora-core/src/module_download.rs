@@ -1,6 +1,7 @@
 //! Hardened remote module catalog fetching, safe `.tar.gz` extraction,
 //! `statvfs` free-space preflight, trusted Ed25519 keyring, and OpenWrt procd management.
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -9,11 +10,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zora_module::{
-    is_safe_https_url, is_valid_module_id, sha256_hex, validate_catalog, CatalogIndex,
-    Ed25519Verifier, ErrorCode, ModuleError, MAX_ARCHIVE_BYTES, MAX_CATALOG_BYTES,
-    MAX_UNPACKED_BYTES, PACKAGE_MAX_FILES, PACKAGE_MAX_FILE_BYTES,
+    is_safe_https_url, is_valid_module_id, sha256_hex, validate_catalog, validate_manifest,
+    CatalogIndex, Ed25519Verifier, ErrorCode, ModuleError, ModuleManifest, Verifier,
+    MAX_ARCHIVE_BYTES, MAX_CATALOG_BYTES, MAX_UNPACKED_BYTES, PACKAGE_MAX_FILES,
+    PACKAGE_MAX_FILE_BYTES,
 };
 
 use crate::ustar::read_tar_gz_with_limits;
@@ -25,6 +28,82 @@ pub(crate) const OFFICIAL_MODULES_CATALOG_URL: &str =
 /// Official Ed25519 public key for `rheatin/zora-modules` CI-signed releases.
 pub(crate) const OFFICIAL_MODULES_PUBKEY_HEX: &str =
     "129768ad90d3dd27d9a506db8582173d838ccc80ad597949a817f017cc11698b";
+
+pub(crate) const MAX_CATALOG_SOURCES: usize = 8;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CatalogSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub official: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey_hex: Option<String>,
+}
+
+pub(crate) fn official_catalog_source() -> CatalogSource {
+    CatalogSource {
+        id: "official".to_string(),
+        name: "Official".to_string(),
+        url: OFFICIAL_MODULES_CATALOG_URL.to_string(),
+        enabled: true,
+        official: true,
+        pubkey_hex: None,
+    }
+}
+
+pub(crate) fn make_source_id(url: &str) -> String {
+    let hash = sha256_hex(url.trim().as_bytes());
+    format!("src_{}", &hash[..8])
+}
+
+fn is_valid_source_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+pub(crate) fn default_source_name(url: &str) -> String {
+    let rest = url.trim().strip_prefix("https://").unwrap_or("");
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if !host.is_empty() && host.len() <= 80 && !host.chars().any(char::is_control) {
+        host.to_string()
+    } else {
+        "Custom".to_string()
+    }
+}
+
+pub(crate) fn normalize_pubkey_hex(raw: Option<&str>) -> Result<Option<String>, ModuleError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = s.to_ascii_lowercase();
+    if lower.len() != 64 || Ed25519Verifier::from_hex(&lower).is_err() {
+        return Err(ModuleError::einval(
+            "pubkey_hex must be a valid 64-char hex Ed25519 public key",
+        ));
+    }
+    Ok(Some(lower))
+}
+
+fn primary_catalog_url(sources: &[CatalogSource]) -> String {
+    if let Some(custom) = sources.iter().find(|s| s.id == "custom" && s.enabled) {
+        return custom.url.clone();
+    }
+    if let Some(first_enabled) = sources.iter().find(|s| s.enabled) {
+        return first_enabled.url.clone();
+    }
+    OFFICIAL_MODULES_CATALOG_URL.to_string()
+}
 
 const L2_SOCKET_REAL_DIR: &str = "/tmp/run/zora-modules";
 const STATIC_UI_BASE_DIR: &str = "/www/luci-static/zora-modules";
@@ -63,24 +142,211 @@ pub(crate) fn load_trusted_verifiers(state_dir: &Path) -> Vec<Ed25519Verifier> {
     out
 }
 
-pub(crate) fn read_catalog_url(state_dir: &Path) -> String {
-    let path = state_dir.join("module_catalog.json");
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(url) = val.get("url").and_then(serde_json::Value::as_str) {
-                if is_safe_https_url(url) {
-                    return url.trim().to_string();
-                }
-            }
+/// Return Ed25519 verifiers scoped to a single catalog source.
+/// Official source trusts ONLY the embedded official key; custom sources trust
+/// `load_trusted_verifiers(state_dir)` plus an optional per-source `pubkey_hex`.
+pub(crate) fn verifiers_for_source(state_dir: &Path, src: &CatalogSource) -> Vec<Ed25519Verifier> {
+    if src.official {
+        return Ed25519Verifier::from_hex(OFFICIAL_MODULES_PUBKEY_HEX)
+            .into_iter()
+            .collect();
+    }
+    let mut out = load_trusted_verifiers(state_dir);
+    if let Some(pk) = src.pubkey_hex.as_deref() {
+        if let Ok(v) = Ed25519Verifier::from_hex(pk.trim()) {
+            out.push(v);
         }
     }
-    OFFICIAL_MODULES_CATALOG_URL.to_string()
+    out
+}
+
+/// Read configured multi-source catalogs from `<state_dir>/module_catalog.json`.
+/// Always pins `"official"` first, migrates legacy `{ "url": "https://..." }`
+/// into `[official, custom]`, filters invalid/non-HTTPS URLs, deduplicates,
+/// and caps at `MAX_CATALOG_SOURCES`.
+pub(crate) fn read_catalog_sources(state_dir: &Path) -> Vec<CatalogSource> {
+    let path = state_dir.join("module_catalog.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return vec![official_catalog_source()];
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return vec![official_catalog_source()];
+    };
+
+    if let Some(arr) = val.get("sources").and_then(serde_json::Value::as_array) {
+        let mut official = official_catalog_source();
+        if let Some(saved_off) = arr.iter().find_map(|item| {
+            let s = serde_json::from_value::<CatalogSource>(item.clone()).ok()?;
+            if s.id.trim() == "official" || s.url.trim() == OFFICIAL_MODULES_CATALOG_URL {
+                Some(s)
+            } else {
+                None
+            }
+        }) {
+            official.enabled = saved_off.enabled;
+        }
+        let mut out = vec![official];
+        let mut seen_ids = HashSet::from(["official".to_string()]);
+        let mut seen_urls = HashSet::from([OFFICIAL_MODULES_CATALOG_URL.to_string()]);
+
+        for item in arr {
+            if out.len() >= MAX_CATALOG_SOURCES {
+                break;
+            }
+            let Ok(src) = serde_json::from_value::<CatalogSource>(item.clone()) else {
+                continue;
+            };
+            let url = src.url.trim();
+            if !is_safe_https_url(url) || url == OFFICIAL_MODULES_CATALOG_URL {
+                continue;
+            }
+            let id_trim = src.id.trim();
+            if id_trim == "official" {
+                continue;
+            }
+            let id = if is_valid_source_id(id_trim) {
+                id_trim.to_string()
+            } else {
+                make_source_id(url)
+            };
+            if seen_ids.contains(&id) || seen_urls.contains(url) {
+                continue;
+            }
+            seen_ids.insert(id.clone());
+            seen_urls.insert(url.to_string());
+            let name_trim = src.name.trim();
+            let name = if !name_trim.is_empty()
+                && name_trim.len() <= 80
+                && !name_trim.chars().any(char::is_control)
+            {
+                name_trim.to_string()
+            } else {
+                default_source_name(url)
+            };
+            let pubkey_hex = normalize_pubkey_hex(src.pubkey_hex.as_deref()).ok().flatten();
+            out.push(CatalogSource {
+                id,
+                name,
+                url: url.to_string(),
+                enabled: src.enabled,
+                official: false,
+                pubkey_hex,
+            });
+        }
+        return out;
+    }
+
+    // Seamless migration for legacy `{ "url": "https://..." }`.
+    let mut out = vec![official_catalog_source()];
+    if let Some(url) = val.get("url").and_then(serde_json::Value::as_str) {
+        let trimmed = url.trim();
+        if is_safe_https_url(trimmed) && trimmed != OFFICIAL_MODULES_CATALOG_URL {
+            out.push(CatalogSource {
+                id: "custom".to_string(),
+                name: "Custom".to_string(),
+                url: trimmed.to_string(),
+                enabled: true,
+                official: false,
+                pubkey_hex: None,
+            });
+        }
+    }
+    out
+}
+
+/// Normalize, validate, and atomically persist `<state_dir>/module_catalog.json` (`0644`).
+pub(crate) fn save_catalog_sources(
+    state_dir: &Path,
+    sources: &[CatalogSource],
+) -> Result<Vec<CatalogSource>, ModuleError> {
+    let mut official = official_catalog_source();
+    if let Some(saved_off) = sources
+        .iter()
+        .find(|s| s.id.trim() == "official" || s.url.trim() == OFFICIAL_MODULES_CATALOG_URL)
+    {
+        official.enabled = saved_off.enabled;
+    }
+
+    let mut normalized = vec![official];
+    let mut seen_ids = HashSet::from(["official".to_string()]);
+    let mut seen_urls = HashSet::from([OFFICIAL_MODULES_CATALOG_URL.to_string()]);
+
+    for src in sources {
+        let id_trim = src.id.trim();
+        let url_trim = src.url.trim();
+        if id_trim == "official" || url_trim == OFFICIAL_MODULES_CATALOG_URL {
+            continue;
+        }
+        if !is_safe_https_url(url_trim) {
+            return Err(ModuleError::einval(
+                "catalog source url must be a valid https:// URL",
+            ));
+        }
+        let pubkey_hex = normalize_pubkey_hex(src.pubkey_hex.as_deref())?;
+        let id = if id_trim.is_empty() {
+            make_source_id(url_trim)
+        } else if is_valid_source_id(id_trim) {
+            id_trim.to_string()
+        } else {
+            return Err(ModuleError::einval(format!(
+                "invalid catalog source id '{id_trim}'"
+            )));
+        };
+        let name_trim = src.name.trim();
+        if name_trim.len() > 80 || name_trim.chars().any(char::is_control) {
+            return Err(ModuleError::einval("invalid catalog source name"));
+        }
+        let name = if name_trim.is_empty() {
+            default_source_name(url_trim)
+        } else {
+            name_trim.to_string()
+        };
+        if seen_ids.contains(&id) || seen_urls.contains(url_trim) {
+            continue;
+        }
+        if normalized.len() >= MAX_CATALOG_SOURCES {
+            return Err(ModuleError::einval(format!(
+                "maximum of {MAX_CATALOG_SOURCES} catalog sources allowed"
+            )));
+        }
+        seen_ids.insert(id.clone());
+        seen_urls.insert(url_trim.to_string());
+        normalized.push(CatalogSource {
+            id,
+            name,
+            url: url_trim.to_string(),
+            enabled: src.enabled,
+            official: false,
+            pubkey_hex,
+        });
+    }
+
+    let primary_url = primary_catalog_url(&normalized);
+    write_json_atomic(
+        &state_dir.join("module_catalog.json"),
+        &json!({
+            "url": &primary_url,
+            "sources": &normalized,
+        }),
+        0o644,
+    )
+    .map_err(|e| ModuleError::eio(format!("persist module_catalog.json: {e}")))?;
+    Ok(normalized)
+}
+
+pub(crate) fn read_catalog_url(state_dir: &Path) -> String {
+    primary_catalog_url(&read_catalog_sources(state_dir))
 }
 
 pub(crate) fn save_catalog_url(state_dir: &Path, url: &str) -> Result<String, ModuleError> {
     let trimmed = url.trim();
-    if trimmed.is_empty() {
-        let _ = fs::remove_file(state_dir.join("module_catalog.json"));
+    let mut sources = read_catalog_sources(state_dir);
+    if trimmed.is_empty() || trimmed == OFFICIAL_MODULES_CATALOG_URL {
+        sources.retain(|s| s.id != "custom");
+        if let Some(off) = sources.first_mut() {
+            off.enabled = true;
+        }
+        save_catalog_sources(state_dir, &sources)?;
         return Ok(OFFICIAL_MODULES_CATALOG_URL.to_string());
     }
     if !is_safe_https_url(trimmed) {
@@ -88,12 +354,27 @@ pub(crate) fn save_catalog_url(state_dir: &Path, url: &str) -> Result<String, Mo
             "catalog url must be a valid https:// URL",
         ));
     }
-    write_json_atomic(
-        &state_dir.join("module_catalog.json"),
-        &json!({ "url": trimmed }),
-        0o644,
-    )
-    .map_err(|e| ModuleError::eio(format!("persist module_catalog.json: {e}")))?;
+    if let Some(existing) = sources.iter_mut().find(|s| s.id == "custom") {
+        existing.url = trimmed.to_string();
+        existing.enabled = true;
+    } else if let Some(dup) = sources.iter_mut().find(|s| s.url == trimmed) {
+        dup.enabled = true;
+    } else {
+        if sources.len() >= MAX_CATALOG_SOURCES {
+            return Err(ModuleError::einval(format!(
+                "maximum of {MAX_CATALOG_SOURCES} catalog sources allowed"
+            )));
+        }
+        sources.push(CatalogSource {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            url: trimmed.to_string(),
+            enabled: true,
+            official: false,
+            pubkey_hex: None,
+        });
+    }
+    save_catalog_sources(state_dir, &sources)?;
     Ok(trimmed.to_string())
 }
 
@@ -384,6 +665,25 @@ pub(crate) fn install_and_control_procd(
     Ok(())
 }
 
+/// Returns `true` ONLY when `<mod_dir>/manifest.json` parses, validates, and
+/// verifies strictly against `OFFICIAL_MODULES_PUBKEY_HEX`.
+/// Never accepts unsigned manifests or custom/third-party keys.
+pub(crate) fn is_official_verified_module_dir(mod_dir: &Path) -> bool {
+    let Ok(raw) = fs::read(mod_dir.join("manifest.json")) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_slice::<ModuleManifest>(&raw) else {
+        return false;
+    };
+    if validate_manifest(&manifest).is_err() {
+        return false;
+    }
+    let Ok(official_verifier) = Ed25519Verifier::from_hex(OFFICIAL_MODULES_PUBKEY_HEX) else {
+        return false;
+    };
+    official_verifier.verify(&manifest).is_ok()
+}
+
 /// Validate a flat LuCI JS module filename (`<name>.js`, lowercase/digit/underscore).
 pub(crate) fn is_valid_luci_js_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".js") else {
@@ -396,9 +696,12 @@ pub(crate) fn is_valid_luci_js_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Detect the first valid `luci/<stem>.js` bundled inside an installed module directory.
-/// Returns its LuCI `L.require` path (`zora.modules.<stem>`).
+/// Detect the first valid `luci/<stem>.js` bundled inside an officially signed installed module.
+/// Returns `None` unless `is_official_verified_module_dir(mod_dir)` is `true`.
 pub(crate) fn detect_luci_module_name(mod_dir: &Path) -> Option<String> {
+    if !is_official_verified_module_dir(mod_dir) {
+        return None;
+    }
     let luci_dir = mod_dir.join("luci");
     let rd = fs::read_dir(&luci_dir).ok()?;
     let mut names: Vec<String> = rd
@@ -418,11 +721,16 @@ pub(crate) fn detect_luci_module_name(mod_dir: &Path) -> Option<String> {
 }
 
 /// Atomically copy verified `luci/<name>.js` assets from `mod_dir/luci/` into `luci_root` (`0644`).
+/// Strictly gated by `is_official_verified_module_dir(mod_dir)` — returns `Ok(Vec::new())`
+/// without touching `luci_root` for unsigned or third-party signed modules.
 /// Rejects symlinks, subdirectories, invalid filenames, and files > 256 KiB.
 pub(crate) fn sync_luci_assets_to(
     mod_dir: &Path,
     luci_root: &Path,
 ) -> Result<Vec<String>, ModuleError> {
+    if !is_official_verified_module_dir(mod_dir) {
+        return Ok(Vec::new());
+    }
     let luci_dir = mod_dir.join("luci");
     if !luci_dir.is_dir() {
         return Ok(Vec::new());
@@ -560,4 +868,198 @@ pub(crate) fn has_prev_version(state_dir: &Path, id: &str) -> bool {
 /// Current host arch mapped to catalog artifact keys (`x86_64` / `aarch64`).
 pub(crate) const fn host_arch() -> &'static str {
     std::env::consts::ARCH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zora_module::{ModuleKind, ModuleLimits, ModuleScope};
+
+    // Valid RFC 8032 Ed25519 public key (distinct from OFFICIAL_MODULES_PUBKEY_HEX).
+    const ALT_PUBKEY_HEX: &str =
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+    fn unique_tmp(tag: &str) -> PathBuf {
+        let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zora-mod-dl-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_legacy_catalog_url_migration_and_save_validation() {
+        let dir = unique_tmp("legacy");
+
+        // Legacy `{ "url": "https://..." }` migrates to `[official, custom]`.
+        fs::write(
+            dir.join("module_catalog.json"),
+            r#"{"url":"https://legacy.example/index.json"}"#,
+        )
+        .unwrap();
+        let migrated = read_catalog_sources(&dir);
+        assert_eq!(migrated.len(), 2);
+        assert_eq!(migrated[0], official_catalog_source());
+        assert_eq!(migrated[1].id, "custom");
+        assert_eq!(migrated[1].name, "Custom");
+        assert_eq!(migrated[1].url, "https://legacy.example/index.json");
+        assert!(migrated[1].enabled);
+        assert!(!migrated[1].official);
+        assert_eq!(read_catalog_url(&dir), "https://legacy.example/index.json");
+
+        // Invalid non-HTTPS legacy URL falls back to official only.
+        fs::write(
+            dir.join("module_catalog.json"),
+            r#"{"url":"http://insecure.example/index.json"}"#,
+        )
+        .unwrap();
+        let fallback = read_catalog_sources(&dir);
+        assert_eq!(fallback, vec![official_catalog_source()]);
+        assert_eq!(read_catalog_url(&dir), OFFICIAL_MODULES_CATALOG_URL);
+
+        // save_catalog_sources rejects non-HTTPS, invalid pubkey_hex, and > MAX_CATALOG_SOURCES.
+        let bad_http = vec![CatalogSource {
+            id: "bad".into(),
+            name: "Bad".into(),
+            url: "http://bad.example/index.json".into(),
+            enabled: true,
+            official: false,
+            pubkey_hex: None,
+        }];
+        assert!(save_catalog_sources(&dir, &bad_http).is_err());
+
+        let bad_key = vec![CatalogSource {
+            id: "badkey".into(),
+            name: "BadKey".into(),
+            url: "https://good.example/index.json".into(),
+            enabled: true,
+            official: false,
+            pubkey_hex: Some("not-a-valid-hex-key".into()),
+        }];
+        assert!(save_catalog_sources(&dir, &bad_key).is_err());
+
+        let mut too_many = vec![official_catalog_source()];
+        for i in 0..MAX_CATALOG_SOURCES {
+            too_many.push(CatalogSource {
+                id: format!("src_{i}"),
+                name: format!("Mirror {i}"),
+                url: format!("https://m{i}.example/index.json"),
+                enabled: true,
+                official: false,
+                pubkey_hex: None,
+            });
+        }
+        assert!(save_catalog_sources(&dir, &too_many).is_err());
+
+        // Preserves official.enabled=false while pinning official URL/flag and forcing custom official=false.
+        let mut off_disabled = official_catalog_source();
+        off_disabled.enabled = false;
+        off_disabled.url = "https://hijack.example/index.json".into();
+        let saved = save_catalog_sources(
+            &dir,
+            &[
+                off_disabled,
+                CatalogSource {
+                    id: "community".into(),
+                    name: "Community".into(),
+                    url: "https://community.example/index.json".into(),
+                    enabled: true,
+                    official: true,
+                    pubkey_hex: Some(ALT_PUBKEY_HEX.to_ascii_uppercase()),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].id, "official");
+        assert!(saved[0].official);
+        assert!(!saved[0].enabled);
+        assert_eq!(saved[0].url, OFFICIAL_MODULES_CATALOG_URL);
+        assert_eq!(saved[1].id, "community");
+        assert!(!saved[1].official);
+        assert_eq!(saved[1].pubkey_hex.as_deref(), Some(ALT_PUBKEY_HEX));
+
+        let reloaded = read_catalog_sources(&dir);
+        assert_eq!(reloaded, saved);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_verifiers_for_source_scopes_official_vs_custom() {
+        let dir = unique_tmp("verifiers");
+        fs::write(dir.join("module-pubkey.hex"), ALT_PUBKEY_HEX).unwrap();
+
+        let off_verifiers = verifiers_for_source(&dir, &official_catalog_source());
+        assert_eq!(off_verifiers.len(), 1, "official source must trust only official pubkey");
+
+        let custom_src = CatalogSource {
+            id: "community".into(),
+            name: "Community".into(),
+            url: "https://community.example/index.json".into(),
+            enabled: true,
+            official: false,
+            pubkey_hex: Some(ALT_PUBKEY_HEX.into()),
+        };
+        let custom_verifiers = verifiers_for_source(&dir, &custom_src);
+        assert_eq!(custom_verifiers.len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_official_only_luci_js_hot_delivery_guard() {
+        let dir = unique_tmp("luci-guard");
+        let mod_dir = dir.join("modules/zora.community.demo");
+        let luci_root = dir.join("www-modules");
+        fs::create_dir_all(mod_dir.join("luci")).unwrap();
+        fs::write(mod_dir.join("luci/demo_ui.js"), b"'use strict';\n").unwrap();
+
+        // 1. Missing manifest.json -> rejected.
+        assert!(!is_official_verified_module_dir(&mod_dir));
+        assert_eq!(detect_luci_module_name(&mod_dir), None);
+        assert!(sync_luci_assets_to(&mod_dir, &luci_root).unwrap().is_empty());
+        assert!(!luci_root.exists());
+
+        // 2. Valid unsigned manifest.json -> rejected.
+        let mut mf = ModuleManifest {
+            id: "zora.community.demo".into(),
+            version: "1.0.0".into(),
+            kind: ModuleKind::L2,
+            scope: ModuleScope::Local,
+            min_zorad_version: None,
+            display_name: Some("Demo".into()),
+            description: Some("Unsigned demo".into()),
+            read_actions: vec!["status".into()],
+            write_actions: vec![],
+            allowed_paths: vec!["data".into()],
+            ui_entry: None,
+            sha256: "a".repeat(64),
+            signature: None,
+            limits: ModuleLimits::default(),
+        };
+        fs::write(mod_dir.join("manifest.json"), serde_json::to_vec(&mf).unwrap()).unwrap();
+        assert!(!is_official_verified_module_dir(&mod_dir));
+        assert_eq!(detect_luci_module_name(&mod_dir), None);
+        assert!(sync_luci_assets_to(&mod_dir, &luci_root).unwrap().is_empty());
+        assert!(!luci_root.exists());
+
+        // 3. Non-official signature (even if custom pubkey exists in state_dir) -> rejected.
+        fs::write(dir.join("module-pubkey.hex"), ALT_PUBKEY_HEX).unwrap();
+        mf.signature = Some(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+             5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+                .into(),
+        );
+        fs::write(mod_dir.join("manifest.json"), serde_json::to_vec(&mf).unwrap()).unwrap();
+        assert!(!is_official_verified_module_dir(&mod_dir));
+        assert_eq!(detect_luci_module_name(&mod_dir), None);
+        assert!(sync_luci_assets_to(&mod_dir, &luci_root).unwrap().is_empty());
+        assert!(!luci_root.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

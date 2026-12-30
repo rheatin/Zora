@@ -725,6 +725,10 @@ impl RpcDispatcher for ZoraDispatcher {
             .resolve_ui_root(id)
             .map_err(|e| RpcDispatchError::new(e.status, e.message))
     }
+
+    fn state_dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.cfg.state_dir.clone())
+    }
 }
 
 fn parse_http_dispatch_error(raw: &str) -> RpcDispatchError {
