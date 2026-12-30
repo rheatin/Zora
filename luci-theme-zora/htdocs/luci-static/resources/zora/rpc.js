@@ -101,7 +101,7 @@ function _wsBuildConfig() {
 		var scheme = (pageProto === 'https:') ? 'wss://' : 'ws://';
 		url = scheme + host + '/api/v1/ws';
 	}
-	if (ticket) url += (url.indexOf('?') >= 0 ? '&' : '?') + 'ticket=' + encodeURIComponent(ticket);
+	if (ticket && !/[?&]ticket=/i.test(url)) url += (url.indexOf('?') >= 0 ? '&' : '?') + 'ticket=' + encodeURIComponent(ticket);
 	var hasTicketQuery = /[?&]ticket=/i.test(url);
 	var ticketEndpoint = (typeof window.__ZORA_WS_TICKET_ENDPOINT === 'string' && window.__ZORA_WS_TICKET_ENDPOINT.trim())
 		? window.__ZORA_WS_TICKET_ENDPOINT.trim() : '/api/v1/ws-ticket';
@@ -239,8 +239,12 @@ function _wsHandleTelemetry(ev) {
 		_wsDispatchTelemetry(msg);
 	}
 }
+function _wsIsStaticTicketConfig(cfg) {
+	return !!(cfg && cfg.hasTicketQuery && !cfg.useTicketFetch);
+}
 function _wsScheduleReconnect() {
 	if (_wsPermanentlyFailed || !_wsEverAuthenticated || _wsReconnectTimer !== null) return;
+	if (_wsIsStaticTicketConfig(_wsConfig)) { _wsLatchPermanent(); return; }
 	var delay = _wsReconnectDelay;
 	_wsReconnectDelay = Math.min(_wsReconnectDelay * 2, 30000);
 	_wsReconnectTimer = _wsSetTimeout(function() {
@@ -257,15 +261,17 @@ function _wsHandleSocketClosed(ws, ev, isReconnect, wasAuthenticated, authFailur
 	_wsOpened = false;
 	_wsAuthenticated = false;
 	if (_wsAuthTimer !== null) { _wsClearTimeout(_wsAuthTimer); _wsAuthTimer = null; }
+	var staticTicket = _wsIsStaticTicketConfig(_wsConfig);
 	if (!wasAuthenticated) {
 		// Never retry auth failures (4001 / auth timeout / initial bad upgrade):
 		// latch permanent /ubus fallback to avoid AuthRateLimiter 429 DoS.
-		if (authFailure || code === 4001 || !isReconnect) { _wsLatchPermanent(); return; }
+		// Static single-use ?ticket= is burned after first use and must never reconnect.
+		if (authFailure || code === 4001 || !isReconnect || staticTicket) { _wsLatchPermanent(); return; }
 		_wsSetStatus('ubus');
 		_wsScheduleReconnect();
 		return;
 	}
-	if (code === 4001) { _wsLatchPermanent(); return; }
+	if (code === 4001 || staticTicket) { _wsLatchPermanent(); return; }
 	_wsSetStatus('ubus');
 	_wsScheduleReconnect();
 }
@@ -360,6 +366,7 @@ function _wsConnect(isReconnect) {
 	var cfg = _wsConfig || _wsBuildConfig();
 	if (!cfg) { _wsLatchPermanent(); return; }
 	_wsConfig = cfg;
+	if (isReconnect && _wsIsStaticTicketConfig(cfg)) { _wsLatchPermanent(); return; }
 	if (cfg.useTicketFetch) {
 		var ticketSettled = false;
 		_wsAuthTimer = _wsSetTimeout(function() {

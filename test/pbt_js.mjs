@@ -4151,7 +4151,7 @@ await checkAsync('P6.36c real auth_ok telemetry full/delta/resync/subscribe whil
 	assert.equal(zrpcWs.getTransportStatus(), 'ws');
 
 	// Full telemetry frame populates the snapshot.
-	const full1 = { type: 'telemetry', ts: 1, status: { ok: true }, trafficlive: { rx: 10, tx: 2 }, ebpf: { active: false } };
+	const full1 = { type: 'telemetry', ts: 1, status: { ok: true }, trafficlive: { rx: 10, tx: 2 }, ebpf: { active: false }, obsolete: { drop: true } };
 	sock.onmessage({ data: JSON.stringify({ type: 'telemetry', mode: 'full', seq: 1, data: full1 }) });
 	assert.equal(JSON.stringify(zrpcWs.getTelemetrySnapshot()), JSON.stringify(full1));
 
@@ -4162,7 +4162,7 @@ await checkAsync('P6.36c real auth_ok telemetry full/delta/resync/subscribe whil
 			mode: 'delta',
 			seq: 2,
 			base_seq: 1,
-			patch: { trafficlive: { rx: 25, tx: 5 }, extra: { a: 1 } }
+			patch: { trafficlive: { rx: 25, tx: 5 }, extra: { a: 1 }, obsolete: null }
 		})
 	});
 	const snap2 = zrpcWs.getTelemetrySnapshot();
@@ -4170,6 +4170,7 @@ await checkAsync('P6.36c real auth_ok telemetry full/delta/resync/subscribe whil
 	assert.equal(snap2.trafficlive.tx, 5);
 	assert.equal(snap2.status.ok, true);
 	assert.equal(snap2.extra.a, 1);
+	assert.equal(Object.prototype.hasOwnProperty.call(snap2, 'obsolete'), false, 'null merge-patch key must be deleted');
 
 	// Gap delta requests resync and clears stale snapshot until full frame arrives.
 	sock.onmessage({
@@ -4273,6 +4274,32 @@ await checkAsync('P6.36d working WS drop reconnects with capped exponential back
 	t2.timers.advance(60000);
 	assert.equal(ws2.instances.length, 1, '4001 after drop must not reconnect');
 	assert.equal(ws2.instances[0].onclose, null);
+
+	// Static single-use ?ticket= connects once and latches on drop (burned ticket must not reconnect).
+	const staticTicket = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const wsST = makeRecordingWebSocket();
+	staticTicket.sb.ctx.WebSocket = wsST.WebSocketImpl;
+	staticTicket.sb.ctx.__ZORA_WS_TICKET = 'single-use-ticket';
+	const zrpcST = staticTicket.sb.load('zora.rpc');
+	assert.equal(wsST.instances.length, 1);
+	assert.equal(wsST.instances[0].url, 'ws://router.lan/api/v1/ws?ticket=single-use-ticket');
+	wsST.instances[0].onopen();
+	wsST.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcST.getTransportStatus(), 'ws');
+	wsST.instances[0].onclose({ code: 1006 });
+	assert.equal(zrpcST.getTransportStatus(), 'ubus');
+	assert.equal(staticTicket.timers.pendingCount(), 0, 'static single-use ticket must latch with zero reconnect timer');
+	staticTicket.timers.advance(120000);
+	assert.equal(wsST.instances.length, 1, 'burned static ticket must never reconnect');
+	// Explicit URL with existing ?ticket= plus __ZORA_WS_TICKET must not duplicate ticket=.
+	const noDup = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsND = makeRecordingWebSocket();
+	noDup.sb.ctx.WebSocket = wsND.WebSocketImpl;
+	noDup.sb.ctx.__ZORA_WS_URL = 'ws://router.lan/api/v1/ws?ticket=already';
+	noDup.sb.ctx.__ZORA_WS_TICKET = 'ignored-dup';
+	noDup.sb.load('zora.rpc');
+	assert.equal(wsND.instances.length, 1);
+	assert.equal(wsND.instances[0].url, 'ws://router.lan/api/v1/ws?ticket=already', 'must not append duplicate ticket=');
 
 	// pagehide clears pending reconnect timers and closes the socket.
 	const t3 = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });

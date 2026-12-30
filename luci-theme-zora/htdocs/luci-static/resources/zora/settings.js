@@ -179,6 +179,7 @@ var settingsProto = {
 			window.addEventListener('zora:surface-changed', syncApp);
 			window.addEventListener('zora:palette-changed', syncApp);
 			window.addEventListener('zora:settings-anchor', function(ev) {
+				if (self._destroyed) return;
 				var d = ev && ev.detail;
 				if (d && d.id) window._zoraSettingsAnchor = d;
 				if (self.hostEl && !self.hostEl.hidden) self._consumePendingAnchor();
