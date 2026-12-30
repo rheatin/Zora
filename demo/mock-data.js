@@ -86,7 +86,7 @@
 		'微信': { cls: 'social', group: 'direct', node: '', hosts: [['res.wx.example.cn', ['203.0.113.88'], 0.48], ['szextshort.wx.example.cn', ['203.0.113.89'], 0.28], ['mmbiz.wx.example.cn', ['203.0.113.90'], 0.14], ['file.wx.example.cn', ['203.0.113.91'], 0.10]], sigs: ['weixin.qq.com', 'qpic.cn'], learned: ['203.0.113.88', '203.0.113.89'] },
 		'Bilibili': { cls: 'streaming', group: 'direct', node: '', hosts: [['upos-sz.example-bili.cn', ['203.0.113.10'], 0.60], ['api.bili.example.cn', ['203.0.113.11'], 0.24], ['i0.hdslb.example.cn', ['203.0.113.12'], 0.16]], sigs: ['bilibili.com', 'hdslb.com'], learned: ['203.0.113.10'] },
 		'ChatGPT': { cls: 'ai', group: 'AI', node: 'Los Angeles 01', hosts: [['chatgpt.example.com', ['198.51.100.60'], 0.56], ['api.openai.example.com', ['198.51.100.61'], 0.28], ['cdn.oaistatic.example.com', ['198.51.100.62'], 0.16]], sigs: ['openai.com', 'chatgpt.com'], learned: ['198.51.100.60'] },
-		'Google': { cls: 'search', group: 'Dev', node: 'Tokyo 01', hosts: [['www.google.example.com', ['198.51.100.41'], 0.46], ['clients2.exampleusercontent.com', ['198.51.100.42'], 0.30], ['fonts.exampleapis.com', ['198.51.100.43'], 0.14], ['safebrowsing.exampleapis.com', ['198.51.100.44'], 0.10]], sigs: ['google.com', 'gstatic.com'], learned: ['198.51.100.41'] },
+		'Google': { cls: 'search', group: 'Google', node: 'Tokyo 01', hosts: [['www.google.example.com', ['198.51.100.41'], 0.46], ['clients2.exampleusercontent.com', ['198.51.100.42'], 0.30], ['fonts.exampleapis.com', ['198.51.100.43'], 0.14], ['safebrowsing.exampleapis.com', ['198.51.100.44'], 0.10]], sigs: ['google.com', 'gstatic.com'], learned: ['198.51.100.41'] },
 		'Docker': { cls: 'dev', group: 'Dev', node: 'Tokyo 02', hosts: [['registry.example-docker.io', ['198.51.100.110'], 0.72], ['auth.example-docker.io', ['198.51.100.111'], 0.28]], sigs: ['docker.io', 'docker.com'], learned: ['198.51.100.110'] },
 		'Zoom': { cls: 'video', group: 'direct', node: '', hosts: [['meet.zoom.example.cn', ['203.0.113.71'], 0.68], ['us05web.example-zoom.us', ['198.51.100.77'], 0.32]], sigs: ['zoom.us', 'zoom.cn'], learned: ['203.0.113.71'] },
 		'Spotify': { cls: 'music', group: 'Social', node: 'Hong Kong 01', hosts: [['audio-ak.example-sp.com', ['198.51.100.120'], 0.74], ['spclient.example-sp.com', ['198.51.100.121'], 0.26]], sigs: ['spotify.com', 'scdn.co'], learned: ['198.51.100.120'] }
@@ -1088,14 +1088,38 @@
 			case 'trafficseries': return buildTrafficSeries(p);
 			case 'snapshotslice': return buildSnapshotSlice(p);
 			case 'proxymap': return buildProxyMap();
-			case 'proxyledger':
+			case 'proxyledger': {
 				var lr = String(p.range || 'total');
-				var lm = lr === 'today' ? 0.35 : (lr === 'yesterday' ? 0.31 : (lr === 'this_week' || lr === '7d' ? 1.8 : (lr === 'month' || lr === 'this_month' ? 5.2 : (lr === 'total' || lr === 'all' ? 12.4 : 0.9))));
-				var lNodes = PROXY_NODES.map(function (n) { var b = Math.round(n.bytes_total * lm); return Object.assign({}, n, { bytes: b, effective_bytes: b, mult: 1 }); });
+				var lm = lr === 'today' ? 0.35 : (lr === 'yesterday' ? 0.31 : (lr === 'this_week' || lr === '7d' ? 1.8 : (lr === 'month' || lr === 'this_month' ? 5.2 : (lr === '30d' ? 5.2 : (lr === 'total' || lr === 'all' ? 12.4 : 0.45)))));
+				if (/^\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2}$/.test(lr)) {
+					var sp = lr.split('..'), dA = new Date(sp[0]).getTime(), dB = new Date(sp[1]).getTime();
+					var spanDays = Math.max(1, Math.min(60, Math.round(Math.abs(dB - dA) / 86400000) + 1));
+					lm = spanDays * 0.36;
+				}
+				var buildTopHostsFor = function (pred, totalB) {
+					var list = [];
+					Object.keys(APP_HOSTS).forEach(function (ak) {
+						var ah = APP_HOSTS[ak];
+						if (!ah || ah.group === 'direct' || !pred(ah)) return;
+						(ah.hosts || []).forEach(function (h) { list.push({ host: h[0], w: Number(h[2]) || 0.1 }); });
+					});
+					var wSum = list.reduce(function (s, x) { return s + x.w; }, 0) || 1;
+					return list.slice(0, 3).map(function (x) { return { host: x.host, bytes: Math.max(1024, Math.round(totalB * (x.w / wSum) * 0.85)) }; });
+				};
+				var lNodes = PROXY_NODES.map(function (n) {
+					var b = Math.round(n.bytes_total * lm);
+					var th = buildTopHostsFor(function (ah) { return ah.node === n.name || (n.groups || []).indexOf(ah.group) >= 0; }, b);
+					return Object.assign({}, n, { bytes: b, effective_bytes: b, mult: 1, top_hosts: th });
+				});
 				var grpMap = {};
 				lNodes.forEach(function (n) { (n.groups || []).forEach(function (g) { grpMap[g] = (grpMap[g] || 0) + Math.round(n.bytes / Math.max(1, n.groups.length)); }); });
-				var lGroups = Object.keys(grpMap).map(function (g) { return { name: g, bytes: grpMap[g], effective_bytes: grpMap[g], mult: 1 }; }).sort(function (a, b) { return b.bytes - a.bytes; });
+				var lGroups = Object.keys(grpMap).map(function (g) {
+					var b = grpMap[g];
+					var th = buildTopHostsFor(function (ah) { return ah.group === g || g === 'Final' || g === 'Auto' || g === 'Backup'; }, b);
+					return { name: g, bytes: b, effective_bytes: b, mult: 1, top_hosts: th };
+				}).sort(function (a, b) { return b.bytes - a.bytes; });
 				return { success: true, running: true, available: true, range: lr, total_bytes: lNodes.reduce(function (s, n) { return s + n.bytes; }, 0), groups: lGroups, nodes: lNodes };
+			}
 			case 'devicetimeline': return buildDeviceTimeline();
 			case 'devicetraffic': return buildDeviceTraffic(p);
 			case 'trend': return buildTrafficLive({ range: p.range || 'today' });
