@@ -295,7 +295,6 @@ impl LogsBridge {
         .unwrap_or((0, 0, 0))
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn prune_and_vacuum_async(&self, now_ts: i64) -> Option<PruneStats> {
         if self.read_only {
             return None;

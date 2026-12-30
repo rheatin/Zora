@@ -1395,11 +1395,11 @@ impl ZoraDispatcher {
             .get(target_path)
             .is_some_and(|prev| prev == script);
         // Only skip re-applying when on-disk + cached script match AND the kernel
-        // table still exists (so an external flush or firewall reload self-heals).
+        // table still exists with active rules (so an external flush or firewall reload self-heals).
         if disk_matches
             && cache_matches
             && netlink::query_nft_table_summary(table_name, &[])
-                .map(|s| s.table_exists)
+                .map(|s| s.table_exists && s.chains.values().any(|&c| c > 0))
                 .unwrap_or(false)
         {
             return Ok(true);

@@ -877,7 +877,7 @@ impl ZoraDispatcher {
         (leases, statics, arp)
     }
 
-    fn audit_block(&self, kind: &str, mac: &str, ip: Option<&str>, note: &str) {
+    pub(crate) fn audit_block(&self, kind: &str, mac: &str, ip: Option<&str>, note: &str) {
         append_block_audit(
             &self.state_path("block-audit.log"),
             kind,
@@ -977,8 +977,9 @@ impl ZoraDispatcher {
         };
 
         // Collect & validate MAC entries in deterministic sorted order — defense-in-depth skips
-        // any MAC that resolves to a trusted proxy IP.
-        let mut mac_entries: BTreeMap<String, BlockPolicy> = BTreeMap::new();
+        // any MAC that resolves to a trusted proxy IP. Carry each entry's resolved IP so
+        // IdentityMode::Ip (shared AP MAC / Docker LAA) emits ONLY that single `ip saddr`.
+        let mut mac_entries: BTreeMap<String, (BlockPolicy, Option<String>)> = BTreeMap::new();
         for (raw_mac, meta) in &blocked {
             let Some(mac) = normalize_mac(raw_mac) else {
                 continue;
@@ -998,7 +999,12 @@ impl ZoraDispatcher {
                 "full_isolate"
             };
             let pol = normalize_policy(meta.get("policy"), def_scope);
-            mac_entries.insert(mac, pol);
+            let entry_ip = meta
+                .get("ip")
+                .and_then(Value::as_str)
+                .and_then(non_empty_str)
+                .map(str::to_string);
+            mac_entries.insert(mac, (pol, entry_ip));
         }
 
         // Collect & validate active port rules — defense-in-depth skips any trusted proxy MAC.
@@ -1096,26 +1102,27 @@ impl ZoraDispatcher {
 
         // Resolve per-device nftables match expressions via zora-device-id::emit_nft_match
         // so IdentityMode::Ip (Docker 02:42:*, shared AP MAC, IP-pinned) ALWAYS emits
-        // per-family `ip saddr` / `ip6 saddr` and NEVER `ether saddr`.
-        let resolve_matches = |mac: &str| -> Vec<String> {
+        // per-family `ip saddr` / `ip6 saddr` (scoped to `specific_ip` when present) and
+        // NEVER falls back to `ether saddr`.
+        let resolve_matches = |mac: &str, specific_ip: Option<&str>| -> Vec<String> {
             let resolver = self
                 .device_resolver
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            crate::device_id_bridge::resolve_nft_matches_for_mac(&resolver, mac)
-                .unwrap_or_else(|_| vec![format!("ether saddr {mac}")])
+            crate::device_id_bridge::resolve_nft_matches_for_device(&resolver, mac, specific_ip)
+                .unwrap_or_default()
         };
 
         // Chain: user_pre_input
         lines.push("chain user_pre_input {".to_string());
         lines.push("\ttype filter hook input priority -1; policy accept;".to_string());
-        for (mac, pol) in &mac_entries {
+        for (mac, (pol, entry_ip)) in &mac_entries {
             let verdict = if pol.action == "reject" {
                 "reject with icmpx type admin-prohibited"
             } else {
                 "drop"
             };
-            for mexpr in resolve_matches(mac) {
+            for mexpr in resolve_matches(mac, entry_ip.as_deref()) {
                 match pol.scope {
                     "wan_only" => {
                         if !pol.allow_dns {
@@ -1174,7 +1181,7 @@ impl ZoraDispatcher {
             lines.push("chain user_port_forward {".to_string());
             lines.push("\ttype filter hook forward priority -1; policy accept;".to_string());
             for (id, mac, proto, port) in &active_ports {
-                for mexpr in resolve_matches(mac) {
+                for mexpr in resolve_matches(mac, None) {
                     match *proto {
                         "tcp" => lines.push(format!(
                             "\t{mexpr} tcp dport {port} counter drop comment \"zora-port:{id}\""
@@ -1195,13 +1202,13 @@ impl ZoraDispatcher {
         lines.push(String::new());
         lines.push("chain user_pre_forward {".to_string());
         lines.push("\ttype filter hook forward priority -1; policy accept;".to_string());
-        for (mac, pol) in &mac_entries {
+        for (mac, (pol, entry_ip)) in &mac_entries {
             let verdict = if pol.action == "reject" {
                 "reject with icmpx type admin-prohibited"
             } else {
                 "drop"
             };
-            for mexpr in resolve_matches(mac) {
+            for mexpr in resolve_matches(mac, entry_ip.as_deref()) {
                 if pol.scope != "full_isolate" && pol.allow_lan_fwd {
                     lines.push(format!(
                         "\t{mexpr} oifname != {oif_expr} counter {verdict} comment \"zora:{mac}\""
@@ -1498,6 +1505,16 @@ impl ZoraDispatcher {
             &format!("blocked MAC {mac} ({audit_note})"),
         );
 
+        if let Some(ref ip) = resolved_ip {
+            if let Ok(mut resolver) = self.device_resolver.lock() {
+                let _ = crate::device_id_bridge::observe_device_ip(
+                    &mut resolver,
+                    &mac,
+                    ip,
+                    std::time::Instant::now(),
+                );
+            }
+        }
         if let Err(e) = self.reconcile_zora_block().await {
             return err_msg(&format!("cannot write rules: {e}"));
         }
@@ -1539,6 +1556,10 @@ impl ZoraDispatcher {
         if let Err(e) = write_json_atomic(&blocked_path, &Value::Object(state), 0o600) {
             return err_msg(&format!("cannot write state: {e}"));
         }
+        self.temp_ban_mono_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&format!("mac:{mac}"));
         self.invalidate_path(&blocked_path);
 
         self.audit_block("unblock", &mac, old_ip.as_deref(), "manual");
@@ -1574,6 +1595,10 @@ impl ZoraDispatcher {
         if let Err(e) = write_json_atomic(&blocked_path, &Value::Object(Map::new()), 0o600) {
             return err_msg(&format!("cannot write state: {e}"));
         }
+        self.temp_ban_mono_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| !k.starts_with("mac:"));
         self.invalidate_path(&blocked_path);
 
         self.audit_block("unblock_all", "-", None, "confirmed");
@@ -1711,6 +1736,12 @@ impl ZoraDispatcher {
                 return err_msg(&format!("cannot reconcile rules: {e}"));
             }
         }
+
+        // Prune any elapsed monotonic ban deadlines so `temp_ban_mono_until` never grows unbounded.
+        self.temp_ban_mono_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, &mut until| until > mono_now);
 
         let mut expired = removed_macs;
         expired.extend(removed_ips.iter().cloned());
@@ -2472,6 +2503,10 @@ impl ZoraDispatcher {
         if let Err(e) = write_json_atomic(&ip_path, &Value::Object(ips), 0o600) {
             return err_msg(&format!("cannot write state: {e}"));
         }
+        self.temp_ban_mono_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&format!("ip:{norm}"));
         self.invalidate_path(&ip_path);
 
         // Clear matching auto-ban scan history for this IP (1:1 v3 parity).
@@ -2531,6 +2566,10 @@ impl ZoraDispatcher {
         if let Err(e) = write_json_atomic(&ip_path, &Value::Object(Map::new()), 0o600) {
             return err_msg(&format!("cannot write state: {e}"));
         }
+        self.temp_ban_mono_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| !k.starts_with("ip:"));
         self.invalidate_path(&ip_path);
 
         self.audit_block("ipflush", "-", None, "confirmed");
@@ -3193,6 +3232,15 @@ impl ZoraDispatcher {
             Ok(v) => v,
             Err(e) => return err_msg(&format!("sync failed: {e}")),
         };
+        let has_limits = read_json_object_fresh(&self.state_path("limits.json"))
+            .get("rules")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty());
+        let limit_reconciled = if has_limits {
+            self.reconcile_zora_limit().await.ok()
+        } else {
+            None
+        };
 
         append_evlog(
             &self.cfg.tmp_dir,
@@ -3204,6 +3252,9 @@ impl ZoraDispatcher {
         let mut resp = Map::new();
         resp.insert("blocked_count".to_string(), json!(blocked_count));
         resp.insert("reconciled".to_string(), reconciled);
+        if let Some(lr) = limit_reconciled {
+            resp.insert("limit_reconciled".to_string(), lr);
+        }
         ok_obj(resp)
     }
 }
@@ -4416,5 +4467,82 @@ mod tests {
         assert!(stored.contains_key("198.51.100.4"));
         assert!(stored.contains_key("203.0.113.128/25"));
         assert!(stored.contains_key("2001:db8::1"));
+    }
+
+    #[tokio::test]
+    async fn test_shared_ap_mac_five_clients_block_one_emits_only_single_ip_saddr() {
+        let td = TestDir::new("shared-ap-block-one");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        // 5 IPv4 clients behind 1 shared AP/repeater MAC in /proc/net/arp + dhcp.leases.
+        let ap_mac = "00:11:22:33:44:55";
+        fs::write(
+            tmp.join("arp"),
+            format!(
+                "IP address HW type Flags HW address Mask Device\n\
+                 192.168.1.101 0x1 0x2 {ap_mac} * br-lan\n\
+                 192.168.1.102 0x1 0x2 {ap_mac} * br-lan\n\
+                 192.168.1.103 0x1 0x2 {ap_mac} * br-lan\n\
+                 192.168.1.104 0x1 0x2 {ap_mac} * br-lan\n\
+                 192.168.1.105 0x1 0x2 {ap_mac} * br-lan\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("dhcp.leases"),
+            format!(
+                "1893456000 {ap_mac} 192.168.1.101 client1 *\n\
+                 1893456000 {ap_mac} 192.168.1.102 client2 *\n\
+                 1893456000 {ap_mac} 192.168.1.103 client3 *\n\
+                 1893456000 {ap_mac} 192.168.1.104 client4 *\n\
+                 1893456000 {ap_mac} 192.168.1.105 client5 *\n"
+            ),
+        )
+        .unwrap();
+
+        // Raw ARP/DHCP observations must be fed into DeviceResolver BEFORE collapsing by MAC.
+        let _ = disp.collect_devices_readonly();
+        {
+            let mut resolver = disp.device_resolver.lock().unwrap();
+            resolver.refresh_modes(std::time::Instant::now() + std::time::Duration::from_secs(31));
+            let parsed_ap = zora_device_id::parse_mac(ap_mac).unwrap();
+            let recs = resolver.records_for_mac(&parsed_ap);
+            assert_eq!(recs.len(), 5, "all 5 clients behind AP MAC must split into IP records");
+            assert!(
+                recs.iter()
+                    .all(|r| r.identity_mode == zora_device_id::IdentityMode::Ip),
+                "all 5 clients behind AP MAC must auto-promote to IdentityMode::Ip"
+            );
+        }
+
+        // Block ONLY 1 of the 5 clients -> nft ruleset must emit ONLY `ip saddr 192.168.1.103`,
+        // NEVER `ether saddr`, and NEVER the other 4 sibling IPs.
+        let blk = disp
+            .rpc_block(&json!({ "mac": ap_mac, "ip": "192.168.1.103" }))
+            .await;
+        assert_eq!(blk["success"], true, "rpc_block failed: {blk}");
+
+        let nft_txt = fs::read_to_string(tmp.join("90-zora-block.nft")).unwrap();
+        assert!(
+            nft_txt.contains("ip saddr 192.168.1.103"),
+            "missing targeted ip saddr match:\n{nft_txt}"
+        );
+        assert!(
+            !nft_txt.contains("ether saddr"),
+            "must NEVER emit ether saddr for shared AP MAC:\n{nft_txt}"
+        );
+        for sibling in [
+            "192.168.1.101",
+            "192.168.1.102",
+            "192.168.1.104",
+            "192.168.1.105",
+        ] {
+            assert!(
+                !nft_txt.contains(sibling),
+                "must NEVER block sibling client {sibling} behind AP MAC:\n{nft_txt}"
+            );
+        }
     }
 }

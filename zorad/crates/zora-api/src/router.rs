@@ -167,7 +167,10 @@ pub fn build_router(state: Arc<ApiState>, web_dir: Option<PathBuf>) -> Router {
         .route("/ws-ticket", post(ws_ticket_handler))
         .route("/ws", get(ws_handler))
         .route("/modules", get(modules_list_handler))
-        .route("/modules/{id}/status", get(module_status_handler))
+        .route(
+            "/modules/{id}/status",
+            get(module_status_handler).post(module_status_action_handler),
+        )
         .route("/modules/{id}/ui/{*path}", get(module_ui_handler))
         .route("/modules/{id}/{action}", post(module_action_handler))
         .fallback(api_not_found)
@@ -482,6 +485,23 @@ fn module_ui_content_type(path: &Path) -> &'static str {
         Some("json") => "application/json",
         _ => "application/octet-stream",
     }
+}
+
+async fn module_status_action_handler(
+    state: State<Arc<ApiState>>,
+    peer_ip: PeerIp,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    module_action_handler(
+        state,
+        peer_ip,
+        headers,
+        AxumPath((id, "status".to_string())),
+        body,
+    )
+    .await
 }
 
 async fn module_action_handler(

@@ -753,11 +753,13 @@ impl ZoraDispatcher {
         // LAN devs and keeping both live NUD states and STALE with online=false); on custom/fallback
         // path read /proc/net/arp directly.
         let mut ipv6_by_mac_raw: HashMap<String, Vec<String>> = HashMap::new();
+        let mut raw_v4_neigh: Vec<(String, String)> = Vec::new();
         let mut arp_by_mac: HashMap<String, (String, bool)> = HashMap::new();
         let mut arp_live_by_mac: HashSet<String> = HashSet::new();
         let mut arp_stale_by_mac: HashSet<String> = HashSet::new();
 
         let mut record_v4_neigh = |mac: String, ip: String, is_live: bool, is_stale: bool| {
+            raw_v4_neigh.push((mac.clone(), ip.clone()));
             let canon = resolve_alias(&mac);
             if is_live {
                 arp_live_by_mac.insert(canon);
@@ -826,6 +828,70 @@ impl ZoraDispatcher {
             for a in read_arp_entries(&self.cfg.arp_path) {
                 record_v4_neigh(a.mac, a.ip, true, false);
             }
+        }
+
+        // Feed ALL raw (mac, ip) observations from ARP/rtnetlink, DHCP leases, UCI static
+        // hosts, IPv6 neighbors, and blocked state into DeviceResolver BEFORE collapsing
+        // by MAC so shared AP/repeater MACs with multiple IPv4 clients auto-promote to
+        // IdentityMode::Ip.
+        if let Ok(mut resolver) = self.device_resolver.lock() {
+            let now_inst = std::time::Instant::now();
+            for (mac, ip) in &raw_v4_neigh {
+                if !mac.is_empty() && !ip.is_empty() {
+                    let _ = crate::device_id_bridge::observe_device_ip(
+                        &mut resolver,
+                        mac,
+                        ip,
+                        now_inst,
+                    );
+                }
+            }
+            for l in &leases {
+                if !l.mac.is_empty() && !l.ip.is_empty() {
+                    let _ = crate::device_id_bridge::observe_device_ip(
+                        &mut resolver,
+                        &l.mac,
+                        &l.ip,
+                        now_inst,
+                    );
+                }
+            }
+            for s in &statics {
+                if !s.mac.is_empty() && !s.ip.is_empty() {
+                    let _ = crate::device_id_bridge::observe_device_ip(
+                        &mut resolver,
+                        &s.mac,
+                        &s.ip,
+                        now_inst,
+                    );
+                }
+            }
+            for (mac, v6s) in &ipv6_by_mac_raw {
+                for v6 in v6s {
+                    if !mac.is_empty() && !v6.is_empty() {
+                        let _ = crate::device_id_bridge::observe_device_ip(
+                            &mut resolver,
+                            mac,
+                            v6,
+                            now_inst,
+                        );
+                    }
+                }
+            }
+            if let Some(m) = blocked.as_object() {
+                for (mac, st) in m {
+                    let ip = st.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+                    if !mac.is_empty() && !ip.is_empty() {
+                        let _ = crate::device_id_bridge::observe_device_ip(
+                            &mut resolver,
+                            mac,
+                            ip,
+                            now_inst,
+                        );
+                    }
+                }
+            }
+            resolver.refresh_modes(now_inst);
         }
 
         let is_arp_live = |raw_mac: &str| -> bool {
@@ -1010,24 +1076,9 @@ impl ZoraDispatcher {
             }
         }
 
-        let rows: Vec<DeviceRow> = order
+        order
             .into_iter()
             .filter_map(|m| by_mac.remove(&m))
-            .collect();
-        if let Ok(mut resolver) = self.device_resolver.lock() {
-            let now_inst = std::time::Instant::now();
-            for row in &rows {
-                if !row.mac.is_empty() && !row.ip.is_empty() {
-                    let _ = crate::device_id_bridge::observe_device_ip(
-                        &mut resolver,
-                        &row.mac,
-                        &row.ip,
-                        now_inst,
-                    );
-                }
-            }
-            resolver.refresh_modes(now_inst);
-        }
-        rows
+            .collect()
     }
 }

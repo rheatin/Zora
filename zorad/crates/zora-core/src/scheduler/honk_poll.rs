@@ -476,10 +476,11 @@ impl ZoraDispatcher {
             let k4 = flow_4tuple_key(&src_ip, c.src_port, &dst_ip, c.dst_port);
             seen_4t.insert(k4.clone());
 
-            let old = prev_seen.get(&c.id);
-            let recorded = if cur_seen.len() < HONK_SEEN_MAX || cur_seen.contains_key(&c.id) {
+            let seen_key = format!("{engine}|{}|{k4}", c.id);
+            let old = prev_seen.get(&seen_key);
+            let recorded = if cur_seen.len() < HONK_SEEN_MAX || cur_seen.contains_key(&seen_key) {
                 cur_seen.insert(
-                    c.id.clone(),
+                    seen_key,
                     SeenFlowBytes {
                         u: c.up,
                         d: c.dn,
@@ -721,36 +722,37 @@ impl ZoraDispatcher {
         // concurrent hash-bucket mutations never trigger a lifetime byte dump on the next poll.
         retain_recent_seen_flows(&mut cur_ct, prev_ct, mono_sec, CT_RETAIN_SEC, CT_SEEN_MAX);
 
-        // 1c. WAN interface total bytes baseline
+        // 1c. WAN interface total bytes baseline (re-baseline on interface switch or sysfs miss
+        // to prevent PPPoE flap counter spikes).
         let wan_dev = detect_wan_dev();
-        let wan_rx = read_u64_file(Path::new(&format!(
+        let wan_rx_opt = read_u64_file(Path::new(&format!(
             "/sys/class/net/{wan_dev}/statistics/rx_bytes"
-        )))
-        .unwrap_or(0);
-        let wan_tx = read_u64_file(Path::new(&format!(
+        )));
+        let wan_tx_opt = read_u64_file(Path::new(&format!(
             "/sys/class/net/{wan_dev}/statistics/tx_bytes"
-        )))
-        .unwrap_or(0);
-        let (d_wrx, d_wtx) = match prev_wan {
-            Some(pw) if !cold_start => (
-                if wan_rx >= pw.rx {
-                    wan_rx - pw.rx
-                } else {
-                    wan_rx
-                },
-                if wan_tx >= pw.tx {
-                    wan_tx - pw.tx
-                } else {
-                    wan_tx
-                },
-            ),
-            _ => (0, 0),
+        )));
+        let (d_wrx, d_wtx, new_wan) = match (wan_rx_opt, wan_tx_opt) {
+            (Some(wan_rx), Some(wan_tx)) => {
+                let (rx_d, tx_d) = match prev_wan {
+                    Some(pw) if !cold_start && pw.dev == wan_dev => (
+                        if wan_rx >= pw.rx { wan_rx - pw.rx } else { 0 },
+                        if wan_tx >= pw.tx { wan_tx - pw.tx } else { 0 },
+                    ),
+                    _ => (0, 0),
+                };
+                (
+                    rx_d,
+                    tx_d,
+                    Some(TrafficBaseline {
+                        rx: wan_rx,
+                        tx: wan_tx,
+                        ts: now,
+                        dev: wan_dev,
+                    }),
+                )
+            }
+            _ => (0, 0, None),
         };
-        let new_wan = Some(TrafficBaseline {
-            rx: wan_rx,
-            tx: wan_tx,
-            ts: now,
-        });
 
         // 1d. Compute per-device bps & aggregate 4-way ring point (pure RAM)
         let mut bps_map: HashMap<String, crate::state::MaybeObj<TrafficBpsSlim>> =

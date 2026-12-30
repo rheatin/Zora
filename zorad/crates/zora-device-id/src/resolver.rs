@@ -7,15 +7,16 @@
 //! recomputed from active links, and shared-MAC reconciliation mutates records
 //! in place / remaps without deleting merge edges.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use crate::error::DeviceError;
 use crate::model::{
     is_client_ipv4, is_client_ipv6, DeviceId, DeviceRecord, IdentityMode, MacAddr,
-    SharedMacDetector, DEFAULT_MAX_DEVICES, DEFAULT_MAX_TRACKED_MACS,
-    SHARED_MAC_ACTIVE_TTL_DEFAULT, SHARED_MAC_GRACE_DEFAULT,
+    SharedMacDetector, DEFAULT_MAX_DEVICES, DEFAULT_MAX_TRACKED_MACS, IDLE_DEVICE_PRUNE_AGE,
+    MAX_IPV4S_PER_DEVICE, MAX_IPV6S_PER_DEVICE, SHARED_MAC_ACTIVE_TTL_DEFAULT,
+    SHARED_MAC_GRACE_DEFAULT,
 };
 
 #[derive(Debug, Clone)]
@@ -59,6 +60,8 @@ pub struct DeviceResolver {
     parents: HashMap<DeviceId, DeviceId>,
     merges: HashMap<String, MergeRecord>,
     detector: SharedMacDetector,
+    ipv4_mru: HashMap<DeviceId, VecDeque<Ipv4Addr>>,
+    ipv6_mru: HashMap<DeviceId, VecDeque<Ipv6Addr>>,
 }
 
 impl Default for DeviceResolver {
@@ -95,6 +98,8 @@ impl DeviceResolver {
             parents: HashMap::new(),
             merges: HashMap::new(),
             detector,
+            ipv4_mru: HashMap::new(),
+            ipv6_mru: HashMap::new(),
         }
     }
 
@@ -199,13 +204,29 @@ impl DeviceResolver {
             }
         }
 
+        // Preserve existing IdentityMode::Ip records owning this IP so re-observing
+        // the IP (e.g. from traffic telemetry or another MAC) never creates a competing
+        // Mac-mode record or clobbers an active devicemerge alias.
+        if let Some(ip_rec_id) = self
+            .base_records
+            .values()
+            .find(|r| r.identity_mode == IdentityMode::Ip && r.ipv4s.contains(&ip))
+            .map(|r| r.device_id.clone())
+        {
+            if let Some(mut rec) = self.base_records.get(&ip_rec_id).cloned() {
+                self.touch_ipv4_mru(&ip_rec_id, ip, &mut rec);
+                rec.last_seen = rec.last_seen.max(now);
+                rec.sort_dedup();
+                self.write_base_record(rec);
+                return ip_rec_id;
+            }
+        }
+
         // Normal Mac-keyed path: includes normal iOS/Android/macOS Private
         // Wi-Fi LAA MACs (Decision #8); Docker/shared take the Ip split path.
         if let Some(id) = self.find_id_by_mac(mac) {
             if let Some(mut rec) = self.base_records.get(&id).cloned() {
-                if !rec.ipv4s.contains(&ip) {
-                    rec.ipv4s.push(ip);
-                }
+                self.touch_ipv4_mru(&id, ip, &mut rec);
                 rec.last_seen = rec.last_seen.max(now);
                 rec.identity_mode = rec
                     .pinned_mode
@@ -217,7 +238,7 @@ impl DeviceResolver {
         }
 
         let id = DeviceId::for_mac(mac);
-        let record = DeviceRecord {
+        let mut record = DeviceRecord {
             device_id: id.clone(),
             primary_mac: mac,
             alias_macs: Vec::new(),
@@ -228,6 +249,7 @@ impl DeviceResolver {
             first_seen: now,
             last_seen: now,
         };
+        self.touch_ipv4_mru(&id, ip, &mut record);
         self.write_base_record(record);
         id
     }
@@ -262,9 +284,7 @@ impl DeviceResolver {
                 .collect();
             if pinned_ids.len() == 1 {
                 if let Some(mut rec) = self.base_records.get(&pinned_ids[0]).cloned() {
-                    if !rec.ipv6s.contains(&ip) {
-                        rec.ipv6s.push(ip);
-                    }
+                    self.touch_ipv6_mru(&pinned_ids[0], ip, &mut rec);
                     rec.last_seen = rec.last_seen.max(now);
                     rec.sort_dedup();
                     self.write_base_record(rec);
@@ -275,11 +295,12 @@ impl DeviceResolver {
             // and from other clients) unless explicitly pinned above.
             let id = DeviceId::for_ipv6(ip);
             if let Some(mut rec) = self.base_records.get(&id).cloned() {
+                self.touch_ipv6_mru(&id, ip, &mut rec);
                 rec.last_seen = rec.last_seen.max(now);
                 self.write_base_record(rec);
                 return id;
             }
-            let record = DeviceRecord {
+            let mut record = DeviceRecord {
                 device_id: id.clone(),
                 primary_mac: mac,
                 alias_macs: Vec::new(),
@@ -290,6 +311,7 @@ impl DeviceResolver {
                 first_seen: now,
                 last_seen: now,
             };
+            self.touch_ipv6_mru(&id, ip, &mut record);
             self.write_base_record(record);
             return id;
         }
@@ -298,9 +320,7 @@ impl DeviceResolver {
         // RFC 4941 privacy addresses share the same link-layer MAC into ONE ID.
         if let Some(id) = self.find_id_by_mac(mac) {
             if let Some(mut rec) = self.base_records.get(&id).cloned() {
-                if !rec.ipv6s.contains(&ip) {
-                    rec.ipv6s.push(ip);
-                }
+                self.touch_ipv6_mru(&id, ip, &mut rec);
                 rec.last_seen = rec.last_seen.max(now);
                 rec.identity_mode = rec
                     .pinned_mode
@@ -311,7 +331,7 @@ impl DeviceResolver {
             }
         }
         let id = DeviceId::for_mac(mac);
-        let record = DeviceRecord {
+        let mut record = DeviceRecord {
             device_id: id.clone(),
             primary_mac: mac,
             alias_macs: Vec::new(),
@@ -322,6 +342,7 @@ impl DeviceResolver {
             first_seen: now,
             last_seen: now,
         };
+        self.touch_ipv6_mru(&id, ip, &mut record);
         self.write_base_record(record);
         id
     }
@@ -349,9 +370,7 @@ impl DeviceResolver {
                 if let Some(v6) = v6_opt {
                     if is_client_ipv6(&v6) {
                         if let Some(mut rec) = self.base_records.get(&id).cloned() {
-                            if !rec.ipv6s.contains(&v6) {
-                                rec.ipv6s.push(v6);
-                            }
+                            self.touch_ipv6_mru(&id, v6, &mut rec);
                             rec.last_seen = rec.last_seen.max(now);
                             rec.sort_dedup();
                             self.write_base_record(rec);
@@ -390,6 +409,9 @@ impl DeviceResolver {
             if rec.ipv4s.len() == before {
                 continue;
             }
+            if let Some(q) = self.ipv4_mru.get_mut(&id) {
+                q.retain(|x| *x != ip);
+            }
             removed = true;
             if rec.ipv4s.is_empty() && rec.ipv6s.is_empty() && !self.is_merged_id(&id) {
                 self.remove_base_record_clean(&id);
@@ -402,7 +424,8 @@ impl DeviceResolver {
     }
 
     /// Re-evaluate shared-MAC grace timers at monotonic `now`, splitting any
-    /// MAC whose >1 active IPv4 observation has crossed the grace threshold.
+    /// MAC whose >1 active IPv4 observation has crossed the grace threshold,
+    /// and pruning idle unpinned/unmerged devices older than 30 days.
     pub fn refresh_modes(&mut self, now: Instant) {
         let macs = self.detector.candidate_shared_macs(now);
         for mac in macs {
@@ -416,6 +439,19 @@ impl DeviceResolver {
                     self.apply_ip_split(mac, &ips, now);
                 }
             }
+        }
+        let stale_ids: Vec<DeviceId> = self
+            .base_records
+            .values()
+            .filter(|r| {
+                r.pinned_mode.is_none()
+                    && !self.is_merged_id(&r.device_id)
+                    && now.saturating_duration_since(r.last_seen) > IDLE_DEVICE_PRUNE_AGE
+            })
+            .map(|r| r.device_id.clone())
+            .collect();
+        for id in stale_ids {
+            self.remove_base_record_clean(&id);
         }
     }
 
@@ -605,6 +641,52 @@ impl DeviceResolver {
                 .any(|m| m.src_id == *id || m.dst_id == *id)
     }
 
+    fn touch_ipv4_mru(&mut self, id: &DeviceId, ip: Ipv4Addr, rec: &mut DeviceRecord) {
+        let q = self.ipv4_mru.entry(id.clone()).or_default();
+        if q.is_empty() && !rec.ipv4s.is_empty() {
+            for &existing in &rec.ipv4s {
+                q.push_back(existing);
+            }
+        }
+        q.retain(|x| *x != ip);
+        q.push_back(ip);
+        if !rec.ipv4s.contains(&ip) {
+            rec.ipv4s.push(ip);
+        }
+        while q.len() > MAX_IPV4S_PER_DEVICE {
+            if let Some(evicted) = q.pop_front() {
+                rec.ipv4s.retain(|x| *x != evicted);
+            }
+        }
+        if rec.ipv4s.len() > MAX_IPV4S_PER_DEVICE {
+            let keep: HashSet<Ipv4Addr> = q.iter().copied().collect();
+            rec.ipv4s.retain(|x| keep.contains(x));
+        }
+    }
+
+    fn touch_ipv6_mru(&mut self, id: &DeviceId, ip: Ipv6Addr, rec: &mut DeviceRecord) {
+        let q = self.ipv6_mru.entry(id.clone()).or_default();
+        if q.is_empty() && !rec.ipv6s.is_empty() {
+            for &existing in &rec.ipv6s {
+                q.push_back(existing);
+            }
+        }
+        q.retain(|x| *x != ip);
+        q.push_back(ip);
+        if !rec.ipv6s.contains(&ip) {
+            rec.ipv6s.push(ip);
+        }
+        while q.len() > MAX_IPV6S_PER_DEVICE {
+            if let Some(evicted) = q.pop_front() {
+                rec.ipv6s.retain(|x| *x != evicted);
+            }
+        }
+        if rec.ipv6s.len() > MAX_IPV6S_PER_DEVICE {
+            let keep: HashSet<Ipv6Addr> = q.iter().copied().collect();
+            rec.ipv6s.retain(|x| keep.contains(x));
+        }
+    }
+
     fn remove_base_record_clean(&mut self, id: &DeviceId) {
         let removed_macs: Vec<MacAddr> = self
             .base_records
@@ -616,6 +698,8 @@ impl DeviceResolver {
             })
             .unwrap_or_default();
         self.records.remove(id);
+        self.ipv4_mru.remove(id);
+        self.ipv6_mru.remove(id);
         self.clear_live_base_macs_if_unused(&removed_macs);
     }
 
@@ -665,6 +749,8 @@ impl DeviceResolver {
             })
             .unwrap_or_default();
         self.records.remove(id);
+        self.ipv4_mru.remove(id);
+        self.ipv6_mru.remove(id);
         let mut affected: BTreeSet<DeviceId> = BTreeSet::new();
         self.parents.retain(|src, dst| {
             if src == id {
@@ -931,9 +1017,7 @@ impl DeviceResolver {
             }
             let id = DeviceId::for_ipv4(ip);
             if let Some(mut existing) = self.base_records.get(&id).cloned() {
-                if !existing.ipv4s.contains(&ip) {
-                    existing.ipv4s.push(ip);
-                }
+                self.touch_ipv4_mru(&id, ip, &mut existing);
                 if active_set.contains(&ip) {
                     existing.last_seen = existing.last_seen.max(now);
                 }

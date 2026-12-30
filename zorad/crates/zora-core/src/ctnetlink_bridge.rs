@@ -3,12 +3,11 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
 
 use tracing::debug;
 use zora_ctnetlink::{
-    detect_flow_offload, CtEntry, CtNetlinkClient, FlowOffloadInfo, IpAddr as CtIpAddr, Tracker,
-    AF_INET, FLOW_OFFLOAD_ACCOUNTING_NOTE,
+    detect_flow_offload, CtEntry, CtNetlinkClient, FlowOffloadInfo, IpAddr as CtIpAddr, AF_INET,
+    FLOW_OFFLOAD_ACCOUNTING_NOTE,
 };
 
 use crate::state::{read_conntrack_entries, ConntrackEntry};
@@ -16,8 +15,8 @@ use crate::state::{read_conntrack_entries, ConntrackEntry};
 pub(crate) const DEFAULT_FIREWALL_UCI_PATH: &str = "/etc/config/firewall";
 
 pub(crate) struct CtNetlinkBridge {
+    live_linux: bool,
     client: Option<CtNetlinkClient>,
-    tracker: Tracker,
     source: &'static str,
 }
 
@@ -43,14 +42,28 @@ impl CtNetlinkBridge {
             "procfs"
         };
         Self {
+            live_linux,
             client,
-            tracker: Tracker::new(),
             source,
         }
     }
 
     pub(crate) fn active_source(&self) -> &'static str {
         self.source
+    }
+
+    fn reopen_client(&mut self) {
+        if !self.live_linux {
+            self.client = None;
+            return;
+        }
+        self.client = None;
+        match CtNetlinkClient::open_dump() {
+            Ok(c) => self.client = Some(c),
+            Err(e) => {
+                debug!(error = %e, "ctnetlink reopen failed; keeping procfs fallback");
+            }
+        }
     }
 
     /// Read conntrack entries via Linux `ctnetlink` when available on the live router
@@ -61,11 +74,13 @@ impl CtNetlinkBridge {
     /// `seen_4t` filter continues to exclude Honk eBPF TPROXY flows with zero 2x
     /// double-counting.
     pub(crate) fn read_entries(&mut self, proc_path: &Path) -> (Vec<ConntrackEntry>, &'static str) {
-        if proc_path == Path::new("/proc/net/nf_conntrack") {
+        if proc_path == Path::new("/proc/net/nf_conntrack") && self.live_linux {
+            if self.client.is_none() {
+                self.reopen_client();
+            }
             if let Some(client) = self.client.as_mut() {
                 match client.dump_conntrack() {
                     Ok(dump) if dump.is_usable_for_apply() => {
-                        let _batch = self.tracker.apply_dump(&dump.entries, Instant::now());
                         let entries = dump
                             .entries
                             .iter()
@@ -74,11 +89,19 @@ impl CtNetlinkBridge {
                         self.source = "ctnetlink";
                         return (entries, "ctnetlink");
                     }
-                    Ok(_) => {
-                        debug!("ctnetlink dump interrupted/ENOBUFS; using procfs fallback for tick");
+                    Ok(dump) => {
+                        debug!(
+                            enobufs = dump.enobufs,
+                            dump_intr = dump.dump_intr,
+                            "ctnetlink dump interrupted/ENOBUFS; using procfs fallback for tick"
+                        );
+                        if dump.enobufs {
+                            self.reopen_client();
+                        }
                     }
                     Err(e) => {
-                        debug!(error = %e, "ctnetlink dump failed; using procfs fallback");
+                        debug!(error = %e, "ctnetlink dump failed; reopening socket and using procfs fallback");
+                        self.reopen_client();
                     }
                 }
             }

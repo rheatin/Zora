@@ -1225,7 +1225,7 @@ fn month_num(mon: &str) -> Option<i32> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_syslog_ts(line: &str, cur_year: i32) -> (u64, &str) {
+fn parse_syslog_ts(line: &str, cur_year: i32, now: u64) -> (u64, &str) {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() >= 6 {
         if let Some(mo) = month_num(tokens[1]) {
@@ -1258,7 +1258,10 @@ fn parse_syslog_ts(line: &str, cur_year: i32) -> (u64, &str) {
                         hms[1].parse::<i32>(),
                         hms[2].parse::<i32>(),
                     ) {
-                        let ts = make_local_ts(cur_year, mo, day, h, mi, sec);
+                        let mut ts = make_local_ts(cur_year, mo, day, h, mi, sec);
+                        if now > 0 && ts > now.saturating_add(86400) {
+                            ts = make_local_ts(cur_year - 1, mo, day, h, mi, sec);
+                        }
                         let rest = line
                             .split_once(tokens[2])
                             .map(|(_, r)| r.trim_start())
@@ -3092,7 +3095,7 @@ impl ZoraDispatcher {
                     }
                     let start = matched.len().saturating_sub(80);
                     for (line, low, svc) in &matched[start..] {
-                        let (mut ts, rest) = parse_syslog_ts(line, cur_year);
+                        let (mut ts, rest) = parse_syslog_ts(line, cur_year, now);
                         if ts == 0 {
                             ts = now;
                         }

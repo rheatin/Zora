@@ -99,8 +99,8 @@ impl ZoraDispatcher {
             "wallpaperget" => Ok(self.rpc_wallpaperget()),
             // Module Broker & Ops Diagnostics (4)
             "module_list" => Ok(self.rpc_module_list()),
-            "module_status" => self.rpc_module_status(&params),
-            "module_read" => self.rpc_module_read(&params),
+            "module_status" => self.rpc_module_status(&params).await,
+            "module_read" => self.rpc_module_read(&params).await,
             "doctor" => Ok(self.rpc_doctor()),
             _ => Err(format!("unknown or disabled RPC method: {method}")),
         }
@@ -154,9 +154,9 @@ impl ZoraDispatcher {
             "sigrestore" => Ok(self.rpc_sigrestore(&params).await),
             "feedadd" => Ok(self.rpc_feedadd(&params)),
             "feedset" => Ok(self.rpc_feedset(&params)),
-            // Module Broker & Device Identity (sync)
-            "module_write" => self.rpc_module_write(&params),
-            "module_manage" => self.rpc_module_manage(&params),
+            // Module Broker & Device Identity
+            "module_write" => self.rpc_module_write(&params).await,
+            "module_manage" => self.rpc_module_manage(&params).await,
             "devicemerge" => Ok(self.rpc_devicemerge(&params)),
             "devicemergeundo" => Ok(self.rpc_devicemergeundo(&params)),
             "devicepinmode" => Ok(self.rpc_devicepinmode(&params)),

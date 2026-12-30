@@ -26,6 +26,9 @@ const BLOCK_END: &str = "# [/autodirect]";
 const LOG_ROTATE_LIMIT: usize = 512 * 1024;
 const LOG_ROTATE_KEEP: usize = 256 * 1024;
 const MAX_HTTP_BODY: usize = 4 * 1024 * 1024;
+const MAX_AUTODIRECT_MEMBERS: usize = 1000;
+const MAX_AUTODIRECT_REJECTED: usize = 2000;
+const REJECTED_PRUNE_AGE_SECS: u64 = 180 * 86_400;
 
 /// Minimal synchronous HTTP/1.1 Keep-Alive client dedicated to loopback proxy APIs
 /// (`127.0.0.1:9527` Honk, `127.0.0.1:9090` Clash/Mihomo) — zero `curl` subprocess fork!
@@ -641,6 +644,11 @@ impl AutoDirectEngine {
                     "source": "manual"
                 }),
             );
+            if members_obj.len() > MAX_AUTODIRECT_MEMBERS {
+                let mut tmp: BTreeMap<String, Value> = members_obj.into_iter().collect();
+                cap_autodirect_members(&mut tmp);
+                members_obj = tmp.into_iter().collect();
+            }
         }
         let all_domains: Vec<String> = members_obj.keys().cloned().collect();
         let synced = self.sync_active_adapter(&all_domains).unwrap_or(false);
@@ -816,6 +824,11 @@ impl AutoDirectEngine {
             }
         }
 
+        if !dry_run {
+            cap_autodirect_rejected(&mut rejected, now);
+            cap_autodirect_members(&mut members);
+        }
+
         let summary = json!({
             "dry_run": dry_run,
             "tested": tested,
@@ -864,6 +877,57 @@ impl AutoDirectEngine {
             "summary": summary,
         }))
     }
+}
+
+fn cap_autodirect_rejected(rejected: &mut BTreeMap<String, Value>, now: u64) {
+    rejected.retain(|_, v| {
+        let last_fail = v.get("last_fail").and_then(Value::as_u64).unwrap_or(0);
+        last_fail == 0 || now.saturating_sub(last_fail) <= REJECTED_PRUNE_AGE_SECS
+    });
+    if rejected.len() <= MAX_AUTODIRECT_REJECTED {
+        return;
+    }
+    let mut ranked: Vec<(u64, String)> = rejected
+        .iter()
+        .map(|(k, v)| {
+            let lf = v.get("last_fail").and_then(Value::as_u64).unwrap_or(0);
+            (lf, k.clone())
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let keep: BTreeSet<String> = ranked
+        .into_iter()
+        .take(MAX_AUTODIRECT_REJECTED)
+        .map(|(_, k)| k)
+        .collect();
+    rejected.retain(|k, _| keep.contains(k));
+}
+
+fn cap_autodirect_members(members: &mut BTreeMap<String, Value>) {
+    if members.len() <= MAX_AUTODIRECT_MEMBERS {
+        return;
+    }
+    let mut ranked: Vec<(bool, u64, u64, String)> = members
+        .iter()
+        .map(|(k, v)| {
+            let is_manual = v.get("source").and_then(Value::as_str) == Some("manual");
+            let last_ok = v.get("last_ok").and_then(Value::as_u64).unwrap_or(0);
+            let added = v.get("added").and_then(Value::as_u64).unwrap_or(0);
+            (is_manual, last_ok, added, k.clone())
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let keep: BTreeSet<String> = ranked
+        .into_iter()
+        .take(MAX_AUTODIRECT_MEMBERS)
+        .map(|(_, _, _, k)| k)
+        .collect();
+    members.retain(|k, _| keep.contains(k));
 }
 
 /// Built-in L1 `ZoraModule` implementation for AutoDirect.

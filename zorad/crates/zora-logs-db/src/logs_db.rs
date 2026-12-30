@@ -1168,7 +1168,50 @@ pub(crate) fn quarantine_corrupt_db(path: &Path) -> Result<PathBuf, LogsError> {
             }
         }
     }
+    prune_old_corrupt_backups(path, 2);
     Ok(backup)
+}
+
+fn parse_corrupt_backup_order(name: &str, prefix: &str) -> (u64, u64) {
+    let suffix = name.strip_prefix(prefix).unwrap_or("");
+    let mut parts = suffix.split('.');
+    let ts = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let seq = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (ts, seq)
+}
+
+fn prune_old_corrupt_backups(path: &Path, keep: usize) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let prefix = format!("{fname}.corrupt.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut backups: Vec<((u64, u64), String, PathBuf)> = Vec::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix)
+            || name.ends_with("-wal")
+            || name.ends_with("-shm")
+            || name.ends_with("-journal")
+        {
+            continue;
+        }
+        let ord = parse_corrupt_backup_order(&name, &prefix);
+        backups.push((ord, name, ent.path()));
+    }
+    backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_path) in backups.into_iter().skip(keep) {
+        let _ = fs::remove_file(&old_path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = PathBuf::from(format!("{}{}", old_path.display(), suffix));
+            let _ = fs::remove_file(&sidecar);
+        }
+    }
 }
 
 fn backup_paths_collide(backup: &Path) -> bool {

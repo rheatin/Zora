@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -25,7 +27,9 @@ use zora_module::{
 };
 
 use crate::autodirect_l1::AutoDirectModule;
-use crate::write_util::write_json_atomic;
+use crate::write_util::{write_json_atomic, write_text_atomic};
+
+const L2_SOCKET_DIR: &str = "/var/run/zora-modules";
 
 /// Structured broker error carrying an HTTP-compatible status code (`400`/`403`/`404`/`500`).
 #[derive(Debug, Clone)]
@@ -184,69 +188,134 @@ impl ModuleBroker {
     /// Graceful no-op when directory is absent or empty. Enforces fail-closed
     /// signature verification (rejecting unsigned L2 manifests unless a trusted
     /// verifier key is present or explicit `allow_unsigned` dev flag is set).
+    /// Preserves existing `Supervisor` state across reloads and stops/unlinks removed sockets.
     pub(crate) fn reload_l2_manifests(&self) -> usize {
-        let Ok(entries) = fs::read_dir(&self.modules_dir) else {
-            return 0;
-        };
-        let verifier = load_trusted_verifier(&self.state_dir);
-        let allow_unsigned = self.state_dir.join("modules.d/.allow_unsigned").is_file();
-
         let mut loaded = BTreeMap::new();
-        for ent in entries.flatten() {
-            let path = ent.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(raw) = fs::read(&path) else {
-                continue;
-            };
-            let manifest: ModuleManifest = match serde_json::from_slice(&raw) {
-                Ok(m) => m,
-                Err(e) => {
-                    warn!(file = %path.display(), error = %e, "ignoring invalid L2 module manifest JSON");
+        if let Ok(entries) = fs::read_dir(&self.modules_dir) {
+            let verifier = load_trusted_verifier(&self.state_dir);
+            let allow_unsigned = self.state_dir.join("modules.d/.allow_unsigned").is_file();
+
+            for ent in entries.flatten() {
+                let path = ent.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
                     continue;
                 }
-            };
-            if let Err(e) = validate_manifest(&manifest) {
-                warn!(id = %manifest.id, error = %e, "rejecting invalid L2 module manifest");
-                continue;
-            }
-            if manifest.kind != ModuleKind::L2 {
-                warn!(id = %manifest.id, "ignoring non-L2 manifest in modules.d");
-                continue;
-            }
-            let verified = match (manifest.signature.as_deref(), verifier.as_ref()) {
-                (Some(_), Some(v)) => match v.verify(&manifest) {
-                    Ok(()) => true,
+                let Ok(raw) = fs::read(&path) else {
+                    continue;
+                };
+                let manifest: ModuleManifest = match serde_json::from_slice(&raw) {
+                    Ok(m) => m,
                     Err(e) => {
-                        warn!(id = %manifest.id, error = %e, "rejecting L2 manifest with invalid Ed25519 signature");
+                        warn!(file = %path.display(), error = %e, "ignoring invalid L2 module manifest JSON");
                         continue;
                     }
-                },
-                (Some(_), None) => {
-                    warn!(id = %manifest.id, "rejecting signed L2 manifest without configured pubkey (fail-closed)");
+                };
+                if let Err(e) = validate_manifest(&manifest) {
+                    warn!(id = %manifest.id, error = %e, "rejecting invalid L2 module manifest");
                     continue;
                 }
-                (None, _) if allow_unsigned => false,
-                (None, _) => {
-                    warn!(id = %manifest.id, "rejecting unsigned L2 manifest (fail-closed)");
+                if manifest.kind != ModuleKind::L2 {
+                    warn!(id = %manifest.id, "ignoring non-L2 manifest in modules.d");
                     continue;
                 }
-            };
-            let socket_path = PathBuf::from(format!("/run/zora-modules/{}.sock", manifest.id));
-            loaded.insert(
-                manifest.id.clone(),
-                L2Entry {
-                    manifest,
-                    socket_path,
-                    supervisor: Supervisor::default(),
-                    verified,
-                },
-            );
+                let verified = match (manifest.signature.as_deref(), verifier.as_ref()) {
+                    (Some(_), Some(v)) => match v.verify(&manifest) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            warn!(id = %manifest.id, error = %e, "rejecting L2 manifest with invalid Ed25519 signature");
+                            continue;
+                        }
+                    },
+                    (Some(_), None) => {
+                        warn!(id = %manifest.id, "rejecting signed L2 manifest without configured pubkey (fail-closed)");
+                        continue;
+                    }
+                    (None, _) if allow_unsigned => false,
+                    (None, _) => {
+                        warn!(id = %manifest.id, "rejecting unsigned L2 manifest (fail-closed)");
+                        continue;
+                    }
+                };
+                let socket_path = PathBuf::from(format!("{L2_SOCKET_DIR}/{}.sock", manifest.id));
+                loaded.insert(
+                    manifest.id.clone(),
+                    L2Entry {
+                        manifest,
+                        socket_path,
+                        supervisor: Supervisor::default(),
+                        verified,
+                    },
+                );
+            }
         }
-        let count = loaded.len();
-        *self.l2.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
-        count
+
+        let removed: Vec<(PathBuf, ModuleManifest)> = {
+            let mut l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prev = std::mem::take(&mut *l2);
+            for (id, entry) in &mut loaded {
+                if let Some(old) = prev.remove(id) {
+                    entry.supervisor = old.supervisor;
+                }
+            }
+            *l2 = loaded;
+            prev.into_values()
+                .map(|old| (old.socket_path, old.manifest))
+                .collect()
+        };
+
+        // Best-effort stop and unlink sockets for removed L2 modules outside the mutex.
+        for (sock, manifest) in removed {
+            if sock.exists() {
+                let _ = exchange_l2_blocking(&sock, &manifest, &WireRequest::Stop);
+                unlink_if_socket(&sock);
+            }
+        }
+
+        self.l2.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Gracefully stop all L1 modules and best-effort stop/unlink L2 module sockets on daemon exit.
+    pub(crate) fn shutdown(&self) {
+        {
+            let mut l1 = self.l1.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, m) in l1.iter_mut() {
+                let ctx = ModuleContext::new(&self.state_dir, id);
+                let _ = m.stop(&ctx);
+            }
+        }
+        let targets: Vec<(PathBuf, ModuleManifest)> = {
+            let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+            l2.values()
+                .map(|e| (e.socket_path.clone(), e.manifest.clone()))
+                .collect()
+        };
+        for (sock, manifest) in targets {
+            if sock.exists() {
+                let _ = exchange_l2_blocking(&sock, &manifest, &WireRequest::Stop);
+                unlink_if_socket(&sock);
+            }
+        }
+    }
+
+    /// Atomically sync `<state_dir>/modules/<id>/manifest.json` -> `<state_dir>/modules.d/<id>.json`.
+    fn sync_installed_manifest(&self, id: &str) -> Result<(), BrokerRpcError> {
+        let src = self.state_dir.join("modules").join(id).join("manifest.json");
+        let raw = fs::read_to_string(&src).map_err(|e| BrokerRpcError {
+            status: 500,
+            code: "EIO",
+            message: format!("read installed manifest {}: {e}", src.display()),
+        })?;
+        fs::create_dir_all(&self.modules_dir).map_err(|e| BrokerRpcError {
+            status: 500,
+            code: "EIO",
+            message: format!("create modules.d dir failed: {e}"),
+        })?;
+        let dst = self.modules_dir.join(format!("{id}.json"));
+        write_text_atomic(&dst, &raw, 0o644).map_err(|e| BrokerRpcError {
+            status: 500,
+            code: "EIO",
+            message: format!("sync manifest to {}: {e}", dst.display()),
+        })
     }
 
     /// `module_list` — list all registered L1 built-in and L2 supervised modules.
@@ -317,7 +386,7 @@ impl ModuleBroker {
     }
 
     /// `module_status` — inspect one module's health, manifest metadata, and supervisor state.
-    pub(crate) fn status(&self, id: &str) -> Result<Value, BrokerRpcError> {
+    pub(crate) async fn status(&self, id: &str) -> Result<Value, BrokerRpcError> {
         if !is_valid_module_id(id) {
             return Err(BrokerRpcError::bad_request(format!(
                 "invalid module id '{id}'"
@@ -354,8 +423,23 @@ impl ModuleBroker {
                 }));
             }
         }
-        let mut l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = l2.get_mut(id) else {
+        let should_probe = {
+            let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = l2.get(id) else {
+                return Err(BrokerRpcError::not_found(format!("unknown module '{id}'")));
+            };
+            enabled && !entry.supervisor.is_tripped() && entry.socket_path.exists()
+        };
+        let details = if should_probe {
+            match self.call_l2_socket_async(id, WireRequest::Status).await {
+                Ok(WireResponse::Status { details, .. }) => details,
+                _ => json!({}),
+            }
+        } else {
+            json!({})
+        };
+        let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = l2.get(id) else {
             return Err(BrokerRpcError::not_found(format!("unknown module '{id}'")));
         };
         let state = if !enabled {
@@ -366,14 +450,6 @@ impl ModuleBroker {
             "running"
         } else {
             "stopped"
-        };
-        let details = if state == "running" {
-            match self.call_l2_socket(entry, &WireRequest::Status) {
-                Ok(WireResponse::Status { details, .. }) => details,
-                _ => json!({}),
-            }
-        } else {
-            json!({})
         };
         let (name, description) = module_display_meta(&entry.manifest.id, entry.manifest.kind);
         Ok(json!({
@@ -396,7 +472,12 @@ impl ModuleBroker {
     }
 
     /// `module_read` — enforce `authorize_read` ACL and invoke a declared read action.
-    pub(crate) fn read(&self, id: &str, action: &str, params: &Value) -> Result<Value, BrokerRpcError> {
+    pub(crate) async fn read(
+        &self,
+        id: &str,
+        action: &str,
+        params: &Value,
+    ) -> Result<Value, BrokerRpcError> {
         validate_id_and_action(id, action)?;
         if !self.is_enabled(id) {
             return Err(BrokerRpcError::forbidden(format!(
@@ -420,24 +501,29 @@ impl ModuleBroker {
                 }));
             }
         }
-        let mut l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = l2.get_mut(id) else {
-            return Err(BrokerRpcError::not_found(format!("unknown module '{id}'")));
-        };
-        authorize_read(&entry.manifest, action).map_err(|e| BrokerRpcError::from_module_err(&e))?;
-        let resp = self.call_l2_socket(
-            entry,
-            &WireRequest::Read {
-                action: action.to_string(),
-                params: params.clone(),
-            },
-        )?;
+        {
+            let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = l2.get(id) else {
+                return Err(BrokerRpcError::not_found(format!("unknown module '{id}'")));
+            };
+            authorize_read(&entry.manifest, action)
+                .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+        }
+        let resp = self
+            .call_l2_socket_async(
+                id,
+                WireRequest::Read {
+                    action: action.to_string(),
+                    params: params.clone(),
+                },
+            )
+            .await?;
         unwrap_l2_data(id, action, resp)
     }
 
     /// `module_write` — enforce `authorize_write` (or `authorize_admin` when `allow_read_for_admin`
     /// is true, used by HTTP `POST /api/v1/modules/{id}/{action}` with Admin Bearer token).
-    pub(crate) fn write(
+    pub(crate) async fn write(
         &self,
         id: &str,
         action: &str,
@@ -487,42 +573,39 @@ impl ModuleBroker {
                 }));
             }
         }
-        let mut l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = l2.get_mut(id) else {
-            return Err(BrokerRpcError::not_found(format!("unknown module '{id}'")));
-        };
-        let is_declared_read = entry.manifest.read_actions.iter().any(|a| a == action);
-        if allow_read_for_admin && is_declared_read {
-            authorize_admin(&entry.manifest, action)
-                .map_err(|e| BrokerRpcError::from_module_err(&e))?;
-            let resp = self.call_l2_socket(
-                entry,
-                &WireRequest::Read {
+        let wire_req = {
+            let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = l2.get(id) else {
+                return Err(BrokerRpcError::not_found(format!("unknown module '{id}'")));
+            };
+            let is_declared_read = entry.manifest.read_actions.iter().any(|a| a == action);
+            if allow_read_for_admin && is_declared_read {
+                authorize_admin(&entry.manifest, action)
+                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                WireRequest::Read {
                     action: action.to_string(),
                     params: params.clone(),
-                },
-            )?;
-            return unwrap_l2_data(id, action, resp);
-        }
-        if self.read_only {
-            return Err(BrokerRpcError::forbidden(
-                "module write blocked in --read-only shadow mode",
-            ));
-        }
-        authorize_write(&entry.manifest, action)
-            .map_err(|e| BrokerRpcError::from_module_err(&e))?;
-        let resp = self.call_l2_socket(
-            entry,
-            &WireRequest::Write {
-                action: action.to_string(),
-                params: params.clone(),
-            },
-        )?;
+                }
+            } else {
+                if self.read_only {
+                    return Err(BrokerRpcError::forbidden(
+                        "module write blocked in --read-only shadow mode",
+                    ));
+                }
+                authorize_write(&entry.manifest, action)
+                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                WireRequest::Write {
+                    action: action.to_string(),
+                    params: params.clone(),
+                }
+            }
+        };
+        let resp = self.call_l2_socket_async(id, wire_req).await?;
         unwrap_l2_data(id, action, resp)
     }
 
     /// `module_manage` — admin lifecycle operations (`reload`, `rollback`, `install`, `enable`, `disable`).
-    pub(crate) fn manage(&self, params: &Value) -> Result<Value, BrokerRpcError> {
+    pub(crate) async fn manage(&self, params: &Value) -> Result<Value, BrokerRpcError> {
         if self.read_only {
             return Err(BrokerRpcError::forbidden(
                 "module_manage blocked in --read-only shadow mode",
@@ -600,14 +683,17 @@ impl ModuleBroker {
                     }
                 }
                 if !found_l1 {
-                    let mut l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(entry) = l2.get_mut(target_id) else {
-                        return Err(BrokerRpcError::not_found(format!(
-                            "unknown module '{target_id}'"
-                        )));
+                    let has_sock = {
+                        let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(entry) = l2.get(target_id) else {
+                            return Err(BrokerRpcError::not_found(format!(
+                                "unknown module '{target_id}'"
+                            )));
+                        };
+                        entry.socket_path.exists()
                     };
-                    if entry.socket_path.exists() {
-                        let _ = self.call_l2_socket(entry, &WireRequest::Stop);
+                    if has_sock {
+                        let _ = self.call_l2_socket_async(target_id, WireRequest::Stop).await;
                     }
                 }
                 let mut set = self.disabled.lock().unwrap_or_else(|e| e.into_inner());
@@ -628,6 +714,7 @@ impl ModuleBroker {
                 installer
                     .rollback(target_id)
                     .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                self.sync_installed_manifest(target_id)?;
                 let _ = self.reload_l2_manifests();
                 Ok(json!({ "success": true, "op": "rollback", "id": target_id }))
             }
@@ -642,6 +729,7 @@ impl ModuleBroker {
                 let report = installer
                     .install_from_dir(Path::new(path_val), |_| Ok(()))
                     .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                self.sync_installed_manifest(&report.id)?;
                 let _ = self.reload_l2_manifests();
                 Ok(json!({
                     "success": true,
@@ -657,38 +745,54 @@ impl ModuleBroker {
         }
     }
 
-    fn call_l2_socket(
+    async fn call_l2_socket_async(
         &self,
-        entry: &mut L2Entry,
-        req: &WireRequest,
+        id: &str,
+        req: WireRequest,
     ) -> Result<WireResponse, BrokerRpcError> {
-        if entry.supervisor.is_tripped() {
-            return Err(BrokerRpcError {
-                status: 503,
-                code: "ECRASHED",
-                message: format!("module '{}' circuit breaker is open", entry.manifest.id),
-            });
-        }
-        let mut stream = UnixStream::connect(&entry.socket_path).map_err(|e| {
-            let _ = entry.supervisor.record_crash(self.clock.now_secs());
-            BrokerRpcError {
-                status: 502,
-                code: "ECONNREFUSED",
-                message: format!("connect L2 module '{}' failed: {e}", entry.manifest.id),
+        let (socket_path, manifest) = {
+            let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = l2.get(id) else {
+                return Err(BrokerRpcError::not_found(format!("unknown module '{id}'")));
+            };
+            if entry.supervisor.is_tripped() {
+                return Err(BrokerRpcError {
+                    status: 503,
+                    code: "ECRASHED",
+                    message: format!("module '{}' circuit breaker is open", entry.manifest.id),
+                });
             }
+            (entry.socket_path.clone(), entry.manifest.clone())
+        };
+
+        // Run blocking UDS I/O outside `self.l2` mutex and off Tokio worker threads.
+        let io_res = tokio::task::spawn_blocking(move || {
+            exchange_l2_blocking(&socket_path, &manifest, &req)
+        })
+        .await
+        .map_err(|e| BrokerRpcError {
+            status: 500,
+            code: "EIO",
+            message: format!("L2 module '{id}' blocking task failed: {e}"),
         })?;
-        if peer_credentials_supported() {
-            let uid = unsafe { libc::getuid() };
-            if let Err(e) = verify_peer_credentials(&stream, Some(uid), None) {
-                return Err(BrokerRpcError::from_module_err(&e));
+
+        let mut l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+        match io_res {
+            Ok(resp) => {
+                if let Some(entry) = l2.get_mut(id) {
+                    entry.supervisor.record_healthy();
+                }
+                Ok(resp)
+            }
+            Err((err, should_count_crash)) => {
+                if should_count_crash {
+                    if let Some(entry) = l2.get_mut(id) {
+                        let _ = entry.supervisor.record_crash(self.clock.now_secs());
+                    }
+                }
+                Err(err)
             }
         }
-        let resp = exchange_with_manifest_timeout(&mut stream, req, &entry.manifest).map_err(|e| {
-            let _ = entry.supervisor.record_crash(self.clock.now_secs());
-            BrokerRpcError::from_module_err(&e)
-        })?;
-        entry.supervisor.record_healthy();
-        Ok(resp)
     }
 
     pub(crate) fn doctor_summary(&self) -> Value {
@@ -706,6 +810,44 @@ impl ModuleBroker {
             "modules_dir": self.modules_dir.display().to_string(),
         })
     }
+}
+
+fn unlink_if_socket(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_socket() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Blocking UDS exchange executed outside `self.l2` mutex (via `spawn_blocking`).
+/// Returns `Err((error, should_count_crash))` and unlinks stale `.sock` on `ConnectionRefused`.
+fn exchange_l2_blocking(
+    socket_path: &Path,
+    manifest: &ModuleManifest,
+    req: &WireRequest,
+) -> Result<WireResponse, (BrokerRpcError, bool)> {
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+        if e.kind() == ErrorKind::ConnectionRefused {
+            unlink_if_socket(socket_path);
+        }
+        (
+            BrokerRpcError {
+                status: 502,
+                code: "ECONNREFUSED",
+                message: format!("connect L2 module '{}' failed: {e}", manifest.id),
+            },
+            true,
+        )
+    })?;
+    if peer_credentials_supported() {
+        let uid = unsafe { libc::getuid() };
+        if let Err(e) = verify_peer_credentials(&stream, Some(uid), None) {
+            return Err((BrokerRpcError::from_module_err(&e), false));
+        }
+    }
+    exchange_with_manifest_timeout(&mut stream, req, manifest)
+        .map_err(|e| (BrokerRpcError::from_module_err(&e), true))
 }
 
 fn validate_id_and_action(id: &str, action: &str) -> Result<(), BrokerRpcError> {
@@ -811,8 +953,8 @@ fn load_trusted_verifier(state_dir: &Path) -> Option<Ed25519Verifier> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_broker_enforces_manifest_acl_and_l2_fail_closed() {
+    #[tokio::test]
+    async fn test_broker_enforces_manifest_acl_and_l2_fail_closed() {
         let dir = std::env::temp_dir().join(format!("zora-broker-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("modules.d")).unwrap();
@@ -829,22 +971,23 @@ mod tests {
         assert_eq!(list["count"], json!(1), "only built-in L1 autodirect loaded; unsigned L2 rejected");
 
         // Built-in L1 status & read work.
-        let st = broker.status("zora.autodirect").unwrap();
+        let st = broker.status("zora.autodirect").await.unwrap();
         assert_eq!(st["kind"], json!("l1"));
-        let rd = broker.read("zora.autodirect", "status", &json!({})).unwrap();
+        let rd = broker.read("zora.autodirect", "status", &json!({})).await.unwrap();
         assert_eq!(rd["data"]["native_rust"], json!(true));
 
         // Manifest ACL: read channel MUST reject write action with 403 EACCES.
-        let err = broker.read("zora.autodirect", "add_member", &json!({})).unwrap_err();
+        let err = broker.read("zora.autodirect", "add_member", &json!({})).await.unwrap_err();
         assert_eq!(err.status, 403);
         assert_eq!(err.code, "EACCES");
 
         // Write channel rejects read action with 403 when allow_read_for_admin = false.
-        let err = broker.write("zora.autodirect", "status", &json!({}), false).unwrap_err();
+        let err = broker.write("zora.autodirect", "status", &json!({}), false).await.unwrap_err();
         assert_eq!(err.status, 403);
         // Write channel succeeds on declared write action.
         let ok = broker
             .write("zora.autodirect", "add_member", &json!({"target": "example.com"}), false)
+            .await
             .unwrap();
         assert_eq!(ok["data"]["success"], json!(true));
 
@@ -863,17 +1006,18 @@ mod tests {
         // Disable via fallback keys (`action` + `module`), verify persistence & 403 refusal.
         let dis = broker
             .manage(&json!({ "action": "disable", "module": "zora.autodirect" }))
+            .await
             .unwrap();
         assert_eq!(dis["enabled"], json!(false));
         assert!(dir.join("modules_disabled.json").is_file());
-        assert_eq!(broker.status("zora.autodirect").unwrap()["state"], json!("disabled"));
-        assert_eq!(broker.status("zora.autodirect").unwrap()["enabled"], json!(false));
+        assert_eq!(broker.status("zora.autodirect").await.unwrap()["state"], json!("disabled"));
+        assert_eq!(broker.status("zora.autodirect").await.unwrap()["enabled"], json!(false));
         assert_eq!(
-            broker.read("zora.autodirect", "status", &json!({})).unwrap_err().status,
+            broker.read("zora.autodirect", "status", &json!({})).await.unwrap_err().status,
             403
         );
         assert_eq!(
-            broker.write("zora.autodirect", "add_member", &json!({"target": "a.com"}), false).unwrap_err().status,
+            broker.write("zora.autodirect", "add_member", &json!({"target": "a.com"}), false).await.unwrap_err().status,
             403
         );
 
@@ -882,14 +1026,16 @@ mod tests {
         assert!(!broker2.is_enabled("zora.autodirect"));
         let en = broker2
             .manage(&json!({ "op": "enable", "id": "zora.autodirect" }))
+            .await
             .unwrap();
         assert_eq!(en["enabled"], json!(true));
-        assert!(broker2.read("zora.autodirect", "status", &json!({})).is_ok());
+        assert!(broker2.read("zora.autodirect", "status", &json!({})).await.is_ok());
 
         // Invalid ID -> 400; unknown ID -> 404.
-        assert_eq!(broker.status("../bad").unwrap_err().status, 400);
-        assert_eq!(broker.status("zora.missing").unwrap_err().status, 404);
+        assert_eq!(broker.status("../bad").await.unwrap_err().status, 400);
+        assert_eq!(broker.status("zora.missing").await.unwrap_err().status, 404);
 
+        broker2.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

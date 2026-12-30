@@ -231,16 +231,42 @@ pub(crate) struct HistoryDb {
 }
 
 impl HistoryDb {
+    pub(crate) const fn cache_kb_for_tier(tier: crate::state::StorageTier) -> i32 {
+        match tier {
+            crate::state::StorageTier::Tiny => -512,
+            crate::state::StorageTier::Balanced | crate::state::StorageTier::Archive => -2000,
+        }
+    }
+
     pub(crate) fn open_writable(path: &Path) -> Result<Self, String> {
+        Self::open_writable_with_cache(path, -2000)
+    }
+
+    pub(crate) fn open_writable_for_tier(
+        path: &Path,
+        tier: crate::state::StorageTier,
+    ) -> Result<Self, String> {
+        Self::open_writable_with_cache(path, Self::cache_kb_for_tier(tier))
+    }
+
+    pub(crate) fn open_writable_with_cache(path: &Path, cache_kb: i32) -> Result<Self, String> {
         if path.exists() {
-            if let Err(reason) = quick_check_existing(path) {
-                let backup = quarantine_corrupt_db(path, &reason)?;
-                warn!(
-                    db = %path.display(),
-                    backup = %backup.display(),
-                    error = %reason,
-                    "history.db failed quick_check(1); moved corrupt database aside and starting fresh"
-                );
+            match quick_check_existing(path) {
+                QuickCheckOutcome::Ok => {}
+                QuickCheckOutcome::Corrupt(reason) => {
+                    let backup = quarantine_corrupt_db(path, &reason)?;
+                    warn!(
+                        db = %path.display(),
+                        backup = %backup.display(),
+                        error = %reason,
+                        "history.db failed quick_check(1); moved corrupt database aside and starting fresh"
+                    );
+                }
+                QuickCheckOutcome::OperationalError(reason) => {
+                    return Err(format!(
+                        "history.db pre-open check failed (operational error, not quarantined): {reason}"
+                    ));
+                }
             }
         }
         let conn = Connection::open_with_flags(
@@ -253,10 +279,11 @@ impl HistoryDb {
         conn.busy_timeout(Duration::from_millis(5000))
             .map_err(|e| format!("history.db busy_timeout failed: {e}"))?;
         // auto_vacuum must be enabled before entering WAL/create-table on a fresh DB.
-        conn.execute_batch(
-            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-2000; PRAGMA wal_autocheckpoint=1000;",
-        )
-        .map_err(|e| format!("history.db pragmas failed: {e}"))?;
+        let pragmas = format!(
+            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA cache_size={cache_kb}; PRAGMA wal_autocheckpoint=1000;"
+        );
+        conn.execute_batch(&pragmas)
+            .map_err(|e| format!("history.db pragmas failed: {e}"))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| format!("history.db schema failed: {e}"))?;
         conn.execute(
@@ -569,9 +596,13 @@ impl HistoryDb {
             .map_err(|e| format!("history.db checkpoint commit failed: {e}"))?;
 
         if pruned {
-            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum;");
+            reclaim_freelist(&self.conn);
         }
-        if force {
+        let wal_path = PathBuf::from(format!("{}-wal", self.path.display()));
+        let wal_large = fs::metadata(&wal_path)
+            .map(|m| m.len() > 1024 * 1024)
+            .unwrap_or(false);
+        if force || pruned || wal_large {
             let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
         self.chmod_files();
@@ -628,7 +659,7 @@ impl HistoryDb {
         tx.commit()
             .map_err(|e| format!("history.db retention commit failed: {e}"))?;
         if pruned {
-            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum;");
+            reclaim_freelist(&self.conn);
         }
         self.chmod_files();
         Ok(())
@@ -2007,33 +2038,97 @@ fn write_proxy_ledger(tx: &Transaction<'_>, ledger: &AppLedgerDoc) -> Result<(),
     Ok(())
 }
 
-fn quick_check_existing(path: &Path) -> Result<(), String> {
-    if !path.is_file() {
-        return Ok(());
-    }
-    if fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
-        use std::io::Read;
-        let mut header = [0u8; 16];
-        let mut f = fs::File::open(path).map_err(|e| format!("open header failed: {e}"))?;
-        let ok = f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0";
-        if !ok {
-            return Err("invalid SQLite header".to_string());
+enum QuickCheckOutcome {
+    Ok,
+    Corrupt(String),
+    OperationalError(String),
+}
+
+fn is_sqlite_corrupt_err(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )
+    )
+}
+
+fn reclaim_freelist(conn: &Connection) {
+    for _ in 0..64 {
+        let free: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        if free <= 0 {
+            break;
+        }
+        if conn
+            .execute_batch(&format!("PRAGMA incremental_vacuum({free});"))
+            .is_err()
+        {
+            break;
+        }
+        let remaining: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        if remaining >= free {
+            break;
         }
     }
-    let conn = Connection::open_with_flags(
+}
+
+fn quick_check_existing(path: &Path) -> QuickCheckOutcome {
+    if !path.is_file() {
+        return QuickCheckOutcome::Ok;
+    }
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => return QuickCheckOutcome::OperationalError(format!("stat failed: {e}")),
+    };
+    if meta.len() > 0 {
+        use std::io::{ErrorKind, Read};
+        let mut header = [0u8; 16];
+        let mut f = match fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) => return QuickCheckOutcome::OperationalError(format!("open header failed: {e}")),
+        };
+        match f.read_exact(&mut header) {
+            Ok(()) => {
+                if &header != b"SQLite format 3\0" {
+                    return QuickCheckOutcome::Corrupt("invalid SQLite header".to_string());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                return QuickCheckOutcome::Corrupt("truncated SQLite header".to_string());
+            }
+            Err(e) => {
+                return QuickCheckOutcome::OperationalError(format!("read header failed: {e}"));
+            }
+        }
+    }
+    let conn = match Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
-    )
-    .map_err(|e| format!("open failed: {e}"))?;
+    ) {
+        Ok(c) => c,
+        Err(e) if is_sqlite_corrupt_err(&e) => {
+            return QuickCheckOutcome::Corrupt(format!("open corrupt: {e}"));
+        }
+        Err(e) => {
+            return QuickCheckOutcome::OperationalError(format!("open failed: {e}"));
+        }
+    };
     let _ = conn.busy_timeout(Duration::from_millis(5000));
-    let res = conn
-        .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
-        .map_err(|e| format!("quick_check error: {e}"));
+    let res = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0));
     drop(conn);
     match res {
-        Ok(v) if v.eq_ignore_ascii_case("ok") => Ok(()),
-        Ok(v) => Err(format!("quick_check reported: {v}")),
-        Err(e) => Err(e),
+        Ok(v) if v.eq_ignore_ascii_case("ok") => QuickCheckOutcome::Ok,
+        Ok(v) => QuickCheckOutcome::Corrupt(format!("quick_check reported: {v}")),
+        Err(e) if is_sqlite_corrupt_err(&e) => {
+            QuickCheckOutcome::Corrupt(format!("quick_check error: {e}"))
+        }
+        Err(e) => QuickCheckOutcome::OperationalError(format!("quick_check failed: {e}")),
     }
 }
 
@@ -2049,7 +2144,7 @@ fn quarantine_corrupt_db(path: &Path, _reason: &str) -> Result<PathBuf, String> 
         fs::rename(path, &backup)
             .map_err(|e| format!("cannot quarantine corrupt history.db: {e}"))?;
     }
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let src = PathBuf::from(format!("{}{}", path.display(), suffix));
         if !src.exists() {
             continue;
@@ -2065,7 +2160,50 @@ fn quarantine_corrupt_db(path: &Path, _reason: &str) -> Result<PathBuf, String> 
             })?;
         }
     }
+    prune_old_corrupt_backups(path, 2);
     Ok(backup)
+}
+
+fn parse_corrupt_backup_order(name: &str, prefix: &str) -> (u64, u64) {
+    let suffix = name.strip_prefix(prefix).unwrap_or("");
+    let mut parts = suffix.split('.');
+    let ts = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let seq = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (ts, seq)
+}
+
+fn prune_old_corrupt_backups(path: &Path, keep: usize) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let prefix = format!("{fname}.corrupt.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut backups: Vec<((u64, u64), String, PathBuf)> = Vec::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix)
+            || name.ends_with("-wal")
+            || name.ends_with("-shm")
+            || name.ends_with("-journal")
+        {
+            continue;
+        }
+        let ord = parse_corrupt_backup_order(&name, &prefix);
+        backups.push((ord, name, ent.path()));
+    }
+    backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_path) in backups.into_iter().skip(keep) {
+        let _ = fs::remove_file(&old_path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = PathBuf::from(format!("{}{}", old_path.display(), suffix));
+            let _ = fs::remove_file(&sidecar);
+        }
+    }
 }
 
 fn chmod_sqlite_files(path: &Path) {

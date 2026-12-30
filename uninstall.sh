@@ -7,6 +7,11 @@ echo "==> stopping services"
 if [ -x /etc/init.d/zorad ]; then
 	/etc/init.d/zorad stop    >/dev/null 2>&1 || true
 	/etc/init.d/zorad disable >/dev/null 2>&1 || true
+	_w=0
+	while [ "$_w" -lt 15 ] && pidof zorad >/dev/null 2>&1; do
+		sleep 0.2 2>/dev/null || sleep 1
+		_w=$((_w + 1))
+	done
 fi
 /etc/init.d/zora-watch stop     >/dev/null 2>&1 || true
 /etc/init.d/zora-watch disable  >/dev/null 2>&1 || true

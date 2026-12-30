@@ -349,6 +349,43 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
+    post:
+      operationId: invokeModuleStatusAction
+      tags:
+        - Modules
+      summary: Invoke the module "status" broker action
+      description: >-
+        Invoke the literal "status" action on a module via module_read for read_actions on
+        readonly tokens and module_write for admin tokens, matching POST /api/v1/modules/{id}/{action}.
+        Undeclared actions or ACL mismatches return 403, invalid module identifiers or non-object
+        JSON bodies return 400, and unknown modules return 404.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ModuleId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModuleActionRequest'
+      responses:
+        '200':
+          description: Module action result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModuleActionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/v1/modules/{id}/ui/{path}:
     get:
       operationId: getModuleUiAsset

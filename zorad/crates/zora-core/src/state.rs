@@ -769,6 +769,8 @@ pub(crate) struct TrafficBaseline {
     pub tx: u64,
     #[serde(default, deserialize_with = "de_u64_lenient")]
     pub ts: u64,
+    #[serde(default)]
+    pub dev: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -90,8 +90,11 @@ start_service() {
 	if [ -n "$ZORAD_NICE" ]; then
 		procd_set_param nice "$ZORAD_NICE" 2>/dev/null || true
 	fi
-	if [ -n "$ZORAD_OOM_SCORE_ADJ" ] && grep -qs 'oom_score_adj' /lib/functions/procd.sh 2>/dev/null; then
-		procd_set_param oom_score_adj "$ZORAD_OOM_SCORE_ADJ" 2>/dev/null || true
+	if [ -n "$ZORAD_OOM_SCORE_ADJ" ]; then
+		procd_set_param env ZORAD_OOM_SCORE_ADJ="${ZORAD_OOM_SCORE_ADJ}"
+		if grep -qs 'oom_score_adj' /lib/functions/procd.sh 2>/dev/null; then
+			procd_set_param oom_score_adj "$ZORAD_OOM_SCORE_ADJ" 2>/dev/null || true
+		fi
 	fi
 	procd_close_instance
 }

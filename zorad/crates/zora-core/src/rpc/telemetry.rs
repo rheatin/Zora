@@ -557,13 +557,21 @@ impl ZoraDispatcher {
                     t += 3600;
                 }
             } else {
-                let mut t = local_day_start_ts(st);
-                let end_day = local_day_start_ts(et);
+                // Anchor daily stepping at local noon (+43200s) so DST fall-back 25h days
+                // never step onto 23:00 of the same date and double-count a day bucket.
+                let mut t = local_day_start_ts(st) + 43200;
+                let end_day = local_day_start_ts(et) + 43200;
                 while t <= end_day {
                     let k = format_local_day(t);
                     let b = bucket_at(days_map, &k);
                     merge_bucket(b);
-                    push_pt(&mut series, k.get(5..10).unwrap_or(&k).to_string(), k, b, Some(t));
+                    push_pt(
+                        &mut series,
+                        k.get(5..10).unwrap_or(&k).to_string(),
+                        k,
+                        b,
+                        Some(local_day_start_ts(t)),
+                    );
                     t += 86400;
                 }
             }
@@ -583,33 +591,40 @@ impl ZoraDispatcher {
                 push_pt(&mut series, k.get(11..13).unwrap_or(&k).to_string(), k, b, Some(t));
             }
         } else if matches!(range.as_str(), "7d" | "30d" | "90d" | "180d" | "this_week" | "this_month" | "all") {
-            let today_start = local_day_start_ts(now);
-            let start_day = match range.as_str() {
-                "7d" => today_start - 6 * 86400,
-                "30d" => today_start - 29 * 86400,
-                "90d" => today_start - 89 * 86400,
-                "180d" => today_start - 179 * 86400,
+            // Noon-anchor daily loops to avoid DST fall-back double counting.
+            let today_noon = local_day_start_ts(now) + 43200;
+            let start_noon = match range.as_str() {
+                "7d" => today_noon - 6 * 86400,
+                "30d" => today_noon - 29 * 86400,
+                "90d" => today_noon - 89 * 86400,
+                "180d" => today_noon - 179 * 86400,
                 "this_week" => {
                     let (_, _, _, _, wday) = local_tm(now);
                     let iso = if wday == 0 { 7 } else { wday as i64 };
-                    today_start - (iso - 1) * 86400
+                    today_noon - (iso - 1) * 86400
                 }
                 "this_month" => {
                     let (_, _, mday, _, _) = local_tm(now);
-                    today_start - (mday as i64 - 1) * 86400
+                    today_noon - (mday as i64 - 1) * 86400
                 }
                 _ => dkeys
                     .last()
                     .and_then(|d| parse_day_ts(d))
-                    .map(|oldest| oldest.min(today_start))
-                    .unwrap_or(today_start),
+                    .map(|oldest| (oldest + 43200).min(today_noon))
+                    .unwrap_or(today_noon),
             };
-            let mut t = start_day;
-            while t <= today_start {
+            let mut t = start_noon;
+            while t <= today_noon {
                 let k = format_local_day(t);
                 let b = bucket_at(days_map, &k);
                 merge_bucket(b);
-                push_pt(&mut series, k.get(5..10).unwrap_or(&k).to_string(), k, b, Some(t));
+                push_pt(
+                    &mut series,
+                    k.get(5..10).unwrap_or(&k).to_string(),
+                    k,
+                    b,
+                    Some(local_day_start_ts(t)),
+                );
                 t += 86400;
             }
         } else {
@@ -771,7 +786,24 @@ impl ZoraDispatcher {
             for dev in &mut devices {
                 let mac = dev.get("mac").and_then(Value::as_str).unwrap_or("");
                 let ip = dev.get("ip").and_then(Value::as_str).unwrap_or("");
-                if !mac.is_empty() && !ip.is_empty() {
+                // Never clobber an existing IdentityMode::Ip or actively merged record by
+                // re-observing from telemetry rows.
+                let preserve_existing = zora_device_id::parse_ipv4(ip)
+                    .ok()
+                    .and_then(|v4| resolver.record_by_ipv4(v4))
+                    .or_else(|| {
+                        zora_device_id::parse_ipv6(ip)
+                            .ok()
+                            .and_then(|v6| resolver.record_by_ipv6(v6))
+                    })
+                    .is_some_and(|r| {
+                        r.identity_mode == zora_device_id::IdentityMode::Ip
+                            || resolver.active_merges().any(|m| {
+                                resolver.canonical_id(&m.dst_id) == r.device_id
+                                    || resolver.canonical_id(&m.src_id) == r.device_id
+                            })
+                    });
+                if !preserve_existing && !mac.is_empty() && !ip.is_empty() {
                     let _ = crate::device_id_bridge::observe_device_ip(
                         &mut resolver,
                         mac,
@@ -786,6 +818,14 @@ impl ZoraDispatcher {
                 }
             }
         }
+
+        // Roll up merged device rows by canonical `device_id` so byte sums (dd+du+pd+pu),
+        // bps, conns, and daily breakdowns are conserved exactly across merge and undo.
+        let devices = rollup_merged_traffic_devices(devices);
+        active_hosts = devices
+            .iter()
+            .filter(|d| d.get("online").and_then(Value::as_bool).unwrap_or(false))
+            .count();
 
         let lan_info = self.read_lan_info();
         let ct_count =
@@ -1793,4 +1833,139 @@ impl ZoraDispatcher {
             "schedules": schedules,
         })
     }
+}
+
+/// Aggregate merged device rows in `trafficlive` by canonical `device_id` so exact byte sums
+/// (`direct_up + direct_dn + proxy_up + proxy_dn`), bps, connections, and daily history are
+/// conserved across `devicemerge` and cleanly split back on `devicemergeundo`.
+fn rollup_merged_traffic_devices(devices: Vec<Value>) -> Vec<Value> {
+    let mut rolled: Vec<Value> = Vec::with_capacity(devices.len());
+    let mut merged_idx: HashMap<String, usize> = HashMap::new();
+
+    for dev in devices {
+        let is_merged = dev.get("merged").and_then(Value::as_bool).unwrap_or(false);
+        let dev_id = dev
+            .get("device_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if is_merged && !dev_id.is_empty() {
+            if let Some(&idx) = merged_idx.get(dev_id) {
+                merge_traffic_device_row(&mut rolled[idx], &dev);
+            } else {
+                merged_idx.insert(dev_id.to_string(), rolled.len());
+                rolled.push(dev);
+            }
+        } else {
+            rolled.push(dev);
+        }
+    }
+
+    rolled.sort_by(|a, b| {
+        let ta = val_u64(a.get("total"));
+        let tb = val_u64(b.get("total"));
+        let ba = val_u64(a.get("up_bps")).saturating_add(val_u64(a.get("dn_bps")));
+        let bb = val_u64(b.get("up_bps")).saturating_add(val_u64(b.get("dn_bps")));
+        tb.cmp(&ta).then_with(|| bb.cmp(&ba))
+    });
+    rolled
+}
+
+fn merge_traffic_device_row(dst: &mut Value, src: &Value) {
+    let (Some(d), Some(s)) = (dst.as_object_mut(), src.as_object()) else {
+        return;
+    };
+
+    let du = val_u64(d.get("direct_up")).saturating_add(val_u64(s.get("direct_up")));
+    let dd = val_u64(d.get("direct_dn")).saturating_add(val_u64(s.get("direct_dn")));
+    let pu = val_u64(d.get("proxy_up")).saturating_add(val_u64(s.get("proxy_up")));
+    let pd = val_u64(d.get("proxy_dn")).saturating_add(val_u64(s.get("proxy_dn")));
+    let total = du.saturating_add(dd).saturating_add(pu).saturating_add(pd);
+    d.insert("direct_up".to_string(), json!(du));
+    d.insert("direct_dn".to_string(), json!(dd));
+    d.insert("proxy_up".to_string(), json!(pu));
+    d.insert("proxy_dn".to_string(), json!(pd));
+    d.insert("direct".to_string(), json!(du.saturating_add(dd)));
+    d.insert("proxy".to_string(), json!(pu.saturating_add(pd)));
+    d.insert("up".to_string(), json!(du.saturating_add(pu)));
+    d.insert("dn".to_string(), json!(dd.saturating_add(pd)));
+    d.insert("total".to_string(), json!(total));
+
+    let du_b = val_u64(d.get("direct_up_bps")).saturating_add(val_u64(s.get("direct_up_bps")));
+    let dd_b = val_u64(d.get("direct_dn_bps")).saturating_add(val_u64(s.get("direct_dn_bps")));
+    let pu_b = val_u64(d.get("proxy_up_bps")).saturating_add(val_u64(s.get("proxy_up_bps")));
+    let pd_b = val_u64(d.get("proxy_dn_bps")).saturating_add(val_u64(s.get("proxy_dn_bps")));
+    d.insert("direct_up_bps".to_string(), json!(du_b));
+    d.insert("direct_dn_bps".to_string(), json!(dd_b));
+    d.insert("proxy_up_bps".to_string(), json!(pu_b));
+    d.insert("proxy_dn_bps".to_string(), json!(pd_b));
+    d.insert("up_bps".to_string(), json!(du_b.saturating_add(pu_b)));
+    d.insert("dn_bps".to_string(), json!(dd_b.saturating_add(pd_b)));
+
+    for key in ["conns", "direct_conns", "proxy_conns"] {
+        let sum = val_u64(d.get(key)).saturating_add(val_u64(s.get(key)));
+        d.insert(key.to_string(), json!(sum));
+    }
+
+    for key in ["online", "blocked", "ct_capped"] {
+        let b = d.get(key).and_then(Value::as_bool).unwrap_or(false)
+            || s.get(key).and_then(Value::as_bool).unwrap_or(false);
+        d.insert(key.to_string(), json!(b));
+    }
+
+    let ct_lim = val_u64(d.get("ct_limit")).max(val_u64(s.get("ct_limit")));
+    d.insert("ct_limit".to_string(), json!(ct_lim));
+
+    for key in ["name", "mac", "ip", "ingress", "ingress_tag", "alias_key", "merge_key"] {
+        let empty = d.get(key).and_then(Value::as_str).unwrap_or("").is_empty();
+        if empty {
+            if let Some(sv) = s.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                d.insert(key.to_string(), json!(sv));
+            }
+        }
+    }
+    if d.get("rule").is_none_or(Value::is_null) {
+        if let Some(sr) = s.get("rule").filter(|v| !v.is_null()) {
+            d.insert("rule".to_string(), sr.clone());
+        }
+    }
+    d.insert("merged".to_string(), json!(true));
+
+    // Merge per-day device rows by `"day"` key (descending).
+    let mut by_day: HashMap<String, [u64; 4]> = HashMap::new();
+    for arr_opt in [
+        d.get("days").and_then(Value::as_array),
+        s.get("days").and_then(Value::as_array),
+    ] {
+        if let Some(arr) = arr_opt {
+            for item in arr {
+                let Some(day) = item.get("day").and_then(Value::as_str).filter(|v| !v.is_empty())
+                else {
+                    continue;
+                };
+                let e = by_day.entry(day.to_string()).or_insert([0; 4]);
+                e[0] = e[0].saturating_add(val_u64(item.get("du")));
+                e[1] = e[1].saturating_add(val_u64(item.get("dd")));
+                e[2] = e[2].saturating_add(val_u64(item.get("pu")));
+                e[3] = e[3].saturating_add(val_u64(item.get("pd")));
+            }
+        }
+    }
+    let mut day_keys: Vec<String> = by_day.keys().cloned().collect();
+    day_keys.sort_by(|a, b| b.cmp(a));
+    let merged_days: Vec<Value> = day_keys
+        .into_iter()
+        .map(|day| {
+            let [d_du, d_dd, d_pu, d_pd] = by_day[&day];
+            json!({
+                "day": day,
+                "du": d_du, "dd": d_dd, "pu": d_pu, "pd": d_pd,
+                "direct": d_du.saturating_add(d_dd),
+                "proxy": d_pu.saturating_add(d_pd),
+                "up": d_du.saturating_add(d_pu),
+                "dn": d_dd.saturating_add(d_pd),
+                "total": d_du.saturating_add(d_dd).saturating_add(d_pu).saturating_add(d_pd),
+            })
+        })
+        .collect();
+    d.insert("days".to_string(), Value::Array(merged_days));
 }

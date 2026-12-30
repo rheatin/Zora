@@ -218,6 +218,36 @@ impl ZoraDispatcher {
         let exp = self.rpc_expire().await;
         let sc = self.rpc_schedeval().await;
 
+        // 4a-bis. Self-heal standalone `zora_block` / `zora_limit` tables if kernel table is
+        // missing or flushed while rules exist (never touches `fw4`).
+        if self.cfg.run_nft_selfcheck {
+            let has_block_rules = !read_json_object_fresh(&self.state_path("blocked.json")).is_empty()
+                || !read_json_object_fresh(&self.state_path("blocked_ips.json")).is_empty()
+                || read_json_object_fresh(&self.state_path("ports.json"))
+                    .get("rules")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rules| {
+                        rules
+                            .iter()
+                            .any(|r| r.get("enabled").and_then(Value::as_bool) != Some(false))
+                    });
+            if has_block_rules {
+                let block_ok = crate::netlink::query_nft_table_summary("zora_block", &[])
+                    .map(|s| s.table_exists && s.chains.values().any(|&c| c > 0))
+                    .unwrap_or(false);
+                if !block_ok {
+                    let _ = self.reconcile_zora_block().await;
+                }
+            }
+            let has_limits = read_json_object_fresh(&self.state_path("limits.json"))
+                .get("rules")
+                .and_then(Value::as_array)
+                .is_some_and(|r| !r.is_empty());
+            if has_limits {
+                let _ = self.reconcile_zora_limit().await;
+            }
+        }
+
         // 4b. Auto-resume paused domain adblock when paused_until has elapsed (SIGHUP only).
         // Respect in-process monotonic pause deadline so a +56y NTP jump after a pre-NTP pause
         // never prematurely unpauses adblock (re-anchoring `paused_until` on disk instead).
@@ -569,6 +599,23 @@ impl ZoraDispatcher {
         self.flush_appstats_and_devapps_with_mono(now, mono_now, force);
         self.flush_history_db_async(now, mono_now, force).await;
         let _ = self.logs_bridge.flush_pending_async().await;
+        let logs_prune_due = force || {
+            let last_mono = self
+                .ckpt_flush_mono
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get("logs_db_prune")
+                .copied()
+                .unwrap_or(0);
+            last_mono == 0 || mono_now.saturating_sub(last_mono) >= FLASH_CHECKPOINT_SEC
+        };
+        if logs_prune_due {
+            let _ = self.logs_bridge.prune_and_vacuum_async(now as i64).await;
+            self.ckpt_flush_mono
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert("logs_db_prune".to_string(), mono_now.max(1));
+        }
         if force {
             self.logs_bridge.checkpoint_truncate_async().await;
         }
@@ -1357,11 +1404,7 @@ impl ZoraDispatcher {
                 "autoban",
                 &format!("auto-banned {ip} after {count} {kind} failures"),
             );
-            let audit_path = self.state_path("block-audit.log");
-            if let Ok(mut af) = OpenOptions::new().create(true).append(true).open(&audit_path) {
-                let _ = writeln!(af, "{now}\tip_auto_ban\t-\t{ip}\tauto: {count} {kind} failures");
-                let _ = fs::set_permissions(&audit_path, fs::Permissions::from_mode(0o644));
-            }
+            self.audit_block("ip_auto_ban", "-", Some(ip), &note);
         }
 
         // Clear hits for this IP after auto-ban

@@ -2448,16 +2448,19 @@ async fn test_backupcreate_backuprestore_and_seam_compat_rpcs() {
     // 4. Module broker fallback keys & stringified JSON params (invalid JSON -> HTTP 400).
     let st = disp
         .rpc_module_status(&json!({ "module": "zora.autodirect" }))
+        .await
         .unwrap();
     assert_eq!(st["enabled"], true);
     assert_eq!(st["verified"], true);
     assert!(st["limits"]["max_rss_mb"].as_u64().unwrap() > 0);
     let rd_str = disp
         .rpc_module_read(&json!({ "module": "zora.autodirect", "action": "status", "params": "{}" }))
+        .await
         .unwrap();
     assert_eq!(rd_str["success"], true);
     let bad_json = disp
         .rpc_module_read(&json!({ "id": "zora.autodirect", "action": "status", "params": "{bad" }))
+        .await
         .unwrap_err();
     assert!(bad_json.starts_with("[HTTP 400]"));
 
@@ -2499,4 +2502,101 @@ async fn test_backupcreate_backuprestore_and_seam_compat_rpcs() {
     assert_eq!(clean["success"], true);
     let st_after = disp.rpc_storagestatus();
     assert_eq!(st_after["logs_db_bytes"], 0);
+}
+
+#[tokio::test]
+async fn test_trafficlive_ip_mode_merge_conserves_exact_byte_sum_and_undo() {
+    let state_td = TestDir::new("tl-merge-state");
+    let tmp_td = TestDir::new("tl-merge-tmp");
+    let sd = state_td.path();
+    let td = tmp_td.path();
+
+    // Two Docker/IP-mode clients (02:42:* -> IdentityMode::Ip).
+    fs::write(
+        td.join("dhcp.leases"),
+        "1893456000 02:42:ac:11:00:02 172.17.0.2 app-a *\n\
+         1893456000 02:42:ac:11:00:03 172.17.0.3 app-b *\n",
+    )
+    .unwrap();
+    let today = format_local_day(now_unix_secs() as i64);
+    fs::write(
+        td.join("zora-traffic-hist.json"),
+        format!(
+            r#"{{"hours":{{}},"days":{{"{today}":{{"du":600,"dd":800,"pu":1000,"pd":1200,"wrx":2000,"wtx":1600,"dev":{{"172.17.0.2":[100,200,300,400],"172.17.0.3":[500,600,700,800]}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+
+    let disp = build_test_dispatcher(sd, td).await;
+    let list = disp.rpc_list(&json!({}));
+    let list_devs = list["devices"].as_array().unwrap();
+    let id_a = list_devs
+        .iter()
+        .find(|d| d["ip"] == "172.17.0.2")
+        .unwrap()["device_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id_b = list_devs
+        .iter()
+        .find(|d| d["ip"] == "172.17.0.3")
+        .unwrap()["device_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Pre-merge: 2 separate rows, exact sum = 3600.
+    let tl_before = RpcDispatcher::dispatch(&disp, "trafficlive", json!({ "range": "today" }))
+        .await
+        .unwrap();
+    let devs_before = tl_before["devices"].as_array().unwrap();
+    assert_eq!(devs_before.len(), 2);
+    let sum_before: u64 = devs_before
+        .iter()
+        .map(|d| d["total"].as_u64().unwrap_or(0))
+        .sum();
+    assert_eq!(sum_before, 3600);
+
+    // Merge IP-mode record A -> B.
+    let merge = disp.rpc_devicemerge(&json!({ "src_id": id_a, "dst_id": id_b }));
+    assert_eq!(merge["success"], true, "devicemerge failed: {merge}");
+    let alias_key = merge["alias_key"].as_str().unwrap().to_string();
+
+    // Call trafficlive twice to confirm observing IPs NEVER clobbers the active IP-mode merge.
+    for _ in 0..2 {
+        let tl_merged = RpcDispatcher::dispatch(&disp, "trafficlive", json!({ "range": "today" }))
+            .await
+            .unwrap();
+        let devs_merged = tl_merged["devices"].as_array().unwrap();
+        assert_eq!(devs_merged.len(), 1, "merged rows must roll up into 1 canonical row");
+        let m = &devs_merged[0];
+        assert_eq!(m["device_id"], id_b);
+        assert_eq!(m["merged"], true);
+        assert_eq!(m["alias_key"], alias_key);
+        assert_eq!(m["merge_key"], alias_key);
+        assert_eq!(m["direct_up"], 600);
+        assert_eq!(m["direct_dn"], 800);
+        assert_eq!(m["proxy_up"], 1000);
+        assert_eq!(m["proxy_dn"], 1200);
+        assert_eq!(m["total"], 3600);
+        assert_eq!(tl_merged["totals"]["total_bytes"], 3600);
+    }
+
+    // Undo merge -> cleanly splits back into 2 separate rows with exact original bytes conserved.
+    let undo = disp.rpc_devicemergeundo(&json!({ "alias_key": alias_key }));
+    assert_eq!(undo["success"], true, "devicemergeundo failed: {undo}");
+
+    let tl_after = RpcDispatcher::dispatch(&disp, "trafficlive", json!({ "range": "today" }))
+        .await
+        .unwrap();
+    let devs_after = tl_after["devices"].as_array().unwrap();
+    assert_eq!(devs_after.len(), 2, "undo must cleanly split merged rows back apart");
+    let sum_after: u64 = devs_after
+        .iter()
+        .map(|d| d["total"].as_u64().unwrap_or(0))
+        .sum();
+    assert_eq!(sum_after, 3600);
+    assert!(devs_after
+        .iter()
+        .all(|d| d.get("merged").and_then(Value::as_bool) != Some(true)));
 }

@@ -225,6 +225,28 @@ pub fn serve_connection(
     }
 }
 
+/// Serve one connected L2 client against shared state; returns `Ok(true)` when
+/// `WireRequest::Stop` was handled so the listener can exit cleanly.
+pub fn serve_connection_shared(
+    mut stream: UnixStream,
+    module: &std::sync::Mutex<ExampleModule>,
+) -> Result<bool, ModuleError> {
+    loop {
+        let Some(request) = read_frame_opt::<_, WireRequest>(&mut stream)? else {
+            return Ok(false);
+        };
+        let is_stop = matches!(request, WireRequest::Stop);
+        let response = {
+            let mut guard = module.lock().unwrap_or_else(|e| e.into_inner());
+            handle_request(&mut guard, &request)
+        };
+        write_frame(&mut stream, &response)?;
+        if is_stop {
+            return Ok(true);
+        }
+    }
+}
+
 /// Run the example manifest validation check (used by installers as a hello probe).
 pub fn hello_probe(package_dir: &std::path::Path) -> Result<ModuleManifest, ModuleError> {
     let manifest_path = package_dir.join("manifest.json");

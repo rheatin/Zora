@@ -748,6 +748,7 @@ async fn wait_watch_true(mut rx: watch::Receiver<bool>) {
 
 async fn run_serve(opts: ServeOptions) -> Result<(), String> {
     init_tracing();
+    apply_oom_score_adj_from_env();
 
     info!(
         version = VERSION,
@@ -944,6 +945,7 @@ async fn run_serve(opts: ServeOptions) -> Result<(), String> {
         }
     }
 
+    dispatcher.shutdown_modules();
     drop(dispatcher);
     drop(ebpf);
     geoip.close_all();
@@ -954,6 +956,37 @@ async fn run_serve(opts: ServeOptions) -> Result<(), String> {
 
     info!("zorad shut down cleanly");
     Ok(())
+}
+
+/// Apply `ZORAD_OOM_SCORE_ADJ` (clamped `-1000..=1000`) to `/proc/self/oom_score_adj` on Linux
+/// so OpenWrt 25.12 procd reliably sets OOM priority even when procd lacks `oom_score_adj`.
+fn apply_oom_score_adj_from_env() {
+    let Ok(raw) = std::env::var("ZORAD_OOM_SCORE_ADJ") else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(parsed) = trimmed.parse::<i32>() else {
+        warn!(value = trimmed, "ignoring invalid ZORAD_OOM_SCORE_ADJ");
+        return;
+    };
+    let clamped = parsed.clamp(-1000, 1000);
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(e) = std::fs::write("/proc/self/oom_score_adj", format!("{clamped}\n")) {
+            warn!(
+                oom_score_adj = clamped,
+                error = %e,
+                "could not write /proc/self/oom_score_adj (non-root or restricted)"
+            );
+        } else {
+            info!(oom_score_adj = clamped, "applied /proc/self/oom_score_adj");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = clamped;
 }
 
 fn build_serve_runtime() -> std::io::Result<tokio::runtime::Runtime> {

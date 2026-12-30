@@ -239,8 +239,12 @@ impl ZoraDispatcher {
         }
         let mut history_db = None;
         let history_path = crate::state::resolve_history_db_path(&cfg.state_dir, &sp);
+        let startup_tier = crate::state::classify_storage_tier(
+            mem_mb,
+            crate::state::free_mb_for_path(&history_path),
+        );
         if !cfg.read_only {
-            match crate::history_db::HistoryDb::open_writable(&history_path) {
+            match crate::history_db::HistoryDb::open_writable_for_tier(&history_path, startup_tier) {
                 Ok(mut db) => {
                     if let Err(e) = db.import_json_if_needed(&cfg.state_dir, &cfg.tmp_dir, now_sec)
                     {
@@ -260,10 +264,6 @@ impl ZoraDispatcher {
             .as_ref()
             .map(|db| db.sqlite_only_enabled())
             .unwrap_or(false);
-        let startup_tier = crate::state::classify_storage_tier(
-            mem_mb,
-            crate::state::free_mb_for_path(&history_path),
-        );
         let startup_supports_1s =
             !cfg.read_only && startup_tier != crate::state::StorageTier::Tiny;
         let startup_tier_code = Self::encode_storage_tier(startup_tier);
@@ -1059,7 +1059,14 @@ impl ZoraDispatcher {
                     installed_new = true;
                 }
 
-                let new_db = match crate::history_db::HistoryDb::open_writable(&target_owned) {
+                let target_tier = crate::state::classify_storage_tier(
+                    read_meminfo().total_mb,
+                    crate::state::free_mb_for_path(&target_owned),
+                );
+                let new_db = match crate::history_db::HistoryDb::open_writable_for_tier(
+                    &target_owned,
+                    target_tier,
+                ) {
                     Ok(db) => db,
                     Err(e) => {
                         restore_target(
@@ -1507,27 +1514,33 @@ impl ZoraDispatcher {
         )
     }
 
+    pub fn shutdown_modules(&self) {
+        self.module_broker.shutdown();
+    }
+
     pub(crate) fn rpc_module_list(&self) -> Value {
         self.module_broker.list()
     }
 
-    pub(crate) fn rpc_module_status(&self, params: &Value) -> Result<Value, String> {
+    pub(crate) async fn rpc_module_status(&self, params: &Value) -> Result<Value, String> {
         let id = extract_module_id(params);
         self.module_broker
             .status(id)
+            .await
             .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
     }
 
-    pub(crate) fn rpc_module_read(&self, params: &Value) -> Result<Value, String> {
+    pub(crate) async fn rpc_module_read(&self, params: &Value) -> Result<Value, String> {
         let id = extract_module_id(params);
         let action = params.get("action").and_then(Value::as_str).unwrap_or("").trim();
         let action_params = extract_module_params(params)?;
         self.module_broker
             .read(id, action, &action_params)
+            .await
             .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
     }
 
-    pub(crate) fn rpc_module_write(&self, params: &Value) -> Result<Value, String> {
+    pub(crate) async fn rpc_module_write(&self, params: &Value) -> Result<Value, String> {
         let id = extract_module_id(params);
         let action = params.get("action").and_then(Value::as_str).unwrap_or("").trim();
         let action_params = extract_module_params(params)?;
@@ -1537,12 +1550,14 @@ impl ZoraDispatcher {
             .unwrap_or(false);
         self.module_broker
             .write(id, action, &action_params, allow_read_for_admin)
+            .await
             .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
     }
 
-    pub(crate) fn rpc_module_manage(&self, params: &Value) -> Result<Value, String> {
+    pub(crate) async fn rpc_module_manage(&self, params: &Value) -> Result<Value, String> {
         self.module_broker
             .manage(params)
+            .await
             .map_err(|e| format!("[HTTP {}] {}", e.status, e.message))
     }
 
@@ -1607,7 +1622,14 @@ impl ZoraDispatcher {
                         if let Some(db) = guard.as_mut() {
                             db.vacuum_into(&tmp_out)
                         } else if active_hist_path.is_file() {
-                            let mut db = crate::history_db::HistoryDb::open_writable(&active_hist_path)?;
+                            let tier = crate::state::classify_storage_tier(
+                                read_meminfo().total_mb,
+                                crate::state::free_mb_for_path(&active_hist_path),
+                            );
+                            let mut db = crate::history_db::HistoryDb::open_writable_for_tier(
+                                &active_hist_path,
+                                tier,
+                            )?;
                             db.vacuum_into(&tmp_out)
                         } else {
                             Err("history.db is not active".to_string())
@@ -1740,7 +1762,11 @@ impl ZoraDispatcher {
                 let new_hist_path = crate::state::resolve_history_db_path(&state_dir, &pol);
                 let mut sqlite_only = None;
                 let mut aliases = None;
-                match crate::history_db::HistoryDb::open_writable(&new_hist_path) {
+                let new_hist_tier = crate::state::classify_storage_tier(
+                    read_meminfo().total_mb,
+                    crate::state::free_mb_for_path(&new_hist_path),
+                );
+                match crate::history_db::HistoryDb::open_writable_for_tier(&new_hist_path, new_hist_tier) {
                     Ok(db) => {
                         sqlite_only = Some(db.sqlite_only_enabled());
                         aliases = Some(db.load_device_aliases());
@@ -1792,16 +1818,26 @@ impl ZoraDispatcher {
                     let mut hist_guard = hist_db.lock().unwrap_or_else(|e| e.into_inner());
                     drop(hist_guard.take());
                     crate::ops::remove_sqlite_sidecars(&active_hist_path);
+                    let hist_tier = crate::state::classify_storage_tier(
+                        read_meminfo().total_mb,
+                        crate::state::free_mb_for_path(&active_hist_path),
+                    );
                     let bytes = match crate::ops::copy_file_atomic(&canon_source, &active_hist_path, 0o644) {
                         Ok(n) => n,
                         Err(e) => {
-                            if let Ok(prev) = crate::history_db::HistoryDb::open_writable(&active_hist_path) {
+                            if let Ok(prev) = crate::history_db::HistoryDb::open_writable_for_tier(
+                                &active_hist_path,
+                                hist_tier,
+                            ) {
                                 *hist_guard = Some(prev);
                             }
                             return Err(e);
                         }
                     };
-                    let new_db = crate::history_db::HistoryDb::open_writable(&active_hist_path)?;
+                    let new_db = crate::history_db::HistoryDb::open_writable_for_tier(
+                        &active_hist_path,
+                        hist_tier,
+                    )?;
                     let sqlite_only = new_db.sqlite_only_enabled();
                     let aliases = new_db.load_device_aliases();
                     *hist_guard = Some(new_db);
@@ -1936,6 +1972,7 @@ impl ZoraDispatcher {
                 .map(crate::device_id_bridge::record_to_json)
                 .unwrap_or(Value::Null)
         };
+        self.snapshots.clear();
         json!({
             "success": true,
             "alias_key": record.alias_key,
@@ -1971,6 +2008,7 @@ impl ZoraDispatcher {
                 let _ = db.delete_device_alias(alias_key);
             }
         }
+        self.snapshots.clear();
         json!({ "success": true, "alias_key": alias_key })
     }
 
@@ -2004,6 +2042,8 @@ impl ZoraDispatcher {
             .resolve_record(&dev_id)
             .map(crate::device_id_bridge::record_to_json)
             .unwrap_or(Value::Null);
+        drop(resolver);
+        self.snapshots.clear();
         json!({ "success": true, "device": rec_json })
     }
 }

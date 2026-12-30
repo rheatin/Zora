@@ -14,7 +14,10 @@ use crate::error::DeviceError;
 pub const SHARED_MAC_GRACE_DEFAULT: Duration = Duration::from_secs(30);
 pub const SHARED_MAC_ACTIVE_TTL_DEFAULT: Duration = Duration::from_secs(300);
 pub const DEFAULT_MAX_TRACKED_MACS: usize = 4096;
-pub const DEFAULT_MAX_DEVICES: usize = 65_536;
+pub const DEFAULT_MAX_DEVICES: usize = 4096;
+pub const MAX_IPV4S_PER_DEVICE: usize = 8;
+pub const MAX_IPV6S_PER_DEVICE: usize = 16;
+pub const IDLE_DEVICE_PRUNE_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdentityMode {

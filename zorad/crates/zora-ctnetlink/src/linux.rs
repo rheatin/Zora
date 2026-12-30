@@ -240,7 +240,7 @@ mod platform {
                     if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
                         return Ok(());
                     }
-                    if raw == libc::EINTR {
+                    if raw == libc::EINTR || raw == libc::ENOBUFS {
                         continue;
                     }
                     return Err(Error::Io {

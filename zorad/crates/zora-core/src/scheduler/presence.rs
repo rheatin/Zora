@@ -622,11 +622,14 @@ impl ZoraDispatcher {
                 entry.insert("miss_count".to_string(), json!(0));
                 if !was_online {
                     let off_ts = val_u64(entry.get("offline_since"));
-                    let off_dur = if off_ts > 0 && now > off_ts {
+                    let mut off_dur = if off_ts > 0 && now > off_ts {
                         now - off_ts
                     } else {
                         0
                     };
+                    if mono_now > 0 && off_dur > mono_now {
+                        off_dur = mono_now;
+                    }
                     entry.insert("online".to_string(), json!(true));
                     entry.insert("online_since".to_string(), json!(now));
                     entry.insert("offline_since".to_string(), json!(0));
@@ -691,11 +694,14 @@ impl ZoraDispatcher {
                         if misses >= PRESENCE_OFFLINE_MISS_LIMIT {
                             let ev_ts = if ls > 0 { ls } else { now };
                             let os_ts = val_u64(entry.get("online_since"));
-                            let dur = if os_ts > 0 && ev_ts > os_ts {
+                            let mut dur = if os_ts > 0 && ev_ts > os_ts {
                                 ev_ts - os_ts
                             } else {
                                 0
                             };
+                            if mono_now > 0 && dur > mono_now {
+                                dur = mono_now;
+                            }
                             entry.insert("online".to_string(), json!(false));
                             entry.insert("online_since".to_string(), json!(0));
                             entry.insert("offline_since".to_string(), json!(ev_ts));
@@ -753,6 +759,13 @@ impl ZoraDispatcher {
             entry.insert("slots".to_string(), Value::Object(slots));
             devs_map.insert(mac, Value::Object(entry));
         }
+
+        // Prune monotonic seen cache to keys still retained in devs_map so evicted/ephemeral
+        // MACs never accumulate across multi-year uptime.
+        self.presence_seen_mono
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| devs_map.contains_key(k));
 
         if events.len() > PRESENCE_MAX_EVENTS {
             events.truncate(PRESENCE_MAX_EVENTS);
