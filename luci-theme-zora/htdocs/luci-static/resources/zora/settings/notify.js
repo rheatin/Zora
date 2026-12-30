@@ -199,21 +199,19 @@ return baseclass.extend({
 							'<p class="zora-muted-note" style="margin:0;">' +
 								esc(L('上次已发: ', 'Last sent: ')) + '<span class="mono">' + esc(lastReportDay || L('暂无', 'None')) + '</span>' +
 							'</p>' +
-							'<div class="zora-form-grid-2">' +
-								'<label class="zora-field"><span>' + esc(L('发送时间 (次日 0–23 时)', 'Digest Hour (Next Day 0–23)')) + '</span><select class="zora-select tabular" id="zora-ac-hour">' + dgHourOpts + '</select></label>' +
-								'<label class="zora-field"><span>' + esc(L('Top N 数量 (1–10)', 'Top N (1–10)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-top', min: 1, max: 10, step: 1, value: ac.report_top !== undefined ? ac.report_top : 3 }) + '</label>' +
-							'</div>' +
-							'<div class="zora-form-grid-2">' +
-								'<div><div class="zora-field-label" style="margin-bottom:6px;">' + esc(L('消息格式', 'Message Format')) + '</div>' +
+							'<div class="zora-dg-inline-row">' +
+								'<label class="zora-field zora-dg-compact-field" title="' + esc(L('次日 0–23 时', 'Next day 0–23h')) + '"><span>' + esc(L('发送时间', 'Hour')) + '</span><select class="zora-select tabular" id="zora-ac-hour" style="width:auto;min-width:86px;">' + dgHourOpts + '</select></label>' +
+								'<label class="zora-field zora-dg-compact-field" title="' + esc(L('排行数量 1–10', 'Top N items (1–10)')) + '"><span>' + esc(L('Top N 数量', 'Top N')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-top', min: 1, max: 10, step: 1, value: ac.report_top !== undefined ? ac.report_top : 3 }) + '</label>' +
+								'<div class="zora-field zora-dg-compact-field"><span>' + esc(L('消息格式', 'Format')) + '</span>' +
 									'<div class="seg-control" id="zora-dg-format">' +
 										'<button type="button" class="seg-btn' + (dgFormat === 'compact' ? ' is-active' : '') + '" data-dg-format="compact">' + esc(L('精简', 'Compact')) + '</button>' +
 										'<button type="button" class="seg-btn' + (dgFormat === 'detailed' ? ' is-active' : '') + '" data-dg-format="detailed">' + esc(L('详细', 'Detailed')) + '</button>' +
 									'</div>' +
 								'</div>' +
-								'<div><div class="zora-field-label" style="margin-bottom:6px;">' + esc(L('发送模式', 'Delivery Mode')) + '</div>' +
+								'<div class="zora-field zora-dg-compact-field"><span>' + esc(L('发送模式', 'Mode')) + '</span>' +
 									'<div class="seg-control" id="zora-dg-mode">' +
 										'<button type="button" class="seg-btn' + (dgMode === 'always' ? ' is-active' : '') + '" data-dg-mode="always">' + esc(L('每天发送', 'Always')) + '</button>' +
-										'<button type="button" class="seg-btn' + (dgMode === 'anomaly_only' ? ' is-active' : '') + '" data-dg-mode="anomaly_only">' + esc(L('仅异常', 'Anomaly only')) + '</button>' +
+										'<button type="button" class="seg-btn' + (dgMode === 'anomaly_only' ? ' is-active' : '') + '" data-dg-mode="anomaly_only">' + esc(L('仅异常', 'Anomaly')) + '</button>' +
 									'</div>' +
 								'</div>' +
 							'</div>' +

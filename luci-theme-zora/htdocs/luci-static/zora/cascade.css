@@ -3941,6 +3941,14 @@ html[data-zora-mode="dark"] .zora-nt-channel, html[data-darkmode="true"] .zora-n
 .zora-nt-channel > .zora-compact-row { background: transparent !important; border: 0 !important; box-shadow: none !important; border-radius: 0; padding: 9px 12px; }
 .zora-nt-route-panel { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 12px; border-top: 1px solid var(--hairline); background: var(--surface-recessed); }
 .zora-nt-route-panel[hidden] { display: none !important; }
+.zora-dg-inline-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 14px; }
+.zora-dg-compact-field { flex: 0 0 auto; width: auto; min-width: 0; }
+.zora-dg-compact-field > span { white-space: nowrap; }
+.zora-dg-compact-field .zora-cselect-wrap { width: auto; }
+.zora-dg-compact-field .zora-cselect-trigger.is-form,
+.zora-dg-compact-field .zora-select { width: auto; min-width: 86px; height: 34px; min-height: 34px; }
+.zora-dg-compact-field .zora-stepper,
+.zora-dg-compact-field .seg-control { height: 34px; box-sizing: border-box; }
 .zora-dg-preview-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 14px; background: var(--surface-recessed); border: 1px solid var(--hairline-strong); }
 .zora-dg-preview-box[hidden] { display: none !important; }
 .zora-dg-preview-body { margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--surface-well); border: 1px solid var(--hairline); color: var(--ink-primary); font-size: var(--fs-sm); line-height: 1.55; white-space: pre-wrap; word-break: break-word; overflow-x: auto; max-height: 340px; }
