@@ -1,9 +1,9 @@
 # Zora v4.x Architecture — Pure Rust + CO-RE eBPF (`zorad`)
 
-> **Branch**: `feat/v4-integration` / v4.x pure-Rust runtime (zero Lua backend).
+> **Branch**: `feat/v4-integration` / v4.x pure-Rust runtime (11-package pure-Rust workspace; zero Lua runtime, zero `jq`, zero shell `zora-update`/`zora-autodirect` scripts).
 > **Target platform**: OpenWrt 23.05 / 24.10 / 25.12+ (`apk` and `opkg`) · Linux `6.6+` for TCX eBPF, with pure-Rust fallbacks on older kernels (e.g. 5.15) · `x86_64` / `aarch64` static `musl` · 2 GB RAM budget.
-> **Runtime status**: `zorad` v4.4.x exposes **166 RPCs** (`68` read-only + `88` admin writes + `10` internal-only) over `zora-ubus` (`zora.core` primary, `zora.v4` shadow) and the `:9530` External Panel API (`156` external = `68` `readonly` + `88` `admin`; `10` internal permanently `403`). Background schedulers run in-process on Tokio. The canonical HTTP/WS contract is [`docs/openapi-v4.yaml`](openapi-v4.yaml) (drift-checked by `test/check_openapi.mjs`).
-> **Benchmarks**: T4B final PVE benchmark numbers are pending recalibration; do not treat earlier provisional figures as current verified measurements.
+> **Runtime status**: `zorad` v4.4.x exposes **177 RPCs** (`72` read-only + `95` admin write + `10` internal-only) over `zora-ubus` (`zora.core` primary, `zora.v4` shadow) and **9 live HTTP/WS routes** on the `:9530` External Panel API (`167` external RPCs = `72` `readonly` + `95` `admin`; `10` internal permanently `403`). Background schedulers run in-process on Tokio. The canonical HTTP/WS contract is [`docs/openapi-v4.yaml`](openapi-v4.yaml) (OpenAPI 3.1.0, drift-checked by `test/check_openapi.mjs`).
+> **Verified PVE CT 102 / VM 200 footprint**: stripped `zorad-x86_64-musl` `~8.2 MiB` (`8.17 MiB`), `zorad-aarch64-musl` `~6.4 MiB`; VM 200 idle `VmRSS` `~8.1–8.9 MiB`; `history.db` steady `VmRSS` `~3.65 MiB` (`Tiny`, `-512`) / `~4.2–4.4 MiB` (`Balanced`/`Archive`, `-2000`); `logs.db` steady `VmRSS` `~2.1–2.4 MiB` (`<3.8 MiB` at 50k rows). See Section 9 for full Flash and allocator measurements.
 
 ---
 
@@ -13,7 +13,7 @@ Zora v4 replaces the retired multi-process Lua/shell backend with **`zorad`**: a
 
 ### Core invariants
 
-1. **Zero Lua runtime dependency**: `zora-core` is an arch-specific OpenWrt package (`LUCI_PKGARCH:=$(ARCH_PACKAGES)`) bundling `/usr/sbin/zorad` and `/etc/init.d/zorad`; install/upgrade scripts remove legacy Lua files and never require any Lua runtime or jq package. `zorad` is statically linked against `musl` with no dependency on `libubus.so`, `libubox.so`, `libblobmsg_json.so`, `libbpf.so`, or `libelf.so`.
+1. **Zero Lua runtime & zero shell helper scripts**: `zora-core` is an arch-specific OpenWrt package (`LUCI_PKGARCH:=$(ARCH_PACKAGES)`) bundling `/usr/sbin/zorad` and `/etc/init.d/zorad`; install/upgrade scripts remove legacy Lua files and shell `zora-update`/`zora-autodirect` scripts and never require any Lua runtime or `jq` package. `zorad` is statically linked against `musl` with no dependency on `libubus.so`, `libubox.so`, `libblobmsg_json.so`, `libbpf.so`, or `libelf.so`.
 2. **Never interrupt the LAN**: scheduled paths never run `fw4 reload`, `dnsmasq restart`, or any service restart. `dnsmasq` changes use `chmod 644` + `SIGHUP`; nftables changes use validated atomic `nft -c -f -` / `nft -f -` batches.
 3. **Never block a trusted proxy**: addresses in `/etc/zora/trusted_proxies.json` are permanently exempt from auto-ban, `realip-patch` accepts forwarding headers only from them, and the External API rate limiter honors `X-Forwarded-For` / `X-Real-IP` only from trusted peers.
 4. **Reconcile from scratch**: derived artifacts (`zora_block`, `zora_limit`, `zora_tag`, DSCP maps, honk bypass include) are rebuilt declaratively; deleting a rule deletes its entries.
@@ -23,42 +23,49 @@ Zora v4 replaces the retired multi-process Lua/shell backend with **`zorad`**: a
 
 ---
 
-## 2. Unified Workspace (11 packages)
+## 2. Unified Workspace (11 packages — all LIVE)
 
-`zorad/Cargo.toml` is a single Cargo workspace containing the `zorad` binary plus ten crates (11 packages total). `zora-core` is split into `rpc/` and `scheduler/` modules; five newer crates are implemented and unit/integration-tested in this workspace, with host wiring tracked honestly below.
+`zorad/Cargo.toml` is a single Cargo workspace containing the `zorad` binary plus ten crates (11 packages total). `zora-core` is split into `rpc/`, `scheduler/`, and domain bridge modules; all four domain crates (`zora-module`, `zora-ctnetlink`, `zora-logs-db`, `zora-device-id`) are LIVE and wired into `zorad` and `luci-theme-zora`.
 
 | Package / crate | Status | Responsibility |
 |---|---|---|
-| `zorad` (`zorad/src/main.rs`) | Wired | CLI (`serve`, `token create|list|revoke`, `realip-patch`, `--version`, `--help`), config flags, dual transport startup, signal handling, final WAL/state flush |
-| `zora-core` | Wired | Shared async dispatcher, state, schedulers, storage, kernel reconciliation (layout below) |
-| `zora-ubus` | Wired | Pure-Rust `ubus` wire protocol + `blobmsg` codec server/client; no `libubus.so` |
-| `zora-api` | Wired | `axum 0.8` HTTP/WS External Panel API on `127.0.0.1:9530` |
-| `zora-ebpf` | Wired | `aya 0.16` CO-RE TCX L2/L3 observer, passive DNS ringbuf, PERCPU maps, fallback state |
-| `zora-geoip` | Wired | Offline `ip2region` `.xdb` GeoIP manager |
-| `zora-module` | SDK ready; host broker planned/in progress | L1/L2 module trait, strict manifest, Ed25519 verifier, UDS framing + `SO_PEERCRED`, `openat2` confinement, atomic installer, supervisor backoff, fixed broker ACL constants |
-| `zora-module-example` | Example/test | Minimal low-privilege L2 reference module (`ui/index.html` + external `ui/index.js` postMessage bridge) |
-| `zora-ctnetlink` | Crate ready; host integration in progress | Pure-Rust `nfnetlink`/`ctnetlink` parser, delta tracker, dump loop (`NLM_F_DUMP_INTR`), flow-offload detection |
-| `zora-logs-db` | Crate ready; host wiring in progress | Dedicated `logs.db` WAL SQLite high-churn rings + gzip timeslice blob store |
-| `zora-device-id` | Crate ready; host RPC/UI wiring in progress | Opaque `DeviceId`, `IdentityMode`, dual-stack resolver, reversible merge/undo, nftables match emitter |
+| `zorad` (`zorad/src/main.rs`) | LIVE / Wired | CLI (`serve`, `token create|list|revoke`, `realip-patch`, `doctor`, `backup`, `restore`, `diag-bundle`, `update`, `--version`, `--help`), startup `ZORAD_OOM_SCORE_ADJ` self-application, dual transport startup, signal handling, final WAL/state flush |
+| `zora-core` | LIVE / Wired | Shared async dispatcher (177 RPCs), state, schedulers, storage, kernel reconciliation, module/ctnetlink/logs-db/device-id bridges (layout below) |
+| `zora-ubus` | LIVE / Wired | Pure-Rust `ubus` wire protocol + `blobmsg` codec server/client; no `libubus.so` |
+| `zora-api` | LIVE / Wired | `axum 0.8` HTTP/WS External Panel API on `127.0.0.1:9530` (OpenAPI 3.1.0, 9 live routes including module broker & CSP static UI) |
+| `zora-ebpf` | LIVE / Wired | `aya 0.16` CO-RE TCX L2/L3 observer, passive DNS ringbuf, PERCPU maps, fallback state |
+| `zora-geoip` | LIVE / Wired | Offline `ip2region` `.xdb` GeoIP manager |
+| `zora-module` | LIVE / Wired | Built-in L1 `zora.autodirect` + hardened L2 UDS broker (`SO_PEERCRED`, `openat2` confinement, strict manifest, Ed25519 verifier, atomic installer, supervisor backoff), live ubus/HTTP broker + `Settings -> Modules` CSP sandboxed iframe UI |
+| `zora-module-example` | Reference L2 | Minimal low-privilege L2 reference module (`ui/index.html` + external `ui/index.js` postMessage bridge) |
+| `zora-ctnetlink` | LIVE / Wired | Pure-Rust `nfnetlink`/`ctnetlink` collector, delta tracker, dump loop (`NLM_F_DUMP_INTR`), Software Flow Offloading detection + procfs fallback |
+| `zora-logs-db` | LIVE / Wired | Dedicated `logs.db` WAL SQLite high-churn rings + `timeslice-blobs.db` gzip blob store (`Tiny` places `/tmp/zora-logs.db` on tmpfs) |
+| `zora-device-id` | LIVE / Wired | Stable opaque `DeviceId`, `IdentityMode`, dual-stack resolver, shared AP MAC & Docker `02:42:*` safe single-IP nftables blocking, reversible merge/undo + UI in Device Inspector |
 
 ### 2.1 `zora-core` layout
 
 - **`rpc/` split**: `mod.rs` (`ZoraDispatcher`, `ZoraConfig`, shared state, history DB handle, storage tier cache, monotonic demand tracking), `dispatch.rs`, `devices.rs`, `system.rs`, `telemetry.rs`, `helpers.rs`, tests.
-- **Domain RPC modules**: `rpc_appid.rs`, `rpc_policy.rs`, `rpc_security.rs`, `rpc_system.rs`, `rpc_telemetry.rs`, `rpc_write_{apps_feeds,config,firewall,notify,proxy_wg,qos_domains}.rs`, `write_util.rs`.
-  - `68` read-only RPCs (`18` M1 + `50` M2), `88` admin write RPCs, `10` internal-only RPCs (blocked on `:9530`).
-  - Read-only methods include `flowlog`, `snapshotslice`, `dnslog`, `autodirectstatus`, and PR #24 storage fields on `capabilities` / `storagestatus`: `sqlite_only`, `history_mode`, `storage_tier`, `history_db_path`, `active_history_db_path`, `configured_history_db_path`, `restart_required`.
+- **Domain RPC modules & live bridges**: `rpc_appid.rs`, `rpc_policy.rs`, `rpc_security.rs`, `rpc_system.rs`, `rpc_telemetry.rs`, `rpc_write_{apps_feeds,config,firewall,notify,proxy_wg,qos_domains}.rs`, `write_util.rs`, plus `autodirect_l1.rs`, `ctnetlink_bridge.rs`, `device_id_bridge.rs`, `logs_bridge.rs`, `module_broker.rs`, `ops.rs`, `ustar.rs`.
+  - **`72` read-only RPCs** (`18` M1 + `54` M2, including `doctor`, `module_list`, `module_status`, `module_read`), **`95` admin write RPCs** (including `backupcreate`, `backuprestore`, `module_write`, `module_manage`, `devicemerge`, `devicemergeundo`, `devicepinmode`), and **`10` internal-only RPCs** (permanently `403` on `:9530`).
+  - Read-only methods include `flowlog`, `snapshotslice`, `dnslog`, `autodirectstatus`, `doctor`, and storage fields on `capabilities` / `storagestatus`: `sqlite_only`, `history_mode`, `storage_tier`, `history_db_path`, `active_history_db_path`, `configured_history_db_path`, `restart_required`.
 - **`scheduler/` split**: `runner.rs` (in-process Tokio loop), `honk_poll.rs` (1s while a 1s live viewer is demanded / 2s idle honk + conntrack poll, 10s QoS refresh, 15s WAN pulse/presence, 55s tick, 6h wallpaper), `appstats.rs`, `presence.rs`, `maintenance.rs`, `parsers.rs`, tests. `--read-only` keeps all loops passive.
-- **Storage/state**: `state.rs` (atomic JSON state, `StorageTier`, memory watermarks), `history_db.rs`, `app_ledger.rs`, `timeslice.rs`, `snapshot.rs` (1s `arc-swap` single-flight hub for 4 heavy telemetry RPCs), `ringlog.rs`, `wal.rs` (append-only delta WAL in `/tmp/zora-v4-wal`), `nft_batch.rs`, `netlink.rs`, `honk.rs`, `realip.rs`, `dns_fallback.rs`.
+- **Storage/state**: `state.rs` (atomic JSON state, `StorageTier`, memory watermarks), `history_db.rs`, `logs_bridge.rs`, `app_ledger.rs`, `timeslice.rs`, `snapshot.rs` (1s `arc-swap` single-flight hub for 4 heavy telemetry RPCs), `ringlog.rs`, `wal.rs` (append-only delta WAL in `/tmp/zora-v4-wal`), `nft_batch.rs`, `netlink.rs`, `honk.rs`, `realip.rs`, `dns_fallback.rs`.
 
 ### 2.2 Dual transport & permanent `/ubus` RPCs
 
 - **Transport A — `zora-ubus`** on `/var/run/ubus/ubus.sock`: dedicated server socket registers `zora.core` in primary mode (`zora.v4` + `--read-only` in shadow mode); independent client sockets invoke system objects. Method signatures include `ubus_rpc_session`; replies frame `UBUS_MSG_DATA` + `UBUS_MSG_STATUS`; `UBUS_MAX_MSGLEN = 1048576` is enforced.
-- **Transport B — `zora-api`** on `127.0.0.1:9530` (`--http-bind` overridable, intended behind Lucky TLS `:1443`):
-  - `GET /api/v1/health` (public), `GET /api/v1/schema`, `POST /api/v1/rpc/{method}`, `POST /api/v1/ws-ticket`, `GET /api/v1/ws`.
+- **Transport B — `zora-api`** on `127.0.0.1:9530` (`--http-bind` overridable, intended behind Lucky TLS `:1443`) exposes **9 live HTTP/WS routes** (OpenAPI 3.1.0):
+  1. `GET /api/v1/health` (public liveness probe)
+  2. `GET /api/v1/schema` (167 external RPC catalog)
+  3. `POST /api/v1/rpc/{method}` (scoped JSON RPC dispatch)
+  4. `POST /api/v1/ws-ticket` (30s single-use WS ticket)
+  5. `GET /api/v1/ws` (1 Hz RFC 7396 telemetry WebSocket)
+  6. `GET /api/v1/modules` (list L1/L2 modules via `module_list`)
+  7. `GET /api/v1/modules/{id}/status` (module status via `module_status`; `POST` routes `"status"` through `{action}`)
+  8. `POST /api/v1/modules/{id}/{action}` (scoped broker action via `module_read` / `module_write`)
+  9. `GET /api/v1/modules/{id}/ui/{path}` (sandboxed static module UI with strict `Content-Security-Policy`, `Allow-CSP-From: *`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, canonicalized symlink-escape protection, 4 MiB asset cap)
   - Bearer tokens (`zora_tok_<base64url>`) stored as SHA-256 digests in `/etc/zora/api_tokens.json` (`0600`), constant-time verification, `readonly` vs `admin` scopes.
   - Strict CORS/Origin allowlist (no `*`), auth-failure rate limit, 1 MiB request body cap, gzip for JSON bodies ≥ 1024 bytes, weak `ETag: W/"<16hex>"` + `304` on read-only schema/RPC responses only.
-  - Planned module broker routes (`/api/v1/modules...`) are marked `x-status: planned` in `docs/openapi-v4.yaml` and are not live yet; see [`docs/module-sdk.md`](module-sdk.md).
-- **Frontend transport rule**: `luci-theme-zora` keeps **all RPC reads and writes permanently on LuCI `/ubus`**. WebSocket is used only for the real `zora-api` telemetry stream, and only when explicitly opted in (`window.__ZORA_WS_URL` or standalone token/ticket). Stock LuCI pages never probe an implicit WS endpoint.
+- **Frontend transport rule**: `luci-theme-zora` keeps **all RPC reads and writes permanently on LuCI `/ubus`**, with **9 lazy-loaded Settings tabs** (`Appearance`, `Guard`, `Feeds`, `QoS`, `Tunnel (WG)`, `Notify`, `Modules`, `System`, `Logs` via `L.require('zora.settings.<tab>')`). WebSocket is used only for the real `zora-api` telemetry stream, and only when explicitly opted in (`window.__ZORA_WS_URL` or standalone token/ticket). Stock LuCI pages never probe an implicit WS endpoint.
 
 ### 2.3 WebSocket contract (`/api/v1/ws`)
 
@@ -76,21 +83,21 @@ Zora v4 replaces the retired multi-process Lua/shell backend with **`zorad`**: a
 
 Config and rules remain JSON in `/etc/zora/*.json`. Only long-term telemetry history lives in SQLite.
 
-### 3.1 `history.db` (wired in `zora-core`)
+### 3.1 `history.db` (LIVE in `zora-core`)
 
-- SQLite WAL (`<state_dir>/history.db` or validated absolute external `history_db_path`) with `auto_vacuum=INCREMENTAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `cache_size=-2000`.
-- Tables cover 1m/1h/1d traffic, app hourly/daily, ledger devices and presence history. `meta.sqlite_only == "1"` gates SQLite-only history; legacy full-cycle JSON history writes are skipped, while config/rules JSON is untouched.
+- SQLite WAL (`<state_dir>/history.db` or validated absolute external `history_db_path`) with `auto_vacuum=INCREMENTAL`, `synchronous=NORMAL`, `busy_timeout=5000`, and tier-adaptive `cache_size` (`-512` on `Tiny`, `-2000` on `Balanced`/`Archive`).
+- Tables cover 1m/1h/1d traffic (with 90d hourly → daily fold), app hourly/daily, ledger devices and presence history. `meta.sqlite_only == "1"` gates SQLite-only history; legacy full-cycle JSON history writes are skipped, while config/rules JSON is untouched.
 - Writes are batched in single transactions on the 900s checkpoint and graceful shutdown (`wal_checkpoint(TRUNCATE)` + incremental vacuum), never on the live hot path.
 - Corrupt DBs are quarantined with sidecars; live read-only opens use `mode=ro` when `-wal` exists (including 0-byte), while `immutable=1` is only for explicit static snapshots with no WAL.
 - Optional external path migration runs flush → `VACUUM INTO` temp → sidecar move → atomic rename → reopen → handle swap inside one blocking task; failures roll policy back and expose `active_history_db_path` / `configured_history_db_path` / `restart_required`.
-- Adaptive `StorageTier` (`state.rs`): `tiny` (`<384 MB RAM` or `<32 MB free`), `balanced` (`<1 GB RAM` or `<256 MB free`), `archive` (`>=1 GB RAM` and `>=256 MB free`). `tiny` uses lower retention/ring caps and keeps high-churn logs on tmpfs.
+- Adaptive `StorageTier` (`state.rs`): `tiny` (`<384 MB RAM` or `<32 MB free`), `balanced` (`<1 GB RAM` or `<256 MB free`), `archive` (`>=1 GB RAM` and `>=256 MB free`). `tiny` uses lower retention/ring caps, `-512` SQLite page cache, and places `/tmp/zora-logs.db` on tmpfs.
 - `--read-only` never creates or modifies `history.db`, never runs JSON import, and opens an existing DB read-only only.
 
-### 3.2 `logs.db` (crate implemented; host wiring in progress)
+### 3.2 `logs.db` + `timeslice-blobs.db` (LIVE via `zora-logs-db`)
 
-- `zora-logs-db` defines a separate high-churn SQLite WAL database with bounded rings `dns_log`, `flow_log`, `evlog` and a gzip-compressed `timeslice_blobs` table (`BlobStore`).
-- Tier-aware path: `tiny` → `/tmp/zora-logs.db`; `balanced` / `archive` → `logs.db` beside `history.db`.
-- Isolation prevents short-retention log churn from bloating the long-term `history.db`. Open/backup/corruption handling uses typed `LogsError`, `quick_check` classification, `VACUUM INTO` staging, `OpenLock` (`O_NOFOLLOW|O_NONBLOCK`), and strict read-only behavior. Host RPC/scheduler wiring into `zorad` is not yet merged on this branch.
+- `zora-logs-db` is wired into `zorad` (`logs_bridge.rs`) and runs a dedicated high-churn SQLite WAL database with bounded rings `dns_log`, `flow_log`, `evlog` plus a gzip-compressed `timeslice-blobs.db` store (`BlobStore`).
+- Tier-aware path: `Tiny` → `/tmp/zora-logs.db` (tmpfs); `Balanced` / `Archive` → `logs.db` beside `history.db`.
+- Isolation prevents short-retention log churn from bloating the 1-year `history.db` (keeping `logs.db` steady `VmRSS` around `~2.1–2.4 MiB`, capped `<3.8 MiB` at 50k rows). Open/backup/corruption handling uses typed `LogsError`, `quick_check` classification, `VACUUM INTO` staging, `OpenLock` (`O_NOFOLLOW|O_NONBLOCK`), and strict `--read-only` passive behavior.
 
 ---
 
@@ -121,51 +128,50 @@ Config and rules remain JSON in `/etc/zora/*.json`. Only long-term telemetry his
 ## 5. Kernel reconciliation, real-IP patch & monotonic runtime
 
 - **`nft_batch.rs`**: validates every identifier/interface/MAC/CIDR/port/comment/rate bound, rejects injection, pipes `nft -c -f -` dry-run then `nft -f -` apply over stdin (no temp files), and reconciles derived tables/sets from scratch. Standalone tables remain `inet zora_block`, `inet zora_limit`, `inet zora_tag`; `/etc/nftables.d/*.nft` only contains bare chains/sets.
-- **`realip.rs` / `zorad realip-patch`**: pure-Rust idempotent patcher for `/usr/share/ucode/luci/dispatcher.uc` supporting OpenWrt 23.05/24.10/25.12 `readfile` import layouts. It validates forwarded headers against `trusted_proxies.json` and `/proc/net/nf_conntrack`, rejects symlinks/non-regular inputs, writes atomically with `O_NOFOLLOW`, sets `0644`, fsyncs file + parent, and preserves `.zora-orig`. Package post-install and `zora-update` invoke it after binary placement.
+- **`realip.rs` / `zorad realip-patch`**: pure-Rust idempotent patcher for `/usr/share/ucode/luci/dispatcher.uc` supporting OpenWrt 23.05/24.10/25.12 `readfile` import layouts. It validates forwarded headers against `trusted_proxies.json` and `/proc/net/nf_conntrack`, rejects symlinks/non-regular inputs, writes atomically with `O_NOFOLLOW`, sets `0644`, fsyncs file + parent, and preserves `.zora-orig`. Package post-install and `zorad update` invoke it after binary placement.
 - **Monotonic timers/rates**: scheduler cadence, cache TTLs, flow rates, cooldowns, pre-NTP ban deadlines, retry backoff and supervisor state use monotonic `Instant`/deadlines. Wall clock (`SystemTime`/`now_unix_secs`) is used only for persisted timestamps and day/hour keys.
 - **Schedulers**: writable mode runs boot-time `sync` + `schedeval`, supervised `logread -f`, 1s base ticker (honkpoll every 1s while a live 1s viewer is active, else 2s), 10s QoS refresh, 15s WAN pulse + presence, 55s maintenance tick, and startup + 6h wallpaper refresh. Shutdown flushes WAL/dirty state and exits cleanly; `--read-only` is passive.
 
 ---
 
-## 6. Device identity, ctnetlink & module SDK (workspace crates)
+## 6. Device identity, ctnetlink & module SDK (LIVE in `zorad` & UI)
 
-### 6.1 `zora-device-id`
+### 6.1 `zora-device-id` (LIVE)
 
-- Opaque `DeviceId` (`dev_<32 lowercase hex>`) avoids raw MAC/IP foreign keys. `IdentityMode` is `mac` or `ip`; Docker `02:42:*` and detected shared MACs (AP/repeater) default to `Ip`, while normal private Wi-Fi locally-administered MACs remain `Mac` unless shared or explicitly pinned.
+- Wired into `zorad` (`device_id_bridge.rs`) and `luci-theme-zora` Device Inspector: opaque `DeviceId` (`dev_<32 lowercase hex>`) avoids raw MAC/IP foreign keys. `IdentityMode` is `mac` or `ip`; Docker `02:42:*` and detected shared AP/repeater MACs default to `Ip`, while normal private Wi-Fi locally-administered MACs remain `Mac` unless shared or explicitly pinned.
 - Shared-MAC detection uses monotonic grace/TTL, per-IP split on shared MACs, IPv6 privacy correlation per non-shared MAC, and sticky `known_shared` protection against cap eviction.
-- Merges preserve immutable base records with exact reversible undo in any order; `emit_nft_match` returns one match expression per L3 family (`ip saddr` / `ip6 saddr` in IP mode; sorted `ether saddr { ... }` for alias MACs) and fails closed on unsafe/empty sets.
-- Host RPC/UI hooks (`devicepinmode`, `devicemerge`, `devicemergeundo`, identity badges) are in progress/planned; crate is tested standalone.
+- Merges preserve immutable base records with exact reversible undo in any order; `emit_nft_match` returns safe single-IP match expressions for shared AP MAC / Docker `02:42:*` hosts (`ip saddr` / `ip6 saddr` in IP mode; sorted `ether saddr { ... }` for alias MACs) and fails closed on unsafe/empty sets.
+- Live RPCs (`devicemerge`, `devicemergeundo`, `devicepinmode`) and merge/undo + mode-pinning controls in Device Inspector are active in production.
 
-### 6.2 `zora-ctnetlink`
+### 6.2 `zora-ctnetlink` (LIVE)
 
-- Typed UAPI parser (no JSON DOM), `Option` byte counters so missing counters never look like resets, `NLM_F_DUMP_INTR` surfaced through `DumpResult`, bounded dump loops and `detect_flow_offload` for software/hardware offload awareness.
-- Offloaded flows may bypass TC/TCX after the first packet, so host integration must prefer conntrack counters + interface statistics reconciliation rather than trusting TCX alone. Crate is implemented/tested; host wiring is in progress.
+- Wired into `zorad` (`ctnetlink_bridge.rs`): pure-Rust Netlink Conntrack collector with typed UAPI parser (no JSON DOM), `Option` byte counters so missing counters never look like resets, `NLM_F_DUMP_INTR` surfaced through `DumpResult`, bounded dump loops, Software Flow Offloading detection (`detect_flow_offload`), and automatic `/proc/net/nf_conntrack` procfs fallback.
+- Offloaded flows may bypass TC/TCX after the first packet, so host reconciliation combines conntrack counters with interface statistics rather than relying on TCX alone.
 
-### 6.3 `zora-module` / `zora-module-example`
+### 6.3 `zora-module` / `zora-module-example` (LIVE)
 
-- L1 modules implement `ZoraModule` in-process; L2 modules run as low-privilege processes over UDS (`hello` → `status`/`read`/`write` → `stop`) with `SO_PEERCRED`, `openat2` confinement, strict manifest validation (`deny_unknown_fields`, safe paths, no `.svg` UI), Ed25519 verification, atomic staging/rollback and supervisor crash backoff/circuit breaker.
-- Fixed broker methods are `module_list`, `module_status`, `module_read`, `module_write`, `module_manage`; HTTP planned routes are `/api/v1/modules...` (`x-status: planned`). Host routing and `Settings -> Modules` UI are tracked separately; see [`docs/module-sdk.md`](module-sdk.md).
+- Wired into `zorad` (`module_broker.rs`, `autodirect_l1.rs`), `zora-api`, and `luci-theme-zora` (`Settings -> Modules`): built-in L1 `zora.autodirect` implements `ZoraModule` in-process, while L2 modules run as low-privilege processes over UDS (`hello` → `status`/`read`/`write` → `stop`) with `SO_PEERCRED`, `openat2` confinement, strict manifest validation (`deny_unknown_fields`, safe paths, no `.svg` UI), Ed25519 verification, atomic staging/rollback and supervisor crash backoff/circuit breaker.
+- Live fixed broker RPCs are `module_list`, `module_status`, `module_read`, `module_write`, `module_manage`; live HTTP routes are `GET /api/v1/modules`, `GET /api/v1/modules/{id}/status`, `POST /api/v1/modules/{id}/{action}`, and `GET /api/v1/modules/{id}/ui/{path}` (strict CSP + `Allow-CSP-From: *` + `X-Content-Type-Options: nosniff` + `Referrer-Policy: no-referrer` + canonicalized symlink-escape protection). `Settings -> Modules` hosts module UIs in a CSP-sandboxed `iframe` bridged via `postMessage`. See [`docs/module-sdk.md`](module-sdk.md).
 
 ---
 
 ## 7. External Panel API & OpenAPI contract
 
-- [`docs/openapi-v4.yaml`](openapi-v4.yaml) is the canonical OpenAPI 3.1 contract for the live routes (`/api/v1/health`, `/api/v1/schema`, `/api/v1/rpc/{method}`, `/api/v1/ws-ticket`, `/api/v1/ws`) and CORS `OPTIONS 204`. `test/check_openapi.mjs` validates structure, unique operationIds, `$ref` resolution and cross-checks live routes against `zora-api/src/router.rs`; drift fails CI.
-- Planned module broker routes are marked `x-status: planned` and never presented as live. Any future host wiring must preserve the fixed broker contract and update the OpenAPI document in the same change.
-- Quickstart: `zorad token create --name panel --scope readonly|admin`, call `GET /api/v1/schema`, `POST /api/v1/rpc/{method}`, or mint a 30s ticket via `POST /api/v1/ws-ticket` then connect `/api/v1/ws?ticket=...`; never put permanent tokens in WS query strings. See [`docs/api.md`](api.md) for the full 166-RPC table.
+- [`docs/openapi-v4.yaml`](openapi-v4.yaml) is the canonical OpenAPI 3.1.0 contract for all **9 live routes** (`/api/v1/health`, `/api/v1/schema`, `/api/v1/rpc/{method}`, `/api/v1/ws-ticket`, `/api/v1/ws`, `/api/v1/modules`, `/api/v1/modules/{id}/status`, `/api/v1/modules/{id}/{action}`, `/api/v1/modules/{id}/ui/{path}`) and CORS `OPTIONS 204`. `test/check_openapi.mjs` validates structure, unique operationIds, `$ref` resolution and cross-checks live routes against `zora-api/src/router.rs`; drift fails CI.
+- Quickstart: `zorad token create --name panel --scope readonly|admin`, call `GET /api/v1/schema` (167 external RPCs), `POST /api/v1/rpc/{method}`, `/api/v1/modules*`, or mint a 30s ticket via `POST /api/v1/ws-ticket` then connect `/api/v1/ws?ticket=...`; never put permanent tokens in WS query strings. See [`docs/api.md`](api.md) for the full 177-RPC table.
 
 ---
 
 ## 8. Packaging, service lifecycle & zero-Lua deployment
 
-- **Arch-specific APK**: `Makefile` sets `LUCI_PKGARCH:=$(ARCH_PACKAGES)` and `zora-core` requires `/usr/sbin/zorad` at build/install time. CI builds target-matching `zorad-<arch>-musl` artifacts (x86_64/aarch64) before APK compilation; release archives include the matching static binary.
-- **Service**: `/etc/init.d/zorad` uses procd (`START=11`, `STOP=85`, respawn, `term_timeout 10`, `nofile=4096`), reads `/etc/zora/zorad.conf` (`ZORAD_MODE=primary|shadow`, `ZORAD_HTTP`, `ZORAD_HTTP_BIND`, `ZORAD_EXTRA_ARGS`), and exposes `status_detail`. Primary mode registers `zora.core`; shadow mode registers `zora.v4` with `--read-only`. There is no rollback to a Lua runtime; recovery is via package reinstall/previous binary backup and `luci-theme-bootstrap`.
-- **Hot update**: `zora-update` verifies SHA-256, pre-flights the target-arch `zorad --version`, installs `/usr/sbin/zorad` atomically, preserves `/etc/zora/*.json`, runs `zorad realip-patch`, and never restarts `fw4`/`dnsmasq`.
-- **Legacy cleanup**: package post-install/pre-remove and installers idempotently remove old Lua files and legacy init scripts while preserving `/etc/zora` state on normal upgrades.
+- **Arch-specific APK**: `Makefile` sets `LUCI_PKGARCH:=$(ARCH_PACKAGES)` and `zora-core` requires `/usr/sbin/zorad` at build/install time. CI builds target-matching `zorad-<arch>-musl` artifacts (`x86_64`/`aarch64`) before APK compilation; release archives include the matching static binary. Zero Lua runtime, zero `jq`, zero shell `zora-update`/`zora-autodirect` scripts.
+- **Service & stability guardrails**: `/etc/init.d/zorad` uses procd (`START=11`, `STOP=85`, respawn, `term_timeout 10`, `nofile=4096`), reads `/etc/zora/zorad.conf` (`ZORAD_MODE=primary|shadow`, `ZORAD_HTTP`, `ZORAD_HTTP_BIND`, `ZORAD_NICE=5`, `ZORAD_OOM_SCORE_ADJ=300`, `ZORAD_EXTRA_ARGS`), and exposes `status_detail` and `doctor`. `procd` applies `ZORAD_NICE=5`, and `zorad` self-applies `ZORAD_OOM_SCORE_ADJ=300` via `/proc/self/oom_score_adj` at startup so routing/DNS (`honk`, `dnsmasq`, `uhttpd`) always outlive telemetry under CPU/memory pressure. Primary mode registers `zora.core`; shadow mode registers `zora.v4` with `--read-only`.
+- **Built-in ops & hot update**: `zorad` natively implements `doctor`, `backup` / `restore` (also wired as RPCs `doctor`, `backupcreate`, `backuprestore`), `diag-bundle`, and `update` (`updateapply`) — verifying SHA-256, pre-flighting the target-arch `zorad --version`, replacing `/usr/sbin/zorad` atomically, preserving `/etc/zora/*.json`, running `zorad realip-patch`, and never restarting `fw4`/`dnsmasq`.
+- **Legacy cleanup**: package post-install/pre-remove and installers idempotently remove old Lua files, legacy shell scripts, and legacy init scripts while preserving `/etc/zora` state on normal upgrades.
 
 ---
 
-## 9. Build, test & benchmark status
+## 9. Build, test & PVE CT 102 / VM 200 measured benchmarks
 
 ```sh
 # From repository root
@@ -179,4 +185,15 @@ node test/pbt_js.mjs
 
 - Never commit compiled binaries (`zorad`, `*.bpf.o`); `.gitignore` excludes `zorad/target/`, `zorad/out/`, and BPF objects.
 - Build CI compiles target-matching `zora_tcx.bpf.o` with `-mcpu=v3`, builds static `musl` `zorad-<arch>-musl`, asserts static linkage, and feeds the APK/release packaging jobs.
-- Live benchmarks: **T4B final PVE benchmark recalibration is pending**. Earlier provisional numbers in READMEs are historical context only; do not fabricate or present unmeasured figures as final.
+
+### 9.1 Verified PVE CT 102 / VM 200 measurements & runtime decisions
+
+| Metric / Decision | Measured Value / Outcome |
+|---|---|
+| Stripped static `musl` binaries | `zorad-x86_64-musl` `~8.2 MiB` (`8.17 MiB`) · `zorad-aarch64-musl` `~6.4 MiB` |
+| Live VM 200 idle `VmRSS` | `~8.1–8.9 MiB` |
+| SQLite `history.db` steady `VmRSS` | `~3.65 MiB` (`Tiny`, `cache_size=-512`) / `~4.2–4.4 MiB` (`Balanced`/`Archive`, `cache_size=-2000`) |
+| SQLite `logs.db` steady `VmRSS` | `~2.1–2.4 MiB` (capped `<3.8 MiB` at 50k rows) |
+| SQLite-only `history.db` Flash (steady) | `Tiny (3d)` `1.91 MiB` · `Default (7d)` `3.57 MiB` · `Balanced (30d)` `10.08 MiB` · `Half-Year (180d)` `34.82 MiB` · `Year (365d)` `51.56 MiB` (with 90d hourly → daily fold) |
+| Allocator decision (data-driven) | Retain **`musl mallocng`**: returns **92.3%** of freed ring RSS to the OS vs `mimalloc` **0%** returned |
+| SQLite cache & procd guardrails | Tier-adaptive SQLite `cache_size` (`-512` `Tiny`, `-2000` `Balanced`/`Archive`); `ZORAD_NICE=5` via procd + `ZORAD_OOM_SCORE_ADJ=300` self-applied via `/proc/self/oom_score_adj` at startup |

@@ -46,11 +46,11 @@ Zora（`zora-core` / `zorad` + `luci-theme-zora`）面向 OpenWrt 23.05–25.12+
 ## 核心特性
 
 - **零构建 Liquid Glass 主题壳** — 原生 ucode + Vanilla JS，支持暗色 / 浅色 / 跟随系统、Flat / Liquid Glass 质感切换、纯色与壁纸、中英实时同步及移动端底部抽屉。
-- **纯 Rust + CO-RE eBPF 引擎（`zorad`）** — 静态 `musl` 二进制，零 Lua 运行时依赖；Linux `6.6+` 零重定位 TCX 与 `honk` 共存，旧内核自动降级为纯 Rust `AF_PACKET` cBPF / conntrack 采集。
+- **纯 Rust + CO-RE eBPF 引擎（`zorad`）** — 11 包纯 Rust 工作区编译的静态 `musl` 二进制，零 Lua 运行时、零 `jq`、零 `zora-update`/`zora-autodirect` Shell 脚本；Linux `6.6+` 零重定位 TCX 与 `honk` 共存，旧内核自动降级为纯 Rust `AF_PACKET` cBPF / `ctnetlink`（含软件流卸载检测与 procfs 回退）。
 - **四向实时遥测与时刻透视** — 直连/代理 × 上/下行实时波形、离线世界拓扑、24 小时设备上下线动态，任意时间点一键下钻设备、应用、连接与 DNS。
 - **精准规则与零中断防护** — 独立 `nftables` 表（`inet zora_block` / `zora_limit` / `zora_tag`）与 `dnsmasq SIGHUP` 热加载，原子批处理 `nft -c -f -` 校验，绝不触发 `fw4 reload`。
-- **能力自适应与安全回退** — 无代理、无 `qosmate`、无 `tcpdump` 均可优雅降级；支持 `luci-theme-bootstrap` 一键回退与 `zorad` 服务状态诊断。
-- **开放外部面板 API** — 内置 `:9530` HTTP/WebSocket API（166 个 RPC，其中 156 个外部 RPC、Token 权限隔离、`1 Hz` RFC 7396 增量推送与 `auth_ok`/一次性票据鉴权）。
+- **能力自适应与安全回退** — 无代理、无 `qosmate`、无 `tcpdump` 均可优雅降级；支持 `luci-theme-bootstrap` 一键回退与 `zorad doctor` 服务状态诊断。
+- **开放外部面板 API 与模块 Broker** — 内置 `:9530` HTTP/WebSocket API（OpenAPI 3.1.0，**9 条实时路由**、**177 个 RPC**：`72` 读 + `95` 写 = `167` 外部 RPC，`10` 内部方法严禁外部调用；含 Token 权限隔离、`1 Hz` RFC 7396 增量推送、`auth_ok`/一次性票据鉴权与 CSP 沙箱模块 UI）。
 
 ---
 
@@ -171,13 +171,13 @@ opkg install tcpdump wireguard-tools
 </details>
 
 <details>
-<summary><strong>功能全景（14 张 Bento 卡片 · 7 个抽屉 · 8 栏设置）</strong></summary>
+<summary><strong>功能全景（14 张 Bento 卡片 · 7 个抽屉 · 9 栏设置）</strong></summary>
 
 **仪表盘卡片（默认显示 13 张，`QoS` 检测到 `qosmate` 后可启用）**
 
 | 卡片 | 核心能力 | 依赖 / 降级 |
 |---|---|---|
-| 终端 `Clients` | 4 向分流、搜索、排序、区间联动、终端透视 | 无代理时仅显示直连 |
+| 终端 `Clients` | 4 向分流、稳定 `device_id`、共享 AP MAC/Docker `02:42:*` 安全单 IP 封禁、终端透视与合并撤销 | 无代理时仅显示直连 |
 | 网关 `Gateway` | CPU/内存/连接/磁盘、GeoIP、STUN NAT、快捷动作 | 缺 `.xdb` 跳过归属地 |
 | 实时 `Real-Time` | 镜像 SVG 波形、`3m–All` + 日历、框选缩放、时刻透视 | 无代理时仅直连波形 |
 | 拓扑 `Topology` | 离线世界地图、出口/入口/账本视图、节点切换 | 无代理隐藏代理弧线 |
@@ -186,13 +186,13 @@ opkg install tcpdump wireguard-tools
 | 延迟 `Latency` | 站点 HTTP 探针 + Proxy/WAN/DNS 延迟曲线 + 分流自检 | 无 `honk` 隐藏代理曲线 |
 | 应用 `Apps` | 被动 AppID 排行、`今日 / 7天 / 自定义`、按应用/设备 | 仅基于域名/IP，绝不纯端口猜 |
 | 连接 `Flows` | 实时四元组流、冻结、行内归类、一键封禁域名/IP | 无代理仅直连 conntrack |
-| 自动直连 `Auto-Direct` | 内置 L1 巡检兜底域名、直连测速、加入直连或指定策略组 | 写入需 `honk` 或兼容规则集；其他代理只读 |
+| 自动直连 `Auto-Direct` | 内置 L1 模块（`zora.autodirect`）巡检兜底域名、直连测速、加入直连或指定策略组 | 写入需 `honk` 或兼容规则集；其他代理只读 |
 | 安全 `Security` | 登录审计、待审新设备、24h 攻击源 GeoIP、规则对账 | 反代真实 IP 需 `zorad realip-patch` |
 | 域名 `Domains` | DNSSEC、被动学习样本、拦截排行（`1h–All`）与放行 | 样本需 eBPF / `logqueries` / `tcpdump` |
 | 宵禁 `Curfew` | 设备分组、三档隔离范围、永久/定时断网、端口模板 | `inet zora_block` 开箱即用 |
 | 队列 `QoS` *(opt-in)* | 5 级 HFSC/CAKE 队列占比、DSCP 标记流与直连规则 | 需 `qosmate`；仅对直连流量生效 |
 
-**7 个右侧抽屉与全局能力**：终端/应用/终端-应用透视器、时刻透视（4 级回溯）、时段终端明细、拓扑节点与代理账本、分流 IP 自检、分组与端口规则、流归类/组件库/WG 二维码/热更新弹窗；全局支持 `⌘K` 命令面板、8 栏设置中心（外观、防护、订阅、流控、隧道、通知、系统、日志；标签页模块按需懒加载）。
+**7 个右侧抽屉与全局能力**：终端/应用/终端-应用透视器（含设备合并/撤销与身份模式锁定）、时刻透视（4 级回溯）、时段终端明细、拓扑节点与代理账本、分流 IP 自检、分组与端口规则、流归类/组件库/WG 二维码/热更新弹窗；全局支持 `⌘K` 命令面板、**9 栏设置中心**（外观 `Appearance`、防护 `Guard`、订阅 `Feeds`、流控 `QoS`、隧道 `Tunnel (WG)`、通知 `Notify`、模块 `Modules`、系统 `System`、日志 `Logs`；标签页模块通过 `L.require('zora.settings.<tab>')` 按需懒加载）。
 
 </details>
 
@@ -201,8 +201,8 @@ opkg install tcpdump wireguard-tools
 
 ```mermaid
 flowchart LR
-    UI["luci-theme-zora<br/>Zero-Build JS / CSS"] <-->|"ubus RPC（永久） / 可选 :9530 WS 遥测"| D["zorad (Rust)<br/>166 RPCs · Tokio"]
-    D <--> STORE["/etc/zora/*.json<br/>history.db (SQLite WAL) + logs.db + tmpfs"]
+    UI["luci-theme-zora<br/>Zero-Build JS / CSS"] <-->|"ubus RPC（永久） / 可选 :9530 WS 遥测"| D["zorad (Rust)<br/>177 RPCs · Tokio"]
+    D <--> STORE["/etc/zora/*.json<br/>history.db + logs.db + timeslice-blobs.db + tmpfs"]
     D <--> PROXY["honk / OpenClash / sing-box"]
     D -->|"SIGHUP"| DNS["dnsmasq (2.93+)"]
     D -->|"nft 原子批处理"| K["eBPF TCX → zora_block → zora_limit → zora_tag (-160) → qosmate (-150)"]
@@ -221,19 +221,19 @@ flowchart LR
 </details>
 
 <details>
-<summary><strong>实机资源基准（T4B final PVE 校准待完成）</strong></summary>
+<summary><strong>实机资源基准（PVE CT 102 / VM 200 实测）</strong></summary>
 
-> **T4B final PVE benchmark 尚待重新校准。** 下表为此前的临时测量值，仅供容量规划参考，不代表当前分支的已验证数字；最终数字以 T4B PVE 复测为准。
+实测环境：`PVE CT 102 / VM 200`（OpenWrt 静态 `musl` 构建，双 SQLite WAL 全量上线）：
 
-临时测量环境：`OpenWrt 25.12.7 · Linux 6.12.122 · x86_64 · 2 GB RAM`（满载 `113,086` 拦截域名 / `2,361` 封禁 IP）：
-
-| 指标 | 临时测量值（待校准） |
+| 指标 | PVE 实测值 |
 |---|---|
-| 二进制体积 | `6.2 MB`（内嵌 `zora_tcx.bpf.o` `80 KB`） |
-| 常驻内存 | `VmRSS ~55.3 MiB` · `VmHWM ~70.7 MiB`（水位线 `158 / 238 MiB`） |
-| `modules_snapshot`（9 模块） | `7 ms` |
-| `appstats` / `dnsradar` / `snapshotslice` | `11 ms` / `10 ms` / `2 ms` |
-| 闪存保护 | `history.db` 900s 批写 + tmpfs 高频采样；`logs.db` 高周转库（宿主接线进行中） |
+| 静态 `musl` 二进制体积（stripped） | `zorad-x86_64-musl` `~8.2 MiB`（`8.17 MiB`） · `zorad-aarch64-musl` `~6.4 MiB` |
+| VM 200 空载常驻内存（`VmRSS`） | `~8.1–8.9 MiB` |
+| `history.db` 稳态内存（`VmRSS`） | `~3.65 MiB`（`Tiny`，`cache_size=-512`） / `~4.2–4.4 MiB`（`Balanced`/`Archive`，`cache_size=-2000`） |
+| `logs.db` 稳态内存（`VmRSS`） | `~2.1–2.4 MiB`（50k 行上限 `<3.8 MiB`） |
+| SQLite-only `history.db` 稳态闪存占用 | `Tiny (3d)` `1.91 MiB` · `Default (7d)` `3.57 MiB` · `Balanced (30d)` `10.08 MiB` · `Half-Year (180d)` `34.82 MiB` · `Year (365d)` `51.56 MiB`（90d 小时聚合折叠为日聚合） |
+| 分配器与 procd 护栏（实测决策） | 保留 `musl mallocng`（环形缓冲释放后归还 **92.3%** RSS，对比 `mimalloc` 归还 **0%**）；分层自适应 `cache_size`（`-512` Tiny / `-2000` Balanced·Archive）；`procd` 设置 `ZORAD_NICE=5`，启动时自写入 `/proc/self/oom_score_adj` 为 `ZORAD_OOM_SCORE_ADJ=300` |
+| 闪存保护 | `history.db` 900s 批写 + 独立 `logs.db` 与 `timeslice-blobs.db`（`Tiny` 层将 `/tmp/zora-logs.db` 置于 tmpfs） |
 
 </details>
 
@@ -259,10 +259,10 @@ node test/pbt_js.mjs
 
 ## 文档与协议
 
-- [`docs/api.md`](docs/api.md) — 166 个 `zora.core` RPC 接口文档（`ubus` + `:9530` 外部面板 API）
-- [`docs/openapi-v4.yaml`](docs/openapi-v4.yaml) — External Panel API 规范契约（OpenAPI 3.1，模块 broker 端点标记为 planned）
-- [`docs/v4-architecture.md`](docs/v4-architecture.md) — v4 纯 Rust + CO-RE eBPF 架构与安全模型
-- [`docs/module-sdk.md`](docs/module-sdk.md) — L1 / L2 模块 SDK 与固定 broker 契约
+- [`docs/api.md`](docs/api.md) — 177 个 `zora.core` RPC 接口文档（`ubus` + `:9530` 外部面板 API，9 条实时路由）
+- [`docs/openapi-v4.yaml`](docs/openapi-v4.yaml) — External Panel API 规范契约（OpenAPI 3.1.0，含实时模块 Broker 与 CSP 沙箱 UI 路由）
+- [`docs/v4-architecture.md`](docs/v4-architecture.md) — v4 纯 Rust + CO-RE eBPF 架构、双库存储与安全模型
+- [`docs/module-sdk.md`](docs/module-sdk.md) — L1 / L2 模块 SDK、实时固定 Broker 与 `Settings -> Modules` 桥接指南
 - [`demo/README.md`](demo/README.md) — 在线演示与本地静态预览说明
 - [`AGENTS.md`](AGENTS.md) — 实机约束、环境踩坑与验证手册
 - [`GLOSSARY.md`](GLOSSARY.md) — 领域术语表

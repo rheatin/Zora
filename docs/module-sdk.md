@@ -17,27 +17,28 @@ L1 实现 `zora_module::ZoraModule` trait（`id`、`manifest`、`start`、`tick`
 
 ---
 
-## 2. 固定 Broker 契约（Fixed Broker）
+## 2. 固定 Broker 契约（Fixed Broker — LIVE）
 
-模块作者**不能注册新的宿主 RPC**。宿主只提供以下固定入口：
+模块作者**不能注册新的宿主 RPC**。宿主已提供以下 **LIVE** 固定入口（统一接入 `zorad`、`zora-api` `:9530` 与 `Settings -> Modules` 前端）：
 
-> **状态说明（planned / not yet wired）**：以下 ubus 与 HTTP 固定 broker 端点是规划中的宿主契约（planned host integration）；当前 `zora-module` crate 只提供常量、ACL 授权与路径构造 helper，尚未接入 `zorad`/`zora-api` 的实际路由。宿主接入时必须保持本节的固定 entrypoint 语义。
+> **状态说明（LIVE）**：内置 L1 模块 `zora.autodirect`、受监管 L2 UDS broker、ubus 固定入口、`:9530` HTTP broker 与 `/api/v1/modules/{id}/ui/{path}` CSP 静态 UI 服务以及 `Settings -> Modules` `postMessage` 宿主桥接均已全量上线并在 `docs/openapi-v4.yaml` 中由 CI 持续校验。
 
-### ubus（`zora.v4` / `zora.core`，planned）
+### ubus（`zora.core` / `zora.v4`，LIVE）
 
-- `module_list` — 列出已安装模块与 manifest 摘要
-- `module_status` — 查询模块状态、supervisor/breaker 状态
-- `module_read` — **只读**动作代理，ACL 强制只允许 `read_actions`
-- `module_write` — 管理员写动作代理，允许声明的 `read_actions` / `write_actions`（`BrokerAccess::ModuleWrite`）
-- `module_manage` — 安装、卸载、启用/禁用、签名策略、回滚（管理员）
+- `module_list()` — 列出已注册的 L1 / L2 模块与 manifest 摘要
+- `module_status(id)` — 查询模块状态、supervisor/熔断器状态
+- `module_read(id, action, params)` — **只读**动作代理，ACL 强制只允许 `read_actions`
+- `module_write(id, action, params)` — 管理员写动作代理，允许声明的 `read_actions` / `write_actions`（`BrokerAccess::ModuleWrite`）
+- `module_manage(op, id, path)` — 安装、卸载、启用/禁用、重载、签名策略、回滚（管理员）
 
-### HTTP Bridge（`zora-api` `:9530`，planned）
+### HTTP Bridge（`zora-api` `:9530`，LIVE）
 
-统一使用固定路径模板 `http_module_action_path(id, action)` 生成的 **`/api/v1/modules/{id}/{action}`**（不再有 `/read/{action}` 等别名）：
+统一使用固定路径模板 `http_module_action_path(id, action)` 生成的 **`/api/v1/modules/{id}/{action}`**，并配套沙箱 UI 静态托管端点（OpenAPI 3.1.0）：
 
 - `GET /api/v1/modules` — 对应 `module_list`
-- `GET /api/v1/modules/{id}/status` — 对应 `module_status`
-- `POST /api/v1/modules/{id}/{action}` — 由固定 broker 按 scope 路由（只读 scope 仅 `module_read`；管理 scope 走 `module_write` admin ACL）
+- `GET /api/v1/modules/{id}/status` — 对应 `module_status`（`POST /api/v1/modules/{id}/status` 通过 `{action}` 调度 `"status"` 动作）
+- `POST /api/v1/modules/{id}/{action}` — 由固定 broker 按 Token scope 路由（`readonly` 走 `module_read`；`admin` 走 `module_write`）
+- `GET /api/v1/modules/{id}/ui/{path}` — 托管已验签/启用模块的静态 UI 文件（对 `ui/` 根目录与目标路径执行 `canonicalize` 防穿越与符号链接逃逸，单文件上限 4 MiB），强制下发严格 `Content-Security-Policy`、`Allow-CSP-From: *`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`
 
 授权契约区分：
 
@@ -152,9 +153,9 @@ L1 实现 `zora_module::ZoraModule` trait（`id`、`manifest`、`start`、`tick`
 
 ---
 
-## 8. CSP UI Bridge — `ZoraModuleUI`（postMessage，planned host bridge）
+## 8. CSP UI Bridge — `ZoraModuleUI`（`Settings -> Modules` `postMessage` 桥接，LIVE）
 
-模块 UI 由宿主在隔离的 CSP iframe/sandbox 中托管（`manifest.ui_entry` 只能是包内安全相对路径，禁止 `.svg`）。页面**不得**直接 `fetch` 宿主内部接口或读取 token；宿主侧的 `ZoraModuleUI` 是**计划中的固定桥接层**（尚未接入 `zorad`/`zora-api`），通过 `postMessage` 与 sandbox iframe 通信：
+模块 UI 由宿主通过 `GET /api/v1/modules/{id}/ui/{path}` 托管，并在 `Settings -> Modules`（`zora/settings/modules.js`）的隔离 CSP `iframe` 中渲染（`sandbox="allow-scripts"`、无 `allow-same-origin`、`referrerpolicy="no-referrer"`，叠加服务端严格 `Content-Security-Policy` + `Allow-CSP-From: *` + `X-Content-Type-Options: nosniff` + `Referrer-Policy: no-referrer`；`manifest.ui_entry` 只能是包内安全相对路径，禁止 `.svg`）。页面**不得**直接 `fetch` 宿主内部接口或读取 token，所有交互通过已上线的 `postMessage` 桥接层完成：
 
 ```js
 // 模块 iframe（ui/index.js，外部同源脚本；无 inline script）
@@ -166,13 +167,14 @@ window.parent.postMessage({
   params: {}
 }, '*');
 
-// 宿主页 ZoraModuleUI 校验 action 并转发固定 broker 后回送：
+// 宿主页 Settings -> Modules 校验来源、moduleId 与 action 后转发固定 broker 并回送：
 // { type: 'zora-module-response', requestId: 1, ok: true, data: {...} }
 // 或 { type: 'zora-module-response', requestId: 1, ok: false, error: '...' }
 ```
 
-- 桥接层强制将 `action` 路由到固定 `module_read` / `module_write`（UI 默认只映射只读动作；写操作需管理员授权且由宿主确认），并校验 `moduleId` 与 `action`；宿主页必须在 `message` 监听器中验证 `ev.source === iframe.contentWindow`（模块 iframe 侧也校验 `ev.source === window.parent`）后才处理响应。
-- 宿主 CSP 禁止内联脚本与任意网络域；参考实现 `ui/index.html` 仅加载外部 `ui/index.js`（不包含 `<script>` 内联代码），通过 `postMessage` 协议请求 `zora.example.probe` 的 `probe` 动作。
+- 宿主页在 `message` 监听器中强制校验 `ev.source === iframe.contentWindow && ev.origin === "null"`、`moduleId` 一致、`isSafeModuleAction(action)` 与纯对象 `params`（UTF-8 上限 `1 MiB`）；模块 iframe 侧同样校验 `ev.source === window.parent`。
+- 桥接层按 manifest 声明将 `read_actions` 路由至 `module_read`；命中 `write_actions` 时先弹出管理员显式确认框（`zConfirm`），同意后才路由至 `module_write`。未签名模块在启用前同样触发安全风险确认。
+- 宿主 CSP 禁止任意网络域外联（`connect-src 'none'; frame-src 'none'; form-action 'none'`）；参考实现 `ui/index.html` 仅加载外部 `ui/index.js`（不包含 `<script>` 内联代码），通过 `postMessage` 协议请求 `zora.example.probe` 的 `probe` 动作。
 - 模块 UI 永不接收 `host proxy secrets`、WireGuard 私钥或无限制的 `module_manage` 能力。
 
 ---
@@ -180,12 +182,10 @@ window.parent.postMessage({
 ## 9. 构建与测试
 
 ```sh
-# SDK 单元/集成测试（真实 tempdir Unix socket、真实 Ed25519、真实文件系统限制）
-cargo test --manifest-path zorad/crates/zora-module/Cargo.toml
-cargo clippy --manifest-path zorad/crates/zora-module/Cargo.toml --all-targets -- -D warnings
-
-# 参考 L2 模块（含端到端 UDS hello/status/read/write 测试）
-cargo test --manifest-path zorad/crates/zora-module-example/Cargo.toml
+# 在 zorad/ 11 包统一工作区内运行模块 SDK 与参考 L2 模块测试（真实 tempdir Unix socket、真实 Ed25519、真实路径限制）
+cd zorad
+cargo test -p zora-module -p zora-module-example
+cargo clippy -p zora-module -p zora-module-example --all-targets -- -D warnings
 ```
 
-两个新 crate 均带独立 `[workspace]`，不修改 `zorad/Cargo.toml`，可与其它 v4 开发分支并行开发而不产生冲突。
+`zora-module` 与 `zora-module-example` 均为 `zorad/Cargo.toml` 11 包统一纯 Rust 工作区成员，并由 `cargo test --workspace` 与 `test/check_openapi.mjs` 联合回归校验。

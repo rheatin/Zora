@@ -46,11 +46,11 @@ Zora (`zora-core` / `zorad` + `luci-theme-zora`) is a decoupled router console f
 ## Highlights
 
 - **Zero-build Liquid Glass shell** — Native ucode + Vanilla JS with Dark / Light / Auto themes, optional Flat / Liquid Glass surface mode, solid or wallpaper backgrounds, live ZH/EN sync, and mobile bottom-sheets.
-- **Pure-Rust + CO-RE eBPF daemon (`zorad`)** — Static `musl` binary with zero Lua runtime dependency; 0-relocation TCX on Linux `6.6+`, coexisting cleanly with `honk`, with pure-Rust `AF_PACKET` cBPF / conntrack fallback on older kernels.
+- **Pure-Rust + CO-RE eBPF daemon (`zorad`)** — 11-package pure-Rust workspace compiled into a static `musl` binary with zero Lua runtime, zero `jq`, and zero shell `zora-update`/`zora-autodirect` scripts; 0-relocation TCX on Linux `6.6+` coexisting cleanly with `honk`, plus pure-Rust `AF_PACKET` cBPF / `ctnetlink` (with Software Flow Offloading detection & procfs fallback).
 - **4-way telemetry & Time Slice** — Mirrored direct/proxy × up/down waveform, offline world topology, 24h presence timeline, and click-to-inspect device/app/flow/DNS slices.
 - **Zero-disruption firewall reconciliation** — Standalone `nftables` tables (`inet zora_block` / `zora_limit` / `zora_tag`), atomic `nft -c -f -` validated batches, and `dnsmasq SIGHUP` reloads — never calls `fw4 reload`.
-- **Graceful degradation & theme fallback** — Runs cleanly without proxy engines, `qosmate`, or `tcpdump`; instant `luci-theme-bootstrap` fallback and `zorad` service diagnostics.
-- **External Panel API** — Built-in `:9530` HTTP/WS API with 166 RPCs (156 external), scoped tokens, `auth_ok` / single-use ticket auth, and `1 Hz` RFC 7396 JSON Merge Patch deltas.
+- **Graceful degradation & theme fallback** — Runs cleanly without proxy engines, `qosmate`, or `tcpdump`; instant `luci-theme-bootstrap` fallback and `zorad doctor` service diagnostics.
+- **External Panel API & Module Broker** — Built-in `:9530` HTTP/WS API (OpenAPI 3.1.0, **9 live routes**, **177 RPCs**: `72` read-only + `95` admin write = `167` external RPCs, `10` internal-only blocked), scoped tokens, `auth_ok` / single-use ticket auth, `1 Hz` RFC 7396 deltas, and CSP-sandboxed module UI hosting.
 
 ---
 
@@ -171,13 +171,13 @@ opkg install tcpdump wireguard-tools
 </details>
 
 <details>
-<summary><strong>Feature matrix (14 Bento cards · 7 drawers · 8 settings tabs)</strong></summary>
+<summary><strong>Feature matrix (14 Bento cards · 7 drawers · 9 settings tabs)</strong></summary>
 
 **Dashboard cards (13 visible by default; `QoS` is opt-in when `qosmate` is present)**
 
 | Card | Summary | Prerequisites / Fallback |
 |---|---|---|
-| `Clients` | 4-way split, search, sort, synced range, Client Inspector | Direct-only without proxy |
+| `Clients` | 4-way split, stable `device_id`, shared AP MAC & Docker `02:42:*` safe single-IP blocking, Client Inspector with merge/undo | Direct-only without proxy |
 | `Gateway` | CPU/RAM/conntrack/disk, GeoIP, STUN NAT, 4 quick actions | Skips GeoIP without `.xdb` |
 | `Real-Time` | Mirrored SVG waveform, `3m–All` + calendar, zoom, Time Slice | Direct-only without proxy |
 | `Topology` | Offline world map, Egress/Ingress/Ledger views, node switcher | Hides proxy arcs without proxy |
@@ -186,13 +186,13 @@ opkg install tcpdump wireguard-tools
 | `Latency` | Browser HTTP probes + Proxy/WAN/DNS RTT + Split-Routing check | Hides Proxy RTT without `honk` |
 | `Apps` | Passive AppID (`Today / 7d / Custom`), By App / By Device | Hostname/IP only, never port-only |
 | `Flows` | Live 4-tuple flows, freeze, inline classify, Block Host/IP | Conntrack-only without proxy |
-| `Auto-Direct` | Built-in L1 fallback discovery, direct probing, group routing | Writes need `honk` or compatible rule sets; read-only otherwise |
+| `Auto-Direct` | Built-in L1 module (`zora.autodirect`) fallback discovery, direct probing, group routing | Writes need `honk` or compatible rule sets; read-only otherwise |
 | `Security` | Login audit, unknown device inbox, 24h WAN attack GeoIP | Real IP behind proxy needs `zorad realip-patch` |
 | `Domains` | DNSSEC, passive DNS samples, blocked hits (`1h–All`) | Samples need eBPF / `logqueries` / `tcpdump` |
 | `Curfew` | Groups, 3 isolation scopes, permanent/scheduled blocks | `inet zora_block` OOB |
 | `QoS` *(opt-in)* | 5-tier HFSC/CAKE share, DSCP marked flows, direct rules | Needs `qosmate`; direct flows only |
 
-**7 drawers &amp; global UX**: Client/App/Dev-App Inspector, Time-Slice (4-tier fallback), Bucket Breakdown, Topology Node Details, Split-Routing IP Check, Group &amp; Port Rules, Classify/Widget/WG-QR/Update modals, `⌘K` Command Palette, and 8-tab Settings Hub (`Appearance`, `Guard`, `Feeds`, `QoS`, `Tunnel`, `Alerts`, `System`, `Logs`; tab modules lazy-loaded on demand).
+**7 drawers &amp; global UX**: Client/App/Dev-App Inspector (with device merge/undo & identity mode pinning), Time-Slice (4-tier fallback), Bucket Breakdown, Topology Node Details, Split-Routing IP Check, Group &amp; Port Rules, Classify/Widget/WG-QR/Update modals, `⌘K` Command Palette, and **9-tab Settings Hub** (`Appearance`, `Guard`, `Feeds`, `QoS`, `Tunnel (WG)`, `Notify`, `Modules`, `System`, `Logs`; tab modules lazy-loaded via `L.require('zora.settings.<tab>')`).
 
 </details>
 
@@ -201,8 +201,8 @@ opkg install tcpdump wireguard-tools
 
 ```mermaid
 flowchart LR
-    UI["luci-theme-zora<br/>Zero-Build JS / CSS"] <-->|"ubus RPC (permanent) / optional :9530 WS telemetry"| D["zorad (Rust)<br/>166 RPCs · Tokio"]
-    D <--> STORE["/etc/zora/*.json<br/>history.db (SQLite WAL) + logs.db + tmpfs"]
+    UI["luci-theme-zora<br/>Zero-Build JS / CSS"] <-->|"ubus RPC (permanent) / optional :9530 WS telemetry"| D["zorad (Rust)<br/>177 RPCs · Tokio"]
+    D <--> STORE["/etc/zora/*.json<br/>history.db + logs.db + timeslice-blobs.db + tmpfs"]
     D <--> PROXY["honk / OpenClash / sing-box"]
     D -->|"SIGHUP"| DNS["dnsmasq (2.93+)"]
     D -->|"atomic nft batch"| K["eBPF TCX → zora_block → zora_limit → zora_tag (-160) → qosmate (-150)"]
@@ -221,19 +221,19 @@ flowchart LR
 </details>
 
 <details>
-<summary><strong>Live benchmarks (T4B final PVE recalibration pending)</strong></summary>
+<summary><strong>Live benchmarks (PVE CT 102 / VM 200 measured)</strong></summary>
 
-> **T4B final PVE benchmark is pending recalibration.** The figures below are earlier provisional measurements for capacity planning only; they are not re-verified numbers for this branch. Final numbers will be recorded after the T4B PVE rerun.
+Measured on `PVE CT 102 / VM 200` (stripped static `musl` builds with live dual SQLite WAL):
 
-Provisional environment: `OpenWrt 25.12.7 · Linux 6.12.122 · x86_64 · 2 GB RAM` with `113,086` blocked domains and `2,361` blocked IPs:
-
-| Metric | Provisional (pending recalibration) |
+| Metric | PVE Measured |
 |---|---|
-| Binary size | `6.2 MB` (embedded `zora_tcx.bpf.o` `80 KB`) |
-| Memory | `VmRSS ~55.3 MiB` · `VmHWM ~70.7 MiB` (watermarks `158 / 238 MiB`) |
-| `modules_snapshot` (9 modules) | `7 ms` |
-| `appstats` / `dnsradar` / `snapshotslice` | `11 ms` / `10 ms` / `2 ms` |
-| Flash wear | `history.db` 900s batched WAL + tmpfs hot samples; `logs.db` high-churn DB (host wiring in progress) |
+| Stripped static `musl` binaries | `zorad-x86_64-musl` `~8.2 MiB` (`8.17 MiB`) · `zorad-aarch64-musl` `~6.4 MiB` |
+| Live VM 200 idle `VmRSS` | `~8.1–8.9 MiB` |
+| `history.db` steady `VmRSS` | `~3.65 MiB` (`Tiny`, `cache_size=-512`) / `~4.2–4.4 MiB` (`Balanced`/`Archive`, `cache_size=-2000`) |
+| `logs.db` steady `VmRSS` | `~2.1–2.4 MiB` (capped `<3.8 MiB` at 50k rows) |
+| SQLite-only `history.db` Flash (steady) | `Tiny (3d)` `1.91 MiB` · `Default (7d)` `3.57 MiB` · `Balanced (30d)` `10.08 MiB` · `Half-Year (180d)` `34.82 MiB` · `Year (365d)` `51.56 MiB` (90d hourly → daily fold) |
+| Allocator &amp; procd guardrails (data-driven) | Retain `musl mallocng` (returns **92.3%** freed ring RSS vs `mimalloc` **0%** returned); tier-adaptive SQLite `cache_size` (`-512` Tiny / `-2000` Balanced·Archive); `ZORAD_NICE=5` via procd + `ZORAD_OOM_SCORE_ADJ=300` self-applied via `/proc/self/oom_score_adj` at startup |
+| Flash wear protection | `history.db` 900s batched WAL + dedicated `logs.db` &amp; `timeslice-blobs.db` (`Tiny` places `/tmp/zora-logs.db` on tmpfs) |
 
 </details>
 
@@ -259,10 +259,10 @@ node test/pbt_js.mjs
 
 ## Docs &amp; License
 
-- [`docs/api.md`](docs/api.md) — Complete 166-RPC reference (`ubus` + `:9530` External Panel API)
-- [`docs/openapi-v4.yaml`](docs/openapi-v4.yaml) — Canonical OpenAPI 3.1 External Panel API contract (module broker routes marked planned)
-- [`docs/v4-architecture.md`](docs/v4-architecture.md) — v4 Rust + CO-RE eBPF architecture &amp; security model
-- [`docs/module-sdk.md`](docs/module-sdk.md) — L1 / L2 module SDK and fixed broker contract
+- [`docs/api.md`](docs/api.md) — Complete 177-RPC reference (`ubus` + `:9530` External Panel API, 9 live routes)
+- [`docs/openapi-v4.yaml`](docs/openapi-v4.yaml) — Canonical OpenAPI 3.1.0 External Panel API contract (9 live routes including module broker & CSP static UI)
+- [`docs/v4-architecture.md`](docs/v4-architecture.md) — v4 Rust + CO-RE eBPF architecture, dual-DB storage &amp; security model
+- [`docs/module-sdk.md`](docs/module-sdk.md) — L1 / L2 module SDK, live fixed broker &amp; `Settings -> Modules` host bridge
 - [`demo/README.md`](demo/README.md) — Live demo &amp; local static build guide
 - [`AGENTS.md`](AGENTS.md) — Live router constraints &amp; verification recipes
 - [`GLOSSARY.md`](GLOSSARY.md) — Domain terminology
