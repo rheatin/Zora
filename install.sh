@@ -65,6 +65,33 @@ copy_root_safe() {
 	done
 }
 
+cleanup_legacy_v3() {
+	for _svc in zora-watch zora-daemon zora-dnslearn; do
+		if [ -x "/etc/init.d/$_svc" ]; then
+			"/etc/init.d/$_svc" stop >/dev/null 2>&1 || true
+			"/etc/init.d/$_svc" disable >/dev/null 2>&1 || true
+		fi
+		if command -v killall >/dev/null 2>&1; then
+			killall "$_svc" >/dev/null 2>&1 || true
+		fi
+		rm -f "/etc/init.d/$_svc" "/usr/sbin/$_svc" \
+			/etc/rc.d/S*"$_svc" /etc/rc.d/K*"$_svc" 2>/dev/null || true
+	done
+	for _p in /proc/[0-9]*; do
+		[ -r "$_p/cmdline" ] || continue
+		_pid=${_p#/proc/}
+		[ "$_pid" = "$$" ] && continue
+		_cmd=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null || true)
+		case "$_cmd" in
+			*"/usr/sbin/zora-watch"*|*"/usr/sbin/zora-daemon"*|*"/usr/sbin/zora-dnslearn"*)
+				kill "$_pid" >/dev/null 2>&1 || true
+				;;
+		esac
+	done
+	rm -f /usr/libexec/rpcd/zora.core /usr/libexec/zora-realip
+	rm -rf /usr/lib/lua/zora
+}
+
 detect_arch() {
 	case "$(uname -m 2>/dev/null)" in
 		x86_64|amd64) echo "x86_64" ;;
@@ -293,6 +320,9 @@ if [ -x /usr/sbin/zorad ]; then
 		/etc/init.d/uhttpd restart >/dev/null 2>&1 || true
 	fi
 fi
+
+echo "==> stopping/removing legacy v3 services"
+cleanup_legacy_v3
 
 if [ "$NO_START" = "1" ]; then
 	echo "==> skipping service start (--no-start)"

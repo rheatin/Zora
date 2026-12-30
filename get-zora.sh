@@ -88,7 +88,7 @@ resolve_latest_version() {
 	if [ -z "$_ver" ] && fetch_to "$_lat" "$WORK/latest.html" 2>/dev/null; then
 		_ver=$(grep -oE '/releases/tag/v?[0-9]+\.[0-9]+\.[0-9]+' "$WORK/latest.html" 2>/dev/null | head -n 1 | sed 's|.*/v\{0,1\}||')
 	fi
-	if [ -z "$_ver" ] && fetch_to "$API_LATEST" "$WORK/latest.json" 2>/dev/null; then
+	if [ -z "$_ver" ] && fetch_to "$(mirror_url "$API_LATEST")" "$WORK/latest.json" 2>/dev/null; then
 		_ver=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' "$WORK/latest.json" | head -n 1)
 	fi
 	if [ -z "$_ver" ] && fetch_to "$(mirror_url "$RAW_VERSION_URL")" "$WORK/Makefile" 2>/dev/null; then

@@ -30,6 +30,33 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+cleanup_legacy_v3() {
+	for _svc in zora-watch zora-daemon zora-dnslearn; do
+		if [ -x "/etc/init.d/$_svc" ]; then
+			"/etc/init.d/$_svc" stop >/dev/null 2>&1 || true
+			"/etc/init.d/$_svc" disable >/dev/null 2>&1 || true
+		fi
+		if command -v killall >/dev/null 2>&1; then
+			killall "$_svc" >/dev/null 2>&1 || true
+		fi
+		rm -f "/etc/init.d/$_svc" "/usr/sbin/$_svc" \
+			/etc/rc.d/S*"$_svc" /etc/rc.d/K*"$_svc" 2>/dev/null || true
+	done
+	for _p in /proc/[0-9]*; do
+		[ -r "$_p/cmdline" ] || continue
+		_pid=${_p#/proc/}
+		[ "$_pid" = "$$" ] && continue
+		_cmd=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null || true)
+		case "$_cmd" in
+			*"/usr/sbin/zora-watch"*|*"/usr/sbin/zora-daemon"*|*"/usr/sbin/zora-dnslearn"*)
+				kill "$_pid" >/dev/null 2>&1 || true
+				;;
+		esac
+	done
+	rm -f /usr/libexec/rpcd/zora.core /usr/libexec/zora-realip
+	rm -rf /usr/lib/lua/zora
+}
+
 detect_arch() {
 	case "$(uname -m 2>/dev/null)" in
 		x86_64|amd64) echo "x86_64" ;;
@@ -178,6 +205,7 @@ if [ -d "$STAGE_DIR/luci-theme-zora" ] && command -v uci >/dev/null 2>&1; then
 	uci -q set luci.themes.Zora='/luci-static/zora'; uci -q commit luci
 fi
 mkdir -p /etc/zora; printf '%s\n' "$VER" > /etc/zora/version; chmod 644 /etc/zora/version; CUR_VER="$VER"
+cleanup_legacy_v3
 
 # 5. Restarting services (never fw4 or dnsmasq)
 set_status "restarting" 92 "Restarting services"

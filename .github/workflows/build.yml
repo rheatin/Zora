@@ -242,7 +242,7 @@ jobs:
 
   build:
     name: Build APK (${{ matrix.arch }})
-    needs: test
+    needs: [test, build-zorad]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     strategy:
@@ -251,8 +251,10 @@ jobs:
         include:
           - arch: x86_64
             sdk_arch: x86-64
+            zorad_arch: x86_64
           - arch: aarch64_cortex-a53
             sdk_arch: armsr-armv8
+            zorad_arch: aarch64
 
     steps:
       - name: Checkout
@@ -268,6 +270,18 @@ jobs:
           fi
           echo "pkg=$(sed -n 's/^PKG_VERSION:=//p' Makefile)" >> "$GITHUB_OUTPUT"
           echo "rel=$(sed -n 's/^PKG_RELEASE:=//p' Makefile)" >> "$GITHUB_OUTPUT"
+
+      - name: Download zorad static binary for APK
+        uses: actions/download-artifact@v8
+        with:
+          name: zorad-${{ matrix.zorad_arch }}-musl
+          path: zorad-apk-bin
+
+      - name: Verify zorad binary checksum
+        run: |
+          set -eo pipefail
+          (cd zorad-apk-bin && sha256sum -c "zorad-${{ matrix.zorad_arch }}-musl.sha256")
+          ls -lh zorad-apk-bin/
 
       - name: Install build dependencies
         run: |
@@ -312,6 +326,8 @@ jobs:
           set -eo pipefail
           mkdir -p sdk/package/zora-core sdk/package/luci-theme-zora
           cp -r Makefile root postinst prerm postrm sdk/package/zora-core/
+          install -D -m 755 "zorad-apk-bin/zorad-${{ matrix.zorad_arch }}-musl" sdk/package/zora-core/root/usr/sbin/zorad
+          test -x sdk/package/zora-core/root/usr/sbin/zorad
           cp -r luci-theme-zora/Makefile luci-theme-zora/root luci-theme-zora/htdocs luci-theme-zora/ucode sdk/package/luci-theme-zora/
           if [ -f LICENSE ]; then
             cp LICENSE sdk/package/zora-core/
