@@ -984,23 +984,24 @@ impl ZoraDispatcher {
                                 target_owned.display(),
                                 suffix
                             ));
-                            if src.exists() {
-                                if let Err(e) = fs::remove_file(&src) {
-                                    restore_target(
-                                        &target_owned,
-                                        installed_new,
-                                        &backup_main,
-                                        &backup_wal,
-                                        &backup_shm,
-                                        target_preexisted,
-                                        old_present,
-                                    );
-                                    let _ = fs::remove_file(&temp);
-                                    return Err(format!(
-                                        "cannot remove stale target{} sidecar: {e}",
-                                        suffix
-                                    ));
-                                }
+                            if !src.exists() {
+                                continue;
+                            }
+                            if let Err(e) = fs::remove_file(&src) {
+                                restore_target(
+                                    &target_owned,
+                                    installed_new,
+                                    &backup_main,
+                                    &backup_wal,
+                                    &backup_shm,
+                                    target_preexisted,
+                                    old_present,
+                                );
+                                let _ = fs::remove_file(&temp);
+                                return Err(format!(
+                                    "cannot remove stale target{} sidecar: {e}",
+                                    suffix
+                                ));
                             }
                         }
                     }

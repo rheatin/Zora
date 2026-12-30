@@ -2017,7 +2017,8 @@ impl ZoraDispatcher {
         if path_changed {
             // Flush all pending RAM/hot telemetry into the current DB before snapshotting it.
             let flush_now = now_unix_secs();
-            self.flush_history_db_async(flush_now, true).await;
+            let mono_now = self.mono_secs();
+            self.flush_history_db_async(flush_now, mono_now, true).await;
             let old_val = serde_json::to_value(&old_pol).unwrap_or(Value::Null);
             if let Err(e) = self
                 .migrate_history_db_async(&new_path, &path, &pol_val, &old_val)

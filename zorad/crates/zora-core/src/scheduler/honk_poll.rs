@@ -21,7 +21,7 @@ use crate::rpc::{
 };
 use crate::state::{
     clean_geo_ip, detect_wan_dev, format_local_day, format_local_hour, is_private_or_special_ip,
-    now_unix_secs, read_conntrack_entries, read_global_ipv6, read_json_typed, read_meminfo,
+    now_unix_secs, read_conntrack_entries, read_global_ipv6, read_json_typed,
     read_storage_policy, read_storage_policy_for_mem, read_string_bounded, read_u64_file,
     LenientU64, SeenFlowBytes, TrafficBaseline, TrafficBpsSlim, TrafficLiveSlim,
     TrafficRingSampleSlim,

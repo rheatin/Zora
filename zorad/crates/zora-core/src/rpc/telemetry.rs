@@ -16,7 +16,7 @@ use crate::params::{param_bool, param_i64, param_str, param_usize};
 use crate::state::{
     detect_wan_dev, format_local_day, format_local_hour, is_private_or_special_ip,
     local_day_start_ts, local_tm, normalize_mac, now_unix_secs, parse_day_ts,
-    read_conntrack_entries, read_json_typed, read_meminfo, read_storage_policy_for_mem,
+    read_conntrack_entries, read_json_typed, read_storage_policy_for_mem,
     read_string_bounded, read_u64_file, MaybeObj,
 };
 
