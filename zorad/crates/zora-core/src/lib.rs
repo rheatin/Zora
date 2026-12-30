@@ -7,6 +7,7 @@ pub mod dns_fallback;
 pub mod history_db;
 pub mod honk;
 pub mod netlink;
+pub mod nft_batch;
 pub mod params;
 pub mod realip;
 pub mod ringlog;
