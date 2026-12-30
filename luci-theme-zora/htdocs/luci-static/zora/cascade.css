@@ -604,6 +604,16 @@ html[data-zora-mode="dark"] .zora-update-pill, html[data-darkmode="true"] .zora-
 .client-id-text { min-width: 0; flex: 1; }
 .client-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .client-name { display: block; min-width: 0; font-size: var(--fs-base); font-weight: 500; color: var(--ink-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.client-link-badge { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; padding: 0 5px; height: 16px; border-radius: 99px; font-size: 9.5px; font-weight: 600; line-height: 1; background: var(--accent-soft); color: var(--accent); border: 1px solid transparent; }
+.client-link-badge svg { display: block; flex-shrink: 0; }
+.client-link-badge.is-6g { background: rgba(139, 92, 246, 0.14); color: #A78BFA; }
+.client-link-badge.is-5g { background: rgba(59, 130, 246, 0.14); color: #60A5FA; }
+.client-link-badge.is-2g { background: rgba(16, 185, 129, 0.13); color: #34D399; }
+.client-link-badge.is-wired { background: var(--surface-recessed); color: var(--ink-secondary); border-color: var(--hairline); }
+.client-link-badge.is-weak { border-color: rgba(239, 68, 68, 0.45); }
+html[data-zora-mode="light"] .client-link-badge.is-6g { color: #7C3AED; }
+html[data-zora-mode="light"] .client-link-badge.is-5g { color: #2563EB; }
+html[data-zora-mode="light"] .client-link-badge.is-2g { color: #059669; }
 .client-sub { display: block; font-size: var(--fs-xs); font-weight: 400; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .client-bar-zone { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .client-mid { container-type: inline-size; }
@@ -5097,8 +5107,16 @@ html[data-zora-mode="light"] .zora-ap-band.is-5g { color: #2563EB; }
 html[data-zora-mode="light"] .zora-ap-band.is-2g { color: #059669; }
 .zora-ap-ssid { font-size: 11.5px; font-weight: 600; color: var(--ink-primary); min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .zora-ap-radio-bot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10.5px; color: var(--ink-secondary); }
+.zora-ap-radio-load { font-weight: 600; color: var(--ink-primary); white-space: nowrap; flex-shrink: 0; }
+.zora-ap-radio-bar { margin-top: 2px; height: 3px; }
+.zora-ap-bar-fill.is-6g { background: #A78BFA; }
+.zora-ap-bar-fill.is-5g { background: #60A5FA; }
+.zora-ap-bar-fill.is-2g { background: #34D399; }
 .zora-ap-stas { display: flex; flex-direction: column; gap: 4px; padding-top: 2px; border-top: 1px solid var(--hairline); }
 .zora-ap-stas-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 2px; }
+.zora-ap-stas-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.zora-ap-stas-toggle { padding: 2px 8px; font-size: 10.5px; line-height: 1.3; cursor: pointer; }
+.zora-ap-weak-pill { border: 0; cursor: pointer; vertical-align: middle; }
 .zora-ap-section-lbl { font-size: 11px; font-weight: 600; color: var(--ink-secondary); }
 .zora-ap-filters .seg-btn { padding: 1px 7px; font-size: 10px; line-height: 1.4; }
 .zora-ap-sta-list { display: flex; flex-direction: column; gap: 4px; }

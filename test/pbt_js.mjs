@@ -4858,6 +4858,43 @@ await checkAsync('P6.37g 3-lane non-blocking scheduler isolates slow plugins fro
 	assert.ok(wSrc.includes('if (this._apsPromise) return this._apsPromise;'), 'refreshAps must be single-flight');
 });
 
+await checkAsync('P6.37h decoupled client link metadata API and UniFi-style AP card convergence', async () => {
+	const ovSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const wSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const cssSrc = fs.readFileSync(path.join(RESOURCES_DIR, '../zora/cascade.css'), 'utf8');
+
+	// Decoupling: Clients renderer reads normalized getClientMeta() only, zero AP plugin coupling.
+	const clStart = ovSrc.indexOf('updateClientsWidget: function(');
+	const clEnd = ovSrc.indexOf('updateLiveFlows: function(') > 0 ? ovSrc.indexOf('updateLiveFlows: function(') : ovSrc.indexOf('updateClientsHeader: function(');
+	const clPatchStart = ovSrc.indexOf('_patchClientCardEl: function(');
+	const clPatchEnd = ovSrc.indexOf('updateTrendHeader: function(');
+	const patchBody = (clPatchStart > 0 && clPatchEnd > clPatchStart) ? ovSrc.slice(clPatchStart, clPatchEnd) : ovSrc.slice(clPatchStart, clPatchStart + 4500);
+	assert.ok(patchBody.includes('this.getClientMeta(d.mac)'), '_patchClientCardEl must read normalized getClientMeta(d.mac)');
+	assert.ok(!patchBody.includes('zora.ap.ssh') && !patchBody.includes('ap_stations'), 'Clients renderer must stay decoupled from AP module');
+	assert.ok(clStart > 0 && (!ovSrc.slice(clStart, clPatchStart).includes('zora.ap.ssh')));
+
+	// Functional check on setClientMeta/getClientMeta merging & clearing
+	const fnStart = ovSrc.indexOf('setClientMeta: function(');
+	const fnEnd = ovSrc.indexOf('fetchAllDashboardData: function(');
+	assert.ok(fnStart > 0 && fnEnd > fnStart, 'setClientMeta/getClientMeta block must exist');
+	const metaObj = vm.runInNewContext('({' + ovSrc.slice(fnStart, fnEnd).trim().replace(/,\s*$/, '') + '})');
+	metaObj.surface = 'overview';
+	metaObj.setClientMeta('zora.ap.ssh', { 'AA:BB:CC:DD:EE:01': { link: 'wifi', band: '5GHz', bandShort: '5G', rssi: -52, signalLevel: 4, apName: 'AP-1' } });
+	assert.equal(metaObj.getClientMeta('aa:bb:cc:dd:ee:01').bandShort, '5G');
+	metaObj.setClientMeta('zora.switch', { 'AA:BB:CC:DD:EE:02': { link: 'wired', note: 'Port 3' } });
+	assert.equal(metaObj.getClientMeta('aa:bb:cc:dd:ee:02').link, 'wired');
+	metaObj.setClientMeta('zora.ap.ssh', null);
+	assert.equal(metaObj.getClientMeta('aa:bb:cc:dd:ee:01'), null, 'clearing AP source must remove stale wireless badges');
+	assert.equal(metaObj.getClientMeta('aa:bb:cc:dd:ee:02').link, 'wired', 'clearing one source must preserve other sources');
+
+	// UniFi-style AP card: radio load share bar, collapsible station list, weak-signal jump
+	assert.ok(wSrc.includes('_publishApClientMeta: function(') && wSrc.includes("this.ov.setClientMeta('zora.ap.ssh'"), 'widgets.js must publish AP stations via decoupled setClientMeta');
+	assert.ok(wSrc.includes('zora-ap-radio-load') && wSrc.includes('zora-ap-radio-bar'), 'AP radio cards must show per-band client load & share bar');
+	assert.ok(wSrc.includes('data-ap-toggle-stas') && wSrc.includes('self._apsExpanded'), 'AP station list must be collapsible (default collapsed)');
+	assert.ok(wSrc.includes('data-ap-jump-weak'), 'AP card must offer weak-signal jump filter');
+	assert.ok(cssSrc.includes('.client-link-badge') && cssSrc.includes('.zora-ap-radio-bar'), 'cascade.css must style link badges and radio load bars');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

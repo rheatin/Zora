@@ -4832,6 +4832,66 @@ return baseclass.extend({
 	/* ======================================================================
 	   6. ACCESS POINTS (zora.ap.ssh L2 Module Bento Card)
 	   ====================================================================== */
+	_apHasRealMlo: function(v) {
+		var s = String(v == null ? '' : v).trim().toLowerCase();
+		return !!s && s !== 'none' && s !== 'no' && s !== 'disabled' && s !== 'false' && s !== '0' && s !== '-';
+	},
+
+	_apSignalInfo: function(st) {
+		var rssi = Number(st && st.rssi);
+		if (st && st.rssi != null && isFinite(rssi)) {
+			if (rssi >= -55) return { level: 4, cls: 'is-ok', text: Math.round(rssi) + ' dBm' };
+			if (rssi >= -65) return { level: 3, cls: 'is-ok', text: Math.round(rssi) + ' dBm' };
+			if (rssi >= -75) return { level: 2, cls: 'is-warn', text: Math.round(rssi) + ' dBm' };
+			return { level: 1, cls: 'is-danger', text: Math.round(rssi) + ' dBm' };
+		}
+		var snr = Number(st && st.snr);
+		if (st && st.snr != null && isFinite(snr) && snr > 0) {
+			if (snr >= 38) return { level: 4, cls: 'is-ok', text: 'SNR ' + Math.round(snr) + 'dB' };
+			if (snr >= 28) return { level: 3, cls: 'is-ok', text: 'SNR ' + Math.round(snr) + 'dB' };
+			if (snr >= 18) return { level: 2, cls: 'is-warn', text: 'SNR ' + Math.round(snr) + 'dB' };
+			return { level: 1, cls: 'is-danger', text: 'SNR ' + Math.round(snr) + 'dB' };
+		}
+		return { level: 0, cls: '', text: '—' };
+	},
+
+	_publishApClientMeta: function(aps, stations) {
+		if (!this.ov || typeof this.ov.setClientMeta !== 'function') return;
+		var list = Array.isArray(stations) ? stations : [];
+		if (!list.length) {
+			this.ov.setClientMeta('zora.ap.ssh', null);
+			return;
+		}
+		var apNames = {};
+		(Array.isArray(aps) ? aps : []).forEach(function(a) {
+			if (a && a.id) apNames[a.id] = a.name || a.id;
+		});
+		var meta = {};
+		for (var i = 0; i < list.length; i++) {
+			var st = list[i];
+			var mac = String((st && st.mac) || '').trim().toLowerCase();
+			if (!mac) continue;
+			var b = String(st.band || '').trim();
+			var bLow = b.toLowerCase();
+			var bShort = bLow.indexOf('6') >= 0 ? '6G' : (bLow.indexOf('5') >= 0 ? '5G' : ((bLow.indexOf('2.4') >= 0 || bLow.indexOf('2g') >= 0) ? '2.4G' : 'Wi-Fi'));
+			var sig = this._apSignalInfo(st);
+			var txr = st.txrate || (st.txrate_mbps ? (Math.round(st.txrate_mbps) + 'M') : '');
+			meta[mac] = {
+				link: 'wifi',
+				band: b,
+				bandShort: bShort,
+				apName: apNames[st.ap_id] || String(st.ap_id || ''),
+				rssi: (st.rssi != null && isFinite(Number(st.rssi))) ? Number(st.rssi) : null,
+				snr: (st.snr != null && isFinite(Number(st.snr))) ? Number(st.snr) : null,
+				signalLevel: sig.level,
+				txrate: txr,
+				mode: String(st.mode || ''),
+				mlo: this._apHasRealMlo(st.mlo)
+			};
+		}
+		this.ov.setClientMeta('zora.ap.ssh', meta);
+	},
+
 	ingestAps: function(arr) {
 		var unwrap = function(r) {
 			return (r && typeof r === 'object' && r.success !== false && r.data && typeof r.data === 'object') ? r.data : null;
@@ -4842,16 +4902,20 @@ return baseclass.extend({
 		var stations = Array.isArray(arr) ? unwrap(arr[3]) : null;
 		if (!list && !health && !radios && !stations) {
 			this.data.aps = { available: false };
+			this._publishApClientMeta([], []);
 			return;
 		}
+		var apsArr = (list && Array.isArray(list.aps)) ? list.aps : [];
+		var staArr = (stations && Array.isArray(stations.stations)) ? stations.stations : [];
 		this.data.aps = {
 			available: true,
 			fixtureMode: !!(list && list.fixture_mode),
-			aps: (list && Array.isArray(list.aps)) ? list.aps : [],
+			aps: apsArr,
 			health: (health && Array.isArray(health.aps)) ? health.aps : [],
 			radios: (radios && Array.isArray(radios.radios)) ? radios.radios : [],
-			stations: (stations && Array.isArray(stations.stations)) ? stations.stations : []
+			stations: staArr
 		};
+		this._publishApClientMeta(apsArr, staArr);
 	},
 
 	refreshAps: function(btn) {
@@ -5133,6 +5197,23 @@ return baseclass.extend({
 					self.updateAps();
 					return;
 				}
+				var togBtn = t.closest('[data-ap-toggle-stas]');
+				if (togBtn) {
+					var tid = togBtn.getAttribute('data-ap-toggle-stas') || '';
+					if (!self._apsExpanded) self._apsExpanded = {};
+					self._apsExpanded[tid] = !self._apsExpanded[tid];
+					self.updateAps();
+					return;
+				}
+				var wkBtn = t.closest('[data-ap-jump-weak]');
+				if (wkBtn) {
+					var wid = wkBtn.getAttribute('data-ap-jump-weak') || '';
+					if (!self._apsExpanded) self._apsExpanded = {};
+					self._apsExpanded[wid] = true;
+					self._apsBandFilter = 'weak';
+					self.updateAps();
+					return;
+				}
 				var cfgBtn = t.closest('[data-ap-goto-cfg]');
 				if (cfgBtn) {
 					window.__zoraPendingModuleConfig = 'zora.ap.ssh';
@@ -5200,23 +5281,7 @@ return baseclass.extend({
 			if (okR) return r + '×' + r;
 			return '';
 		};
-		var sigInfoOf = function(st) {
-			var rssi = Number(st && st.rssi);
-			if (st && st.rssi != null && isFinite(rssi)) {
-				if (rssi >= -55) return { level: 4, cls: 'is-ok', text: Math.round(rssi) + ' dBm' };
-				if (rssi >= -65) return { level: 3, cls: 'is-ok', text: Math.round(rssi) + ' dBm' };
-				if (rssi >= -75) return { level: 2, cls: 'is-warn', text: Math.round(rssi) + ' dBm' };
-				return { level: 1, cls: 'is-danger', text: Math.round(rssi) + ' dBm' };
-			}
-			var snr = Number(st && st.snr);
-			if (st && st.snr != null && isFinite(snr) && snr > 0) {
-				if (snr >= 38) return { level: 4, cls: 'is-ok', text: 'SNR ' + Math.round(snr) + 'dB' };
-				if (snr >= 28) return { level: 3, cls: 'is-ok', text: 'SNR ' + Math.round(snr) + 'dB' };
-				if (snr >= 18) return { level: 2, cls: 'is-warn', text: 'SNR ' + Math.round(snr) + 'dB' };
-				return { level: 1, cls: 'is-danger', text: 'SNR ' + Math.round(snr) + 'dB' };
-			}
-			return { level: 0, cls: '', text: '—' };
-		};
+		var sigInfoOf = function(st) { return self._apSignalInfo(st); };
 		var signalBarsHtml = function(info) {
 			var h = '';
 			for (var i = 1; i <= 4; i++) h += '<span class="zora-ap-bar' + (i <= info.level ? ' is-on' : '') + '"></span>';
@@ -5256,17 +5321,22 @@ return baseclass.extend({
 				return sb - sa;
 			});
 			var mloCnt = allStas.filter(function(s) { return hasRealMlo(s.mlo); }).length;
-			var bandsPresent = [];
+			var weakCnt = allStas.filter(function(s) { return sigInfoOf(s).level === 1; }).length;
+			var bandCnt = {};
 			allStas.forEach(function(s) {
 				var b = String(s.band || '').trim();
-				if (b && bandsPresent.indexOf(b) < 0) bandsPresent.push(b);
+				if (b) bandCnt[b] = (bandCnt[b] || 0) + 1;
 			});
+			var bandsPresent = Object.keys(bandCnt);
 			bandsPresent.sort(function(a, b) { return bandRank(a) - bandRank(b); });
 			var validFilters = ['all'].concat(bandsPresent);
+			if (weakCnt > 0) validFilters.push('weak');
 			if (mloCnt > 0) validFilters.push('mlo');
 			var effFilter = validFilters.indexOf(activeFilter) >= 0 ? activeFilter : 'all';
+			var isExpanded = !!(self._apsExpanded && self._apsExpanded[ap.id]);
 			var filteredStas = allStas.filter(function(s) {
 				if (effFilter === 'all') return true;
+				if (effFilter === 'weak') return sigInfoOf(s).level === 1;
 				if (effFilter === 'mlo') return hasRealMlo(s.mlo);
 				return String(s.band || '').trim() === effFilter;
 			});
@@ -5301,7 +5371,7 @@ return baseclass.extend({
 					'<div class="zora-ap-kpi">' +
 						'<span class="zora-ap-kpi-lbl">' + esc(en ? 'Clients' : '终端') + '</span>' +
 						'<strong class="zora-ap-kpi-val mono tabular">' + esc(String(allStas.length)) + '</strong>' +
-						'<span class="zora-ap-kpi-sub mono tabular">' + esc(mloCnt > 0 ? (mloCnt + ' MLO') : (apRadios.length + (en ? ' radios' : ' 射频'))) + '</span>' +
+						'<span class="zora-ap-kpi-sub mono tabular">' + esc(mloCnt > 0 ? (mloCnt + ' MLO') : (weakCnt > 0 ? (weakCnt + (en ? ' weak' : ' 弱信号')) : (apRadios.length + (en ? ' radios' : ' 射频')))) + '</span>' +
 					'</div>' +
 				'</div>';
 
@@ -5314,6 +5384,9 @@ return baseclass.extend({
 					r.txpower_dbm != null ? (r.txpower_dbm + 'dBm') : ''
 				].filter(Boolean).join(' · ');
 				var metaRight = r.iface || '';
+				var rBand = String(r.band || '').trim();
+				var rCnt = bandCnt[rBand] || 0;
+				var rPct = allStas.length > 0 ? Math.round(rCnt * 100 / allStas.length) : 0;
 				return '<div class="zora-ap-radio ' + bc + '">' +
 					'<div class="zora-ap-radio-top">' +
 						'<span class="zora-ap-band ' + bc + '">' + esc(r.band || r.iface || 'Wi-Fi') + '</span>' +
@@ -5323,20 +5396,21 @@ return baseclass.extend({
 					'</div>' +
 					'<div class="zora-ap-radio-bot mono tabular">' +
 						'<span>' + esc(spec || '—') + '</span>' +
-						'<span class="zora-muted-note">' + esc(metaRight) + '</span>' +
+						'<span class="zora-ap-radio-load">' + esc(rCnt + (en ? ' sta' : ' 台') + (allStas.length > 0 ? (' · ' + rPct + '%') : '')) + '</span>' +
 					'</div>' +
+					'<div class="zora-ap-bar-track zora-ap-radio-bar" title="' + esc(metaRight) + '"><div class="zora-ap-bar-fill ' + bc + '" style="width:' + rPct + '%"></div></div>' +
 				'</div>';
 			}).join('') + '</div>') : '';
 
 			var filterTabsHtml = '';
-			if (validFilters.length > 2 || (allStas.length > 0 && validFilters.length > 1)) {
+			if (isExpanded && (validFilters.length > 2 || (allStas.length > 0 && validFilters.length > 1))) {
 				filterTabsHtml = '<div class="seg-control zora-mini-seg zora-ap-filters">' + validFilters.map(function(fk) {
-					var label = fk === 'all' ? (en ? 'All' : '全部') : (fk === 'mlo' ? 'MLO' : fk);
+					var label = fk === 'all' ? (en ? 'All' : '全部') : (fk === 'mlo' ? 'MLO' : (fk === 'weak' ? (en ? 'Weak' : '弱信号') : fk));
 					return '<button type="button" class="seg-btn' + (effFilter === fk ? ' is-active' : '') + '" data-ap-filter="' + esc(fk) + '">' + esc(label) + '</button>';
 				}).join('') + '</div>';
 			}
 
-			var staRowsHtml = filteredStas.length ? filteredStas.map(function(s) {
+			var staRowsHtml = !isExpanded ? '' : (filteredStas.length ? filteredStas.map(function(s) {
 				var cli = self._lookupApClient(s.mac);
 				var ri = sigInfoOf(s);
 				var gen = fmtMode(s.mode);
@@ -5373,7 +5447,7 @@ return baseclass.extend({
 						'<div class="zora-ap-rate mono tabular">' + esc(rateTxt) + '</div>' +
 					'</div>' +
 				'</div>';
-			}).join('') : ('<div class="zora-ap-empty">' + esc(en ? 'No matching connected devices.' : '暂无匹配的连接设备。') + '</div>');
+			}).join('') : ('<div class="zora-ap-empty">' + esc(en ? 'No matching connected devices.' : '暂无匹配的连接设备。') + '</div>'));
 
 			var demoHint = d.fixtureMode
 				? ('<button type="button" class="btn-ghost is-xs is-bare zora-ap-demo-link" data-ap-goto-cfg="1">' + esc(en ? 'Demo · Setup →' : '演示 · 去配置 →') + '</button>')
@@ -5396,10 +5470,16 @@ return baseclass.extend({
 				radiosHtml +
 				'<div class="zora-ap-stas">' +
 					'<div class="zora-ap-stas-head">' +
-						'<span class="zora-ap-section-lbl">' + esc(en ? 'Connected Devices' : '连接设备') + ' <span class="mono tabular zora-muted-note">(' + filteredStas.length + ')</span></span>' +
-						filterTabsHtml +
+						'<span class="zora-ap-section-lbl">' + esc(en ? 'Wi-Fi Stations' : '无线终端') + ' <span class="mono tabular zora-muted-note">(' + (isExpanded ? filteredStas.length : allStas.length) + ')</span>' +
+							(weakCnt > 0 ? (' <button type="button" class="badge-pill is-xs is-danger zora-ap-weak-pill" data-ap-jump-weak="' + esc(ap.id) + '">' + esc(en ? (weakCnt + ' weak') : ('弱信号 ' + weakCnt)) + '</button>') : '') +
+							(mloCnt > 0 ? (' <span class="badge-pill is-xs is-accent mono">MLO ' + mloCnt + '</span>') : '') +
+						'</span>' +
+						'<div class="zora-ap-stas-actions">' +
+							filterTabsHtml +
+							(allStas.length > 0 ? ('<button type="button" class="micro-pill zora-ap-stas-toggle" data-ap-toggle-stas="' + esc(ap.id) + '" aria-expanded="' + (isExpanded ? 'true' : 'false') + '">' + esc(isExpanded ? (en ? 'Hide ▴' : '收起明细 ▴') : (en ? ('Details ' + allStas.length + ' ▾') : ('展开明细 ' + allStas.length + ' ▾'))) + '</button>') : '') +
+						'</div>' +
 					'</div>' +
-					'<div class="zora-ap-sta-list">' + staRowsHtml + '</div>' +
+					(isExpanded ? ('<div class="zora-ap-sta-list">' + staRowsHtml + '</div>') : '') +
 				'</div>' +
 			'</div>';
 		}).join('');

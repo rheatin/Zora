@@ -424,6 +424,62 @@ var viewSpec = {
 		}
 	},
 
+	// Decoupled per-client link metadata registry (populated by any module such as zora.ap.ssh
+	// or a future switch/bridge module). Clients card reads only this normalized map.
+	setClientMeta: function(sourceId, metaMap) {
+		var src = String(sourceId || '').trim();
+		if (!src) return;
+		if (!this._clientMetaBySource) this._clientMetaBySource = {};
+		if (!metaMap || typeof metaMap !== 'object' || !Object.keys(metaMap).length) {
+			delete this._clientMetaBySource[src];
+		} else {
+			this._clientMetaBySource[src] = metaMap;
+		}
+		var merged = {};
+		var sources = Object.keys(this._clientMetaBySource);
+		for (var i = 0; i < sources.length; i++) {
+			var sId = sources[i], sMap = this._clientMetaBySource[sId];
+			if (!sMap || typeof sMap !== 'object') continue;
+			var macs = Object.keys(sMap);
+			for (var j = 0; j < macs.length; j++) {
+				var rawMac = macs[j], k = String(rawMac || '').trim().toLowerCase(), entry = sMap[rawMac];
+				if (!k || !entry || typeof entry !== 'object') continue;
+				var link = String(entry.link || '').toLowerCase();
+				if (link !== 'wifi' && link !== 'wired') continue;
+				var prev = merged[k];
+				if (prev && prev.link === 'wifi' && link === 'wifi') {
+					var pSig = Number(prev.signalLevel || 0), nSig = Number(entry.signalLevel || 0);
+					if (nSig < pSig) continue;
+				}
+				merged[k] = {
+					source: sId,
+					link: link,
+					band: String(entry.band || ''),
+					bandShort: String(entry.bandShort || ''),
+					apName: String(entry.apName || ''),
+					rssi: (entry.rssi != null && isFinite(Number(entry.rssi))) ? Number(entry.rssi) : null,
+					snr: (entry.snr != null && isFinite(Number(entry.snr))) ? Number(entry.snr) : null,
+					signalLevel: Math.max(0, Math.min(4, Number(entry.signalLevel || 0) | 0)),
+					txrate: String(entry.txrate || ''),
+					mode: String(entry.mode || ''),
+					mlo: !!entry.mlo,
+					note: String(entry.note || '')
+				};
+			}
+		}
+		this._clientMeta = merged;
+		this._clientMetaVer = (this._clientMetaVer || 0) + 1;
+		if (this.surface === 'dashboard' && this.isWidgetVisible && this.isWidgetVisible('clients')) {
+			this.updateClientsWidget(false);
+		}
+	},
+
+	getClientMeta: function(macRaw) {
+		var k = String(macRaw || '').trim().toLowerCase();
+		if (!k || !this._clientMeta) return null;
+		return this._clientMeta[k] || null;
+	},
+
 	fetchAllDashboardData: function(forceSlow) {
 		var self = this;
 		// Always trigger external L2 plugins completely detached on Lane C.
@@ -1297,7 +1353,7 @@ var viewSpec = {
 			'<div class="client-rate tabular"><span class="client-state-dot is-idle" aria-hidden="true"></span><span class="client-rate-live" style="display:none"><span class="zora-dir-dn">↓ <span class="tabular" data-cl="r-dn"></span></span> <span class="zora-dir-sep" aria-hidden="true">·</span> <span class="zora-dir-up">↑ <span class="tabular" data-cl="r-up"></span></span></span><span class="is-idle" data-cl="r-state"></span></div></div></div>';
 		var qC = function(k) { return el.querySelector('[data-cl="' + k + '"]'); }, idWrap = el.querySelector('.client-id');
 		el._refs = {
-			idWrap: idWrap, badgeEl: idWrap.firstElementChild, badgeSig: '', nameRow: el.querySelector('.client-name-row'), nameEl: el.querySelector('.client-name'), ingressEl: null, ingressSig: '', subEl: el.querySelector('.client-sub'),
+			idWrap: idWrap, badgeEl: idWrap.firstElementChild, badgeSig: '', nameRow: el.querySelector('.client-name-row'), nameEl: el.querySelector('.client-name'), linkEl: null, linkSig: '', ingressEl: null, ingressSig: '', subEl: el.querySelector('.client-sub'),
 			barTop: el.querySelector('.client-bar-top'), fillEl: el.querySelector('.luminous-fill'),
 			segDD: el.querySelector('.seg-dd'), segDU: el.querySelector('.seg-du'), segPD: el.querySelector('.seg-pd'), segPU: el.querySelector('.seg-pu'),
 			pillEl: null, pillSig: '', splitMeta: el.querySelector('.client-split-meta'),
@@ -1350,6 +1406,37 @@ var viewSpec = {
 			if (tmp.firstElementChild && refs.badgeEl && refs.badgeEl.parentNode === refs.idWrap) { refs.idWrap.replaceChild(tmp.firstElementChild, refs.badgeEl); refs.badgeEl = refs.idWrap.firstElementChild; }
 		}
 		setTextIf(refs.nameEl, dispName);
+		var cMeta = this.getClientMeta(d.mac);
+		var linkSig = cMeta ? [cMeta.link, cMeta.band, cMeta.bandShort, cMeta.signalLevel, cMeta.apName, cMeta.rssi, cMeta.snr, cMeta.txrate, cMeta.mlo ? '1' : '0', cMeta.note, zi18n.getLang()].join('|') : '';
+		if (refs.linkSig !== linkSig) {
+			refs.linkSig = linkSig;
+			if (refs.linkEl && refs.linkEl.parentNode === refs.nameRow) { refs.nameRow.removeChild(refs.linkEl); refs.linkEl = null; }
+			if (cMeta && refs.nameRow) {
+				var lSpan = document.createElement('span');
+				var isWifi = cMeta.link === 'wifi';
+				var bLow = String(cMeta.band || cMeta.bandShort || '').toLowerCase();
+				var bandCls = isWifi ? (bLow.indexOf('6') >= 0 ? ' is-6g' : (bLow.indexOf('5') >= 0 ? ' is-5g' : ((bLow.indexOf('2.4') >= 0 || bLow.indexOf('2g') >= 0) ? ' is-2g' : ''))) : ' is-wired';
+				var weakCls = (isWifi && cMeta.signalLevel === 1) ? ' is-weak' : '';
+				lSpan.className = 'client-link-badge mono' + bandCls + weakCls;
+				var tipParts = [];
+				if (cMeta.apName) tipParts.push(cMeta.apName);
+				tipParts.push(isWifi ? (cMeta.band || 'Wi-Fi') : Ltxt('有线连接', 'Wired LAN'));
+				if (isWifi && cMeta.rssi != null) tipParts.push(Math.round(cMeta.rssi) + ' dBm');
+				else if (isWifi && cMeta.snr != null) tipParts.push('SNR ' + Math.round(cMeta.snr) + ' dB');
+				if (isWifi && cMeta.txrate) tipParts.push(cMeta.txrate);
+				if (isWifi && cMeta.mlo) tipParts.push('MLO');
+				if (cMeta.note) tipParts.push(cMeta.note);
+				lSpan.title = tipParts.join(' · ');
+				var lblTxt = isWifi ? (cMeta.bandShort || (bLow.indexOf('6') >= 0 ? '6G' : (bLow.indexOf('5') >= 0 ? '5G' : ((bLow.indexOf('2.4') >= 0 || bLow.indexOf('2g') >= 0) ? '2.4G' : 'Wi-Fi')))) : Ltxt('有线', 'LAN');
+				var linkSvg = isWifi
+					? '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>'
+					: '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>';
+				lSpan.innerHTML = linkSvg + '<span>' + esc(lblTxt) + '</span>';
+				if (refs.ingressEl && refs.ingressEl.parentNode === refs.nameRow) refs.nameRow.insertBefore(lSpan, refs.ingressEl);
+				else refs.nameRow.appendChild(lSpan);
+				refs.linkEl = lSpan;
+			}
+		}
 		var ingSig = (d.ingress || '') + '|' + (d.ingress_tag || '') + '|' + zi18n.getLang();
 		if (refs.ingressSig !== ingSig) {
 			refs.ingressSig = ingSig;
