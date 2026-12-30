@@ -407,48 +407,142 @@ pub struct FlowOffloadInfo {
 }
 
 /// Detect software/hardware flow offload from an nftables ruleset fragment or
-/// an explicit flag (`"1"`, `"true"`, `"flow_offload"`, `"hw_offload"`, ...).
+/// a UCI/flag input. Accepted flag forms include:
+/// - bare `1`/`true`/`on`/`yes`/`enabled` (software) or `0`/`false`/`off`/`no`/`disabled`
+/// - UCI lines such as `firewall.@defaults[0].flow_offloading='1'`,
+///   `flow_offloading="1"`, `flow_offloading = 1`, `option flow_offloading '1'`
+///   (software), and `option flow_offloading_hw '1'` / `hw_offload=1` (hardware)
+/// - nftables snippets with `flow add @...` / `flow offload @...` (software)
+///   and `flags offload` inside a `flowtable { ... }` block (hardware).
+///
+/// Single/double quotes and whitespace around `=` are normalized; `#` comments
+/// are stripped before matching, and a bare `flowtable` declaration without
+/// `flow add @...` or `flags offload` stays inactive.
 pub fn detect_flow_offload(nft_ruleset_or_flag: &str) -> FlowOffloadInfo {
     let cleaned = strip_hash_comments(nft_ruleset_or_flag);
-    let lower = cleaned.to_ascii_lowercase();
-    let trimmed = lower.trim();
-    let unquoted = trimmed.trim_matches(|c| c == '\'' || c == '"').trim();
-
-    // Explicit UCI/flag disable values always win (comments are already stripped).
-    let explicit_zero = matches!(unquoted, "0" | "false" | "off" | "no" | "disabled")
-        || lower.contains("flow_offload=0")
-        || lower.contains("flow_offload = 0")
-        || lower.contains("flow_offload='0'")
-        || lower.contains("flow_offload=\"0\"")
-        || lower.contains("flow_offload '0'")
-        || lower.contains("flow_offloading=0")
-        || lower.contains("flow_offloading '0'")
-        || lower.contains("flow_offloading 'off'");
-    if explicit_zero {
+    let normalized = normalize_offload_text(&cleaned);
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
         return FlowOffloadInfo::default();
     }
-    let explicit_one = matches!(unquoted, "1" | "true" | "on" | "yes" | "enabled")
-        || lower.contains("flow_offload=1")
-        || lower.contains("flow_offload = 1")
-        || lower.contains("flow_offload='1'")
-        || lower.contains("flow_offload=\"1\"")
-        || lower.contains("flow_offload '1'")
-        || lower.contains("flow_offloading=1")
-        || lower.contains("flow_offloading '1'");
 
-    // Software flow offload requires an actual nft rule (`flow add @...` or
-    // `flow offload @...`) or an explicit enabled UCI flag. A bare `flowtable`
-    // declaration alone is not active software offload.
-    let software_offload = explicit_one
-        || lower.contains("flow add @")
-        || lower.contains("flow offload @");
-    // Hardware offload requires `flags offload` inside a `flowtable { ... }` block.
-    let hardware_offload = flowtable_has_hw_offload(&lower);
+    // Bare boolean flag shorthand.
+    if let Some(flag) = parse_bool_token(trimmed) {
+        return FlowOffloadInfo {
+            software_offload: flag,
+            hardware_offload: false,
+            offload_active: flag,
+        };
+    }
+
+    let (uci_sw, uci_hw) = parse_uci_offload_flags(trimmed);
+    let software_from_nft = trimmed.contains("flow add @") || trimmed.contains("flow offload @");
+    let hardware_from_nft = flowtable_has_hw_offload(trimmed);
+
+    let software_offload = match uci_sw {
+        Some(false) => false,
+        Some(true) => true,
+        None => software_from_nft,
+    };
+    let hardware_offload = match uci_hw {
+        Some(false) => false,
+        Some(true) => true,
+        None => hardware_from_nft,
+    };
     FlowOffloadInfo {
         software_offload,
         hardware_offload,
         offload_active: software_offload || hardware_offload,
     }
+}
+
+/// Lowercase, strip quotes, collapse whitespace, and remove spaces adjacent to `=`.
+fn normalize_offload_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c == '\'' || c == '"' {
+            continue;
+        }
+        if c == '=' {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push('=');
+        } else if c.is_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('=') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_bool_token(raw: &str) -> Option<bool> {
+    let token = raw.trim().trim_matches(['\'', '"', ';']).trim();
+    match token {
+        "1" | "true" | "on" | "yes" | "enabled" => Some(true),
+        "0" | "false" | "off" | "no" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn classify_offload_key(raw_key: &str) -> Option<bool> {
+    let key = raw_key
+        .trim()
+        .trim_matches(['\'', '"'])
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw_key);
+    match key {
+        "flow_offload" | "flow_offloading" => Some(false),
+        "flow_offloading_hw" | "hw_offload" | "hw_offloading" | "flow_offload_hw" => Some(true),
+        _ => None,
+    }
+}
+
+/// Parse `key=value`, `option key value`, and `subsection.key=value` forms.
+/// Returns `(software_flag, hardware_flag)` as `Option<bool>` tri-states.
+fn parse_uci_offload_flags(normalized: &str) -> (Option<bool>, Option<bool>) {
+    let mut sw: Option<bool> = None;
+    let mut hw: Option<bool> = None;
+    for line in normalized.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut i = 0;
+        while i < tokens.len() {
+            let token = tokens[i];
+            if matches!(token, "option" | "list" | "config") {
+                i += 1;
+                continue;
+            }
+            let (key_part, value_part) = match token.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (token, None),
+            };
+            let key_kind = classify_offload_key(key_part);
+            if let Some(is_hw) = key_kind {
+                let value = if let Some(v) = value_part {
+                    Some(v)
+                } else if i + 1 < tokens.len() {
+                    i += 1;
+                    Some(tokens[i])
+                } else {
+                    None
+                };
+                if let Some(v) = value.and_then(parse_bool_token) {
+                    if is_hw {
+                        hw = Some(v);
+                    } else {
+                        sw = Some(v);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    (sw, hw)
 }
 
 fn strip_hash_comments(input: &str) -> String {

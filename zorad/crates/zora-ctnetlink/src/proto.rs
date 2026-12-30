@@ -631,8 +631,10 @@ fn parse_ct_entry(attrs_buf: &[u8], genmsg: NfGenMsg) -> Result<CtEntry> {
     let top_zone = find_attr(&attrs, CTA_ZONE)
         .map(|p| parse_be16_attr(p, "CTA_ZONE"))
         .transpose()?;
-    if let Some(z) = top_zone {
-        tuple_orig.zone = z;
+    if tuple_orig.zone == 0 {
+        if let Some(z) = top_zone {
+            tuple_orig.zone = z;
+        }
     }
     let counters_orig = find_attr(&attrs, CTA_COUNTERS_ORIG)
         .map(parse_counters)

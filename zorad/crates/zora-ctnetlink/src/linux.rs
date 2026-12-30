@@ -325,7 +325,7 @@ mod platform {
                     break;
                 }
                 let parsed = parse_netlink_messages(&recv_buf[..n as usize])?;
-                for parsed_msg in parsed {
+                'parsed: for parsed_msg in parsed {
                     if parsed_msg.header.seq != seq {
                         return Err(Error::InvalidMessage(
                             "netlink dump response sequence mismatch",
@@ -342,6 +342,9 @@ mod platform {
                             if code == -libc::ENOBUFS {
                                 self.drain_pending()?;
                                 enobufs = true;
+                                messages.push(parsed_msg);
+                                // Drop any trailing entries in this datagram after ENOBUFS.
+                                break 'parsed;
                             } else if code == -libc::EINTR {
                                 dump_intr = true;
                             } else if code != 0 {

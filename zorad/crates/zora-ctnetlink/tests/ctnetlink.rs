@@ -643,11 +643,44 @@ fn monotonic_instant_staleness_and_flow_offload_helpers() {
     assert!(flag.offload_active && flag.software_offload);
     let off = detect_flow_offload("0");
     assert!(!off.offload_active && !off.software_offload && !off.hardware_offload);
+    // UCI `uci show firewall` / option / whitespace+quote normalization.
+    for sw_form in [
+        "firewall.@defaults[0].flow_offloading='1'",
+        "firewall.@defaults[0].flow_offloading=\"1\"",
+        "flow_offloading='1'",
+        "flow_offloading=\"1\"",
+        "flow_offloading = 1",
+        "option flow_offloading '1'",
+        "flow_offload=1",
+    ] {
+        let info = detect_flow_offload(sw_form);
+        assert!(info.software_offload, "software should be enabled: {sw_form}");
+        assert!(!info.hardware_offload, "hardware should stay off: {sw_form}");
+        assert!(info.offload_active);
+    }
+    for hw_form in [
+        "option flow_offloading_hw '1'",
+        "firewall.@defaults[0].flow_offloading_hw='1'",
+        "hw_offload=1",
+        "hw_offload = \"1\"",
+    ] {
+        let info = detect_flow_offload(hw_form);
+        assert!(info.hardware_offload, "hardware should be enabled: {hw_form}");
+        assert!(!info.software_offload, "software should stay off: {hw_form}");
+        assert!(info.offload_active);
+    }
+
     for negative in [
         "0",
         "'0'",
+        "\"0\"",
         "flow_offload='0'",
+        "flow_offloading='0'",
+        "flow_offloading = 0",
+        "firewall.@defaults[0].flow_offloading='0'",
         "option flow_offloading '0'",
+        "option flow_offloading_hw '0'",
+        "hw_offload=0",
         "flowtable ft { hook ingress priority 0; devices = { eth0 }; }",
         "# flow add @ft\n# flowtable ft { flags offload; }",
         "chain forward { # flow add @ft\n type filter hook forward priority 0; }",
@@ -891,6 +924,28 @@ fn partial_counter_events_preserve_previous_counters_without_false_reset() {
     let batch = tracker.apply_dump(&[zero], t0 + Duration::from_secs(4));
     assert_eq!(batch.deltas.len(), 1);
     assert_eq!(batch.delta_bytes_sum(), 0);
+}
+
+#[test]
+fn directional_tuple_zone_takes_precedence_over_top_level_cta_zone() {
+    let orig = tuple_children_v4([10, 0, 0, 1], [10, 0, 0, 2], 6, 1, 2);
+    let mut payload = nfgenmsg(AF_INET);
+    payload.extend_from_slice(&nested(
+        CTA_TUPLE_ORIG,
+        &orig
+            .iter()
+            .cloned()
+            .chain(std::iter::once(nla(
+                CTA_TUPLE_ZONE,
+                &3u16.to_be_bytes(),
+            )))
+            .collect::<Vec<_>>(),
+    ));
+    payload.extend_from_slice(&nla(CTA_ZONE, &18u16.to_be_bytes()));
+    payload.extend_from_slice(&nla(CTA_ID, &9u32.to_be_bytes()));
+    let e = parsed_entry(&nlmsg(NFCT_MSG_NEW, NEW_FLAGS, &payload));
+    assert_eq!(e.zone, 3);
+    assert_eq!(e.tuple_orig.zone, 3);
 }
 
 #[test]
