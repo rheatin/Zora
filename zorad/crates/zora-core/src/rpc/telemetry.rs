@@ -1928,22 +1928,23 @@ fn merge_traffic_device_row(dst: &mut Value, src: &Value) {
 
     // Merge per-day device rows by `"day"` key (descending).
     let mut by_day: HashMap<String, [u64; 4]> = HashMap::new();
-    for arr_opt in [
+    for arr in [
         d.get("days").and_then(Value::as_array),
         s.get("days").and_then(Value::as_array),
-    ] {
-        if let Some(arr) = arr_opt {
-            for item in arr {
-                let Some(day) = item.get("day").and_then(Value::as_str).filter(|v| !v.is_empty())
-                else {
-                    continue;
-                };
-                let e = by_day.entry(day.to_string()).or_insert([0; 4]);
-                e[0] = e[0].saturating_add(val_u64(item.get("du")));
-                e[1] = e[1].saturating_add(val_u64(item.get("dd")));
-                e[2] = e[2].saturating_add(val_u64(item.get("pu")));
-                e[3] = e[3].saturating_add(val_u64(item.get("pd")));
-            }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for item in arr {
+            let Some(day) = item.get("day").and_then(Value::as_str).filter(|v| !v.is_empty())
+            else {
+                continue;
+            };
+            let e = by_day.entry(day.to_string()).or_insert([0; 4]);
+            e[0] = e[0].saturating_add(val_u64(item.get("du")));
+            e[1] = e[1].saturating_add(val_u64(item.get("dd")));
+            e[2] = e[2].saturating_add(val_u64(item.get("pu")));
+            e[3] = e[3].saturating_add(val_u64(item.get("pd")));
         }
     }
     let mut day_keys: Vec<String> = by_day.keys().cloned().collect();

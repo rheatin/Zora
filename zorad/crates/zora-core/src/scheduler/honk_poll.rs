@@ -735,8 +735,8 @@ impl ZoraDispatcher {
             (Some(wan_rx), Some(wan_tx)) => {
                 let (rx_d, tx_d) = match prev_wan {
                     Some(pw) if !cold_start && pw.dev == wan_dev => (
-                        if wan_rx >= pw.rx { wan_rx - pw.rx } else { 0 },
-                        if wan_tx >= pw.tx { wan_tx - pw.tx } else { 0 },
+                        wan_rx.saturating_sub(pw.rx),
+                        wan_tx.saturating_sub(pw.tx),
                     ),
                     _ => (0, 0),
                 };
