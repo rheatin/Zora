@@ -26,8 +26,6 @@ define Package/zora-core/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/www/cgi-bin $(1)/etc/init.d
 	test -s $(PKG_BUILD_DIR)/root/usr/sbin/zorad || { echo "ERROR: zora-core package requires arch-specific /usr/sbin/zorad (inject build-zorad artifact before compile)"; exit 1; }
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zorad $(1)/usr/sbin/
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zora-autodirect $(1)/usr/sbin/
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zora-update $(1)/usr/sbin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/www/cgi-bin/zora-upload $(1)/www/cgi-bin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/etc/init.d/zorad $(1)/etc/init.d/
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d $(1)/etc/zora
@@ -64,7 +62,7 @@ cleanup_legacy_v3() {
 				;;
 		esac
 	done
-	rm -f /usr/libexec/rpcd/zora.core /usr/libexec/zora-realip
+	rm -f /usr/libexec/rpcd/zora.core /usr/libexec/zora-realip /usr/sbin/zora-autodirect /usr/sbin/zora-update
 	rm -rf /usr/lib/lua/zora
 }
 
@@ -128,7 +126,7 @@ cleanup_legacy_v3() {
 				;;
 		esac
 	done
-	rm -f /usr/libexec/rpcd/zora.core /usr/libexec/zora-realip
+	rm -f /usr/libexec/rpcd/zora.core /usr/libexec/zora-realip /usr/sbin/zora-autodirect /usr/sbin/zora-update
 	rm -rf /usr/lib/lua/zora
 }
 

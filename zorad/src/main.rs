@@ -92,7 +92,38 @@ enum TokenCommand {
 enum Command {
     Serve(Box<ServeOptions>),
     Token(TokenCommand),
-    RealipPatch { target: PathBuf },
+    RealipPatch {
+        target: PathBuf,
+    },
+    Doctor {
+        state_dir: PathBuf,
+        tmp_dir: PathBuf,
+        json: bool,
+    },
+    Backup {
+        out: PathBuf,
+        state_dir: PathBuf,
+        tmp_dir: PathBuf,
+    },
+    Restore {
+        input: PathBuf,
+        state_dir: PathBuf,
+        tmp_dir: PathBuf,
+        dry_run: bool,
+    },
+    DiagBundle {
+        out: PathBuf,
+        state_dir: PathBuf,
+        tmp_dir: PathBuf,
+    },
+    Update {
+        version: String,
+        state_dir: PathBuf,
+        tmp_dir: PathBuf,
+        tarball_url: Option<String>,
+        sha_url: Option<String>,
+        dry_run: bool,
+    },
     Version,
     Help,
 }
@@ -106,6 +137,11 @@ fn help_text() -> &'static str {
         "    zorad [serve] [OPTIONS]\n",
         "    zorad token <create|list|revoke> [OPTIONS]\n",
         "    zorad realip-patch [--target PATH]\n",
+        "    zorad doctor [--state-dir DIR] [--tmp-dir DIR] [--json]\n",
+        "    zorad backup <OUT.tar.gz> [--state-dir DIR] [--tmp-dir DIR]\n",
+        "    zorad restore <IN.tar.gz> [--state-dir DIR] [--tmp-dir DIR] [--dry-run]\n",
+        "    zorad diag-bundle <OUT.tar.gz> [--state-dir DIR] [--tmp-dir DIR]\n",
+        "    zorad update <VERSION> [--tarball-url URL] [--sha-url URL] [--dry-run]\n",
         "    zorad --version | --help\n\n",
         "SERVE OPTIONS:\n",
         "    --ubus-sock PATH        ubusd Unix socket (default: /var/run/ubus/ubus.sock)\n",
@@ -391,6 +427,102 @@ fn parse_realip_args(args: &[String]) -> Result<Command, String> {
     Ok(Command::RealipPatch { target })
 }
 
+fn parse_doctor_args(args: &[String]) -> Result<Command, String> {
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut tmp_dir = PathBuf::from(DEFAULT_TMP_DIR);
+    let mut json = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--json" => json = true,
+            "--state-dir" => state_dir = PathBuf::from(next_value(flag, inline, &mut iter)?),
+            "--tmp-dir" => tmp_dir = PathBuf::from(next_value(flag, inline, &mut iter)?),
+            other => return Err(format!("unknown argument for 'doctor': {other}")),
+        }
+    }
+    Ok(Command::Doctor {
+        state_dir,
+        tmp_dir,
+        json,
+    })
+}
+
+fn parse_archive_io_args(subcmd: &str, args: &[String]) -> Result<Command, String> {
+    let mut target: Option<PathBuf> = None;
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut tmp_dir = PathBuf::from(DEFAULT_TMP_DIR);
+    let mut dry_run = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--state-dir" => state_dir = PathBuf::from(next_value(flag, inline, &mut iter)?),
+            "--tmp-dir" => tmp_dir = PathBuf::from(next_value(flag, inline, &mut iter)?),
+            "--dry-run" if subcmd == "restore" => dry_run = true,
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(PathBuf::from(other));
+            }
+            other => return Err(format!("unknown argument for '{subcmd}': {other}")),
+        }
+    }
+    let path = target.ok_or_else(|| format!("'{subcmd}' requires an archive path argument"))?;
+    match subcmd {
+        "backup" => Ok(Command::Backup {
+            out: path,
+            state_dir,
+            tmp_dir,
+        }),
+        "restore" => Ok(Command::Restore {
+            input: path,
+            state_dir,
+            tmp_dir,
+            dry_run,
+        }),
+        _ => Ok(Command::DiagBundle {
+            out: path,
+            state_dir,
+            tmp_dir,
+        }),
+    }
+}
+
+fn parse_update_args(args: &[String]) -> Result<Command, String> {
+    let mut version: Option<String> = None;
+    let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+    let mut tmp_dir = PathBuf::from(DEFAULT_TMP_DIR);
+    let mut tarball_url: Option<String> = None;
+    let mut sha_url: Option<String> = None;
+    let mut dry_run = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--state-dir" => state_dir = PathBuf::from(next_value(flag, inline, &mut iter)?),
+            "--tmp-dir" => tmp_dir = PathBuf::from(next_value(flag, inline, &mut iter)?),
+            "--tarball-url" => tarball_url = Some(next_value(flag, inline, &mut iter)?.to_string()),
+            "--sha-url" => sha_url = Some(next_value(flag, inline, &mut iter)?.to_string()),
+            "--dry-run" => dry_run = true,
+            other if !other.starts_with('-') && version.is_none() => {
+                version = Some(other.to_string());
+            }
+            other => return Err(format!("unknown argument for 'update': {other}")),
+        }
+    }
+    let ver = version.ok_or_else(|| "'update' requires a <version> argument".to_string())?;
+    Ok(Command::Update {
+        version: ver,
+        state_dir,
+        tmp_dir,
+        tarball_url,
+        sha_url,
+        dry_run,
+    })
+}
+
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let Some(first) = args.first().map(String::as_str) else {
         return Ok(Command::Serve(Box::default()));
@@ -402,9 +534,14 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         "serve" => parse_serve_args(&args[1..]),
         "token" => parse_token_args(&args[1..]),
         "realip-patch" => parse_realip_args(&args[1..]),
+        "doctor" => parse_doctor_args(&args[1..]),
+        "backup" => parse_archive_io_args("backup", &args[1..]),
+        "restore" => parse_archive_io_args("restore", &args[1..]),
+        "diag-bundle" => parse_archive_io_args("diag-bundle", &args[1..]),
+        "update" => parse_update_args(&args[1..]),
         other if other.starts_with('-') => parse_serve_args(args),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected: serve, token, realip-patch, --version, --help)"
+            "unknown subcommand '{other}' (expected: serve, token, realip-patch, doctor, backup, restore, diag-bundle, update, --version, --help)"
         )),
     }
 }
@@ -884,6 +1021,113 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Doctor {
+            state_dir,
+            tmp_dir,
+            json: as_json,
+        } => {
+            let report = zora_core::ops::run_doctor(&state_dir, &tmp_dir, None, None, None);
+            let healthy = report
+                .get("healthy")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string())
+                );
+            } else {
+                println!(
+                    "zorad doctor: {} (v{})",
+                    report["status"].as_str().unwrap_or("unknown"),
+                    VERSION
+                );
+                if let Some(arr) = report["checks"].as_array() {
+                    for c in arr {
+                        let ok = c["ok"].as_bool().unwrap_or(false);
+                        let name = c["name"].as_str().unwrap_or("check");
+                        let detail = c["detail"]
+                            .as_str()
+                            .or_else(|| c["engine"].as_str())
+                            .or_else(|| c["storage_tier"].as_str())
+                            .unwrap_or("");
+                        println!("  [{}] {} {}", if ok { "OK" } else { "FAIL" }, name, detail);
+                    }
+                }
+            }
+            if healthy {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Command::Backup {
+            out,
+            state_dir,
+            tmp_dir,
+        } => match zora_core::ops::run_backup(&state_dir, &tmp_dir, &out) {
+            Ok(res) => {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Restore {
+            input,
+            state_dir,
+            tmp_dir,
+            dry_run,
+        } => match zora_core::ops::run_restore(&state_dir, &tmp_dir, &input, dry_run) {
+            Ok(res) => {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::DiagBundle {
+            out,
+            state_dir,
+            tmp_dir,
+        } => match zora_core::ops::run_diag_bundle(&state_dir, &tmp_dir, &out) {
+            Ok(res) => {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Update {
+            version,
+            state_dir,
+            tmp_dir,
+            tarball_url,
+            sha_url,
+            dry_run,
+        } => match zora_core::ops::run_update(
+            &version,
+            &state_dir,
+            &tmp_dir,
+            tarball_url.as_deref(),
+            sha_url.as_deref(),
+            dry_run,
+        ) {
+            Ok(res) => {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Serve(opts) => {
             let rt = match build_serve_runtime() {
                 Ok(rt) => rt,
@@ -1111,5 +1355,58 @@ mod tests {
 
         let _ = std::fs::remove_file(&valid);
         let _ = std::fs::remove_file(&blank);
+    }
+
+    #[test]
+    fn parse_ops_subcommands() {
+        let sv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_args(&sv(&["doctor", "--state-dir", "/tmp/s", "--json"])).unwrap(),
+            Command::Doctor {
+                state_dir: PathBuf::from("/tmp/s"),
+                tmp_dir: PathBuf::from(DEFAULT_TMP_DIR),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["backup", "/tmp/out.tar.gz", "--state-dir=/tmp/s"])).unwrap(),
+            Command::Backup {
+                out: PathBuf::from("/tmp/out.tar.gz"),
+                state_dir: PathBuf::from("/tmp/s"),
+                tmp_dir: PathBuf::from(DEFAULT_TMP_DIR),
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["restore", "/tmp/in.tar.gz", "--dry-run"])).unwrap(),
+            Command::Restore {
+                input: PathBuf::from("/tmp/in.tar.gz"),
+                state_dir: PathBuf::from(DEFAULT_STATE_DIR),
+                tmp_dir: PathBuf::from(DEFAULT_TMP_DIR),
+                dry_run: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["diag-bundle", "/tmp/diag.tar.gz"])).unwrap(),
+            Command::DiagBundle {
+                out: PathBuf::from("/tmp/diag.tar.gz"),
+                state_dir: PathBuf::from(DEFAULT_STATE_DIR),
+                tmp_dir: PathBuf::from(DEFAULT_TMP_DIR),
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["update", "v4.5.0", "--dry-run"])).unwrap(),
+            Command::Update {
+                version: "v4.5.0".to_string(),
+                state_dir: PathBuf::from(DEFAULT_STATE_DIR),
+                tmp_dir: PathBuf::from(DEFAULT_TMP_DIR),
+                tarball_url: None,
+                sha_url: None,
+                dry_run: true,
+            }
+        );
+        assert!(parse_args(&sv(&["backup"])).is_err());
+        assert!(parse_args(&sv(&["restore"])).is_err());
+        assert!(parse_args(&sv(&["diag-bundle"])).is_err());
+        assert!(parse_args(&sv(&["update"])).is_err());
     }
 }
