@@ -177,6 +177,7 @@ pub fn spawn_af_packet_dns_fallback(
     const BPF_JSET: u16 = 0x40;
     const BPF_K: u16 = 0x00;
 
+    #[allow(dead_code)]
     #[repr(C)]
     struct SockFilter {
         code: u16,
@@ -185,6 +186,7 @@ pub fn spawn_af_packet_dns_fallback(
         k: u32,
     }
 
+    #[allow(dead_code)]
     #[repr(C)]
     struct SockFprog {
         len: libc::c_ushort,
@@ -334,19 +336,18 @@ pub fn spawn_af_packet_dns_fallback(
                 let _ = ingest_ip_packet(&ebpf, &buf[..len]);
             } else if n < 0 {
                 let err = std::io::Error::last_os_error();
-                match err.raw_os_error() {
+                let retryable = matches!(
+                    err.raw_os_error(),
                     Some(code)
                         if code == libc::EAGAIN
                             || code == libc::EWOULDBLOCK
-                            || code == libc::EINTR =>
-                    {
-                        continue;
-                    }
-                    _ => {
-                        debug!(error = %err, "AF_PACKET passive DNS recv error; stopping");
-                        break;
-                    }
+                            || code == libc::EINTR
+                );
+                if retryable {
+                    continue;
                 }
+                debug!(error = %err, "AF_PACKET passive DNS recv error; stopping");
+                break;
             }
         }
         debug!("AF_PACKET passive DNS fallback stopped cleanly");
