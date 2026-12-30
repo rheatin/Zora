@@ -1422,7 +1422,7 @@ return baseclass.extend({
 		if (id === 'autodirect') {
 			var adHint = L('自动检测掉入兜底代理的域名，可直连的切到直连', 'Patrols fallback-proxied domains and routes reachable ones direct');
 			var adSetLbl = L('自动直连设置', 'Auto-Direct Settings'), adDryLbl = L('模拟检测（仅预览，不修改规则）', 'Preview (no rule changes)');
-			var adSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ad-settings', title: adSetLbl, 'aria-label': adSetLbl, click: function() { self.ov.switchSurface('settings', false, 'notify'); } });
+			var adSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ad-settings', title: adSetLbl, 'aria-label': adSetLbl, click: function() { window.__zoraPendingModuleConfig = 'zora.autodirect'; self.ov.switchSurface('settings', false, 'modules'); } });
 			adSetBtn.innerHTML = SVG_GEAR; adSetBtn._adLang = zi18n.getLang();
 			var adDryBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ad-dryrun', 'data-ad-dry': '1', title: adDryLbl, 'aria-label': adDryLbl, click: function(ev) { self.handleAutoDirectDryRun(ev.currentTarget); } });
 			adDryBtn.innerHTML = SVG_PROBE; adDryBtn._adDrySig = '0|' + zi18n.getLang();

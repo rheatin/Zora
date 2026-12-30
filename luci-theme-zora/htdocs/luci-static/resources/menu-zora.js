@@ -100,8 +100,8 @@ function getZoraTabs() {
 		{ id: 'settings:feeds', label: T('nav.settings') + ' · ' + T('settings.feeds_full'), kbd: 'Feeds', search: 'settings feeds upload geoip ipdb 归属地 ip2region appid 订阅 黑名单 上传' },
 		{ id: 'settings:qos', label: T('nav.settings') + ' · ' + T('settings.qos_full'), kbd: 'QoS', search: 'settings qos dscp game udp qosmate 分流 优先级' },
 		{ id: 'settings:wg', label: T('nav.settings') + ' · ' + T('settings.wg_full'), kbd: 'Tunnel', search: 'settings tunnel wireguard wg-home vpn ingress 隧道 组网 入站 二维码' },
-		{ id: 'settings:notify', label: T('nav.settings') + ' · ' + T('settings.notify_full'), kbd: 'Alerts', search: 'settings notify alert digest bark telegram webhook autodirect patrol 通知 告警 日报 自动巡检' },
-		{ id: 'settings:modules', label: T('nav.settings') + ' · ' + T('settings.modules_full'), kbd: 'Modules', search: 'settings modules l1 l2 broker unsigned permissions 模块 插件 权限 签名' },
+		{ id: 'settings:notify', label: T('nav.settings') + ' · ' + T('settings.notify_full'), kbd: 'Alerts', search: 'settings notify alert digest bark telegram webhook 通知 告警 日报' },
+		{ id: 'settings:modules', label: T('nav.settings') + ' · ' + T('settings.modules_full'), kbd: 'Modules', search: 'settings modules l1 l2 broker unsigned permissions autodirect patrol 模块 插件 权限 签名 自动直连 自动巡检' },
 		{ id: 'settings:system', label: T('nav.settings') + ' · ' + T('settings.system_full'), kbd: 'System', search: 'settings selfcheck stun backup update storage modules 自检 备份 更新 存储 模块' },
 		{ id: 'settings:logs', label: T('nav.settings') + ' · ' + T('settings.logs_full'), kbd: 'Logs', search: 'settings logs audit events syslog debug error warn info 日志 审计 登录 调试 错误 告警' }
 	];
