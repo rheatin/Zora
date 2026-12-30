@@ -3026,7 +3026,7 @@ impl ZoraDispatcher {
             {
                 if out.status.success() && !out.stdout.is_empty() {
                     const SYSLOG_MATCHERS: [(&str, &str); 7] = [
-                        ("zora-watch", "zora-watch"),
+                        ("zorad", "zorad"),
                         ("honk", "honk"),
                         ("dnsmasq", "dnsmasq"),
                         ("dropbear", "dropbear"),
@@ -5297,8 +5297,6 @@ mod tests {
             wg_sb_conf_path: state_dir.join("wg-config.json"),
             wg_sock_path: tmp_dir.join("wg0.sock"),
             rule_file: tmp_dir.join("90-zora-block.nft"),
-            watch_pid_file: tmp_dir.join("zora-watch.pid"),
-            daemon_timers_file: tmp_dir.join("zora-daemon.timers"),
             dispatcher_uc_path: tmp_dir.join("dispatcher.uc"),
             uci_dir: tmp_dir.join("uci"),
             run_nft_selfcheck: false,

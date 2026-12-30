@@ -39,7 +39,7 @@ use crate::state::{
     is_excluded_lan_dev, is_private_or_special_ip, is_private_or_special_ipv6,
     list_sys_net_dev_states, list_sys_net_devs, local_day_start_ts, local_tm,
     memory_pressure_label_for_limits, normalize_mac, now_unix_secs, parse_day_ts, parse_wg_ini,
-    pid_alive, proc_find_pid_by_cmdline, proc_find_pid_by_name, read_arp_entries,
+    proc_find_pid_by_cmdline, proc_find_pid_by_name, read_arp_entries,
     read_conntrack_entries, read_conntrack_stat, read_dhcp_leases, read_gateway_static,
     read_global_ipv6, read_ifindex_name_map, read_json_typed, read_loadavg, read_meminfo,
     read_proc_self_memory_kb, read_storage_policy_for_mem, read_string_bounded, read_sys_br_ports,
@@ -74,8 +74,6 @@ pub struct ZoraConfig {
     pub wg_sb_conf_path: PathBuf,
     pub wg_sock_path: PathBuf,
     pub rule_file: PathBuf,
-    pub watch_pid_file: PathBuf,
-    pub daemon_timers_file: PathBuf,
     pub dispatcher_uc_path: PathBuf,
     pub uci_dir: PathBuf,
     pub run_nft_selfcheck: bool,
@@ -98,8 +96,6 @@ impl Default for ZoraConfig {
             wg_sb_conf_path: PathBuf::from("/etc/wg-home/config.json"),
             wg_sock_path: PathBuf::from("/var/run/wireguard/wg0.sock"),
             rule_file: PathBuf::from("/usr/share/nftables.d/ruleset-post/90-zora-block.nft"),
-            watch_pid_file: PathBuf::from("/var/run/zora-watch.pid"),
-            daemon_timers_file: PathBuf::from("/var/run/zora-daemon.timers"),
             dispatcher_uc_path: PathBuf::from("/usr/share/ucode/luci/dispatcher.uc"),
             uci_dir: PathBuf::from("/etc/config"),
             run_nft_selfcheck: true,
@@ -125,6 +121,7 @@ pub struct ZoraDispatcher {
     pub(crate) cpu_prev: Mutex<Option<(u64, u64, f64)>>,
     pub(crate) scheduler_running: Arc<AtomicBool>,
     pub(crate) logread_alive: Arc<AtomicBool>,
+    pub(crate) dns_fallback_active: Arc<AtomicBool>,
     pub(crate) autodirect_inflight: Arc<AtomicBool>,
     pub(crate) final_watch_mem: Mutex<FinalWatchMem>,
     pub(crate) dns_log: Arc<Mutex<PersistentRingLog<DnsLogEntry>>>,
@@ -258,6 +255,7 @@ impl ZoraDispatcher {
             cpu_prev: Mutex::new(None),
             scheduler_running: Arc::new(AtomicBool::new(false)),
             logread_alive: Arc::new(AtomicBool::new(false)),
+            dns_fallback_active: Arc::new(AtomicBool::new(false)),
             autodirect_inflight: Arc::new(AtomicBool::new(false)),
             final_watch_mem: Mutex::new(FinalWatchMem::default()),
             dns_log,
@@ -327,6 +325,11 @@ impl ZoraDispatcher {
     /// Returns `true` while the in-process `logread -f` brute-force watcher child is alive.
     pub fn logread_alive(&self) -> bool {
         self.logread_alive.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` while the non-eBPF pure-Rust `AF_PACKET` passive DNS fallback is active.
+    pub fn dns_fallback_active(&self) -> bool {
+        self.dns_fallback_active.load(Ordering::Acquire)
     }
 
     /// Monotonic milliseconds since this dispatcher was constructed (never wall-clock jitter).
@@ -1633,7 +1636,6 @@ impl ZoraDispatcher {
                 .and_then(|c| c.get("has_tcpdump"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-        let tcpdump_running = proc_find_pid_by_name(&procs, "tcpdump").is_some();
 
         let feat = self.load_features();
         let proxy_active = p.engine != "none";
@@ -1641,33 +1643,24 @@ impl ZoraDispatcher {
         let autodirect = ad_info.writable;
         let autodirect_reason = ad_info.reason.clone();
 
-        let has_dnslearn_script = Path::new("/usr/sbin/zora-dnslearn").exists();
-        let (dns_learn, dns_learn_reason) = if !self.feature_enabled(&feat, "dns_learn") {
-            (false, "被动 DNS 学习已在功能模块中关闭".to_string())
-        } else if self.ebpf.is_active() {
-            (true, String::new())
-        } else if !has_tcpdump {
-            (false, "tcpdump 未安装，被动 DNS 学习未启用".to_string())
-        } else if !has_dnslearn_script {
-            (
-                false,
-                "zora-dnslearn 未安装，被动 DNS 学习未启用".to_string(),
-            )
-        } else {
-            let active = tcpdump_running || self.tmp_path("zora-dns-ips.json").exists();
-            (
-                active,
-                if active {
-                    String::new()
-                } else {
-                    "被动 DNS 学习进程未运行".to_string()
-                },
-            )
-        };
-
         let domain_log = read_uci_option(&self.cfg.uci_dir.join("dhcp"), "@dnsmasq[0]", "logqueries")
             .map(|v| v == "1")
             .unwrap_or(false);
+
+        let dns_fallback = self.dns_fallback_active();
+        let dnsmasq_reply_fallback = domain_log && self.logread_alive();
+        let legacy_dns_file = self.tmp_path("zora-dns-ips.json").exists();
+        let (dns_learn, dns_learn_reason) = if !self.feature_enabled(&feat, "dns_learn") {
+            (false, "被动 DNS 学习已在功能模块中关闭".to_string())
+        } else if self.ebpf.is_active() || dns_fallback || dnsmasq_reply_fallback || legacy_dns_file
+        {
+            (true, String::new())
+        } else {
+            (
+                false,
+                "被动 DNS 学习未运行（请检查 zorad 运行状态或启用 dnsmasq 查询日志）".to_string(),
+            )
+        };
 
         let tunnels_doc = self.build_tunnels_snapshot(&procs, &net_devs).await;
         let tunnels: Vec<String> = tunnels_doc
@@ -1752,17 +1745,19 @@ impl ZoraDispatcher {
 
         let dns_learn_backend = if self.ebpf.is_active() {
             "ebpf"
-        } else if has_tcpdump && has_dnslearn_script {
-            "tcpdump"
+        } else if dns_fallback {
+            "af_packet"
+        } else if dnsmasq_reply_fallback {
+            "dnsmasq"
+        } else if legacy_dns_file {
+            "fallback"
         } else {
             "none"
         };
         let dns_learn_dep_status = if dns_learn {
             "running"
-        } else if self.ebpf.is_active() || (has_tcpdump && has_dnslearn_script) {
-            "stopped"
         } else {
-            "missing"
+            "stopped"
         };
 
         let autodirect_dep_status = if ad_info.writable {
@@ -2154,20 +2149,14 @@ impl ZoraDispatcher {
         );
 
         let primary_sched = !self.cfg.read_only && self.scheduler_running();
-        let watch_pid = read_u64_file(&self.cfg.watch_pid_file).and_then(|p| u32::try_from(p).ok());
-        let watch_up = primary_sched
-            || watch_pid.map(pid_alive).unwrap_or(false)
-            || proc_find_pid_by_cmdline(&procs, "zora-watch").is_some();
         let watch_detail = if primary_sched {
             format!("zorad (pid {})", std::process::id())
-        } else if let Some(p) = watch_pid.filter(|&p| pid_alive(p)) {
-            p.to_string()
-        } else if let Some(p) = proc_find_pid_by_cmdline(&procs, "zora-watch") {
-            p.to_string()
+        } else if self.cfg.read_only {
+            "read-only shadow".to_string()
         } else {
             "stopped".to_string()
         };
-        let watch_svc = make_req_svc("zorawatch", "Zora Watcher", watch_up, watch_detail);
+        let watch_svc = make_req_svc("zorawatch", "Zora Watcher", primary_sched, watch_detail);
 
         let mut wan_phys =
             read_uci_option(&self.cfg.uci_dir.join("network"), "wan", "device").unwrap_or_default();
@@ -4290,17 +4279,17 @@ impl ZoraDispatcher {
         };
 
         let primary_sched = !self.cfg.read_only && self.scheduler_running();
-        let watch_pid = read_u64_file(&self.cfg.watch_pid_file).and_then(|p| u32::try_from(p).ok());
-        let watch_alive = primary_sched || watch_pid.map(pid_alive).unwrap_or(false);
         let ebpf_st = primary_sched.then(|| self.ebpf.stats());
         add(
             "watcher",
-            watch_alive,
+            primary_sched,
             if let Some(st) = ebpf_st {
                 let ebpf_summary = if st.active {
                     let n = st.attached.len();
                     let unit = if n == 1 { "iface" } else { "ifaces" };
                     format!("eBPF active ({n} {unit})")
+                } else if self.dns_fallback_active() {
+                    "eBPF fallback (AF_PACKET)".to_string()
                 } else {
                     "eBPF fallback".to_string()
                 };
@@ -4308,15 +4297,13 @@ impl ZoraDispatcher {
                     "zorad scheduler (pid {}) · {ebpf_summary}",
                     std::process::id()
                 )
-            } else if let Some(p) = watch_pid.filter(|&p| pid_alive(p)) {
-                format!("running (pid {p})")
+            } else if self.cfg.read_only {
+                "read-only shadow mode".to_string()
             } else {
                 "not running".to_string()
             },
-            if watch_alive {
+            if primary_sched {
                 ""
-            } else if self.cfg.read_only {
-                "/etc/init.d/zora-watch restart"
             } else {
                 "/etc/init.d/zorad restart"
             },
@@ -4345,38 +4332,27 @@ impl ZoraDispatcher {
             if patched || !has_proxy {
                 ""
             } else {
-                "lua /usr/libexec/zora-realip && /etc/init.d/uhttpd restart"
+                "/usr/sbin/zorad realip-patch && /etc/init.d/uhttpd restart"
             },
             None,
         );
 
         let procs = scan_procs();
-        let legacy_logreads = if let Some(wpid) = watch_pid.filter(|&p| pid_alive(p)) {
-            procs
-                .iter()
-                .filter(|p| {
-                    p.ppid == wpid
-                        && (p.comm == "logread" || p.cmdline.contains("logread"))
-                        && p.cmdline.contains(" -f")
-                })
-                .count()
-        } else {
-            0
-        };
         let inproc_logread = !self.cfg.read_only && self.logread_alive();
-        let logread_ok = inproc_logread || legacy_logreads > 0;
         add(
             "logread",
-            logread_ok,
+            inproc_logread,
             if inproc_logread {
                 format!("zorad logread -f watcher (pid {})", std::process::id())
+            } else if self.cfg.read_only {
+                "disabled in read-only shadow mode".to_string()
             } else {
-                format!("{legacy_logreads} logread -f child(ren) of the watcher")
+                "not running".to_string()
             },
-            if logread_ok {
+            if inproc_logread {
                 ""
             } else {
-                "watcher is not reading the log; restart the service"
+                "/etc/init.d/zorad restart"
             },
             None,
         );
@@ -4612,11 +4588,7 @@ impl ZoraDispatcher {
                 (Some(a), None) => format!("last successful tick {} min ago", a / 60),
                 (None, _) => "never recorded a successful tick".to_string(),
             };
-            let restart_hint = if primary_sched {
-                "/etc/init.d/zorad restart"
-            } else {
-                "/etc/init.d/zora-watch restart"
-            };
+            let restart_hint = "/etc/init.d/zorad restart";
             let hint = if fresh {
                 String::new()
             } else if !ts_err.is_empty() {
@@ -7889,8 +7861,6 @@ mod tests {
             wg_sb_conf_path: state_dir.join("wg-config.json"),
             wg_sock_path: tmp_dir.join("wg0.sock"),
             rule_file: tmp_dir.join("90-zora-block.nft"),
-            watch_pid_file: tmp_dir.join("zora-watch.pid"),
-            daemon_timers_file: tmp_dir.join("zora-daemon.timers"),
             dispatcher_uc_path: tmp_dir.join("dispatcher.uc"),
             uci_dir: tmp_dir.join("uci"),
             run_nft_selfcheck: false,
@@ -9118,7 +9088,7 @@ mod tests {
             "syshealth zorawatch detail should include zorad pid: {zorawatch}"
         );
 
-        // 2. Shadow --read-only mode MUST fall back to legacy zora-watch.pid inspection.
+        // 2. Shadow --read-only mode keeps background schedulers passive and hints zorad restart.
         let ro_disp = build_test_dispatcher_with_read_only(sd, td, true).await;
         let ro_sc = ro_disp.rpc_selfcheck().await;
         let ro_checks = ro_sc["checks"].as_array().expect("ro checks");
@@ -9127,29 +9097,15 @@ mod tests {
             .find(|c| c["id"].as_str() == Some("watcher"))
             .unwrap();
         assert_eq!(ro_watcher["ok"], false);
-        assert_eq!(ro_watcher["detail"], "not running");
-        assert_eq!(ro_watcher["hint"], "/etc/init.d/zora-watch restart");
+        assert_eq!(ro_watcher["detail"], "read-only shadow mode");
+        assert_eq!(ro_watcher["hint"], "/etc/init.d/zorad restart");
 
         let ro_logread = ro_checks
             .iter()
             .find(|c| c["id"].as_str() == Some("logread"))
             .unwrap();
         assert_eq!(ro_logread["ok"], false);
-
-        // Writing a live PID to watch_pid_file makes shadow-mode watcher check pass.
-        fs::write(td.join("zora-watch.pid"), format!("{}\n", std::process::id())).unwrap();
-        let ro_sc_live = ro_disp.rpc_selfcheck().await;
-        let ro_watcher_live = ro_sc_live["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["id"].as_str() == Some("watcher"))
-            .unwrap();
-        assert_eq!(ro_watcher_live["ok"], true);
-        assert!(ro_watcher_live["detail"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("running (pid "));
+        assert_eq!(ro_logread["hint"], "/etc/init.d/zorad restart");
     }
 
     #[test]
@@ -10083,7 +10039,7 @@ class hfsc 1:11 parent 1:1 leaf 8001: sc m1 0bit d 0us m2 50Mbit
             .contains(&deps["wg"]["status"].as_str().unwrap()));
         assert!(["running", "stopped", "missing"]
             .contains(&deps["dns_learn"]["status"].as_str().unwrap()));
-        assert!(["ebpf", "tcpdump", "none"]
+        assert!(["ebpf", "af_packet", "dnsmasq", "fallback", "none"]
             .contains(&deps["dns_learn"]["backend"].as_str().unwrap()));
         assert_eq!(deps["geoip"]["status"], "missing");
         assert_eq!(deps["geoip"]["v4"], false);

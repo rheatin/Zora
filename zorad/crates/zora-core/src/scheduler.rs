@@ -6209,6 +6209,14 @@ fn spawn_logread_watcher_with_cmd(
                                     let _ = dispatcher.handle_logread_event(&ev).await;
                                 } else if let Some(dq) = parse_dnsmasq_query_line(&line) {
                                     dispatcher.handle_dnsmasq_query(&dq);
+                                } else if let Some(parsed) = (!dispatcher.ebpf.is_active())
+                                    .then(|| crate::dns_fallback::parse_dnsmasq_reply_line(&line))
+                                    .flatten()
+                                {
+                                    let feat = dispatcher.load_features();
+                                    if dispatcher.feature_enabled(&feat, "dns_learn") {
+                                        dispatcher.ebpf.record_dns_sample(0, &parsed);
+                                    }
                                 }
                             }
                             Ok(None) => {
@@ -6265,6 +6273,7 @@ pub fn spawn_background_schedulers(
         if dispatcher.cfg.read_only {
             dispatcher.scheduler_running.store(false, Ordering::Release);
             dispatcher.logread_alive.store(false, Ordering::Release);
+            dispatcher.dns_fallback_active.store(false, Ordering::Release);
             info!("background schedulers passive in --read-only shadow mode");
             if !*shutdown.borrow() {
                 loop {
@@ -6281,7 +6290,7 @@ pub fn spawn_background_schedulers(
         dispatcher.scheduler_running.store(true, Ordering::Release);
         let _sched_guard = AtomicFlagReset(Arc::clone(&dispatcher.scheduler_running));
 
-        let (boot_handle, logread_handle) = if !*shutdown.borrow() {
+        let (boot_handle, logread_handle, dns_fallback_handle) = if !*shutdown.borrow() {
             // One-shot boot-time sync + schedeval (never blocks startup or shutdown)
             let boot_disp = Arc::clone(&dispatcher);
             let boot_sd = shutdown.clone();
@@ -6302,11 +6311,24 @@ pub fn spawn_background_schedulers(
                 }
             });
 
-            // Supervised in-process `logread -f` brute-force watcher
+            // Supervised in-process `logread -f` brute-force + dnsmasq watcher
             let lr_h = spawn_logread_watcher(Arc::clone(&dispatcher), shutdown.clone());
-            (Some(boot_h), Some(lr_h))
+            // Pure-Rust non-eBPF passive DNS fallback (AF_PACKET cBPF UDP/53) for Linux 5.15 / --no-ebpf
+            let dns_h = if dispatcher.cfg.run_nft_selfcheck
+                && !dispatcher.ebpf.is_active()
+                && dispatcher.feature_enabled(&dispatcher.load_features(), "dns_learn")
+            {
+                crate::dns_fallback::spawn_af_packet_dns_fallback(
+                    Arc::clone(&dispatcher.ebpf),
+                    Arc::clone(&dispatcher.dns_fallback_active),
+                    shutdown.clone(),
+                )
+            } else {
+                None
+            };
+            (Some(boot_h), Some(lr_h), dns_h)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let wp_inflight = Arc::new(AtomicBool::new(false));
@@ -6391,6 +6413,16 @@ pub fn spawn_background_schedulers(
                 }
             }
         }
+        if let Some(mut h) = dns_fallback_handle {
+            tokio::select! {
+                _ = &mut h => {}
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                    h.abort();
+                    warn!("AF_PACKET passive DNS fallback aborted after 80ms during shutdown");
+                }
+            }
+        }
+        dispatcher.dns_fallback_active.store(false, Ordering::Release);
         dispatcher.logread_alive.store(false, Ordering::Release);
 
         // Final zero-loss WAL + dirty flash state checkpoint on graceful shutdown.
@@ -6484,8 +6516,6 @@ mod tests {
             wg_sb_conf_path: state_dir.join("wg-config.json"),
             wg_sock_path: tmp_dir.join("wg0.sock"),
             rule_file: tmp_dir.join("90-zora-block.nft"),
-            watch_pid_file: tmp_dir.join("zora-watch.pid"),
-            daemon_timers_file: tmp_dir.join("zora-daemon.timers"),
             dispatcher_uc_path: tmp_dir.join("dispatcher.uc"),
             uci_dir,
             run_nft_selfcheck: false,
