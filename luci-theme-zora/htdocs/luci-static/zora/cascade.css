@@ -828,7 +828,8 @@ html[data-zora-mode="dark"] .orb-mini-bar, html[data-darkmode="true"] .orb-mini-
 	.bento-edit-name { display: none; }
 }
 /* Interactive Bento Edit Mode (Tier 2 Floating Chrome) */
-.bento-edit-toolbar { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border-radius: 24px; background: var(--rail-fill); backdrop-filter: var(--rail-backdrop); -webkit-backdrop-filter: var(--rail-backdrop); border: 0; box-shadow: var(--rail-shadow); }
+.bento-edit-toolbar { position: sticky; top: 78px; z-index: 35; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border-radius: 24px; background: var(--rail-fill); backdrop-filter: var(--rail-backdrop); -webkit-backdrop-filter: var(--rail-backdrop); border: 0; box-shadow: var(--rail-shadow); }
+@media (max-width: 760px) { .bento-edit-toolbar { top: 72px; padding: 10px 12px; border-radius: 18px; } }
 .bento-edit-tb-left { display: flex; align-items: center; gap: 10px; }
 .bento-edit-spark { width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; background: var(--accent); color: #FFFFFF; font-size: var(--fs-title); flex-shrink: 0; }
 .bento-edit-tb-title { font-size: var(--fs-title); font-weight: 600; color: var(--ink-primary); }

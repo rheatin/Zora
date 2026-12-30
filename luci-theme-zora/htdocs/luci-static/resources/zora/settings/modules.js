@@ -362,7 +362,9 @@ return baseclass.extend({
 		var name = String(mod.name || mod.title || moduleIdOf(mod));
 		if (titleEl) titleEl.textContent = name + ' · ' + L('模块界面', 'Module UI');
 		var csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; form-action 'none'";
-		host.innerHTML = '<iframe id="zora-mod-iframe" class="zora-mod-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer" csp="' + esc(csp) + '" title="' + esc(name) + '" style="width:100%;min-height:320px;border:1px solid var(--hairline);border-radius:10px;background:var(--surface-1);"></iframe>';
+		// Do not set iframe `csp=` (CSPEE): uhttpd does not echo a matching HTTP CSP header, which makes Chromium block the frame.
+		// Isolation is enforced via `sandbox="allow-scripts"` (opaque null origin, no cookies/storage/same-origin access).
+		host.innerHTML = '<iframe id="zora-mod-iframe" class="zora-mod-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer" data-intended-csp="' + esc(csp) + '" title="' + esc(name) + '" style="width:100%;min-height:460px;border:1px solid var(--hairline);border-radius:12px;background:var(--surface-pure);"></iframe>';
 		var iframe = gEl('zora-mod-iframe');
 		if (iframe) iframe.src = url;
 		viewerCard.hidden = false;
