@@ -5242,6 +5242,9 @@ check('P6.41 Symmetric 3-pill Latency range bar + Scheme B tonal TCP/UDP tags + 
 	const dirtyBarRule = css.match(/^\.zora-dirty-bar\s*\{([^}]*)\}/m);
 	assert.ok(dirtyBarRule && /backdrop-filter:\s*var\(--glass-blur-2\)/.test(dirtyBarRule[1]), '.zora-dirty-bar must apply backdrop-filter: var(--glass-blur-2)');
 
+	const bottomDockRule = css.match(/^\.zora-bottom-dock\s*\{([^}]*)\}/m);
+	assert.ok(bottomDockRule && !/\bisolation\s*:\s*isolate\b/.test(bottomDockRule[1]), '.zora-bottom-dock must not set isolation: isolate (Backdrop Root blocks ::after backdrop-filter)');
+
 	// Module config drawer card reset & inner title hiding, plus no bento-card on drawer slots
 	const drawerCardReset = css.match(/^#zora-mod-cfg-drawer\s+\.zora-mod-drawer-card\s*\{([^}]*)\}/m);
 	assert.ok(drawerCardReset && /box-shadow:\s*none/.test(drawerCardReset[1]) && /border-radius:\s*0/.test(drawerCardReset[1]), '#zora-mod-cfg-drawer .zora-mod-drawer-card must reset box-shadow and border-radius');
