@@ -218,6 +218,8 @@ return baseclass.extend({
 		if (rateEl) { rateEl.innerHTML = ''; rateEl._zoraRateHtml = ''; }
 		if (ingEl) ingEl.innerHTML = '';
 		if (metaEl && metaEl.hasAttribute('data-tip')) metaEl.removeAttribute('data-tip');
+		var identityEl = dom.byId('zora-insp-identity');
+		if (identityEl) { identityEl.innerHTML = ''; identityEl.hidden = true; }
 		if (entry.kind === 'app') this.renderAppInspector(entry);
 		else if (entry.kind === 'devapp') this.renderDevAppInspector(entry);
 		else this.renderDeviceInspector(entry);
@@ -244,6 +246,13 @@ return baseclass.extend({
 		var modeNorm = identityMode === 'ip' ? 'ip' : (identityMode === 'mac' ? 'mac' : '');
 		var mergeKey = String(dev.alias_key || dev.merge_key || dev.merge_alias || (dev.merge && dev.merge.alias_key) || '').trim();
 		var isMerged = !!(dev.merged || dev.merged_from || mergeKey);
+		var isCurrentIdentityInspector = function() {
+			if (!self.drawerEl || !self.drawerEl.classList || !self.drawerEl.classList.contains('is-open')) return false;
+			var top = (typeof self._currentInspEntry === 'function') ? self._currentInspEntry() : null;
+			if (!top || top.kind !== 'device' || !top.dev) return false;
+			var topId = String(top.dev.device_id || top.dev.deviceId || '').trim();
+			return topId === deviceId;
+		};
 		var renderIdentityBadges = function() {
 			if (!identityEl) return;
 			var modeNow = String(dev.identity_mode || dev.identityMode || '').trim().toLowerCase();
@@ -364,7 +373,7 @@ return baseclass.extend({
 					confirmIdentityAction(Ltxt('确认将设备 ' + dispTitle + ' 的身份模式固定为 ' + String(mode).toUpperCase() + '？', 'Pin identity mode of ' + dispTitle + ' to ' + String(mode).toUpperCase() + '?'), {
 						title: Ltxt('固定身份模式', 'Pin Identity Mode'), confirmText: Ltxt('确认', 'Confirm')
 					}).then(function(ok) {
-						if (!ok) return;
+						if (!ok || !isCurrentIdentityInspector()) return;
 						return runIdentity(btn, Ltxt('身份模式已更新', 'Identity mode updated'), function() {
 							if (typeof zrpc.callDevicePinMode !== 'function') throw new Error(Ltxt('devicepinmode RPC 不可用', 'devicepinmode RPC unavailable'));
 							return zrpc.callDevicePinMode(deviceId, mode);
@@ -388,7 +397,7 @@ return baseclass.extend({
 					confirmIdentityAction(Ltxt('确认将 ' + deviceId + ' 合并到 ' + targetId + '？合并可撤销。', 'Merge ' + deviceId + ' into ' + targetId + '? This can be undone.'), {
 						title: Ltxt('合并设备', 'Merge Devices'), confirmText: Ltxt('合并', 'Merge')
 					}).then(function(ok) {
-						if (!ok) return;
+						if (!ok || !isCurrentIdentityInspector()) return;
 						return runIdentity(mergeBtn, Ltxt('设备已合并', 'Devices merged'), function() {
 							if (typeof zrpc.callDeviceMerge !== 'function') throw new Error(Ltxt('devicemerge RPC 不可用', 'devicemerge RPC unavailable'));
 							return zrpc.callDeviceMerge(deviceId, targetId);
@@ -407,7 +416,7 @@ return baseclass.extend({
 					confirmIdentityAction(Ltxt('确认撤销合并记录 ' + mergeKey + '？设备将恢复合并前的独立身份。', 'Undo merge record ' + mergeKey + '? Devices return to their pre-merge identities.'), {
 						title: Ltxt('撤销设备合并', 'Undo Device Merge'), confirmText: Ltxt('撤销合并', 'Undo Merge'), danger: true
 					}).then(function(ok) {
-						if (!ok) return;
+						if (!ok || !isCurrentIdentityInspector()) return;
 						return runIdentity(undoMergeBtn, Ltxt('合并已撤销', 'Merge undone'), function() {
 							if (typeof zrpc.callDeviceMergeUndo !== 'function') throw new Error(Ltxt('devicemergeundo RPC 不可用', 'devicemergeundo RPC unavailable'));
 							return zrpc.callDeviceMergeUndo(mergeKey);
@@ -502,6 +511,8 @@ return baseclass.extend({
 		this._inspDevFlowsToken = (this._inspDevFlowsToken || 0) + 1;
 		this._inspDevFlowsRefresh = null; this._inspDevFlowsBusy = false; this._inspDevFlowsExpanded = false; this._inspDevFlowsPaused = false;
 		this._inspStack = []; this._inspDevAppSchedOpen = false; this._inspAppsHour = null; this._inspAppsPinnedHour = null; this._inspAppsDevKey = null; this.activeDrawerIp = null; this.activeDrawerMac = null; this._activeInspDev = null;
+		var identityEl = dom.byId('zora-insp-identity');
+		if (identityEl) { identityEl.innerHTML = ''; identityEl.hidden = true; }
 		this.syncInspectorBackBtn();
 		if (this.drawerEl) this.drawerEl.classList.remove('is-open');
 		if (alsoCloseScrim) { var scrim = dom.byId('zora-scrim'); if (scrim) scrim.classList.remove('is-open'); document.body.classList.remove('zora-overlay-lock'); }

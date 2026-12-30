@@ -149,7 +149,7 @@ return baseclass.extend({
 			safeCall(typeof zrpc.callSysHealth === 'function' ? zrpc.callSysHealth() : Promise.resolve({})),
 			safeCall(typeof zrpc.callDoctor === 'function' ? zrpc.callDoctor() : Promise.resolve({}))
 		]).then(function(res) {
-			if (self.section !== 'system') return;
+			if (self._destroyed || self.section !== 'system') return;
 			if (res[3] && typeof res[3] === 'object') self.caps = res[3];
 			self.sysData = {
 				update: (self.sysData && self.sysData.update) || { current: self.currentVersion || '4.4.0' },
@@ -175,14 +175,83 @@ return baseclass.extend({
 		});
 	},
 
+	refreshDoctorStatus: function(btn) {
+		var self = this;
+		if (typeof zrpc.callDoctor !== 'function') {
+			toast(L('doctor RPC 不可用', 'doctor RPC unavailable'), 'warn');
+			return Promise.resolve();
+		}
+		if (btn) btn.disabled = true;
+		return zrpc.callDoctor().then(function(res) {
+			if (self._destroyed || self.section !== 'system') return;
+			if (self.sysData) self.sysData.doctor = res || {};
+			self.paintPreservingScroll(true, function() { self.paintSystem(); });
+		}).catch(function(e) {
+			if (self._destroyed || self.section !== 'system') return;
+			if (self.sysData) self.sysData.doctor = {};
+			self.paintPreservingScroll(true, function() { self.paintSystem(); });
+			toast((e && e.message) || L('doctor 检测失败', 'doctor check failed'), 'warn');
+		});
+	},
+
+	handleDbRestoreFileChange: function(dbRestoreFile, dbRestoreChip) {
+		var self = this;
+		if (!dbRestoreFile || !dbRestoreChip) return Promise.resolve();
+		var f = dbRestoreFile.files && dbRestoreFile.files[0];
+		if (!f) return Promise.resolve();
+		var reset = function() {
+			dbRestoreFile.value = '';
+			dbRestoreChip.textContent = L('未选择快照文件', 'No snapshot selected');
+			dbRestoreChip.classList.remove('has-file');
+		};
+		dbRestoreChip.textContent = f.name + ' (' + fmtBytes(f.size) + ')';
+		dbRestoreChip.classList.add('has-file');
+		var uploadName = /\.tar\.gz$/i.test(String(f.name || '')) ? 'zora-db-restore.tar.gz' : 'zora-db-restore.db';
+		return zConfirm(L('恢复将校验并原子替换目标 SQLite 数据库或完整 .tar.gz 快照（清理陈旧 -wal/-shm），当前数据会被覆盖且可能重载 zorad，确定继续？', 'Restore validates and atomically replaces the target SQLite database or full .tar.gz snapshot (removing stale -wal/-shm). Current data is overwritten and zorad may reload. Continue?'), {
+			title: L('恢复 SQLite 快照', 'Restore SQLite Snapshot'),
+			confirmText: L('覆盖恢复', 'Restore'),
+			danger: true
+		}).then(function(ok) {
+			if (!ok) { reset(); return; }
+			if (typeof zrpc.callBackupRestore !== 'function') {
+				toast(L('SQLite 快照恢复 RPC 不可用', 'SQLite snapshot restore RPC unavailable'), 'warn');
+				reset();
+				return;
+			}
+			var kindEl = document.getElementById('zora-db-backup-kind');
+			var kind = kindEl ? String(kindEl.value || 'all') : 'all';
+			var sid = (window.L && window.L.env && window.L.env.sessionid) ? window.L.env.sessionid : '';
+			var upUrl = '/cgi-bin/zora-upload?name=' + encodeURIComponent(uploadName) + (sid ? ('&token=' + encodeURIComponent(sid)) : '');
+			return fetch(upUrl, {
+				method: 'POST',
+				body: f,
+				headers: sid ? { 'X-Zora-Token': sid } : {},
+				credentials: 'same-origin'
+			}).then(function(r) {
+				if (!r.ok) throw new Error(L('快照上传失败', 'Snapshot upload failed'));
+				return zrpc.callBackupRestore(kind, uploadName);
+			}).then(function(res) {
+				if (res && res.success === false) throw new Error(res.error || res.message || L('快照恢复失败', 'Restore failed'));
+				toast(L('SQLite 快照已恢复', 'SQLite snapshot restored'), 'ok');
+				if (!self._destroyed && self.section === 'system') self.renderSystem(true);
+			}).catch(function(e) {
+				toast(L('快照恢复失败: ', 'Restore failed: ') + ((e && e.message) || ''), 'danger');
+			});
+		}).catch(function(e) {
+			toast(L('快照恢复失败: ', 'Restore failed: ') + ((e && e.message) || ''), 'danger');
+		}).finally(reset);
+	},
+
 	buildDoctorParts: function(doc) {
 		var d = (doc && typeof doc === 'object' && !Array.isArray(doc)) ? doc : {};
 		var hasData = Object.keys(d).length > 0 && d.success !== false;
+		if (d.ok === false) hasData = false;
 		if (!hasData) {
+			var errText = String(d.error || d.message || d.status || '').trim();
 			return {
 				available: false,
 				summary: L('不可用', 'Unavailable'),
-				listHtml: '<div class="zora-muted-note" id="zora-doctor-unavailable">' + esc(L('doctor RPC 暂不可用（后端尚未接入或返回错误）。', 'doctor RPC unavailable (backend not wired yet or returned an error).')) + '</div>'
+				listHtml: '<div class="zora-muted-note" id="zora-doctor-unavailable">' + esc(errText || L('doctor RPC 暂不可用（后端尚未接入或返回错误）。', 'doctor RPC unavailable (backend not wired yet or returned an error).')) + '</div>'
 			};
 		}
 		var checks = Array.isArray(d.checks) ? d.checks : [];
@@ -216,7 +285,16 @@ return baseclass.extend({
 				return { text: s, ok: ok };
 			}
 			if (typeof v === 'number') return { text: String(v), ok: null };
-			if (Array.isArray(v)) return { text: v.join(', '), ok: null };
+			if (Array.isArray(v)) {
+				var arrParts = v.map(function(item) {
+					if (item == null) return '';
+					if (typeof item === 'object') {
+						try { return JSON.stringify(item); } catch (e) { return String(item); }
+					}
+					return String(item);
+				}).filter(Boolean);
+				return { text: arrParts.length ? arrParts.join(', ') : L('已报告', 'Reported'), ok: null };
+			}
 			var o = (v && typeof v === 'object') ? v : {};
 			var ok2 = (typeof o.ok === 'boolean') ? o.ok : (typeof o.healthy === 'boolean' ? o.healthy : (typeof o.passed === 'boolean' ? o.passed : null));
 			var st = String(o.status || o.state || '').trim().toLowerCase();
@@ -556,7 +634,7 @@ return baseclass.extend({
 					'<div class="zora-btn-row"><button type="button" class="btn-tactile is-primary" id="zora-bk-import-txt">' + esc(L('恢复配置', 'Restore')) + '</button></div>' +
 					'<div class="zora-drawer-sec is-divided" id="zora-db-backup-box" style="gap:8px;">' +
 						'<div class="zora-field-label" style="margin:0;">' + esc(L('SQLite 在线快照 (VACUUM INTO)', 'SQLite Online Snapshot (VACUUM INTO)')) + '</div>' +
-						'<p class="zora-muted-note" style="margin:0;">' + esc(L('使用 SQLite VACUUM INTO 生成事务一致的快照（绝不直接复制 WAL 数据库文件）；恢复前会校验完整性并清理陈旧 -wal/-shm。', 'Uses SQLite VACUUM INTO for a transactionally consistent snapshot (never raw-copies a WAL database); restore validates integrity and removes stale -wal/-shm files.')) + '</p>' +
+						'<p class="zora-muted-note" style="margin:0;">' + esc(L('使用 SQLite VACUUM INTO 生成事务一致的快照（绝不直接复制 WAL 数据库文件）；支持单库 .db 或完整 .tar.gz 快照，恢复前校验完整性并清理陈旧 -wal/-shm。', 'Uses SQLite VACUUM INTO for a transactionally consistent snapshot (never raw-copies a WAL database); accepts single-DB .db or full .tar.gz bundles, validates integrity and removes stale -wal/-shm on restore.')) + '</p>' +
 						'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
 							'<select class="zora-select" id="zora-db-backup-kind" style="width:auto;min-width:120px;" aria-label="' + esc(L('数据库目标', 'Database Target')) + '">' +
 								'<option value="all">' + esc(L('全部数据库', 'All Databases')) + '</option>' +
@@ -568,8 +646,8 @@ return baseclass.extend({
 						'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
 							'<label class="btn-tactile zora-file-label">' +
 								'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>' +
-								'<span>' + esc(L('选择 SQLite 快照…', 'Choose SQLite snapshot...')) + '</span>' +
-								'<input type="file" id="zora-db-restore-file" accept=".db,.sqlite,.sqlite3,application/octet-stream" hidden>' +
+								'<span>' + esc(L('选择快照 (.db / .tar.gz)…', 'Choose snapshot (.db / .tar.gz)...')) + '</span>' +
+								'<input type="file" id="zora-db-restore-file" accept=".db,.sqlite,.sqlite3,.tar.gz,application/gzip,application/octet-stream" hidden>' +
 							'</label>' +
 							'<span class="zora-file-chip mono" id="zora-db-restore-chip">' + esc(L('未选择快照文件', 'No snapshot selected')) + '</span>' +
 						'</div>' +
@@ -1009,21 +1087,7 @@ return baseclass.extend({
 
 		var docRefresh = document.getElementById('zora-doctor-refresh');
 		if (docRefresh) {
-			docRefresh.addEventListener('click', function() {
-				if (typeof zrpc.callDoctor !== 'function') {
-					toast(L('doctor RPC 不可用', 'doctor RPC unavailable'), 'warn');
-					return;
-				}
-				docRefresh.disabled = true;
-				zrpc.callDoctor().then(function(res) {
-					if (self.sysData) self.sysData.doctor = res || {};
-					self.paintPreservingScroll(true, function() { self.paintSystem(); });
-				}).catch(function(e) {
-					if (self.sysData) self.sysData.doctor = {};
-					self.paintPreservingScroll(true, function() { self.paintSystem(); });
-					toast(e.message || L('doctor 检测失败', 'doctor check failed'), 'warn');
-				});
-			});
+			docRefresh.addEventListener('click', function() { self.refreshDoctorStatus(docRefresh); });
 		}
 
 		var scSync = document.getElementById('zora-sc-sync');
@@ -2041,50 +2105,7 @@ return baseclass.extend({
 		var dbRestoreFile = document.getElementById('zora-db-restore-file');
 		var dbRestoreChip = document.getElementById('zora-db-restore-chip');
 		if (dbRestoreFile && dbRestoreChip) {
-			dbRestoreFile.addEventListener('change', function() {
-				var f = dbRestoreFile.files && dbRestoreFile.files[0];
-				if (!f) return;
-				dbRestoreChip.textContent = f.name + ' (' + fmtBytes(f.size) + ')';
-				dbRestoreChip.classList.add('has-file');
-				zConfirm(L('恢复将校验并原子替换目标 SQLite 数据库（清理陈旧 -wal/-shm），当前数据会被覆盖且可能重载 zorad，确定继续？', 'Restore validates and atomically replaces the target SQLite database (removing stale -wal/-shm). Current data is overwritten and zorad may reload. Continue?'), {
-					title: L('恢复 SQLite 快照', 'Restore SQLite Snapshot'),
-					confirmText: L('覆盖恢复', 'Restore'),
-					danger: true
-				}).then(function(ok) {
-					if (!ok) {
-						dbRestoreFile.value = '';
-						dbRestoreChip.textContent = L('未选择快照文件', 'No snapshot selected');
-						dbRestoreChip.classList.remove('has-file');
-						return;
-					}
-					if (typeof zrpc.callBackupRestore !== 'function') {
-						throw new Error(L('SQLite 快照恢复 RPC 不可用', 'SQLite snapshot restore RPC unavailable'));
-					}
-					var kindEl = document.getElementById('zora-db-backup-kind');
-					var kind = kindEl ? String(kindEl.value || 'all') : 'all';
-					var sid = (window.L && window.L.env && window.L.env.sessionid) ? window.L.env.sessionid : '';
-					var upUrl = '/cgi-bin/zora-upload?name=zora-db-restore.db' + (sid ? ('&token=' + encodeURIComponent(sid)) : '');
-					return fetch(upUrl, {
-						method: 'POST',
-						body: f,
-						headers: sid ? { 'X-Zora-Token': sid } : {},
-						credentials: 'same-origin'
-					}).then(function(r) {
-						if (!r.ok) throw new Error(L('快照上传失败', 'Snapshot upload failed'));
-						return zrpc.callBackupRestore(kind, 'zora-db-restore.db');
-					}).then(function(res) {
-						if (res && res.success === false) throw new Error(res.error || res.message || L('快照恢复失败', 'Restore failed'));
-						toast(L('SQLite 快照已恢复', 'SQLite snapshot restored'), 'ok');
-						self.renderSystem(true);
-					}).catch(function(e) {
-						toast(L('快照恢复失败: ', 'Restore failed: ') + ((e && e.message) || ''), 'danger');
-					}).finally(function() {
-						dbRestoreFile.value = '';
-						dbRestoreChip.textContent = L('未选择快照文件', 'No snapshot selected');
-						dbRestoreChip.classList.remove('has-file');
-					});
-				});
-			});
+			dbRestoreFile.addEventListener('change', function() { self.handleDbRestoreFileChange(dbRestoreFile, dbRestoreChip); });
 		}
 
 		var bkTxtBtn = document.getElementById('zora-bk-import-txt');

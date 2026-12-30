@@ -198,6 +198,8 @@ var PAIRS = {
 	'settings.wg_full': ['隧道与入站 (WireGuard)', 'Tunnels & Ingress (WireGuard)'],
 	'settings.notify': ['通知', 'Alerts'],
 	'settings.notify_full': ['通知、日报与自动直连', 'Alerts, Digest & Auto-Direct'],
+	'settings.modules': ['模块', 'Modules'],
+	'settings.modules_full': ['扩展模块与权限', 'Modules & Permissions'],
 	'settings.system': ['系统', 'System'],
 	'settings.system_full': ['更新、自检、模块与存储', 'Updates, Selfcheck, Modules & Storage'],
 	'settings.logs': ['日志', 'Logs'],

@@ -31,12 +31,8 @@ function moduleUiEntry(m) {
 }
 function moduleIsUnsigned(m) {
 	if (!m) return true;
-	var mf = manifestOf(m);
-	if (m.unsigned === true || m.signed === false) return true;
-	if (m.signed === true || m.verified === true || mf.signed === true || mf.verified === true) return false;
-	if (mf.unsigned === true || mf.signed === false) return true;
-	var sig = String((m && (m.signature || m.sig)) || mf.signature || '').trim();
-	return !sig;
+	if (m.unsigned === true || m.signed === false || m.verified === false) return true;
+	return !(m.verified === true || m.signed === true);
 }
 function moduleEnabledState(m) {
 	if (!m) return null;
@@ -48,12 +44,18 @@ function moduleEnabledState(m) {
 	if (st === 'enabled' || st === 'running' || st === 'active' || st === 'ready') return true;
 	return null;
 }
+function responseError(res, fallback) {
+	var e = (res && typeof res === 'object') ? (res.error || res.message || res.status || res.state || res.detail) : '';
+	e = String(e == null ? '' : e).trim();
+	return e || fallback;
+}
 function normalizeModuleList(res) {
+	var fallback = L('模块列表不可用', 'Module list unavailable');
 	if (Array.isArray(res)) return { ok: true, modules: res };
-	if (!res || typeof res !== 'object') return { ok: false, modules: [], error: '' };
-	if (res.success === false || res.ok === false) return { ok: false, modules: [], error: String(res.error || res.message || '') };
+	if (!res || typeof res !== 'object') return { ok: false, modules: [], error: fallback };
+	if (res.success === false || res.ok === false) return { ok: false, modules: [], error: responseError(res, fallback) };
 	var list = Array.isArray(res.modules) ? res.modules : (Array.isArray(res.items) ? res.items : null);
-	if (!list) return { ok: false, modules: [], error: String(res.error || res.message || '') };
+	if (!list) return { ok: false, modules: [], error: responseError(res, fallback) };
 	return { ok: true, modules: list };
 }
 function findModule(ctrl, id) {
@@ -63,11 +65,59 @@ function findModule(ctrl, id) {
 	}
 	return null;
 }
-function isSafeUiUrl(url) {
+function isSafeUiUrl(url, id) {
 	var u = String(url || '').trim();
 	if (!u || u.charAt(0) !== '/' || u.charAt(1) === '/') return false;
-	if (/[\s\\\u0000-\u001f]/.test(u)) return false;
+	if (/[\s\\\u0000-\u001f?#]/.test(u)) return false;
+	var encId = '';
+	if (id != null && String(id) !== '') {
+		var sid = String(id);
+		if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(sid)) return false;
+		encId = encodeURIComponent(sid);
+	} else {
+		var mm = /^\/api\/v1\/modules\/([^\/]+)\//.exec(u);
+		if (!mm) return false;
+		try { var did = decodeURIComponent(mm[1]); } catch (e) { return false; }
+		if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(did)) return false;
+		encId = mm[1];
+	}
+	var prefix = '/api/v1/modules/' + encId + '/';
+	if (u.indexOf(prefix) !== 0) return false;
+	var rest = u.slice(prefix.length);
+	if (!rest) return false;
+	var segs = rest.split('/');
+	for (var i = 0; i < segs.length; i++) {
+		var seg = segs[i];
+		if (!seg) return false;
+		var dec;
+		try { dec = decodeURIComponent(seg); } catch (e) { return false; }
+		if (!dec || dec === '.' || dec === '..' || dec.indexOf('..') !== -1) return false;
+		if (/[\s\\?#\u0000-\u001f]/.test(dec)) return false;
+		if (/\.svg$/i.test(dec)) return false;
+	}
 	return true;
+}
+function utf8ByteLength(str) {
+	var bytes = 0;
+	for (var i = 0; i < str.length; i++) {
+		var code = str.charCodeAt(i);
+		if (code < 0x80) bytes += 1;
+		else if (code < 0x800) bytes += 2;
+		else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) { bytes += 4; i++; }
+		else bytes += 3;
+	}
+	return bytes;
+}
+function isPlainObject(v) {
+	if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+	if (Object.prototype.toString.call(v) !== '[object Object]') return false;
+	var proto = Object.getPrototypeOf(v);
+	return proto === null || Object.getPrototypeOf(proto) === null;
+}
+function isSafeModuleAction(action) {
+	var s = String(action || '');
+	if (!s || s.length > 64 || s.indexOf('..') !== -1) return false;
+	return /^[a-z0-9][a-z0-9._:-]*$/.test(s);
 }
 function renderActionPills(list, emptyText) {
 	if (!list.length) return '<span class="zora-muted-note">' + esc(emptyText) + '</span>';
@@ -128,17 +178,18 @@ function buildModuleCard(m, idx) {
 return baseclass.extend({
 	renderModules: function(silent) {
 		var self = this;
-		if (!silent) this.bodyEl.innerHTML = zui.skeletonSettingsGridHtml();
+		if (this._destroyed) return Promise.resolve();
+		if (!silent && this.bodyEl) this.bodyEl.innerHTML = zui.skeletonSettingsGridHtml();
 		if (typeof zrpc.callModuleList !== 'function') {
-			this.modulesData = { available: false, modules: [], error: '' };
+			this.modulesData = { available: false, modules: [], error: L('模块列表 RPC 不可用', 'Module list RPC unavailable') };
 			this.paintModules();
 			return Promise.resolve();
 		}
 		return safeCall(zrpc.callModuleList()).then(function(res) {
+			if (self._destroyed || self.section !== 'modules') return;
 			var parsed = normalizeModuleList(res);
 			if (!parsed.ok) {
-				if (self.section !== 'modules') return;
-				self.modulesData = { available: false, modules: [], error: parsed.error };
+				self.modulesData = { available: false, modules: [], error: parsed.error || L('模块列表不可用', 'Module list unavailable') };
 				self.paintModules();
 				return;
 			}
@@ -147,12 +198,13 @@ return baseclass.extend({
 				var id = moduleIdOf(m);
 				if (!id || typeof zrpc.callModuleStatus !== 'function') return Promise.resolve(null);
 				return safeCall(zrpc.callModuleStatus(id)).then(function(st) {
+					if (self._destroyed || self.section !== 'modules') return null;
 					if (!st || typeof st !== 'object' || st.success === false || st.ok === false) return null;
 					return { id: id, status: st };
 				});
 			});
 			return Promise.all(statusJobs).then(function(statuses) {
-				if (self.section !== 'modules') return;
+				if (self._destroyed || self.section !== 'modules') return;
 				var byId = {};
 				statuses.forEach(function(item) { if (item && item.id) byId[item.id] = item.status; });
 				var merged = mods.map(function(m) {
@@ -173,7 +225,8 @@ return baseclass.extend({
 	},
 
 	paintModules: function() {
-		if (!this.bodyEl) return;
+		this.closeModuleViewer();
+		if (this._destroyed || !this.bodyEl) return;
 		var self = this, d = this.modulesData || { available: false, modules: [], error: '' };
 		var bodyHtml = '';
 		if (!d.available) {
@@ -240,10 +293,12 @@ return baseclass.extend({
 			}
 			return Promise.resolve(zrpc.callModuleManage(action, id, '{}')).then(function(res) {
 				if (res && res.success === false) throw new Error(res.error || res.message || L('模块操作失败', 'Module action failed'));
+				if (self._destroyed) return;
 				toast(L('模块 ' + id + ' 已执行 ' + action, 'Module ' + id + ' ' + action + ' completed'), 'ok');
 				if (self._activeModuleViewer) self.closeModuleViewer();
 				return self.renderModules(true);
 			}).catch(function(err) {
+				if (self._destroyed) return;
 				toast(L('模块操作失败: ', 'Module action failed: ') + ((err && err.message) || ''), 'danger');
 			});
 		};
@@ -251,7 +306,7 @@ return baseclass.extend({
 			return zConfirm(
 				L('警告：模块 ' + id + ' 未包含有效 Ed25519 签名。启用未签名模块将允许未经审核的代码在本机运行，请确认来源可信。', 'Warning: module ' + id + ' has no valid Ed25519 signature. Enabling an unsigned module allows unreviewed code to run on this router. Only continue if you trust the source.'),
 				{ title: L('启用未签名模块？', 'Enable Unsigned Module?'), confirmText: L('我已了解风险，仍然启用', 'Enable Anyway'), danger: true }
-			).then(function(ok) { if (!ok) return; return run(); });
+			).then(function(ok) { if (!ok || self._destroyed || self.section !== 'modules') return; return run(); });
 		}
 		return run();
 	},
@@ -262,8 +317,9 @@ return baseclass.extend({
 		var viewerCard = gEl('zora-mod-viewer-card'), host = gEl('zora-mod-viewer-host'), titleEl = gEl('zora-mod-viewer-title');
 		if (!viewerCard || !host) return;
 		var entry = moduleUiEntry(mod), rawUrl = String(mod.ui_url || mod.uiUrl || '').trim();
+		if (entry.indexOf('ui/') === 0) entry = entry.slice(3);
 		var url = rawUrl || (entry ? '/api/v1/modules/' + encodeURIComponent(moduleIdOf(mod)) + '/ui/' + entry.split('/').map(encodeURIComponent).join('/') : '');
-		if (!isSafeUiUrl(url)) {
+		if (!isSafeUiUrl(url, moduleIdOf(mod))) {
 			toast(L('模块 UI 地址无效或未提供', 'Module UI URL is missing or unsafe'), 'warn');
 			return;
 		}
@@ -277,14 +333,18 @@ return baseclass.extend({
 		viewerCard.hidden = false;
 		this._activeModuleViewer = { id: moduleIdOf(mod), mod: mod, iframe: iframe };
 		var onMessage = function(ev) {
+			if (self._destroyed || self.section !== 'modules') return;
 			var active = self._activeModuleViewer;
 			if (!active || !active.iframe) return;
 			var iframe = active.iframe;
-			if (!(ev.source === iframe.contentWindow)) return;
+			if (!(iframe.contentWindow && ev.source === iframe.contentWindow && ev.origin === "null")) return;
 			var data = ev.data;
 			if (!data || typeof data !== 'object' || data.type !== 'zora-module-request') return;
-			var reqId = data.requestId, modId = String(data.moduleId || ''), action = String(data.action || '');
+			var reqId = data.requestId;
+			if (typeof reqId !== 'string' && typeof reqId !== 'number') return;
+			var modId = String(data.moduleId || ''), action = String(data.action || '');
 			var reply = function(ok, payload) {
+				if (self._activeModuleViewer !== active || self._destroyed || self.section !== 'modules') return;
 				if (!active.iframe || !active.iframe.contentWindow) return;
 				var msg = { type: 'zora-module-response', requestId: reqId, ok: !!ok };
 				if (ok) msg.data = payload;
@@ -292,10 +352,14 @@ return baseclass.extend({
 				try { active.iframe.contentWindow.postMessage(msg, '*'); } catch (e) {}
 			};
 			if (modId !== active.id) { reply(false, 'Module mismatch'); return; }
-			if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(action)) { reply(false, 'Invalid action'); return; }
+			if (!isSafeModuleAction(action)) { reply(false, 'Invalid action'); return; }
+			var params = data.params == null ? {} : data.params;
+			if (!isPlainObject(params)) { reply(false, 'Invalid params'); return; }
+			var paramsStr;
+			try { paramsStr = JSON.stringify(params); } catch (e) { reply(false, 'Invalid params'); return; }
+			if (typeof paramsStr !== 'string' || utf8ByteLength(paramsStr) > 1024 * 1024) { reply(false, 'Params too large'); return; }
 			var readActs = moduleActions(active.mod, 'read_actions');
 			var writeActs = moduleActions(active.mod, 'write_actions');
-			var paramsStr = JSON.stringify(data.params == null ? {} : data.params);
 			if (readActs.indexOf(action) !== -1) {
 				if (typeof zrpc.callModuleRead !== 'function') { reply(false, 'module_read RPC unavailable'); return; }
 				Promise.resolve(zrpc.callModuleRead(active.id, action, paramsStr)).then(function(res) {
@@ -310,7 +374,10 @@ return baseclass.extend({
 					L('模块 ' + active.id + ' 请求执行写操作「' + action + '」，是否允许？', 'Module ' + active.id + ' requests write action "' + action + '". Allow?'),
 					{ title: L('允许模块写操作？', 'Allow Module Write?'), confirmText: L('允许', 'Allow'), danger: true }
 				).then(function(ok) {
-					if (!ok) { reply(false, 'Denied by administrator'); return; }
+					if (!ok || !(self._activeModuleViewer === active && !self._destroyed && self.section === 'modules')) {
+						reply(false, 'Denied by administrator or viewer closed');
+						return;
+					}
 					return Promise.resolve(zrpc.callModuleWrite(active.id, action, paramsStr)).then(function(res) {
 						if (res && res.success === false) throw new Error(res.error || res.message || 'module_write failed');
 						reply(true, res);

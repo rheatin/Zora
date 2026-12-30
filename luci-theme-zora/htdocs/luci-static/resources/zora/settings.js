@@ -32,7 +32,7 @@ var TAB_METHODS = {
 	qos: ['renderQos', 'paintQos'],
 	wg: ['renderWg', 'paintWg', 'showWgModal'],
 	notify: ['renderNotify', 'bindNotifyEvents', 'paintNotify'],
-	system: ['renderSystem', 'updateSystemUpdateCard', 'buildDoctorParts', 'buildStorageParts', 'bindStorageHandlers', 'refreshStorageCard', 'renderUpdateStatusBadge', 'paintSystem'],
+	system: ['renderSystem', 'updateSystemUpdateCard', 'refreshDoctorStatus', 'handleDbRestoreFileChange', 'buildDoctorParts', 'buildStorageParts', 'bindStorageHandlers', 'refreshStorageCard', 'renderUpdateStatusBadge', 'paintSystem'],
 	logs: ['stopLogsPoll', 'updateLogsLatestButton', 'isLogsAutoPausedByPage', 'refreshActiveLogs', 'syncLogsPollTimer', 'renderLogs', 'switchLogsSubtab', 'renderActiveLogsPanel', 'jumpToStorageRetention', 'renderLogsEventsPanel', 'renderLogsDnsPanel', 'loadDnsLog', 'paintDnsLogState', 'renderLogsFlowsPanel', 'loadFlowLog', 'paintFlowLogState', 'loadLogs', 'paintLogsState', 'renderLogRowsHtml', 'exportLogs']
 };
 
@@ -187,7 +187,7 @@ var settingsProto = {
 				if (self.hostEl && !self.hostEl.hidden) self._consumePendingAnchor();
 			});
 			window.addEventListener('zora:lang-changed', function() { if (self._destroyed) return; if (self.hostEl && !self.hostEl.hidden) { self.buildShell(); self.switchSection(self.section, true); } });
-			window.addEventListener('zora:subview-changed', function(ev) { if (self._destroyed) return; if ((ev && ev.detail ? ev.detail : {}).sub !== 'settings') { self.stopLogsPoll(); self.stopGeoipPoll(); } });
+			window.addEventListener('zora:subview-changed', function(ev) { if (self._destroyed) return; if ((ev && ev.detail ? ev.detail : {}).sub !== 'settings') { self.stopLogsPoll(); self.stopGeoipPoll(); self.stopModulesViewer(); } });
 		}
 		if (!this._verFetched) {
 			this._verFetched = true;
@@ -210,7 +210,7 @@ var settingsProto = {
 		var backBtn = E('button', {
 			type: 'button', 'class': 'btn-tactile', id: 'zora-settings-back',
 			click: function() {
-				var goBack = function() { self.stopLogsPoll(); self.stopGeoipPoll(); if (self.opts.onBack) self.opts.onBack(); };
+				var goBack = function() { self.stopLogsPoll(); self.stopGeoipPoll(); self.stopModulesViewer(); if (self.opts.onBack) self.opts.onBack(); };
 				if (self.hasDirtyChanges()) {
 					self.confirmDiscard(
 						goBack,
@@ -346,10 +346,7 @@ var settingsProto = {
 		if (this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = null; }
 		this.stopGeoipPoll();
 		this.stopLogsPoll();
-		var modLoaded = _settingsTabModules.modules;
-		if (modLoaded && typeof modLoaded.stopModulesViewer === 'function') {
-			try { modLoaded.stopModulesViewer.call(this); } catch (e) {}
-		}
+		this.stopModulesViewer();
 		this.clearDirtyState();
 		var bar = (this.rootEl && this.rootEl.querySelector ? this.rootEl.querySelector('#zora-dirty-bar') : null) || document.getElementById('zora-dirty-bar');
 		if (bar && bar.parentNode) bar.parentNode.removeChild(bar);
@@ -470,6 +467,13 @@ var settingsProto = {
 		}
 	},
 
+	stopModulesViewer: function() {
+		var loaded = _settingsTabModules.modules;
+		if (loaded && typeof loaded.stopModulesViewer === 'function') {
+			try { loaded.stopModulesViewer.call(this); } catch (e) {}
+		}
+	},
+
 	switchSection: function(rawSec, silent, forceDiscard) {
 		if (this._destroyed) return Promise.resolve();
 		var self = this, sec = normalizeSection(rawSec);
@@ -491,12 +495,7 @@ var settingsProto = {
 		if (this.section === 'system' && sec !== 'system' && this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = null; }
 		if (sec !== 'feeds') this.stopGeoipPoll();
 		if (sec !== 'logs') this.stopLogsPoll();
-		if (sec !== 'modules') {
-			var modLoaded = _settingsTabModules.modules;
-			if (modLoaded && typeof modLoaded.stopModulesViewer === 'function') {
-				try { modLoaded.stopModulesViewer.call(this); } catch (e) {}
-			}
-		}
+		if (sec !== 'modules') this.stopModulesViewer();
 		this.section = sec;
 		if (this.pillsEl) {
 			var activeBtn = null;
