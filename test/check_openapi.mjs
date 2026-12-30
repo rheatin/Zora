@@ -532,23 +532,19 @@ function main() {
     fail('ErrorResponse schema must define success and error fields');
   }
 
-  // Planned module broker path must exist and be explicitly marked planned everywhere.
-  const plannedPath = '/api/v1/modules/{id}/{action}';
-  const plannedItem = doc.paths[plannedPath];
-  if (!plannedItem) fail(`missing planned module broker path ${plannedPath}`);
-  if (plannedItem['x-status'] !== 'planned') {
-    fail(`${plannedPath} path item must be marked x-status: planned`);
-  }
-  let plannedOps = 0;
-  for (const method of HTTP_METHODS) {
-    if (plannedItem[method]) {
-      plannedOps += 1;
-      if (plannedItem[method]['x-status'] !== 'planned' && plannedItem['x-status'] !== 'planned') {
-        fail(`${plannedPath} ${method} must be marked x-status: planned`);
-      }
+  // Module broker paths are now live and must NOT be marked x-status: planned.
+  const moduleBrokerPaths = [
+    ['get', '/api/v1/modules'],
+    ['get', '/api/v1/modules/{id}/status'],
+    ['post', '/api/v1/modules/{id}/{action}'],
+  ];
+  for (const [method, modPath] of moduleBrokerPaths) {
+    const item = doc.paths[modPath];
+    if (!item || !item[method]) fail(`missing live module broker path ${method.toUpperCase()} ${modPath}`);
+    if (isPlanned(item, item[method])) {
+      fail(`live module broker route must not be marked x-status: planned: ${method.toUpperCase()} ${modPath}`);
     }
   }
-  if (plannedOps === 0) fail(`${plannedPath} has no planned operations`);
 
   // Cross-check every live axum route in router.rs exists as a non-planned operation.
   const routerRaw = fs.readFileSync(ROUTER_PATH, 'utf8');
@@ -578,7 +574,7 @@ function main() {
   }
 
   console.log(
-    `OpenAPI OK: ${operationCount} operations, ${routerRoutes.length} live router routes, ${refCount} $ref targets resolved, planned module broker marked x-status: planned.`,
+    `OpenAPI OK: ${operationCount} operations, ${routerRoutes.length} live router routes, ${refCount} $ref targets resolved, module broker routes live.`,
   );
 }
 
