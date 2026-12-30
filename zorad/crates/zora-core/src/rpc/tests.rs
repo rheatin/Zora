@@ -1352,6 +1352,56 @@ async fn test_selfcheck_and_syshealth_primary_zorad_mode_and_shadow_fallback() {
     assert_eq!(ro_logread["hint"], "/etc/init.d/zorad restart");
 }
 
+#[tokio::test]
+async fn selfcheck_appstats_ignores_stale_json_in_sqlite_only_mode() {
+    let state_td = TestDir::new("selfcheck-sqlite-state");
+    let tmp_td = TestDir::new("selfcheck-sqlite-tmp");
+    let sd = state_td.path();
+    let td = tmp_td.path();
+    let now = now_unix_secs();
+    std::fs::write(
+        td.join("zora-tickstate.json"),
+        json!({ "ok_at": now }).to_string(),
+    )
+    .unwrap();
+    let appstats_path = sd.join("appstats.json");
+    std::fs::write(&appstats_path, "{}").unwrap();
+    let touched = std::process::Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(&appstats_path)
+        .status()
+        .expect("touch stale appstats.json");
+    assert!(touched.success());
+
+    let disp = build_test_dispatcher_with_read_only(sd, td, false).await;
+    disp.last_tick_ok_mono
+        .store(disp.mono_secs(), Ordering::Release);
+
+    disp.sqlite_only_history.store(false, Ordering::Release);
+    let sc_json = disp.rpc_selfcheck().await;
+    let app_json = sc_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some("appstats"))
+        .unwrap();
+    assert_eq!(app_json["ok"], false, "json mode should flag stale appstats.json");
+
+    disp.sqlite_only_history.store(true, Ordering::Release);
+    let sc_sql = disp.rpc_selfcheck().await;
+    let app_sql = sc_sql["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some("appstats"))
+        .unwrap();
+    assert_eq!(app_sql["ok"], true, "sqlite_only mode must not fail on frozen appstats.json: {app_sql}");
+    assert!(
+        app_sql["detail"].as_str().unwrap_or("").contains("sqlite_only"),
+        "expected sqlite_only detail: {app_sql}"
+    );
+}
+
 #[test]
 fn test_parse_tc_output_iproute2_618() {
     let qdisc_out = "\

@@ -2736,16 +2736,19 @@ var viewSpec = {
 };
 
 var SKIP_MIXIN_KEYS = {
-	__init__: 1, __name__: 1, __base__: 1, 'super': 1, extend: 1,
+	__init__: 1, __name__: 1, __base__: 1, __id__: 1, 'super': 1, extend: 1,
 	instantiate: 1, singleton: 1, isSubclass: 1, varargs: 1,
 	call: 1, apply: 1, bind: 1, constructor: 1, toString: 1
 };
 [ovBento, ovTimeSlice, ovTrendDrawer, ovIconPicker, ovInspApps, ovInspEndpoints, ovInspFlowsHist, ovInspector].forEach(function(mod) {
 	if (!mod) return;
-	for (var cur = mod; cur && cur !== Object.prototype; cur = Object.getPrototypeOf ? Object.getPrototypeOf(cur) : null) {
-		Object.keys(cur).forEach(function(k) {
+	// OpenWrt LuCI Class.extend defines methods via Object.create with enumerable:false.
+	var src = (typeof mod === 'function' && mod.prototype) ? mod.prototype : mod;
+	for (var cur = src; cur && cur !== Object.prototype; cur = Object.getPrototypeOf ? Object.getPrototypeOf(cur) : null) {
+		var keys = Object.getOwnPropertyNames ? Object.getOwnPropertyNames(cur) : Object.keys(cur);
+		keys.forEach(function(k) {
 			if (SKIP_MIXIN_KEYS[k] || Object.prototype.hasOwnProperty.call(Object.prototype, k)) return;
-			if (typeof mod[k] === 'function' && !Object.prototype.hasOwnProperty.call(viewSpec, k)) viewSpec[k] = mod[k];
+			if (typeof src[k] === 'function' && !Object.prototype.hasOwnProperty.call(viewSpec, k)) viewSpec[k] = src[k];
 		});
 	}
 });

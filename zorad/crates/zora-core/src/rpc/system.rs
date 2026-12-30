@@ -1117,23 +1117,35 @@ impl ZoraDispatcher {
                 ok_at.map(|t| now.abs_diff(t))
             };
             let tick_fresh = age.map(|a| a <= 300).unwrap_or(false);
-            let appstat_path = self.appstats_read_path();
-            let appstat_age = std::fs::metadata(&appstat_path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| now.abs_diff(d.as_secs()));
-            let appstat_fresh = appstat_age.map(|a| a <= 600).unwrap_or(true);
+            let sqlite_only = self.sqlite_only_history();
+            let appstat_age = if sqlite_only {
+                None
+            } else {
+                let appstat_path = self.appstats_read_path();
+                std::fs::metadata(&appstat_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| now.abs_diff(d.as_secs()))
+            };
+            let appstat_fresh = if sqlite_only {
+                true
+            } else {
+                appstat_age.map(|a| a <= 600).unwrap_or(true)
+            };
             let fresh = tick_fresh && appstat_fresh;
-            let detail = match (age, appstat_age) {
-                (Some(a), Some(sa)) if !appstat_fresh => {
+            let detail = match (sqlite_only, age, appstat_age) {
+                (true, Some(a), _) => {
+                    format!("last tick {} min ago (sqlite_only)", a / 60)
+                }
+                (_, Some(a), Some(sa)) if !appstat_fresh => {
                     format!("tick {} min ago, appstats.json stale ({} min ago)", a / 60, sa / 60)
                 }
-                (Some(a), Some(sa)) => {
+                (_, Some(a), Some(sa)) => {
                     format!("last tick {} min ago, appstats.json {} min ago", a / 60, sa / 60)
                 }
-                (Some(a), None) => format!("last successful tick {} min ago", a / 60),
-                (None, _) => "never recorded a successful tick".to_string(),
+                (_, Some(a), None) => format!("last successful tick {} min ago", a / 60),
+                (_, None, _) => "never recorded a successful tick".to_string(),
             };
             let restart_hint = "/etc/init.d/zorad restart";
             let hint = if fresh {

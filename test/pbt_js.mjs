@@ -489,7 +489,14 @@ function createLuciSandbox(opts = {}) {
 			SubClass.prototype = Object.create(baseProto);
 			SubClass.prototype.constructor = SubClass;
 			if (proto && typeof proto === 'object') {
-				Object.defineProperties(SubClass.prototype, Object.getOwnPropertyDescriptors(proto));
+				// Mirror OpenWrt LuCI Class.extend: Object.create defaults enumerable:false, configurable:false.
+				const descs = {
+					__id__: { value: 1, writable: false, enumerable: false, configurable: false }
+				};
+				for (const k of Object.keys(proto)) {
+					descs[k] = { value: proto[k], writable: true, enumerable: false, configurable: false };
+				}
+				Object.defineProperties(SubClass.prototype, descs);
 			}
 			return new SubClass();
 		}
@@ -3948,7 +3955,7 @@ check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-cha
 		'mountDeviceDrawer', 'openInspector', 'openAppInspector', 'pushInspector', 'popInspector', 'closeInspector'
 	];
 	const forbiddenCopiedInternals = [
-		'__init__', '__name__', '__base__', 'super', 'extend', 'varargs', 'call', 'apply', 'bind', 'instantiate', 'singleton', 'isSubclass', 'constructor'
+		'__init__', '__name__', '__base__', '__id__', 'super', 'extend', 'varargs', 'call', 'apply', 'bind', 'instantiate', 'singleton', 'isSubclass', 'constructor'
 	];
 
 	for (const mode of ['object_create', 'luci_class']) {
@@ -4561,8 +4568,8 @@ check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup ho
 	assert.ok(systemSrc.includes('.tar.gz') && systemSrc.includes('accept=".db,.sqlite,.sqlite3,.tar.gz,application/gzip,application/octet-stream"') && systemSrc.includes('handleDbRestoreFileChange') && systemSrc.includes('self.handleDbRestoreFileChange(dbRestoreFile, dbRestoreChip)'), 'restore UI must accept .db and .tar.gz and handle missing restore RPC cleanly');
 	assert.ok(!systemSrc.includes("raw copy" ) && !/cp history\.db/.test(systemSrc), 'backup UI must not suggest raw cp of WAL databases');
 
-	// 4) logs_db storage metadata + pending T4B PVE calibration + no legacy !hasSqlite branch
-	assert.ok(systemSrc.includes("logs_db: 'logs_db'") && systemSrc.includes("L('SQLite 日志库', 'SQLite Logs DB')") && systemSrc.includes('T4B PVE') && systemSrc.includes('pendingCalibration'), 'system.js must register logs_db with pending T4B PVE calibration marker');
+	// 4) logs_db storage metadata (calibrated, no internal T4B label) + no legacy !hasSqlite branch
+	assert.ok(systemSrc.includes("logs_db: 'logs_db'") && systemSrc.includes("L('SQLite 日志库', 'SQLite Logs DB')") && !/T4B/.test(systemSrc) && !systemSrc.includes('pendingCalibration'), 'system.js must register logs_db without stale internal T4B calibration labels');
 	const startSig = '\t\t\tvar calcPolicyBudget = function(p) {';
 	const endSig = '\t\t\tvar getRouterRamMb = function() {';
 	const start = systemSrc.indexOf(startSig);

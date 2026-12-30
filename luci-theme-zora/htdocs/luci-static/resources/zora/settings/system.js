@@ -108,10 +108,10 @@ function getStorageItemMeta(id) {
 		wan_pulse: [L('延迟监测', 'Latency Pulse'),           L('WAN/DNS/代理延迟与公网 IP 变更历史', 'WAN/DNS/Proxy latency & public IP change history')],
 		timeslice_archive: [L('时刻透视磁盘归档', 'Time-Slice Disk Archive'), L('按天 gzip 压缩的 1 分钟时刻透视历史归档（可安全清理）', 'Daily gzip-compressed 1m Time-Slice historical archive (safe to clear)')],
 		history_db: [L('SQLite 历史库', 'SQLite History DB'), L('长周期流量、应用与在线状态 WAL 数据库（90 天小时级）', 'Long-term traffic, app & presence WAL database (90d hourly)')],
-		logs_db:   [L('SQLite 日志库', 'SQLite Logs DB'), L('独立高周转日志 WAL 库与 gzip 时刻切片归档；容量估算待 T4B PVE 校准', 'Isolated high-churn logs WAL DB & gzip timeslice blob archive; footprint estimate pending T4B PVE calibration'), true],
+		logs_db:   [L('SQLite 日志库', 'SQLite Logs DB'), L('独立高周转日志 WAL 库与 gzip 时刻切片归档', 'Isolated high-churn logs WAL DB & gzip timeslice blob archive')],
 		legacy:    [L('历史遗留缓存', 'Obsolete Legacy Files'), L('旧版本残留数据文件，可安全清理', 'Leftover files from earlier versions, safe to clear')]
 	};
-	return defs[c] ? { name: defs[c][0], desc: defs[c][1], pendingCalibration: !!defs[c][2] } : null;
+	return defs[c] ? { name: defs[c][0], desc: defs[c][1] } : null;
 }
 
 function getCheckNames() {
@@ -535,7 +535,6 @@ return baseclass.extend({
 					'<div class="zora-storage-head">' +
 						'<span class="zora-storage-name">' + esc(name) + '</span>' +
 						'<span class="zora-storage-loc' + (isTmpfs ? ' is-tmpfs' : '') + '">' + esc(locLabel) + '</span>' +
-						(meta && meta.pendingCalibration ? '<span class="badge-pill is-xs is-warn" title="' + esc(L('容量估算待 T4B PVE 校准，当前仅显示实际占用', 'Footprint estimate pending T4B PVE calibration; actual usage is shown')) + '">' + esc(L('待 T4B PVE 校准', 'Pending T4B PVE')) + '</span>' : '') +
 						(metaTag && descSub ? '<span class="zora-muted-note mono" style="font-size:11px;">' + esc(metaTag) + '</span>' : '') +
 					'</div>' +
 					(sub ? '<span class="zora-storage-sub">' + esc(sub) + '</span>' : '') +
@@ -902,7 +901,7 @@ return baseclass.extend({
 							'</div>' +
 						'</div>' +
 						'<div id="zora-storage-body">' + storageParts.listHtml + '</div>' +
-						'<div class="zora-muted-note" style="margin:6px 0 0;">' + esc(L('logs.db 独立于 history.db；其容量估算待 T4B PVE 校准，当前仅显示实际占用。', 'logs.db is isolated from history.db; its footprint estimate is pending T4B PVE calibration, so only actual usage is shown.')) + '</div>' +
+						'<div class="zora-muted-note" style="margin:6px 0 0;">' + esc(L('logs.db 独立于 history.db，用于隔离高频 DNS、连接流与事件日志写入。', 'logs.db is isolated from history.db to separate high-churn DNS, flow, and event log writes.')) + '</div>' +
 						(function() {
 							var pol = (s.storage && s.storage.policy) || {};
 							var p1m = pol.traffic_1m_days || 7;
