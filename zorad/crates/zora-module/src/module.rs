@@ -45,7 +45,7 @@ pub trait ZoraModule: Send {
         _ctx: &ModuleContext,
     ) -> Result<Value, ModuleError> {
         Err(ModuleError::new(
-            crate::error::ErrorCode::Enotdir,
+            crate::error::ErrorCode::Enoent,
             format!("unknown read action '{action}'"),
         ))
     }
@@ -57,8 +57,8 @@ pub trait ZoraModule: Send {
         _ctx: &ModuleContext,
     ) -> Result<Value, ModuleError> {
         Err(ModuleError::new(
-            crate::error::ErrorCode::Enotdir,
-            format!("unknown write action '{action}'"),
+            crate::error::ErrorCode::Eacces,
+            format!("write action not implemented: '{action}'"),
         ))
     }
 

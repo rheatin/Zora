@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use zora_module::broker::{authorize_read, authorize_write};
 use zora_module::{
-    read_frame, write_frame, ErrorCode, ModuleContext, ModuleError, ModuleKind, ModuleManifest,
-    WireRequest, WireResponse, ZoraModule, L2_PROTOCOL_VERSION,
+    read_frame_opt, write_frame, ErrorCode, ModuleContext, ModuleError, ModuleKind,
+    ModuleManifest, WireRequest, WireResponse, ZoraModule, L2_PROTOCOL_VERSION,
 };
 
 pub const MODULE_ID: &str = "zora.example.probe";
@@ -22,7 +22,7 @@ pub fn example_manifest() -> ModuleManifest {
     serde_json::from_str(MANIFEST_JSON).expect("bundled example manifest must be valid JSON")
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExampleModule {
     manifest: ModuleManifest,
     started: bool,
@@ -212,7 +212,10 @@ pub fn serve_connection(
     module: &mut ExampleModule,
 ) -> Result<(), ModuleError> {
     loop {
-        let request: WireRequest = read_frame(&mut stream)?;
+        let Some(request) = read_frame_opt::<_, WireRequest>(&mut stream)? else {
+            // Clean peer EOF/disconnect is a normal end of connection.
+            return Ok(());
+        };
         let is_stop = matches!(request, WireRequest::Stop);
         let response = handle_request(module, &request);
         write_frame(&mut stream, &response)?;

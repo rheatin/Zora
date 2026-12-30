@@ -28,7 +28,7 @@ impl ModuleKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ModuleLimits {
     pub mem_mb: u64,
     pub rpc_timeout_ms: u64,
@@ -46,6 +46,7 @@ impl Default for ModuleLimits {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModuleManifest {
     pub id: String,
     pub version: String,
@@ -71,34 +72,63 @@ impl ModuleManifest {
     /// All fields except `signature` are included; action lists are sorted so
     /// reordering does not invalidate an otherwise equivalent manifest.
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut read = self.read_actions.clone();
-        let mut write = self.write_actions.clone();
-        let mut paths = self.allowed_paths.clone();
-        read.sort();
-        write.sort();
-        paths.sort();
-        let mut out = String::from("zora-module-v1\n");
-        out.push_str(&format!("id={}\n", self.id));
-        out.push_str(&format!("version={}\n", self.version));
-        out.push_str(&format!("kind={}\n", self.kind.as_str()));
-        out.push_str(&format!("read_actions={}\n", read.join(",")));
-        out.push_str(&format!("write_actions={}\n", write.join(",")));
-        out.push_str(&format!("allowed_paths={}\n", paths.join(",")));
-        out.push_str(&format!(
-            "ui_entry={}\n",
-            self.ui_entry.as_deref().unwrap_or("")
-        ));
-        out.push_str(&format!("sha256={}\n", self.sha256.to_ascii_lowercase()));
-        out.push_str(&format!("mem_mb={}\n", self.limits.mem_mb));
-        out.push_str(&format!(
-            "rpc_timeout_ms={}\n",
-            self.limits.rpc_timeout_ms
-        ));
-        out.push_str(&format!(
-            "job_timeout_ms={}\n",
-            self.limits.job_timeout_ms
-        ));
-        out.into_bytes()
+        fn push_bytes(out: &mut Vec<u8>, label: &str, value: &[u8]) {
+            out.extend_from_slice(label.as_bytes());
+            out.push(b'\n');
+            out.extend_from_slice(&(value.len() as u64).to_be_bytes());
+            out.extend_from_slice(value);
+        }
+        fn push_list(out: &mut Vec<u8>, label: &str, mut items: Vec<&str>) {
+            items.sort_unstable();
+            out.extend_from_slice(label.as_bytes());
+            out.extend_from_slice(&(items.len() as u64).to_be_bytes());
+            for item in items {
+                out.extend_from_slice(&(item.len() as u64).to_be_bytes());
+                out.extend_from_slice(item.as_bytes());
+            }
+        }
+        let mut out = Vec::new();
+        push_bytes(&mut out, "zora-module-v1", b"");
+        push_bytes(&mut out, "id", self.id.as_bytes());
+        push_bytes(&mut out, "version", self.version.as_bytes());
+        push_bytes(&mut out, "kind", self.kind.as_str().as_bytes());
+        push_list(
+            &mut out,
+            "read_actions",
+            self.read_actions.iter().map(String::as_str).collect(),
+        );
+        push_list(
+            &mut out,
+            "write_actions",
+            self.write_actions.iter().map(String::as_str).collect(),
+        );
+        push_list(
+            &mut out,
+            "allowed_paths",
+            self.allowed_paths.iter().map(String::as_str).collect(),
+        );
+        push_bytes(
+            &mut out,
+            "ui_entry",
+            self.ui_entry.as_deref().unwrap_or("").as_bytes(),
+        );
+        push_bytes(
+            &mut out,
+            "sha256",
+            self.sha256.to_ascii_lowercase().as_bytes(),
+        );
+        push_bytes(
+            &mut out,
+            "limits",
+            format!(
+                "{}:{}:{}",
+                self.limits.mem_mb,
+                self.limits.rpc_timeout_ms,
+                self.limits.job_timeout_ms
+            )
+            .as_bytes(),
+        );
+        out
     }
 
     pub fn validate(&self) -> Result<(), ModuleError> {
@@ -107,7 +137,9 @@ impl ModuleManifest {
 }
 
 fn is_hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Safe module ID: lowercase ASCII alphanumerics plus `. _ -`, no `..`,
@@ -197,7 +229,7 @@ fn is_safe_ui_entry(raw: &str) -> bool {
         return false;
     }
     let lower = raw.to_ascii_lowercase();
-    [".html", ".htm", ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp"]
+    [".html", ".htm", ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".webp"]
         .iter()
         .any(|ext| lower.ends_with(ext))
 }
@@ -271,7 +303,7 @@ pub fn validate_manifest(manifest: &ModuleManifest) -> Result<(), ModuleError> {
     }
     if !is_hex64(&manifest.sha256) {
         return Err(ModuleError::einval(
-            "sha256 must be exactly 64 hexadecimal characters",
+            "sha256 must be exactly 64 lowercase hexadecimal characters",
         ));
     }
     if let Some(sig) = manifest.signature.as_deref() {
@@ -282,8 +314,8 @@ pub fn validate_manifest(manifest: &ModuleManifest) -> Result<(), ModuleError> {
             return Err(ModuleError::einval("invalid module signature format"));
         }
     }
-    if manifest.limits.mem_mb == 0 || manifest.limits.mem_mb > 4096 {
-        return Err(ModuleError::einval("limits.mem_mb must be 1..=4096"));
+    if manifest.limits.mem_mb == 0 || manifest.limits.mem_mb > 1024 {
+        return Err(ModuleError::einval("limits.mem_mb must be 1..=1024"));
     }
     if !(10..=60_000).contains(&manifest.limits.rpc_timeout_ms) {
         return Err(ModuleError::einval(

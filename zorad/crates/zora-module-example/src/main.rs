@@ -1,22 +1,74 @@
-//! Minimal low-privilege L2 reference module binary.
+//! Minimal low-privilege L2 reference module binary (hardened runtime).
 //!
 //! Usage:
-//!   zora-module-example --socket /tmp/zora-example.sock
+//!   zora-module-example --socket /run/user/1000/zora-module-example/module.sock
 //!   zora-module-example --manifest
 //!
 //! The binary exposes only the synthetic `probe/ping/echo/status` actions and
 //! never reads host proxy credentials, WireGuard keys, or privileged files.
+//! It binds inside a private 0700/0750 directory with a restrictive umask,
+//! verifies SO_PEERCRED where supported, and handles each connection in its own
+//! thread so one slow client cannot starve others.
 
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use zora_module::{ModuleContext, ZoraModule};
+use zora_module::{
+    peer_credentials_supported, set_socket_timeouts, verify_peer_credentials, ModuleContext,
+    ZoraModule,
+};
 use zora_module_example::{example_manifest, serve_connection, ExampleModule, MODULE_ID};
 
 fn usage() -> ! {
     eprintln!("usage: zora-module-example [--socket <path>] | [--manifest]");
     std::process::exit(2);
+}
+
+fn prepare_private_socket_dir(socket: &Path) -> Result<PathBuf, String> {
+    let parent = socket
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let meta = match fs::symlink_metadata(parent) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("stat socket dir {}: {e}", parent.display())),
+    };
+    if let Some(meta) = meta {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "socket parent must be a real directory: {}",
+                parent.display()
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        // Require private dir (0700/0750): owner rwx, no group/other write, no other bits.
+        if mode & 0o027 != 0 || mode & 0o700 != 0o700 {
+            return Err(format!(
+                "socket parent {} has mode {:o}; expected private 0700/0750 directory",
+                parent.display(),
+                mode
+            ));
+        }
+    } else {
+        // Create missing parents with 0700 and explicit permissions.
+        if let Some(grand) = parent.parent() {
+            if !grand.as_os_str().is_empty() && grand != parent && !grand.exists() {
+                fs::create_dir_all(grand)
+                    .map_err(|e| format!("create socket parent {}: {e}", grand.display()))?;
+            }
+        }
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(parent)
+            .map_err(|e| format!("create socket dir {}: {e}", parent.display()))?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod socket dir {}: {e}", parent.display()))?;
+    }
+    Ok(parent.to_path_buf())
 }
 
 fn main() {
@@ -45,15 +97,23 @@ fn main() {
         return;
     }
 
-    let socket = socket.unwrap_or_else(|| PathBuf::from("/tmp/zora-module-example.sock"));
-    if let Ok(meta) = std::fs::symlink_metadata(&socket) {
+    let default_dir = PathBuf::from(format!("/tmp/zora-module-example-{}", unsafe {
+        libc::getuid()
+    }));
+    let socket = socket.unwrap_or_else(|| default_dir.join("module.sock"));
+    // Restrictive umask before creating the private directory and binding the socket.
+    unsafe {
+        libc::umask(0o077);
+    }
+    if let Err(e) = prepare_private_socket_dir(&socket) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+    if let Ok(meta) = fs::symlink_metadata(&socket) {
         if meta.file_type().is_socket() {
-            let _ = std::fs::remove_file(&socket);
+            let _ = fs::remove_file(&socket);
         } else {
-            eprintln!(
-                "refusing to replace non-socket path {}",
-                socket.display()
-            );
+            eprintln!("refusing to replace non-socket path {}", socket.display());
             std::process::exit(1);
         }
     }
@@ -64,7 +124,10 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660));
+    if let Err(e) = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)) {
+        eprintln!("chmod socket {} failed: {e}", socket.display());
+        std::process::exit(1);
+    }
 
     let mut module = ExampleModule::new();
     let ctx = ModuleContext::new(&socket, MODULE_ID);
@@ -72,13 +135,32 @@ fn main() {
         eprintln!("module start failed: {e}");
         std::process::exit(1);
     }
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let verify_creds = peer_credentials_supported();
     eprintln!("zora-module-example listening on {}", socket.display());
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
-                if let Err(e) = serve_connection(stream, &mut module) {
-                    eprintln!("connection error: {e}");
-                }
+                let mut conn_module = module.clone();
+                std::thread::spawn(move || {
+                    if verify_creds {
+                        if let Err(e) = verify_peer_credentials(&stream, Some(uid), Some(gid)) {
+                            eprintln!("peer rejected: {e}");
+                            return;
+                        }
+                    } else {
+                        // Portable stub on macOS: called for parity but never fakes credentials.
+                        let _ = verify_peer_credentials(&stream, None, None);
+                    }
+                    if let Err(e) = set_socket_timeouts(&stream, 2_000) {
+                        eprintln!("set stream timeout failed: {e}");
+                        return;
+                    }
+                    if let Err(e) = serve_connection(stream, &mut conn_module) {
+                        eprintln!("connection error: {e}");
+                    }
+                });
             }
             Err(e) => eprintln!("accept error: {e}"),
         }

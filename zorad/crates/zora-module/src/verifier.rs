@@ -23,7 +23,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(raw: &str) -> Result<Vec<u8>, ModuleError> {
-    if !raw.len().is_multiple_of(2) {
+    if raw.len() & 1 != 0 {
         return Err(ModuleError::esignature(
             "hex input must have an even number of characters",
         ));

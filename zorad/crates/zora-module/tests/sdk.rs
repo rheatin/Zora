@@ -1,28 +1,32 @@
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use zora_module::broker::{
-    authorize, authorize_read, authorize_write, http_module_action_path, BrokerAccess,
-    BROKER_UBUS_METHODS,
+    authorize, authorize_admin, authorize_read, authorize_write, http_module_action_path,
+    BrokerAccess, BROKER_UBUS_METHODS,
 };
 use zora_module::path_confinement::{ensure_confined_dir, ConfinedDir};
 use zora_module::supervisor::{Supervisor, SupervisorDecision, SupervisorPolicy};
 use zora_module::uds::{
-    decode_frame, encode_frame, exchange, peer_credentials, peer_credentials_supported,
-    read_frame, verify_peer_credentials, write_frame, WireRequest, WireResponse,
-    L2_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+    decode_frame, encode_frame, exchange, exchange_with_timeout, peer_credentials,
+    peer_credentials_supported, read_frame, read_frame_opt, set_socket_timeouts,
+    verify_peer_credentials, write_frame, WireRequest, WireResponse, L2_PROTOCOL_VERSION,
+    MAX_FRAME_BYTES,
 };
 use zora_module::{
     is_safe_relative_path, is_valid_module_id, package_sha256, sha256_hex, validate_manifest,
     Ed25519Verifier, ErrorCode, ModuleError, ModuleKind, ModuleLimits, ModuleManifest,
-    PackageInstaller, Verifier,
+    MonotonicClock, PackageInstaller, Verifier, PACKAGE_MAX_FILE_BYTES,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -118,6 +122,39 @@ fn manifest_validation_rejects_bad_ids_paths_and_overlaps() {
     let mut bad_limits = good.clone();
     bad_limits.limits.mem_mb = 0;
     assert!(validate_manifest(&bad_limits).is_err());
+    bad_limits.limits.mem_mb = 1025;
+    assert!(validate_manifest(&bad_limits).is_err());
+
+    let mut upper_sha = good.clone();
+    upper_sha.sha256 = "A".repeat(64);
+    assert!(validate_manifest(&upper_sha).is_err());
+
+    let mut svg_ui = good.clone();
+    svg_ui.ui_entry = Some("ui/icon.svg".to_string());
+    assert!(validate_manifest(&svg_ui).is_err());
+
+    // Unknown manifest and limits fields are rejected (deny_unknown_fields).
+    let mut val = serde_json::to_value(&good).unwrap();
+    val["unexpected_field"] = json!(true);
+    assert!(serde_json::from_value::<ModuleManifest>(val).is_err());
+    let mut lim = serde_json::to_value(ModuleLimits::default()).unwrap();
+    lim["extra_limit"] = json!(1);
+    assert!(serde_json::from_value::<ModuleLimits>(lim).is_err());
+}
+
+#[test]
+fn signing_bytes_length_prefix_prevents_allowed_paths_comma_collision() {
+    let mut one = valid_manifest("zora.example.collision");
+    one.allowed_paths = vec!["a,b".to_string()];
+    let mut two = valid_manifest("zora.example.collision");
+    two.allowed_paths = vec!["a".to_string(), "b".to_string()];
+    assert!(validate_manifest(&one).is_ok());
+    assert!(validate_manifest(&two).is_ok());
+    assert_ne!(
+        one.signing_bytes(),
+        two.signing_bytes(),
+        "length-prefixed path lists must not collide on commas"
+    );
 }
 
 #[test]
@@ -129,11 +166,19 @@ fn broker_acl_denies_module_read_write_actions_with_eacces() {
     assert!(err.message.contains("write action"));
 
     assert!(authorize_write(&manifest, "ping").is_ok());
-    assert!(authorize_write(&manifest, "status").is_ok());
+    // Strict write channel rejects declared read actions; admin module_write allows both.
+    assert_eq!(
+        authorize_write(&manifest, "status").unwrap_err().code,
+        ErrorCode::Eacces
+    );
+    assert!(authorize_admin(&manifest, "status").is_ok());
+    assert!(authorize_admin(&manifest, "ping").is_ok());
     let unknown = authorize(&manifest, BrokerAccess::ModuleWrite, "delete").unwrap_err();
     assert_eq!(unknown.code, ErrorCode::Eacces);
     let unknown_read = authorize(&manifest, BrokerAccess::ModuleRead, "delete").unwrap_err();
     assert_eq!(unknown_read.code, ErrorCode::Eacces);
+    let invalid = authorize(&manifest, BrokerAccess::ModuleRead, "../bad").unwrap_err();
+    assert_eq!(invalid.code, ErrorCode::Einval);
 
     assert_eq!(
         BROKER_UBUS_METHODS,
@@ -185,6 +230,11 @@ fn path_confinement_rejects_symlink_and_traversal_escapes() {
     }
     assert!(dir.write("link-dir/evil.txt", b"x").is_err());
     assert!(dir.read("sub/link-dir/../inner.txt").is_err());
+    assert_eq!(
+        dir.read("sub").unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "directories must be rejected by open_read"
+    );
 
     // Symlinked root itself is rejected by O_NOFOLLOW.
     let root_link = td.path().join("root-link");
@@ -206,9 +256,9 @@ fn write_package(
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(&path, bytes).unwrap();
-        payload.push(((*rel).to_string(), bytes.to_vec()));
+        payload.push(((*rel).to_string(), bytes.to_vec(), 0o644u32));
     }
-    manifest.sha256 = package_sha256(&payload);
+    manifest.sha256 = package_sha256(&payload).unwrap();
     let manifest_json = serde_json::to_vec_pretty(&manifest).unwrap();
     fs::write(source.join("manifest.json"), manifest_json).unwrap();
     manifest
@@ -218,7 +268,7 @@ fn write_package(
 fn installer_is_atomic_and_rolls_back_on_healthcheck_failure() {
     let td = TempDir::new("installer");
     let root = td.path().join("modules");
-    let installer = PackageInstaller::new(&root);
+    let installer = PackageInstaller::new(&root).allow_unsigned(true);
     let id = "zora.example.pkg";
 
     let src_v1 = td.path().join("pkg-v1");
@@ -285,7 +335,8 @@ fn installer_verifies_real_ed25519_signature_and_digest() {
 
     let mut manifest = valid_manifest(id);
     manifest.version = "1.0.0".to_string();
-    manifest.sha256 = package_sha256(&[("payload.txt".into(), b"signed".to_vec())]);
+    manifest.sha256 =
+        package_sha256(&[("payload.txt".into(), b"signed".to_vec(), 0o644)]).unwrap();
     let sig = signing_key.sign(&manifest.signing_bytes());
     manifest.signature = Some(zora_module::hex_encode(&sig.to_bytes()));
     let _ = fs::remove_dir_all(&src);
@@ -294,7 +345,7 @@ fn installer_verifies_real_ed25519_signature_and_digest() {
     fs::write(src.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
     assert_eq!(
         manifest.sha256,
-        package_sha256(&[("payload.txt".into(), b"signed".to_vec())])
+        package_sha256(&[("payload.txt".into(), b"signed".to_vec(), 0o644)]).unwrap()
     );
     assert_eq!(manifest.sha256.len(), 64);
     assert_eq!(
@@ -303,6 +354,7 @@ fn installer_verifies_real_ed25519_signature_and_digest() {
             let mut h = Vec::new();
             h.extend_from_slice(&(11u64).to_be_bytes());
             h.extend_from_slice(b"payload.txt");
+            h.push(0);
             h.extend_from_slice(&(6u64).to_be_bytes());
             h.extend_from_slice(b"signed");
             h
@@ -330,6 +382,96 @@ fn installer_verifies_real_ed25519_signature_and_digest() {
     let wrong_verifier = Ed25519Verifier::new(wrong_key.verifying_key().to_bytes()).unwrap();
     let err = wrong_verifier.verify(&manifest).unwrap_err();
     assert_eq!(err.code, ErrorCode::Esignature);
+}
+
+#[test]
+fn installer_fail_closed_default_and_unsigned_opt_in() {
+    let td = TempDir::new("installer-failclosed");
+    let root = td.path().join("modules");
+    let src = td.path().join("pkg");
+    write_package(&src, valid_manifest("zora.example.unsigned"), &[("f.txt", b"x")]);
+    let fail = PackageInstaller::new(&root)
+        .install_from_dir(&src, |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(fail.code, ErrorCode::Esignature);
+    assert!(fail.message.contains("unsigned"));
+    assert!(!root.join("zora.example.unsigned").exists());
+
+    let ok = PackageInstaller::new(&root)
+        .allow_unsigned(true)
+        .install_from_dir(&src, |_| Ok(()))
+        .unwrap();
+    assert_eq!(ok.id, "zora.example.unsigned");
+}
+
+#[test]
+fn installer_rejects_symlinks_non_utf8_and_oversize_files() {
+    let td = TempDir::new("installer-hardening");
+    let root = td.path().join("modules");
+    let installer = PackageInstaller::new(&root).allow_unsigned(true);
+    let id = "zora.example.bad";
+
+    // Symlink inside package source is rejected before staging.
+    let src_link = td.path().join("pkg-link");
+    write_package(&src_link, valid_manifest(id), &[("ok.txt", b"ok")]);
+    symlink("/etc/passwd", src_link.join("evil-link")).unwrap();
+    let err = installer.install_from_dir(&src_link, |_| Ok(())).unwrap_err();
+    assert!(err.message.contains("symlink"), "{err}");
+    assert!(!root.join(id).exists());
+
+    // Oversized regular file exceeds per-file cap without unbounded read.
+    let src_big = td.path().join("pkg-big");
+    let mut manifest = valid_manifest(id);
+    manifest.sha256 = "a".repeat(64);
+    fs::create_dir_all(&src_big).unwrap();
+    fs::write(
+        src_big.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let big = fs::File::create(src_big.join("big.bin")).unwrap();
+    big.set_len(PACKAGE_MAX_FILE_BYTES + 1).unwrap();
+    let err = installer.install_from_dir(&src_big, |_| Ok(())).unwrap_err();
+    assert!(err.message.contains("cap"), "{err}");
+    assert!(!root.join(id).exists());
+
+    // Non-UTF-8 entry name rejected instead of lossy conversion where the
+    // filesystem permits such names (Linux); raw backslash name is always rejected.
+    let src_utf = td.path().join("pkg-utf");
+    fs::create_dir_all(&src_utf).unwrap();
+    fs::write(
+        src_utf.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let bad_name = OsString::from_vec(vec![b'b', b'a', b'd', 0xff]);
+    if fs::write(src_utf.join(bad_name), b"x").is_ok() {
+        let err = installer.install_from_dir(&src_utf, |_| Ok(())).unwrap_err();
+        assert!(err.message.contains("UTF-8"), "{err}");
+    }
+    let src_bs = td.path().join("pkg-backslash");
+    fs::create_dir_all(&src_bs).unwrap();
+    fs::write(
+        src_bs.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(src_bs.join("bad\\name"), b"x").unwrap();
+    let err = installer.install_from_dir(&src_bs, |_| Ok(())).unwrap_err();
+    assert!(err.message.contains("separator"), "{err}");
+
+    // Digest binds executable bit and rejects duplicate keys.
+    let plain =
+        package_sha256(&[("a".into(), b"x".to_vec(), 0o644)]).unwrap();
+    let exec =
+        package_sha256(&[("a".into(), b"x".to_vec(), 0o755)]).unwrap();
+    assert_ne!(plain, exec);
+    let dup = package_sha256(&[
+        ("a".into(), b"x".to_vec(), 0o644),
+        ("a".into(), b"y".to_vec(), 0o644),
+    ])
+    .unwrap_err();
+    assert_eq!(dup.code, ErrorCode::Einval);
 }
 
 #[test]
@@ -373,6 +515,14 @@ fn supervisor_backoff_caps_at_60s_and_trips_breaker_after_5_crashes_in_120s() {
     assert!(sup.is_tripped());
     assert_eq!(sup.crashes_in_window(40), 5);
     assert_eq!(sup.crashes_in_window(161), 0);
+    // Breaker is sticky even after the original window ages out.
+    assert!(matches!(
+        sup.record_crash(1000),
+        SupervisorDecision::CircuitOpen { .. }
+    ));
+    assert!(sup.is_tripped());
+    let clock = MonotonicClock::new();
+    let _ = clock.now_secs();
 
     let mut slow = Supervisor::default();
     for t in [0, 30, 60, 90] {
@@ -487,6 +637,27 @@ fn uds_framing_handshake_and_real_tempdir_socket_roundtrip() {
     let req: WireRequest = read_frame(&mut b).unwrap();
     assert!(matches!(req, WireRequest::Write { .. }));
     sender.join().unwrap();
+}
+
+#[test]
+fn uds_requires_explicit_protocol_rejects_zero_len_and_enforces_timeout() {
+    // Hello without protocol must fail deserialization (no implicit default).
+    let missing_protocol = serde_json::to_vec(&json!({"op": "hello"})).unwrap();
+    assert!(decode_frame::<WireRequest>(&missing_protocol).is_err());
+
+    // Zero-length frame is rejected; clean EOF is Ok(None).
+    assert!(read_frame_opt::<_, WireRequest>(&mut &[0u8, 0, 0, 0][..]).is_err());
+    assert!(read_frame_opt::<_, WireRequest>(&mut &[][..]).unwrap().is_none());
+    assert!(read_frame::<_, WireRequest>(&mut &[][..]).is_err());
+
+    // Timeout helper enforces millisecond read/write deadlines.
+    let (mut a, _b) = UnixStream::pair().unwrap();
+    set_socket_timeouts(&a, 100).unwrap();
+    assert!(set_socket_timeouts(&a, 0).is_err());
+    let started = Instant::now();
+    let err = exchange_with_timeout(&mut a, &WireRequest::Status, 50).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Etimedout);
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]

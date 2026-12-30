@@ -61,10 +61,24 @@ impl ConfinedDir {
         &self.base_real
     }
 
-    /// Open a relative file for reading with full symlink/traversal confinement.
+    /// Open a regular relative file for reading with full symlink/traversal
+    /// confinement. `O_NONBLOCK` prevents blocking on FIFOs and directories are
+    /// rejected after `fstat`.
     pub fn open_read(&self, rel: impl AsRef<Path>) -> io::Result<File> {
         let rel = validate_relative(rel.as_ref())?;
-        self.open_confined(&rel, libc::O_RDONLY | libc::O_CLOEXEC, 0)
+        let file = self.open_confined(
+            &rel,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0,
+        )?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path confinement expected regular file '{}'", rel.display()),
+            ));
+        }
+        Ok(file)
     }
 
     /// Read a confined relative file entirely.
@@ -78,7 +92,7 @@ impl ConfinedDir {
     /// Open/create a confined relative file for writing (`0644`).
     pub fn open_write(&self, rel: impl AsRef<Path>) -> io::Result<File> {
         let rel = validate_relative(rel.as_ref())?;
-        self.open_confined(
+        let file = self.open_confined(
             &rel,
             libc::O_WRONLY
                 | libc::O_CREAT
@@ -86,7 +100,15 @@ impl ConfinedDir {
                 | libc::O_NOFOLLOW
                 | libc::O_CLOEXEC,
             0o644,
-        )
+        )?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path confinement expected regular file '{}'", rel.display()),
+            ));
+        }
+        Ok(file)
     }
 
     /// Write a confined relative file.
@@ -171,47 +193,21 @@ fn cstring(s: &OsStr) -> io::Result<CString> {
 }
 
 fn validate_relative(rel: &Path) -> io::Result<PathBuf> {
-    if rel.is_absolute() {
+    // Align with manifest path syntax: UTF-8, relative, no traversal/`.`/empty
+    // segments, no backslashes, quotes or control characters.
+    let raw = rel.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-UTF-8 relative paths are rejected by path confinement",
+        )
+    })?;
+    if !crate::manifest::is_safe_relative_path(raw) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "absolute paths are forbidden by path confinement",
+            format!("path confinement rejected unsafe relative path '{raw}'"),
         ));
     }
-    if rel.as_os_str().as_bytes().contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path contains NUL byte",
-        ));
-    }
-    let mut out = PathBuf::new();
-    let mut any = false;
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(s) => {
-                out.push(s);
-                any = true;
-            }
-            Component::CurDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "'.' segments are rejected by path confinement",
-                ));
-            }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "path traversal is forbidden by path confinement",
-                ));
-            }
-        }
-    }
-    if !any {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "empty relative path",
-        ));
-    }
-    Ok(out)
+    Ok(PathBuf::from(raw))
 }
 
 fn map_open_err(err: io::Error, rel: &Path) -> io::Error {
@@ -248,29 +244,39 @@ fn openat2_beneath(
     flags: i32,
     mode: libc::mode_t,
 ) -> io::Result<File> {
-    // Linux x86_64 / aarch64 / riscv share syscall number 437 for openat2.
-    const SYS_OPENAT2: libc::c_long = 437;
     const RESOLVE_NO_SYMLINKS: u64 = 0x04;
     const RESOLVE_BENEATH: u64 = 0x08;
     let c = cstring(rel.as_os_str())?;
     let how = OpenHow {
-        flags: flags as u64,
-        mode: mode as u64,
+        flags: (flags as u32) as u64,
+        mode: (mode as u32) as u64,
         resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
     };
-    let rc = unsafe {
-        libc::syscall(
-            SYS_OPENAT2,
-            dirfd,
-            c.as_ptr(),
-            &how as *const OpenHow,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
+    // openat2 may transiently return EAGAIN under path resolution races; retry
+    // a few times, then return the error.
+    for attempt in 0..3 {
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dirfd,
+                c.as_ptr(),
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if rc >= 0 {
+            return Ok(unsafe { File::from_raw_fd(rc as RawFd) });
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EAGAIN) && attempt < 2 {
+            continue;
+        }
+        return Err(err);
     }
-    Ok(unsafe { File::from_raw_fd(rc as RawFd) })
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "openat2 remained busy after retries",
+    ))
 }
 
 #[cfg(target_os = "linux")]

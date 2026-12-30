@@ -90,7 +90,9 @@ impl ModuleError {
             std::io::ErrorKind::NotFound => ErrorCode::Enoent,
             std::io::ErrorKind::PermissionDenied => ErrorCode::Eacces,
             std::io::ErrorKind::InvalidInput => ErrorCode::Einval,
-            std::io::ErrorKind::TimedOut => ErrorCode::Etimedout,
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                ErrorCode::Etimedout
+            }
             std::io::ErrorKind::ConnectionRefused => ErrorCode::Econnrefused,
             _ => ErrorCode::Eio,
         };

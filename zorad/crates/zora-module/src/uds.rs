@@ -6,6 +6,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WireRequest {
     Hello {
-        #[serde(default = "default_protocol")]
+        /// Protocol version is mandatory on the wire (no implicit default).
         protocol: u32,
     },
     Status,
@@ -36,10 +37,6 @@ pub enum WireRequest {
         params: Value,
     },
     Stop,
-}
-
-fn default_protocol() -> u32 {
-    L2_PROTOCOL_VERSION
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,12 +131,35 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, message: &T) -> Resul
         .map_err(|e| ModuleError::from_io("flush frame", e))
 }
 
-pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T, ModuleError> {
+/// Read one frame, returning `Ok(None)` on clean EOF before any header byte.
+pub fn read_frame_opt<R: Read, T: DeserializeOwned>(
+    reader: &mut R,
+) -> Result<Option<T>, ModuleError> {
     let mut len_buf = [0u8; 4];
-    reader
-        .read_exact(&mut len_buf)
-        .map_err(|e| ModuleError::from_io("read frame length", e))?;
+    let mut filled = 0usize;
+    while filled < len_buf.len() {
+        match reader.read(&mut len_buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err(ModuleError::from_io(
+                    "read frame length",
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated frame length header",
+                    ),
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ModuleError::from_io("read frame length", e)),
+        }
+    }
     let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 {
+        return Err(ModuleError::einval("zero-length frame is invalid"));
+    }
     if len > MAX_FRAME_BYTES {
         return Err(ModuleError::einval(format!(
             "incoming frame exceeds maximum size of {MAX_FRAME_BYTES} bytes"
@@ -149,7 +169,16 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T, Mod
     reader
         .read_exact(&mut payload)
         .map_err(|e| ModuleError::from_io("read frame payload", e))?;
-    decode_frame(&payload)
+    decode_frame(&payload).map(Some)
+}
+
+pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T, ModuleError> {
+    read_frame_opt(reader)?.ok_or_else(|| {
+        ModuleError::from_io(
+            "read frame",
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "clean EOF before frame"),
+        )
+    })
 }
 
 /// Send one request and read one response on a connected L2 socket.
@@ -159,6 +188,48 @@ pub fn exchange(
 ) -> Result<WireResponse, ModuleError> {
     write_frame(stream, request)?;
     read_frame(stream)
+}
+
+/// Enforce a millisecond timeout on both read and write socket operations.
+pub fn set_socket_timeouts(stream: &UnixStream, timeout_ms: u64) -> Result<(), ModuleError> {
+    if timeout_ms == 0 {
+        return Err(ModuleError::einval("socket timeout must be > 0 ms"));
+    }
+    let dur = Some(Duration::from_millis(timeout_ms));
+    stream
+        .set_read_timeout(dur)
+        .map_err(|e| ModuleError::from_io("set socket read timeout", e))?;
+    stream
+        .set_write_timeout(dur)
+        .map_err(|e| ModuleError::from_io("set socket write timeout", e))?;
+    Ok(())
+}
+
+/// Apply `manifest.limits.rpc_timeout_ms` to a connected L2 socket.
+pub fn configure_stream_timeouts(
+    stream: &UnixStream,
+    manifest: &crate::manifest::ModuleManifest,
+) -> Result<(), ModuleError> {
+    set_socket_timeouts(stream, manifest.limits.rpc_timeout_ms)
+}
+
+/// Exchange one request while enforcing an explicit millisecond RPC timeout.
+pub fn exchange_with_timeout(
+    stream: &mut UnixStream,
+    request: &WireRequest,
+    timeout_ms: u64,
+) -> Result<WireResponse, ModuleError> {
+    set_socket_timeouts(stream, timeout_ms)?;
+    exchange(stream, request)
+}
+
+/// Exchange one request while enforcing `manifest.limits.rpc_timeout_ms`.
+pub fn exchange_with_manifest_timeout(
+    stream: &mut UnixStream,
+    request: &WireRequest,
+    manifest: &crate::manifest::ModuleManifest,
+) -> Result<WireResponse, ModuleError> {
+    exchange_with_timeout(stream, request, manifest.limits.rpc_timeout_ms)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,12 +245,19 @@ pub const fn peer_credentials_supported() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, ModuleError> {
-    use std::mem::{size_of, zeroed};
+    use std::mem::size_of;
     use std::os::unix::io::AsRawFd;
 
     let fd = stream.as_raw_fd();
-    let mut cred: libc::ucred = unsafe { zeroed() };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // Sentinel-initialize so a short/partial getsockopt cannot return zeroed
+    // credentials silently.
+    let mut cred = libc::ucred {
+        pid: -1,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let expected_len = size_of::<libc::ucred>();
+    let mut len = expected_len as libc::socklen_t;
     let rc = unsafe {
         libc::getsockopt(
             fd,
@@ -193,6 +271,17 @@ pub fn peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, ModuleEr
         return Err(ModuleError::from_io(
             "SO_PEERCRED getsockopt",
             std::io::Error::last_os_error(),
+        ));
+    }
+    if len as usize != expected_len {
+        return Err(ModuleError::eio(format!(
+            "SO_PEERCRED returned unexpected length {} (expected {expected_len})",
+            len
+        )));
+    }
+    if cred.uid == u32::MAX && cred.gid == u32::MAX && cred.pid == -1 {
+        return Err(ModuleError::eio(
+            "SO_PEERCRED did not populate peer credentials",
         ));
     }
     Ok(PeerCredentials {

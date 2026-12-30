@@ -24,21 +24,25 @@ pub mod uds;
 pub mod verifier;
 
 pub use broker::{
-    authorize, authorize_read, authorize_write, http_module_action_path, BrokerAccess,
-    BROKER_UBUS_METHODS,
+    authorize, authorize_admin, authorize_read, authorize_write, http_module_action_path,
+    BrokerAccess, BROKER_UBUS_METHODS,
 };
 pub use error::{ErrorCode, ModuleError};
-pub use installer::{package_sha256, InstallReport, PackageInstaller};
+pub use installer::{
+    package_sha256, InstallReport, PackageInstaller, PACKAGE_MAX_DEPTH, PACKAGE_MAX_FILES,
+    PACKAGE_MAX_FILE_BYTES, PACKAGE_MAX_TOTAL_BYTES,
+};
 pub use manifest::{
     is_safe_action, is_safe_relative_path, is_safe_version, is_valid_module_id, validate_manifest,
     ModuleKind, ModuleLimits, ModuleManifest,
 };
 pub use module::{ModuleContext, ZoraModule};
 pub use path_confinement::{ensure_confined_dir, ConfinedDir};
-pub use supervisor::{Supervisor, SupervisorDecision, SupervisorPolicy};
+pub use supervisor::{MonotonicClock, Supervisor, SupervisorDecision, SupervisorPolicy};
 pub use uds::{
-    decode_frame, encode_frame, exchange, peer_credentials, peer_credentials_supported,
-    read_frame, verify_peer_credentials, write_frame, PeerCredentials, WireRequest, WireResponse,
-    L2_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+    configure_stream_timeouts, decode_frame, encode_frame, exchange, exchange_with_manifest_timeout,
+    exchange_with_timeout, peer_credentials, peer_credentials_supported, read_frame,
+    read_frame_opt, set_socket_timeouts, verify_peer_credentials, write_frame, PeerCredentials,
+    WireRequest, WireResponse, L2_PROTOCOL_VERSION, MAX_FRAME_BYTES,
 };
 pub use verifier::{hex_decode, hex_encode, sha256_hex, Ed25519Verifier, Verifier};

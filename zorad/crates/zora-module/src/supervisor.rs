@@ -3,8 +3,35 @@
 //! within a 120-second sliding window.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+
+/// Monotonic clock source for `Supervisor` timestamps. Callers MUST use a
+/// monotonic source such as `Instant`-based `now_secs()` rather than wall clock
+/// time so NTP/clock jumps cannot corrupt the crash sliding window.
+#[derive(Debug, Clone)]
+pub struct MonotonicClock {
+    origin: Instant,
+}
+
+impl MonotonicClock {
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+
+    pub fn now_secs(&self) -> u64 {
+        self.origin.elapsed().as_secs()
+    }
+}
+
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupervisorPolicy {
@@ -102,6 +129,15 @@ impl Supervisor {
     /// or keep the circuit open. The first crash yields `initial_backoff_secs`
     /// (1s), then 2s, 4s, ..., capped at `max_backoff_secs` (60s).
     pub fn record_crash(&mut self, now_secs: u64) -> SupervisorDecision {
+        // Circuit breaker is sticky once opened; keep returning CircuitOpen
+        // until an operator explicitly calls reset().
+        if self.tripped {
+            let crashes_in_window = self.crashes_in_window(now_secs);
+            return SupervisorDecision::CircuitOpen {
+                crashes_in_window,
+                window_secs: self.policy.circuit_breaker_window_secs,
+            };
+        }
         self.prune_crashes(now_secs);
         self.crash_times.push_back(now_secs);
         self.consecutive_crashes = self.consecutive_crashes.saturating_add(1);

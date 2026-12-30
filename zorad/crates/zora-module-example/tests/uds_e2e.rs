@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use serde_json::json;
-use zora_module::broker::{authorize_read, authorize_write};
+use zora_module::broker::{authorize_admin, authorize_read, authorize_write};
 use zora_module::uds::{exchange, WireRequest, WireResponse, L2_PROTOCOL_VERSION};
 use zora_module::{ErrorCode, ModuleContext, ZoraModule};
 use zora_module_example::{
@@ -45,6 +45,11 @@ fn example_manifest_and_l1_lifecycle_are_low_privilege() {
         ErrorCode::Eacces
     );
     assert!(authorize_write(&manifest, "ping").is_ok());
+    assert_eq!(
+        authorize_write(&manifest, "status").unwrap_err().code,
+        ErrorCode::Eacces
+    );
+    assert!(authorize_admin(&manifest, "status").is_ok());
     assert!(manifest.allowed_paths.iter().all(|p| !p.contains("..")));
 
     let mut module = ExampleModule::new();
@@ -69,6 +74,23 @@ fn example_manifest_and_l1_lifecycle_are_low_privilege() {
     );
     module.stop(&ctx).unwrap();
     assert!(!module.started());
+}
+
+#[test]
+fn serve_connection_handles_clean_eof_and_ui_uses_csp_postmessage_bridge() {
+    let (client, server) = UnixStream::pair().unwrap();
+    drop(client);
+    let mut module = ExampleModule::new();
+    serve_connection(server, &mut module).expect("clean EOF must not be an error");
+
+    let html = include_str!("../ui/index.html");
+    assert!(!html.contains("<script>"), "UI must not contain inline scripts");
+    assert!(html.contains("src=\"./index.js\""));
+    let js = include_str!("../ui/index.js");
+    assert!(js.contains("postMessage"));
+    assert!(js.contains("zora-module-request"));
+    assert!(js.contains("zora-module-response"));
+    assert!(!js.contains("ZoraModuleUI.request"));
 }
 
 #[test]
