@@ -236,9 +236,55 @@ return baseclass.extend({
 			items.push({ k: 'this_week', l: Ltxt('本周', 'This Week'), on: scope.kind === 'range' && scope.range === 'this_week' });
 			items.push({ k: 'this_month', l: Ltxt('本月', 'This Month'), on: scope.kind === 'range' && scope.range === 'this_month' });
 			items.push({ k: 'all', l: Ltxt('全部', 'All Time'), on: scope.kind === 'range' && scope.range === 'all' });
+			items.push({ k: 'custom', l: Ltxt('自定义', 'Custom'), on: (scope.kind === 'range' && scope.range === 'custom') || !!self._trendDrawerCalOpen });
 			return '<div class="ztd-scope-row" id="zora-td-scopes">' + items.map(function(o) {
 				return hBtn('micro-pill is-xs' + (o.on ? ' is-live' : ''), esc(o.l), { 'data-td-scope': o.k, 'aria-pressed': String(o.on) });
 			}).join('') + '</div>';
+		};
+		var calBoxHtml = '<div class="ztd-cal-box" id="zora-td-cal-box" hidden><div id="zora-td-cal-host"></div></div>';
+		var toggleCalBox = function(forceOpen) {
+			var calBox = dom.byId('zora-td-cal-box'), calHost = dom.byId('zora-td-cal-host');
+			if (!calBox || !calHost) return;
+			var nextOpen = typeof forceOpen === 'boolean' ? forceOpen : calBox.hidden;
+			self._trendDrawerCalOpen = nextOpen;
+			calBox.hidden = !nextOpen;
+			var cBtn = box.querySelector('[data-td-scope="custom"]');
+			if (cBtn) {
+				var curScope = self._trendDrawerData && self._trendDrawerData.scope;
+				var isCustom = nextOpen || (curScope && curScope.kind === 'range' && curScope.range === 'custom');
+				cBtn.classList.toggle('is-live', !!isCustom);
+				cBtn.setAttribute('aria-pressed', String(!!isCustom));
+			}
+			if (!nextOpen) return;
+			var cur = (self._trendDrawerData && self._trendDrawerData.scope) || {};
+			var nowDt = new Date();
+			var parseK = function(raw) {
+				var m = /^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}))?/.exec(String(raw || '').trim());
+				return m ? { ymd: m[1] + '-' + m[2] + '-' + m[3], hr: m[4] != null ? Number(m[4]) : null } : null;
+			};
+			var sP = parseK(cur.cs), eP = parseK(cur.ce);
+			var activeDays = {};
+			asArr(self.trafficTrend && self.trafficTrend.daily).forEach(function(pt) {
+				if (pt && pt.day && ((Number(pt.dd) || 0) + (Number(pt.du) || 0) + (Number(pt.pd) || 0) + (Number(pt.pu) || 0)) > 0) activeDays[String(pt.day).slice(0, 10)] = true;
+			});
+			zui.mountRangeCalendar(calHost, {
+				presets: [],
+				startDate: (sP && sP.ymd) || zui.fmtYmd(nowDt),
+				endDate: (eP && eP.ymd) || zui.fmtYmd(nowDt),
+				startHour: (sP && sP.hr != null) ? sP.hr : 0,
+				endHour: (eP && eP.hr != null) ? eP.hr : 23,
+				activeDays: activeDays,
+				showHours: true,
+				applyLabel: Ltxt('应用', 'Apply'),
+				onCancel: function() { toggleCalBox(false); },
+				onApply: function(res) {
+					toggleCalBox(false);
+					var fullDay = (res.startHour === 0 && res.endHour === 23);
+					var sKey = fullDay ? res.startDate : (res.startKey || res.startDate);
+					var eKey = fullDay ? res.endDate : (res.endKey || res.endDate);
+					self.openTrendDrawerRange('custom', sKey, eKey);
+				}
+			});
 		};
 		var bindStaticEvents = function() {
 			var c = dom.byId('zora-td-close');
@@ -260,6 +306,8 @@ return baseclass.extend({
 				var scBtn = target.closest('[data-td-scope]');
 				if (scBtn) {
 					var sk = scBtn.getAttribute('data-td-scope');
+					if (sk === 'custom') { toggleCalBox(); return; }
+					toggleCalBox(false);
 					if (sk === 'bar' && self._trendDrawerBarOrigin != null) self.openTrendDrawer(self._trendDrawerBarOrigin);
 					else if (sk && sk !== 'bar') self.openTrendDrawerRange(sk);
 					return;
@@ -330,7 +378,7 @@ return baseclass.extend({
 				listEl.style.transition = 'opacity 140ms ease'; listEl.style.opacity = '0.55';
 				return;
 			}
-			box.innerHTML = headerHtml(loadSub) + buildScopeRow() + '<div class="ztd-skel-wrap">' + zui.skeletonRowsHtml(6) + '</div>';
+			box.innerHTML = headerHtml(loadSub) + buildScopeRow() + calBoxHtml + '<div class="ztd-skel-wrap">' + zui.skeletonRowsHtml(6) + '</div>';
 			box.setAttribute('data-td-lang', langKey);
 			if (!box._ztdBound) { box._ztdBound = true; bindStaticEvents(); }
 			return;
@@ -418,10 +466,14 @@ return baseclass.extend({
 		if (headEl) {
 			patchHeader(subText);
 			if (scopeEl) scopeEl.outerHTML = buildScopeRow();
+			if (!dom.byId('zora-td-cal-box')) {
+				var scAfter = dom.byId('zora-td-scopes');
+				if (scAfter) scAfter.insertAdjacentHTML('afterend', calBoxHtml);
+			}
 			if (skel) skel.remove();
 			box.insertAdjacentHTML('beforeend', kpiHtml + controlsHtml + '<div class="ztd-dev-list" id="zora-td-list"></div>');
 		} else {
-			box.innerHTML = headerHtml(subText) + buildScopeRow() + kpiHtml + controlsHtml + '<div class="ztd-dev-list" id="zora-td-list"></div>';
+			box.innerHTML = headerHtml(subText) + buildScopeRow() + calBoxHtml + kpiHtml + controlsHtml + '<div class="ztd-dev-list" id="zora-td-list"></div>';
 			box.setAttribute('data-td-lang', langKey);
 		}
 		if (!box._ztdBound) { box._ztdBound = true; bindStaticEvents(); }
@@ -595,7 +647,7 @@ return baseclass.extend({
 	},
 
 	closeTrendDrawer: function(alsoCloseScrim) {
-		this.trendDrawerIdx = null; this._trendDrawerBarOrigin = null; this._trendDrawerSeq++;
+		this.trendDrawerIdx = null; this._trendDrawerBarOrigin = null; this._trendDrawerCalOpen = false; this._trendDrawerSeq++;
 		if (this.trendDrawerEl) this.trendDrawerEl.classList.remove('is-open');
 		if (alsoCloseScrim) { var scrim = dom.byId('zora-scrim'); if (scrim) scrim.classList.remove('is-open'); document.body.classList.remove('zora-overlay-lock'); }
 	}
