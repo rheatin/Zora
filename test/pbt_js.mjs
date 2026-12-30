@@ -5093,6 +5093,12 @@ await checkAsync('P6.39 Modules UI: 2-column compact cards, folded permissions, 
 	const instCall = manageCalls.find((c) => c.op === 'install');
 	assert.ok(instCall && instCall.id === 'zora.m1', 'handleCatalogInstall must invoke install');
 	assert.deepEqual(JSON.parse(instCall.arg), { allow_unsigned: false, source_id: 'official' }, 'install must forward source_id in path JSON');
+
+	// Verify settings.js TAB_METHODS.modules exposes all multi-source methods for lazy delegation
+	const settingsShellSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	for (const fnName of ['_ensureCatalogState', 'toggleCatalogSources', 'setCatalogSourceFilter', 'loadCatalogSources', 'addCatalogSource', 'removeCatalogSource', 'toggleCatalogSource']) {
+		assert.ok(settingsShellSrc.includes("'" + fnName + "'"), `settings.js TAB_METHODS.modules missing lazy proxy for ${fnName}`);
+	}
 });
 
 check('P6.40 Live-Chart detail bar shrinkability and responsive narrow/medium wrap rules', () => {
