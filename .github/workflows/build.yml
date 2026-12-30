@@ -246,6 +246,7 @@ jobs:
     needs: [test, build-zorad]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -291,24 +292,69 @@ jobs:
             gettext git libncurses-dev libssl-dev python3 rsync unzip \
             zlib1g-dev file wget libelf-dev zstd
 
+      - name: Cache OpenWrt SDK archive
+        uses: actions/cache@v4
+        with:
+          path: sdk.tar.zst
+          key: openwrt-sdk-${{ steps.ver.outputs.release }}-${{ matrix.sdk_arch }}-v1
+
       - name: Download SDK
         run: |
           set -eo pipefail
           REL="${{ steps.ver.outputs.release }}"
-          BASE="https://downloads.openwrt.org/releases/${REL}/targets"
           case "${{ matrix.arch }}" in
             x86_64) TARGET="x86/64"; SDKA="x86-64" ;;
             aarch64_cortex-a53) TARGET="armsr/armv8"; SDKA="armsr-armv8" ;;
           esac
           NAME="openwrt-sdk-${REL}-${SDKA}_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
-          URL="${BASE}/${TARGET}/${NAME}"
-          echo "SDK: $URL"
-          if ! curl -fsSL "$URL" -o sdk.tar.zst; then
-            NAME=$(curl -fsSL "${BASE}/${TARGET}/" \
-              | grep -oE "openwrt-sdk-${REL}-${SDKA}_gcc-[0-9.]+_musl\.Linux-x86_64\.tar\.zst" | head -1)
-            echo "fallback SDK: $NAME"
-            URL="${BASE}/${TARGET}/${NAME}"
-            curl -fsSL "$URL" -o sdk.tar.zst
+          MIRRORS=(
+            "https://downloads.openwrt.org/releases/${REL}/targets/${TARGET}"
+            "https://mirrors.tuna.tsinghua.edu.cn/openwrt/releases/${REL}/targets/${TARGET}"
+            "https://archive.openwrt.org/releases/${REL}/targets/${TARGET}"
+          )
+
+          fetch_sdk() {
+            local url="$1"
+            echo "Trying SDK: $url"
+            if curl --http1.1 -fSL \
+              --retry 5 --retry-delay 5 --retry-all-errors \
+              --connect-timeout 30 --max-time 600 \
+              -C - "$url" -o sdk.tar.zst.part; then
+              if zstd -t sdk.tar.zst.part >/dev/null 2>&1; then
+                mv -f sdk.tar.zst.part sdk.tar.zst
+                return 0
+              fi
+              echo "WARNING: downloaded SDK failed zstd integrity check: $url" >&2
+            fi
+            rm -f sdk.tar.zst.part
+            return 1
+          }
+
+          if [ -s sdk.tar.zst ] && zstd -t sdk.tar.zst >/dev/null 2>&1; then
+            echo "Using cached sdk.tar.zst"
+          else
+            rm -f sdk.tar.zst sdk.tar.zst.part
+            ok=0
+            for base in "${MIRRORS[@]}"; do
+              if fetch_sdk "${base}/${NAME}"; then
+                ok=1
+                break
+              fi
+            done
+            if [ "$ok" -eq 0 ]; then
+              for base in "${MIRRORS[@]}"; do
+                DISCOVERED=$(curl --http1.1 -fsSL --retry 3 --connect-timeout 20 --max-time 60 "${base}/" 2>/dev/null \
+                  | grep -oE "openwrt-sdk-${REL}-${SDKA}_gcc-[0-9.]+_musl\.Linux-x86_64\.tar\.zst" | head -1 || true)
+                if [ -n "$DISCOVERED" ] && fetch_sdk "${base}/${DISCOVERED}"; then
+                  ok=1
+                  break
+                fi
+              done
+            fi
+            if [ "$ok" -eq 0 ]; then
+              echo "ERROR: failed to download OpenWrt SDK ${REL} (${SDKA}) from all mirrors" >&2
+              exit 1
+            fi
           fi
           mkdir -p sdk
           tar --zstd -xf sdk.tar.zst -C sdk --strip-components=1 2>/dev/null || \
