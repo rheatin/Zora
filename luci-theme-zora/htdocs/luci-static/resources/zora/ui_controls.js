@@ -134,7 +134,13 @@ function mountRangeCalendar(container, opts) {
 		viewYear: initEndDt.getFullYear(),
 		viewMonth: initEndDt.getMonth()
 	};
-	if (state.startYmd > state.endYmd) { var t = state.startYmd; state.startYmd = state.endYmd; state.endYmd = t; }
+	if (state.startYmd && state.endYmd && state.startYmd > state.endYmd) {
+		var t = state.startYmd; state.startYmd = state.endYmd; state.endYmd = t;
+		var th = state.startHour; state.startHour = state.endHour; state.endHour = th;
+	}
+	if (state.startYmd && state.startYmd === state.endYmd && state.startHour > state.endHour) {
+		var sh = state.startHour; state.startHour = state.endHour; state.endHour = sh;
+	}
 
 	var hourOpts = function(sel) {
 		var out = '';
