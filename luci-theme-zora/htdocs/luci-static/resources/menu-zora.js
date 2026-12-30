@@ -461,8 +461,23 @@ function initZoraSelects() {
 
 		var isPill = sel.classList.contains('zora-sort-select') || sel.classList.contains('micro-pill') || sel.classList.contains('zora-lf-proto-sel') || sel.classList.contains('zora-df-proto-sel'), isCbi = !isPill && !sel.classList.contains('zora-select'), isBlock = false;
 		if (!isPill) {
-			if ((sel.style && sel.style.width === '100%') || sel.classList.contains('zora-select')) isBlock = true;
-			else if (sel.parentElement) {
+			var explicitAuto = !!(sel.style && sel.style.width === 'auto');
+			if (sel.style && sel.style.width === '100%') {
+				isBlock = true;
+			} else if (explicitAuto || sel.classList.contains('zora-log-select') || sel.classList.contains('zora-dp-group')) {
+				isBlock = false;
+			} else if (sel.classList.contains('zora-select')) {
+				var pEl = sel.parentElement;
+				var inInline = !!(pEl && (pEl.classList.contains('zora-feed-controls') || pEl.classList.contains('zora-evlog-toolbar')));
+				var hasCtrlSib = false;
+				if (pEl) {
+					for (var si0 = 0; si0 < pEl.childNodes.length; si0++) {
+						var sn0 = pEl.childNodes[si0];
+						if (sn0 !== sel && sn0.nodeType === 1 && /^(INPUT|BUTTON|SELECT|LABEL)$/.test(sn0.tagName)) { hasCtrlSib = true; break; }
+					}
+				}
+				isBlock = !(inInline || hasCtrlSib);
+			} else if (sel.parentElement) {
 				var par = sel.parentElement, hasSib = false;
 				var inField = !!(par.classList.contains('cbi-value-field') || par.classList.contains('zora-field') || par.classList.contains('zora-inline-form') || par.tagName === 'TD' || par.classList.contains('td'));
 				for (var si = 0; si < par.childNodes.length; si++) {

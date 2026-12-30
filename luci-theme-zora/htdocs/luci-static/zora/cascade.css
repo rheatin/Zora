@@ -1371,6 +1371,10 @@ select option { background-color: var(--option-bg); color: var(--ink-primary); }
 .zora-cselect-wrap { position: relative; display: inline-flex; align-items: center; max-width: 100%; }
 .zora-cselect-wrap.is-hidden { display: none; }
 .zora-cselect-wrap.is-block { display: flex; width: 100%; flex: 1 1 auto; min-width: 0; }
+.zora-cselect-wrap:not(.is-block) { flex: 0 0 auto; width: auto; }
+.zora-cselect-wrap:not(.is-block) > .zora-cselect-trigger.is-form { width: auto; min-width: 92px; }
+.zora-inline-form > .zora-cselect-wrap:not(.is-block) { flex: 1 1 180px; min-width: 140px; }
+.zora-inline-form > .zora-cselect-wrap:not(.is-block) > .zora-cselect-trigger.is-form { width: 100%; }
 .zora-cselect-trigger, .zora-cselect-trigger.is-pill { position: relative; display: inline-flex; align-items: center; justify-content: space-between; gap: 6px; height: var(--ctrl-h-sm); min-height: var(--ctrl-h-sm); padding: 0 9px 0 10px; border-radius: var(--radius-pill); font-family: inherit; font-size: var(--fs-sm); font-weight: var(--fw-regular); line-height: 1.2; color: var(--btn-ink); background: var(--btn-ghost-bg); background-clip: padding-box; border: 1px solid var(--btn-ghost-border); box-shadow: var(--btn-ghost-shadow); cursor: pointer; white-space: nowrap; max-width: 100%; outline: none; transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out), box-shadow 160ms var(--ease-out), transform 140ms var(--ease-spring); }
 @media (max-width: 760px) {
 	.zora-cselect-trigger.is-pill { position: relative; height: 28px; min-height: 28px; padding: 0 7px 0 9px; gap: 4px; }
