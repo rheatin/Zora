@@ -1443,7 +1443,7 @@ return baseclass.extend({
 				toast(self.flowsFrozen ? (isEn ? 'Live flows paused' : '实时流已暂停') : (isEn ? 'Live flows resumed' : '实时流已恢复'));
 			});
 			var protoSel = E('select', {
-				'class': 'zora-select zora-lf-proto-sel', id: 'zora-lf-proto',
+				'class': 'micro-pill zora-sort-select zora-lf-proto-sel', id: 'zora-lf-proto',
 				'aria-label': L('按协议筛选', 'Filter by protocol'),
 				change: function(ev) {
 					self.flowsProto = (ev.currentTarget && ev.currentTarget.value) || 'all';
@@ -1451,7 +1451,7 @@ return baseclass.extend({
 					self.refreshLiveFlows(false, true);
 				}
 			}, [
-				{ k: 'all', l: L('全部协议', 'All Proto') },
+				{ k: 'all', l: L('全部', 'All') },
 				{ k: 'tcp', l: 'TCP' },
 				{ k: 'udp', l: 'UDP' },
 				{ k: 'quic', l: 'QUIC' },
@@ -2078,6 +2078,8 @@ return baseclass.extend({
 			pop.removeAttribute('id');
 			document.removeEventListener('click', onOut, true);
 			document.removeEventListener('keydown', onEsc, true);
+			document.removeEventListener('scroll', onScroll, true);
+			window.removeEventListener('resize', closePop);
 			window.removeEventListener('zora:overlays-close', closePop);
 			pop.classList.remove('is-open');
 			setTimeout(function() { if (pop.parentNode) pop.parentNode.removeChild(pop); }, 180);
@@ -2091,6 +2093,11 @@ return baseclass.extend({
 			closePop();
 		};
 		var onEsc = function(ev) { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closePop(); } };
+		var onScroll = function(ev) {
+			var t = ev && ev.target;
+			if (t && (pop.contains(t) || (t.closest && t.closest('.zora-cselect-menu')))) return;
+			closePop();
+		};
 
 		var b = this._getWpViewBounds();
 		var initStart = (this._wpZoom && this._wpZoom.start) ? this._wpZoom.start : Math.max(b.minAllowed, b.now - 86400);
@@ -2128,6 +2135,8 @@ return baseclass.extend({
 		void pop.offsetWidth; pop.classList.add('is-open');
 		document.addEventListener('click', onOut, true);
 		document.addEventListener('keydown', onEsc, true);
+		document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+		window.addEventListener('resize', closePop, { passive: true });
 		window.addEventListener('zora:overlays-close', closePop);
 	},
 
@@ -2961,6 +2970,8 @@ return baseclass.extend({
 			pop.removeAttribute('id');
 			document.removeEventListener('click', onOut, true);
 			document.removeEventListener('keydown', onEsc, true);
+			document.removeEventListener('scroll', onScroll, true);
+			window.removeEventListener('resize', closePop);
 			window.removeEventListener('zora:overlays-close', closePop);
 			pop.classList.remove('is-open');
 			setTimeout(function() { if (pop.parentNode) pop.parentNode.removeChild(pop); }, 160);
@@ -2968,6 +2979,7 @@ return baseclass.extend({
 		pop._zoraClosePop = closePop;
 		var onOut = function(ev) { if (!pop.contains(ev.target) && (!anchor || !anchor.contains(ev.target))) closePop(); };
 		var onEsc = function(ev) { if (ev.key === 'Escape') { ev.stopPropagation(); closePop(); } };
+		var onScroll = function(ev) { if (ev && ev.target && pop.contains(ev.target)) return; closePop(); };
 
 		var runRoute = function(grp) {
 			closePop();
@@ -3044,6 +3056,8 @@ return baseclass.extend({
 		void pop.offsetWidth; pop.classList.add('is-open');
 		document.addEventListener('click', onOut, true);
 		document.addEventListener('keydown', onEsc, true);
+		document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+		window.addEventListener('resize', closePop, { passive: true });
 		window.addEventListener('zora:overlays-close', closePop);
 	},
 
@@ -3434,7 +3448,7 @@ return baseclass.extend({
 			if (protoEl.value !== curProto) protoEl.value = curProto;
 			var protoAria = en ? 'Filter by protocol' : '按协议筛选';
 			if (protoEl.getAttribute('aria-label') !== protoAria) protoEl.setAttribute('aria-label', protoAria);
-			var protoLabels = { all: en ? 'All Proto' : '全部协议', tcp: 'TCP', udp: 'UDP', quic: 'QUIC', icmp: 'ICMP', other: en ? 'Other' : '其他' };
+			var protoLabels = { all: en ? 'All' : '全部', tcp: 'TCP', udp: 'UDP', quic: 'QUIC', icmp: 'ICMP', other: en ? 'Other' : '其他' };
 			for (var pi = 0; pi < protoEl.options.length; pi++) {
 				var pOpt = protoEl.options[pi], pLbl = protoLabels[pOpt.value];
 				if (pLbl && pOpt.textContent !== pLbl) pOpt.textContent = pLbl;

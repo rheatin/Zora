@@ -27,7 +27,7 @@ return baseclass.extend({
 		this._inspDevFlowsProto = 'all';
 		var lastFlows = [], hasLoaded = false, isLoading = false, isErr = false;
 		var protoOpts = [
-			{ k: 'all', l: Ltxt('全部协议', 'All Proto') },
+			{ k: 'all', l: Ltxt('全部', 'All') },
 			{ k: 'tcp', l: 'TCP' },
 			{ k: 'udp', l: 'UDP' },
 			{ k: 'quic', l: 'QUIC' },
@@ -44,7 +44,7 @@ return baseclass.extend({
 					'<span class="zora-df-cnt mono tabular is-hidden" data-df="cnt"></span>' +
 				'</div>' +
 				'<div class="zora-df-head-right">' +
-					'<select class="zora-select zora-df-proto-sel is-hidden" data-df-proto="1" aria-label="' + esc(Ltxt('按协议筛选', 'Filter by protocol')) + '">' +
+					'<select class="micro-pill zora-sort-select zora-df-proto-sel is-hidden" data-df-proto="1" aria-label="' + esc(Ltxt('按协议筛选', 'Filter by protocol')) + '">' +
 						protoOpts.map(function(o) {
 							return '<option value="' + esc(o.k) + '"' + (o.k === 'all' ? ' selected' : '') + '>' + esc(o.l) + '</option>';
 						}).join('') +
@@ -89,6 +89,7 @@ return baseclass.extend({
 			if (hintEl) hintEl.classList.toggle('is-hidden', expanded);
 			if (protoSel) {
 				protoSel.classList.toggle('is-hidden', !expanded);
+				if (protoSel._zoraCSelect && protoSel._zoraCSelect.wrap) protoSel._zoraCSelect.wrap.classList.toggle('is-hidden', !expanded);
 				var curProto = self._inspDevFlowsProto || 'all';
 				if (protoSel.value !== curProto) protoSel.value = curProto;
 				var pLang = isEn() ? 'en' : 'zh';
@@ -96,7 +97,7 @@ return baseclass.extend({
 					protoSel._dfProtoLang = pLang;
 					var enP = (pLang === 'en');
 					setAttrIf(protoSel, 'aria-label', enP ? 'Filter by protocol' : '按协议筛选');
-					var pLabels = { all: enP ? 'All Proto' : '全部协议', tcp: 'TCP', udp: 'UDP', quic: 'QUIC', icmp: 'ICMP', other: enP ? 'Other' : '其他' };
+					var pLabels = { all: enP ? 'All' : '全部', tcp: 'TCP', udp: 'UDP', quic: 'QUIC', icmp: 'ICMP', other: enP ? 'Other' : '其他' };
 					for (var pi = 0; pi < protoSel.options.length; pi++) {
 						var opt = protoSel.options[pi], lbl = pLabels[opt.value];
 						if (lbl && opt.textContent !== lbl) opt.textContent = lbl;
@@ -263,11 +264,11 @@ return baseclass.extend({
 
 		if (headEl) {
 			headEl.addEventListener('click', function(ev) {
-				if (ev && ev.target && ev.target.closest('[data-df-pause], [data-df-proto]')) return;
+				if (ev && ev.target && ev.target.closest('[data-df-pause], [data-df-proto], .zora-cselect-wrap')) return;
 				toggleExpand();
 			});
 			headEl.addEventListener('keydown', function(ev) {
-				if (ev && ev.target && ev.target.closest('[data-df-pause], [data-df-proto]')) return;
+				if (ev && ev.target && ev.target.closest('[data-df-pause], [data-df-proto], .zora-cselect-wrap')) return;
 				if (ev && (ev.key === 'Enter' || ev.key === ' ')) {
 					ev.preventDefault();
 					toggleExpand();

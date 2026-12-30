@@ -5243,9 +5243,19 @@ check('P6.41 Symmetric 3-pill Latency range bar + Scheme B 4-way proto tags/filt
 		assert.ok(src.includes('title="QUIC (UDP/443)"'), `${name} must expose QUIC (UDP/443) tooltip`);
 	}
 	assert.ok(widgetsSrc.includes('<span class="zora-proto-tag \' + protoCls + \' mono"\' + protoTitle + \'>'), 'widgets.js updateLiveFlows must emit .zora-proto-tag with protoCls');
-	assert.ok(widgetsSrc.includes("id: 'zora-lf-proto'") && widgetsSrc.includes("zrpc.callLiveFlows('30', this.flowsMode || 'all', '', protoParam)"), 'widgets.js must render #zora-lf-proto select and pass proto to callLiveFlows');
+	assert.ok(widgetsSrc.includes("'class': 'micro-pill zora-sort-select zora-lf-proto-sel', id: 'zora-lf-proto'") && widgetsSrc.includes("zrpc.callLiveFlows('30', this.flowsMode || 'all', '', protoParam)"), 'widgets.js must render #zora-lf-proto as micro-pill zora-sort-select and pass proto to callLiveFlows');
+	assert.ok(widgetsSrc.includes("{ k: 'all', l: L('全部', 'All') }") && widgetsSrc.includes("var protoLabels = { all: en ? 'All' : '全部'"), 'widgets.js #zora-lf-proto must label all option as 全部 / All');
 	assert.ok(inspFlowsSrc.includes('<span class="zora-df-proto zora-proto-tag \' + protoCls + \' mono"\' + protoTitle + \'>'), 'inspector_flows_history.js must emit .zora-df-proto.zora-proto-tag with protoCls');
-	assert.ok(inspFlowsSrc.includes('data-df-proto="1"') && inspFlowsSrc.includes("zrpc.callLiveFlows('20', 'all', ip, protoParam)"), 'inspector_flows_history.js must render [data-df-proto] select and pass proto to callLiveFlows');
+	assert.ok(inspFlowsSrc.includes('class="micro-pill zora-sort-select zora-df-proto-sel is-hidden" data-df-proto="1"') && inspFlowsSrc.includes("zrpc.callLiveFlows('20', 'all', ip, protoParam)"), 'inspector_flows_history.js must render [data-df-proto] as micro-pill zora-sort-select and pass proto to callLiveFlows');
+	assert.ok(inspFlowsSrc.includes("{ k: 'all', l: Ltxt('全部', 'All') }") && inspFlowsSrc.includes("var pLabels = { all: enP ? 'All' : '全部'"), 'inspector_flows_history.js [data-df-proto] must label all option as 全部 / All');
+	const adRouteIdx = widgetsSrc.indexOf('_openAdRouteMenu:');
+	const adRouteEnd = adRouteIdx >= 0 ? widgetsSrc.indexOf('handleAutoDirectDryRun:', adRouteIdx) : -1;
+	const adRouteSlice = (adRouteIdx >= 0 && adRouteEnd > adRouteIdx) ? widgetsSrc.slice(adRouteIdx, adRouteEnd) : '';
+	assert.ok(adRouteSlice.includes("document.addEventListener('scroll', onScroll, { capture: true, passive: true })") && adRouteSlice.includes("document.removeEventListener('scroll', onScroll, true)") && adRouteSlice.includes("window.addEventListener('resize', closePop, { passive: true })") && adRouteSlice.includes("window.removeEventListener('resize', closePop)") && adRouteSlice.includes('if (ev && ev.target && pop.contains(ev.target)) return;'), '_openAdRouteMenu must register and clean up capture-scroll and resize close guards while allowing inner popover scroll');
+	const wpCalIdx = widgetsSrc.indexOf('_openWpCalPopover:');
+	const wpCalEnd = wpCalIdx >= 0 ? widgetsSrc.indexOf('_startWpStageBrush:', wpCalIdx) : -1;
+	const wpCalSlice = (wpCalIdx >= 0 && wpCalEnd > wpCalIdx) ? widgetsSrc.slice(wpCalIdx, wpCalEnd) : '';
+	assert.ok(wpCalSlice.includes("document.addEventListener('scroll', onScroll, { capture: true, passive: true })") && wpCalSlice.includes("document.removeEventListener('scroll', onScroll, true)") && wpCalSlice.includes("window.addEventListener('resize', closePop, { passive: true })"), '_openWpCalPopover must register and clean up capture-scroll and resize close guards');
 	assert.ok(logsSrc.includes('<span class="zora-proto-tag \' + protoCls + \' mono"\' + protoTitle + \'>'), 'settings/logs.js must emit .zora-proto-tag with protoCls');
 	assert.ok(logsSrc.includes('id="zora-flowlog-proto"') && logsSrc.includes("proto: (st.proto && st.proto !== 'all') ? st.proto : ''"), 'settings/logs.js must render #zora-flowlog-proto select and pass proto to callFlowLog');
 	assert.ok(settingsSrc.includes("'zora-flowlog-proto': 1"), 'settings.js SKIP_DIRTY must include zora-flowlog-proto');

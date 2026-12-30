@@ -508,7 +508,9 @@ function initZoraSelects() {
 			}
 			var isDis = !!getNative(sel, 'disabled');
 			if (trigger.disabled !== isDis) trigger.disabled = isDis;
-			if (isDis && openState && openState.sel === sel) closeOpenMenu(false);
+			var isHid = sel.classList.contains('is-hidden');
+			if (wrap.classList.contains('is-hidden') !== isHid) wrap.classList.toggle('is-hidden', isHid);
+			if ((isDis || isHid) && openState && openState.sel === sel) closeOpenMenu(false);
 		};
 
 		['value', 'selectedIndex', 'disabled'].forEach(function(prop) {
@@ -519,7 +521,7 @@ function initZoraSelects() {
 		});
 		sel.addEventListener('change', syncTrigger);
 		if (typeof MutationObserver === 'function')
-			new MutationObserver(syncTrigger).observe(sel, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['disabled', 'label', 'selected', 'aria-label', 'title', 'data-zora-tip'] });
+			new MutationObserver(syncTrigger).observe(sel, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'disabled', 'label', 'selected', 'aria-label', 'title', 'data-zora-tip'] });
 		trigger.addEventListener('click', function(ev) { ev.preventDefault(); ev.stopPropagation(); openMenuFor(sel, trigger, isPill, syncTrigger); });
 		trigger.addEventListener('keydown', function(ev) {
 			if (!ev.defaultPrevented && !(openState && openState.sel === sel) && /^(ArrowDown|ArrowUp|Enter| )$/.test(ev.key)) {
