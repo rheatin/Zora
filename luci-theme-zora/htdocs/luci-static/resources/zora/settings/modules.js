@@ -319,6 +319,8 @@ return baseclass.extend({
 					'<strong style="font-size:13px;">' + esc(name) + '</strong>' +
 					'<span class="badge-pill mono">' + esc(id) + '</span>' +
 					'<span class="badge-pill mono">' + esc(driver) + '</span>' +
+					(ap.key_configured ? ('<span class="badge-pill is-ok">' + esc(L('已配私钥', 'Key Set')) + '</span>') : '') +
+					(ap.allow_legacy_ssh_rsa ? '<span class="badge-pill mono">ssh-rsa</span>' : '') +
 					'<span class="zora-muted-note mono" style="font-size:11.5px;">' + esc(user + '@' + host + ':' + port) + '</span>' +
 				'</div>' +
 				'<div class="zora-btn-row">' +
@@ -363,6 +365,7 @@ return baseclass.extend({
 		if (legacySw) legacySw.addEventListener('click', function() {
 			legacySw.setAttribute('aria-checked', String(legacySw.getAttribute('aria-checked') !== 'true'));
 		});
+		var editingApKeySet = false;
 		var fillForm = function(ap) {
 			var setV = function(id, v) { var el = gEl(id); if (el) el.value = v == null ? '' : String(v); };
 			setV('zora-ap-id', ap.id || '');
@@ -372,6 +375,9 @@ return baseclass.extend({
 			setV('zora-ap-user', ap.user || 'root');
 			setV('zora-ap-driver', ap.driver || '');
 			setV('zora-ap-key', ap.key_file || '');
+			editingApKeySet = !!(ap.key_configured && !ap.key_file);
+			var keyEl = gEl('zora-ap-key');
+			if (keyEl) keyEl.placeholder = editingApKeySet ? L('已配私钥，保存请重填文件名（如 id_rsa）', 'Key set; re-enter filename to keep') : 'id_ed25519';
 			if (legacySw) legacySw.setAttribute('aria-checked', String(!!ap.allow_legacy_ssh_rsa));
 		};
 		card.querySelectorAll('[data-ap-edit]').forEach(function(btn) {
@@ -417,14 +423,24 @@ return baseclass.extend({
 			};
 			var drv = val('zora-ap-driver'); if (drv) payload.driver = drv;
 			var key = val('zora-ap-key'); if (key) payload.key_file = key;
-			saveBtn.disabled = true;
-			Promise.resolve(zrpc.callModuleWrite('zora.ap.ssh', 'ap_upsert', JSON.stringify(payload))).then(function(res) {
-				if (res && res.success === false) throw new Error(res.error || res.message || L('保存失败', 'Save failed'));
-				toast(L('已保存 AP: ' + id, 'Saved AP: ' + id), 'ok');
-				return self._openApConfig();
-			}).catch(function(err) {
-				toast(L('保存 AP 失败: ', 'Failed to save AP: ') + ((err && err.message) || ''), 'danger');
-			}).finally(function() { if (saveBtn) saveBtn.disabled = false; });
+			var doSave = function() {
+				saveBtn.disabled = true;
+				Promise.resolve(zrpc.callModuleWrite('zora.ap.ssh', 'ap_upsert', JSON.stringify(payload))).then(function(res) {
+					if (res && res.success === false) throw new Error(res.error || res.message || L('保存失败', 'Save failed'));
+					toast(L('已保存 AP: ' + id, 'Saved AP: ' + id), 'ok');
+					return self._openApConfig();
+				}).catch(function(err) {
+					toast(L('保存 AP 失败: ', 'Failed to save AP: ') + ((err && err.message) || ''), 'danger');
+				}).finally(function() { if (saveBtn) saveBtn.disabled = false; });
+			};
+			if (!key && editingApKeySet) {
+				zConfirm(
+					L('未填写私钥文件名，继续保存将清除当前已配置的 SSH 私钥。确定继续？', 'Key file is blank. Saving will clear the currently configured SSH key. Continue?'),
+					{ title: L('清除已配置私钥？', 'Clear Configured Key?'), confirmText: L('仍然保存', 'Save Anyway'), danger: true }
+				).then(function(ok) { if (ok && !self._destroyed && self.section === 'modules') doSave(); });
+				return;
+			}
+			doSave();
 		});
 	},
 

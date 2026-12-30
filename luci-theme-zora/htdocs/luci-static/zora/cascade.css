@@ -496,9 +496,10 @@ html[data-zora-mode="dark"] .zora-update-pill, html[data-darkmode="true"] .zora-
 	.zora-topbar-left { flex-wrap: nowrap; gap: 6px; flex: 1; min-width: 0; }
 	.zora-nav-pills { display: none; }
 	.zora-host-pill { display: inline-block; line-height: 28px; max-width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-	.zora-topbar-right { flex-wrap: nowrap; flex-shrink: 0; gap: 6px; }
-	.zora-indicators { flex-wrap: nowrap; gap: 4px; }
+	.zora-topbar-right { flex-wrap: nowrap; flex-shrink: 1; min-width: 0; gap: 6px; }
+	.zora-indicators { flex-wrap: nowrap; gap: 4px; min-width: 0; overflow: hidden; }
 	.zora-indicators > :not([data-indicator="uci-changes"]) { display: none; }
+	.zora-indicators [data-indicator="uci-changes"] { display: inline-block; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 26px; padding: 0 8px; font-size: var(--fs-xs); }
 	.circle-pill-btn { width: 34px; height: 34px; min-height: 34px; flex-shrink: 0; }
 	.zora-theme-cycle-btn { width: 34px; height: 34px; min-height: 34px; padding: 0; }
 	.zora-lang-btn { height: 34px; min-height: 34px; padding: 0 9px; font-size: var(--fs-xs); }
@@ -511,7 +512,9 @@ html[data-zora-mode="dark"] .zora-update-pill, html[data-darkmode="true"] .zora-
 	.rail-stack { gap: 4px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
 }
 @media (max-width: 640px) {
-	.zora-host-pill { max-width: 104px; font-size: var(--fs-sm); padding: 0 9px; }
+	.zora-host-pill { max-width: 88px; font-size: var(--fs-sm); padding: 0 8px; }
+	.zora-indicators [data-indicator="uci-changes"] { max-width: 84px; padding: 0 7px; }
+	.bento-card .card-title { white-space: nowrap; flex-shrink: 0; }
 }
 @media (max-width: 420px) {
 	.zora-indicators [data-indicator] { max-width: 96px; overflow: hidden; text-overflow: ellipsis; padding: 0 8px; }
