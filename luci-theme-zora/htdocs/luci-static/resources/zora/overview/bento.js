@@ -180,7 +180,7 @@ return baseclass.extend({
 		if (!cfg) return;
 		var flip = (!skipRender && this.gridEl) ? zui.captureFlip(this.gridEl.children) : [];
 		cfg.w = w; cfg.h = h;
-		var card = this.cardEls[id];
+		var card = this.cardEls && this.cardEls[id];
 		if (card) {
 			zrpc.VALID_WIDTHS.forEach(function(x) { card.classList.remove('bento-w-' + x); });
 			zrpc.VALID_HEIGHTS.forEach(function(x) { card.classList.remove('bento-h-' + x); });
@@ -202,7 +202,7 @@ return baseclass.extend({
 		for (var i = 0; i < this.layout.length; i++) {
 			var cfg = this.layout[i];
 			if (cfg.visible === false) continue;
-			if (!this.cardEls[cfg.id] || !this.cardEls[cfg.id].isConnected) { allPresent = false; break; }
+			if (!this.cardEls || !this.cardEls[cfg.id] || !this.cardEls[cfg.id].isConnected) { allPresent = false; break; }
 		}
 		if (!allPresent) { this.rebuildBentoGrid(); this.updateAllWidgets(); return; }
 		for (var j = 0; j < this.layout.length; j++) {

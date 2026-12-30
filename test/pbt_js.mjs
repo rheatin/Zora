@@ -3651,6 +3651,8 @@ check('P6.33 Apps header custom-hour guard: preset week with folded history neve
 		{ t: (k) => k, isEn: () => false },
 		(zh, en) => zh
 	);
+	// Must not throw when called from load() before rebuildBentoGrid() initializes cardEls.
+	fn.call({ appsRange: 'today', appStats: {} });
 	const note = { textContent: '', hidden: true, title: '' };
 	const lbl = { textContent: '' };
 	const rangeBtn = {

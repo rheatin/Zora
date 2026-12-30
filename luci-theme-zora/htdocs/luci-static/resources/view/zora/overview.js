@@ -1876,7 +1876,7 @@ var viewSpec = {
 	},
 
 	updateAppsHeader: function() {
-		if (!this.cardEls.apps) return;
+		if (!this.cardEls || !this.cardEls.apps) return;
 		this.cardEls.apps.querySelectorAll('[data-app-mode]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-app-mode') === this.appsViewMode); }, this);
 		var rngBtn = this.cardEls.apps.querySelector('#zora-apps-range-btn');
 		var st = this.appStats || {};
