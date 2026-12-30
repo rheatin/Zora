@@ -43,6 +43,23 @@ Zora (`zora-core` / `zorad` + `luci-theme-zora`) is a decoupled router console f
 
 ---
 
+## Three Decoupled Components
+
+Zora is split into three clean, independently deployable layers:
+
+| Component | Role | Standalone? | Key Properties |
+|---|---|---|---|
+| **`luci-theme-zora`** (Theme &amp; UI shell) | Zero-build OpenWrt LuCI theme (ucode + Vanilla JS + CSS) | **Yes** (`--theme-only`, **zero backend deps**) | Dark / Light / Auto, Flat / Liquid Glass optical rails, mobile bottom-sheets; gracefully renders stock LuCI pages without `zorad` |
+| **`zorad`** (Core backend daemon) | 11-package pure-Rust + CO-RE eBPF static `musl` binary | Runs headless (`ubus` + `:9530` API) | Zero Lua, zero `jq`; atomic standalone `nftables` tables, dual SQLite WAL (`history.db` + `logs.db`), 177 RPCs, 3-lane non-blocking scheduler |
+| [**`zora-modules`**](https://github.com/rheatin/zora-modules) (Signed plugin ecosystem) | Standalone L2 hot-loadable module catalog &amp; CI | Installed on demand, decoupled from core upgrades | Separate process + UDS isolation, Ed25519 signature verification, multi-source `index.json` catalog, same-package `luci/*.js` native card hot-delivery |
+
+> **How modules work (L1 / L2)**:
+> - **L1 built-in modules**: e.g. `zora.autodirect`, compiled into `zorad` for zero-copy scheduling.
+> - **L2 external modules**: e.g. `zora.ap.ssh` (QCA/RD08 &amp; `iw` AP SSH telemetry), running as isolated processes communicating over UDS (`SO_PEERCRED`), **signed-only by default** (Ed25519 fail-closed), keeping user `data/` on uninstall.
+> - **Plugin-agnostic host**: `rheatin/Zora` contains **zero hardcoded plugin code**; modules declare `ui_module` in `manifest.json`, and `zorad` verifies and hot-delivers signed `luci/*.js` assets to `/www/luci-static/resources/zora/modules/` for lazy loading.
+
+---
+
 ## Highlights
 
 - **Decoupled, standalone OpenWrt theme** — `luci-theme-zora` is completely separated from `zorad` with **zero backend dependencies**; users who only want a modern OpenWrt LuCI UI can install the theme package standalone (`--theme-only` or `luci-theme-zora_*.apk`) without touching router services.
@@ -193,7 +210,7 @@ opkg install tcpdump wireguard-tools
 | `Real-Time` | Mirrored SVG waveform, `3m–All` + calendar, zoom, Time Slice | Direct-only without proxy |
 | `Topology` | Offline world map, Egress/Ingress/Ledger views, node switcher | Hides proxy arcs without proxy |
 | `Activity` | 24h transition-only online/offline timeline (`Exact / 5m / 1h`) | Stops cleanly if disabled |
-| `History` | 4-way stacked bars, click any bucket for client breakdown | Direct-only without proxy |
+| `History` | 4-way stacked bars with click-to-drill bucket view &amp; **4-dim Rankings Drawer** (`Clients / Apps / Proxy / Direct` × `Today / Week / Month / All / Custom`) | Direct-only without proxy |
 | `Latency` | Browser HTTP probes + Proxy/WAN/DNS RTT + Split-Routing check | Hides Proxy RTT without `honk` |
 | `Apps` | Passive AppID (`Today / 7d / Custom`), By App / By Device | Hostname/IP only, never port-only |
 | `Flows` | Live 4-tuple flows, protocol filter (`TCP / UDP / QUIC / ICMP`) &amp; `QUIC` badge, freeze, inline classify, Block Host/IP | Conntrack-only without proxy |
@@ -274,7 +291,7 @@ node test/pbt_js.mjs
 ## Docs &amp; License
 
 - [`docs/api.md`](docs/api.md) — Complete 177-RPC reference (`ubus` + `:9530` External Panel API, 11 live `/api/v1/*` routes)
-- [`docs/openapi-v4.yaml`](docs/openapi-v4.yaml) — Canonical OpenAPI 3.1.0 External Panel API contract (9 live routes including module broker & CSP static UI)
+- [`docs/openapi-v4.yaml`](docs/openapi-v4.yaml) — Canonical OpenAPI 3.1.0 External Panel API contract (11 live `/api/v1/*` routes including module broker &amp; CSP static UI)
 - [`docs/v4-architecture.md`](docs/v4-architecture.md) — v4 Rust + CO-RE eBPF architecture, dual-DB storage &amp; security model
 - [`docs/module-sdk.md`](docs/module-sdk.md) — L1 / L2 module SDK, signed catalog (`index.json`), `luci/*.js` hot-delivery &amp; dynamic `ui_module` guide
 - [`rheatin/zora-modules`](https://github.com/rheatin/zora-modules) — Official standalone L2 module catalog (Ed25519-signed releases including `zora.ap.ssh`)

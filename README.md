@@ -43,6 +43,23 @@ Zora（`zora-core` / `zorad` + `luci-theme-zora`）面向 OpenWrt 23.05–25.12+
 
 ---
 
+## 三个独立解耦的核心组件
+
+Zora 由三个边界清晰、可按需组合的组件构成，互不绑死：
+
+| 组件 | 定位 | 可否独立使用 | 关键特点 |
+|---|---|---|---|
+| **`luci-theme-zora`**（主题与界面壳） | 零构建 OpenWrt LuCI 主题（ucode + Vanilla JS + CSS） | **可以**（`--theme-only` 单独安装，**零后端依赖**） | Dark / Light / Auto、Flat / Liquid Glass 光学玻璃、移动端底部抽屉；未装后端时自动退化为纯净原生 LuCI 主题 |
+| **`zorad`**（核心后端守护进程） | 11 包纯 Rust + CO-RE eBPF 静态 `musl` 二进制 | 可无 UI 独立运行（提供 `ubus` + `:9530` API） | 零 Lua、零 `jq`；独立 `nftables` 表原子对账、双 SQLite WAL（`history.db` + `logs.db`）、177 个 RPC、3 通道非阻塞调度 |
+| [**`zora-modules`**](https://github.com/rheatin/zora-modules)（独立签名扩展中心） | L2 热加载插件仓库（独立 GitHub 仓库与 CI 发布） | 按需下载安装，不影响核心升级 | 独立进程 + UDS 隔离、Ed25519 签名校验、多源 `index.json` 目录、同包热下发原生 LuCI 卡片（`luci/*.js`）与配置抽屉 |
+
+> **如何理解模块化（L1 / L2）**：
+> - **L1 内置模块**：如 `zora.autodirect`（自动直连），编译在 `zorad` 内，共享零拷贝状态与调度周期。
+> - **L2 外部模块**：如 `zora.ap.ssh`（小米/高通 & `iw` AP SSH 监控），作为独立低权限进程运行，通过 UDS（`SO_PEERCRED` 校验）与宿主机通信，默认严格**只接受 Ed25519 签名包**，卸载默认保留用户 `data/`。
+> - **宿主零耦合**：`rheatin/Zora` 主仓库与界面**不包含任何第三方插件代码**；插件通过 `manifest.json` 声明 `ui_module`，安装/升级时由 `zorad` 自动校验签名并将 `luci/*.js` 原子热下发到 `/www/luci-static/resources/zora/modules/`，前端按需懒加载。
+
+---
+
 ## 核心特性
 
 - **主题完全剥离，可单独安装** — `luci-theme-zora` 已与 `zorad` 后端彻底解耦，**零后端依赖**，只想美化 OpenWrt 原生 LuCI 后台的用户可单独安装主题包（`--theme-only` 或单装 `luci-theme-zora_*.apk`），不影响任何路由器服务。
@@ -193,7 +210,7 @@ opkg install tcpdump wireguard-tools
 | 实时 `Real-Time` | 镜像 SVG 波形、`3m–All` + 日历、框选缩放、时刻透视 | 无代理时仅直连波形 |
 | 拓扑 `Topology` | 离线世界地图、出口/入口/账本视图、节点切换 | 无代理隐藏代理弧线 |
 | 动态 `Activity` | 24h 跳变式在线/离线时间轴（`Exact / 5m / 1h`） | 关闭 `presence` 自动停用 |
-| 历史 `History` | 4 向堆叠柱图，点击任意时段下钻终端明细 | 无代理退化直连双色 |
+| 历史 `History` | 4 向堆叠柱图，支持点击单柱或一键打开 **4 维流量排行抽屉**（`设备 / 应用 / 代理 / 直连` × `今天 / 本周 / 本月 / 全部 / 自定义`） | 无代理退化直连双色 |
 | 延迟 `Latency` | 站点 HTTP 探针 + Proxy/WAN/DNS 延迟曲线 + 分流自检 | 无 `honk` 隐藏代理曲线 |
 | 应用 `Apps` | 被动 AppID 排行、`今日 / 7天 / 自定义`、按应用/设备 | 仅基于域名/IP，绝不纯端口猜 |
 | 连接 `Flows` | 实时四元组流、协议筛选（`TCP / UDP / QUIC / ICMP`）与 `QUIC` 徽章、冻结、行内归类、一键封禁域名/IP | 无代理仅直连 conntrack |
