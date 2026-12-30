@@ -256,13 +256,10 @@ return baseclass.extend({
 			return topId === deviceId;
 		};
 		var renderIdentityBadges = function() {
+			// Keep technical dev_<hash> out of the hero header; shown dimmed inside the bottom identity section.
 			if (!identityEl) return;
-			var modeNow = String(dev.identity_mode || dev.identityMode || '').trim().toLowerCase();
-			var modeVal = modeNow === 'ip' ? 'ip' : (modeNow === 'mac' ? 'mac' : '');
-			if (!deviceId && !modeVal) { identityEl.hidden = true; identityEl.innerHTML = ''; return; }
-			identityEl.hidden = false;
-			identityEl.innerHTML = (deviceId ? '<span class="badge-pill mono" id="zora-insp-device-id" title="' + esc(Ltxt('稳定设备标识', 'Stable device ID')) + '">' + esc(deviceId) + '</span>' : '') +
-				(modeVal ? '<span class="badge-pill ' + (modeVal === 'ip' ? 'is-warn' : 'is-accent') + '" id="zora-insp-identity-mode" title="' + esc(Ltxt('身份模式', 'Identity mode')) + '">' + esc(modeVal) + '</span>' : '');
+			identityEl.hidden = true;
+			identityEl.innerHTML = '';
 		};
 		renderIdentityBadges();
 		this.renderInspectorIconBtn(dev);
@@ -291,7 +288,7 @@ return baseclass.extend({
 				(dev.mac ? ('<div class="zora-drawer-sec is-divided"><div class="zora-drawer-sec-head"><span>' + Ltxt('设备备注名称', 'Client Alias') + '</span></div><div class="zora-inline-form"><input type="text" class="zora-input" id="zora-insp-rename-inp" value="' + esc(dev.rawHost || '') + '" placeholder="' + esc(dev.vendor ? (Ltxt('输入设备名称 (厂商: ', 'Client name (Vendor: ') + dev.vendor + ')') : Ltxt('输入设备名称，留空清除', 'Enter alias (blank to clear)')) + '"><button type="button" class="btn-tactile" id="zora-insp-rename-btn">' + Ltxt('改名', 'Rename') + '</button></div></div>') : '') +
 				((deviceId || modeNorm || mergeKey || isMerged || dev.mac || dev.ip) ? ('<div class="zora-drawer-sec is-divided" id="zora-insp-identity-box" style="gap:8px;">' +
 					'<div class="zora-drawer-sec-head"><span>' + Ltxt('设备身份与合并', 'Device Identity & Merge') + '</span></div>' +
-					'<div class="zora-muted-note mono" id="zora-insp-identity-meta" style="font-size:11.5px;">device_id: ' + esc(deviceId || Ltxt('未提供', 'unavailable')) + ' · identity_mode: ' + esc(modeNorm || Ltxt('未提供', 'unavailable')) + '</div>' +
+					'<div class="zora-muted-note mono zora-insp-id-meta" id="zora-insp-identity-meta">device_id: ' + esc(deviceId || Ltxt('未提供', 'unavailable')) + ' · identity_mode: ' + esc(modeNorm || Ltxt('未提供', 'unavailable')) + '</div>' +
 					'<div class="zora-inline-form">' +
 						'<button type="button" class="btn-tactile is-sm' + (modeNorm === 'mac' ? ' is-primary' : '') + '" id="zora-insp-pin-mac" data-insp-pin="mac">' + Ltxt('固定 MAC', 'Pin MAC') + '</button>' +
 						'<button type="button" class="btn-tactile is-sm' + (modeNorm === 'ip' ? ' is-primary' : '') + '" id="zora-insp-pin-ip" data-insp-pin="ip">' + Ltxt('固定 IP', 'Pin IP') + '</button>' +
