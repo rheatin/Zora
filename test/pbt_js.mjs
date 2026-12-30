@@ -5095,6 +5095,19 @@ await checkAsync('P6.39 Modules UI: 2-column compact cards, folded permissions, 
 	assert.deepEqual(JSON.parse(instCall.arg), { allow_unsigned: false, source_id: 'official' }, 'install must forward source_id in path JSON');
 });
 
+check('P6.40 Live-Chart detail bar shrinkability and responsive narrow/medium wrap rules', () => {
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const baseDetailMatch = css.match(/^\.zora-lc-detail\s*\{([^}]*)\}/m);
+	assert.ok(baseDetailMatch, 'base .zora-lc-detail rule missing');
+	assert.ok(!/flex-shrink:\s*0/.test(baseDetailMatch[1]), '.zora-lc-detail must not contain stray flex-shrink: 0 that clips .zora-lc-ranges');
+	assert.ok(/flex:\s*1 1 auto/.test(baseDetailMatch[1]) && /min-width:\s*0/.test(baseDetailMatch[1]), '.zora-lc-detail must keep flex: 1 1 auto and min-width: 0');
+	assert.ok(/\.zora-lc-wrap\.is-w4\s+\.zora-lc-chart-head\s*\{[^}]*flex-wrap:\s*wrap[^}]*\}/.test(css) && /\.zora-lc-wrap\.is-w4\s+\.zora-lc-ranges\s*\{[^}]*margin-left:\s*auto/.test(css), '.is-w4 narrow card must wrap .zora-lc-chart-head and right-align .zora-lc-ranges');
+	assert.ok(/@media \(max-width: 1360px\) and \(min-width: 761px\)\s*\{[\s\S]*?\.bento-w-6\.bento-widget-live_chart\s+\.zora-lc-chart-head\s*\{[^}]*flex-wrap:\s*wrap[\s\S]*?\.bento-w-6\.bento-widget-live_chart\s+\.zora-lc-ranges\s*\{[^}]*margin-left:\s*auto/.test(css), 'medium laptop viewport must wrap .bento-w-6 live_chart range bar cleanly');
+	const coarseIdx = css.indexOf('.zora-lc-chart-head, .zora-lc-detail { height: 36px;');
+	const mobileWrapMatch = /@media \(max-width: 680px\)\s*\{\s*\.zora-lc-chart-head\s*\{[^}]*height:\s*auto[^}]*max-height:\s*none[^}]*flex-wrap:\s*wrap[\s\S]*?\.zora-lc-ranges\s*\{[^}]*margin-left:\s*auto/.exec(css);
+	assert.ok(coarseIdx >= 0 && mobileWrapMatch && mobileWrapMatch.index > coarseIdx, '<=680px .zora-lc-chart-head wrap override must appear after coarse-pointer 36px rule');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

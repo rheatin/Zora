@@ -2717,11 +2717,21 @@ html[data-zora-mode="dark"] .luminous-fill, html[data-darkmode="true"] .luminous
 .zora-lc-kpi .zora-kpi-val.is-up { color: var(--dir-up); }
 .zora-lc-kpi-sub { font-size: var(--fs-xs); font-weight: 400; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .zora-lc-chart-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; height: 28px; min-height: 28px; flex-shrink: 0; }
-.zora-lc-detail { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; overflow: hidden; flex: 1 1 auto; min-width: 0; flex-shrink: 0; height: 28px; min-height: 28px; max-height: 28px; padding: 0 2px; box-sizing: border-box; border-radius: 0; background: transparent; border: none; font-size: var(--fs-xs); color: var(--ink-secondary); white-space: nowrap; }
+.zora-lc-detail { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; overflow: hidden; flex: 1 1 auto; min-width: 0; height: 28px; min-height: 28px; max-height: 28px; padding: 0 2px; box-sizing: border-box; border-radius: 0; background: transparent; border: none; font-size: var(--fs-xs); color: var(--ink-secondary); white-space: nowrap; }
 .zora-lc-ranges { flex-shrink: 0; }
 @media (hover: hover) and (pointer: fine) {
 	.zora-lc-chart-head.is-hovering > .zora-lc-ranges,
 	.zora-wp-chart-head.is-hovering > .zora-wp-ranges { display: none; }
+}
+.zora-lc-wrap.is-w4 .zora-lc-chart-head { height: auto; min-height: 28px; max-height: none; flex-wrap: wrap; row-gap: 4px; }
+.zora-lc-wrap.is-w4 .zora-lc-detail { flex: 1 1 100%; }
+.zora-lc-wrap.is-w4 .zora-lc-ranges { margin-left: auto; }
+.zora-lc-wrap.is-w4 .zora-lc-chart-head.is-hovering > .zora-lc-ranges { display: inline-flex; }
+@media (max-width: 1360px) and (min-width: 761px) {
+	.bento-w-6.bento-widget-live_chart .zora-lc-chart-head { height: auto; min-height: 28px; max-height: none; flex-wrap: wrap; row-gap: 4px; }
+	.bento-w-6.bento-widget-live_chart .zora-lc-detail { flex: 1 1 100%; }
+	.bento-w-6.bento-widget-live_chart .zora-lc-ranges { margin-left: auto; }
+	.bento-w-6.bento-widget-live_chart .zora-lc-chart-head.is-hovering > .zora-lc-ranges { display: inline-flex; }
 }
 .zora-lc-cal-presets { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .zora-lc-cal-presets .micro-pill.is-active { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
@@ -4351,6 +4361,12 @@ html[data-zora-mode="dark"][data-zora-wallpaper="bing"] .zora-login-aurora, html
 	.zora-ts-inspect-btn { width: 32px; height: 32px; min-width: 32px; min-height: 32px; padding: 0; line-height: 1; }
 	.zora-lc-chart-head, .zora-lc-detail { height: 36px; min-height: 36px; max-height: 36px; }
 	.zora-wp-chart-head { height: 36px; min-height: 36px; }
+}
+@media (max-width: 680px) {
+	.zora-lc-chart-head { height: auto; max-height: none; flex-wrap: wrap; row-gap: 4px; }
+	.zora-lc-detail { flex: 1 1 100%; }
+	.zora-lc-ranges { margin-left: auto; }
+	.zora-lc-chart-head.is-hovering > .zora-lc-ranges { display: inline-flex; }
 }
 @media (hover: hover) and (pointer: fine) {
 	.zora-ts-inspect-btn:hover { background: rgba(var(--accent-rgb), 0.30); border-color: color-mix(in srgb, var(--accent) 62%, transparent); color: var(--accent-bright, var(--accent)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent), 0 2px 8px -2px rgba(var(--accent-rgb), 0.35); }
