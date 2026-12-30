@@ -177,7 +177,7 @@ fn test_external_allowlist_and_internal_blocklist() {
     }
 
     assert_eq!(M1_READ_ONLY_RPCS.len(), 18);
-    assert_eq!(M2_READ_ONLY_RPCS.len(), 50);
+    assert_eq!(M2_READ_ONLY_RPCS.len(), 54);
     for &ro in M1_READ_ONLY_RPCS.iter().chain(M2_READ_ONLY_RPCS.iter()) {
         assert!(
             is_allowed_external(ro),
@@ -190,7 +190,7 @@ fn test_external_allowlist_and_internal_blocklist() {
     }
 
     assert!(!is_allowed_external("unknown_method"));
-    assert_eq!(KNOWN_WRITE_RPCS.len(), 88);
+    assert_eq!(KNOWN_WRITE_RPCS.len(), 93);
     assert!(is_allowed_external("block"));
     assert!(is_allowed_external("ipadd"));
     for &w in KNOWN_WRITE_RPCS {
@@ -203,7 +203,7 @@ fn test_external_allowlist_and_internal_blocklist() {
             "M3 write RPC '{w}' must be classified as write"
         );
     }
-    assert_eq!(ubus_method_specs().len(), 166);
+    assert_eq!(ubus_method_specs().len(), 175);
 }
 
 #[test]
@@ -1118,7 +1118,7 @@ async fn test_enforce_memory_watermark_adaptive_limits_cooldown_and_evlog_gating
 async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
     // 1. Exact counts and uniqueness: 18 M1 + 50 M2 = 68 unique read-only RPCs.
     assert_eq!(M1_READ_ONLY_RPCS.len(), 18);
-    assert_eq!(M2_READ_ONLY_RPCS.len(), 50);
+    assert_eq!(M2_READ_ONLY_RPCS.len(), 54);
     let mut unique_ro: HashSet<&str> = HashSet::new();
     for &m in M1_READ_ONLY_RPCS.iter().chain(M2_READ_ONLY_RPCS.iter()) {
         assert!(
@@ -1129,13 +1129,13 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
         assert!(is_allowed_external(m));
         assert!(!is_write_method(m));
     }
-    assert_eq!(unique_ro.len(), 68);
+    assert_eq!(unique_ro.len(), 72);
 
-    // 2. ubus_method_specs() covers all 166 RPCs; rpc_schema_json() exposes 156 external RPCs.
+    // 2. ubus_method_specs() covers all 175 RPCs; rpc_schema_json() exposes 165 external RPCs.
     let specs = ubus_method_specs();
-    assert_eq!(specs.len(), 166);
+    assert_eq!(specs.len(), 175);
     let spec_names: HashSet<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(spec_names.len(), 166);
+    assert_eq!(spec_names.len(), 175);
     for &m in &unique_ro {
         assert!(spec_names.contains(m), "ubus_method_specs missing '{m}'");
     }
@@ -1145,11 +1145,11 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
     assert_eq!(schema["engine"], "zorad-v4");
     assert_eq!(schema["milestone"], "M3");
     assert_eq!(schema["read_only"], false);
-    assert_eq!(schema["read_only_count"], 68);
-    assert_eq!(schema["write_count"], 88);
+    assert_eq!(schema["read_only_count"], 72);
+    assert_eq!(schema["write_count"], 93);
     assert_eq!(schema["internal_count"], 10);
     let methods = schema["methods"].as_object().unwrap();
-    assert_eq!(methods.len(), 156);
+    assert_eq!(methods.len(), 165);
     for &m in &unique_ro {
         let meta = methods
             .get(m)
@@ -1172,8 +1172,8 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
         assert!(spec_names.contains(internal));
     }
 
-    // 4. All 88 KNOWN_WRITE_RPCS exposed externally with write classification (Admin RBAC).
-    assert_eq!(KNOWN_WRITE_RPCS.len(), 88);
+    // 4. All 93 KNOWN_WRITE_RPCS exposed externally with write classification (Admin RBAC).
+    assert_eq!(KNOWN_WRITE_RPCS.len(), 93);
     for &w in KNOWN_WRITE_RPCS {
         assert!(
             is_allowed_external(w),
@@ -1217,6 +1217,8 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
         let params = match m {
             "iconsearch" => json!({ "q": "" }),
             "updatecheck" => json!({ "force": false }),
+            "module_status" => json!({ "id": "zora.autodirect" }),
+            "module_read" => json!({ "id": "zora.autodirect", "action": "status" }),
             _ => json!({}),
         };
         let res = RpcDispatcher::dispatch(&disp, m, params.clone())

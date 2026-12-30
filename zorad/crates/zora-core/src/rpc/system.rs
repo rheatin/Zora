@@ -342,6 +342,31 @@ impl ZoraDispatcher {
                 "restart_required".to_string(),
                 json!(active_path != configured_path),
             );
+            obj.insert(
+                "logs_db_path".to_string(),
+                json!(self.logs_bridge.path().to_string_lossy()),
+            );
+            obj.insert(
+                "logs_db_active".to_string(),
+                json!(self.logs_bridge.is_active()),
+            );
+            obj.insert(
+                "logs_db_tier".to_string(),
+                json!(self.logs_bridge.tier_str()),
+            );
+            let offload = crate::ctnetlink_bridge::detect_router_flow_offload(
+                std::path::Path::new(crate::ctnetlink_bridge::DEFAULT_FIREWALL_UCI_PATH),
+            );
+            obj.insert(
+                "flow_offload".to_string(),
+                crate::ctnetlink_bridge::flow_offload_json(&offload),
+            );
+            let ct_src = self
+                .ctnetlink
+                .lock()
+                .map(|c| c.active_source())
+                .unwrap_or("procfs");
+            obj.insert("conntrack_source".to_string(), json!(ct_src));
         }
         caps_out
     }

@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+#[cfg(test)]
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+#[cfg(test)]
 use tokio::process::Command as TokioCommand;
 use tracing::{debug, warn};
 
@@ -42,7 +44,6 @@ const FEED_ERR_BACKOFF_SEC: u64 = 3600;
 const LOGIN_LOG_MAX_LINES: usize = 5000;
 const HIT_BUF_MAX_LINES: usize = 2048;
 pub(super) const PROBE_SYNTHETIC_IP: &str = "192.0.2.254";
-const AUTODIRECT_BIN_PATH: &str = "/usr/sbin/zora-autodirect";
 
 #[derive(Debug, Default, Deserialize)]
 struct AutoBanCfg {
@@ -567,6 +568,10 @@ impl ZoraDispatcher {
         }
         self.flush_appstats_and_devapps_with_mono(now, mono_now, force);
         self.flush_history_db_async(now, mono_now, force).await;
+        let _ = self.logs_bridge.flush_pending_async().await;
+        if force {
+            self.logs_bridge.checkpoint_truncate_async().await;
+        }
     }
 
     /// Checkpoint `dns_log` and `flow_log` to gzip-compressed `<name>.jsonl.gz` on flash at
@@ -968,10 +973,80 @@ impl ZoraDispatcher {
 
     /// Inspect `autodirect.json` and spawn `/usr/sbin/zora-autodirect run` non-blocking once
     /// per day when `enabled == true` and `run_hour` matches the current local hour.
+    /// Runs the built-in L1 Rust `AutoDirectEngine` in-process via `spawn_blocking`
+    /// (zero shell/jq/curl fork!).
     pub(crate) fn sched_maybe_run_autodirect(&self, now: u64) -> bool {
-        self.sched_maybe_run_autodirect_with_bin(now, Path::new(AUTODIRECT_BIN_PATH))
+        if self.cfg.read_only {
+            return false;
+        }
+        let ad_cfg = read_json_object_fresh(&self.state_path("autodirect.json"));
+        if ad_cfg.get("enabled").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        let run_hour = ad_cfg
+            .get("run_hour")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .filter(|&h| h <= 23)
+            .unwrap_or(2) as u32;
+        let (y, m, d, now_hour, _) = local_tm(now as i64);
+        if now_hour != run_hour {
+            return false;
+        }
+        let today = format!("{y:04}-{m:02}-{d:02}");
+        if ad_cfg.get("last_run_day").and_then(Value::as_str) == Some(today.as_str()) {
+            return false;
+        }
+        let lastday_path = self.tmp_path("zora-autodirect-lastday");
+        if read_string_bounded(&lastday_path, 64)
+            .map(|s| s.trim().to_string())
+            .as_deref()
+            == Some(today.as_str())
+        {
+            return false;
+        }
+        if self
+            .autodirect_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let _ = write_text_atomic(&lastday_path, &format!("{today}\n"), 0o644);
+        let inflight = Arc::clone(&self.autodirect_inflight);
+        let state_dir = self.cfg.state_dir.clone();
+        let tmp_dir = self.cfg.tmp_dir.clone();
+        let logs_bridge = Arc::clone(&self.logs_bridge);
+        tokio::spawn(async move {
+            let _guard = AtomicFlagReset(inflight);
+            let engine = crate::autodirect_l1::AutoDirectEngine::new(state_dir, tmp_dir.clone());
+            match tokio::task::spawn_blocking(move || engine.run_batch(false)).await {
+                Ok(Ok(_)) => {
+                    append_evlog(
+                        &tmp_dir,
+                        "info",
+                        "autodirect",
+                        "scheduled zora.autodirect (L1) run completed",
+                    );
+                    logs_bridge.enqueue_evlog(
+                        now_unix_secs(),
+                        "info",
+                        "autodirect",
+                        "",
+                        "scheduled zora.autodirect (L1) run completed",
+                        "{}",
+                    );
+                }
+                Ok(Err(e)) => warn!(error = %e, "scheduled zora.autodirect (L1) run failed"),
+                Err(e) => warn!(error = %e, "scheduled zora.autodirect (L1) task join failed"),
+            }
+        });
+        true
     }
 
+    #[cfg(test)]
     pub(crate) fn sched_maybe_run_autodirect_with_bin(&self, now: u64, bin_path: &Path) -> bool {
         if self.cfg.read_only || !bin_path.is_file() {
             return false;

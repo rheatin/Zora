@@ -3665,7 +3665,8 @@ async fn test_history_db_readonly_never_creates_and_storagestatus_reports_wal_fi
     assert!(actual > 0);
     assert_eq!(item["flash_bytes"], json!(actual));
     assert_eq!(item["bytes"], json!(actual));
-    assert_eq!(res["flash_total_bytes"].as_u64().unwrap(), actual);
+    let logs_bytes = res["logs_db_bytes"].as_u64().unwrap();
+    assert_eq!(res["flash_total_bytes"].as_u64().unwrap(), actual + logs_bytes);
 }
 
 #[tokio::test]

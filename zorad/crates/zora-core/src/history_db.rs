@@ -162,7 +162,24 @@ DELETE FROM presence_events
  );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_presence_events_uniq
   ON presence_events(ts, kind, mac, ip, name, vendor, duration_s, inferred);
+CREATE TABLE IF NOT EXISTS device_aliases (
+    alias_key TEXT PRIMARY KEY,
+    src_id TEXT NOT NULL,
+    dst_id TEXT NOT NULL,
+    merged_at_unix INTEGER NOT NULL,
+    snapshot_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_device_aliases_dst ON device_aliases(dst_id);
 "#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeviceAliasRow {
+    pub alias_key: String,
+    pub src_id: String,
+    pub dst_id: String,
+    pub merged_at_unix: u64,
+    pub snapshot_json: String,
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TrafficMinDbRow {
@@ -264,15 +281,7 @@ impl HistoryDb {
         if !path.is_file() {
             return None;
         }
-        let raw = path.to_string_lossy().replace('?', "%3F").replace('#', "%23");
-        let wal = PathBuf::from(format!("{}-wal", path.display()));
-        let wal_uncheckpointed = fs::metadata(&wal).map(|m| m.len() > 0).unwrap_or(false);
-        let uri = if wal_uncheckpointed {
-            // Active/uncheckpointed WAL: read through SQLite's WAL index instead of immutable.
-            format!("file:{raw}?mode=ro")
-        } else {
-            format!("file:{raw}?immutable=1")
-        };
+        let uri = sqlite_read_only_uri(path);
         let conn = Connection::open_with_flags(
             &uri,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
@@ -284,6 +293,82 @@ impl HistoryDb {
             path: path.to_path_buf(),
             writable: false,
         })
+    }
+
+    pub(crate) fn quick_check_ok(&self) -> Result<bool, String> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA quick_check(1)")
+            .map_err(|e| format!("history.db quick_check prepare failed: {e}"))?;
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("history.db quick_check query failed: {e}"))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok"))
+    }
+
+    pub(crate) fn load_device_aliases(&self) -> Vec<DeviceAliasRow> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT alias_key, src_id, dst_id, merged_at_unix, snapshot_json
+               FROM device_aliases
+              ORDER BY merged_at_unix ASC, alias_key ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(DeviceAliasRow {
+                alias_key: r.get(0)?,
+                src_id: r.get(1)?,
+                dst_id: r.get(2)?,
+                merged_at_unix: r.get::<_, i64>(3)?.max(0) as u64,
+                snapshot_json: r.get(4)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub(crate) fn upsert_device_alias(&mut self, row: &DeviceAliasRow) -> Result<(), String> {
+        if !self.writable {
+            return Err("history.db is read-only".to_string());
+        }
+        self.conn
+            .execute(
+                "INSERT INTO device_aliases(alias_key, src_id, dst_id, merged_at_unix, snapshot_json)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(alias_key) DO UPDATE SET
+                   src_id = excluded.src_id,
+                   dst_id = excluded.dst_id,
+                   merged_at_unix = excluded.merged_at_unix,
+                   snapshot_json = excluded.snapshot_json",
+                params![
+                    row.alias_key,
+                    row.src_id,
+                    row.dst_id,
+                    row.merged_at_unix.min(i64::MAX as u64) as i64,
+                    row.snapshot_json
+                ],
+            )
+            .map_err(|e| format!("upsert device_alias failed: {e}"))?;
+        self.chmod_files();
+        Ok(())
+    }
+
+    pub(crate) fn delete_device_alias(&mut self, alias_key: &str) -> Result<bool, String> {
+        if !self.writable {
+            return Err("history.db is read-only".to_string());
+        }
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM device_aliases WHERE alias_key = ?1",
+                params![alias_key],
+            )
+            .map_err(|e| format!("delete device_alias failed: {e}"))?;
+        self.chmod_files();
+        Ok(n > 0)
     }
 
     fn chmod_files(&self) {
@@ -2013,6 +2098,35 @@ pub(crate) fn history_db_paths_at(p: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// Percent-encode SQLite URI characters in a single pass (`%` -> `%25` BEFORE `?`/`#`).
+pub(crate) fn encode_sqlite_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Build a safe read-only SQLite URI: uses `mode=ro` whenever a `-wal` sidecar exists
+/// (even 0 bytes!) so live WAL writers are always observed without corruption, and uses
+/// `immutable=1` when no `-wal` sidecar exists so read-only shadow mode creates zero files.
+pub(crate) fn sqlite_read_only_uri(path: &Path) -> String {
+    let encoded = encode_sqlite_file_uri(path);
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    let wal_exists = fs::symlink_metadata(&wal).is_ok();
+    if wal_exists {
+        format!("file:{encoded}?mode=ro")
+    } else {
+        format!("file:{encoded}?immutable=1")
+    }
+}
+
 pub(crate) fn db_total_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     for p in [
@@ -2510,6 +2624,44 @@ mod tests {
         assert_eq!(fs::read(&backup_wal).unwrap(), b"corrupt-wal-bytes");
         assert_eq!(fs::read(&backup_shm).unwrap(), b"corrupt-shm-bytes");
         assert!(!wal.exists() || fs::read(&wal).map(|b| b != b"corrupt-wal-bytes").unwrap_or(true));
+    }
+
+    #[test]
+    fn test_read_only_uri_escapes_percent_question_hash_and_zero_byte_wal() {
+        let dir = TempRoot::new("ro-uri%20?a#b");
+        let path = dir.state().join("hist%1?x#y.db");
+        let mut rw = HistoryDb::open_writable(&path).expect("writable open with special chars");
+        let alias = DeviceAliasRow {
+            alias_key: "dev_src_1".to_string(),
+            src_id: "dev_src_1".to_string(),
+            dst_id: "dev_dst_1".to_string(),
+            merged_at_unix: 1_767_000_000,
+            snapshot_json: r#"{"note":"reversible"}"#.to_string(),
+        };
+        rw.upsert_device_alias(&alias).unwrap();
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let _ = rw.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        fs::write(&wal, b"").unwrap();
+        assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+
+        let uri = sqlite_read_only_uri(&path);
+        assert!(
+            uri.contains("%251%3Fx%23y.db"),
+            "URI must escape % before ? and #: {uri}"
+        );
+        assert!(
+            uri.ends_with("?mode=ro"),
+            "0-byte -wal must still open with mode=ro, not immutable=1: {uri}"
+        );
+
+        let ro = HistoryDb::open_read_only_existing(&path).expect("ro open succeeds");
+        assert!(ro.quick_check_ok().unwrap());
+        let aliases = ro.load_device_aliases();
+        assert_eq!(aliases, vec![alias.clone()]);
+
+        // Live write through rw must be visible to ro (mode=ro, NOT immutable=1).
+        rw.delete_device_alias(&alias.alias_key).unwrap();
+        assert!(ro.load_device_aliases().is_empty());
     }
 
 }

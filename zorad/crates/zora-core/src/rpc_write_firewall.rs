@@ -1094,6 +1094,18 @@ impl ZoraDispatcher {
         lines.push("table inet zora_block {".to_string());
         lines.push(String::new());
 
+        // Resolve per-device nftables match expressions via zora-device-id::emit_nft_match
+        // so IdentityMode::Ip (Docker 02:42:*, shared AP MAC, IP-pinned) ALWAYS emits
+        // per-family `ip saddr` / `ip6 saddr` and NEVER `ether saddr`.
+        let resolve_matches = |mac: &str| -> Vec<String> {
+            let resolver = self
+                .device_resolver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::device_id_bridge::resolve_nft_matches_for_mac(&resolver, mac)
+                .unwrap_or_else(|_| vec![format!("ether saddr {mac}")])
+        };
+
         // Chain: user_pre_input
         lines.push("chain user_pre_input {".to_string());
         lines.push("\ttype filter hook input priority -1; policy accept;".to_string());
@@ -1103,52 +1115,54 @@ impl ZoraDispatcher {
             } else {
                 "drop"
             };
-            match pol.scope {
-                "wan_only" => {
-                    if !pol.allow_dns {
+            for mexpr in resolve_matches(mac) {
+                match pol.scope {
+                    "wan_only" => {
+                        if !pol.allow_dns {
+                            lines.push(format!(
+                                "\t{mexpr} fib daddr type {{ local, broadcast, multicast }} meta l4proto {{ tcp, udp }} th dport 53 counter {verdict} comment \"zora:{mac}\""
+                            ));
+                        }
+                        // Block TPROXY-hijacked WAN traffic (external unicast dst) while preserving local router/LAN services
                         lines.push(format!(
-                            "\tether saddr {mac} fib daddr type {{ local, broadcast, multicast }} meta l4proto {{ tcp, udp }} th dport 53 counter {verdict} comment \"zora:{mac}\""
+                            "\t{mexpr} fib daddr type unicast counter {verdict} comment \"zora:{mac}\""
                         ));
                     }
-                    // Block TPROXY-hijacked WAN traffic (external unicast dst) while preserving local router/LAN services
-                    lines.push(format!(
-                        "\tether saddr {mac} fib daddr type unicast counter {verdict} comment \"zora:{mac}\""
-                    ));
-                }
-                "infra_only" => {
-                    if pol.allow_dhcp {
-                        lines.push(format!("\tether saddr {mac} udp dport {{ 67, 68 }} accept"));
+                    "infra_only" => {
+                        if pol.allow_dhcp {
+                            lines.push(format!("\t{mexpr} udp dport {{ 67, 68 }} accept"));
+                            lines.push(format!(
+                                "\t{mexpr} icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert }} accept"
+                            ));
+                        }
+                        if pol.allow_dns {
+                            lines.push(format!(
+                                "\t{mexpr} fib daddr type {{ local, broadcast, multicast }} meta l4proto {{ tcp, udp }} th dport 53 accept"
+                            ));
+                        }
+                        if pol.allow_ping {
+                            lines.push(format!(
+                                "\t{mexpr} fib daddr type local icmp type echo-request accept"
+                            ));
+                            lines.push(format!(
+                                "\t{mexpr} fib daddr type local icmpv6 type echo-request accept"
+                            ));
+                        }
+                        if !pol.allow_local_ports.is_empty() {
+                            let plist = pol.allow_local_ports.replace(',', ", ");
+                            lines.push(format!(
+                                "\t{mexpr} fib daddr type local meta l4proto {{ tcp, udp }} th dport {{ {plist} }} accept"
+                            ));
+                        }
                         lines.push(format!(
-                            "\tether saddr {mac} icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert }} accept"
+                            "\t{mexpr} counter {verdict} comment \"zora:{mac}\""
                         ));
                     }
-                    if pol.allow_dns {
+                    _ => {
                         lines.push(format!(
-                            "\tether saddr {mac} fib daddr type {{ local, broadcast, multicast }} meta l4proto {{ tcp, udp }} th dport 53 accept"
+                            "\t{mexpr} counter {verdict} comment \"zora:{mac}\""
                         ));
                     }
-                    if pol.allow_ping {
-                        lines.push(format!(
-                            "\tether saddr {mac} fib daddr type local icmp type echo-request accept"
-                        ));
-                        lines.push(format!(
-                            "\tether saddr {mac} fib daddr type local icmpv6 type echo-request accept"
-                        ));
-                    }
-                    if !pol.allow_local_ports.is_empty() {
-                        let plist = pol.allow_local_ports.replace(',', ", ");
-                        lines.push(format!(
-                            "\tether saddr {mac} fib daddr type local meta l4proto {{ tcp, udp }} th dport {{ {plist} }} accept"
-                        ));
-                    }
-                    lines.push(format!(
-                        "\tether saddr {mac} counter {verdict} comment \"zora:{mac}\""
-                    ));
-                }
-                _ => {
-                    lines.push(format!(
-                        "\tether saddr {mac} counter {verdict} comment \"zora:{mac}\""
-                    ));
                 }
             }
         }
@@ -1160,16 +1174,18 @@ impl ZoraDispatcher {
             lines.push("chain user_port_forward {".to_string());
             lines.push("\ttype filter hook forward priority -1; policy accept;".to_string());
             for (id, mac, proto, port) in &active_ports {
-                match *proto {
-                    "tcp" => lines.push(format!(
-                        "\tether saddr {mac} tcp dport {port} counter drop comment \"zora-port:{id}\""
-                    )),
-                    "udp" => lines.push(format!(
-                        "\tether saddr {mac} udp dport {port} counter drop comment \"zora-port:{id}\""
-                    )),
-                    _ => lines.push(format!(
-                        "\tether saddr {mac} meta l4proto {{ tcp, udp }} th dport {port} counter drop comment \"zora-port:{id}\""
-                    )),
+                for mexpr in resolve_matches(mac) {
+                    match *proto {
+                        "tcp" => lines.push(format!(
+                            "\t{mexpr} tcp dport {port} counter drop comment \"zora-port:{id}\""
+                        )),
+                        "udp" => lines.push(format!(
+                            "\t{mexpr} udp dport {port} counter drop comment \"zora-port:{id}\""
+                        )),
+                        _ => lines.push(format!(
+                            "\t{mexpr} meta l4proto {{ tcp, udp }} th dport {port} counter drop comment \"zora-port:{id}\""
+                        )),
+                    }
                 }
             }
             lines.push("}".to_string());
@@ -1185,14 +1201,16 @@ impl ZoraDispatcher {
             } else {
                 "drop"
             };
-            if pol.scope != "full_isolate" && pol.allow_lan_fwd {
-                lines.push(format!(
-                    "\tether saddr {mac} oifname != {oif_expr} counter {verdict} comment \"zora:{mac}\""
-                ));
-            } else {
-                lines.push(format!(
-                    "\tether saddr {mac} counter {verdict} comment \"zora:{mac}\""
-                ));
+            for mexpr in resolve_matches(mac) {
+                if pol.scope != "full_isolate" && pol.allow_lan_fwd {
+                    lines.push(format!(
+                        "\t{mexpr} oifname != {oif_expr} counter {verdict} comment \"zora:{mac}\""
+                    ));
+                } else {
+                    lines.push(format!(
+                        "\t{mexpr} counter {verdict} comment \"zora:{mac}\""
+                    ));
+                }
             }
         }
         lines.push("}".to_string());

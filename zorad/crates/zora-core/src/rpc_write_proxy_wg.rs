@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +31,7 @@ use zora_geoip::{inspect_xdb, IpFamily};
 use crate::params::{param_csv, param_json_obj, param_str};
 use crate::rpc::{is_non_proxy_ob, ZoraDispatcher};
 use crate::state::{
-    now_unix_secs, pid_alive, proc_find_pid_by_cmdline, read_arp_entries, read_dhcp_leases,
+    now_unix_secs, proc_find_pid_by_cmdline, read_arp_entries, read_dhcp_leases,
     read_string_bounded, read_uci_option, read_uci_section_exists, scan_procs, udp_port_listening,
 };
 use crate::write_util::{
@@ -46,7 +46,6 @@ const LOOPBACK_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const UAPI_TIMEOUT: Duration = Duration::from_secs(2);
 const WG_INIT_SCRIPT: &str = "/etc/init.d/wg-home";
 const WG_GO_INIT_SCRIPT: &str = "/etc/init.d/wg-go";
-const AUTODIRECT_BIN: &str = "/usr/sbin/zora-autodirect";
 
 fn rc_d_has_start_link(rc_dir: &Path, service_name: &str) -> bool {
     let Ok(entries) = fs::read_dir(rc_dir) else {
@@ -857,48 +856,21 @@ impl ZoraDispatcher {
                 if !valid_domain_token(&target) || target.parse::<IpAddr>().is_ok() {
                     return err_running("invalid domain target");
                 }
-                if !Path::new(AUTODIRECT_BIN).exists() {
-                    return err_running("未安装 /usr/sbin/zora-autodirect");
-                }
-                if is_autodirect_running() {
+                if self.autodirect_inflight.load(std::sync::atomic::Ordering::Acquire) {
                     return err_running("AutoDirect 正在运行中，请稍候");
                 }
-                let (subcmd, timeout_secs) = ("probe", 30);
-                let (code, stdout, stderr) =
-                    match run_cmd_bounded(AUTODIRECT_BIN, &[subcmd, &target], timeout_secs).await {
-                        Ok(res) => res,
-                        Err(e) => return err_running(e),
-                    };
-                let line = stdout
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .trim();
-                let parsed: Value = match serde_json::from_str::<Value>(line) {
-                    Ok(v) if v.is_object() => v,
-                    _ => {
-                        let detail = stderr.trim();
-                        let msg = if !detail.is_empty() {
-                            format!(
-                                "zora-autodirect {subcmd} failed (rc={code}): {}",
-                                detail.chars().take(200).collect::<String>()
-                            )
-                        } else {
-                            format!("zora-autodirect {subcmd} returned invalid json (rc={code})")
-                        };
-                        return err_running(msg);
-                    }
+                let engine = crate::autodirect_l1::AutoDirectEngine::new(
+                    self.cfg.state_dir.clone(),
+                    self.cfg.tmp_dir.clone(),
+                );
+                let target_owned = target.clone();
+                let parsed = match tokio::task::spawn_blocking(move || engine.do_probe(&target_owned))
+                    .await
+                {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => return err_running(e),
+                    Err(e) => return err_running(format!("autodirect probe join failed: {e}")),
                 };
-                if parsed.get("success").and_then(Value::as_bool) != Some(true) {
-                    let msg = parsed
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("zora-autodirect {subcmd} failed (rc={code})"));
-                    return err_running(msg);
-                }
                 let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
                 let grade = parsed.get("grade").and_then(Value::as_str).unwrap_or("");
                 append_evlog(
@@ -1010,61 +982,40 @@ impl ZoraDispatcher {
             }
 
             "run" | "dry_run" => {
-                if !Path::new(AUTODIRECT_BIN).exists() {
-                    return err_running("未安装 /usr/sbin/zora-autodirect");
-                }
-                if is_autodirect_running() {
+                if self
+                    .autodirect_inflight
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+                {
                     return err_running("AutoDirect 正在运行中，请稍候");
                 }
-                let (subcmd, log_path, append) = if action == "run" {
-                    ("run", self.state_path("autodirect.log"), true)
-                } else {
-                    ("dry", self.tmp_path("zora-autodirect-dry.log"), false)
-                };
-                #[cfg(unix)]
-                if fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return err_running("refused: autodirect log path is a symlink");
-                }
-                let mut opts = fs::OpenOptions::new();
-                opts.create(true)
-                    .write(true)
-                    .append(append)
-                    .truncate(!append);
-                #[cfg(unix)]
-                opts.custom_flags(libc::O_NOFOLLOW).mode(0o644);
-                let log_file = opts.open(&log_path);
-                let Ok(lf) = log_file else {
-                    return err_running("cannot open autodirect log file");
-                };
-                let Ok(lf_err) = lf.try_clone() else {
-                    return err_running("cannot clone autodirect log handle");
-                };
-                let spawn_res = Command::new(AUTODIRECT_BIN)
-                    .arg(subcmd)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::from(lf))
-                    .stderr(Stdio::from(lf_err))
-                    .spawn();
-                match spawn_res {
-                    Ok(mut child) => {
-                        tokio::spawn(async move {
-                            let _ = child.wait().await;
-                        });
-                        append_evlog(
-                            &self.cfg.tmp_dir,
-                            "info",
-                            "autodirectact",
-                            &format!("started {subcmd}"),
-                        );
-                        json!({
-                            "success": true,
-                            "running": true,
-                            "started": true,
-                            "action": action,
-                        })
-                    }
-                    Err(e) => err_running(format!("failed to start zora-autodirect: {e}")),
-                }
+                let dry_run = action != "run";
+                let subcmd = if dry_run { "dry" } else { "run" };
+                let state_dir = self.cfg.state_dir.clone();
+                let tmp_dir = self.cfg.tmp_dir.clone();
+                let inflight = std::sync::Arc::clone(&self.autodirect_inflight);
+                tokio::spawn(async move {
+                    let engine = crate::autodirect_l1::AutoDirectEngine::new(state_dir, tmp_dir);
+                    let _ = tokio::task::spawn_blocking(move || engine.run_batch(dry_run)).await;
+                    inflight.store(false, std::sync::atomic::Ordering::Release);
+                });
+                append_evlog(
+                    &self.cfg.tmp_dir,
+                    "info",
+                    "autodirectact",
+                    &format!("started {subcmd} (zora.autodirect L1)"),
+                );
+                json!({
+                    "success": true,
+                    "running": true,
+                    "started": true,
+                    "action": action,
+                })
             }
 
             _ => err_running("invalid action"),
@@ -2885,47 +2836,19 @@ impl ZoraDispatcher {
     }
 
     async fn add_autodirect_member(&self, target: &str) -> Value {
-        if !Path::new(AUTODIRECT_BIN).exists() {
-            return err_running("未安装 /usr/sbin/zora-autodirect");
-        }
-        if is_autodirect_running() {
+        if self.autodirect_inflight.load(std::sync::atomic::Ordering::Acquire) {
             return err_running("AutoDirect 正在运行中，请稍候");
         }
-        let (code, stdout, stderr) = match run_cmd_bounded(AUTODIRECT_BIN, &["add", target], 20).await
-        {
-            Ok(res) => res,
-            Err(e) => return err_running(e),
+        let engine = crate::autodirect_l1::AutoDirectEngine::new(
+            self.cfg.state_dir.clone(),
+            self.cfg.tmp_dir.clone(),
+        );
+        let target_owned = target.to_string();
+        let parsed = match tokio::task::spawn_blocking(move || engine.do_add(&target_owned)).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return err_running(e),
+            Err(e) => return err_running(format!("autodirect add join failed: {e}")),
         };
-        let line = stdout
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim();
-        let parsed: Value = match serde_json::from_str::<Value>(line) {
-            Ok(v) if v.is_object() => v,
-            _ => {
-                let detail = stderr.trim();
-                let msg = if !detail.is_empty() {
-                    format!(
-                        "zora-autodirect add failed (rc={code}): {}",
-                        detail.chars().take(200).collect::<String>()
-                    )
-                } else {
-                    format!("zora-autodirect add returned invalid json (rc={code})")
-                };
-                return err_running(msg);
-            }
-        };
-        if parsed.get("success").and_then(Value::as_bool) != Some(true) {
-            let msg = parsed
-                .get("error")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("zora-autodirect add failed (rc={code})"));
-            return err_running(msg);
-        }
         let rule = parsed
             .get("rule")
             .and_then(Value::as_str)
@@ -3268,18 +3191,6 @@ pub(crate) fn normalize_autodirect_cfg(raw: &Map<String, Value>) -> Value {
         obj.insert("provider_path".to_string(), Value::String(pp.to_string()));
     }
     Value::Object(obj)
-}
-
-fn is_autodirect_running() -> bool {
-    if let Some(raw_pid) = read_string_bounded(Path::new("/var/run/zora-autodirect.lock/pid"), 32) {
-        if let Ok(pid) = raw_pid.trim().parse::<u32>() {
-            if pid > 0 && pid_alive(pid) {
-                return true;
-            }
-        }
-    }
-    let procs = scan_procs();
-    proc_find_pid_by_cmdline(&procs, "zora-autodirect").is_some()
 }
 
 // ---------- WireGuard backend, validation, keygen & UAPI ----------
