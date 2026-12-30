@@ -1811,14 +1811,16 @@ html[data-zora-mode="dark"] #view div[style]:not([id^="zora-"]):not([class*="zor
 	#maincontent .table .th:not(:where(.oc *)), #maincontent table th:not(:where(.oc *)), #maincontent .table .td.cbi-section-table-cell:not(:where(.oc *)), #maincontent .table .tr.placeholder > .td:not(:where(.oc *)) { white-space: nowrap; }
 	.cbi-section:not(:has(.oc)) .table:has(.th):not(:where(.oc *)), .cbi-section:not(:has(.oc)) table:has(th):not(:where(.oc *)), .cbi-section:not(:has(.oc)) .table.cbi-section-table:not(:where(.oc *)), .cbi-section:not(:has(.oc)) table.cbi-section-table:not(:where(.oc *)) { min-width: 100%; width: max-content !important; }
 	#view > .table:not(:where(.oc *)), #maincontent > .table:not(:where(.oc *)) { display: block; width: 100% !important; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
-	.cbi-dropdown:not(.btn):not(.cbi-button):not(:where(.oc *)) { width: 100%; max-width: 100%; font-size: 16px !important; }
+	.cbi-dropdown:not(.btn):not(.cbi-button):not(:where(.oc *)) { width: 100%; max-width: 100%; }
 	.cbi-dynlist:not(:where(.oc *)) > .add-item { flex-wrap: wrap; }
 	.btn:not(:where(.oc *)), .cbi-button:not(:where(.oc *)) { min-height: 38px; }
 	.cbi-page-actions { width: 100%; border-radius: 18px; justify-content: flex-end; }
 	.alert-message { display: flex; flex-direction: column; gap: 6px; }
 	.alert-message .right { float: none; align-self: flex-end; }
-	/* Prevent iOS Safari auto-zoom on form focus */
+	/* Prevent iOS Safari/WKWebView auto-zoom on form focus while keeping comfortable native proportions */
 	.zora-bare-input, .cmd-input, .zora-input, .zora-select, #maincontent input:not([type]):not(:where(.oc *)), #maincontent input[type="text"]:not(:where(.oc *)), #maincontent input[type="password"]:not(:where(.oc *)), #maincontent input[type="number"]:not(:where(.oc *)), #maincontent input[type="search"]:not(:where(.oc *)), #maincontent input[type="url"]:not(:where(.oc *)), #maincontent input[type="email"]:not(:where(.oc *)), #maincontent input[type="tel"]:not(:where(.oc *)), #maincontent select:not(:where(.oc *)), #maincontent textarea:not(.zora-textarea):not(:where(.oc *)):not(:where(.du-editor *)), #modal_overlay input:not(:where(.oc *)), #modal_overlay select:not(:where(.oc *)), #modal_overlay textarea:not(:where(.oc *)):not(:where(.du-editor *)) { font-size: 16px !important; }
+	.zora-input, .zora-select, .zora-ad-excl-add .zora-input, .zora-ad-excl-add .btn-tactile { height: 40px; min-height: 40px; }
+	.zora-bare-input::placeholder, .cmd-input::placeholder, .zora-input::placeholder, .zora-menu-filter-input::placeholder, #maincontent input::placeholder, #maincontent textarea::placeholder { font-size: 14px; }
 	#syslog, #maincontent textarea#syslog, #maincontent textarea#dmesg, #maincontent textarea[readonly]:not(.zora-textarea):not(:where(.oc *)):not(:where(.du-editor *)) { font-size: var(--fs-sm) !important; }
 }
 
@@ -1848,7 +1850,7 @@ html[data-zora-mode="dark"] #view div[style]:not([id^="zora-"]):not([class*="zor
 .zora-range-custom-box { padding: 12px; border-radius: 16px; background: var(--surface-recessed); border: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 10px; transition: border-color 160ms var(--ease-out); }
 .zora-range-custom-box.is-active { border-color: rgba(var(--accent-rgb), 0.45); }
 .zora-dt-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
-.zora-dt-input { width: 100%; min-width: 0; height: 40px; padding: 0 10px; border-radius: 12px; background: var(--surface-pure); border: 1px solid var(--hairline-strong); box-shadow: var(--well-shadow); color: var(--ink-primary); font-family: var(--font-mono); font-size: 16px; outline: none; }
+.zora-dt-input { width: 100%; min-width: 0; height: 40px; padding: 0 10px; border-radius: 12px; background: var(--surface-pure); border: 1px solid var(--hairline-strong); box-shadow: var(--well-shadow); color: var(--ink-primary); font-family: var(--font-mono); font-size: var(--fs-base); outline: none; }
 .zora-dt-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .glass-modal { position: fixed; top: 50%; left: 50%; z-index: 925; width: min(560px, calc(100vw - 28px)); max-height: calc(100dvh - 40px); overflow-y: auto; border-radius: 28px; padding: 22px 24px; background: var(--overlay-fill); transform: translate(-50%, -49%) scale(0.95); opacity: 0; visibility: hidden; pointer-events: none; transition: opacity 150ms var(--ease-apple), transform 150ms var(--ease-apple), visibility 0s linear 220ms; }
 .glass-modal.is-open { transform: translate(-50%, -50%) scale(1); opacity: 1; visibility: visible; pointer-events: auto; transition: opacity 260ms var(--ease-apple), transform 280ms var(--ease-apple), visibility 0s linear 0s; }
@@ -3895,7 +3897,10 @@ html[data-zora-surface="liquid"] .zora-sp-range::-webkit-slider-thumb { backgrou
 	.btn-ghost:not(.is-sm):not(.is-xs):not(.zora-zb-btn),
 	.zora-btn-row .zora-check-pill { min-height: 38px; }
 	.seg-control:not(.zora-mini-seg) > .seg-btn { min-height: 36px; }
-	.zora-input, .zora-select, .zora-cselect-search-input, .zora-dd-search-input, #maincontent input[type="text"], #maincontent input[type="password"], #maincontent input[type="number"], #maincontent input[type="search"], #maincontent textarea { font-size: 16px; }
+	.zora-input, .zora-select, .zora-dt-input, .zora-cselect-search-input, .zora-dd-search-input, #maincontent input[type="text"], #maincontent input[type="password"], #maincontent input[type="number"], #maincontent input[type="search"], #maincontent textarea { font-size: 16px; }
+	.zora-input, .zora-select { min-height: 40px; height: 40px; }
+	.zora-cselect-search-input, .zora-dd-search-input { height: 28px !important; min-height: 28px !important; line-height: 28px !important; }
+	.zora-input::placeholder, .zora-cselect-search-input::placeholder, .zora-dd-search-input::placeholder, #maincontent input::placeholder, #maincontent textarea::placeholder { font-size: 14px; }
 }
 
 /* === Zora Theme-Only Mode Card (Decoupled Bare-Router State) === */
@@ -4071,6 +4076,7 @@ html[data-zora-mode="dark"][data-zora-wallpaper="bing"] .zora-login-aurora, html
 .zora-login-field input:autofill { -webkit-text-fill-color: var(--ink-primary) !important; caret-color: var(--ink-primary) !important; -webkit-box-shadow: 0 0 0 1000px transparent inset !important; box-shadow: 0 0 0 1000px transparent inset !important; background-color: transparent !important; background-image: none !important; transition: background-color 999999s ease-in-out 0s, color 999999s ease-in-out 0s !important; }
 @media (pointer: coarse) {
 	.zora-login-field input { font-size: 16px; }
+	.zora-login-field input::placeholder { font-size: 14px; }
 }
 .zora-login-eye { flex-shrink: 0; width: 32px; height: 32px; margin-right: -4px; border-radius: 9px; border: 0; background: transparent; color: var(--ink-muted); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out); }
 .zora-login-eye svg[hidden] { display: none; }
