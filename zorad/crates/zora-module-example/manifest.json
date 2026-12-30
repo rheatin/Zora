@@ -6,7 +6,7 @@
   "write_actions": ["ping", "echo"],
   "allowed_paths": ["data"],
   "ui_entry": "ui/index.html",
-  "sha256": "3b8d465788b6f0dc774dcb8b8d740e1040ae0a17eb9cc05a09f3afbb5d67bfa4",
+  "sha256": "71aa31da9871fbaa3f4d924d45df61f9f8ebb76dcbee007e6f7d60d7a1ceb72b",
   "signature": null,
   "limits": {
     "mem_mb": 16,

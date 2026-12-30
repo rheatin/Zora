@@ -11,7 +11,7 @@
 //! thread so one slow client cannot starve others.
 
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
@@ -26,11 +26,27 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+fn ensure_not_symlink(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{label} {} must not be a symlink",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("stat {label} {}: {e}", path.display())),
+    }
+}
+
 fn prepare_private_socket_dir(socket: &Path) -> Result<PathBuf, String> {
     let parent = socket
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    ensure_not_symlink(parent, "socket parent")?;
+    if let Some(grand) = parent.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_not_symlink(grand, "socket grandparent")?;
+    }
     let meta = match fs::symlink_metadata(parent) {
         Ok(m) => Some(m),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -41,6 +57,14 @@ fn prepare_private_socket_dir(socket: &Path) -> Result<PathBuf, String> {
             return Err(format!(
                 "socket parent must be a real directory: {}",
                 parent.display()
+            ));
+        }
+        if meta.uid() != unsafe { libc::getuid() } {
+            return Err(format!(
+                "socket parent {} is owned by uid {}, expected current uid {}",
+                parent.display(),
+                meta.uid(),
+                unsafe { libc::getuid() }
             ));
         }
         let mode = meta.permissions().mode() & 0o777;
@@ -55,9 +79,12 @@ fn prepare_private_socket_dir(socket: &Path) -> Result<PathBuf, String> {
     } else {
         // Create missing parents with 0700 and explicit permissions.
         if let Some(grand) = parent.parent() {
-            if !grand.as_os_str().is_empty() && grand != parent && !grand.exists() {
-                fs::create_dir_all(grand)
-                    .map_err(|e| format!("create socket parent {}: {e}", grand.display()))?;
+            if !grand.as_os_str().is_empty() && grand != parent {
+                ensure_not_symlink(grand, "socket grandparent")?;
+                if !grand.exists() {
+                    fs::create_dir_all(grand)
+                        .map_err(|e| format!("create socket grandparent {}: {e}", grand.display()))?;
+                }
             }
         }
         let mut builder = fs::DirBuilder::new();
@@ -68,6 +95,7 @@ fn prepare_private_socket_dir(socket: &Path) -> Result<PathBuf, String> {
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("chmod socket dir {}: {e}", parent.display()))?;
     }
+    ensure_not_symlink(parent, "socket parent")?;
     Ok(parent.to_path_buf())
 }
 
@@ -97,9 +125,10 @@ fn main() {
         return;
     }
 
-    let default_dir = PathBuf::from(format!("/tmp/zora-module-example-{}", unsafe {
-        libc::getuid()
-    }));
+    let default_dir = std::env::temp_dir().join(format!(
+        "zora-module-example-{}",
+        unsafe { libc::getuid() }
+    ));
     let socket = socket.unwrap_or_else(|| default_dir.join("module.sock"));
     // Restrictive umask before creating the private directory and binding the socket.
     unsafe {

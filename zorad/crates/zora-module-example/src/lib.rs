@@ -235,3 +235,69 @@ pub fn hello_probe(package_dir: &std::path::Path) -> Result<ModuleManifest, Modu
     manifest.validate()?;
     Ok(manifest)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use zora_module::{package_sha256, ModuleManifest};
+
+    fn collect_payload(
+        root: &Path,
+        dir: &Path,
+        out: &mut Vec<(String, Vec<u8>, u32)>,
+    ) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("read example package dir")
+            .map(|e| e.expect("read entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == "target" || name == ".git" || name == "Cargo.lock" {
+                continue;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).expect("stat entry");
+            if meta.file_type().is_symlink() {
+                panic!("example package must not contain symlinks: {}", path.display());
+            }
+            if meta.is_dir() {
+                collect_payload(root, &path, out);
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("relative path")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel == "manifest.json" {
+                    continue;
+                }
+                out.push((
+                    rel,
+                    fs::read(&path).expect("read payload file"),
+                    meta.permissions().mode() & 0o777,
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_sha256_matches_example_package_payload_digest() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut payload = Vec::new();
+        collect_payload(root, root, &mut payload);
+        let digest = package_sha256(&payload).expect("payload digest");
+        let manifest: ModuleManifest =
+            serde_json::from_str(super::MANIFEST_JSON).expect("bundled manifest");
+        manifest.validate().expect("bundled manifest valid");
+        assert_eq!(
+            manifest.sha256, digest,
+            "example manifest.json sha256 must match package_sha256 over payload files"
+        );
+    }
+}

@@ -8,6 +8,9 @@
   var seq = 0;
 
   window.addEventListener('message', function (ev) {
+    if (window.parent && window.parent !== window && ev.source !== window.parent) {
+      return;
+    }
     var msg = ev.data;
     if (!msg || typeof msg !== 'object' || msg.type !== 'zora-module-response') {
       return;

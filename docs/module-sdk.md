@@ -171,7 +171,7 @@ window.parent.postMessage({
 // 或 { type: 'zora-module-response', requestId: 1, ok: false, error: '...' }
 ```
 
-- 桥接层强制将 `action` 路由到固定 `module_read` / `module_write`（UI 默认只映射只读动作；写操作需管理员授权且由宿主确认），并校验 `moduleId` 与 `action`。
+- 桥接层强制将 `action` 路由到固定 `module_read` / `module_write`（UI 默认只映射只读动作；写操作需管理员授权且由宿主确认），并校验 `moduleId` 与 `action`；宿主页必须在 `message` 监听器中验证 `ev.source === iframe.contentWindow`（模块 iframe 侧也校验 `ev.source === window.parent`）后才处理响应。
 - 宿主 CSP 禁止内联脚本与任意网络域；参考实现 `ui/index.html` 仅加载外部 `ui/index.js`（不包含 `<script>` 内联代码），通过 `postMessage` 协议请求 `zora.example.probe` 的 `probe` 动作。
 - 模块 UI 永不接收 `host proxy secrets`、WireGuard 私钥或无限制的 `module_manage` 能力。
 

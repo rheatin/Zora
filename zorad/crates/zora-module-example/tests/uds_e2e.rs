@@ -90,6 +90,7 @@ fn serve_connection_handles_clean_eof_and_ui_uses_csp_postmessage_bridge() {
     assert!(js.contains("postMessage"));
     assert!(js.contains("zora-module-request"));
     assert!(js.contains("zora-module-response"));
+    assert!(js.contains("ev.source !== window.parent"));
     assert!(!js.contains("ZoraModuleUI.request"));
 }
 

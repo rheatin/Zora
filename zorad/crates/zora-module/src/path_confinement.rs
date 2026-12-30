@@ -98,6 +98,7 @@ impl ConfinedDir {
                 | libc::O_CREAT
                 | libc::O_TRUNC
                 | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
                 | libc::O_CLOEXEC,
             0o644,
         )?;
