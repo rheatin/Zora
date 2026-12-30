@@ -70,7 +70,7 @@ mod platform {
 
     use crate::proto::{
         nlmsg_align, parse_netlink_messages, CtMessageKind, NFCT_MSG_GET, NLM_F_DUMP,
-        NLM_F_DUMP_INTR, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR,
+        NLM_F_DUMP_INTR, NLM_F_REQUEST,
     };
 
     #[derive(Debug)]
@@ -124,12 +124,10 @@ mod platform {
                     size_of::<libc::c_int>() as libc::socklen_t,
                 );
             }
-            let addr = libc::sockaddr_nl {
-                nl_family: libc::AF_NETLINK as libc::sa_family_t,
-                nl_pad: 0,
-                nl_pid: 0,
-                nl_groups: groups,
-            };
+            let mut addr: libc::sockaddr_nl = unsafe { zeroed() };
+            addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            addr.nl_pid = 0;
+            addr.nl_groups = groups;
             let rc = unsafe {
                 libc::bind(
                     fd,
@@ -197,12 +195,10 @@ mod platform {
             req.extend_from_slice(&[0u8, 0, 0, 0]);
             debug_assert_eq!(req.len(), 20);
             debug_assert_eq!(nlmsg_align(req.len()), 20);
-            let kernel = libc::sockaddr_nl {
-                nl_family: libc::AF_NETLINK as libc::sa_family_t,
-                nl_pad: 0,
-                nl_pid: 0,
-                nl_groups: 0,
-            };
+            let mut kernel: libc::sockaddr_nl = unsafe { zeroed() };
+            kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            kernel.nl_pid = 0;
+            kernel.nl_groups = 0;
             let (sent, context): (isize, &'static str) = unsafe {
                 (
                     libc::sendto(

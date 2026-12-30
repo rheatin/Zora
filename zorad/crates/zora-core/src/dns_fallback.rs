@@ -297,13 +297,15 @@ pub fn spawn_af_packet_dns_fallback_checked(
         }
 
         // Suppress outgoing copies on ETH_P_ALL; older kernels return ENOPROTOOPT.
+        // Linux uapi/linux/if_packet.h: PACKET_IGNORE_OUTGOING = 23 (portable across libc versions).
+        const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
         let ignore_outgoing: libc::c_int = 1;
         // SAFETY: `ignore_outgoing` is a valid c_int for PACKET_IGNORE_OUTGOING.
         let ign_rc = unsafe {
             libc::setsockopt(
                 sock.0,
                 libc::SOL_PACKET,
-                libc::PACKET_IGNORE_OUTGOING,
+                PACKET_IGNORE_OUTGOING,
                 std::ptr::from_ref(&ignore_outgoing).cast::<libc::c_void>(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             )
@@ -369,11 +371,9 @@ pub fn spawn_af_packet_dns_fallback_checked(
         let mut buf = [0u8; 1600];
         let mut iteration: u32 = 0;
         while !*shutdown.borrow() {
-            if let Some(check) = should_capture.as_ref() {
-                if iteration % 10 == 0 && !check() {
-                    debug!("dns_learn feature disabled; stopping AF_PACKET passive DNS fallback");
-                    break;
-                }
+            if iteration % 10 == 0 && should_capture.as_ref().is_some_and(|check| !check()) {
+                debug!("dns_learn feature disabled; stopping AF_PACKET passive DNS fallback");
+                break;
             }
             iteration = iteration.wrapping_add(1);
             // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.
