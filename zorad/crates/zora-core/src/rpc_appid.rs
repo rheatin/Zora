@@ -1151,6 +1151,10 @@ impl ZoraDispatcher {
             match range_raw.as_str() {
                 "yesterday" => "yesterday",
                 "week" | "7d" => "week",
+                "this_week" => "this_week",
+                "this_month" | "month" => "this_month",
+                "30d" => "30d",
+                "all" | "total" => "all",
                 _ => "today",
             }
         };
@@ -1162,7 +1166,7 @@ impl ZoraDispatcher {
         let hourly_cutoff = shift_day(&today, hourly_days.saturating_sub(1) as i64)
             .unwrap_or_else(|| today.clone());
 
-        // Resolve date bounds for today / yesterday / week / custom.
+        // Resolve date bounds for today / yesterday / week / this_week / this_month / 30d / all / custom.
         let effective_range = match range {
             "yesterday" => LedgerRange {
                 start_day: yday.clone(),
@@ -1173,6 +1177,41 @@ impl ZoraDispatcher {
             },
             "week" => LedgerRange {
                 start_day: shift_day(&today, 6).unwrap_or_else(|| today.clone()),
+                end_day: today.clone(),
+                start_hour: 0,
+                end_hour: 23,
+                requested_hour: false,
+            },
+            "this_week" => {
+                let (_, _, _, _, wday) = crate::state::local_tm(now);
+                let iso = if wday == 0 { 7 } else { wday as i64 };
+                LedgerRange {
+                    start_day: shift_day(&today, iso - 1).unwrap_or_else(|| today.clone()),
+                    end_day: today.clone(),
+                    start_hour: 0,
+                    end_hour: 23,
+                    requested_hour: false,
+                }
+            }
+            "this_month" => {
+                let (_, _, mday, _, _) = crate::state::local_tm(now);
+                LedgerRange {
+                    start_day: shift_day(&today, mday as i64 - 1).unwrap_or_else(|| today.clone()),
+                    end_day: today.clone(),
+                    start_hour: 0,
+                    end_hour: 23,
+                    requested_hour: false,
+                }
+            }
+            "30d" => LedgerRange {
+                start_day: shift_day(&today, 29).unwrap_or_else(|| today.clone()),
+                end_day: today.clone(),
+                start_hour: 0,
+                end_hour: 23,
+                requested_hour: false,
+            },
+            "all" => LedgerRange {
+                start_day: "0000-01-01".to_string(),
                 end_day: today.clone(),
                 start_hour: 0,
                 end_hour: 23,
@@ -1196,7 +1235,11 @@ impl ZoraDispatcher {
 
         let ledger = self.load_ledger_merged_range(
             &today,
-            Some(&effective_range.start_day),
+            if range == "all" {
+                None
+            } else {
+                Some(&effective_range.start_day)
+            },
             Some(&effective_range.end_day),
         );
 

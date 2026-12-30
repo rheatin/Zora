@@ -117,6 +117,7 @@ function mountRangeCalendar(container, opts) {
 		{ k: 'yesterday', zh: '昨天', en: 'Yesterday' },
 		{ k: 'this_week', zh: '本周', en: 'This Week' },
 		{ k: 'this_month', zh: '本月', en: 'This Month' },
+		{ k: 'all', zh: '全部', en: 'All' },
 		{ k: 'custom', zh: '自定义', en: 'Custom' }
 	];
 

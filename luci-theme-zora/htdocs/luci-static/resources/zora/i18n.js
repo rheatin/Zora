@@ -88,6 +88,7 @@ var PAIRS = {
 	'range.yesterday': ['昨天', 'Yesterday'],
 	'range.week': ['本周', 'This Week'],
 	'range.month': ['本月', 'This Month'],
+	'range.all': ['全部', 'All Time'],
 	'range.custom': ['自定义', 'Custom'],
 	'range.7d': ['7天', '7 Days'],
 	'range.start': ['开始时间', 'Start'],

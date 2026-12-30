@@ -1354,9 +1354,33 @@ impl ZoraDispatcher {
         group_now: &HashMap<String, String>,
     ) -> Value {
         let range_norm = range_raw.trim().to_ascii_lowercase();
-        let rng = match range_norm.as_str() {
-            "today" | "yesterday" | "7d" | "month" | "total" => range_norm.as_str(),
-            _ => "total",
+        let custom_span: Option<(String, String)> = if is_yyyy_mm_dd(&range_norm) {
+            Some((range_norm.clone(), range_norm.clone()))
+        } else if let Some((a, b)) = range_norm.split_once("..") {
+            let (a, b) = (a.trim(), b.trim());
+            if is_yyyy_mm_dd(a) && is_yyyy_mm_dd(b) {
+                if a <= b {
+                    Some((a.to_string(), b.to_string()))
+                } else {
+                    Some((b.to_string(), a.to_string()))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let rng = if custom_span.is_some() {
+            range_norm.as_str()
+        } else {
+            match range_norm.as_str() {
+                "today" | "yesterday" | "7d" | "30d" | "this_week" | "month" | "total" => {
+                    range_norm.as_str()
+                }
+                "this_month" => "month",
+                "all" => "total",
+                _ => "total",
+            }
         };
         let proxy_active = caps
             .get("proxy_active")
@@ -1486,6 +1510,10 @@ impl ZoraDispatcher {
             let today = format_local_day(now);
             let yesterday = format_local_day(now - 86400);
             let month_pfx = today.get(0..8).unwrap_or("");
+            let (_, _, _, _, wday) = crate::state::local_tm(now);
+            let iso_wday = if wday == 0 { 7 } else { wday as i64 };
+            let this_week_start = format_local_day(now - (iso_wday - 1) * 86400);
+            let d30_start = format_local_day(now - 29 * 86400);
             let mut days_7d: HashSet<String> = HashSet::new();
             if rng == "7d" {
                 for i in 0..7 {
@@ -1494,12 +1522,20 @@ impl ZoraDispatcher {
             }
             for (d, maybe_pd) in st.pdays {
                 let Some(pd) = maybe_pd.0 else { continue };
-                let matched = match rng {
-                    "today" => d == today,
-                    "yesterday" => d == yesterday,
-                    "7d" => days_7d.contains(&d),
-                    "month" => d.starts_with(month_pfx),
-                    _ => false,
+                let matched = if let Some((ref cs, ref ce)) = custom_span {
+                    d.as_str() >= cs.as_str() && d.as_str() <= ce.as_str()
+                } else {
+                    match rng {
+                        "today" => d == today,
+                        "yesterday" => d == yesterday,
+                        "7d" => days_7d.contains(&d),
+                        "30d" => d.as_str() >= d30_start.as_str() && d.as_str() <= today.as_str(),
+                        "this_week" => {
+                            d.as_str() >= this_week_start.as_str() && d.as_str() <= today.as_str()
+                        }
+                        "month" => d.starts_with(month_pfx),
+                        _ => false,
+                    }
                 };
                 if !matched {
                     continue;

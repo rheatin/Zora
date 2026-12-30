@@ -816,7 +816,7 @@ var viewSpec = {
 					E('div', { 'class': 'orb-heading-wrap' }, [
 						E('div', { 'class': 'orb-title-row' }, [
 							E('h2', { 'class': 'orb-title', 'id': 'zora-orb-title' }, meta.title),
-							E('span', { 'class': 'mono zora-muted-note zora-orb-ver', 'id': 'zora-orb-ver' }, 'v4.4.0'),
+							E('span', { 'class': 'mono zora-muted-note zora-orb-ver', 'id': 'zora-orb-ver' }, 'v4.5.0'),
 							E('span', { 'style': 'opacity:0.35;font-size:11px;' }, '·'),
 							orbUpdPill,
 							E('span', { 'class': 'zora-card-status', 'id': 'zora-orb-status-pill', 'style': 'color:var(--ok);' }, [E('span', { 'class': 'zora-status-dot' }), E('span', {}, T('common.healthy'))]),
@@ -906,6 +906,7 @@ var viewSpec = {
 					E('div', { 'class': 'card-head-left' }, [E('h2', { 'class': 'card-title' }, meta.title), E('span', { 'class': 'zora-tr-head-summary tabular zora-muted-note', 'id': 'zora-tr-head-summary' }, '')]),
 					E('div', { 'class': 'card-head-right' }, [
 						E('button', { 'type': 'button', 'class': 'micro-pill zora-range-trigger', 'id': 'zora-tr-range-btn', 'data-range-trigger': '1', 'click': function(ev) { self.toggleRangePopover(ev.currentTarget); } }, rangeTriggerInner(self.getRangePillText())),
+						E('button', { 'type': 'button', 'class': 'micro-pill', 'id': 'zora-tr-rank-btn', 'title': Ltxt('查看当前范围设备 / 应用 / 代理 / 直连排行', 'View Client / App / Proxy / Direct rankings for this range'), 'click': function() { self.openTrendDrawerRange(self.trafficRange || 'today'); } }, Ltxt('排行', 'Rank')),
 						E('button', { 'type': 'button', 'class': 'micro-pill' + (self.trendMode === 'direct' ? ' is-active' : ''), 'id': 'zora-tr-mode-btn', 'aria-pressed': self.trendMode === 'direct' ? 'true' : 'false', 'title': Ltxt('切换视图：分流 / 直连', 'Toggle view: Split / Direct'), 'click': function() { self.trendMode = (self.trendMode === '4way') ? 'direct' : '4way'; zrpc.syncRemotePrefs({ trend_mode: self.trendMode }); self.updateTrendHeader(); self.updateTrendCard(); } }, [E('span', { 'class': 'pill-mini-dot', 'aria-hidden': 'true' }), E('span', { 'id': 'zora-tr-mode-lbl' }, self.trendMode === 'direct' ? Ltxt('直连', 'Direct') : Ltxt('分流', 'Split'))])
 					])
 				]),
@@ -1083,6 +1084,7 @@ var viewSpec = {
 		if (r === 'yesterday') return T('range.yesterday');
 		if (r === 'this_week') return T('range.week');
 		if (r === 'this_month') return T('range.month');
+		if (r === 'all') return T('range.all');
 		if (r === 'custom') return this.fmtCustomBound(this.customStart) + ' ~ ' + this.fmtCustomBound(this.customEnd);
 		return T('range.today');
 	},
@@ -1092,6 +1094,7 @@ var viewSpec = {
 		if (r === 'yesterday') return Ltxt('昨日总计', 'Yesterday Total');
 		if (r === 'this_week') return Ltxt('本周总计', 'Week Total');
 		if (r === 'this_month') return Ltxt('本月总计', 'Month Total');
+		if (r === 'all') return Ltxt('全部总计', 'All-Time Total');
 		if (r === 'custom') return Ltxt('自定义总计', 'Range Total');
 		return Ltxt('今日总计', 'Today Total');
 	},
@@ -1548,7 +1551,7 @@ var viewSpec = {
 		if (orb) { setAttrIf(orb, 'data-gw-state', gwState); setAttrIf(orb, 'data-orb-state', gwState); }
 		var orbMeta = zrpc.getWidgetMeta('orb');
 		setTextIf(this.byId('zora-orb-title'), (orbMeta && orbMeta.title) || Ltxt('网关', 'Gateway'));
-		setTextIf(this.byId('zora-orb-ver'), 'v' + ((this.updateInfo && this.updateInfo.current) || d.version || h.version || '4.4.0'));
+		setTextIf(this.byId('zora-orb-ver'), 'v' + ((this.updateInfo && this.updateInfo.current) || d.version || h.version || '4.5.0'));
 		if (updPill) {
 			if (this.updateInfo && this.updateInfo.has_update && this.updateInfo.latest) {
 				if (updPill.hidden) updPill.hidden = false;
@@ -1958,6 +1961,10 @@ var viewSpec = {
 		var r = this.appsRange || 'today', en = zi18n.isEn();
 		if (r === 'yesterday') return T('range.yesterday');
 		if (r === 'week' || r === '7d') return T('range.7d');
+		if (r === 'this_week') return T('range.week');
+		if (r === 'this_month') return T('range.month');
+		if (r === '30d') return Ltxt('30天', '30 Days');
+		if (r === 'all') return T('range.all');
 		if (r === 'custom' && this.appsCustomStart && this.appsCustomEnd) {
 			var fmtMd = function(ymd) {
 				var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(ymd || ''));
@@ -2046,7 +2053,10 @@ var viewSpec = {
 			presets: [
 				{ k: 'today', zh: '今天', en: 'Today' },
 				{ k: 'yesterday', zh: '昨天', en: 'Yesterday' },
+				{ k: 'this_week', zh: '本周', en: 'This Week' },
 				{ k: 'week', zh: '7 天', en: '7 Days' },
+				{ k: 'this_month', zh: '本月', en: 'This Month' },
+				{ k: 'all', zh: '全部', en: 'All' },
 				{ k: 'custom', zh: '自定义', en: 'Custom' }
 			],
 			activePreset: curRange,
