@@ -5124,6 +5124,26 @@ html[data-zora-mode="dark"] .zora-ap-sta-row, html[data-darkmode="true"] .zora-a
 .zora-ap-bar.is-on { background: currentColor; }
 .zora-ap-rate { font-size: 10px; color: var(--ink-muted); white-space: nowrap; }
 .zora-ap-empty { padding: 10px; text-align: center; font-size: 11.5px; color: var(--ink-muted); }
+.zora-apf-wrap { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 14px; background: var(--surface-recessed); border: 1px solid var(--hairline); height: 100%; min-height: 250px; box-sizing: border-box; justify-content: space-between; }
+.zora-apf-svg { width: 100%; height: auto; flex: 1; min-height: 200px; display: block; overflow: visible; }
+.zora-apf-node rect { fill: var(--surface-pure); stroke: var(--hairline); stroke-width: 1.1; }
+html[data-zora-mode="dark"] .zora-apf-node rect, html[data-darkmode="true"] .zora-apf-node rect { fill: rgba(255, 255, 255, 0.045); stroke: rgba(255, 255, 255, 0.11); }
+.zora-apf-node.is-router rect { stroke: var(--accent); stroke-opacity: 0.55; }
+.zora-apf-node.is-ap rect { stroke: var(--ok); stroke-opacity: 0.45; }
+.zora-apf-node.is-linked:hover rect { stroke: var(--accent); stroke-opacity: 0.9; }
+.zora-apf-title { fill: var(--ink-primary); font-size: 12px; font-weight: 650; }
+.zora-apf-sta-name { fill: var(--ink-primary); font-size: 11px; font-weight: 600; }
+.zora-apf-sub { fill: var(--ink-muted); font-size: 9.8px; }
+.zora-apf-edge { fill: none; stroke-linecap: round; }
+.zora-apf-edge.is-uplink { stroke: var(--ink-muted); stroke-opacity: 0.65; stroke-width: 2; stroke-dasharray: 4 3; }
+.zora-apf-edge.is-uplink.is-off { stroke-opacity: 0.25; }
+.zora-apf-edge.is-wifi { stroke-opacity: 0.85; }
+.zora-apf-edge.is-mlo { stroke-opacity: 1; filter: drop-shadow(0 0 3px rgba(167, 139, 250, 0.5)); }
+.zora-apf-edge-lbl { font-size: 9.5px; font-weight: 600; fill: var(--ink-muted); paint-order: stroke; stroke: var(--surface-recessed); stroke-width: 4px; stroke-linejoin: round; }
+.zora-apf-legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 10.5px; color: var(--ink-muted); padding: 2px 4px 0; }
+.zora-apf-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.zora-apf-legend i { width: 8px; height: 8px; border-radius: 99px; display: inline-block; }
+.zora-apf-legend-dash { margin-left: auto; opacity: 0.85; }
 @media (max-width: 560px) {
 	.zora-ap-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
