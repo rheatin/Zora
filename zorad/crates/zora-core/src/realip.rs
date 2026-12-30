@@ -26,7 +26,7 @@ const REMOTE_ADDR_CALL: &str = "http.getenv(\"REMOTE_ADDR\") || \"?\"";
 const CLIENT_LOG_CALL: &str = "client_log_addr()";
 const SELF_CHECK_NEEDLE: &str = "readfile('/proc/net/nf_conntrack')";
 
-const HELPERS: &str = r#"// zora-realip: real client address behind a trusted reverse proxy.
+const HELPERS: &str = r"// zora-realip: real client address behind a trusted reverse proxy.
 function addr_has_connection(ip, proxy, port) {
 	try {
 		let ct = readfile('/proc/net/nf_conntrack') || '';
@@ -90,7 +90,7 @@ function client_log_addr() {
 	return addr;
 }
 
-function session_setup(user, pass, path) {"#;
+function session_setup(user, pass, path) {";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
