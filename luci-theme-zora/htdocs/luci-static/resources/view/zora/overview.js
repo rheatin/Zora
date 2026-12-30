@@ -402,13 +402,21 @@ var viewSpec = {
 
 	scheduleExternalModules: function(force) {
 		var self = this;
-		var baseInt = Math.max(15000, this.getSlowPollMs());
+		var timingForScope = function(scope) {
+			var isRemote = String(scope || '').toLowerCase() === 'remote';
+			return {
+				intervalMs: Math.max(isRemote ? 30000 : 15000, self.getSlowPollMs()),
+				timeoutMs: isRemote ? 8000 : 4000
+			};
+		};
+		var scopes = this._moduleScopes || {};
 		var deferMs = this._corePainted ? 30 : 260;
 		if (this.zwidgets && typeof this.zwidgets.refreshAps === 'function') {
+			var apTiming = timingForScope(scopes['zora.ap.ssh'] || 'remote');
 			this.scheduleModulePoll('zora.ap.ssh', {
 				widgetId: 'aps',
-				intervalMs: baseInt,
-				timeoutMs: 8000,
+				intervalMs: apTiming.intervalMs,
+				timeoutMs: apTiming.timeoutMs,
 				deferMs: deferMs,
 				force: !!force,
 				run: function() { return self.zwidgets.refreshAps(null); }

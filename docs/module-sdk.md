@@ -21,15 +21,21 @@ L1 实现 `zora_module::ZoraModule` trait（`id`、`manifest`、`start`、`tick`
 
 模块作者**不能注册新的宿主 RPC**。宿主已提供以下 **LIVE** 固定入口（统一接入 `zorad`、`zora-api` `:9530` 与 `Settings -> Modules` 前端）：
 
-> **状态说明（LIVE）**：内置 L1 模块 `zora.autodirect`、受监管 L2 UDS broker、ubus 固定入口、`:9530` HTTP broker 与 `/api/v1/modules/{id}/ui/{path}` CSP 静态 UI 服务以及 `Settings -> Modules` `postMessage` 宿主桥接均已全量上线并在 `docs/openapi-v4.yaml` 中由 CI 持续校验。
+> **状态说明（LIVE）**：内置 L1 模块 `zora.autodirect`、受监管 L2 UDS broker、ubus 固定入口、`:9530` HTTP broker 与 `/api/v1/modules/{id}/ui/{path}` CSP 静态 UI 服务，以及 `Settings -> Modules` 双区模块管理器（已安装 + 手动 HTTPS 目录）与原生配置面板均已上线并在 `docs/openapi-v4.yaml` 中由 CI 持续校验。
 
 ### ubus（`zora.core` / `zora.v4`，LIVE）
 
-- `module_list()` — 列出已注册的 L1 / L2 模块与 manifest 摘要
-- `module_status(id)` — 查询模块状态、supervisor/熔断器状态
+- `module_list()` — 列出已注册的 L1 / L2 模块与 manifest 摘要（含 `name`、`description`、`scope`、`source`、`min_zorad_version`、`has_prev`、`state`、`verified`）
+- `module_status(id)` — 查询模块状态、supervisor/熔断器状态（同含 `scope`、`source`、`has_prev`）
 - `module_read(id, action, params)` — **只读**动作代理，ACL 强制只允许 `read_actions`
 - `module_write(id, action, params)` — 管理员写动作代理，允许声明的 `read_actions` / `write_actions`（`BrokerAccess::ModuleWrite`）
-- `module_manage(op, id, path)` — 安装、卸载、启用/禁用、重载、签名策略、回滚（管理员）
+- `module_manage(op, id, path)` — 管理员生命周期操作。ubus 保持固定 3 参数 `(op, id, path)`，结构化选项以 JSON 字符串传入 `path`：
+  - `catalog`：`path = '{"refresh":true}'`（手动拉取并校验 `index.json`，5 分钟内存缓存；打开设置页时永不自动联网）
+  - `set_catalog_url`：`path = '{"url":"https://..."}'`（也可传纯 URL 字符串，留空恢复官方默认源）
+  - `install` / `upgrade`：`id = <mod_id>`，`path = '{"allow_unsigned":false}'`（或本地目录安装传 `path = "/dir"`）
+  - `rollback`：`id = <mod_id>`（保留 `data/`，原子切回 `.prev/<id>`）
+  - `uninstall`：`id = <mod_id>`，`path = '{"purge_data":false}'`（默认保留 `data/`；内置 L1 拒绝卸载）
+  - `enable` / `disable` / `reload`：启停 procd 实例、清理熔断器或重载 `modules.d/*.json`
 
 ### HTTP Bridge（`zora-api` `:9530`，LIVE）
 
@@ -60,6 +66,10 @@ L1 实现 `zora_module::ZoraModule` trait（`id`、`manifest`、`start`、`tick`
   "id": "zora.example.probe",
   "version": "0.1.0",
   "kind": "l2",
+  "scope": "local",
+  "min_zorad_version": "4.4.0",
+  "display_name": "Example Probe",
+  "description": "Synthetic probe module",
   "read_actions": ["status", "probe"],
   "write_actions": ["ping", "echo"],
   "allowed_paths": ["data"],
@@ -73,6 +83,55 @@ L1 实现 `zora_module::ZoraModule` trait（`id`、`manifest`、`start`、`tick`
   }
 }
 ```
+
+- **`scope`**：`local`（默认，仅访问本机资源）或 `remote`（跨网络访问 SSH / HTTP / 云 API，前端 Lane C 默认采用更宽松的 `30s / 8s` 轮询与超时；`local` 默认 `15s / 4s`）。
+- **`min_zorad_version`**：可选最低 `zorad` semver 版本要求；目录与安装时自动校验兼容性。
+- **`display_name` / `description`**：可选展示名称与简介，透出给 `module_list` / `module_status` 与设置页模块卡片。
+
+### 远程目录 `index.json` Schema（`CATALOG_SCHEMA_VERSION = 1`）
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": 1735516800,
+  "modules": [
+    {
+      "id": "zora.ap.ssh",
+      "name": "AP SSH",
+      "description": "Read-only wireless AP telemetry collector",
+      "version": "0.2.0",
+      "kind": "l2",
+      "scope": "remote",
+      "min_zorad_version": "4.4.0",
+      "homepage": "https://github.com/rheatin/zora-modules",
+      "changelog": "Preserve existing SSH key when omitted",
+      "artifacts": {
+        "x86_64": {
+          "url": "https://github.com/rheatin/zora-modules/releases/download/...",
+          "archive_sha256": "64-lowercase-hex",
+          "package_sha256": "64-lowercase-hex",
+          "size_bytes": 524288,
+          "signature": "optional-hex-ed25519-signature"
+        },
+        "aarch64": { "...": "..." }
+      }
+    }
+  ],
+  "signature": "optional-hex-ed25519-signature"
+}
+```
+
+限制：`index.json` ≤ `1 MiB`、模块数 ≤ `256`、归档 ≤ `32 MiB`、解压总大小 ≤ `64 MiB`、仅允许 `https://` URL 与 `x86_64` / `aarch64` 架构。`CatalogIndex::signing_bytes()` 按模块 ID 排序并对所有字段做 `u64` 大端长度前缀。
+
+### Ed25519 信任链（Fail-Closed）
+
+`zorad` 按顺序加载以下受信任 Ed25519 公钥（任一验签通过即标记 `verified: true`）：
+
+1. `<state_dir>/module-pubkey.hex`（管理员覆盖/单钥）
+2. `<state_dir>/module-trusted-keys/*.hex`（自托管/社区附加公钥）
+3. 内置官方 `rheatin/zora-modules` CI 签名公钥：`129768ad90d3dd27d9a506db8582173d838ccc80ad597949a817f017cc11698b`
+
+默认目录地址：`https://github.com/rheatin/zora-modules/releases/latest/download/index.json`（可通过 `set_catalog_url` 覆写至 `<state_dir>/module_catalog.json`）。
 
 `validate_manifest` 严格拒绝：
 
@@ -136,6 +195,22 @@ L1 实现 `zora_module::ZoraModule` trait（`id`、`manifest`、`start`、`tick`
 5. 对新激活目录执行 `hello_check`；失败时自动把 `.prev/<id>` 恢复回 `<id>`（首次安装失败则移除新目录），任何清理/回滚/fsync 错误都不会被吞掉。
 6. 成功保留 `.prev/<id>`；`rollback(id)` 把当前包移入 `.staging/<id>.failed` 并恢复 `.prev/<id>`。
 
+### OpenWrt 标准化 procd 服务布局
+
+通过 `module_manage(install|upgrade|rollback|enable|disable)` 管理的 L2 模块由宿主自动生成 `/etc/init.d/zora-mod-<id-with-dashes>`（`START=96`、`USE_PROCD=1`）：
+
+```sh
+procd_set_param command "<state_dir>/modules/<id>/bin/<binary>" \
+  --socket "/tmp/run/zora-modules/<id>.sock" \
+  --data-dir "<state_dir>/modules/<id>/data"
+procd_set_param nice 5
+procd_set_param respawn 3600 5 5
+procd_set_param stdout 1
+procd_set_param stderr 1
+```
+
+卸载默认保留 `<state_dir>/modules/<id>/data`，仅当传入 `{"purge_data":true}` 时清除。
+
 ---
 
 ## 7. Supervisor 重启退避与熔断
@@ -153,29 +228,11 @@ L1 实现 `zora_module::ZoraModule` trait（`id`、`manifest`、`start`、`tick`
 
 ---
 
-## 8. CSP UI Bridge — `ZoraModuleUI`（`Settings -> Modules` `postMessage` 桥接，LIVE）
+## 8. 静态 UI 与原生配置面板
 
-模块 UI 由宿主通过 `GET /api/v1/modules/{id}/ui/{path}` 托管，并在 `Settings -> Modules`（`zora/settings/modules.js`）的隔离 CSP `iframe` 中渲染（`sandbox="allow-scripts"`、无 `allow-same-origin`、`referrerpolicy="no-referrer"`，叠加服务端严格 `Content-Security-Policy` + `Allow-CSP-From: *` + `X-Content-Type-Options: nosniff` + `Referrer-Policy: no-referrer`；`manifest.ui_entry` 只能是包内安全相对路径，禁止 `.svg`）。页面**不得**直接 `fetch` 宿主内部接口或读取 token，所有交互通过已上线的 `postMessage` 桥接层完成：
+`Settings -> Modules`（`zora/settings/modules.js`）采用**双区管理器**（已安装模块 + 手动加载的远程模块目录），不渲染 `打开界面` / `<iframe>` 查看器，仅提供原生配置面板（`zora.autodirect`、`zora.ap.ssh`）。
 
-```js
-// 模块 iframe（ui/index.js，外部同源脚本；无 inline script）
-window.parent.postMessage({
-  type: 'zora-module-request',
-  requestId: 1,
-  moduleId: 'zora.example.probe',
-  action: 'probe',
-  params: {}
-}, '*');
-
-// 宿主页 Settings -> Modules 校验来源、moduleId 与 action 后转发固定 broker 并回送：
-// { type: 'zora-module-response', requestId: 1, ok: true, data: {...} }
-// 或 { type: 'zora-module-response', requestId: 1, ok: false, error: '...' }
-```
-
-- 宿主页在 `message` 监听器中强制校验 `ev.source === iframe.contentWindow && ev.origin === "null"`、`moduleId` 一致、`isSafeModuleAction(action)` 与纯对象 `params`（UTF-8 上限 `1 MiB`）；模块 iframe 侧同样校验 `ev.source === window.parent`。
-- 桥接层按 manifest 声明将 `read_actions` 路由至 `module_read`；命中 `write_actions` 时先弹出管理员显式确认框（`zConfirm`），同意后才路由至 `module_write`。未签名模块在启用前同样触发安全风险确认。
-- 宿主 CSP 禁止任意网络域外联（`connect-src 'none'; frame-src 'none'; form-action 'none'`）；参考实现 `ui/index.html` 仅加载外部 `ui/index.js`（不包含 `<script>` 内联代码），通过 `postMessage` 协议请求 `zora.example.probe` 的 `probe` 动作。
-- 模块 UI 永不接收 `host proxy secrets`、WireGuard 私钥或无限制的 `module_manage` 能力。
+外部面板若需使用后端静态托管端点，仍可通过 `GET /api/v1/modules/{id}/ui/{path}` 获取已验签/启用模块的静态文件（严格 `Content-Security-Policy`、`Allow-CSP-From: *`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`，单文件上限 4 MiB，禁止 `.svg` 入口，禁止 `connect-src` 外联）。模块 UI 永不接收 `host proxy secrets`、WireGuard 私钥或无限制的 `module_manage` 能力。
 
 ---
 

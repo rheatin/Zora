@@ -27,6 +27,25 @@ impl ModuleKind {
     }
 }
 
+/// Data boundary of a module: `local` reads/acts on this router; `remote` talks
+/// across the network (e.g. SSH, HTTP, cloud API) and may be slow or unreachable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModuleScope {
+    #[default]
+    Local,
+    Remote,
+}
+
+impl ModuleScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModuleLimits {
@@ -51,6 +70,14 @@ pub struct ModuleManifest {
     pub id: String,
     pub version: String,
     pub kind: ModuleKind,
+    #[serde(default)]
+    pub scope: ModuleScope,
+    #[serde(default)]
+    pub min_zorad_version: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default)]
     pub read_actions: Vec<String>,
     #[serde(default)]
@@ -92,6 +119,22 @@ impl ModuleManifest {
         push_bytes(&mut out, "id", self.id.as_bytes());
         push_bytes(&mut out, "version", self.version.as_bytes());
         push_bytes(&mut out, "kind", self.kind.as_str().as_bytes());
+        push_bytes(&mut out, "scope", self.scope.as_str().as_bytes());
+        push_bytes(
+            &mut out,
+            "min_zorad_version",
+            self.min_zorad_version.as_deref().unwrap_or("").as_bytes(),
+        );
+        push_bytes(
+            &mut out,
+            "display_name",
+            self.display_name.as_deref().unwrap_or("").as_bytes(),
+        );
+        push_bytes(
+            &mut out,
+            "description",
+            self.description.as_deref().unwrap_or("").as_bytes(),
+        );
         push_list(
             &mut out,
             "read_actions",
@@ -272,6 +315,23 @@ pub fn validate_manifest(manifest: &ModuleManifest) -> Result<(), ModuleError> {
             "invalid module version '{}'",
             manifest.version
         )));
+    }
+    if let Some(min_v) = manifest.min_zorad_version.as_deref() {
+        if !is_safe_version(min_v) {
+            return Err(ModuleError::einval(format!(
+                "invalid min_zorad_version '{min_v}'"
+            )));
+        }
+    }
+    if let Some(name) = manifest.display_name.as_deref() {
+        if name.trim().is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
+            return Err(ModuleError::einval("invalid display_name"));
+        }
+    }
+    if let Some(desc) = manifest.description.as_deref() {
+        if desc.len() > 280 || desc.chars().any(char::is_control) {
+            return Err(ModuleError::einval("invalid description"));
+        }
     }
     let read = validate_action_list(&manifest.read_actions, "read_actions")?;
     let write = validate_action_list(&manifest.write_actions, "write_actions")?;

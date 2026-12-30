@@ -77,6 +77,16 @@ impl Ed25519Verifier {
             .map_err(|_| ModuleError::esignature("Ed25519 public key must be 32 bytes"))?;
         Self::new(arr)
     }
+
+    pub fn verify_raw(&self, message: &[u8], sig_bytes: &[u8]) -> Result<(), ModuleError> {
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| ModuleError::esignature("Ed25519 signature must be 64 bytes"))?;
+        let signature = Signature::from_bytes(&sig_arr);
+        self.public_key
+            .verify_strict(message, &signature)
+            .map_err(|e| ModuleError::esignature(format!("Ed25519 verification failed: {e}")))
+    }
 }
 
 impl Verifier for Ed25519Verifier {
@@ -85,13 +95,7 @@ impl Verifier for Ed25519Verifier {
             return Err(ModuleError::esignature("manifest is unsigned"));
         };
         let sig_bytes = hex_decode(sig_hex)?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
-            .map_err(|_| ModuleError::esignature("Ed25519 signature must be 64 bytes"))?;
-        let signature = Signature::from_bytes(&sig_arr);
         let message = manifest.signing_bytes();
-        self.public_key
-            .verify_strict(message.as_slice(), &signature)
-            .map_err(|e| ModuleError::esignature(format!("Ed25519 verification failed: {e}")))
+        self.verify_raw(message.as_slice(), &sig_bytes)
     }
 }

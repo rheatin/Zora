@@ -14,6 +14,7 @@
 //! - [`verifier`]: pluggable signature verifier + real Ed25519 implementation
 
 pub mod broker;
+pub mod catalog;
 pub mod error;
 pub mod installer;
 pub mod manifest;
@@ -27,6 +28,11 @@ pub use broker::{
     authorize, authorize_admin, authorize_read, authorize_write, http_module_action_path,
     BrokerAccess, BROKER_UBUS_METHODS,
 };
+pub use catalog::{
+    compare_semver, is_safe_https_url, is_zorad_compatible, validate_catalog,
+    CatalogArchArtifact, CatalogIndex, CatalogModule, CATALOG_SCHEMA_VERSION, MAX_ARCHIVE_BYTES,
+    MAX_CATALOG_BYTES, MAX_UNPACKED_BYTES, SUPPORTED_ARCHES,
+};
 pub use error::{ErrorCode, ModuleError};
 pub use installer::{
     package_sha256, InstallReport, PackageInstaller, PACKAGE_MAX_DEPTH, PACKAGE_MAX_FILES,
@@ -34,7 +40,7 @@ pub use installer::{
 };
 pub use manifest::{
     is_safe_action, is_safe_relative_path, is_safe_version, is_valid_module_id, validate_manifest,
-    ModuleKind, ModuleLimits, ModuleManifest,
+    ModuleKind, ModuleLimits, ModuleManifest, ModuleScope,
 };
 pub use module::{ModuleContext, ZoraModule};
 pub use path_confinement::{ensure_confined_dir, ConfinedDir};

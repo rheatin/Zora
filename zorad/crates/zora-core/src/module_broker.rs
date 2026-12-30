@@ -11,7 +11,8 @@ use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tracing::warn;
@@ -21,15 +22,22 @@ use zora_module::uds::{
     WireRequest, WireResponse,
 };
 use zora_module::{
-    is_safe_action, is_valid_module_id, validate_manifest, Ed25519Verifier, ErrorCode,
-    ModuleContext, ModuleError, ModuleKind, ModuleLimits, ModuleManifest, MonotonicClock,
-    PackageInstaller, Supervisor, Verifier, ZoraModule,
+    compare_semver, is_safe_action, is_valid_module_id, is_zorad_compatible, validate_manifest,
+    CatalogIndex, Ed25519Verifier, ErrorCode, ModuleContext, ModuleError, ModuleKind,
+    ModuleLimits, ModuleManifest, MonotonicClock, PackageInstaller, Supervisor, Verifier,
+    ZoraModule,
 };
 
 use crate::autodirect_l1::AutoDirectModule;
+use crate::module_download::{
+    check_free_space, create_stage_dir, fetch_and_verify_catalog, fetch_https_bytes,
+    has_prev_version, host_arch, install_and_control_procd, load_trusted_verifiers,
+    read_catalog_url, save_catalog_url, uninstall_module_files, verify_and_extract_archive,
+};
 use crate::write_util::{write_json_atomic, write_text_atomic};
 
 const L2_SOCKET_DIR: &str = "/var/run/zora-modules";
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Structured broker error carrying an HTTP-compatible status code (`400`/`403`/`404`/`500`).
 #[derive(Debug, Clone)]
@@ -88,12 +96,21 @@ struct L2Entry {
     verified: bool,
 }
 
+struct CachedCatalog {
+    fetched_at: Instant,
+    url: String,
+    index: CatalogIndex,
+    verified: bool,
+}
+
 pub(crate) struct ModuleBroker {
     state_dir: PathBuf,
     modules_dir: PathBuf,
     l1: Mutex<BTreeMap<String, Box<dyn ZoraModule>>>,
     l2: Mutex<BTreeMap<String, L2Entry>>,
     disabled: Mutex<BTreeSet<String>>,
+    catalog_cache: Mutex<Option<CachedCatalog>>,
+    install_lock: tokio::sync::Mutex<()>,
     clock: MonotonicClock,
     read_only: bool,
 }
@@ -116,6 +133,8 @@ impl ModuleBroker {
             l1: Mutex::new(l1_map),
             l2: Mutex::new(BTreeMap::new()),
             disabled: Mutex::new(disabled_set),
+            catalog_cache: Mutex::new(None),
+            install_lock: tokio::sync::Mutex::new(()),
             clock: MonotonicClock::new(),
             read_only,
         };
@@ -192,7 +211,7 @@ impl ModuleBroker {
     pub(crate) fn reload_l2_manifests(&self) -> usize {
         let mut loaded = BTreeMap::new();
         if let Ok(entries) = fs::read_dir(&self.modules_dir) {
-            let verifier = load_trusted_verifier(&self.state_dir);
+            let verifiers = load_trusted_verifiers(&self.state_dir);
             let allow_unsigned = self.state_dir.join("modules.d/.allow_unsigned").is_file();
 
             for ent in entries.flatten() {
@@ -218,15 +237,16 @@ impl ModuleBroker {
                     warn!(id = %manifest.id, "ignoring non-L2 manifest in modules.d");
                     continue;
                 }
-                let verified = match (manifest.signature.as_deref(), verifier.as_ref()) {
-                    (Some(_), Some(v)) => match v.verify(&manifest) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            warn!(id = %manifest.id, error = %e, "rejecting L2 manifest with invalid Ed25519 signature");
+                let verified = match (manifest.signature.as_deref(), verifiers.is_empty()) {
+                    (Some(_), false) => {
+                        if verifiers.iter().any(|v| v.verify(&manifest).is_ok()) {
+                            true
+                        } else {
+                            warn!(id = %manifest.id, "rejecting L2 manifest with invalid Ed25519 signature");
                             continue;
                         }
-                    },
-                    (Some(_), None) => {
+                    }
+                    (Some(_), true) => {
                         warn!(id = %manifest.id, "rejecting signed L2 manifest without configured pubkey (fail-closed)");
                         continue;
                     }
@@ -331,13 +351,17 @@ impl ModuleBroker {
             for m in l1.values() {
                 let mf = m.manifest();
                 let enabled = !disabled.contains(&mf.id);
-                let (name, description) = module_display_meta(&mf.id, mf.kind);
+                let (name, description) = manifest_display_meta(mf);
                 items.push(json!({
                     "id": mf.id,
                     "name": name,
                     "description": description,
                     "version": mf.version,
                     "kind": mf.kind.as_str(),
+                    "scope": mf.scope.as_str(),
+                    "source": "builtin",
+                    "min_zorad_version": mf.min_zorad_version,
+                    "has_prev": false,
                     "state": if enabled { "running" } else { "disabled" },
                     "enabled": enabled,
                     "verified": true,
@@ -361,13 +385,17 @@ impl ModuleBroker {
                 } else {
                     "stopped"
                 };
-                let (name, description) = module_display_meta(&e.manifest.id, e.manifest.kind);
+                let (name, description) = manifest_display_meta(&e.manifest);
                 items.push(json!({
                     "id": e.manifest.id,
                     "name": name,
                     "description": description,
                     "version": e.manifest.version,
                     "kind": e.manifest.kind.as_str(),
+                    "scope": e.manifest.scope.as_str(),
+                    "source": "installed",
+                    "min_zorad_version": e.manifest.min_zorad_version,
+                    "has_prev": has_prev_version(&self.state_dir, &e.manifest.id),
                     "state": state,
                     "enabled": enabled,
                     "verified": e.verified,
@@ -404,7 +432,7 @@ impl ModuleBroker {
                 } else {
                     json!({})
                 };
-                let (name, description) = module_display_meta(&mf.id, mf.kind);
+                let (name, description) = manifest_display_meta(&mf);
                 return Ok(json!({
                     "success": true,
                     "id": mf.id,
@@ -412,6 +440,9 @@ impl ModuleBroker {
                     "description": description,
                     "version": mf.version,
                     "kind": mf.kind.as_str(),
+                    "scope": mf.scope.as_str(),
+                    "source": "builtin",
+                    "has_prev": false,
                     "state": if enabled { "running" } else { "disabled" },
                     "enabled": enabled,
                     "verified": true,
@@ -451,7 +482,7 @@ impl ModuleBroker {
         } else {
             "stopped"
         };
-        let (name, description) = module_display_meta(&entry.manifest.id, entry.manifest.kind);
+        let (name, description) = manifest_display_meta(&entry.manifest);
         Ok(json!({
             "success": true,
             "id": entry.manifest.id,
@@ -459,6 +490,9 @@ impl ModuleBroker {
             "description": description,
             "version": entry.manifest.version,
             "kind": entry.manifest.kind.as_str(),
+            "scope": entry.manifest.scope.as_str(),
+            "source": "installed",
+            "has_prev": has_prev_version(&self.state_dir, &entry.manifest.id),
             "state": state,
             "enabled": enabled,
             "verified": entry.verified,
@@ -604,7 +638,9 @@ impl ModuleBroker {
         unwrap_l2_data(id, action, resp)
     }
 
-    /// `module_manage` — admin lifecycle operations (`reload`, `rollback`, `install`, `enable`, `disable`).
+    /// `module_manage` — admin lifecycle operations:
+    /// `catalog`, `set_catalog_url`, `install`, `upgrade`, `rollback`, `uninstall`,
+    /// `enable`, `disable`, `reload`.
     pub(crate) async fn manage(&self, params: &Value) -> Result<Value, BrokerRpcError> {
         if self.read_only {
             return Err(BrokerRpcError::forbidden(
@@ -630,10 +666,138 @@ impl ModuleBroker {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
+        let path_opts = if path_val.starts_with('{') {
+            serde_json::from_str::<Value>(path_val).ok()
+        } else {
+            None
+        };
+        let opt_val = |key: &str| -> Option<&Value> {
+            params
+                .get(key)
+                .or_else(|| path_opts.as_ref().and_then(|o| o.get(key)))
+        };
+        let parse_bool = |key: &str| -> bool {
+            match opt_val(key) {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+                Some(Value::Number(n)) => n.as_u64() == Some(1),
+                _ => false,
+            }
+        };
+        let allow_unsigned_req = parse_bool("allow_unsigned")
+            || self.state_dir.join("modules.d/.allow_unsigned").is_file();
+
         match op.as_str() {
             "reload" => {
                 let count = self.reload_l2_manifests();
                 Ok(json!({ "success": true, "op": "reload", "l2_loaded": count }))
+            }
+            "set_catalog_url" => {
+                let url = opt_val("url")
+                    .and_then(Value::as_str)
+                    .or_else(|| if path_opts.is_none() && !path_val.is_empty() { Some(path_val) } else { None })
+                    .unwrap_or("");
+                let saved = save_catalog_url(&self.state_dir, url)
+                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                *self.catalog_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Ok(json!({ "success": true, "op": "set_catalog_url", "catalog_url": saved }))
+            }
+            "catalog" => {
+                let force_refresh = parse_bool("refresh");
+                let url_override = opt_val("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let url = url_override
+                    .map(str::to_string)
+                    .unwrap_or_else(|| read_catalog_url(&self.state_dir));
+                let cached = if !force_refresh {
+                    self.catalog_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .filter(|c| c.url == url && c.fetched_at.elapsed() < CATALOG_CACHE_TTL)
+                        .map(|c| (c.index.clone(), c.verified))
+                } else {
+                    None
+                };
+                let (index, verified) = if let Some(pair) = cached {
+                    pair
+                } else {
+                    let verifiers = load_trusted_verifiers(&self.state_dir);
+                    let url_cl = url.clone();
+                    let fetched = tokio::task::spawn_blocking(move || {
+                        fetch_and_verify_catalog(&url_cl, &verifiers, allow_unsigned_req)
+                    })
+                    .await
+                    .map_err(|e| BrokerRpcError {
+                        status: 500,
+                        code: "EIO",
+                        message: format!("catalog fetch task failed: {e}"),
+                    })?
+                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                    *self.catalog_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(CachedCatalog {
+                            fetched_at: Instant::now(),
+                            url: url.clone(),
+                            index: fetched.0.clone(),
+                            verified: fetched.1,
+                        });
+                    fetched
+                };
+                let installed_versions: BTreeMap<String, String> = {
+                    let l2 = self.l2.lock().unwrap_or_else(|e| e.into_inner());
+                    l2.iter()
+                        .map(|(k, v)| (k.clone(), v.manifest.version.clone()))
+                        .collect()
+                };
+                let arch = host_arch();
+                let zorad_ver = env!("CARGO_PKG_VERSION");
+                let modules_json: Vec<Value> = index
+                    .modules
+                    .iter()
+                    .map(|m| {
+                        let art = m.artifacts.get(arch);
+                        let inst_ver = installed_versions.get(&m.id).cloned();
+                        let update_available = inst_ver
+                            .as_deref()
+                            .and_then(|iv| compare_semver(iv, &m.version))
+                            == Some(std::cmp::Ordering::Less);
+                        let compatible =
+                            is_zorad_compatible(zorad_ver, m.min_zorad_version.as_deref());
+                        json!({
+                            "id": m.id,
+                            "name": m.name,
+                            "description": m.description,
+                            "version": m.version,
+                            "kind": m.kind.as_str(),
+                            "scope": m.scope.as_str(),
+                            "source": "catalog",
+                            "min_zorad_version": m.min_zorad_version,
+                            "homepage": m.homepage,
+                            "changelog": m.changelog,
+                            "arch": arch,
+                            "arch_supported": art.is_some(),
+                            "compatible": compatible,
+                            "installed_version": inst_ver,
+                            "update_available": update_available,
+                            "verified": verified,
+                            "size_bytes": art.map(|a| a.size_bytes),
+                            "archive_sha256": art.map(|a| a.archive_sha256.clone()),
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "success": true,
+                    "op": "catalog",
+                    "catalog_url": url,
+                    "arch": arch,
+                    "zorad_version": zorad_ver,
+                    "verified": verified,
+                    "generated_at": index.generated_at,
+                    "count": modules_json.len(),
+                    "modules": modules_json,
+                }))
             }
             "enable" => {
                 if !is_valid_module_id(target_id) {
@@ -658,6 +822,9 @@ impl ModuleBroker {
                     if entry.supervisor.is_tripped() {
                         entry.supervisor = Supervisor::default();
                     }
+                    drop(l2);
+                    let _ = install_and_control_procd(target_id, &self.state_dir, "enable");
+                    let _ = install_and_control_procd(target_id, &self.state_dir, "start");
                 }
                 let mut set = self.disabled.lock().unwrap_or_else(|e| e.into_inner());
                 set.remove(target_id);
@@ -695,6 +862,8 @@ impl ModuleBroker {
                     if has_sock {
                         let _ = self.call_l2_socket_async(target_id, WireRequest::Stop).await;
                     }
+                    let _ = install_and_control_procd(target_id, &self.state_dir, "stop");
+                    let _ = install_and_control_procd(target_id, &self.state_dir, "disable");
                 }
                 let mut set = self.disabled.lock().unwrap_or_else(|e| e.into_inner());
                 set.insert(target_id.to_string());
@@ -710,39 +879,182 @@ impl ModuleBroker {
                 if !is_valid_module_id(target_id) {
                     return Err(BrokerRpcError::bad_request("invalid module id"));
                 }
-                let installer = PackageInstaller::new(self.state_dir.join("modules"));
-                installer
-                    .rollback(target_id)
-                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                let _guard = self.install_lock.lock().await;
+                let _ = install_and_control_procd(target_id, &self.state_dir, "stop");
+                let root = self.state_dir.join("modules");
+                let live_data = root.join(target_id).join("data");
+                let temp_data = root.join(format!(".data-preserve-{target_id}"));
+                let moved_data = if live_data.is_dir() {
+                    let _ = fs::remove_dir_all(&temp_data);
+                    fs::rename(&live_data, &temp_data).is_ok()
+                } else {
+                    false
+                };
+                let installer = PackageInstaller::new(&root);
+                let res = installer.rollback(target_id);
+                if moved_data {
+                    let dst_data = root.join(target_id).join("data");
+                    let _ = fs::remove_dir_all(&dst_data);
+                    let _ = fs::rename(&temp_data, &dst_data);
+                }
+                res.map_err(|e| BrokerRpcError::from_module_err(&e))?;
                 self.sync_installed_manifest(target_id)?;
+                let _ = install_and_control_procd(target_id, &self.state_dir, "install_and_start");
                 let _ = self.reload_l2_manifests();
                 Ok(json!({ "success": true, "op": "rollback", "id": target_id }))
             }
-            "install" => {
-                if path_val.is_empty() {
-                    return Err(BrokerRpcError::bad_request("install requires 'path'"));
+            "uninstall" => {
+                if !is_valid_module_id(target_id) {
+                    return Err(BrokerRpcError::bad_request("invalid module id"));
                 }
-                let mut installer = PackageInstaller::new(self.state_dir.join("modules"));
-                if let Some(v) = load_trusted_verifier(&self.state_dir) {
-                    installer = installer.with_verifier(std::sync::Arc::new(v));
+                {
+                    let l1 = self.l1.lock().unwrap_or_else(|e| e.into_inner());
+                    if l1.contains_key(target_id) {
+                        return Err(BrokerRpcError::forbidden(
+                            "built-in L1 modules cannot be uninstalled",
+                        ));
+                    }
                 }
-                let report = installer
-                    .install_from_dir(Path::new(path_val), |_| Ok(()))
+                let _guard = self.install_lock.lock().await;
+                let purge_data = parse_bool("purge_data");
+                let _ = self.call_l2_socket_async(target_id, WireRequest::Stop).await;
+                uninstall_module_files(&self.state_dir, target_id, purge_data)
                     .map_err(|e| BrokerRpcError::from_module_err(&e))?;
-                self.sync_installed_manifest(&report.id)?;
+                {
+                    let mut set = self.disabled.lock().unwrap_or_else(|e| e.into_inner());
+                    if set.remove(target_id) {
+                        let _ = self.save_disabled(&set);
+                    }
+                }
                 let _ = self.reload_l2_manifests();
                 Ok(json!({
                     "success": true,
-                    "op": "install",
+                    "op": "uninstall",
+                    "id": target_id,
+                    "data_purged": purge_data,
+                }))
+            }
+            "install" | "upgrade" => {
+                let _guard = self.install_lock.lock().await;
+                let root = self.state_dir.join("modules");
+                let verifiers = load_trusted_verifiers(&self.state_dir);
+
+                if !path_val.is_empty() && path_opts.is_none() && op == "install" {
+                    let report = self.install_from_local_dir(
+                        Path::new(path_val),
+                        &verifiers,
+                        allow_unsigned_req,
+                    )?;
+                    self.sync_installed_manifest(&report.id)?;
+                    let _ = install_and_control_procd(&report.id, &self.state_dir, "install_and_start");
+                    let _ = self.reload_l2_manifests();
+                    return Ok(json!({
+                        "success": true,
+                        "op": op,
+                        "id": report.id,
+                        "version": report.version,
+                        "files_installed": report.files_installed,
+                    }));
+                }
+
+                if !is_valid_module_id(target_id) {
+                    return Err(BrokerRpcError::bad_request(
+                        "install/upgrade requires a valid module 'id' (or local 'path')",
+                    ));
+                }
+                let url = read_catalog_url(&self.state_dir);
+                let arch = host_arch();
+                let zorad_ver = env!("CARGO_PKG_VERSION");
+                let id_owned = target_id.to_string();
+                let state_cl = self.state_dir.clone();
+
+                let (report, verified) = tokio::task::spawn_blocking(move || -> Result<_, ModuleError> {
+                    let (index, cat_verified) =
+                        fetch_and_verify_catalog(&url, &verifiers, allow_unsigned_req)?;
+                    let entry = index
+                        .modules
+                        .into_iter()
+                        .find(|m| m.id == id_owned)
+                        .ok_or_else(|| ModuleError::enoent(format!("module '{id_owned}' not found in catalog")))?;
+                    if !is_zorad_compatible(zorad_ver, entry.min_zorad_version.as_deref()) {
+                        return Err(ModuleError::einval(format!(
+                            "module '{id_owned}' requires zorad >= {}",
+                            entry.min_zorad_version.as_deref().unwrap_or("unknown")
+                        )));
+                    }
+                    let art = entry.artifacts.get(arch).ok_or_else(|| {
+                        ModuleError::einval(format!("module '{id_owned}' has no artifact for arch '{arch}'"))
+                    })?;
+                    let required = art.size_bytes.saturating_mul(2).saturating_add(4 * 1024 * 1024);
+                    check_free_space(&state_cl, required)?;
+                    check_free_space(Path::new("/tmp"), required)?;
+                    let archive = fetch_https_bytes(&art.url, art.size_bytes as usize, 60)?;
+                    let stage_dir = create_stage_dir(Path::new("/tmp"), &id_owned)?;
+                    let extract_res =
+                        verify_and_extract_archive(&archive, &art.archive_sha256, &stage_dir);
+                    if let Err(e) = extract_res {
+                        let _ = fs::remove_dir_all(&stage_dir);
+                        return Err(e);
+                    }
+                    let install_res = install_staged_with_data_preserve(
+                        &root,
+                        &id_owned,
+                        &stage_dir,
+                        &verifiers,
+                        allow_unsigned_req,
+                    );
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    let rep = install_res?;
+                    Ok((rep, cat_verified))
+                })
+                .await
+                .map_err(|e| BrokerRpcError {
+                    status: 500,
+                    code: "EIO",
+                    message: format!("module install task failed: {e}"),
+                })?
+                .map_err(|e| BrokerRpcError::from_module_err(&e))?;
+
+                self.sync_installed_manifest(&report.id)?;
+                let _ = install_and_control_procd(&report.id, &self.state_dir, "install_and_start");
+                let _ = self.reload_l2_manifests();
+                Ok(json!({
+                    "success": true,
+                    "op": op,
                     "id": report.id,
                     "version": report.version,
                     "files_installed": report.files_installed,
+                    "verified": verified,
                 }))
             }
             other => Err(BrokerRpcError::bad_request(format!(
                 "unsupported module_manage op '{other}'"
             ))),
         }
+    }
+
+    fn install_from_local_dir(
+        &self,
+        source: &Path,
+        verifiers: &[Ed25519Verifier],
+        allow_unsigned: bool,
+    ) -> Result<zora_module::InstallReport, BrokerRpcError> {
+        let mf_raw = fs::read(source.join("manifest.json")).map_err(|e| BrokerRpcError {
+            status: 400,
+            code: "EINVAL",
+            message: format!("read manifest.json: {e}"),
+        })?;
+        let mf: ModuleManifest = serde_json::from_slice(&mf_raw).map_err(|e| {
+            BrokerRpcError::bad_request(format!("invalid manifest.json: {e}"))
+        })?;
+        install_staged_with_data_preserve(
+            &self.state_dir.join("modules"),
+            &mf.id,
+            source,
+            verifiers,
+            allow_unsigned,
+        )
+        .map_err(|e| BrokerRpcError::from_module_err(&e))
     }
 
     async fn call_l2_socket_async(
@@ -894,20 +1206,79 @@ fn unwrap_l2_data(id: &str, action: &str, resp: WireResponse) -> Result<Value, B
     }
 }
 
-fn module_display_meta(id: &str, kind: ModuleKind) -> (String, &'static str) {
-    match id {
-        "zora.autodirect" => (
-            "AutoDirect".to_string(),
-            "Built-in L1 passive direct-routing engine for Honk, Mihomo, and sing-box",
-        ),
-        _ => (
-            id.to_string(),
-            match kind {
-                ModuleKind::L1 => "Built-in L1 module",
-                ModuleKind::L2 => "Supervised L2 UDS module",
-            },
-        ),
+struct MultiEd25519Verifier {
+    keys: Vec<Ed25519Verifier>,
+}
+
+impl Verifier for MultiEd25519Verifier {
+    fn verify(&self, manifest: &ModuleManifest) -> Result<(), ModuleError> {
+        if self.keys.is_empty() {
+            return Err(ModuleError::esignature("no trusted Ed25519 keys configured"));
+        }
+        for key in &self.keys {
+            if key.verify(manifest).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(ModuleError::esignature(
+            "Ed25519 signature did not match any trusted key",
+        ))
     }
+}
+
+/// Atomically install `stage_dir` into `<root>/<id>`, preserving existing `<root>/<id>/data/`
+/// across upgrades (since `PackageInstaller` moves the old directory to `.prev/<id>`).
+fn install_staged_with_data_preserve(
+    root: &Path,
+    id: &str,
+    stage_dir: &Path,
+    verifiers: &[Ed25519Verifier],
+    allow_unsigned: bool,
+) -> Result<zora_module::InstallReport, ModuleError> {
+    let mut installer = PackageInstaller::new(root);
+    if !verifiers.is_empty() {
+        installer = installer.with_verifier(Arc::new(MultiEd25519Verifier {
+            keys: verifiers.to_vec(),
+        }));
+    }
+    if allow_unsigned {
+        installer = installer.allow_unsigned(true);
+    }
+    let report = installer.install_from_dir(stage_dir, |_| Ok(()))?;
+    let prev_data = root.join(".prev").join(id).join("data");
+    let active_data = root.join(id).join("data");
+    if prev_data.is_dir() && !active_data.exists() {
+        let _ = fs::rename(&prev_data, &active_data);
+    }
+    Ok(report)
+}
+
+fn manifest_display_meta(mf: &ModuleManifest) -> (String, String) {
+    let name = mf
+        .display_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match mf.id.as_str() {
+            "zora.autodirect" => "AutoDirect".to_string(),
+            other => other.to_string(),
+        });
+    let description = mf
+        .description
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match mf.id.as_str() {
+            "zora.autodirect" => {
+                "Built-in L1 passive direct-routing engine for Honk, Mihomo, and sing-box"
+                    .to_string()
+            }
+            _ => match mf.kind {
+                ModuleKind::L1 => "Built-in L1 module".to_string(),
+                ModuleKind::L2 => "Supervised L2 UDS module".to_string(),
+            },
+        });
+    (name, description)
 }
 
 fn limits_to_json(limits: &ModuleLimits) -> Value {
@@ -943,11 +1314,7 @@ fn load_disabled_modules(state_dir: &Path) -> BTreeSet<String> {
     set
 }
 
-/// Load optional trusted Ed25519 public key (64 hex chars) from `<state_dir>/module-pubkey.hex`.
-fn load_trusted_verifier(state_dir: &Path) -> Option<Ed25519Verifier> {
-    let raw = fs::read_to_string(state_dir.join("module-pubkey.hex")).ok()?;
-    Ed25519Verifier::from_hex(raw.trim()).ok()
-}
+// Trusted verifier loading moved to `crate::module_download::load_trusted_verifiers`.
 
 #[cfg(test)]
 mod tests {
@@ -1036,6 +1403,76 @@ mod tests {
         assert_eq!(broker.status("zora.missing").await.unwrap_err().status, 404);
 
         broker2.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_catalog_url_archive_extract_and_uninstall_preserves_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "zora-broker-lc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let broker = ModuleBroker::new(dir.clone(), dir.clone(), false);
+
+        // Reject insecure http:// catalog URL.
+        assert!(broker
+            .manage(&json!({ "op": "set_catalog_url", "url": "http://bad.example/index.json" }))
+            .await
+            .is_err());
+        let saved = broker
+            .manage(&json!({ "op": "set_catalog_url", "url": "https://mirror.example/index.json" }))
+            .await
+            .unwrap();
+        assert_eq!(saved["catalog_url"], "https://mirror.example/index.json");
+
+        // Built-in L1 module cannot be uninstalled.
+        let err = broker
+            .manage(&json!({ "op": "uninstall", "id": "zora.autodirect" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+
+        // Tar.gz verify + safe extract + bad sha256 rejection.
+        let mut tar_buf = Vec::new();
+        crate::ustar::write_tar_gz(
+            &mut tar_buf,
+            &[crate::ustar::TarEntry {
+                path: "bin/demo".to_string(),
+                mode: 0o755,
+                mtime: 1_700_000_000,
+                data: b"#!/bin/sh\necho ok\n".to_vec(),
+            }],
+        )
+        .unwrap();
+        let good_sha = zora_module::sha256_hex(&tar_buf);
+        let stage = create_stage_dir(&dir, "demo").unwrap();
+        assert!(verify_and_extract_archive(&tar_buf, &"0".repeat(64), &stage).is_err());
+        assert_eq!(verify_and_extract_archive(&tar_buf, &good_sha, &stage).unwrap(), 1);
+        assert!(stage.join("bin/demo").is_file());
+
+        // Uninstall preserves data/ by default, purges only when purge_data=true.
+        let mod_data = dir.join("modules/zora.demo.mod/data");
+        fs::create_dir_all(&mod_data).unwrap();
+        fs::write(mod_data.join("secret.json"), b"{}").unwrap();
+        fs::create_dir_all(dir.join("modules/zora.demo.mod/bin")).unwrap();
+        fs::write(dir.join("modules/zora.demo.mod/bin/demo"), b"x").unwrap();
+        uninstall_module_files(&dir, "zora.demo.mod", false).unwrap();
+        assert!(!dir.join("modules/zora.demo.mod/bin").exists());
+        assert!(mod_data.join("secret.json").is_file());
+        uninstall_module_files(&dir, "zora.demo.mod", true).unwrap();
+        assert!(!dir.join("modules/zora.demo.mod").exists());
+
+        // Read-only broker blocks all manage ops.
+        let ro = ModuleBroker::new(dir.clone(), dir.clone(), true);
+        let ro_err = ro.manage(&json!({ "op": "catalog" })).await.unwrap_err();
+        assert_eq!(ro_err.status, 403);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

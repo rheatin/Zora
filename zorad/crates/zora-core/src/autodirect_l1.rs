@@ -944,6 +944,10 @@ impl AutoDirectModule {
             id: AUTODIRECT_MODULE_ID.to_string(),
             version: AUTODIRECT_MODULE_VERSION.to_string(),
             kind: ModuleKind::L1,
+            scope: zora_module::ModuleScope::Local,
+            min_zorad_version: None,
+            display_name: Some("AutoDirect".to_string()),
+            description: Some("Built-in L1 passive direct-routing engine for Honk, Mihomo, and sing-box".to_string()),
             read_actions: vec!["status".to_string(), "view".to_string()],
             write_actions: vec![
                 "run".to_string(),

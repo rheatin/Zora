@@ -11,6 +11,7 @@ pub mod history_db;
 pub mod honk;
 pub(crate) mod logs_bridge;
 pub(crate) mod module_broker;
+pub(crate) mod module_download;
 pub mod netlink;
 pub mod nft_batch;
 pub mod ops;

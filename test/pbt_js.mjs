@@ -4548,7 +4548,7 @@ check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup ho
 	assert.ok(!/^['"]require\s+zora\.settings\.modules['"]/m.test(settingsSrc) && !/^['"]require\s+zora\.settings\.modules['"]/m.test(sharedSrc), 'settings.js/shared.js must lazy-load settings/modules.js');
 	assert.ok(modulesSrc.includes("require zora.settings.shared as S"), 'settings/modules.js must reuse shared helpers');
 
-	// 2) Fixed broker RPCs + native config panels (no Open UI iframe viewer) + unsigned warning + graceful empty/unavailable states
+	// 2) Two-zone module manager (Installed + manual HTTPS Catalog), fixed broker RPCs, native config panels (no Open UI iframe viewer), unsigned warning + graceful empty/unavailable states
 	for (const method of ['module_list', 'module_status', 'module_read', 'module_write', 'module_manage']) {
 		assert.ok(rpcSrc.includes("['" + method + "'"), `rpc.js missing fixed broker RPC ${method}`);
 	}
@@ -4556,10 +4556,15 @@ check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup ho
 		assert.ok(modulesSrc.includes('zrpc.' + fn), `settings/modules.js must call zrpc.${fn}`);
 	}
 	assert.ok(!modulesSrc.includes('data-mod-ui') && !modulesSrc.includes('打开界面') && !modulesSrc.includes('<iframe'), 'settings/modules.js must only expose configuration panels, not an Open UI iframe viewer');
+	for (const needle of ['已安装模块', 'Installed Modules', '模块目录（可下载）', 'Module Catalog', '本地', '远程', 'catalog', 'set_catalog_url', 'upgrade', 'rollback', 'uninstall', 'purge_data', '已配私钥（留空保持不变）']) {
+		assert.ok(modulesSrc.includes(needle), `settings/modules.js missing two-zone module manager hook: ${needle}`);
+	}
 	assert.ok(modulesSrc.includes('zora-ad-set-card') && modulesSrc.includes('zora-ap-set-card') && modulesSrc.includes('ap_upsert') && modulesSrc.includes('ap_remove'), 'settings/modules.js must provide native config cards for AutoDirect and AP SSH');
 	assert.ok(!widgetsSrc.includes('SVG_REFRESH'), 'widgets.js must not reference undefined SVG_REFRESH');
 	assert.ok(modulesSrc.includes('未签名') && modulesSrc.includes('Unsigned') && modulesSrc.includes('Enable Unsigned Module?') && modulesSrc.includes('zConfirm'), 'unsigned module enable must require explicit confirmation warning');
+	assert.ok(modulesSrc.includes('Install Unsigned Module?') && modulesSrc.includes('allow_unsigned'), 'unsigned catalog install must require explicit confirmation warning');
 	assert.ok(modulesSrc.includes('模块 broker 暂不可用') && modulesSrc.includes('尚未安装任何 L1 / L2 模块'), 'modules tab must handle broker unavailable and empty states');
+	assert.ok(!modulesSrc.includes('清除已配置私钥？'), 'AP SSH edit must no longer warn that blank key_file clears existing key');
 
 	// 3) Doctor panel + safe SQLite VACUUM INTO backup/restore hooks
 	assert.ok(rpcSrc.includes("callDoctor: ['doctor']") && systemSrc.includes('zrpc.callDoctor()'), 'system.js must call doctor RPC');
@@ -4602,10 +4607,10 @@ check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup ho
 	assert.ok(fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8').includes("id: 'settings:modules'"), 'command palette must include settings:modules');
 });
 
-await checkAsync('P6.37b modules fail-closed unsigned and native config panels', async () => {
+await checkAsync('P6.37b modules fail-closed unsigned, two-zone catalog, and safe AP SSH config panels', async () => {
 	const sb = createLuciSandbox();
-	const mod = sb.load('zora.settings.modules', ['moduleIsUnsigned', 'normalizeModuleList', 'buildModuleCard']);
-	const { moduleIsUnsigned, normalizeModuleList, buildModuleCard } = mod.locals;
+	const mod = sb.load('zora.settings.modules', ['moduleIsUnsigned', 'normalizeModuleList', 'buildModuleCard', 'buildCatalogCard', 'renderCatalogZoneHtml']);
+	const { moduleIsUnsigned, normalizeModuleList, buildModuleCard, buildCatalogCard, renderCatalogZoneHtml } = mod.locals;
 
 	// Fail closed: signature presence alone must NOT mark a module signed.
 	assert.equal(moduleIsUnsigned({ id: 'x', signature: 'deadbeef' }), true, 'signature string presence alone must stay unsigned');
@@ -4618,20 +4623,50 @@ await checkAsync('P6.37b modules fail-closed unsigned and native config panels',
 	assert.equal(normalizeModuleList({ ok: false, status: 'broker denied' }).error, 'broker denied', 'empty error must be replaced by non-empty status error');
 	assert.ok(normalizeModuleList({}).error.length > 0, 'empty module_list failure must carry a non-empty error');
 
-	const apCardHtml = buildModuleCard({ id: 'zora.ap.ssh', kind: 'l2', enabled: true, ui_entry: 'ui/index.html', read_actions: ['ap_list'], write_actions: ['ap_upsert'] }, 0);
-	assert.ok(apCardHtml.includes('data-mod-config="zora.ap.ssh"'), 'zora.ap.ssh card must expose Configure button');
-	assert.ok(!apCardHtml.includes('data-mod-ui') && !apCardHtml.includes('打开界面') && !apCardHtml.includes('Open UI'), 'module card must not expose Open UI button');
+	const l1CardHtml = buildModuleCard({ id: 'zora.autodirect', kind: 'l1', scope: 'local', source: 'builtin', enabled: true, verified: true }, 0, {});
+	assert.ok((l1CardHtml.includes('本地') || l1CardHtml.includes('Local')) && (l1CardHtml.includes('内置') || l1CardHtml.includes('Built-in')), 'L1 builtin card must display local/builtin badges');
+	assert.ok(!l1CardHtml.includes('data-mod-action="uninstall"'), 'builtin L1 module must NOT show Uninstall button');
 
-	const writeCalls = [];
+	const apCardHtml = buildModuleCard(
+		{ id: 'zora.ap.ssh', kind: 'l2', scope: 'remote', source: 'installed', has_prev: true, enabled: true, verified: true, version: '0.1.0', ui_entry: 'ui/index.html', read_actions: ['ap_list'], write_actions: ['ap_upsert'] },
+		0,
+		{ 'zora.ap.ssh': { id: 'zora.ap.ssh', version: '0.2.0', update_available: true, arch_supported: true, compatible: true } }
+	);
+	assert.ok(apCardHtml.includes('data-mod-config="zora.ap.ssh"'), 'zora.ap.ssh card must expose Configure button');
+	assert.ok(apCardHtml.includes('远程') || apCardHtml.includes('Remote'), 'remote module card must show remote scope badge');
+	assert.ok(apCardHtml.includes('已安装') || apCardHtml.includes('Installed'), 'installed module card must show installed source badge');
+	assert.ok(apCardHtml.includes('data-mod-action="rollback"'), 'has_prev module card must expose Rollback button');
+	assert.ok(apCardHtml.includes('data-mod-action="uninstall"'), 'installed module card must expose Uninstall button');
+	assert.ok(apCardHtml.includes('data-cat-install="upgrade"'), 'update_available catalog entry must expose Upgrade button on installed card');
+	assert.ok(!apCardHtml.includes('data-mod-ui') && !apCardHtml.includes('打开界面') && !apCardHtml.includes('Open UI') && !apCardHtml.includes('<iframe'), 'module card must not expose Open UI button or iframe');
+
+	const catInstallHtml = buildCatalogCard({ id: 'zora.new', name: 'New Mod', version: '1.0.0', scope: 'remote', size_bytes: 2048, arch_supported: true, compatible: true }, true, '');
+	assert.ok(catInstallHtml.includes('data-cat-install="install"') && catInstallHtml.includes('2.0 KB'), 'catalog install card must show install button and formatted size');
+	const catUpgradeHtml = buildCatalogCard({ id: 'zora.ap.ssh', name: 'AP SSH', version: '0.2.0', installed_version: '0.1.0', update_available: true, arch_supported: true, compatible: true, changelog: 'fix key' }, true, '');
+	assert.ok(catUpgradeHtml.includes('data-cat-install="upgrade"') && catUpgradeHtml.includes('v0.2.0') && catUpgradeHtml.includes('fix key'), 'catalog upgrade card must show target version and changelog');
+	const catLatestHtml = buildCatalogCard({ id: 'zora.ok', name: 'OK Mod', version: '1.0.0', installed_version: '1.0.0', update_available: false, arch_supported: true, compatible: true }, true, '');
+	assert.ok((catLatestHtml.includes('已安装最新') || catLatestHtml.includes('Up to date')) && catLatestHtml.includes('disabled'), 'up-to-date catalog card must be disabled');
+	const catIncompatHtml = buildCatalogCard({ id: 'zora.bad', name: 'Bad Mod', version: '2.0.0', min_zorad_version: '9.0.0', arch_supported: true, compatible: false }, true, '');
+	assert.ok((catIncompatHtml.includes('不兼容') || catIncompatHtml.includes('Incompatible')) && catIncompatHtml.includes('disabled'), 'incompatible catalog card must be disabled');
+	const idleCatHtml = renderCatalogZoneHtml({ status: 'idle', url: 'https://example.com/index.json', modules: [] });
+	assert.ok(idleCatHtml.includes('data-cat-load="1"') && idleCatHtml.includes('data-cat-save-url="1"') && idleCatHtml.includes('https://example.com/index.json'), 'idle catalog zone must render manual load and save-url controls');
+
+	const writeCalls = [], manageCalls = [];
 	const sb2 = createLuciSandbox({
 		rpcHandlers: {
-			module_read: () => ({ success: true, data: { fixture_mode: true, aps: [{ id: 'ap1', name: 'Test AP', host: '192.0.2.1', port: 22, user: 'root' }] } }),
-			module_write: (...args) => { writeCalls.push(args); return { success: true }; }
+			module_list: () => ({ success: true, modules: [{ id: 'zora.ap.ssh', kind: 'l2', scope: 'remote', source: 'installed', enabled: true, verified: true }] }),
+			module_status: () => ({ success: true, state: 'running', enabled: true, verified: true }),
+			module_read: () => ({ success: true, data: { fixture_mode: true, aps: [{ id: 'ap1', name: 'Test AP', host: '192.0.2.1', port: 22, user: 'root', key_configured: true }] } }),
+			module_write: (...args) => { writeCalls.push(args); return { success: true }; },
+			module_manage: (...args) => { manageCalls.push(args); return { success: true, modules: [] }; }
 		}
 	});
 	const mod2 = sb2.load('zora.settings.modules');
 	const ctrl = Object.create(mod2);
 	ctrl.section = 'modules';
+	ctrl.bodyEl = makeFakeElement('div');
+	await ctrl.renderModules(true);
+	assert.equal(manageCalls.length, 0, 'renderModules must NEVER auto-fetch catalog on page load');
 	const apCard = makeFakeElement('article'), adCard = makeFakeElement('article');
 	apCard.hidden = true; adCard.hidden = true;
 	const elems = { 'zora-ap-set-card': apCard, 'zora-ad-set-card': adCard };
@@ -4817,6 +4852,7 @@ await checkAsync('P6.37g 3-lane non-blocking scheduler isolates slow plugins fro
 	assert.ok(!slowBody.includes('callModuleRead'), 'fetchSlowDashboard must NEVER await external/L2 module_read RPCs');
 	assert.ok(ovSrc.includes('scheduleModulePoll: function(') && ovSrc.includes('nextRetryAt') && ovSrc.includes('timeoutMs'), 'overview.js must isolate external plugins with single-flight, timeout, and backoff');
 	assert.ok(ovSrc.includes('scheduleExternalModules: function('), 'overview.js must dispatch external modules on Lane C');
+	assert.ok(ovSrc.includes('timingForScope') && ovSrc.includes('30000 : 15000') && ovSrc.includes('8000 : 4000'), 'scheduleExternalModules must pick default intervalMs/timeoutMs by scope (remote 30s/8s, local 15s/4s)');
 	assert.ok(!/Promise\.all\(\[this\.fetchFastTraffic\(\),\s*slowJob\]\)/.test(ovSrc), '1s fast poll must NEVER block on slow core dashboard refresh');
 	assert.ok(ovSrc.includes('deferMs') && ovSrc.includes('setTimeout(function()'), 'Lane C must defer outside current tick to avoid LuCI rpc.batch() head-of-line blocking');
 	assert.ok(wSrc.includes('if (this._apsPromise) return this._apsPromise;'), 'refreshAps must be single-flight');

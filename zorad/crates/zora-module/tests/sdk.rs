@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
@@ -24,9 +25,11 @@ use zora_module::uds::{
     MAX_FRAME_BYTES,
 };
 use zora_module::{
-    is_safe_relative_path, is_valid_module_id, package_sha256, sha256_hex, validate_manifest,
-    Ed25519Verifier, ErrorCode, ModuleError, ModuleKind, ModuleLimits, ModuleManifest,
-    MonotonicClock, PackageInstaller, Verifier, PACKAGE_MAX_FILE_BYTES,
+    compare_semver, hex_encode, is_safe_relative_path, is_valid_module_id, is_zorad_compatible,
+    package_sha256, sha256_hex, validate_catalog, validate_manifest, CatalogArchArtifact,
+    CatalogIndex, CatalogModule, Ed25519Verifier, ErrorCode, ModuleError, ModuleKind,
+    ModuleLimits, ModuleManifest, ModuleScope, MonotonicClock, PackageInstaller, Verifier,
+    CATALOG_SCHEMA_VERSION, PACKAGE_MAX_FILE_BYTES,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -63,6 +66,10 @@ fn valid_manifest(id: &str) -> ModuleManifest {
         id: id.to_string(),
         version: "1.0.0".to_string(),
         kind: ModuleKind::L2,
+        scope: ModuleScope::Local,
+        min_zorad_version: None,
+        display_name: None,
+        description: None,
         read_actions: vec!["status".to_string(), "probe".to_string()],
         write_actions: vec!["ping".to_string(), "echo".to_string()],
         allowed_paths: vec!["data".to_string()],
@@ -674,4 +681,70 @@ fn peer_credentials_linux_or_clean_unsupported_stub_on_macos() {
         let err = peer_credentials(&a).unwrap_err();
         assert_eq!(err.code, ErrorCode::Enosys);
     }
+}
+
+#[test]
+fn catalog_validation_signing_and_semver_compatibility() {
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(
+        "x86_64".to_string(),
+        CatalogArchArtifact {
+            url: "https://github.com/rheatin/zora-modules/releases/download/v0.1.1/zora-mod-ap-ssh-0.1.1-x86_64-musl.tar.gz".to_string(),
+            archive_sha256: "b".repeat(64),
+            package_sha256: "c".repeat(64),
+            size_bytes: 512_000,
+            signature: None,
+        },
+    );
+    let mut index = CatalogIndex {
+        schema_version: CATALOG_SCHEMA_VERSION,
+        generated_at: 1_798_625_000,
+        modules: vec![CatalogModule {
+            id: "zora.ap.ssh".to_string(),
+            name: "AP SSH".to_string(),
+            description: "Read-only AP telemetry over SSH".to_string(),
+            version: "0.1.1".to_string(),
+            kind: ModuleKind::L2,
+            scope: ModuleScope::Remote,
+            min_zorad_version: Some("4.4.0".to_string()),
+            homepage: Some("https://github.com/rheatin/zora-modules".to_string()),
+            changelog: Some("Fix KB memory and qca_wlanconfig columns".to_string()),
+            artifacts,
+        }],
+        signature: None,
+    };
+    assert!(validate_catalog(&index).is_ok());
+
+    // Reject HTTP URL and bad arch.
+    let mut bad_http = index.clone();
+    bad_http.modules[0].artifacts.get_mut("x86_64").unwrap().url = "http://insecure.example/a.tar.gz".to_string();
+    assert!(validate_catalog(&bad_http).is_err());
+
+    let mut bad_arch = index.clone();
+    let art = bad_arch.modules[0].artifacts.remove("x86_64").unwrap();
+    bad_arch.modules[0].artifacts.insert("mipsel".to_string(), art);
+    assert!(validate_catalog(&bad_arch).is_err());
+
+    // Reject unsigned catalog verification.
+    let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+    let verifier = Ed25519Verifier::new(signing_key.verifying_key().to_bytes()).unwrap();
+    assert_eq!(index.verify_signature(&verifier).unwrap_err().code, ErrorCode::Esignature);
+
+    // Real Ed25519 sign + verify + tamper rejection.
+    let sig = signing_key.sign(&index.signing_bytes());
+    index.signature = Some(hex_encode(&sig.to_bytes()));
+    assert!(index.verify_signature(&verifier).is_ok());
+
+    let mut tampered = index.clone();
+    tampered.modules[0].version = "9.9.9".to_string();
+    assert_eq!(tampered.verify_signature(&verifier).unwrap_err().code, ErrorCode::Esignature);
+
+    // Semver ordering and compatibility checks.
+    assert_eq!(compare_semver("0.1.0", "0.1.1"), Some(std::cmp::Ordering::Less));
+    assert_eq!(compare_semver("v4.4.0", "4.4.0"), Some(std::cmp::Ordering::Equal));
+    assert_eq!(compare_semver("0.2.0-rc1", "0.2.0"), Some(std::cmp::Ordering::Less));
+    assert!(is_zorad_compatible("4.4.0", Some("4.4.0")));
+    assert!(is_zorad_compatible("4.5.0", Some("4.4.0")));
+    assert!(!is_zorad_compatible("4.3.9", Some("4.4.0")));
+    assert!(is_zorad_compatible("4.4.0", None));
 }
