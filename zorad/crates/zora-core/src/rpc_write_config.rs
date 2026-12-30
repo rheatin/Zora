@@ -2018,29 +2018,15 @@ impl ZoraDispatcher {
             // Flush all pending RAM/hot telemetry into the current DB before snapshotting it.
             let flush_now = now_unix_secs();
             self.flush_history_db_async(flush_now, true).await;
-            let prepared_temp = match self.prepare_history_db_migration(&new_path).await {
-                Ok(v) => v,
-                Err(e) => return err_resp(format!("history.db migration failed: {e}")),
-            };
-            if let Err(e) = write_json_atomic(&path, &pol_val, 0o644) {
-                if let Some(tmp) = prepared_temp.as_ref() {
-                    let _ = fs::remove_file(tmp);
-                }
-                return err_resp(format!("save failed: {e}"));
-            }
-            self.invalidate_path(&path);
+            let old_val = serde_json::to_value(&old_pol).unwrap_or(Value::Null);
             if let Err(e) = self
-                .finalize_history_db_migration(&new_path, prepared_temp)
+                .migrate_history_db_async(&new_path, &path, &pol_val, &old_val)
                 .await
             {
-                // Leave the old active DB intact and roll the policy file back so a
-                // restart cannot strand history on a half-migrated path.
-                if let Ok(old_val) = serde_json::to_value(&old_pol) {
-                    let _ = write_json_atomic(&path, &old_val, 0o644);
-                    self.invalidate_path(&path);
-                }
-                return err_resp(format!("history.db migration reopen failed: {e}"));
+                self.invalidate_path(&path);
+                return err_resp(format!("history.db migration failed: {e}"));
             }
+            self.invalidate_path(&path);
         } else {
             if let Err(e) = write_json_atomic(&path, &pol_val, 0o644) {
                 return err_resp(format!("save failed: {e}"));

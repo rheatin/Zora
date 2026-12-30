@@ -1570,6 +1570,21 @@ fn write_ledger_day(
     day_key: &str,
     day: &AppLedgerDay,
 ) -> Result<(), String> {
+    // Mirror the authoritative in-memory day exactly so a device key migration
+    // (e.g. IP -> MAC) or app deletion cannot leave stale duplicate rows in SQLite.
+    for table in [
+        "app_hourly",
+        "app_daily",
+        "ledger_devices",
+        "app_lasts",
+        "app_low",
+    ] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE day_key = ?1"),
+            params![day_key],
+        )
+        .map_err(|e| format!("reset ledger day {table} failed: {e}"))?;
+    }
     for (dev_key, dev) in &day.devs {
         tx.execute(
             "INSERT INTO ledger_devices(day_key, dev_key, ip, mac) VALUES(?1, ?2, ?3, ?4)

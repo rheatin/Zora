@@ -782,108 +782,242 @@ impl ZoraDispatcher {
         }
     }
 
-    /// Prepare a lossless DB copy at a temp file in `target`'s parent for live history_db_path
-    /// migration. The source DB stays open and untouched until `finalize_history_db_migration`.
-    pub(crate) async fn prepare_history_db_migration(
+    /// Atomically migrate the live SQLite history DB to `target` and write the new
+    /// `storage_policy.json` value while holding `self.history_db` for the entire
+    /// vacuum -> target/sidecar swap -> open_writable -> Option swap sequence.
+    /// On failure the old DB remains active and the policy file keeps its old value.
+    pub(crate) async fn migrate_history_db_async(
         &self,
         target: &Path,
-    ) -> Result<Option<PathBuf>, String> {
-        let db_arc = Arc::clone(&self.history_db);
-        let target = target.to_path_buf();
-        let ts = now_unix_secs();
-        let mut temp = PathBuf::from(format!("{}.migrate.tmp.{}", target.display(), ts));
-        let mut n = 1u64;
-        while temp.exists() {
-            temp = PathBuf::from(format!(
-                "{}.migrate.tmp.{}.{}",
-                target.display(),
-                ts,
-                n
-            ));
-            n += 1;
-        }
-        let temp_for_cleanup = temp.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(db) = guard.as_mut() else {
-                return Ok(None);
-            };
-            db.vacuum_into(&temp)?;
-            Ok(Some(temp))
-        })
-        .await;
-        match res {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => {
-                let _ = fs::remove_file(&temp_for_cleanup);
-                Err(e)
+        policy_path: &Path,
+        new_policy_val: &Value,
+        old_policy_val: &Value,
+    ) -> Result<bool, String> {
+        fn restore_target(
+            target: &Path,
+            installed_new: bool,
+            backup_main: &Option<PathBuf>,
+            backup_wal: &Option<PathBuf>,
+            backup_shm: &Option<PathBuf>,
+            target_preexisted: bool,
+            old_present: bool,
+        ) {
+            let target_wal = PathBuf::from(format!("{}-wal", target.display()));
+            let target_shm = PathBuf::from(format!("{}-shm", target.display()));
+            if installed_new {
+                let _ = fs::remove_file(target);
+                let _ = fs::remove_file(&target_wal);
+                let _ = fs::remove_file(&target_shm);
             }
-            Err(e) => {
-                let _ = fs::remove_file(&temp_for_cleanup);
-                Err(format!("history.db migration blocking task failed: {e}"))
+            if let Some(b) = backup_main {
+                let _ = fs::rename(b, target);
+            }
+            if let Some(b) = backup_wal {
+                let _ = fs::rename(b, &target_wal);
+            }
+            if let Some(b) = backup_shm {
+                let _ = fs::rename(b, &target_shm);
+            }
+            if !old_present && !target_preexisted && !installed_new {
+                let _ = fs::remove_file(target);
+                let _ = fs::remove_file(&target_wal);
+                let _ = fs::remove_file(&target_shm);
             }
         }
-    }
 
-    /// Finalize a prepared history_db_path migration: atomically move the copy into place,
-    /// open it, and swap the active HistoryDb + path. On failure the old DB remains active
-    /// and any replaced target is restored from its `.bak.<ts>` copy.
-    pub(crate) async fn finalize_history_db_migration(
-        &self,
-        target: &Path,
-        temp: Option<PathBuf>,
-    ) -> Result<(), String> {
         let db_arc = Arc::clone(&self.history_db);
         let target_owned = target.to_path_buf();
         let target_for_swap = target_owned.clone();
-        let had_temp = temp.is_some();
-        let res = tokio::task::spawn_blocking(move || -> Result<crate::history_db::HistoryDb, String> {
-            let mut backup: Option<PathBuf> = None;
-            if let Some(tmp) = temp.as_ref() {
-                if !tmp.exists() {
-                    return Err("history.db migration temporary file is missing".to_string());
-                }
-                if target_owned.exists() {
-                    let ts = now_unix_secs();
-                    let mut b = PathBuf::from(format!("{}.bak.{}", target_owned.display(), ts));
+        let policy_path = policy_path.to_path_buf();
+        let new_policy_val = new_policy_val.clone();
+        let old_policy_val = old_policy_val.clone();
+        let res = tokio::task::spawn_blocking(
+            move || -> Result<bool, String> {
+                let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let old_present = guard.is_some();
+                let target_preexisted = target_owned.exists();
+                let ts = now_unix_secs();
+                let mut backup_main: Option<PathBuf> = None;
+                let mut backup_wal: Option<PathBuf> = None;
+                let mut backup_shm: Option<PathBuf> = None;
+                let mut installed_new = false;
+
+                if old_present {
+                    let mut temp =
+                        PathBuf::from(format!("{}.migrate.tmp.{}", target_owned.display(), ts));
                     let mut n = 1u64;
-                    while b.exists() {
-                        b = PathBuf::from(format!("{}.bak.{}.{}", target_owned.display(), ts, n));
+                    while temp.exists()
+                        || PathBuf::from(format!("{}-wal", temp.display())).exists()
+                        || PathBuf::from(format!("{}-shm", temp.display())).exists()
+                    {
+                        temp = PathBuf::from(format!(
+                            "{}.migrate.tmp.{}.{}",
+                            target_owned.display(),
+                            ts,
+                            n
+                        ));
                         n += 1;
                     }
-                    fs::rename(&target_owned, &b)
-                        .map_err(|e| format!("cannot back up existing target history.db: {e}"))?;
-                    backup = Some(b);
-                }
-                if let Err(e) = fs::rename(tmp, &target_owned) {
-                    if let Some(b) = backup.as_ref() {
-                        let _ = fs::rename(b, &target_owned);
+                    let db = guard.as_mut().expect("old_present checked");
+                    if let Err(e) = db.vacuum_into(&temp) {
+                        let _ = fs::remove_file(&temp);
+                        return Err(e);
                     }
-                    let _ = fs::remove_file(tmp);
-                    return Err(format!("cannot move migrated history.db into place: {e}"));
-                }
-            }
-            match crate::history_db::HistoryDb::open_writable(&target_owned) {
-                Ok(db) => Ok(db),
-                Err(e) => {
-                    if had_temp {
-                        let _ = fs::remove_file(&target_owned);
+
+                    if target_owned.exists() {
+                        let mut backup = PathBuf::from(format!(
+                            "{}.bak.{}",
+                            target_owned.display(),
+                            ts
+                        ));
+                        let mut n = 1u64;
+                        while backup.exists()
+                            || PathBuf::from(format!("{}-wal", backup.display())).exists()
+                            || PathBuf::from(format!("{}-shm", backup.display())).exists()
+                        {
+                            backup = PathBuf::from(format!(
+                                "{}.bak.{}.{}",
+                                target_owned.display(),
+                                ts,
+                                n
+                            ));
+                            n += 1;
+                        }
+                        if let Err(e) = fs::rename(&target_owned, &backup) {
+                            let _ = fs::remove_file(&temp);
+                            return Err(format!(
+                                "cannot back up existing target history.db: {e}"
+                            ));
+                        }
+                        backup_main = Some(backup.clone());
+                        for suffix in ["-wal", "-shm"] {
+                            let src = PathBuf::from(format!(
+                                "{}{}",
+                                target_owned.display(),
+                                suffix
+                            ));
+                            if !src.exists() {
+                                continue;
+                            }
+                            let dst = PathBuf::from(format!(
+                                "{}{}",
+                                backup.display(),
+                                suffix
+                            ));
+                            if let Err(e) = fs::rename(&src, &dst) {
+                                restore_target(
+                                    &target_owned,
+                                    installed_new,
+                                    &backup_main,
+                                    &backup_wal,
+                                    &backup_shm,
+                                    target_preexisted,
+                                    old_present,
+                                );
+                                let _ = fs::remove_file(&temp);
+                                return Err(format!(
+                                    "cannot move stale target{} sidecar aside: {e}",
+                                    suffix
+                                ));
+                            }
+                            if suffix == "-wal" {
+                                backup_wal = Some(dst);
+                            } else {
+                                backup_shm = Some(dst);
+                            }
+                        }
+                    } else {
+                        // No target backup: stale target sidecars must be removed before
+                        // installing the migrated DB or SQLite could replay them onto it.
+                        for suffix in ["-wal", "-shm"] {
+                            let src = PathBuf::from(format!(
+                                "{}{}",
+                                target_owned.display(),
+                                suffix
+                            ));
+                            if src.exists() {
+                                if let Err(e) = fs::remove_file(&src) {
+                                    restore_target(
+                                        &target_owned,
+                                        installed_new,
+                                        &backup_main,
+                                        &backup_wal,
+                                        &backup_shm,
+                                        target_preexisted,
+                                        old_present,
+                                    );
+                                    let _ = fs::remove_file(&temp);
+                                    return Err(format!(
+                                        "cannot remove stale target{} sidecar: {e}",
+                                        suffix
+                                    ));
+                                }
+                            }
+                        }
                     }
-                    if let Some(b) = backup.as_ref() {
-                        let _ = fs::rename(b, &target_owned);
+
+                    if let Err(e) = fs::rename(&temp, &target_owned) {
+                        restore_target(
+                            &target_owned,
+                            installed_new,
+                            &backup_main,
+                            &backup_wal,
+                            &backup_shm,
+                            target_preexisted,
+                            old_present,
+                        );
+                        let _ = fs::remove_file(&temp);
+                        return Err(format!(
+                            "cannot move migrated history.db into place: {e}"
+                        ));
                     }
-                    Err(format!("cannot open migrated history.db: {e}"))
+                    installed_new = true;
                 }
-            }
-        })
+
+                let new_db = match crate::history_db::HistoryDb::open_writable(&target_owned) {
+                    Ok(db) => db,
+                    Err(e) => {
+                        restore_target(
+                            &target_owned,
+                            installed_new,
+                            &backup_main,
+                            &backup_wal,
+                            &backup_shm,
+                            target_preexisted,
+                            old_present,
+                        );
+                        return Err(format!("cannot open migrated history.db: {e}"));
+                    }
+                };
+                let sqlite_only = new_db.sqlite_only_enabled();
+
+                if let Err(e) =
+                    write_json_atomic(&policy_path, &new_policy_val, 0o644)
+                {
+                    drop(new_db);
+                    restore_target(
+                        &target_owned,
+                        installed_new,
+                        &backup_main,
+                        &backup_wal,
+                        &backup_shm,
+                        target_preexisted,
+                        old_present,
+                    );
+                    let _ = write_json_atomic(&policy_path, &old_policy_val, 0o644);
+                    return Err(format!("save failed: {e}"));
+                }
+
+                // Drop the old HistoryDb (and any uncheckpointed WAL cleanup) on this
+                // blocking thread, never on the Tokio worker thread.
+                let old_db = (*guard).replace(new_db);
+                drop(old_db);
+                Ok(sqlite_only)
+            },
+        )
         .await
-        .map_err(|e| format!("history.db migration finalize blocking task failed: {e}"))?;
-        let new_db = res?;
-        let sqlite_only = new_db.sqlite_only_enabled();
-        {
-            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(new_db);
-        }
+        .map_err(|e| format!("history.db migration blocking task failed: {e}"))?;
+        let sqlite_only = res?;
         {
             let mut w = self
                 .history_db_path
@@ -895,7 +1029,7 @@ impl ZoraDispatcher {
             .store(sqlite_only, Ordering::Release);
         self.last_history_db_flush_ts
             .store(now_unix_secs().max(1), Ordering::Release);
-        Ok(())
+        Ok(sqlite_only)
     }
 
     /// Load the hot JSON ledger and seamlessly merge SQLite historical days/ranges without

@@ -10642,6 +10642,64 @@ exec sleep 60
             disp2.load_proxy_ledger_doc().proxy.get("Proxy").copied(),
             Some(500)
         );
+
+        // Round-trip A -> B -> A with a non-empty stale A-wal / A-shm proving zero data
+        // loss and that stale sidecars are moved aside instead of replayed onto the new DB.
+        disp2.record_app_flow_deltas(
+            now + 2,
+            &[FlowDeltaEvent {
+                dev_ip: "192.168.1.10".to_string(),
+                dst_ip: "93.184.216.34".to_string(),
+                domain: "video.example.com".to_string(),
+                app: "VideoApp".to_string(),
+                up: 50,
+                dn: 250,
+                is_proxy: true,
+                outbound: "Proxy".to_string(),
+                node: "HK-01".to_string(),
+            }],
+        );
+        disp2.flush_history_db(now + 3, true);
+        let old_wal = PathBuf::from(format!("{}-wal", old_path.display()));
+        let old_shm = PathBuf::from(format!("{}-shm", old_path.display()));
+        fs::write(&old_wal, b"stale-a-wal-bytes").unwrap();
+        fs::write(&old_shm, b"stale-a-shm-bytes").unwrap();
+        let old_s = old_path.to_string_lossy().into_owned();
+        let back = disp2
+            .rpc_storagepolicyset(&json!({"payload": {"history_db_path": old_s}}))
+            .await;
+        assert_eq!(back["success"], json!(true), "{back}");
+        assert_eq!(disp2.active_history_db_path(), old_path);
+        assert_eq!(disp2.configured_history_db_path(), old_path);
+        assert_eq!(disp2.rpc_appstats(&json!({"range": "today"}))["total_bytes"], json!(800));
+        assert_eq!(
+            disp2.rpc_devapps(&json!({"ip": "192.168.1.10", "range": "today"}))["total_bytes"],
+            json!(800)
+        );
+        let mut found_wal_backup = false;
+        let mut found_shm_backup = false;
+        for entry in fs::read_dir(dir.state()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("history.db.bak.") && name.ends_with("-wal") {
+                assert_eq!(fs::read(entry.path()).unwrap(), b"stale-a-wal-bytes");
+                found_wal_backup = true;
+            }
+            if name.starts_with("history.db.bak.") && name.ends_with("-shm") {
+                assert_eq!(fs::read(entry.path()).unwrap(), b"stale-a-shm-bytes");
+                found_shm_backup = true;
+            }
+        }
+        assert!(found_wal_backup, "stale A-wal must be moved to the backup sidecar");
+        assert!(found_shm_backup, "stale A-shm must be moved to the backup sidecar");
+        if let Ok(bytes) = fs::read(&old_wal) {
+            assert_ne!(bytes, b"stale-a-wal-bytes");
+        }
+
+        drop(disp2);
+        let disp3 = build_test_dispatcher(&dir, false).await;
+        assert_eq!(disp3.active_history_db_path(), old_path);
+        assert_eq!(disp3.configured_history_db_path(), old_path);
+        assert_eq!(disp3.rpc_appstats(&json!({"range": "today"}))["total_bytes"], json!(800));
     }
 
     #[tokio::test]
