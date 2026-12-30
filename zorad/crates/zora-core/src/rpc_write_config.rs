@@ -1449,11 +1449,13 @@ impl ZoraDispatcher {
         let _ = fs::remove_file(&devmeta);
         self.invalidate_path(&devmeta);
 
-        // Best-effort update presence name in tmpfs & flash presence docs
-        for p_path in [
-            self.tmp_path("zora-presence.json"),
-            self.state_path("presence.json"),
-        ] {
+        // Best-effort update presence name in tmpfs (and legacy flash backup when not SQLite-only).
+        let sqlite_only = self.sqlite_only_history();
+        let mut presence_paths = vec![self.tmp_path("zora-presence.json")];
+        if !sqlite_only {
+            presence_paths.push(self.state_path("presence.json"));
+        }
+        for p_path in presence_paths {
             if let Some(Value::Object(mut doc)) = read_json_value_fresh(&p_path) {
                 let mut changed = false;
                 if let Some(Value::Object(devs)) = doc.get_mut("devs") {
@@ -1623,20 +1625,36 @@ impl ZoraDispatcher {
             return err_resp("confirmation required: confirm=yes");
         }
         let target = param_str(params, "target", "").trim().to_ascii_lowercase();
-        let db_path = self.state_path("history.db");
+        let db_path = self.history_db_path.clone();
         let db_before = crate::history_db::db_total_bytes(&db_path);
         let mut freed = match self.clean_storage_target(&target) {
             Ok(bytes) => bytes,
             Err(e) => return err_resp(e),
         };
-        let _ = match target.as_str() {
-            "traffic" | "presence" | "appstats" | "devapps" | "history" | "history_db"
-            | "historydb" | "history-db" | "sqlite" => {
-                self.clear_history_db_target_async(&target).await
+        match target.as_str() {
+            "history" | "history_db" | "historydb" | "history-db" | "sqlite" => {
+                let _ = self.clear_history_db_target_async(&target).await;
+                self.reset_appstats_memory(true);
+                let _ = self.reset_traffic_files_inner(false);
+                let _ = fs::remove_file(self.tmp_path("zora-presence.json"));
+                self.invalidate_path(&self.tmp_path("zora-presence.json"));
             }
-            "all" => self.clear_history_db_target_async("history").await,
-            _ => 0,
-        };
+            "all" => {
+                let _ = self.clear_history_db_target_async("history").await;
+                self.reset_appstats_memory(true);
+                let _ = self.reset_traffic_files_inner(false);
+            }
+            "appstats" | "devapps" => {
+                let _ = self.clear_history_db_target_async(&target).await;
+            }
+            "traffic" | "presence" | "proxyledger" => {
+                let _ = self.clear_history_db_target_async(&target).await;
+                if target == "proxyledger" {
+                    // memory already cleared by mutate_app_ledger; keep DB synced via that path.
+                }
+            }
+            _ => {}
+        }
         let db_after = crate::history_db::db_total_bytes(&db_path);
         freed = freed.saturating_add(db_before.saturating_sub(db_after));
         self.cache.clear();
@@ -1692,7 +1710,7 @@ impl ZoraDispatcher {
             "traffic" => {
                 let paths = self.traffic_storage_paths();
                 let before: u64 = paths.iter().map(|p| stat_file_bytes(p)).sum();
-                self.reset_traffic_files_inner()?;
+                self.reset_traffic_files_inner(true)?;
                 let after: u64 = paths.iter().map(|p| stat_file_bytes(p)).sum();
                 Ok(before.saturating_sub(after))
             }
@@ -1844,6 +1862,16 @@ impl ZoraDispatcher {
                 })?;
                 let _ = fs::remove_file(&dest_tmp);
                 self.invalidate_path(&dest_tmp);
+                if self.sqlite_only_history() {
+                    let _ = fs::remove_file(&appstat);
+                    let _ = fs::remove_file(&appstat_tmp);
+                    let _ = fs::remove_file(&dev_tmp);
+                    let _ = fs::remove_file(&dev_ckpt);
+                    self.invalidate_path(&appstat);
+                    self.invalidate_path(&appstat_tmp);
+                    self.invalidate_path(&dev_tmp);
+                    self.invalidate_path(&dev_ckpt);
+                }
                 write_json_atomic(&appips, &json!({}), 0o644)
                     .map_err(|e| format!("cannot save app_ips: {e}"))?;
                 self.invalidate_path(&appips);
@@ -1865,7 +1893,22 @@ impl ZoraDispatcher {
                 wd.join("delta.wal"),
                 wd.join("delta.wal.tmp"),
             ])),
-            "history" | "history_db" | "historydb" | "history-db" | "sqlite" => Ok(0),
+            "history" | "history_db" | "historydb" | "history-db" | "sqlite" => {
+                Ok(self.remove_paths_counting(&[
+                    sd.join("appstats.json"),
+                    sd.join("devapps.json"),
+                    sd.join("traffic_history.json"),
+                    sd.join("traffic_mins.json"),
+                    sd.join("presence.json"),
+                    td.join("zora-appstats.json"),
+                    td.join("zora-devapps.json"),
+                    td.join("zora-traffic-hist.json"),
+                    td.join("zora-traffic-mins.json"),
+                    td.join("zora-traffic-mincur.json"),
+                    td.join("zora-presence.json"),
+                    td.join("zora-app-dests.json"),
+                ]))
+            }
             "all" => {
                 let mut total = 0u64;
                 for sub in [
@@ -1906,6 +1949,22 @@ impl ZoraDispatcher {
         let mut pol: StoragePolicy =
             read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
         for (k, v) in raw {
+            if k == "history_db_path" {
+                let Some(raw_path) = v.as_str() else {
+                    return err_resp("invalid history_db_path: must be a string");
+                };
+                match crate::state::validate_history_db_path(raw_path, &self.cfg.state_dir) {
+                    Ok(p) => {
+                        pol.history_db_path = if raw_path.trim().is_empty() {
+                            String::new()
+                        } else {
+                            p.to_string_lossy().into_owned()
+                        };
+                    }
+                    Err(e) => return err_resp(format!("invalid history_db_path: {e}")),
+                }
+                continue;
+            }
             let Some(f) = parse_finite_f64(&v) else {
                 return err_resp(format!("invalid value for {k}"));
             };
@@ -2721,7 +2780,7 @@ impl ZoraDispatcher {
         if let Err(e) = self.ensure_writable("trafficreset") {
             return json!({"success": false, "error": e});
         }
-        if let Err(e) = self.reset_traffic_files_inner() {
+        if let Err(e) = self.reset_traffic_files_inner(false) {
             return err_resp(e);
         }
         let _ = self.clear_history_db_target_async("traffic").await;
@@ -2761,25 +2820,32 @@ impl ZoraDispatcher {
         ]
     }
 
-    fn reset_traffic_files_inner(&self) -> Result<(), String> {
+    pub(crate) fn reset_traffic_files_inner(&self, clean_backups: bool) -> Result<(), String> {
         let empty = json!({
             "hours": {},
             "days": {},
             "updated": now_unix_secs(),
         });
+        let sqlite_only = self.sqlite_only_history();
         let hist_tmp = self.tmp_path("zora-traffic-hist.json");
         let hist_flash = self.state_path("traffic_history.json");
         write_json_atomic(&hist_tmp, &empty, 0o644)
             .map_err(|e| format!("cannot reset tmp traffic history: {e}"))?;
-        write_json_atomic(&hist_flash, &empty, 0o644)
-            .map_err(|e| format!("cannot reset flash traffic history: {e}"))?;
         self.invalidate_path(&hist_tmp);
-        self.invalidate_path(&hist_flash);
+        if !sqlite_only {
+            write_json_atomic(&hist_flash, &empty, 0o644)
+                .map_err(|e| format!("cannot reset flash traffic history: {e}"))?;
+            self.invalidate_path(&hist_flash);
+        } else if clean_backups {
+            let _ = fs::remove_file(&hist_flash);
+            let _ = fs::remove_file(self.state_path("traffic_mins.json"));
+            self.invalidate_path(&hist_flash);
+            self.invalidate_path(&self.state_path("traffic_mins.json"));
+        }
 
         for p in [
             self.tmp_path("zora-traffic-mins.json"),
             self.tmp_path("zora-traffic-mincur.json"),
-            self.state_path("traffic_mins.json"),
             self.tmp_path("zora-traffic-honk.json"),
             self.tmp_path("zora-honk-seen.json"),
             self.tmp_path("zora-traffic-ct.json"),
@@ -2790,6 +2856,10 @@ impl ZoraDispatcher {
         ] {
             let _ = fs::remove_file(&p);
             self.invalidate_path(&p);
+        }
+        if !sqlite_only {
+            let _ = fs::remove_file(self.state_path("traffic_mins.json"));
+            self.invalidate_path(&self.state_path("traffic_mins.json"));
         }
         self.reset_traffic_ram_state();
         Ok(())
@@ -3676,7 +3746,43 @@ mod tests {
     #[tokio::test]
     async fn test_storageclean_and_storagepolicyset() {
         let td = TestDir::new("storage");
+        let state = td.state_dir();
+        // Seed files across state_dir before first boot (dates relative to now).
+        let seed_now = now_unix_secs() as i64;
+        let mut pdays_seed = Map::new();
+        for off in 1..=8i64 {
+            pdays_seed.insert(
+                crate::state::format_local_day(seed_now - off * 86_400),
+                json!({"g": {"Proxy": off as u64}, "n": {}, "h": {}}),
+            );
+        }
+        let mut hist_seed = Map::new();
+        for off in 1..=4i64 {
+            hist_seed.insert(
+                crate::state::format_local_day(seed_now - off * 86_400),
+                json!({"apps": {"A": 1}, "dev": {"192.168.1.2": {"A": 1}}}),
+            );
+        }
+        write_json_atomic(
+            &state.join("appstats.json"),
+            &json!({
+                "apps": {"YouTube": 500},
+                "proxy": {"Proxy": 900},
+                "pdays": Value::Object(pdays_seed),
+                "hist": Value::Object(hist_seed)
+            }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(&state.join("presence.json"), &json!({"devs": {}}), 0o644)
+            .unwrap();
+        write_json_atomic(&state.join("dnshits.json"), &json!({"hours": {}}), 0o644)
+            .unwrap();
+        write_json_atomic(&state.join("wan_pulse.json"), &json!({"ts": 1}), 0o644)
+            .unwrap();
+        write_text_atomic(&state.join("login.log"), "line1\nline2\n", 0o600).unwrap();
         let disp = build_dispatcher(&td, false).await;
+        write_bytes_atomic(&disp.cfg.wal_dir.join("delta.wal"), b"wal-bytes", 0o600).unwrap();
 
         // Require confirm
         let no_confirm = disp.rpc_storageclean(&json!({"target": "all"})).await;
@@ -3685,32 +3791,6 @@ mod tests {
             .rpc_storageclean(&json!({"target": "all", "confirm": "no"}))
             .await;
         assert_eq!(false_confirm["success"], false);
-
-        // Seed files across state_dir, tmp_dir, and wal_dir
-        write_json_atomic(
-            &disp.state_path("appstats.json"),
-            &json!({
-                "apps": {"YouTube": 500},
-                "proxy": {"Proxy": 900},
-                "pdays": {"2026-01-01": {}, "2026-01-02": {}, "2026-01-03": {}, "2026-01-04": {}, "2026-01-05": {}, "2026-01-06": {}, "2026-01-07": {}, "2026-01-08": {}},
-                "hist": {
-                    "2026-01-01": {"apps": {"A": 1}, "dev": {"192.168.1.2": {"A": 1}}},
-                    "2026-01-02": {"apps": {"A": 1}, "dev": {"192.168.1.2": {"A": 1}}},
-                    "2026-01-03": {"apps": {"A": 1}, "dev": {"192.168.1.2": {"A": 1}}},
-                    "2026-01-04": {"apps": {"A": 1}, "dev": {"192.168.1.2": {"A": 1}}}
-                }
-            }),
-            0o644,
-        )
-        .unwrap();
-        write_json_atomic(&disp.state_path("presence.json"), &json!({"devs": {}}), 0o644)
-            .unwrap();
-        write_json_atomic(&disp.state_path("dnshits.json"), &json!({"hours": {}}), 0o644)
-            .unwrap();
-        write_json_atomic(&disp.state_path("wan_pulse.json"), &json!({"ts": 1}), 0o644)
-            .unwrap();
-        write_text_atomic(&disp.state_path("login.log"), "line1\nline2\n", 0o600).unwrap();
-        write_bytes_atomic(&disp.cfg.wal_dir.join("delta.wal"), b"wal-bytes", 0o600).unwrap();
 
         // storagepolicyset rejects unknown field and clamps valid fields
         assert_eq!(
@@ -3727,19 +3807,23 @@ mod tests {
         assert_eq!(pol_res["policy"]["app_days"], 3); // clamped to min 3
         assert_eq!(pol_res["policy"]["log_max_kb"], 16384); // clamped to max 16384
         // Verify unified ledger migrated, pdays pruned to 7, days pruned to 3
-        let st_after_pol = read_json_object_fresh(&disp.state_path("appstats.json"));
-        assert_eq!(st_after_pol["v"], json!(2));
-        assert_eq!(st_after_pol["pdays"].as_object().unwrap().len(), 7);
-        assert_eq!(st_after_pol["days"].as_object().unwrap().len(), 3);
+        let today = crate::state::format_local_day(now_unix_secs() as i64);
+        let ledger_after_pol = disp.load_ledger_merged_range(&today, None, None);
+        assert_eq!(ledger_after_pol.pdays.len(), 7);
+        assert_eq!(ledger_after_pol.days.len(), 3);
 
         // Clean appstats preserves proxyledger
         let cl_app = disp
             .rpc_storageclean(&json!({"target": "appstats", "confirm": "yes"}))
             .await;
         assert_eq!(cl_app["success"], true);
-        let st_after_app = read_json_object_fresh(&disp.state_path("appstats.json"));
-        assert!(st_after_app["days"].as_object().unwrap().is_empty());
-        assert_eq!(st_after_app["proxy"]["Proxy"], 900);
+        let ledger_after_app = disp.load_ledger_merged_range(&today, None, None);
+        assert!(ledger_after_app.days.is_empty());
+        assert_eq!(
+            disp.load_proxy_ledger_doc().proxy.get("Proxy").copied(),
+            Some(900)
+        );
+        assert!(!disp.state_path("appstats.json").exists());
 
         // Clean wal specifically
         let cl_wal = disp
@@ -4239,9 +4323,11 @@ mod tests {
         assert_eq!(tr["success"], true);
         assert_eq!(tr["reset"], true);
         assert!(!disp.tmp_path("zora-traffic-live.json").exists());
-        let hist = read_json_object_fresh(&disp.state_path("traffic_history.json"));
-        assert!(hist["hours"].as_object().unwrap().is_empty());
-        assert!(hist["days"].as_object().unwrap().is_empty());
+        // SQLite-only keeps legacy flash backup untouched; hot tmp history is empty and DB cleared.
+        assert!(disp.state_path("traffic_history.json").exists());
+        let tmp_hist = read_json_object_fresh(&disp.tmp_path("zora-traffic-hist.json"));
+        assert!(tmp_hist["hours"].as_object().unwrap().is_empty());
+        assert!(tmp_hist["days"].as_object().unwrap().is_empty());
     }
 
     #[cfg(unix)]
@@ -4496,7 +4582,11 @@ mod tests {
             0o644,
         )
         .unwrap();
-        write_json_atomic(&td.tmp_dir().join("zora-appstats.json"), &appstats, 0o644).unwrap();
+        crate::scheduler::set_appstats_memory_ledger_for_test(
+            &disp.cfg.state_dir,
+            &disp.cfg.tmp_dir,
+            serde_json::from_value(appstats.clone()).unwrap(),
+        );
         write_json_atomic(
             &td.tmp_dir().join("zora-presence.json"),
             &json!({

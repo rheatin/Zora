@@ -4295,7 +4295,6 @@ mod tests {
     async fn test_proxyledgerprune_stale_and_all() {
         let sd = TestDir::new("pprune-state");
         let td = TestDir::new("pprune-tmp");
-        let disp = make_dispatcher(sd.path(), td.path(), false).await;
 
         fs::write(
             sd.path().join("appstats.json"),
@@ -4327,6 +4326,7 @@ mod tests {
         )
         .unwrap();
 
+        let disp = make_dispatcher(sd.path(), td.path(), false).await;
         assert_eq!(
             disp.rpc_proxyledgerprune(&json!({"mode": "invalid"}))["success"],
             false
@@ -4342,12 +4342,12 @@ mod tests {
         assert_eq!(rs["removed_hosts"], 2);
         assert_eq!(rs["removed_budgets"], 2);
 
-        let after_stale = read_json_object_fresh(&sd.path().join("appstats.json"));
-        assert!(after_stale["proxy"].get("Proxy").is_some());
-        assert!(after_stale["proxy"].get("direct").is_none());
-        assert!(after_stale["node"].get("HK-01").is_some());
-        assert!(after_stale["ph"].get("keep.example.com").is_some());
-        assert!(after_stale["ph"].get("drop.example.com").is_none());
+        let after_stale = disp.load_proxy_ledger_doc();
+        assert!(after_stale.proxy.contains_key("Proxy"));
+        assert!(!after_stale.proxy.contains_key("direct"));
+        assert!(after_stale.node.contains_key("HK-01"));
+        assert!(after_stale.ph.contains_key("keep.example.com"));
+        assert!(!after_stale.ph.contains_key("drop.example.com"));
 
         let ra = disp.rpc_proxyledgerprune(&json!({"mode": "all"}));
         assert_eq!(ra["success"], true);
@@ -4356,10 +4356,10 @@ mod tests {
         assert_eq!(ra["removed_nodes"], 1);
         assert_eq!(ra["removed_hosts"], 1);
 
-        let after_all = read_json_object_fresh(&sd.path().join("appstats.json"));
-        assert_eq!(after_all["proxy"].as_object().unwrap().len(), 0);
-        assert_eq!(after_all["node"].as_object().unwrap().len(), 0);
-        assert_eq!(after_all["ph"].as_object().unwrap().len(), 0);
+        let after_all = disp.load_proxy_ledger_doc();
+        assert_eq!(after_all.proxy.len(), 0);
+        assert_eq!(after_all.node.len(), 0);
+        assert_eq!(after_all.ph.len(), 0);
     }
 
     #[tokio::test]

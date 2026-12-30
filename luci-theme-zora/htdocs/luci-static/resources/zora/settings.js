@@ -6931,16 +6931,22 @@ return baseclass.extend({
 					|| !!(zrpc && typeof zrpc.supports1sSampling === 'function' && zrpc.supports1sSampling())
 					|| !!(zrpc && typeof zrpc.supportsLive1s === 'function' && zrpc.supportsLive1s());
 				var hasItems = !!(st && Array.isArray(st.items));
-				var hasHistoryDb = hasItems && st.items.some(function(i) { return !!(i && i.id === 'history_db'); });
-				var hasSqlite = hasHistoryDb || supports1s || !hasItems;
-				var has1s = supports1s || (!capsLoaded && hasSqlite);
-				return { hasSqlite: hasSqlite, has1s: has1s };
+				var hasHistoryDbItem = hasItems && st.items.some(function(i) { return !!(i && i.id === 'history_db'); });
+				var hasHistoryDb = hasHistoryDbItem;
+				var sqliteOnly = !!(caps && (caps.sqlite_only === true || caps.history_mode === 'sqlite'))
+					|| !!(st && (st.sqlite_only === true || st.history_mode === 'sqlite'))
+					|| (hasItems && st.items.some(function(i) { return !!(i && i.id === 'history_db' && i.sqlite_only === true); }));
+				var hasSqlite = hasHistoryDb || supports1s || sqliteOnly || !hasItems;
+				var has1s = supports1s || (!capsLoaded && hasSqlite && !sqliteOnly);
+				return { hasSqlite: hasSqlite, has1s: has1s, sqliteOnly: sqliteOnly };
 			};
 			// Empirically calibrated x86_64-musl (mallocng) VmRSS, SQLite WAL & gzip archive model (R^2 >= 0.998)
 			var calcPolicyBudget = function(p) {
 				var opts = arguments[1] || getBudgetCaps();
 				var hasSqlite = opts.hasSqlite !== false;
 				var has1s = opts.has1s !== undefined ? !!opts.has1s : hasSqlite;
+				var hasSqliteOnly = opts.sqliteOnly === true || opts.sqlite_only === true
+					|| opts.history_mode === 'sqlite' || opts.historyMode === 'sqlite';
 				var d1m = p['1m'], d1h = p['1h'], d1d = p['1d'], dld = p.ld, dapp = p.app, dpr = p.pr, ddh = p.dh, dwp = p.wp;
 				var kb = p.kb, ev = p.ev, dl = p.dl, fl = p.fl;
 				var m2s = p.ts2s, bsec = normBsec(p.bsec), hours = p.tsH, flows = p.tsF, archiveDays = p.tsA;
@@ -6963,7 +6969,10 @@ return baseclass.extend({
 					var appHr = Math.min(dapp, 90);
 					var appFold = Math.max(0, dapp - 90);
 					sqliteFlash = 0.40 + (d1m * 44.44 + d1h * 32.57 + d1d * 1.36 + appHr * 203.48 + appFold * 47.72 + dpr * 8.16) / 1024;
-					jsonFlash = (d1m * 60.96 + d1h * 26.16 + d1d * 1.11 + appHr * 128.8 + appFold * 25.09 + dpr * 6.51) / 1024;
+					// SQLite-only history: legacy full-cycle JSON history files are no longer written.
+					if (!hasSqliteOnly) {
+						jsonFlash = (d1m * 60.96 + d1h * 26.16 + d1d * 1.11 + appHr * 128.8 + appFold * 25.09 + dpr * 6.51) / 1024;
+					}
 				} else {
 					var appHrV3 = Math.min(dapp, 7);
 					var appFoldV3 = Math.max(0, dapp - 7);
@@ -7005,7 +7014,7 @@ return baseclass.extend({
 					diskPerDay: perDayTyp, perDayTyp: perDayTyp, diskPerDayPeak: perDayPeak, perDayPeak: perDayPeak,
 					diskArchive: diskTsTyp, diskTsTyp: diskTsTyp, diskArchivePeak: diskTsPeak, diskTsPeak: diskTsPeak,
 					diskTotal: diskTotal, diskPeak: diskPeak,
-					hasSqlite: hasSqlite, has1s: has1s
+					hasSqlite: hasSqlite, has1s: has1s, sqliteOnly: hasSqliteOnly
 				};
 			};
 			var getRouterRamMb = function() {

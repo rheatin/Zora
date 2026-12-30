@@ -5174,6 +5174,12 @@ game.example.gg\tBetaGame\t2
     #[tokio::test]
     async fn test_appseed_preserves_custom_and_appdel_confirm_protection() {
         let env = TestEnv::new("seed_del");
+        write_json_atomic(
+            &env.state.join("appstats.json"),
+            &json!({"day": "2026-12-28", "apps": {"UserCustomApp": 1234, "GitHub": 999}}),
+            0o644,
+        )
+        .unwrap();
         let disp = env.dispatcher(false).await;
 
         let created = disp.rpc_sigadd(&json!({"name": "UserCustomApp", "host": "my.custom.dev"}));
@@ -5207,28 +5213,22 @@ game.example.gg\tBetaGame\t2
             0o644,
         )
         .unwrap();
-        write_json_atomic(
-            &env.state.join("appstats.json"),
-            &json!({"day": "2026-12-28", "apps": {"UserCustomApp": 1234, "GitHub": 999}}),
-            0o644,
-        )
-        .unwrap();
-
         let del = disp.rpc_appdel(&json!({"id": custom_id, "confirm": true}));
         assert_eq!(del["success"], true);
 
         let q = read_json_object_fresh(&env.state.join("app_qos.json"));
         assert_eq!(q["rules"].as_array().unwrap().len(), 0);
-        let st_val: Value = serde_json::from_value(Value::Object(
-            read_json_object_fresh(&env.state.join("appstats.json")),
-        ))
-        .unwrap();
-        let ledger: crate::app_ledger::AppLedgerDoc =
-            serde_json::from_value(st_val).unwrap();
+        let ledger = disp.load_ledger_merged_range(
+            "2026-12-28",
+            Some("2026-12-28"),
+            Some("2026-12-28"),
+        );
         let day = &ledger.days["2026-12-28"];
         let apps = day.app_rows();
         assert!(!apps.contains_key("UserCustomApp"));
         assert_eq!(apps["GitHub"].b, 999);
+        // Legacy JSON backup is preserved (cleanable via storageclean, never silently deleted).
+        assert!(env.state.join("appstats.json").exists());
     }
 
     #[tokio::test]

@@ -2410,9 +2410,11 @@ impl ZoraDispatcher {
         let sd = &self.cfg.state_dir;
         let td = &self.cfg.tmp_dir;
 
+        let sqlite_only = self.sqlite_only_history();
         let appstat = sd.join("appstats.json");
         let appips = sd.join("app_ips.json");
-        let history_db_flash = crate::history_db::history_db_paths(sd);
+        let history_db_flash =
+            crate::history_db::history_db_paths_at(&self.history_db_path);
 
         let traffic_flash = vec![sd.join("traffic_history.json"), sd.join("traffic_mins.json")];
         let traffic_tmpfs = vec![
@@ -2526,9 +2528,17 @@ impl ZoraDispatcher {
             &mut seen_tmpfs,
         );
 
-        // 2. proxyledger (embedded inside appstats.json; NOT added to seen_flash)
+        // 2. proxyledger (legacy JSON or SQLite proxy tables; NOT added to seen_flash)
         let appstat_read = self.appstats_read_path();
-        let pl_slim: AppStatsLedgerSlim = read_json_typed(&appstat_read).unwrap_or_default();
+        let pl_slim: AppStatsLedgerSlim = if sqlite_only {
+            let doc = self.load_proxy_ledger_doc();
+            serde_json::to_value(&doc)
+                .ok()
+                .and_then(|v| serde_json::from_value::<AppStatsLedgerSlim>(v).ok())
+                .unwrap_or_default()
+        } else {
+            read_json_typed(&appstat_read).unwrap_or_default()
+        };
         let pl_count_sum =
             pl_slim.proxy.keys + pl_slim.node.keys + pl_slim.ph.keys + pl_slim.pdays.keys;
         let pl_est: u64 = if pl_count_sum > 0 {
@@ -2618,6 +2628,13 @@ impl ZoraDispatcher {
             &mut seen_flash,
             &mut seen_tmpfs,
         );
+        if let Some(Value::Object(obj)) = items.last_mut() {
+            obj.insert("sqlite_only".to_string(), json!(sqlite_only));
+            obj.insert(
+                "history_mode".to_string(),
+                json!(if sqlite_only { "sqlite" } else { "json" }),
+            );
+        }
 
         // 6. loginlog
         push_item(
@@ -2794,6 +2811,10 @@ impl ZoraDispatcher {
             "success": true,
             "running": true,
             "ok": true,
+            "sqlite_only": sqlite_only,
+            "history_mode": if sqlite_only { "sqlite" } else { "json" },
+            "storage_tier": self.storage_tier(),
+            "history_db_path": self.configured_history_db_path().to_string_lossy(),
             "flash_total_bytes": flash_total,
             "tmpfs_total_bytes": tmpfs_total,
             "policy": pol,
@@ -4181,7 +4202,13 @@ impl ZoraDispatcher {
         let hist: TrafficHistReportSlim =
             read_json_typed(&self.tmp_path("zora-traffic-hist.json"))
                 .filter(|h: &TrafficHistReportSlim| !h.days.is_empty())
-                .or_else(|| read_json_typed(&self.state_path("traffic_history.json")))
+                .or_else(|| {
+                    if self.sqlite_only_history() {
+                        None
+                    } else {
+                        read_json_typed(&self.state_path("traffic_history.json"))
+                    }
+                })
                 .unwrap_or_default();
 
         let now = now_unix_secs() as i64;
@@ -5288,7 +5315,7 @@ mod tests {
         fs::create_dir_all(&state_dir).unwrap();
         fs::create_dir_all(&tmp_dir).unwrap();
 
-        let appstats_json = r#"{"proxy":{"HK":100,"US":200},"node":{"n1":100},"ph":{"a.com":50},"pdays":{"2026-12-27":{"g":{"HK":100}}}}"#;
+        let appstats_json = r#"{"proxy":{"HK":100,"US":200},"node":{"n1":100},"ph":{"a.com":{"b":50}},"pdays":{"2026-12-27":{"g":{"HK":100}}}}"#;
         fs::write(state_dir.join("appstats.json"), appstats_json).unwrap();
         fs::write(state_dir.join("traffic_history.json"), r#"{"days":{}}"#).unwrap();
         fs::write(tmp_dir.join("zora-events.log"), "{\"ts\":1}\n").unwrap();

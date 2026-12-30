@@ -80,7 +80,13 @@ impl ZoraDispatcher {
         let mut hist: TrafficHistTotalsSlim =
             read_json_typed::<TrafficHistTotalsSlim>(&self.tmp_path("zora-traffic-hist.json"))
                 .filter(|h| h.hours.is_some() || h.days.is_some())
-                .or_else(|| read_json_typed(&self.state_path("traffic_history.json")))
+                .or_else(|| {
+                    if self.sqlite_only_history() {
+                        None
+                    } else {
+                        read_json_typed(&self.state_path("traffic_history.json"))
+                    }
+                })
                 .unwrap_or_default();
         {
             let guard = self
@@ -585,10 +591,15 @@ impl ZoraDispatcher {
         let (_, _, _, hr, _) = local_ymdh_min(now);
         let now_hour = format!("{hr:02}");
 
+        let sqlite_only = self.sqlite_only_history();
         let mut hist = read_traffic_hist_for_ip(&self.tmp_path("zora-traffic-hist.json"), &norm_ip)
             .filter(|h| !h.days.is_empty() || !h.hours.is_empty())
             .or_else(|| {
-                read_traffic_hist_for_ip(&self.state_path("traffic_history.json"), &norm_ip)
+                if sqlite_only {
+                    None
+                } else {
+                    read_traffic_hist_for_ip(&self.state_path("traffic_history.json"), &norm_ip)
+                }
             })
             .unwrap_or_default();
         {
@@ -1371,8 +1382,15 @@ impl ZoraDispatcher {
             });
         }
 
-        let st: AppStatsLedgerSlim =
-            read_json_typed(&self.appstats_read_path()).unwrap_or_default();
+        let st: AppStatsLedgerSlim = if self.sqlite_only_history() {
+            let doc = self.load_proxy_ledger_doc();
+            serde_json::to_value(&doc)
+                .ok()
+                .and_then(|v| serde_json::from_value::<AppStatsLedgerSlim>(v).ok())
+                .unwrap_or_default()
+        } else {
+            read_json_typed(&self.appstats_read_path()).unwrap_or_default()
+        };
         let raw_budgets = self
             .cache
             .load_object_or_empty(&self.state_path("proxy_budget.json"));
@@ -1714,7 +1732,13 @@ impl ZoraDispatcher {
                         || d.m.as_ref().is_some_and(|m| !m.is_empty())
                         || d.last_flush > 0
                 })
-                .or_else(|| read_json_typed(&self.state_path("traffic_mins.json")))
+                .or_else(|| {
+                    if self.sqlite_only_history() {
+                        None
+                    } else {
+                        read_json_typed(&self.state_path("traffic_mins.json"))
+                    }
+                })
                 .unwrap_or_default();
 
         let mut pts: Vec<TrafficMinTuple> = Vec::new();
@@ -3653,6 +3677,11 @@ mod tests {
         )
         .unwrap();
 
+        // Active dispatcher starts from a fresh history DB so the legacy appstats
+        // snapshot is imported once (zero-dependency SQLite-only mode).
+        let _ = fs::remove_file(state.join("history.db"));
+        let _ = fs::remove_file(state.join("history.db-wal"));
+        let _ = fs::remove_file(state.join("history.db-shm"));
         let disp = build_telemetry_dispatcher(&state, &tmp).await;
 
         // Total range, default show_stale=false

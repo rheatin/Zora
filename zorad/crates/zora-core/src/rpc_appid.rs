@@ -1011,11 +1011,24 @@ impl ZoraDispatcher {
             read_json_typed(&self.state_path("apps.json")).unwrap_or_default();
         let now = now_unix_secs();
         let today = format_local_day(now as i64);
-        let ledger = self.load_ledger_merged_range(&today, Some(&today), Some(&today));
-        let report_day = if ledger.days.contains_key(&today) || ledger.day.is_empty() {
+        let mut ledger = self.load_ledger_merged_range(&today, Some(&today), Some(&today));
+        if !ledger.days.contains_key(&today) {
+            ledger = self.load_ledger_merged_range(&today, None, None);
+        }
+        let report_day = if ledger.days.contains_key(&today) {
             today.clone()
-        } else {
+        } else if !ledger.day.is_empty()
+            && ledger.day != today
+            && ledger.days.contains_key(&ledger.day)
+        {
             ledger.day.clone()
+        } else {
+            ledger
+                .days
+                .keys()
+                .next_back()
+                .cloned()
+                .unwrap_or_else(|| today.clone())
         };
         let today_apps = ledger
             .days
@@ -3877,8 +3890,13 @@ mod tests {
             "_min": { "key": "", "k": 0, "devs": {} }
         });
         fs::write(tmp.join("zora-appstats.json"), hot.to_string()).unwrap();
+        crate::scheduler::set_appstats_memory_ledger_for_test(
+            &disp.cfg.state_dir,
+            &disp.cfg.tmp_dir,
+            serde_json::from_value(hot.clone()).unwrap(),
+        );
 
-        // DB hour 09 + JSON hour 10 override -> 500 + 1500 = 2000 (no double count of hour 10).
+        // DB hour 09 + RAM hot hour 10 override -> 500 + 1500 = 2000 (no double count of hour 10).
         let today_res = disp.rpc_appstats(&json!({"range": "today"}));
         assert_eq!(today_res["total_bytes"], json!(2000));
         assert_eq!(today_res["hourly_available"], json!(true));

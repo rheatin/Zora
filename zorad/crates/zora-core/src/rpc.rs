@@ -145,6 +145,10 @@ pub struct ZoraDispatcher {
     pub(crate) history_db: Arc<Mutex<Option<crate::history_db::HistoryDb>>>,
     /// Monotonic epoch seconds of the last history.db batched checkpoint.
     pub(crate) last_history_db_flush_ts: AtomicU64,
+    /// Active history.db path (default `<state_dir>/history.db` or policy override).
+    pub(crate) history_db_path: PathBuf,
+    /// True once `history.db` imported legacy JSON (`meta.json_imported_v1=1`): JSON history dual-writes stop.
+    pub(crate) sqlite_only_history: AtomicBool,
     /// Async serializer preventing overlapping `rpc_honkpoll` executions from racing on RAM baselines.
     pub(crate) honkpoll_lock: tokio::sync::Mutex<()>,
     /// Monotonic milliseconds of the last active 1s live-sampling demand.
@@ -216,13 +220,16 @@ impl ZoraDispatcher {
             traffic_ram.live = live;
         }
         let mut history_db = None;
-        let history_path = cfg.state_dir.join(crate::history_db::HISTORY_DB_FILE);
+        let history_path = crate::state::resolve_history_db_path(&cfg.state_dir, &sp);
         if !cfg.read_only {
             match crate::history_db::HistoryDb::open_writable(&history_path) {
                 Ok(mut db) => {
                     if let Err(e) = db.import_json_if_needed(&cfg.state_dir, &cfg.tmp_dir, now_sec)
                     {
                         warn!(error = %e, "history.db JSON import failed");
+                    }
+                    if let Err(e) = db.apply_retention(now_sec, &sp) {
+                        warn!(error = %e, "history.db startup retention failed");
                     }
                     history_db = Some(db);
                 }
@@ -231,7 +238,11 @@ impl ZoraDispatcher {
         } else if history_path.is_file() {
             history_db = crate::history_db::HistoryDb::open_read_only_existing(&history_path);
         }
-        Self {
+        let sqlite_only = history_db
+            .as_ref()
+            .map(|db| db.sqlite_only_enabled())
+            .unwrap_or(false);
+        let disp = Self {
             cfg,
             cache,
             summaries,
@@ -264,10 +275,44 @@ impl ZoraDispatcher {
             traffic_ram: Mutex::new(traffic_ram),
             history_db: Arc::new(Mutex::new(history_db)),
             last_history_db_flush_ts: AtomicU64::new(now_sec),
+            history_db_path: history_path,
+            sqlite_only_history: AtomicBool::new(sqlite_only),
             honkpoll_lock: tokio::sync::Mutex::new(()),
             last_1s_demand_ms: AtomicU64::new(0),
             started_at: Instant::now(),
+        };
+        if sqlite_only && !disp.cfg.read_only {
+            disp.restore_sqlite_only_hot_state(now_sec);
         }
+        disp
+    }
+
+    pub(crate) fn sqlite_only_history(&self) -> bool {
+        self.sqlite_only_history.load(Ordering::Acquire)
+    }
+
+    /// Effective configured history.db path (policy override validated, else state default).
+    pub(crate) fn configured_history_db_path(&self) -> PathBuf {
+        let pol = crate::state::read_storage_policy(&self.cfg.state_dir);
+        crate::state::resolve_history_db_path(&self.cfg.state_dir, &pol)
+    }
+
+    /// Adaptive storage tier from RAM and free space on the history.db mount.
+    pub(crate) fn storage_tier(&self) -> &'static str {
+        let mem_mb = read_meminfo().total_mb;
+        let free_mb = crate::state::free_mb_for_path(&self.configured_history_db_path());
+        crate::state::classify_storage_tier(mem_mb, free_mb).as_str()
+    }
+
+    /// 1s live sampling requires writable non-readonly dispatcher and is disabled on tiny tier
+    /// to avoid the 2x snapshot ring expansion.
+    pub(crate) fn supports_1s_sampling(&self) -> bool {
+        if self.cfg.read_only {
+            return false;
+        }
+        let mem_mb = read_meminfo().total_mb;
+        let free_mb = crate::state::free_mb_for_path(&self.configured_history_db_path());
+        crate::state::classify_storage_tier(mem_mb, free_mb) != crate::state::StorageTier::Tiny
     }
 
     pub fn with_defaults(geoip: Arc<GeoIpManager>, ebpf: Arc<EbpfRuntime>) -> Self {
@@ -477,12 +522,23 @@ impl ZoraDispatcher {
             return;
         }
         let policy = crate::state::read_storage_policy(&self.cfg.state_dir);
+        let sqlite_only = self.sqlite_only_history();
+        let payload = if sqlite_only {
+            Some(self.build_sqlite_only_flush_payload())
+        } else {
+            None
+        };
         let mut guard = self
             .history_db
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(db) = guard.as_mut() {
-            match db.flush_checkpoint(&self.cfg.state_dir, &self.cfg.tmp_dir, now, &policy, force) {
+            let res = if let Some(payload) = payload {
+                db.flush_checkpoint_payload(payload, now, &policy, force)
+            } else {
+                db.flush_checkpoint(&self.cfg.state_dir, &self.cfg.tmp_dir, now, &policy, force)
+            };
+            match res {
                 Ok(()) => {
                     self.last_history_db_flush_ts
                         .store(now.max(1), Ordering::Release);
@@ -505,12 +561,22 @@ impl ZoraDispatcher {
         let db_arc = Arc::clone(&self.history_db);
         let state_dir = self.cfg.state_dir.clone();
         let tmp_dir = self.cfg.tmp_dir.clone();
+        let sqlite_only = self.sqlite_only_history();
+        let payload = if sqlite_only {
+            Some(self.build_sqlite_only_flush_payload())
+        } else {
+            None
+        };
         let res = tokio::task::spawn_blocking(move || {
             let policy = crate::state::read_storage_policy(&state_dir);
             let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(db) = guard.as_mut() {
-                db.flush_checkpoint(&state_dir, &tmp_dir, now, &policy, force)
-                    .map(|()| true)
+                let r = if let Some(payload) = payload {
+                    db.flush_checkpoint_payload(payload, now, &policy, force)
+                } else {
+                    db.flush_checkpoint(&state_dir, &tmp_dir, now, &policy, force)
+                };
+                r.map(|()| true)
             } else {
                 Ok(false)
             }
@@ -616,18 +682,36 @@ impl ZoraDispatcher {
         start_day: Option<&str>,
         end_day: Option<&str>,
     ) -> crate::app_ledger::AppLedgerDoc {
-        let (mut ledger, _) = crate::app_ledger::load_ledger(
-            &self.tmp_path("zora-appstats.json"),
-            &self.state_path("appstats.json"),
-            &self.tmp_path("zora-devapps.json"),
-            &self.state_path("devapps.json"),
-            today,
-        );
-        if let Some(mem) =
-            crate::scheduler::appstats_memory_ledger(&self.cfg.state_dir, &self.cfg.tmp_dir)
-        {
-            crate::history_db::merge_hot_ledger(&mut ledger, mem);
-        }
+        let mut ledger = if self.sqlite_only_history() {
+            // SQLite-only: legacy JSON history files may be stale backups; never read them.
+            let mut l = crate::scheduler::appstats_memory_ledger(
+                &self.cfg.state_dir,
+                &self.cfg.tmp_dir,
+            )
+            .unwrap_or_else(|| {
+                let mut d = crate::app_ledger::AppLedgerDoc::new_v2(today);
+                d.day = today.to_string();
+                d
+            });
+            if l.day.is_empty() {
+                l.day = today.to_string();
+            }
+            l
+        } else {
+            let (mut l, _) = crate::app_ledger::load_ledger(
+                &self.tmp_path("zora-appstats.json"),
+                &self.state_path("appstats.json"),
+                &self.tmp_path("zora-devapps.json"),
+                &self.state_path("devapps.json"),
+                today,
+            );
+            if let Some(mem) =
+                crate::scheduler::appstats_memory_ledger(&self.cfg.state_dir, &self.cfg.tmp_dir)
+            {
+                crate::history_db::merge_hot_ledger(&mut l, mem);
+            }
+            l
+        };
         let guard = self
             .history_db
             .lock()
@@ -637,6 +721,38 @@ impl ZoraDispatcher {
             crate::history_db::merge_ledger_history(&mut ledger, db_doc);
         }
         ledger
+    }
+
+    /// Load the proxy ledger from hot RAM (SQLite-only) or legacy appstats JSON.
+    pub(crate) fn load_proxy_ledger_doc(&self) -> crate::app_ledger::AppLedgerDoc {
+        if self.sqlite_only_history() {
+            let mut doc = crate::scheduler::appstats_memory_ledger(
+                &self.cfg.state_dir,
+                &self.cfg.tmp_dir,
+            )
+            .unwrap_or_default();
+            if doc.proxy.is_empty()
+                && doc.node.is_empty()
+                && doc.ph.is_empty()
+                && doc.pdays.is_empty()
+            {
+                if let Ok(guard) = self.history_db.lock() {
+                    if let Some(db) = guard.as_ref() {
+                        db.load_proxy_ledger_into(&mut doc);
+                    }
+                }
+            }
+            doc
+        } else {
+            let (doc, _) = crate::app_ledger::load_ledger(
+                &self.tmp_path("zora-appstats.json"),
+                &self.state_path("appstats.json"),
+                &self.tmp_path("zora-devapps.json"),
+                &self.state_path("devapps.json"),
+                &format_local_day(now_unix_secs() as i64),
+            );
+            doc
+        }
     }
 
     pub(crate) fn history_db_distinct_days(&self) -> Vec<String> {
@@ -1689,7 +1805,7 @@ impl ZoraDispatcher {
             "missing"
         };
 
-        json!({
+        let mut caps_out = json!({
             "success": true,
             "running": true,
             "proxy_engine": &p.engine,
@@ -1708,8 +1824,7 @@ impl ZoraDispatcher {
             "mem_mb": mem_mb,
             "mem_total_mb": mem_mb,
             "recommend_full": recommend_full,
-            "supports_1s_sampling": !self.cfg.read_only,
-            "live_sample_sec": if self.cfg.read_only { 2 } else { self.active_live_sample_sec() },
+
             "ebpf": {
                 "active": ebpf_st.active,
                 "degraded_reason": ebpf_st.degraded_reason,
@@ -1762,7 +1877,25 @@ impl ZoraDispatcher {
                     "logqueries": domain_log,
                 },
             }
-        })
+        });
+        if let Some(obj) = caps_out.as_object_mut() {
+            obj.insert("supports_1s_sampling".to_string(), json!(self.supports_1s_sampling()));
+            obj.insert(
+                "live_sample_sec".to_string(),
+                json!(if !self.supports_1s_sampling() { 2 } else { self.active_live_sample_sec() }),
+            );
+            obj.insert("sqlite_only".to_string(), json!(self.sqlite_only_history()));
+            obj.insert(
+                "history_mode".to_string(),
+                json!(if self.sqlite_only_history() { "sqlite" } else { "json" }),
+            );
+            obj.insert("storage_tier".to_string(), json!(self.storage_tier()));
+            obj.insert(
+                "history_db_path".to_string(),
+                json!(self.configured_history_db_path().to_string_lossy()),
+            );
+        }
+        caps_out
     }
 
     // =========================================================================
@@ -2252,7 +2385,13 @@ impl ZoraDispatcher {
         let mut hist: TrafficHistSlim =
             read_json_typed::<TrafficHistSlim>(&self.tmp_path("zora-traffic-hist.json"))
                 .filter(|h| h.hours.is_some() || h.days.is_some())
-                .or_else(|| read_json_typed(&self.state_path("traffic_history.json")))
+                .or_else(|| {
+                    if self.sqlite_only_history() {
+                        None
+                    } else {
+                        read_json_typed(&self.state_path("traffic_history.json"))
+                    }
+                })
                 .unwrap_or_default();
         {
             let guard = self
@@ -3561,7 +3700,13 @@ impl ZoraDispatcher {
         let hist: Option<TrafficHistHoursSlim> =
             read_json_typed::<TrafficHistHoursSlim>(&self.tmp_path("zora-traffic-hist.json"))
                 .filter(|h| h.hours.is_some())
-                .or_else(|| read_json_typed(&self.state_path("traffic_history.json")));
+                .or_else(|| {
+                    if self.sqlite_only_history() {
+                        None
+                    } else {
+                        read_json_typed(&self.state_path("traffic_history.json"))
+                    }
+                });
         let mut bytes_by_ip: HashMap<String, u64> = HashMap::new();
         let mut candidate_hours: HashSet<String> = HashSet::new();
         let mut seen_h = HashSet::new();
@@ -5290,20 +5435,30 @@ impl ZoraDispatcher {
     }
 
     pub(crate) fn load_presence_lite(&self) -> Option<PresenceLiteSlim> {
+        let sqlite_only = self.sqlite_only_history();
         read_json_typed::<PresenceLiteSlim>(&self.tmp_path("zora-presence.json"))
             .filter(|v| v.devs.is_some())
             .or_else(|| {
-                read_json_typed::<PresenceLiteSlim>(&self.state_path("presence.json"))
-                    .filter(|v| v.devs.is_some())
+                if sqlite_only {
+                    None
+                } else {
+                    read_json_typed::<PresenceLiteSlim>(&self.state_path("presence.json"))
+                        .filter(|v| v.devs.is_some())
+                }
             })
     }
 
     pub(crate) fn load_presence_full(&self) -> Option<PresenceFullSlim> {
+        let sqlite_only = self.sqlite_only_history();
         read_json_typed::<PresenceFullSlim>(&self.tmp_path("zora-presence.json"))
             .filter(|v| v.devs.is_some())
             .or_else(|| {
-                read_json_typed::<PresenceFullSlim>(&self.state_path("presence.json"))
-                    .filter(|v| v.devs.is_some())
+                if sqlite_only {
+                    None
+                } else {
+                    read_json_typed::<PresenceFullSlim>(&self.state_path("presence.json"))
+                        .filter(|v| v.devs.is_some())
+                }
             })
     }
 
