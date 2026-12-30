@@ -404,9 +404,8 @@ impl AppStatsPersistState {
         self.ledger_dirty = migrated;
         self.ledger_ckpt_dirty = migrated;
         self.ledger_tmp_save_ts = 0;
-        if self.ledger_last_ckpt_ts == 0 {
-            self.ledger_last_ckpt_ts = key.app_ckpt.map(|k| k.0).unwrap_or(0);
-        }
+        // Monotonic checkpoint clock stays independent of filesystem wall-clock mtime
+        // so an RTC-less 1970 boot with 2026 flash files never freezes checkpoints.
         migrated
     }
 
@@ -656,7 +655,17 @@ impl ZoraDispatcher {
     }
 
 
+    #[cfg(test)]
     pub(crate) fn record_app_flow_deltas(&self, now: u64, events: &[FlowDeltaEvent]) {
+        self.record_app_flow_deltas_with_mono(now, now, events);
+    }
+
+    pub(crate) fn record_app_flow_deltas_with_mono(
+        &self,
+        now: u64,
+        mono_now: u64,
+        events: &[FlowDeltaEvent],
+    ) {
         if self.cfg.read_only || events.is_empty() {
             return;
         }
@@ -778,26 +787,25 @@ impl ZoraDispatcher {
             }
             let app_tmp_due = st.ledger_dirty
                 && (st.ledger_tmp_save_ts == 0
-                    || now.saturating_sub(st.ledger_tmp_save_ts) >= APPSTATS_TMP_FLUSH_SEC
-                    || now < st.ledger_tmp_save_ts);
+                    || mono_now.saturating_sub(st.ledger_tmp_save_ts) >= APPSTATS_TMP_FLUSH_SEC);
             let migration_ckpt = migrated;
             if app_tmp_due || migration_ckpt {
                 if sqlite_only {
                     // SQLite-only: hot ledger lives in RAM and flushes to history.db on
                     // the 900s/shutdown checkpoint; never rewrite legacy JSON history files.
-                    st.ledger_tmp_save_ts = now;
+                    st.ledger_tmp_save_ts = mono_now.max(1);
                     st.ledger_dirty = false;
                     st.ledger_ckpt_dirty = false;
                 } else if let Ok(val) = serde_json::to_value(&st.ledger) {
                     let tmp_ok = (app_tmp_due || migration_ckpt)
                         && write_json_atomic(&appstats_tmp, &val, 0o644).is_ok();
                     if tmp_ok {
-                        st.ledger_tmp_save_ts = now;
+                        st.ledger_tmp_save_ts = mono_now.max(1);
                         st.ledger_dirty = false;
                         invalidate_appstats_tmp = true;
                     }
                     if migration_ckpt && write_json_atomic(&appstats_ckpt, &val, 0o644).is_ok() {
-                        st.ledger_last_ckpt_ts = now;
+                        st.ledger_last_ckpt_ts = mono_now.max(1);
                         st.ledger_ckpt_dirty = false;
                         invalidate_appstats_ckpt = true;
                         if !tmp_ok {
@@ -826,13 +834,12 @@ impl ZoraDispatcher {
             let dest_due = st.dests_dirty
                 && (dest_rolled
                     || st.dests_tmp_save_ts == 0
-                    || now.saturating_sub(st.dests_tmp_save_ts) >= APPSTATS_TMP_FLUSH_SEC
-                    || now < st.dests_tmp_save_ts);
+                    || mono_now.saturating_sub(st.dests_tmp_save_ts) >= APPSTATS_TMP_FLUSH_SEC);
             if dest_due {
                 if let Ok(val) = serde_json::to_value(&st.dests) {
                     if write_json_atomic(&dests_tmp, &val, 0o644).is_ok() {
                         st.dests_key = file_stat_key(&dests_tmp);
-                        st.dests_tmp_save_ts = now;
+                        st.dests_tmp_save_ts = mono_now.max(1);
                         st.dests_dirty = false;
                     }
                 }
@@ -957,7 +964,17 @@ impl ZoraDispatcher {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub(crate) fn flush_appstats_and_devapps(&self, now: u64, force_ckpt: bool) {
+        self.flush_appstats_and_devapps_with_mono(now, now, force_ckpt);
+    }
+
+    pub(crate) fn flush_appstats_and_devapps_with_mono(
+        &self,
+        now: u64,
+        mono_now: u64,
+        force_ckpt: bool,
+    ) {
         if self.cfg.read_only {
             return;
         }
@@ -1031,23 +1048,24 @@ impl ZoraDispatcher {
                     && (force_ckpt
                         || migrated
                         || day_rolled
-                        || now.saturating_sub(st.ledger_last_ckpt_ts) >= FLASH_CHECKPOINT_SEC);
+                        || st.ledger_last_ckpt_ts == 0
+                        || mono_now.saturating_sub(st.ledger_last_ckpt_ts) >= FLASH_CHECKPOINT_SEC);
                 if st.ledger_dirty || do_ckpt {
                     if sqlite_only {
-                        st.ledger_tmp_save_ts = now;
-                        st.ledger_last_ckpt_ts = now;
+                        st.ledger_tmp_save_ts = mono_now.max(1);
+                        st.ledger_last_ckpt_ts = mono_now.max(1);
                         st.ledger_dirty = false;
                         st.ledger_ckpt_dirty = false;
                     } else if let Ok(val) = serde_json::to_value(&st.ledger) {
                         let tmp_ok = st.ledger_dirty
                             && write_json_atomic(&appstats_tmp, &val, 0o644).is_ok();
                         if tmp_ok {
-                            st.ledger_tmp_save_ts = now;
+                            st.ledger_tmp_save_ts = mono_now.max(1);
                             st.ledger_dirty = false;
                             invalidate_appstats_tmp = true;
                         }
                         if do_ckpt && write_json_atomic(&appstats_ckpt, &val, 0o644).is_ok() {
-                            st.ledger_last_ckpt_ts = now;
+                            st.ledger_last_ckpt_ts = mono_now.max(1);
                             st.ledger_ckpt_dirty = false;
                             invalidate_appstats_ckpt = true;
                             if !tmp_ok {
@@ -1072,7 +1090,7 @@ impl ZoraDispatcher {
                 if let Ok(val) = serde_json::to_value(&st.dests) {
                     if write_json_atomic(&dests_tmp, &val, 0o644).is_ok() {
                         st.dests_key = file_stat_key(&dests_tmp);
-                        st.dests_tmp_save_ts = now;
+                        st.dests_tmp_save_ts = mono_now.max(1);
                         st.dests_dirty = false;
                     }
                 }

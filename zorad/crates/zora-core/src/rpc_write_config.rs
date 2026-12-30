@@ -2051,14 +2051,15 @@ impl ZoraDispatcher {
         }
 
         let now = now_unix_secs();
+        let mono_now = self.mono_secs();
         if let Ok(mut g) = self.dns_log.lock() {
             g.resize(pol.dns_log_max_rows as usize);
-            g.flush_tmp_if_due(now, 0, true, false);
+            g.flush_tmp_if_due(mono_now, 0, true, false);
         }
         self.invalidate_path(&self.tmp_path("zora-dns-log.jsonl"));
         if let Ok(mut g) = self.flow_log.lock() {
             g.resize(pol.flow_log_max_rows as usize);
-            g.flush_tmp_if_due(now, 0, true, false);
+            g.flush_tmp_if_due(mono_now, 0, true, false);
         }
         self.invalidate_path(&self.tmp_path("zora-flow-log.jsonl"));
 

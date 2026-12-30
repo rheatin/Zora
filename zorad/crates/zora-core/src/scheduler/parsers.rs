@@ -758,7 +758,14 @@ impl ZoraDispatcher {
         snap.blocked.to_hash_set()
     }
 
-    fn record_dnshit_blocked(&self, now: u64, domain: &str, client_ip: &str, rule: &str) {
+    fn record_dnshit_blocked(
+        &self,
+        now: u64,
+        mono_now: u64,
+        domain: &str,
+        client_ip: &str,
+        rule: &str,
+    ) {
         if self.cfg.read_only {
             return;
         }
@@ -773,10 +780,10 @@ impl ZoraDispatcher {
                 });
             }
         }
-        self.flush_dnshits_tmp_if_due(now, false);
+        self.flush_dnshits_tmp_if_due_with_mono(now, mono_now, false);
     }
 
-    pub(super) fn flush_dnshits_tmp_if_due(&self, now: u64, force: bool) {
+    pub(super) fn flush_dnshits_tmp_if_due_with_mono(&self, now: u64, mono_now: u64, force: bool) {
         if self.cfg.read_only {
             return;
         }
@@ -788,11 +795,11 @@ impl ZoraDispatcher {
             let due = force
                 || mem.pending.len() >= 64
                 || mem.last_tmp_flush == 0
-                || now.saturating_sub(mem.last_tmp_flush) >= DNSHITS_TMP_FLUSH_SEC;
+                || mono_now.saturating_sub(mem.last_tmp_flush) >= DNSHITS_TMP_FLUSH_SEC;
             if !due {
                 return;
             }
-            mem.last_tmp_flush = now;
+            mem.last_tmp_flush = mono_now.max(1);
             std::mem::take(&mut mem.pending)
         };
         if drained.is_empty() {
@@ -904,7 +911,7 @@ impl ZoraDispatcher {
     }
 
     pub(crate) fn handle_dnsmasq_query(&self, dq: &ParsedDnsmasqQuery) {
-        self.handle_dnsmasq_query_at(now_unix_secs(), dq);
+        self.handle_dnsmasq_query_with_mono(now_unix_secs(), self.mono_secs(), dq);
     }
 
     pub(crate) fn handle_dnsmasq_reply_line(&self, line: &str) {
@@ -920,7 +927,17 @@ impl ZoraDispatcher {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn handle_dnsmasq_query_at(&self, now: u64, dq: &ParsedDnsmasqQuery) {
+        self.handle_dnsmasq_query_with_mono(now, now, dq);
+    }
+
+    pub(super) fn handle_dnsmasq_query_with_mono(
+        &self,
+        now: u64,
+        mono_now: u64,
+        dq: &ParsedDnsmasqQuery,
+    ) {
         let snap = self.load_blocked_domains_snapshot();
         let Some(matched_rule) = match_blocked_domain(&snap, now, &dq.domain) else {
             return;
@@ -950,10 +967,10 @@ impl ZoraDispatcher {
                     source: "dnsmasq".to_string(),
                 });
             }
-            log.flush_tmp_if_due(now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
+            log.flush_tmp_if_due(mono_now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
         }
 
-        self.record_dnshit_blocked(now, &dq.domain, &dq.client_ip, &rule);
+        self.record_dnshit_blocked(now, mono_now, &dq.domain, &dq.client_ip, &rule);
     }
 
 }

@@ -1517,7 +1517,7 @@ async fn test_liveflows_prefers_fresh_flow_rates_2s_on_first_sight() {
     .unwrap();
 
     let disp = build_test_dispatcher(sd, td).await;
-    let now = now_unix_secs();
+    let mono_now = disp.mono_secs();
     {
         let mut rates = disp.flow_rates_2s.lock().unwrap();
         // Fresh 2s rate for smaller-bytes flow 8.8.8.8 -> must apply immediately on first sight.
@@ -1526,7 +1526,7 @@ async fn test_liveflows_prefers_fresh_flow_rates_2s_on_first_sight() {
             FlowRate2s {
                 up_bps: 1500,
                 dn_bps: 9000,
-                ts: now,
+                ts: mono_now,
             },
         );
         // Stale (>6s) entry for 1.1.1.1 -> must be ignored so FlowRateTracker fallback (0 B/s) applies.
@@ -1535,7 +1535,7 @@ async fn test_liveflows_prefers_fresh_flow_rates_2s_on_first_sight() {
             FlowRate2s {
                 up_bps: 99_999,
                 dn_bps: 99_999,
-                ts: now.saturating_sub(15),
+                ts: mono_now.saturating_sub(15),
             },
         );
     }

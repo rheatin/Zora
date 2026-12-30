@@ -56,9 +56,14 @@ impl ZoraDispatcher {
     pub(crate) fn latest_wan_pulse_latency(&self) -> Option<crate::timeslice::SliceLatency> {
         let doc = self.cache.load(&self.tmp_path("zora-wan-pulse.json"))?;
         let latest = doc.get("latest")?;
-        let sample_ts = val_u64(latest.get("ts"));
-        let now = now_unix_secs();
-        if sample_ts > 0 && now.abs_diff(sample_ts) > 120 {
+        let wp_mono = self.last_wan_pulse_mono.load(std::sync::atomic::Ordering::Acquire);
+        let fresh = if wp_mono > 0 {
+            self.mono_secs().saturating_sub(wp_mono) <= 120
+        } else {
+            let sample_ts = val_u64(latest.get("ts"));
+            sample_ts == 0 || now_unix_secs().abs_diff(sample_ts) <= 120
+        };
+        if !fresh {
             return None;
         }
         let pos = |v: Option<&Value>| {
@@ -1022,7 +1027,7 @@ impl ZoraDispatcher {
         // Compute fallback up_bps / dn_bps deltas across consecutive sightings, then prefer
         // fresh unified 2s honkpoll rates (same dt as trafficlive) whenever available.
         self.flow_rates.update_batch(&mut filtered);
-        let now = now_unix_secs();
+        let mono_now = self.mono_secs();
         let fresh_rates_2s: HashMap<String, FlowRate2s> = {
             let guard = self
                 .flow_rates_2s
@@ -1030,7 +1035,9 @@ impl ZoraDispatcher {
                 .unwrap_or_else(|e| e.into_inner());
             guard
                 .iter()
-                .filter(|(_, r)| now.saturating_sub(r.ts) <= FLOW_RATE_2S_FRESH_SEC)
+                .filter(|(_, r)| {
+                    r.ts > 0 && mono_now >= r.ts && mono_now - r.ts <= FLOW_RATE_2S_FRESH_SEC
+                })
                 .map(|(k, &r)| (k.clone(), r))
                 .collect()
         };

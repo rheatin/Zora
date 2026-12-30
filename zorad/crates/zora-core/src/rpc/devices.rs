@@ -41,7 +41,7 @@ impl ZoraDispatcher {
         }
 
         let live = self.current_live_traffic();
-        let live_fresh = live.ts > 0 && now.saturating_sub(live.ts) <= 120;
+        let live_fresh = self.is_live_traffic_fresh_at(now, self.mono_ms(), 120);
         let live_bps = if live_fresh { Some(&live.bps) } else { None };
         let live_conns = if live_fresh { Some(&live.conns) } else { None };
 
@@ -675,8 +675,16 @@ impl ZoraDispatcher {
         let mut pres_online: HashMap<String, bool> = HashMap::new();
         if apply_presence_overlay {
             if let Some(pdoc) = self.load_presence_lite() {
-                let last_s = pdoc.last_sample;
-                if last_s > 0 && now.saturating_sub(last_s) <= 120 {
+                let p_mono = self
+                    .last_presence_sample_mono
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let pres_fresh = if p_mono > 0 {
+                    self.mono_secs().saturating_sub(p_mono) <= 120
+                } else {
+                    let last_s = pdoc.last_sample;
+                    last_s > 0 && now.abs_diff(last_s) <= 120
+                };
+                if pres_fresh {
                     if let Some(dmap) = pdoc.devs {
                         for (mac, d_maybe) in dmap {
                             if let Some(d) = d_maybe.0 {

@@ -2074,7 +2074,7 @@ impl ZoraDispatcher {
                 };
                 let name = lookup.resolve_display_name(&dr.ip, &dmac);
                 let active = (dr.up_bps + dr.dn_bps) > 0
-                    || (dr.last_ts > 0 && now.saturating_sub(dr.last_ts) <= DEST_ACTIVE_SEC);
+                    || (dr.last_ts > 0 && now.abs_diff(dr.last_ts) <= DEST_ACTIVE_SEC);
                 devices_vec.push(json!({
                     "ip": dr.ip,
                     "mac": dmac,
@@ -2145,7 +2145,7 @@ impl ZoraDispatcher {
             .map(|ep| {
                 let bytes = ep.direct_bytes.saturating_add(ep.proxy_bytes);
                 let active = (ep.up_bps + ep.dn_bps) > 0
-                    || (ep.last_ts > 0 && now.saturating_sub(ep.last_ts) <= DEST_ACTIVE_SEC);
+                    || (ep.last_ts > 0 && now.abs_diff(ep.last_ts) <= DEST_ACTIVE_SEC);
                 json!({
                     "key": ep.key,
                     "host": ep.host,
@@ -2470,7 +2470,7 @@ impl ZoraDispatcher {
             total_pu = total_pu.saturating_add(a.pu);
             total_mins = total_mins.saturating_add(m);
 
-            let active = a.last > 0 && now.saturating_sub(a.last) <= ACTIVE_NOW_SEC;
+            let active = a.last > 0 && now.abs_diff(a.last) <= ACTIVE_NOW_SEC;
             let rr = dev_rule_by_app.get(&app);
             let is_blk = rr.is_some_and(|x| x.blocked);
             let r_sched = if is_blk {
