@@ -630,9 +630,9 @@ function buildStepperHtml(opts) {
 	var val = opts.value != null ? opts.value : min;
 	var idAttr = opts.id ? (' id="' + esc(opts.id) + '"') : '';
 	return '<div class="zora-stepper" data-stepper="1" data-st-min="' + min + '" data-st-max="' + max + '" data-st-step="' + step + '">' +
-		'<button type="button" class="zora-stepper-btn" data-st-dir="-1" aria-label="' + esc(L('减少', 'Decrease')) + '">−</button>' +
+		'<button type="button" class="zora-stepper-btn" data-st-dir="-1" aria-label="' + esc(L('减少', 'Decrease')) + '"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/></svg></button>' +
 		'<input type="number" class="zora-stepper-inp mono tabular"' + idAttr + ' min="' + min + '" max="' + max + '" step="' + step + '" value="' + esc(String(val)) + '">' +
-		'<button type="button" class="zora-stepper-btn" data-st-dir="1" aria-label="' + esc(L('增加', 'Increase')) + '">+</button>' +
+		'<button type="button" class="zora-stepper-btn" data-st-dir="1" aria-label="' + esc(L('增加', 'Increase')) + '"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg></button>' +
 	'</div>';
 }
 

@@ -117,7 +117,7 @@ function makeSearchRow(tag, wrapCls, inputCls, totalCount) {
 	var ico = mkEl('span', 'zora-cselect-search-ico', { 'aria-hidden': 'true', html: SVG_SEARCH });
 	var input = mkEl('input', inputCls, { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: Ltxt('搜索选项…', 'Search options...'), 'aria-label': Ltxt('搜索选项', 'Search options') });
 	var count = mkEl('span', 'zora-cselect-search-count', { text: String(totalCount) });
-	var clear = mkEl('button', 'zora-cselect-search-clear', { type: 'button', hidden: true, 'aria-label': Ltxt('清空搜索', 'Clear search'), html: '&times;' });
+	var clear = mkEl('button', 'zora-cselect-search-clear', { type: 'button', hidden: true, 'aria-label': Ltxt('清空搜索', 'Clear search'), html: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>' });
 	wrap.appendChild(ico); wrap.appendChild(input); wrap.appendChild(count); wrap.appendChild(clear);
 	return { wrap: wrap, input: input, count: count, clear: clear };
 }
@@ -881,7 +881,7 @@ function initFrostedWallpaper() {
 function bindSmoothDetails() {
 	if (window.__zoraSmoothDetailsInit) return;
 	window.__zoraSmoothDetailsInit = true;
-	var DET_SEL = 'details.zora-qos-fold, details.zora-ts-app, details.zora-ts-app-dev, details.zora-ts-fold, details.zora-ep-ref, details.zora-wdg-dep-det, details.zora-pal-custom-panel';
+	var DET_SEL = 'details.zora-qos-fold, details.zora-ts-app, details.zora-ts-app-dev, details.zora-ts-fold, details.zora-ep-ref, details.zora-wdg-dep-det, details.zora-pal-custom-panel, details.zora-mod-perms-fold, details.zora-insp-id-fold';
 	var EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 	var cancelAnims = function(d) {
 		if (d._zoraAnim) { try { d._zoraAnim.cancel(); } catch (e) {} d._zoraAnim = null; }
@@ -2376,7 +2376,8 @@ return baseclass.extend({
 			actBtn = E('button', { 'type': 'button', 'class': 'zora-toast-act' }, String(opts.actionLabel));
 			children.push(actBtn);
 		}
-		var closeBtn = E('button', { 'type': 'button', 'class': 'zora-toast-x', 'aria-label': T('common.close') }, '×');
+		var closeBtn = E('button', { 'type': 'button', 'class': 'zora-toast-x', 'aria-label': T('common.close') });
+		closeBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
 		children.push(closeBtn);
 		var el = E('div', { 'class': 'zora-toast' + (tone === 'danger' ? ' is-danger' : '') }, children);
 		var toastSwiped = false;

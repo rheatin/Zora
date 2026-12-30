@@ -34,11 +34,21 @@ return baseclass.extend({
 		var winSec = (Number(windowSec) > 0) ? Math.round(Number(windowSec)) : 30;
 		if (!this.timeSliceDrawerEl) this.mountTimeSliceDrawer();
 		if (!this.timeSliceDrawerEl) return;
-		if (window.ZoraShell) window.ZoraShell.closeOverlays();
-		else {
-			this.closeInspector(false); this.closeTrendDrawer(false); this.closeWidgetDrawer(false); this.closeRangePopover(false);
-			if (this.zwidgets) this.zwidgets.closeAllOverlays(false);
-			if (this.zproxymap) this.zproxymap.closeOverlays(false);
+		var alreadyOpen = !!(this.timeSliceDrawerEl && this.timeSliceDrawerEl.classList.contains('is-open'));
+		var existingBody = alreadyOpen ? dom.byId('zora-ts-body') : null;
+		var hasRenderedFrame = !!(existingBody && this._tsLastData && !existingBody.querySelector('.zora-ts-loading'));
+		if (!alreadyOpen) {
+			if (window.ZoraShell) window.ZoraShell.closeOverlays();
+			else {
+				this.closeInspector(false); this.closeTrendDrawer(false); this.closeWidgetDrawer(false); this.closeRangePopover(false);
+				if (this.zwidgets) this.zwidgets.closeAllOverlays(false);
+				if (this.zproxymap) this.zproxymap.closeOverlays(false);
+			}
+			var oldBox = dom.byId('zora-ts-content');
+			if (oldBox) oldBox.innerHTML = '';
+			this._tsLastData = null;
+		} else if (!hasRenderedFrame) {
+			this._tsLastData = null;
 		}
 		if (window.ZoraShell && window.ZoraShell.bindSheetSwipe) window.ZoraShell.bindSheetSwipe(this.timeSliceDrawerEl, function() { self.closeTimeSliceDrawer(true); });
 		var scrim = dom.byId('zora-scrim');
@@ -46,9 +56,9 @@ return baseclass.extend({
 		document.body.classList.add('zora-overlay-lock');
 		this.timeSliceDrawerEl.classList.add('is-open');
 		var reqSeq = ++this._timeSliceSeq;
-		this._timeSliceTs = ts; this._timeSliceSource = source || ''; this._timeSliceWinSec = winSec; this._tsLastData = null;
+		this._timeSliceTs = ts; this._timeSliceSource = source || ''; this._timeSliceWinSec = winSec;
 		this._tsExpanded = { apps: false, flows: false, dns: false };
-		this._timeSliceData = { ts: ts, source: source || '', windowSec: winSec, loading: true, res: null, error: '' };
+		this._timeSliceData = { ts: ts, source: source || '', windowSec: winSec, loading: true, res: null, error: '', softLoading: hasRenderedFrame };
 		this.renderTimeSliceDrawer();
 		Promise.resolve().then(function() {
 			if (!zrpc || typeof zrpc.callSnapshotSlice !== 'function') throw new Error(Ltxt('时刻透视接口不可用', 'Time slice API unavailable'));
@@ -57,16 +67,16 @@ return baseclass.extend({
 			if (reqSeq !== self._timeSliceSeq || !self.timeSliceDrawerEl || !self.timeSliceDrawerEl.classList.contains('is-open')) return;
 			if (!res || res.success === false || res.ok === false) {
 				self._tsLastData = null;
-				self._timeSliceData = { ts: ts, source: source || '', windowSec: winSec, loading: false, res: null, error: (res && res.error) || Ltxt('查询失败', 'Query failed') };
+				self._timeSliceData = { ts: ts, source: source || '', windowSec: winSec, loading: false, res: null, error: (res && res.error) || Ltxt('查询失败', 'Query failed'), softLoading: false };
 			} else {
 				self._tsLastData = res;
-				self._timeSliceData = { ts: ts, source: source || '', windowSec: winSec, loading: false, res: res, error: '' };
+				self._timeSliceData = { ts: ts, source: source || '', windowSec: winSec, loading: false, res: res, error: '', softLoading: false };
 			}
 			self.renderTimeSliceDrawer();
 		}).catch(function(err) {
 			if (reqSeq !== self._timeSliceSeq || !self.timeSliceDrawerEl || !self.timeSliceDrawerEl.classList.contains('is-open')) return;
 			self._tsLastData = null;
-			self._timeSliceData = { ts: ts, source: source || '', windowSec: winSec, loading: false, res: null, error: (err && err.message) || Ltxt('查询失败', 'Query failed') };
+			self._timeSliceData = { ts: ts, source: source || '', windowSec: winSec, loading: false, res: null, error: (err && err.message) || Ltxt('查询失败', 'Query failed'), softLoading: false };
 			self.renderTimeSliceDrawer();
 		});
 	},
@@ -75,15 +85,17 @@ return baseclass.extend({
 		var box = dom.byId('zora-ts-content'), data = this._timeSliceData;
 		if (!box || !data) return;
 		var self = this, res = this._tsLastData || data.res || {}, ts = Number(data.ts) || 0;
-		var winSec = Number(res.window_sec) || Number(data.windowSec) || 30, source = String(res.source || '');
+		var winSec = data.loading ? (Number(data.windowSec) || Number(res.window_sec) || 30) : (Number(res.window_sec) || Number(data.windowSec) || 30), source = String(res.source || '');
 		var isSnap = source === 'snapshot_2s', isMinute = source === 'minute_ring_1m', isArchive = source === 'archive_1m';
 		var bsec = Number(res && res.bucket_sec) || 60;
-		var badgeHtml = '';
+		var badgeCls = '', badgeTxt = '', badgeHtml = '';
 		if (data.loading) {
-			badgeHtml = '<span class="badge-pill zora-ts-badge is-loading">' + esc(Ltxt('查询中…', 'Querying…')) + '</span>';
+			badgeCls = 'is-loading';
+			badgeTxt = Ltxt('查询中…', 'Querying…');
+			badgeHtml = '<span class="badge-pill zora-ts-badge is-loading">' + esc(badgeTxt) + '</span>';
 		} else if (!data.error) {
-			var bCls = isSnap ? 'is-snapshot' : (isArchive ? 'is-archive' : (isMinute ? 'is-minute' : 'is-history'));
-			var bTxt = isSnap
+			badgeCls = isSnap ? 'is-snapshot' : (isArchive ? 'is-archive' : (isMinute ? 'is-minute' : 'is-history'));
+			badgeTxt = isSnap
 				? Ltxt('精确 2s 快照', 'Exact 2s Snapshot')
 				: (isArchive
 					? ((bsec > 0 && bsec < 60)
@@ -94,10 +106,10 @@ return baseclass.extend({
 							? Tf('ts.src_agg_sec', { sec: bsec }, '{sec} 秒聚合快照', '{sec}s Aggregated Snapshot')
 							: Tf('ts.src_minute_1m', null, '1 分钟聚合快照', '1m Aggregated Snapshot'))
 						: Ltxt('历史日志窗口', 'Historical Window')));
-			badgeHtml = '<span class="badge-pill zora-ts-badge ' + bCls + '">' + esc(bTxt) + '</span>';
+			badgeHtml = '<span class="badge-pill zora-ts-badge ' + badgeCls + '">' + esc(badgeTxt) + '</span>';
 		}
 		var subParts = [Ltxt('约前后 ' + winSec + ' 秒', 'Around ±' + winSec + 's')];
-		if ((isSnap || isMinute || isArchive) && res.frame_ts != null) subParts.push(Ltxt('采样时刻 ', 'Sampled at ') + fmtSliceTs(res.frame_ts));
+		if (!data.loading && (isSnap || isMinute || isArchive) && res.frame_ts != null) subParts.push(Ltxt('采样时刻 ', 'Sampled at ') + fmtSliceTs(res.frame_ts));
 		var ret = (res.retention && typeof res.retention === 'object') ? res.retention : null;
 		var earliestTs = 0;
 		if (ret) {
@@ -105,36 +117,83 @@ return baseclass.extend({
 				if (v > 0 && (earliestTs === 0 || v < earliestTs)) earliestTs = v;
 			});
 		}
-		var retLineHtml = '';
+		var retLineText = '', retLineHtml = '';
 		if (!data.loading && !data.error && ret) {
 			var archDays = (ret.archive_days != null && isFinite(Number(ret.archive_days))) ? Number(ret.archive_days) : 0;
 			var archOld = Number(ret.archive_oldest_ts) || 0;
 			var minHrs = (ret.minute_hours != null && isFinite(Number(ret.minute_hours))) ? Number(ret.minute_hours) : null;
 			var minOld = Number(ret.minute_oldest_ts) || 0;
 			if (archDays > 0 && archOld > 0) {
-				retLineHtml = '<div class="zora-ts-ret-note">' + esc(Tf('ts.retention_archive', { time: fmtSliceShortTs(archOld), days: archDays }, '可回溯至 {time}（磁盘归档 {days} 天）', 'History back to {time} ({days}d disk archive)')) + '</div>';
+				retLineText = Tf('ts.retention_archive', { time: fmtSliceShortTs(archOld), days: archDays }, '可回溯至 {time}（磁盘归档 {days} 天）', 'History back to {time} ({days}d disk archive)');
 			} else if (minHrs && minHrs > 0 && minOld > 0) {
-				retLineHtml = '<div class="zora-ts-ret-note">' + esc(Tf('ts.retention_until', { time: fmtSliceShortTs(minOld), hours: minHrs }, '保留范围至 {time}（约 {hours}h 分钟级历史）', 'Retained back to {time} (~{hours}h minute history)')) + '</div>';
+				retLineText = Tf('ts.retention_until', { time: fmtSliceShortTs(minOld), hours: minHrs }, '保留范围至 {time}（约 {hours}h 分钟级历史）', 'Retained back to {time} (~{hours}h minute history)');
 			} else if (earliestTs > 0) {
-				retLineHtml = '<div class="zora-ts-ret-note">' + esc(Tf('ts.retention_short', { time: fmtSliceShortTs(earliestTs) }, '当前记录保留至 {time}', 'Retained back to {time}')) + '</div>';
+				retLineText = Tf('ts.retention_short', { time: fmtSliceShortTs(earliestTs) }, '当前记录保留至 {time}', 'Retained back to {time}');
 			}
+			if (retLineText) retLineHtml = '<div class="zora-ts-ret-note">' + esc(retLineText) + '</div>';
 		}
 		var view = (this._tsView === 'app') ? 'app' : 'device';
 		var viewSegHtml = '<div class="zora-ts-view-seg seg-control zora-mini-seg" id="zora-ts-view-seg" role="tablist" aria-label="' + esc(Ltxt('透视视图', 'Slice View')) + '">' +
 			'<button type="button" class="seg-btn' + (view === 'device' ? ' is-active' : '') + '" role="tab" aria-selected="' + (view === 'device' ? 'true' : 'false') + '" data-ts-view="device">' + esc(Ltxt('按设备', 'By Device')) + '</button>' +
 			'<button type="button" class="seg-btn' + (view === 'app' ? ' is-active' : '') + '" role="tab" aria-selected="' + (view === 'app' ? 'true' : 'false') + '" data-ts-view="app">' + esc(Ltxt('按应用', 'By App')) + '</button></div>';
 		var tsSt = data;
-		var baseTs = Number(((isSnap || isMinute || isArchive) && res.frame_ts != null) ? res.frame_ts : ts) || ts;
+		var baseTs = Number((!data.loading && (isSnap || isMinute || isArchive) && res.frame_ts != null) ? res.frame_ts : ts) || ts;
 		var stepSec = isSnap ? 2 : ((isMinute || isArchive) ? (bsec || 60) : Math.max(60, Number(res && res.window_sec) || 60));
 		var stepLbl = stepSec < 60 ? (stepSec + 's') : ((stepSec % 60 === 0) ? ((stepSec / 60) + 'm') : (stepSec + 's'));
 		var prevDisabled = data.loading || (baseTs <= stepSec);
 		var nextDisabled = data.loading || (baseTs + stepSec > Math.floor(Date.now() / 1000) + 2);
 		var prevTip = Tf('ts.step_prev', null, '上一帧', 'Previous frame') + ' (-' + stepLbl + ')';
 		var nextTip = Tf('ts.step_next', null, '下一帧', 'Next frame') + ' (+' + stepLbl + ')';
+		this._tsStepMeta = { baseTs: baseTs, stepSec: stepSec, source: tsSt.source };
+
+		var langKey = zi18n.isEn() ? 'en' : 'zh';
+		var existingBodyEl = dom.byId('zora-ts-body');
+		var shellMounted = !!(existingBodyEl && box.contains(existingBodyEl) && box.getAttribute('data-ts-lang') === langKey);
+		if (shellMounted) {
+			var titleRow = box.querySelector('.zora-ts-title-row');
+			if (titleRow) {
+				var titleEl = titleRow.querySelector('.zora-ts-title');
+				if (titleEl) titleEl.textContent = fmtSliceTs(ts);
+				if (!(data.loading && data.softLoading)) {
+					var oldBadge = titleRow.querySelector('.zora-ts-badge');
+					if (badgeHtml) {
+						if (oldBadge) {
+							oldBadge.className = 'badge-pill zora-ts-badge ' + badgeCls;
+							oldBadge.textContent = badgeTxt;
+						} else {
+							titleRow.insertAdjacentHTML('beforeend', badgeHtml);
+						}
+					} else if (oldBadge) {
+						oldBadge.remove();
+					}
+				}
+			}
+			var headInfo = box.querySelector('.zora-ts-head-info');
+			if (headInfo) {
+				var subEl = headInfo.querySelector('.zora-ts-sub');
+				if (subEl) subEl.textContent = subParts.join(' · ');
+				if (!(data.loading && data.softLoading)) {
+					var retEl = headInfo.querySelector('.zora-ts-ret-note');
+					if (retLineText) {
+						if (retEl) retEl.textContent = retLineText;
+						else headInfo.insertAdjacentHTML('beforeend', retLineHtml);
+					} else if (retEl) {
+						retEl.remove();
+					}
+				}
+			}
+			var pBtn = dom.byId('zora-ts-prev'), nBtn = dom.byId('zora-ts-next'), lblEl = box.querySelector('.zora-ts-step-lbl');
+			if (pBtn) { pBtn.disabled = prevDisabled; pBtn.title = prevTip; pBtn.setAttribute('aria-label', prevTip); }
+			if (nBtn) { nBtn.disabled = nextDisabled; nBtn.title = nextTip; nBtn.setAttribute('aria-label', nextTip); }
+			if (lblEl) lblEl.textContent = stepLbl;
+			this.renderTimeSliceBody();
+			return;
+		}
+
 		var stepGrpHtml = '<div class="zora-ts-step-grp">' +
-			'<button type="button" class="micro-pill is-xs zora-ts-step-btn" id="zora-ts-prev" title="' + esc(prevTip) + '" aria-label="' + esc(prevTip) + '"' + (prevDisabled ? ' disabled' : '') + '>←</button>' +
+			'<button type="button" class="micro-pill is-xs zora-ts-step-btn" id="zora-ts-prev" title="' + esc(prevTip) + '" aria-label="' + esc(prevTip) + '"' + (prevDisabled ? ' disabled' : '') + '><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg></button>' +
 			'<span class="zora-ts-step-lbl mono tabular">' + esc(stepLbl) + '</span>' +
-			'<button type="button" class="micro-pill is-xs zora-ts-step-btn" id="zora-ts-next" title="' + esc(nextTip) + '" aria-label="' + esc(nextTip) + '"' + (nextDisabled ? ' disabled' : '') + '>→</button>' +
+			'<button type="button" class="micro-pill is-xs zora-ts-step-btn" id="zora-ts-next" title="' + esc(nextTip) + '" aria-label="' + esc(nextTip) + '"' + (nextDisabled ? ' disabled' : '') + '><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></button>' +
 			'</div>';
 		var cfgTip = Tf('ts.open_sampling_cfg', null, '调整单分钟采样上限', 'Configure per-minute flow cap');
 		var header = '<div class="zora-ts-head"><div class="zora-ts-head-info"><div class="zora-ts-kicker">' + esc(Ltxt('时刻透视', 'Time Slice')) + '</div><div class="zora-ts-title-row"><div class="zora-ts-title mono tabular">' + esc(fmtSliceTs(ts)) + '</div>' + badgeHtml + '</div><div class="zora-ts-sub">' + esc(subParts.join(' · ')) + '</div>' + retLineHtml + '</div><div class="zora-ts-actions">' +
@@ -145,6 +204,7 @@ return baseclass.extend({
 			'</div></div><div class="zora-ts-topbar">' + viewSegHtml + stepGrpHtml + '</div><div id="zora-ts-body" class="zora-ts-body"></div>';
 
 		box.innerHTML = header;
+		box.setAttribute('data-ts-lang', langKey);
 		box.querySelectorAll('[data-ts-open-logs]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
 				var subtab = btn.getAttribute('data-ts-open-logs') || 'flows';
@@ -155,12 +215,18 @@ return baseclass.extend({
 		var prevBtn = dom.byId('zora-ts-prev');
 		if (prevBtn) prevBtn.addEventListener('click', function() {
 			if (prevBtn.disabled) return;
-			self.openTimeSliceDrawer(baseTs - stepSec, tsSt.source, Math.max(1, Math.floor(stepSec / 2)));
+			var sm = self._tsStepMeta;
+			if (!sm) return;
+			var baseTs = sm.baseTs, stepSec = sm.stepSec;
+			self.openTimeSliceDrawer(baseTs - stepSec, sm.source, Math.max(1, Math.floor(stepSec / 2)));
 		});
 		var nextBtn = dom.byId('zora-ts-next');
 		if (nextBtn) nextBtn.addEventListener('click', function() {
 			if (nextBtn.disabled) return;
-			self.openTimeSliceDrawer(baseTs + stepSec, tsSt.source, Math.max(1, Math.floor(stepSec / 2)));
+			var sm = self._tsStepMeta;
+			if (!sm) return;
+			var baseTs = sm.baseTs, stepSec = sm.stepSec;
+			self.openTimeSliceDrawer(baseTs + stepSec, sm.source, Math.max(1, Math.floor(stepSec / 2)));
 		});
 		var cfgBtn = dom.byId('zora-ts-open-cfg');
 		if (cfgBtn) cfgBtn.addEventListener('click', function() {
@@ -190,10 +256,17 @@ return baseclass.extend({
 		if (!body || !data) return;
 		var self = this;
 		if (data.loading) {
+			if (data.softLoading) {
+				body.style.transition = 'opacity 140ms ease';
+				body.style.opacity = '0.55';
+				return;
+			}
+			body.style.opacity = '';
 			body.innerHTML = '<div class="zora-ts-loading">' + zui.skeletonRowsHtml(6) + '</div>';
 			return;
 		}
 		if (data.error) {
+			body.style.opacity = '';
 			body.innerHTML = '<div class="zora-ts-error" role="alert"><div class="zora-ts-error-title">' + esc(Ltxt('时刻透视加载失败', 'Time Slice query failed')) + '</div><div class="zora-ts-error-msg mono">' + esc(data.error) + '</div><div class="zora-ts-error-actions">' + hBtn('btn-ghost is-sm', esc(Ltxt('重试', 'Retry')), { id: 'zora-ts-retry' }) + '</div></div>';
 			var rBtn = dom.byId('zora-ts-retry');
 			if (rBtn) rBtn.addEventListener('click', function() { self.openTimeSliceDrawer(data.ts, data.source, data.windowSec); });
@@ -482,6 +555,7 @@ return baseclass.extend({
 		var flowsFold = '<details class="zora-ts-section zora-ts-fold" data-ts-section="flows"' + (openFolds.flows ? ' open' : '') + '><summary class="zora-ts-fold-sum"><span>' + esc(Ltxt('全部连接明细', 'All Flows')) + '</span><span class="badge-pill tabular">' + esc(fmtCountBadge(visFlows.length, trueFlows)) + '</span></summary><div class="zora-ts-fold-body">' + flowsHtml + '</div></details>';
 		var dnsFold = '<details class="zora-ts-section zora-ts-fold" data-ts-section="dns"' + (openFolds.dns ? ' open' : '') + '><summary class="zora-ts-fold-sum"><span>' + esc(Ltxt('DNS 查询', 'DNS')) + '</span><span class="badge-pill tabular">' + esc(fmtCountBadge(visDns.length, trueDns)) + '</span></summary><div class="zora-ts-fold-body">' + dnsHtml + '</div></details>';
 		body.innerHTML = latHtml + capNoteHtml + note + heroSection + flowsFold + dnsFold;
+		body.style.opacity = '';
 		body.querySelectorAll('[data-ts-more]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
 				var key = btn.getAttribute('data-ts-more');

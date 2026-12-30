@@ -5065,7 +5065,12 @@ await checkAsync('P6.39 Modules UI: top compact catalog strip, right config draw
 		sourcesOpen: false
 	});
 	assert.ok(loadedCatHtml.includes('class="zora-mod-cat-grid"'), 'loaded catalog must render 2-column .zora-mod-cat-grid');
-	assert.ok(loadedCatHtml.includes('data-cat-toggle-sources="1"') && loadedCatHtml.includes('id="zora-cat-src-panel" hidden'), 'source manager drawer must be collapsed by default with toggle button');
+	assert.ok(
+		loadedCatHtml.includes('data-cat-toggle-sources="1"') &&
+		loadedCatHtml.includes('class="zora-collapse zora-cat-src-collapse" id="zora-cat-src-collapse" aria-hidden="true" inert>') &&
+		loadedCatHtml.includes('id="zora-cat-src-panel"'),
+		'source manager drawer must be collapsed by default via .zora-collapse with aria-hidden="true" inert'
+	);
 	assert.ok(loadedCatHtml.includes('data-cat-filter-src="all"') && loadedCatHtml.includes('data-cat-filter-src="official"') && loadedCatHtml.includes('data-cat-filter-src="src_comm"'), 'multi-source catalog must render source filter pills');
 	assert.ok(loadedCatHtml.includes('zora-cat-dot is-ok') && loadedCatHtml.includes('zora-cat-dot is-err'), 'source filter pills must reflect ok/error dots from source_results');
 	assert.ok(loadedCatHtml.includes('id="zora-cat-src-name"') && loadedCatHtml.includes('id="zora-cat-src-url"') && loadedCatHtml.includes('id="zora-cat-src-pubkey"') && loadedCatHtml.includes('data-cat-add-src="1"'), 'source manager must expose add-source inputs and button');
@@ -5081,7 +5086,11 @@ await checkAsync('P6.39 Modules UI: top compact catalog strip, right config draw
 		sourcesOpen: true
 	});
 	assert.ok(!filteredCatHtml.includes('data-catalog-card="zora.m1"') && filteredCatHtml.includes('data-catalog-card="zora.m2"'), 'activeSource filter must narrow catalog grid to selected source');
-	assert.ok(filteredCatHtml.includes('id="zora-cat-src-panel">'), 'sourcesOpen=true must reveal #zora-cat-src-panel');
+	assert.ok(
+		filteredCatHtml.includes('class="zora-collapse zora-cat-src-collapse is-open" id="zora-cat-src-collapse" aria-hidden="false">') &&
+		filteredCatHtml.includes('id="zora-cat-src-panel">'),
+		'sourcesOpen=true must open #zora-cat-src-collapse with is-open and aria-hidden="false"'
+	);
 
 	const catCardWithSrc = buildCatalogCard(multiMods[1], true, '');
 	assert.ok(catCardWithSrc.includes('data-cat-source-id="src_comm"') && catCardWithSrc.includes('Community'), 'catalog card must tag source_id and source_name');
@@ -5118,8 +5127,25 @@ await checkAsync('P6.39 Modules UI: top compact catalog strip, right config draw
 	assert.ok(catIdx >= 0 && instHeadIdx > catIdx, 'paintModules must render #zora-mod-catalog-card BEFORE Installed Modules');
 	assert.ok(drawerIdx > instHeadIdx && adSlotIdx > drawerIdx && extSlotIdx > drawerIdx, '#zora-ad-set-card and #zora-ext-mod-set-card must live inside #zora-mod-cfg-drawer');
 
+	const fakeColEl = makeFakeElement('div'), fakeSrcPanel = makeFakeElement('div');
+	fakeColEl.setAttribute('aria-hidden', 'true');
+	fakeColEl.setAttribute('inert', '');
+	const prevGetById = sbRun.ctx.document.getElementById;
+	sbRun.ctx.document.getElementById = (id) => (id === 'zora-cat-src-collapse' ? fakeColEl : (id === 'zora-cat-src-panel' ? fakeSrcPanel : prevGetById(id)));
+	let paintCallsOnToggle = 0;
+	const origPaintModules = ctrl.paintModules;
+	ctrl.paintModules = function() { paintCallsOnToggle++; return origPaintModules.apply(this, arguments); };
 	await ctrl.toggleCatalogSources();
 	assert.equal(manageCalls[0].op, 'catalog_sources', 'opening source manager must fetch catalog_sources');
+	assert.equal(paintCallsOnToggle, 0, 'toggleCatalogSources must animate #zora-cat-src-collapse via setCollapseOpen without tearing down paintModules() when mounted');
+	assert.equal(fakeColEl.classList.contains('is-open'), true, 'toggleCatalogSources(open) must add is-open to #zora-cat-src-collapse');
+	assert.equal(fakeColEl.getAttribute('aria-hidden'), 'false', 'toggleCatalogSources(open) must set aria-hidden="false"');
+	await ctrl.toggleCatalogSources();
+	assert.equal(paintCallsOnToggle, 0, 'closing mounted #zora-cat-src-collapse must not call paintModules()');
+	assert.equal(fakeColEl.classList.contains('is-open'), false, 'toggleCatalogSources(close) must remove is-open from #zora-cat-src-collapse');
+	assert.equal(fakeColEl.getAttribute('aria-hidden'), 'true', 'toggleCatalogSources(close) must set aria-hidden="true"');
+	ctrl.paintModules = origPaintModules;
+	sbRun.ctx.document.getElementById = prevGetById;
 
 	const fakeVerModal = makeFakeElement('div'), fakeVerBackdrop = makeFakeElement('div');
 	const fakeInputs = {
@@ -5335,6 +5361,62 @@ check('P6.42 Permanent invariant: every settings/<tab>.js method registered in s
 	assert.ok(
 		adOpenSlice.includes('.catch(function(err)') && adOpenSlice.includes('card.innerHTML = \'<div class="zora-empty">\''),
 		'_openAutoDirectConfig must catch errors and render an error message instead of hanging on skeleton'
+	);
+});
+
+check('P6.43 Centered SVG icon buttons, in-place QoS sig-pane patching, and unified smooth details selectors', () => {
+	const timeSliceSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/time_slice.js'), 'utf8');
+	const uiControlsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/ui_controls.js'), 'utf8');
+	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
+	const inspAppsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/inspector_apps.js'), 'utf8');
+	const qosSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/qos.js'), 'utf8');
+
+	// 1. All 7 icon-only buttons render inline <svg viewBox="0 0 24 24"> instead of Unicode ←/→/−/+/× glyphs
+	const prevBtnLine = timeSliceSrc.match(/id="zora-ts-prev"[^\n]+/);
+	const nextBtnLine = timeSliceSrc.match(/id="zora-ts-next"[^\n]+/);
+	assert.ok(prevBtnLine && prevBtnLine[0].includes('<svg ') && !prevBtnLine[0].includes('>←<'), '#zora-ts-prev must render inline <svg> instead of ←');
+	assert.ok(nextBtnLine && nextBtnLine[0].includes('<svg ') && !nextBtnLine[0].includes('>→<'), '#zora-ts-next must render inline <svg> instead of →');
+
+	const decBtnLine = uiControlsSrc.match(/data-st-dir="-1"[^\n]+/);
+	const incBtnLine = uiControlsSrc.match(/data-st-dir="1"[^\n]+/);
+	assert.ok(decBtnLine && decBtnLine[0].includes('<svg ') && !decBtnLine[0].includes('>−<'), '.zora-stepper-btn[data-st-dir="-1"] must render inline <svg> instead of −');
+	assert.ok(incBtnLine && incBtnLine[0].includes('<svg ') && !incBtnLine[0].includes('>+<'), '.zora-stepper-btn[data-st-dir="1"] must render inline <svg> instead of +');
+
+	const cselectClearLine = menuSrc.match(/zora-cselect-search-clear[^\n]+/);
+	assert.ok(cselectClearLine && cselectClearLine[0].includes('<svg ') && !cselectClearLine[0].includes('&times;'), '.zora-cselect-search-clear must render inline <svg> instead of &times;');
+
+	const toastIdx = menuSrc.indexOf("class': 'zora-toast-x'");
+	const toastSlice = toastIdx >= 0 ? menuSrc.slice(toastIdx, toastIdx + 320) : '';
+	assert.ok(toastSlice.includes('closeBtn.innerHTML = \'<svg ') && !toastSlice.includes("'×'"), '.zora-toast-x must render inline <svg> via innerHTML instead of ×');
+
+	const scopeCloseLine = inspAppsSrc.match(/zora-da-scope-close[^\n]+/);
+	assert.ok(scopeCloseLine && scopeCloseLine[0].includes('<svg ') && !scopeCloseLine[0].includes('>×<'), '.zora-da-scope-close must render inline <svg> instead of ×');
+
+	// 2. qos.js patches [data-sig-pane-body] in-place without unmounting .zora-sig-pane-head
+	const patchIdx = qosSrc.indexOf('var patchSigDetailPaneBody = function(');
+	const renderIdx = qosSrc.indexOf('var renderSigDetailPane = function(', patchIdx);
+	const patchSlice = (patchIdx >= 0 && renderIdx > patchIdx) ? qosSrc.slice(patchIdx, renderIdx) : '';
+	assert.ok(
+		patchSlice.includes("sigDetailPaneEl.querySelector('[data-sig-pane-body]')") &&
+		patchSlice.includes('bodyEl.innerHTML = buildSigPaneBodyHtml(') &&
+		!patchSlice.includes('sigDetailPaneEl.innerHTML'),
+		'qos.js patchSigDetailPaneBody must patch [data-sig-pane-body] in-place without replacing sigDetailPaneEl or unmounting .zora-sig-pane-head'
+	);
+	const renderEnd = qosSrc.indexOf('var ensureSigLoaded = function(', renderIdx);
+	const renderSlice = (renderIdx >= 0 && renderEnd > renderIdx) ? qosSrc.slice(renderIdx, renderEnd) : '';
+	assert.ok(
+		renderSlice.includes("var existingBody = sigDetailPaneEl.querySelector('[data-sig-pane-body]')") &&
+		renderSlice.includes('patchSigDetailPaneBody(appObj)') &&
+		renderSlice.includes('<div class="zora-sig-pane-head">') &&
+		renderSlice.includes('data-sig-pane-body="1"'),
+		'qos.js renderSigDetailPane must reuse mounted .zora-sig-pane-head and delegate updates to patchSigDetailPaneBody'
+	);
+
+	// 3. menu-zora.js DET_SEL includes zora-mod-perms-fold and zora-insp-id-fold
+	const detSelLine = menuSrc.match(/var\s+DET_SEL\s*=\s*[^\n]+/);
+	assert.ok(
+		detSelLine && detSelLine[0].includes('details.zora-mod-perms-fold') && detSelLine[0].includes('details.zora-insp-id-fold'),
+		'menu-zora.js DET_SEL must include details.zora-mod-perms-fold and details.zora-insp-id-fold'
 	);
 });
 

@@ -218,6 +218,8 @@ return baseclass.extend({
 		var sigListEl = gEl('zora-sig-list'), sigDetailPaneEl = gEl('zora-sig-detail-pane'), sigCustomBadge = gEl('zora-app-custom-count'), sigAddPanel = gEl('zora-sig-add-panel');
 		var sigAddToggle = gEl('zora-sig-add-toggle'), sigSearchEl = gEl('zora-sig-search'), sigFilterSeg = gEl('zora-sig-filter-seg');
 		var sigInFlight = Object.create(null);
+		var sigLoadTimer = null;
+		var clearSigLoadTimer = function() { if (sigLoadTimer) { clearTimeout(sigLoadTimer); sigLoadTimer = null; } };
 		var isSigDesktop = function() { return !!(window.matchMedia && window.matchMedia('(min-width: 1024px)').matches); };
 		var packSigCache = function(r) { return { sigs: asArr(r && r.sigs), excluded: asArr(r && r.excluded) }; };
 		var getCachedSig = function(nm) {
@@ -399,11 +401,81 @@ return baseclass.extend({
 				});
 			});
 		};
+		var syncSigActiveRow = function(nm) {
+			if (!sigListEl) return;
+			sigListEl.querySelectorAll('.zora-sig-item').forEach(function(item) {
+				var row = item.querySelector('.zora-sig-row[data-sig-toggle]');
+				var isTarget = !!(row && row.getAttribute('data-sig-toggle') === nm);
+				item.classList.toggle('is-selected', isTarget);
+				item.classList.remove('is-open');
+				if (row) row.setAttribute('aria-expanded', isTarget ? 'true' : 'false');
+				var mobBtn = item.querySelector('button[data-sig-toggle]');
+				if (mobBtn) {
+					mobBtn.classList.toggle('is-active', isTarget);
+					mobBtn.textContent = isTarget ? L('收起', 'Hide') : L('管理规则', 'Rules');
+				}
+			});
+		};
+		var syncSigItemCount = function(nm, cnt) {
+			if (!sigListEl || !nm) return;
+			var items = sigListEl.querySelectorAll('.zora-sig-item');
+			for (var i = 0; i < items.length; i++) {
+				var row = items[i].querySelector('.zora-sig-row[data-sig-toggle]');
+				if (row && row.getAttribute('data-sig-toggle') === nm) {
+					var cntEl = items[i].querySelector('[data-sig-item-cnt]');
+					if (cntEl) cntEl.textContent = L(cnt + ' 条特征', cnt + ' rules');
+					break;
+				}
+			}
+		};
+		var buildSigPaneBodyHtml = function(appObj, c) {
+			if (c && c.hit) {
+				var view = buildSigRulesView(appObj, c.sigs, c.excluded);
+				var toolbarHtml = view.totalAll > 0 ? renderSigRuleToolbarHtml(appObj, view.countText) : '';
+				return toolbarHtml +
+					'<div class="zora-sig-pane-rules"><div class="zora-sig-rule-rows" data-sig-rule-rows="1" data-sig-rule-app="' + esc(appObj.name) + '">' + view.rowsHtml + '</div></div>';
+			}
+			return '<div class="zora-sig-pane-rules" style="min-height:120px;"><div class="zora-muted-note" data-sig-pane-loading="1" style="opacity:0;transition:opacity 140ms ease;">' + esc(L('正在读取特征规则…', 'Loading signatures...')) + '</div></div>';
+		};
+		var scheduleSigPaneLoading = function(nm) {
+			clearSigLoadTimer();
+			sigLoadTimer = setTimeout(function() {
+				sigLoadTimer = null;
+				if (!sigDetailPaneEl || !sigDetailPaneEl.isConnected || sigDetailPaneEl.getAttribute('data-sig-pane-app') !== nm) return;
+				var el = sigDetailPaneEl.querySelector('[data-sig-pane-loading]');
+				if (el) el.style.opacity = '1';
+			}, 120);
+		};
+		var patchSigDetailPaneBody = function(appObj) {
+			if (!sigDetailPaneEl || !appObj) return false;
+			if (sigDetailPaneEl.getAttribute('data-sig-pane-app') !== appObj.name) return false;
+			var bodyEl = sigDetailPaneEl.querySelector('[data-sig-pane-body]');
+			if (!bodyEl) return false;
+			var c = getCachedSig(appObj.name);
+			if (!c.hit) return false;
+			clearSigLoadTimer();
+			var ruleCnt = c.sigs.length;
+			var paneCntEl = sigDetailPaneEl.querySelector('[data-sig-pane-cnt]');
+			if (paneCntEl) paneCntEl.textContent = L(ruleCnt + ' 条特征', ruleCnt + ' rules');
+			syncSigItemCount(appObj.name, ruleCnt);
+			bodyEl._sigCacheRef = sigState.sigCache[appObj.name];
+			var activeInp = bodyEl.querySelector('[data-sig-rule-search]');
+			if (activeInp && document.activeElement === activeInp && activeInp.getAttribute('data-sig-rule-app') === appObj.name && bodyEl.querySelector('[data-sig-rule-rows]')) {
+				updateSigRuleRows(sigDetailPaneEl, appObj);
+				return true;
+			}
+			bodyEl.innerHTML = buildSigPaneBodyHtml(appObj, c);
+			bindSigDetailActions(bodyEl);
+			return true;
+		};
 		var renderSigDetailPane = function(list) {
 			if (!sigDetailPaneEl) return;
 			var selName = sigState.expanded;
 			var appObj = findSigApp(selName, list);
 			if (!appObj) {
+				clearSigLoadTimer();
+				sigDetailPaneEl.removeAttribute('data-sig-pane-app');
+				sigDetailPaneEl.removeAttribute('data-sig-pane-meta');
 				sigDetailPaneEl.innerHTML = '<div class="zora-sig-pane-empty">' + emptyBox(
 					(list && list.length)
 						? L('在左侧选择一个应用以查看和管理其识别规则', 'Select an app on the left to inspect and manage its rules')
@@ -413,11 +485,20 @@ return baseclass.extend({
 			}
 			var disp = zrpc.stripEmoji(appObj.name) || appObj.name, mCnt = Number(appObj.manual) || 0, c = getCachedSig(appObj.name);
 			var ruleCnt = c.hit ? c.sigs.length : (Number(appObj.sigs) || 0);
-			var view = c.hit ? buildSigRulesView(appObj, c.sigs, c.excluded) : null;
-			var toolbarHtml = (view && view.totalAll > 0) ? renderSigRuleToolbarHtml(appObj, view.countText) : '';
-			var rulesHtml = view
-				? ('<div class="zora-sig-rule-rows" data-sig-rule-rows="1" data-sig-rule-app="' + esc(appObj.name) + '">' + view.rowsHtml + '</div>')
-				: ('<div class="zora-muted-note">' + esc(L('正在读取特征规则…', 'Loading signatures...')) + '</div>');
+			var metaKey = (appObj.custom ? '1' : '0') + ':' + mCnt;
+			var existingBody = sigDetailPaneEl.querySelector('[data-sig-pane-body]');
+			if (existingBody && sigDetailPaneEl.getAttribute('data-sig-pane-app') === appObj.name && sigDetailPaneEl.getAttribute('data-sig-pane-meta') === metaKey) {
+				if (c.hit) {
+					if (existingBody._sigCacheRef !== sigState.sigCache[appObj.name]) patchSigDetailPaneBody(appObj);
+				} else {
+					var paneCntEl = sigDetailPaneEl.querySelector('[data-sig-pane-cnt]');
+					if (paneCntEl) paneCntEl.textContent = L(ruleCnt + ' 条特征', ruleCnt + ' rules');
+				}
+				return;
+			}
+			clearSigLoadTimer();
+			sigDetailPaneEl.setAttribute('data-sig-pane-app', appObj.name);
+			sigDetailPaneEl.setAttribute('data-sig-pane-meta', metaKey);
 			sigDetailPaneEl.innerHTML =
 				'<div class="zora-sig-pane-head">' +
 					'<div class="zora-sig-pane-title">' +
@@ -425,7 +506,7 @@ return baseclass.extend({
 						'<div class="zora-sig-pane-badges">' +
 							(appObj.custom ? dom.badge(L('自定义', 'Custom'), 'is-ok') : dom.badge(L('内置', 'Built-in'), '')) +
 							(mCnt > 0 ? dom.badge(L('手动 ' + mCnt, mCnt + ' manual'), 'is-accent tabular') : '') +
-							'<span class="zora-muted-note tabular">' + esc(L(ruleCnt + ' 条特征', ruleCnt + ' rules')) + '</span>' +
+							'<span class="zora-muted-note tabular" data-sig-pane-cnt="1">' + esc(L(ruleCnt + ' 条特征', ruleCnt + ' rules')) + '</span>' +
 						'</div>' +
 					'</div>' +
 					'<div class="zora-sig-pane-acts">' +
@@ -433,9 +514,13 @@ return baseclass.extend({
 						(appObj.custom ? actBtn(L('删除自定义应用', 'Delete App'), 'btn-ghost is-xs is-danger-txt', { 'data-sig-del-whole': appObj.id, 'data-sig-del-name': appObj.name }) : '') +
 					'</div>' +
 				'</div>' +
-				toolbarHtml +
-				'<div class="zora-sig-pane-rules">' + rulesHtml + '</div>';
+				'<div class="zora-sig-pane-body" data-sig-pane-body="1" style="display:flex;flex-direction:column;gap:10px;min-width:0;">' +
+					buildSigPaneBodyHtml(appObj, c) +
+				'</div>';
+			var bodyEl = sigDetailPaneEl.querySelector('[data-sig-pane-body]');
+			if (bodyEl) bodyEl._sigCacheRef = c.hit ? sigState.sigCache[appObj.name] : null;
 			bindSigDetailActions(sigDetailPaneEl);
+			if (!c.hit) scheduleSigPaneLoading(appObj.name);
 		};
 		var ensureSigLoaded = function(nm, seq) {
 			if (!nm || sigInFlight[nm]) return;
@@ -444,6 +529,10 @@ return baseclass.extend({
 				delete sigInFlight[nm];
 				sigState.sigCache[nm] = packSigCache(r);
 				if (!sigListEl || !sigListEl.isConnected || sigState.expanded !== nm) return;
+				if (isSigDesktop() && sigDetailPaneEl && sigDetailPaneEl.getAttribute('data-sig-pane-app') === nm) {
+					var appObj = findSigApp(nm);
+					if (appObj && patchSigDetailPaneBody(appObj)) return;
+				}
 				if (seq != null && sigState.expandSeq !== seq) return;
 				renderSigList();
 			}).catch(function() { delete sigInFlight[nm]; });
@@ -482,7 +571,7 @@ return baseclass.extend({
 				return '<div class="zora-sig-item' + (isExp ? (isDesktop ? ' is-selected' : ' is-open is-selected') : '') + '"><div class="zora-compact-row zora-sig-row" data-sig-toggle="' + esc(a.name) + '" aria-expanded="' + (isExp ? 'true' : 'false') + '"><div class="zora-compact-main">' +
 					'<strong>' + esc(disp) + '</strong>' + (a.custom ? dom.badge(L('自定义', 'Custom'), 'is-ok') : '') +
 					(mCnt > 0 ? dom.badge(L('手动 ' + mCnt, mCnt + ' manual'), 'is-accent tabular') : '') +
-					'<span class="zora-muted-note tabular">' + esc(L((a.sigs || 0) + ' 条特征', (a.sigs || 0) + ' rules')) + '</span></div>' +
+					'<span class="zora-muted-note tabular" data-sig-item-cnt="1">' + esc(L((a.sigs || 0) + ' 条特征', (a.sigs || 0) + ' rules')) + '</span></div>' +
 					actBtn(isExp ? L('收起', 'Hide') : L('管理规则', 'Rules'), 'micro-pill is-xs zora-sig-mob-btn' + (isExp ? ' is-active' : ''), { 'data-sig-toggle': a.name }) +
 					'<span class="zora-sig-chevron" aria-hidden="true">›</span></div>' + detailHtml + '</div>';
 			}).join('');
@@ -516,20 +605,20 @@ return baseclass.extend({
 							return;
 						}
 						setSigExpanded(nm);
-						renderSigList();
-						if (hasCachedDesk) {
+						syncSigActiveRow(nm);
+						renderSigDetailPane();
+						if (!hasCachedDesk) {
+							ensureSigLoaded(nm, seq);
+						} else {
 							var prevDesk = sigState.sigCache[nm];
 							safeCall(zrpc.callSigList(nm)).then(function(r) {
 								var nextDesk = packSigCache(r);
 								sigState.sigCache[nm] = nextDesk;
-								if (sigState.expandSeq !== seq || sigState.expanded !== nm || !sigListEl.isConnected) return;
+								if (sigState.expandSeq !== seq || sigState.expanded !== nm || !sigListEl || !sigListEl.isConnected) return;
 								if (JSON.stringify(nextDesk) === JSON.stringify(prevDesk)) return;
-								var activeInp = sigDetailPaneEl && sigDetailPaneEl.querySelector('[data-sig-rule-search]');
-								if (activeInp && document.activeElement === activeInp && activeInp.getAttribute('data-sig-rule-app') === nm) {
-									var appObj = findSigApp(nm, list);
-									if (appObj) updateSigRuleRows(sigDetailPaneEl, appObj);
-								} else {
-									renderSigDetailPane(list);
+								if (sigDetailPaneEl && sigDetailPaneEl.getAttribute('data-sig-pane-app') === nm) {
+									var appObj = findSigApp(nm);
+									if (appObj) patchSigDetailPaneBody(appObj);
 								}
 							});
 						}

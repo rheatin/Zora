@@ -349,15 +349,24 @@ return baseclass.extend({
 		this.bodyEl.querySelectorAll('#zora-g-ip-cats [data-ip-cat]').forEach(function(btn) {
 			btn.addEventListener('click', function() {
 				var cat = btn.getAttribute('data-ip-cat') || ''; self.guardIpCat = cat;
-				var reqSeq = ++self._ipCatSeq;
+				var ipCatSeq = (self._ipCatSeq = (self._ipCatSeq || 0) + 1);
 				self.bodyEl.querySelectorAll('#zora-g-ip-cats [data-ip-cat]').forEach(function(b) { var on = b === btn; b.classList.toggle('is-on', on); b.setAttribute('aria-pressed', on ? 'true' : 'false'); });
-				if (ipListBox) ipListBox.innerHTML = emptyBox(L('加载中…', 'Loading...'));
+				if (ipListBox) {
+					ipListBox.style.transition = 'opacity 140ms ease';
+					ipListBox.style.opacity = '0.55';
+					ipListBox.setAttribute('aria-busy', 'true');
+				}
 				safeCall(zrpc.callIpList('500', cat)).then(function(res) {
-					if (self.section !== 'guard' || reqSeq !== self._ipCatSeq) return;
+					if (self.section !== 'guard' || ipCatSeq !== self._ipCatSeq || (ipListBox && !ipListBox.isConnected)) return;
 					curIps = (res && res.ips) || [];
 					var tot = (res && res.count) || curIps.length;
 					if (ipDesc) ipDesc.textContent = L('共 ' + tot + ' 条内核封禁记录（当前显示 ' + curIps.length + ' 条）', tot + ' kernel entries total (' + curIps.length + ' shown)');
-					if (ipListBox) { ipListBox.innerHTML = self.renderIpRowsHtml(curIps, ipFilter ? ipFilter.value : ''); bindIpDel(); }
+					if (ipListBox) {
+						ipListBox.innerHTML = self.renderIpRowsHtml(curIps, ipFilter ? ipFilter.value : '');
+						ipListBox.style.opacity = '';
+						ipListBox.removeAttribute('aria-busy');
+						bindIpDel();
+					}
 				});
 			});
 		});
