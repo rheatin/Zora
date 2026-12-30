@@ -8,7 +8,7 @@
 'require zora.settings.shared as S';
 
 var esc = S.esc, safeCall = S.safeCall, fmtTime = S.fmtTime, toast = S.toast, AD_TRASH_SVG = S.AD_TRASH_SVG, L = S.L, zConfirm = S.zConfirm, gEl = S.gEl;
-var L1_CONFIG_MODULES = { 'zora.autodirect': 1 };
+var NATIVE_CONFIG_MODULES = { 'zora.autodirect': 1, 'zora.ap.ssh': 1 };
 
 function asArray(v) { return Array.isArray(v) ? v : []; }
 function asObject(v) { return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {}; }
@@ -26,10 +26,6 @@ function moduleActions(m, key) {
 function moduleLimits(m) {
 	var mf = manifestOf(m);
 	return asObject((m && m.limits) || mf.limits || {});
-}
-function moduleUiEntry(m) {
-	var mf = manifestOf(m);
-	return String((m && (m.ui_entry || m.uiEntry)) || mf.ui_entry || '').trim();
 }
 function moduleIsUnsigned(m) {
 	if (!m) return true;
@@ -67,65 +63,6 @@ function findModule(ctrl, id) {
 	}
 	return null;
 }
-function isSafeUiUrl(url, id) {
-	var u = String(url || '').trim();
-	if (!u || u.charAt(0) !== '/' || u.charAt(1) === '/') return false;
-	if (/[\s\\\u0000-\u001f?#]/.test(u)) return false;
-	var bases = ['/api/v1/modules/', '/luci-static/zora-modules/'];
-	var matchedBase = '', encId = '';
-	for (var bi = 0; bi < bases.length; bi++) {
-		if (u.indexOf(bases[bi]) === 0) { matchedBase = bases[bi]; break; }
-	}
-	if (!matchedBase) return false;
-	if (id != null && String(id) !== '') {
-		var sid = String(id);
-		if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(sid)) return false;
-		encId = encodeURIComponent(sid);
-	} else {
-		var rest0 = u.slice(matchedBase.length), sl = rest0.indexOf('/');
-		if (sl <= 0) return false;
-		encId = rest0.slice(0, sl);
-		try { var did = decodeURIComponent(encId); } catch (e) { return false; }
-		if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(did)) return false;
-	}
-	var prefix = matchedBase + encId + '/';
-	if (u.indexOf(prefix) !== 0) return false;
-	var rest = u.slice(prefix.length);
-	if (!rest) return false;
-	var segs = rest.split('/');
-	for (var i = 0; i < segs.length; i++) {
-		var seg = segs[i];
-		if (!seg) return false;
-		var dec;
-		try { dec = decodeURIComponent(seg); } catch (e) { return false; }
-		if (!dec || dec === '.' || dec === '..' || dec.indexOf('..') !== -1) return false;
-		if (/[\s\\?#\u0000-\u001f]/.test(dec)) return false;
-		if (/\.svg$/i.test(dec)) return false;
-	}
-	return true;
-}
-function utf8ByteLength(str) {
-	var bytes = 0;
-	for (var i = 0; i < str.length; i++) {
-		var code = str.charCodeAt(i);
-		if (code < 0x80) bytes += 1;
-		else if (code < 0x800) bytes += 2;
-		else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) { bytes += 4; i++; }
-		else bytes += 3;
-	}
-	return bytes;
-}
-function isPlainObject(v) {
-	if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
-	if (Object.prototype.toString.call(v) !== '[object Object]') return false;
-	var proto = Object.getPrototypeOf(v);
-	return proto === null || Object.getPrototypeOf(proto) === null;
-}
-function isSafeModuleAction(action) {
-	var s = String(action || '');
-	if (!s || s.length > 64 || s.indexOf('..') !== -1) return false;
-	return /^[a-z0-9][a-z0-9._:-]*$/.test(s);
-}
 function renderActionPills(list, emptyText) {
 	if (!list.length) return '<span class="zora-muted-note">' + esc(emptyText) + '</span>';
 	return list.map(function(a) { return '<span class="badge-pill mono" style="font-size:10.5px;">' + esc(a) + '</span>'; }).join(' ');
@@ -150,14 +87,12 @@ function buildModuleCard(m, idx) {
 	if (limits.mem_mb != null) limitBits.push(L('内存 ≤ ' + limits.mem_mb + ' MB', 'Memory ≤ ' + limits.mem_mb + ' MB'));
 	if (limits.rpc_timeout_ms != null) limitBits.push('RPC ' + limits.rpc_timeout_ms + ' ms');
 	if (limits.job_timeout_ms != null) limitBits.push(L('任务 ' + limits.job_timeout_ms + ' ms', 'Job ' + limits.job_timeout_ms + ' ms'));
-	var hasUi = !!(moduleUiEntry(m) || m.ui_url || m.uiUrl);
-	var hasCfg = !!L1_CONFIG_MODULES[id];
+	var hasCfg = !!NATIVE_CONFIG_MODULES[id];
 	var actionBtns = '';
 	if (enabled !== true) actionBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="enable" data-mod-id="' + esc(id) + '">' + esc(L('启用', 'Enable')) + '</button>';
 	if (enabled !== false) actionBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="disable" data-mod-id="' + esc(id) + '">' + esc(L('禁用', 'Disable')) + '</button>';
 	actionBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="reload" data-mod-id="' + esc(id) + '">' + esc(L('重载', 'Reload')) + '</button>';
 	if (hasCfg) actionBtns += '<button type="button" class="btn-tactile is-sm is-primary" data-mod-config="' + esc(id) + '">' + esc(L('配置', 'Configure')) + '</button>';
-	if (hasUi) actionBtns += '<button type="button" class="btn-tactile is-sm is-primary" data-mod-ui="' + esc(id) + '">' + esc(L('打开界面', 'Open UI')) + '</button>';
 	var statusDetail = String(m.status_detail || m.error || m.last_error || '');
 	return '<article class="bento-card zora-set-card" data-module-card="' + esc(id) + '" style="grid-column:1 / -1;">' +
 		'<div class="card-head">' +
@@ -234,9 +169,8 @@ return baseclass.extend({
 	},
 
 	paintModules: function() {
-		this.closeModuleViewer();
 		if (this._destroyed || !this.bodyEl) return;
-		var self = this, d = this.modulesData || { available: false, modules: [], error: '' };
+		var d = this.modulesData || { available: false, modules: [], error: '' };
 		var bodyHtml = '';
 		if (!d.available) {
 			bodyHtml = '<article class="bento-card zora-set-card" id="zora-modules-unavailable" style="grid-column:1 / -1;">' +
@@ -254,29 +188,23 @@ return baseclass.extend({
 		} else {
 			bodyHtml = d.modules.map(buildModuleCard).join('');
 		}
-		var viewerHtml =
-			'<article class="bento-card zora-set-card" id="zora-mod-viewer-card" style="grid-column:1 / -1;" hidden>' +
-				'<div class="card-head">' +
-					'<div style="min-width:0;flex:1;">' +
-						'<h2 class="card-title" id="zora-mod-viewer-title">' + esc(L('模块界面', 'Module UI')) + '</h2>' +
-						'<p class="zora-card-desc">' + esc(L('插件在独立沙盒内运行，仅通过受控接口与后台通信。', 'Modules run in an isolated sandbox and communicate only through controlled APIs.')) + '</p>' +
-					'</div>' +
-					'<button type="button" class="btn-tactile" id="zora-mod-viewer-close">' + esc(L('关闭', 'Close')) + '</button>' +
-				'</div>' +
-				'<div id="zora-mod-viewer-host"></div>' +
-			'</article>';
 		var configSlotHtml =
-			'<article class="bento-card zora-set-card" id="zora-ad-set-card" style="grid-column:1 / -1;" hidden></article>';
-		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' + bodyHtml + viewerHtml + configSlotHtml + '</div>';
+			'<article class="bento-card zora-set-card" id="zora-ad-set-card" style="grid-column:1 / -1;" hidden></article>' +
+			'<article class="bento-card zora-set-card" id="zora-ap-set-card" style="grid-column:1 / -1;" hidden></article>';
+		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' + bodyHtml + configSlotHtml + '</div>';
 		this.bindModulesEvents();
 		var pendingCfg = (typeof window !== 'undefined' && window.__zoraPendingModuleConfig) ? String(window.__zoraPendingModuleConfig) : '';
 		if (pendingCfg) {
 			window.__zoraPendingModuleConfig = null;
-			if (L1_CONFIG_MODULES[pendingCfg] && d.available && findModule(this, pendingCfg)) {
+			if (pendingCfg === 'zora.autodirect' && d.available && findModule(this, pendingCfg)) {
 				this._openAutoDirectConfig();
+			} else if (pendingCfg === 'zora.ap.ssh' && d.available && findModule(this, pendingCfg)) {
+				this._openApConfig();
 			}
 		} else if (this._activeModuleConfig === 'zora.autodirect' && d.available && findModule(this, 'zora.autodirect')) {
 			this._openAutoDirectConfig();
+		} else if (this._activeModuleConfig === 'zora.ap.ssh' && d.available && findModule(this, 'zora.ap.ssh')) {
+			this._openApConfig();
 		}
 	},
 
@@ -290,10 +218,6 @@ return baseclass.extend({
 			if (!t || !t.closest) return;
 			var retry = t.closest('[data-mod-retry]');
 			if (retry) { ev.preventDefault(); self.renderModules(false); return; }
-			var closeBtn = t.closest('#zora-mod-viewer-close');
-			if (closeBtn) { ev.preventDefault(); self.closeModuleViewer(); return; }
-			var uiBtn = t.closest('[data-mod-ui]');
-			if (uiBtn) { ev.preventDefault(); self.openModuleViewer(uiBtn.getAttribute('data-mod-ui')); return; }
 			var cfgBtn = t.closest('[data-mod-config]');
 			if (cfgBtn) {
 				ev.preventDefault();
@@ -301,11 +225,16 @@ return baseclass.extend({
 				if (cfgId === 'zora.autodirect') {
 					if (self._activeModuleConfig === 'zora.autodirect') self._closeAutoDirectConfig();
 					else self._openAutoDirectConfig();
+				} else if (cfgId === 'zora.ap.ssh') {
+					if (self._activeModuleConfig === 'zora.ap.ssh') self._closeApConfig();
+					else self._openApConfig();
 				}
 				return;
 			}
 			var adClose = t.closest('#zora-ad-set-close');
 			if (adClose) { ev.preventDefault(); self._closeAutoDirectConfig(); return; }
+			var apClose = t.closest('#zora-ap-set-close');
+			if (apClose) { ev.preventDefault(); self._closeApConfig(); return; }
 			var actBtn = t.closest('[data-mod-action]');
 			if (actBtn) {
 				ev.preventDefault();
@@ -327,7 +256,6 @@ return baseclass.extend({
 				if (res && res.success === false) throw new Error(res.error || res.message || L('模块操作失败', 'Module action failed'));
 				if (self._destroyed) return;
 				toast(L('模块 ' + id + ' 已执行 ' + action, 'Module ' + id + ' ' + action + ' completed'), 'ok');
-				if (self._activeModuleViewer) self.closeModuleViewer();
 				return self.renderModules(true);
 			}).catch(function(err) {
 				if (self._destroyed) return;
@@ -343,123 +271,165 @@ return baseclass.extend({
 		return run();
 	},
 
-	openModuleViewer: function(id) {
-		var self = this, mod = findModule(this, String(id || ''));
-		if (!mod) { toast(L('未找到模块', 'Module not found'), 'warn'); return; }
-		var viewerCard = gEl('zora-mod-viewer-card'), host = gEl('zora-mod-viewer-host'), titleEl = gEl('zora-mod-viewer-title');
-		if (!viewerCard || !host) return;
-		var entry = moduleUiEntry(mod), rawUrl = String(mod.ui_url || mod.uiUrl || '').trim();
-		if (entry.indexOf('ui/') === 0) entry = entry.slice(3);
-		var isLuci = (typeof location !== 'undefined' && location && String(location.pathname || '').indexOf('/cgi-bin/luci') === 0);
-		var uiBase = isLuci ? '/luci-static/zora-modules/' : '/api/v1/modules/';
-		var url = rawUrl || (entry ? uiBase + encodeURIComponent(moduleIdOf(mod)) + '/ui/' + entry.split('/').map(encodeURIComponent).join('/') : '');
-		if (!isSafeUiUrl(url, moduleIdOf(mod))) {
-			toast(L('模块 UI 地址无效或未提供', 'Module UI URL is missing or unsafe'), 'warn');
-			return;
-		}
-		this.closeModuleViewer();
-		if (typeof this._closeAutoDirectConfig === 'function') this._closeAutoDirectConfig();
-		var name = String(mod.name || mod.title || moduleIdOf(mod));
-		if (titleEl) titleEl.textContent = name + ' · ' + L('模块界面', 'Module UI');
-		var csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; form-action 'none'";
-		// Do not set iframe `csp=` (CSPEE): uhttpd does not echo a matching HTTP CSP header, which makes Chromium block the frame.
-		// Isolation is enforced via `sandbox="allow-scripts"` (opaque null origin, no cookies/storage/same-origin access).
-		host.innerHTML = '<iframe id="zora-mod-iframe" class="zora-mod-iframe" sandbox="allow-scripts" referrerpolicy="no-referrer" data-intended-csp="' + esc(csp) + '" title="' + esc(name) + '" style="width:100%;min-height:460px;border:0;border-radius:14px;background:transparent;"></iframe>';
-		var iframe = gEl('zora-mod-iframe');
-		var postTheme = function() {
-			if (!iframe || !iframe.contentWindow) return;
-			var mode = (document && document.documentElement && document.documentElement.getAttribute('data-zora-mode')) || 'dark';
-			try { iframe.contentWindow.postMessage({ type: 'zora-theme', mode: mode === 'light' ? 'light' : 'dark' }, '*'); } catch (e) {}
-		};
-		if (iframe) {
-			if (typeof iframe.addEventListener === 'function') iframe.addEventListener('load', postTheme);
-			iframe.src = url;
-		}
-		viewerCard.hidden = false;
-		this._activeModuleViewer = { id: moduleIdOf(mod), mod: mod, iframe: iframe };
-		this._moduleThemeHandler = postTheme;
-		if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
-			window.addEventListener('zora:theme-changed', postTheme);
-		}
-		var onMessage = function(ev) {
-			if (self._destroyed || self.section !== 'modules') return;
-			var active = self._activeModuleViewer;
-			if (!active || !active.iframe) return;
-			var iframe = active.iframe;
-			if (!(iframe.contentWindow && ev.source === iframe.contentWindow && ev.origin === "null")) return;
-			var data = ev.data;
-			if (!data || typeof data !== 'object' || data.type !== 'zora-module-request') return;
-			var reqId = data.requestId;
-			if (typeof reqId !== 'string' && typeof reqId !== 'number') return;
-			var modId = String(data.moduleId || ''), action = String(data.action || '');
-			var reply = function(ok, payload) {
-				if (self._activeModuleViewer !== active || self._destroyed || self.section !== 'modules') return;
-				if (!active.iframe || !active.iframe.contentWindow) return;
-				var msg = { type: 'zora-module-response', requestId: reqId, ok: !!ok };
-				if (ok) msg.data = payload;
-				else msg.error = String(payload == null ? '' : payload);
-				try { active.iframe.contentWindow.postMessage(msg, '*'); } catch (e) {}
-			};
-			if (modId !== active.id) { reply(false, 'Module mismatch'); return; }
-			if (!isSafeModuleAction(action)) { reply(false, 'Invalid action'); return; }
-			var params = data.params == null ? {} : data.params;
-			if (!isPlainObject(params)) { reply(false, 'Invalid params'); return; }
-			var paramsStr;
-			try { paramsStr = JSON.stringify(params); } catch (e) { reply(false, 'Invalid params'); return; }
-			if (typeof paramsStr !== 'string' || utf8ByteLength(paramsStr) > 1024 * 1024) { reply(false, 'Params too large'); return; }
-			var readActs = moduleActions(active.mod, 'read_actions');
-			var writeActs = moduleActions(active.mod, 'write_actions');
-			if (readActs.indexOf(action) !== -1) {
-				if (typeof zrpc.callModuleRead !== 'function') { reply(false, 'module_read RPC unavailable'); return; }
-				Promise.resolve(zrpc.callModuleRead(active.id, action, paramsStr)).then(function(res) {
-					if (res && res.success === false) throw new Error(res.error || res.message || 'module_read failed');
-					reply(true, res);
-				}).catch(function(err) { reply(false, (err && err.message) || 'module_read failed'); });
-				return;
-			}
-			if (writeActs.indexOf(action) !== -1) {
-				if (typeof zrpc.callModuleWrite !== 'function') { reply(false, 'module_write RPC unavailable'); return; }
-				zConfirm(
-					L('模块 ' + active.id + ' 请求执行写操作「' + action + '」，是否允许？', 'Module ' + active.id + ' requests write action "' + action + '". Allow?'),
-					{ title: L('允许模块写操作？', 'Allow Module Write?'), confirmText: L('允许', 'Allow'), danger: true }
-				).then(function(ok) {
-					if (!ok || !(self._activeModuleViewer === active && !self._destroyed && self.section === 'modules')) {
-						reply(false, 'Denied by administrator or viewer closed');
-						return;
-					}
-					return Promise.resolve(zrpc.callModuleWrite(active.id, action, paramsStr)).then(function(res) {
-						if (res && res.success === false) throw new Error(res.error || res.message || 'module_write failed');
-						reply(true, res);
-					});
-				}).catch(function(err) { reply(false, (err && err.message) || 'module_write failed'); });
-				return;
-			}
-			reply(false, 'Action not permitted: ' + action);
-		};
-		if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
-			window.addEventListener('message', onMessage);
-			self._moduleMsgHandler = onMessage;
-		}
+	_closeApConfig: function() {
+		if (this._activeModuleConfig === 'zora.ap.ssh') this._activeModuleConfig = null;
+		var card = gEl('zora-ap-set-card');
+		if (card) { card.hidden = true; card.innerHTML = ''; }
 	},
 
-	closeModuleViewer: function() {
-		if (this._moduleMsgHandler && typeof window !== 'undefined' && window && typeof window.removeEventListener === 'function') {
-			try { window.removeEventListener('message', this._moduleMsgHandler); } catch (e) {}
+	_openApConfig: function() {
+		var self = this, card = gEl('zora-ap-set-card');
+		if (!card) return;
+		this._closeAutoDirectConfig();
+		this._activeModuleConfig = 'zora.ap.ssh';
+		card.hidden = false;
+		card.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(L('正在加载 AP SSH 配置…', 'Loading AP SSH config…')) + '</div></div>';
+		var reqSeq = (this._apCfgSeq || 0) + 1;
+		this._apCfgSeq = reqSeq;
+		if (typeof zrpc.callModuleRead !== 'function') {
+			card.innerHTML = '<div class="zora-empty">' + esc(L('模块读取 RPC 不可用', 'module_read RPC unavailable')) + '</div>';
+			return Promise.resolve();
 		}
-		if (this._moduleThemeHandler && typeof window !== 'undefined' && window && typeof window.removeEventListener === 'function') {
-			try { window.removeEventListener('zora:theme-changed', this._moduleThemeHandler); } catch (e) {}
-		}
-		this._moduleMsgHandler = null;
-		this._moduleThemeHandler = null;
-		this._activeModuleViewer = null;
-		var host = gEl('zora-mod-viewer-host');
-		if (host) host.innerHTML = '';
-		var card = gEl('zora-mod-viewer-card');
-		if (card) card.hidden = true;
+		return safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_list', '{}')).then(function(res) {
+			if (self._destroyed || self.section !== 'modules' || self._apCfgSeq !== reqSeq || self._activeModuleConfig !== 'zora.ap.ssh') return;
+			self._apConfigData = (res && res.success !== false && res.data && typeof res.data === 'object') ? res.data : { aps: [], fixture_mode: false, error: responseError(res, '') };
+			self._paintApConfigCard(self._apConfigData);
+			try { card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
+		});
+	},
+
+	_paintApConfigCard: function(dataInput) {
+		var self = this, card = gEl('zora-ap-set-card');
+		if (!card || this._destroyed || this.section !== 'modules') return;
+		var d = dataInput || {};
+		var aps = asArray(d.aps);
+		var fixture = !!d.fixture_mode;
+		var modeBadge = fixture
+			? '<span class="badge-pill is-warn">' + esc(L('演示数据', 'Fixture Mode')) + '</span>'
+			: '<span class="badge-pill is-ok">' + esc(L('实时 SSH', 'Live SSH')) + '</span>';
+		var rowsHtml = aps.length ? aps.map(function(ap) {
+			var id = String(ap.id || '');
+			var name = String(ap.name || id);
+			var host = String(ap.host || '');
+			var port = ap.port != null ? String(ap.port) : '22';
+			var user = String(ap.user || 'root');
+			var driver = String(ap.driver || 'auto');
+			return '<div class="zora-compact-row">' +
+				'<div class="zora-compact-main">' +
+					'<strong style="font-size:13px;">' + esc(name) + '</strong>' +
+					'<span class="badge-pill mono">' + esc(id) + '</span>' +
+					'<span class="badge-pill mono">' + esc(driver) + '</span>' +
+					'<span class="zora-muted-note mono" style="font-size:11.5px;">' + esc(user + '@' + host + ':' + port) + '</span>' +
+				'</div>' +
+				'<div class="zora-btn-row">' +
+					'<button type="button" class="btn-ghost is-sm" data-ap-edit="' + esc(id) + '">' + esc(L('编辑', 'Edit')) + '</button>' +
+					'<button type="button" class="btn-ghost is-sm is-danger-txt" data-ap-del="' + esc(id) + '">' + esc(L('移除', 'Remove')) + '</button>' +
+				'</div>' +
+			'</div>';
+		}).join('') : '<div class="zora-muted-note">' + esc(L('尚未配置 AP，请在下方添加。', 'No AP configured yet. Add one below.')) + '</div>';
+		card.innerHTML =
+			'<div class="card-head">' +
+				'<div style="min-width:0;flex:1;">' +
+					'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+						'<h2 class="card-title">' + esc(L('无线 AP (SSH)', 'AP SSH')) + '</h2>' +
+						modeBadge +
+						'<span class="badge-pill mono">' + esc(aps.length + ' AP' + (aps.length === 1 ? '' : 's')) + '</span>' +
+					'</div>' +
+					'<p class="zora-card-desc">' + esc(L('配置 AP 只读 SSH 采集目标；运行状态请在首页 Bento「无线」卡片查看。', 'Configure read-only SSH targets; view live telemetry in the Overview APs Bento card.')) + '</p>' +
+				'</div>' +
+				'<div class="zora-btn-row">' +
+					'<button type="button" class="btn-ghost is-sm" id="zora-ap-set-close">' + esc(L('收起', 'Close')) + '</button>' +
+				'</div>' +
+			'</div>' +
+			'<div class="zora-set-stack" style="gap:12px;">' +
+				(fixture ? '<div class="zora-muted-note">' + esc(L('当前模块以演示模式启动（--fixture-dir），保存实机 AP 后需切换到 SSH 模式生效。', 'Module is running in fixture mode (--fixture-dir); live SSH polling activates once switched off fixtures.')) + '</div>' : '') +
+				'<div class="zora-list-stack" id="zora-ap-list">' + rowsHtml + '</div>' +
+				'<div class="zora-form-grid-2">' +
+					'<label class="zora-field"><span>' + esc(L('AP ID（小写字母/数字/连字符）', 'AP ID')) + '</span><input type="text" class="zora-input mono" id="zora-ap-id" placeholder="living-room"></label>' +
+					'<label class="zora-field"><span>' + esc(L('显示名称', 'Display Name')) + '</span><input type="text" class="zora-input" id="zora-ap-name" placeholder="' + esc(L('客厅 BE6500 Pro', 'Living Room AP')) + '"></label>' +
+					'<label class="zora-field"><span>' + esc(L('主机地址（IP / 主机名）', 'Host')) + '</span><input type="text" class="zora-input mono" id="zora-ap-host" placeholder="192.168.1.2"></label>' +
+					'<label class="zora-field"><span>' + esc(L('SSH 端口', 'SSH Port')) + '</span><input type="number" class="zora-input mono" id="zora-ap-port" min="1" max="65535" value="22"></label>' +
+					'<label class="zora-field"><span>' + esc(L('SSH 用户名', 'SSH User')) + '</span><input type="text" class="zora-input mono" id="zora-ap-user" value="root"></label>' +
+					'<label class="zora-field"><span>' + esc(L('解析驱动', 'Driver')) + '</span><select class="zora-select" id="zora-ap-driver"><option value="">' + esc(L('自动检测', 'Auto Detect')) + '</option><option value="qca_wlanconfig">qca_wlanconfig (Qualcomm)</option><option value="iw_nl80211">iw_nl80211 (Standard/MTK)</option></select></label>' +
+					'<label class="zora-field"><span>' + esc(L('私钥路径（相对 data/，可选）', 'Key File (relative to data/)')) + '</span><input type="text" class="zora-input mono" id="zora-ap-key" placeholder="id_ed25519"></label>' +
+					'<label class="zora-field"><span>' + esc(L('允许旧版 ssh-rsa', 'Allow Legacy ssh-rsa')) + '</span><div style="padding-top:6px;"><button type="button" class="zora-switch" id="zora-ap-legacy-rsa" role="switch" aria-checked="false"></button></div></label>' +
+				'</div>' +
+				'<div class="zora-btn-row">' +
+					'<button type="button" class="btn-tactile is-primary" id="zora-ap-save">' + esc(L('保存 AP', 'Save AP')) + '</button>' +
+					'<button type="button" class="btn-ghost" id="zora-ap-refresh">' + esc(L('刷新列表', 'Refresh')) + '</button>' +
+				'</div>' +
+			'</div>';
+		var legacySw = gEl('zora-ap-legacy-rsa');
+		if (legacySw) legacySw.addEventListener('click', function() {
+			legacySw.setAttribute('aria-checked', String(legacySw.getAttribute('aria-checked') !== 'true'));
+		});
+		var fillForm = function(ap) {
+			var setV = function(id, v) { var el = gEl(id); if (el) el.value = v == null ? '' : String(v); };
+			setV('zora-ap-id', ap.id || '');
+			setV('zora-ap-name', ap.name || '');
+			setV('zora-ap-host', ap.host || '');
+			setV('zora-ap-port', ap.port != null ? ap.port : 22);
+			setV('zora-ap-user', ap.user || 'root');
+			setV('zora-ap-driver', ap.driver || '');
+			setV('zora-ap-key', ap.key_file || '');
+			if (legacySw) legacySw.setAttribute('aria-checked', String(!!ap.allow_legacy_ssh_rsa));
+		};
+		card.querySelectorAll('[data-ap-edit]').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				var targetId = btn.getAttribute('data-ap-edit');
+				for (var i = 0; i < aps.length; i++) if (String(aps[i].id) === targetId) { fillForm(aps[i]); break; }
+			});
+		});
+		card.querySelectorAll('[data-ap-del]').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				var targetId = btn.getAttribute('data-ap-del');
+				if (!targetId || typeof zrpc.callModuleWrite !== 'function') return;
+				zConfirm(
+					L('确认移除 AP「' + targetId + '」？', 'Remove AP "' + targetId + '"?'),
+					{ title: L('移除 AP', 'Remove AP'), confirmText: L('移除', 'Remove'), danger: true }
+				).then(function(ok) {
+					if (!ok || self._destroyed || self.section !== 'modules') return;
+					return Promise.resolve(zrpc.callModuleWrite('zora.ap.ssh', 'ap_remove', JSON.stringify({ id: targetId }))).then(function(res) {
+						if (res && res.success === false) throw new Error(res.error || res.message || L('移除失败', 'Remove failed'));
+						toast(L('已移除 AP: ' + targetId, 'Removed AP: ' + targetId), 'ok');
+						return self._openApConfig();
+					}).catch(function(err) { toast(L('移除失败: ', 'Remove failed: ') + ((err && err.message) || ''), 'danger'); });
+				});
+			});
+		});
+		var refBtn = gEl('zora-ap-refresh');
+		if (refBtn) refBtn.addEventListener('click', function() { self._openApConfig(); });
+		var saveBtn = gEl('zora-ap-save');
+		if (saveBtn) saveBtn.addEventListener('click', function() {
+			if (typeof zrpc.callModuleWrite !== 'function') { toast(L('模块写入 RPC 不可用', 'module_write RPC unavailable'), 'warn'); return; }
+			var val = function(id) { var el = gEl(id); return el ? String(el.value || '').trim() : ''; };
+			var id = val('zora-ap-id'), host = val('zora-ap-host'), user = val('zora-ap-user') || 'root';
+			var portNum = Number(val('zora-ap-port') || '22');
+			if (!id || !host) { toast(L('请填写 AP ID 和主机地址', 'AP ID and host are required'), 'warn'); return; }
+			if (!isFinite(portNum) || portNum < 1 || portNum > 65535) { toast(L('SSH 端口需在 1–65535 之间', 'Port must be 1–65535'), 'warn'); return; }
+			var payload = {
+				id: id,
+				name: val('zora-ap-name'),
+				host: host,
+				port: Math.round(portNum),
+				user: user,
+				allow_legacy_ssh_rsa: legacySw ? (legacySw.getAttribute('aria-checked') === 'true') : false
+			};
+			var drv = val('zora-ap-driver'); if (drv) payload.driver = drv;
+			var key = val('zora-ap-key'); if (key) payload.key_file = key;
+			saveBtn.disabled = true;
+			Promise.resolve(zrpc.callModuleWrite('zora.ap.ssh', 'ap_upsert', JSON.stringify(payload))).then(function(res) {
+				if (res && res.success === false) throw new Error(res.error || res.message || L('保存失败', 'Save failed'));
+				toast(L('已保存 AP: ' + id, 'Saved AP: ' + id), 'ok');
+				return self._openApConfig();
+			}).catch(function(err) {
+				toast(L('保存 AP 失败: ', 'Failed to save AP: ') + ((err && err.message) || ''), 'danger');
+			}).finally(function() { if (saveBtn) saveBtn.disabled = false; });
+		});
 	},
 
 	_closeAutoDirectConfig: function() {
-		this._activeModuleConfig = null;
+		if (this._activeModuleConfig === 'zora.autodirect') this._activeModuleConfig = null;
 		var card = gEl('zora-ad-set-card');
 		if (card) { card.hidden = true; card.innerHTML = ''; }
 		if (typeof this.clearDirtyState === 'function') this.clearDirtyState();
@@ -469,7 +439,7 @@ return baseclass.extend({
 		var self = this;
 		var card = gEl('zora-ad-set-card');
 		if (!card) return;
-		this.closeModuleViewer();
+		this._closeApConfig();
 		this._activeModuleConfig = 'zora.autodirect';
 		card.hidden = false;
 		card.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(L('正在加载自动直连配置…', 'Loading Auto-Direct config…')) + '</div></div>';
@@ -855,7 +825,7 @@ return baseclass.extend({
 	},
 
 	stopModulesViewer: function() {
-		this.closeModuleViewer();
 		this._closeAutoDirectConfig();
+		this._closeApConfig();
 	}
 });

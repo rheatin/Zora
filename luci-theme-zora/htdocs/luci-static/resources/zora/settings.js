@@ -28,7 +28,7 @@ var TAB_METHODS = {
 	appearance: ['formatWallpaperMeta', 'syncAppearanceSegments', 'renderAppearance'],
 	guard: ['renderGuard', 'paintGuard', 'formatDomainCountHint', 'renderDomainChipsHtml', 'renderDomainAllowChipsHtml', 'renderIpRowsHtml', 'bindGuardEvents'],
 	feeds: ['renderFeeds', 'paintFeeds', 'buildGeoipCardInner', 'updateGeoipCardDom', 'startGeoipPoll', 'bindGeoipHandlers'],
-	modules: ['renderModules', 'paintModules', 'bindModulesEvents', 'handleModuleAction', 'openModuleViewer', 'closeModuleViewer', '_closeAutoDirectConfig', '_openAutoDirectConfig', '_paintAutoDirectConfigCard', 'stopModulesViewer'],
+	modules: ['renderModules', 'paintModules', 'bindModulesEvents', 'handleModuleAction', '_closeAutoDirectConfig', '_openAutoDirectConfig', '_paintAutoDirectConfigCard', '_closeApConfig', '_openApConfig', '_paintApConfigCard', 'stopModulesViewer'],
 	qos: ['renderQos', 'paintQos'],
 	wg: ['renderWg', 'paintWg', 'showWgModal'],
 	notify: ['renderNotify', 'bindNotifyEvents', 'paintNotify'],

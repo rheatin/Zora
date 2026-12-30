@@ -3936,7 +3936,7 @@ check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-cha
 		'renderAppearance', 'syncAppearanceSegments', 'formatWallpaperMeta',
 		'renderGuard', 'paintGuard', 'bindGuardEvents',
 		'renderFeeds', 'paintFeeds', 'buildGeoipCardInner', 'startGeoipPoll',
-		'renderModules', 'paintModules', 'bindModulesEvents', 'openModuleViewer', 'closeModuleViewer',
+		'renderModules', 'paintModules', 'bindModulesEvents', '_openAutoDirectConfig', '_openApConfig',
 		'renderQos', 'paintQos',
 		'renderWg', 'paintWg', 'showWgModal',
 		'renderNotify', 'paintNotify', 'bindNotifyEvents',
@@ -4548,16 +4548,16 @@ check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup ho
 	assert.ok(!/^['"]require\s+zora\.settings\.modules['"]/m.test(settingsSrc) && !/^['"]require\s+zora\.settings\.modules['"]/m.test(sharedSrc), 'settings.js/shared.js must lazy-load settings/modules.js');
 	assert.ok(modulesSrc.includes("require zora.settings.shared as S"), 'settings/modules.js must reuse shared helpers');
 
-	// 2) Fixed broker RPCs + sandboxed iframe + unsigned warning + graceful empty/unavailable states
+	// 2) Fixed broker RPCs + native config panels (no Open UI iframe viewer) + unsigned warning + graceful empty/unavailable states
 	for (const method of ['module_list', 'module_status', 'module_read', 'module_write', 'module_manage']) {
 		assert.ok(rpcSrc.includes("['" + method + "'"), `rpc.js missing fixed broker RPC ${method}`);
 	}
 	for (const fn of ['callModuleList', 'callModuleStatus', 'callModuleRead', 'callModuleWrite', 'callModuleManage']) {
 		assert.ok(modulesSrc.includes('zrpc.' + fn), `settings/modules.js must call zrpc.${fn}`);
 	}
-	assert.ok(modulesSrc.includes('sandbox="allow-scripts"') && !modulesSrc.includes('allow-same-origin'), 'module iframe must be sandboxed with allow-scripts only');
-	assert.ok(modulesSrc.includes('ev.source === iframe.contentWindow') && modulesSrc.includes('ev.origin === "null"'), 'module postMessage listener must enforce source and opaque null origin');
-	assert.ok(modulesSrc.includes('utf8ByteLength') && modulesSrc.includes('1024 * 1024') && modulesSrc.includes('isPlainObject'), 'module postMessage params must enforce plain object and 1 MiB byte cap');
+	assert.ok(!modulesSrc.includes('data-mod-ui') && !modulesSrc.includes('打开界面') && !modulesSrc.includes('<iframe'), 'settings/modules.js must only expose configuration panels, not an Open UI iframe viewer');
+	assert.ok(modulesSrc.includes('zora-ad-set-card') && modulesSrc.includes('zora-ap-set-card') && modulesSrc.includes('ap_upsert') && modulesSrc.includes('ap_remove'), 'settings/modules.js must provide native config cards for AutoDirect and AP SSH');
+	assert.ok(!widgetsSrc.includes('SVG_REFRESH'), 'widgets.js must not reference undefined SVG_REFRESH');
 	assert.ok(modulesSrc.includes('未签名') && modulesSrc.includes('Unsigned') && modulesSrc.includes('Enable Unsigned Module?') && modulesSrc.includes('zConfirm'), 'unsigned module enable must require explicit confirmation warning');
 	assert.ok(modulesSrc.includes('模块 broker 暂不可用') && modulesSrc.includes('尚未安装任何 L1 / L2 模块'), 'modules tab must handle broker unavailable and empty states');
 
@@ -4602,10 +4602,10 @@ check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup ho
 	assert.ok(fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8').includes("id: 'settings:modules'"), 'command palette must include settings:modules');
 });
 
-await checkAsync('P6.37b modules fail-closed unsigned, strict UI URL and postMessage hardening', async () => {
+await checkAsync('P6.37b modules fail-closed unsigned and native config panels', async () => {
 	const sb = createLuciSandbox();
-	const mod = sb.load('zora.settings.modules', ['moduleIsUnsigned', 'isSafeUiUrl', 'normalizeModuleList']);
-	const { moduleIsUnsigned, isSafeUiUrl, normalizeModuleList } = mod.locals;
+	const mod = sb.load('zora.settings.modules', ['moduleIsUnsigned', 'normalizeModuleList', 'buildModuleCard']);
+	const { moduleIsUnsigned, normalizeModuleList, buildModuleCard } = mod.locals;
 
 	// Fail closed: signature presence alone must NOT mark a module signed.
 	assert.equal(moduleIsUnsigned({ id: 'x', signature: 'deadbeef' }), true, 'signature string presence alone must stay unsigned');
@@ -4618,84 +4618,31 @@ await checkAsync('P6.37b modules fail-closed unsigned, strict UI URL and postMes
 	assert.equal(normalizeModuleList({ ok: false, status: 'broker denied' }).error, 'broker denied', 'empty error must be replaced by non-empty status error');
 	assert.ok(normalizeModuleList({}).error.length > 0, 'empty module_list failure must carry a non-empty error');
 
-	assert.equal(isSafeUiUrl('/api/v1/modules/zora.example.probe/ui/index.html', 'zora.example.probe'), true);
-	for (const bad of [
-		'/cgi-bin/luci',
-		'/api/v1/modules/zora.example.probe/ui/icon.svg',
-		'/api/v1/modules/zora.example.probe/ui/../x.html',
-		'/api/v1/modules/zora.example.probe/ui/./index.html',
-		'/api/v1/modules/zora.example.probe/ui/sub/..%2fsecret',
-		'/api/v1/modules/zora.example.probe/ui/a.svg?x=1',
-		'/api/v1/modules/other/ui/index.html',
-		'//api/v1/modules/zora.example.probe/ui/index.html'
-	]) assert.equal(isSafeUiUrl(bad, 'zora.example.probe'), false, `isSafeUiUrl must reject ${bad}`);
+	const apCardHtml = buildModuleCard({ id: 'zora.ap.ssh', kind: 'l2', enabled: true, ui_entry: 'ui/index.html', read_actions: ['ap_list'], write_actions: ['ap_upsert'] }, 0);
+	assert.ok(apCardHtml.includes('data-mod-config="zora.ap.ssh"'), 'zora.ap.ssh card must expose Configure button');
+	assert.ok(!apCardHtml.includes('data-mod-ui') && !apCardHtml.includes('打开界面') && !apCardHtml.includes('Open UI'), 'module card must not expose Open UI button');
 
-	const readCalls = [], writeCalls = [], replies = [];
-	const confirmDef = deferred();
+	const writeCalls = [];
 	const sb2 = createLuciSandbox({
 		rpcHandlers: {
-			module_read: (...args) => { readCalls.push(args); return { ok: true, data: 'read' }; },
-			module_write: (...args) => { writeCalls.push(args); return { ok: true }; }
+			module_read: () => ({ success: true, data: { fixture_mode: true, aps: [{ id: 'ap1', name: 'Test AP', host: '192.0.2.1', port: 22, user: 'root' }] } }),
+			module_write: (...args) => { writeCalls.push(args); return { success: true }; }
 		}
 	});
-	const bus = installTestEventBus(sb2.ctx);
 	const mod2 = sb2.load('zora.settings.modules');
 	const ctrl = Object.create(mod2);
 	ctrl.section = 'modules';
-	ctrl.modulesData = { available: true, error: '', modules: [{ id: 'zora.example.probe', ui_entry: 'ui/index.html', read_actions: ['probe', 'probe:status'], write_actions: ['ping'], manifest: { kind: 'l2' } }] };
-	const elems = {
-		'zora-mod-viewer-card': makeFakeElement('article'),
-		'zora-mod-viewer-host': makeFakeElement('div'),
-		'zora-mod-viewer-title': makeFakeElement('h2'),
-		'zora-mod-iframe': makeFakeElement('iframe')
-	};
-	elems['zora-mod-viewer-card'].hidden = true;
-	const iframeWin = { postMessage: (msg, origin) => { replies.push({ msg, origin }); } };
-	elems['zora-mod-iframe'].contentWindow = iframeWin;
+	const apCard = makeFakeElement('article'), adCard = makeFakeElement('article');
+	apCard.hidden = true; adCard.hidden = true;
+	const elems = { 'zora-ap-set-card': apCard, 'zora-ad-set-card': adCard };
 	sb2.ctx.document.getElementById = (id) => elems[id] || null;
-	sb2.ctx.ZoraShell = { confirm: () => confirmDef.promise, showToast: () => {} };
-
-	assert.equal(isSafeUiUrl('/luci-static/zora-modules/zora.example.probe/ui/index.html', 'zora.example.probe'), true);
-	assert.equal(isSafeUiUrl('/luci-static/zora-modules/zora.example.probe/ui/../x.html', 'zora.example.probe'), false);
-	ctrl.openModuleViewer('zora.example.probe');
-	assert.equal(elems['zora-mod-iframe'].src, '/luci-static/zora-modules/zora.example.probe/ui/index.html', 'ui_entry ui/index.html must not duplicate /ui/ui/');
-	assert.equal(elems['zora-mod-viewer-card'].hidden, false);
-	assert.equal(bus.count('message'), 1, 'opening viewer must register one message listener');
-
-	const dispatchMsg = (overrides) => sb2.ctx.dispatchEvent(Object.assign({
-		type: 'message', source: iframeWin, origin: 'null',
-		data: { type: 'zora-module-request', requestId: 1, moduleId: 'zora.example.probe', action: 'probe', params: {} }
-	}, overrides || {}));
-	dispatchMsg({ source: null });
-	dispatchMsg({ origin: 'https://evil.example' });
-	dispatchMsg({ data: { type: 'zora-module-request', requestId: 1, moduleId: 'zora.example.probe', action: 'probe', params: [] } });
-	dispatchMsg({ data: { type: 'zora-module-request', requestId: 1, moduleId: 'zora.example.probe', action: 'Probe', params: {} } });
-	dispatchMsg({ data: { type: 'zora-module-request', requestId: null, moduleId: 'zora.example.probe', action: 'probe', params: {} } });
-	const circular = {}; circular.self = circular;
-	dispatchMsg({ data: { type: 'zora-module-request', requestId: 2, moduleId: 'zora.example.probe', action: 'probe', params: circular } });
-	dispatchMsg({ data: { type: 'zora-module-request', requestId: 3, moduleId: 'zora.example.probe', action: 'probe', params: { big: 'x'.repeat(1024 * 1024 + 16) } } });
-	await flushMicrotasks();
-	assert.equal(readCalls.length, 0, 'null source, wrong origin, invalid requestId/action/params must not reach module_read');
-	assert.ok(replies.some((r) => r.msg.ok === false && /params/i.test(r.msg.error)), 'bad params must reply with error');
-	replies.length = 0;
-	dispatchMsg({ data: { type: 'zora-module-request', requestId: 'req-1', moduleId: 'zora.example.probe', action: 'probe:status', params: { a: 1 } } });
-	await flushMicrotasks();
-	assert.equal(readCalls.length, 1, 'valid read action must call module_read');
-	assert.deepEqual(readCalls[0], ['zora.example.probe', 'probe:status', '{"a":1}']);
-	assert.equal(replies[replies.length - 1].msg.requestId, 'req-1');
-	assert.equal(replies[replies.length - 1].msg.ok, true);
-
-	dispatchMsg({ data: { type: 'zora-module-request', requestId: 'w-1', moduleId: 'zora.example.probe', action: 'ping', params: {} } });
-	await flushMicrotasks();
-	assert.equal(writeCalls.length, 0, 'write action must wait for confirmation');
-	ctrl.closeModuleViewer();
-	assert.equal(bus.count('message'), 0, 'closing viewer must remove message listener');
-	confirmDef.resolve(true);
-	await flushMicrotasks();
-	assert.equal(writeCalls.length, 0, 'stale confirmation after viewer close must not call module_write');
-	dispatchMsg({ data: { type: 'zora-module-request', requestId: 4, moduleId: 'zora.example.probe', action: 'probe', params: {} } });
-	await flushMicrotasks();
-	assert.equal(readCalls.length, 1, 'closed viewer must ignore late messages');
+	await ctrl._openApConfig();
+	assert.equal(apCard.hidden, false, 'opening AP config must unhide card');
+	assert.ok(apCard.innerHTML.includes('zora-ap-save') && apCard.innerHTML.includes('192.0.2.1'), 'AP config card must render list and upsert form');
+	assert.equal(ctrl._activeModuleConfig, 'zora.ap.ssh');
+	ctrl._closeApConfig();
+	assert.equal(apCard.hidden, true);
+	assert.equal(writeCalls.length, 0);
 });
 
 await checkAsync('P6.37c inspector identity badges cleared on App switch and close', async () => {

@@ -1477,9 +1477,9 @@ return baseclass.extend({
 		if (id === 'aps') {
 			var apsRefLbl = en ? 'Refresh APs' : '刷新 AP';
 			var apsRefBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-aps-refresh', title: apsRefLbl, 'aria-label': apsRefLbl, click: function(ev) { self.refreshAps(ev.currentTarget); } });
-			apsRefBtn.innerHTML = SVG_REFRESH;
+			apsRefBtn.innerHTML = ACT_ICO_REFRESH;
 			var apsSetLbl = en ? 'Module Settings' : '模块设置';
-			var apsSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-aps-settings', title: apsSetLbl, 'aria-label': apsSetLbl, click: function() { self.ov.switchSurface('settings', false, 'modules'); } });
+			var apsSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-aps-settings', title: apsSetLbl, 'aria-label': apsSetLbl, click: function() { window.__zoraPendingModuleConfig = 'zora.ap.ssh'; self.ov.switchSurface('settings', false, 'modules'); } });
 			apsSetBtn.innerHTML = SVG_GEAR;
 			return shell(meta.title || zi18n.t('card.aps.title'), [
 				E('span', { 'class': 'badge-pill mono', id: 'zora-aps-pill' }, en ? 'L2' : 'L2')
