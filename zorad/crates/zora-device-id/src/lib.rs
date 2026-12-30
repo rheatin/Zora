@@ -15,8 +15,9 @@ pub mod resolver;
 
 pub use error::DeviceError;
 pub use model::{
-    parse_ipv4, parse_ipv6, parse_mac, DeviceId, DeviceRecord, IdentityMode, MacAddr,
-    SharedMacDetector, SHARED_MAC_ACTIVE_TTL_DEFAULT, SHARED_MAC_GRACE_DEFAULT,
+    is_client_ipv4, is_client_ipv6, parse_ipv4, parse_ipv6, parse_mac, DeviceId, DeviceRecord,
+    IdentityMode, MacAddr, SharedMacDetector, DEFAULT_MAX_DEVICES, DEFAULT_MAX_TRACKED_MACS,
+    SHARED_MAC_ACTIVE_TTL_DEFAULT, SHARED_MAC_GRACE_DEFAULT,
 };
 pub use nft_match::{emit_match, emit_nft_match, NftRuleTarget};
 pub use resolver::{DeviceResolver, MergeRecord, MergeUndoSnapshot, ResolverConfig};

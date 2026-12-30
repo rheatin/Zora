@@ -1,10 +1,11 @@
 //! Dual-stack device resolver and reversible merge engine.
 //!
-//! All observations use monotonic `std::time::Instant` timestamps. Device IDs
-//! are opaque hashes; merge aliases are reversible links so historical byte
-//! keys are never rewritten destructively. Base observations remain immutable
-//! across merges, so canonical records are recomputed from active links and
-//! undo works in any order while restoring the exact original split.
+//! All observations use monotonic `std::time::Instant` timestamps with clamped
+//! max(prev, now) updates. Device IDs are opaque hashes; merge aliases are
+//! reversible links so historical byte keys are never rewritten destructively.
+//! Base observations remain immutable across merges, canonical records are
+//! recomputed from active links, and shared-MAC reconciliation mutates records
+//! in place / remaps without deleting merge edges.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -12,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::error::DeviceError;
 use crate::model::{
-    DeviceId, DeviceRecord, IdentityMode, MacAddr, SharedMacDetector,
+    is_client_ipv4, is_client_ipv6, DeviceId, DeviceRecord, IdentityMode, MacAddr,
+    SharedMacDetector, DEFAULT_MAX_DEVICES, DEFAULT_MAX_TRACKED_MACS,
     SHARED_MAC_ACTIVE_TTL_DEFAULT, SHARED_MAC_GRACE_DEFAULT,
 };
 
@@ -48,6 +50,7 @@ pub struct MergeRecord {
 
 pub struct DeviceResolver {
     config: ResolverConfig,
+    max_devices: usize,
     /// Immutable pre-merge observations keyed by opaque DeviceId.
     base_records: BTreeMap<DeviceId, DeviceRecord>,
     /// Effective view: raw base records for aliases + recomputed merged roots.
@@ -70,10 +73,23 @@ impl DeviceResolver {
     }
 
     pub fn with_config(config: ResolverConfig) -> Self {
-        let detector =
-            SharedMacDetector::new(config.shared_mac_grace, config.shared_mac_active_ttl);
+        Self::with_config_and_caps(config, DEFAULT_MAX_TRACKED_MACS, DEFAULT_MAX_DEVICES)
+    }
+
+    /// Construct with explicit OOM-safety caps for tracked MACs and devices.
+    pub fn with_config_and_caps(
+        config: ResolverConfig,
+        max_tracked_macs: usize,
+        max_devices: usize,
+    ) -> Self {
+        let detector = SharedMacDetector::with_max_tracked_macs(
+            config.shared_mac_grace,
+            config.shared_mac_active_ttl,
+            max_tracked_macs,
+        );
         Self {
             config,
+            max_devices: max_devices.max(1),
             base_records: BTreeMap::new(),
             records: BTreeMap::new(),
             parents: HashMap::new(),
@@ -116,6 +132,18 @@ impl DeviceResolver {
         self.canonical_records().is_empty()
     }
 
+    pub fn tracked_mac_count(&self) -> usize {
+        self.detector.tracked_mac_count()
+    }
+
+    pub fn known_shared_count(&self) -> usize {
+        self.detector.known_shared_count()
+    }
+
+    pub fn is_mac_known_shared(&self, mac: &MacAddr) -> bool {
+        self.detector.is_known_shared(mac)
+    }
+
     pub fn records_for_mac(&self, mac: &MacAddr) -> Vec<&DeviceRecord> {
         let mut out: Vec<&DeviceRecord> = self
             .records
@@ -155,98 +183,97 @@ impl DeviceResolver {
 
     /// Observe an IPv4 lease/neighbor for a MAC at monotonic time `now`.
     pub fn observe_ipv4(&mut self, mac: MacAddr, ip: Ipv4Addr, now: Instant) -> DeviceId {
+        if !mac.is_client() || !is_client_ipv4(&ip) {
+            return DeviceId::for_ipv4(ip);
+        }
         self.detector.observe_ipv4(mac, ip, now);
         let active_ips = self.detector.active_ipv4s(&mac, now);
-        let shared = self.detector.is_shared(&mac, now);
+        let shared = self.effective_shared(&mac, now);
 
-        if shared || mac.is_laa() {
+        if shared {
             self.apply_ip_split(mac, &active_ips, now);
-            if let Some(rec) = self.base_records.values().find(|r| r.ipv4s.contains(&ip)) {
+            if let Some(rec) = self.base_records.values().find(|r| {
+                r.ipv4s.contains(&ip) && (r.primary_mac == mac || r.alias_macs.contains(&mac))
+            }) {
                 return rec.device_id.clone();
             }
         }
 
-        // Non-shared, non-LAA MAC: one record per MAC (multiple IPv4s stay
-        // together until the shared-MAC grace threshold triggers IP split).
+        // Normal Mac-keyed path: includes normal iOS/Android/macOS Private
+        // Wi-Fi LAA MACs (Decision #8); Docker/shared take the Ip split path.
         if let Some(id) = self.find_id_by_mac(mac) {
             if let Some(mut rec) = self.base_records.get(&id).cloned() {
                 if !rec.ipv4s.contains(&ip) {
                     rec.ipv4s.push(ip);
                 }
                 rec.last_seen = rec.last_seen.max(now);
+                rec.identity_mode = rec
+                    .pinned_mode
+                    .unwrap_or_else(|| self.auto_mode_for_record_unpinned(&rec, false));
                 rec.sort_dedup();
-                self.upsert_observed(rec);
+                self.write_base_record(rec);
                 return id;
             }
         }
 
         let id = DeviceId::for_mac(mac);
-        let identity_mode = if mac.is_laa() {
-            IdentityMode::Ip
-        } else {
-            IdentityMode::Mac
-        };
         let record = DeviceRecord {
             device_id: id.clone(),
             primary_mac: mac,
             alias_macs: Vec::new(),
             ipv4s: vec![ip],
             ipv6s: Vec::new(),
-            identity_mode,
+            identity_mode: IdentityMode::Mac,
             pinned_mode: None,
             first_seen: now,
             last_seen: now,
         };
-        self.upsert_observed(record);
+        self.write_base_record(record);
         id
     }
 
     /// Observe an IPv6 SLAAC/privacy address for a MAC at monotonic time `now`.
     pub fn observe_ipv6(&mut self, mac: MacAddr, ip: Ipv6Addr, now: Instant) -> DeviceId {
-        let shared = self.detector.is_shared(&mac, now);
+        if !mac.is_client() || !is_client_ipv6(&ip) {
+            return DeviceId::for_ipv6(ip);
+        }
+        let shared = self.effective_shared(&mac, now);
         if shared {
-            if let Some(rec) = self
-                .base_records
-                .values_mut()
-                .find(|r| r.ipv6s.contains(&ip))
-            {
-                rec.last_seen = rec.last_seen.max(now);
+            if let Some(rec) = self.base_records.values().find(|r| r.ipv6s.contains(&ip)) {
                 let id = rec.device_id.clone();
-                let rec_clone = rec.clone();
-                self.upsert_observed(rec_clone);
+                let mut updated = rec.clone();
+                updated.last_seen = updated.last_seen.max(now);
+                self.write_base_record(updated);
                 return id;
             }
-            let id = DeviceId::for_ipv6(ip);
-            let record = DeviceRecord {
-                device_id: id.clone(),
-                primary_mac: mac,
-                alias_macs: Vec::new(),
-                ipv4s: Vec::new(),
-                ipv6s: vec![ip],
-                identity_mode: IdentityMode::Ip,
-                pinned_mode: None,
-                first_seen: now,
-                last_seen: now,
-            };
-            self.upsert_observed(record);
-            return id;
-        }
-
-        if mac.is_laa() {
-            // Docker/LAA: default IP mode; attach IPv6 to an existing same-MAC
-            // record if present, otherwise derive an IP-mode record.
-            if let Some(id) = self.find_id_by_mac(mac) {
-                if let Some(mut rec) = self.base_records.get(&id).cloned() {
+            // Explicitly pinned device for this MAC may receive its IPv6.
+            let pinned_ids: Vec<DeviceId> = self
+                .base_records
+                .values()
+                .filter(|r| {
+                    r.pinned_mode.is_some() && (r.primary_mac == mac || r.alias_macs.contains(&mac))
+                })
+                .map(|r| r.device_id.clone())
+                .collect();
+            if pinned_ids.len() == 1 {
+                if let Some(mut rec) = self.base_records.get(&pinned_ids[0]).cloned() {
                     if !rec.ipv6s.contains(&ip) {
                         rec.ipv6s.push(ip);
                     }
                     rec.last_seen = rec.last_seen.max(now);
                     rec.sort_dedup();
-                    self.upsert_observed(rec);
-                    return id;
+                    self.write_base_record(rec);
+                    return pinned_ids[0].clone();
                 }
             }
+            // Shared/Docker IPv6 is keyed by IP (isolated from the shared MAC
+            // and from other clients) unless explicitly pinned above.
             let id = DeviceId::for_ipv6(ip);
+            if let Some(mut rec) = self.base_records.get(&id).cloned() {
+                rec.last_seen = rec.last_seen.max(now);
+                self.write_base_record(rec);
+                return id;
+            }
             let record = DeviceRecord {
                 device_id: id.clone(),
                 primary_mac: mac,
@@ -258,20 +285,23 @@ impl DeviceResolver {
                 first_seen: now,
                 last_seen: now,
             };
-            self.upsert_observed(record);
+            self.write_base_record(record);
             return id;
         }
 
-        // Non-shared, non-LAA MAC: all rotating RFC 4941 privacy addresses
-        // share the same link-layer MAC and collapse into ONE DeviceId.
+        // Non-shared Mac path (including normal private LAA): all rotating
+        // RFC 4941 privacy addresses share the same link-layer MAC into ONE ID.
         if let Some(id) = self.find_id_by_mac(mac) {
             if let Some(mut rec) = self.base_records.get(&id).cloned() {
                 if !rec.ipv6s.contains(&ip) {
                     rec.ipv6s.push(ip);
                 }
                 rec.last_seen = rec.last_seen.max(now);
+                rec.identity_mode = rec
+                    .pinned_mode
+                    .unwrap_or_else(|| self.auto_mode_for_record_unpinned(&rec, false));
                 rec.sort_dedup();
-                self.upsert_observed(rec);
+                self.write_base_record(rec);
                 return id;
             }
         }
@@ -287,12 +317,12 @@ impl DeviceResolver {
             first_seen: now,
             last_seen: now,
         };
-        self.upsert_observed(record);
+        self.write_base_record(record);
         id
     }
 
-    /// Observe optional IPv4 + IPv6 at once, correlating dual-stack addresses
-    /// for a non-shared MAC into one DeviceRecord/DeviceId.
+    /// Observe optional IPv4 + IPv6 at once. IPv6 is explicitly associated with
+    /// the matching IPv4 record even for shared/Docker MACs.
     pub fn observe_dual(
         &mut self,
         mac: MacAddr,
@@ -300,22 +330,62 @@ impl DeviceResolver {
         ipv6: Option<Ipv6Addr>,
         now: Instant,
     ) -> Option<DeviceId> {
-        let id = match (ipv4, ipv6) {
-            (Some(v4), _) => self.observe_ipv4(mac, v4, now),
-            (None, Some(v6)) => self.observe_ipv6(mac, v6, now),
-            (None, None) => return None,
-        };
-        if let (Some(_), Some(v6)) = (ipv4, ipv6) {
-            if let Some(mut rec) = self.base_records.get(&id).cloned() {
-                if !rec.ipv6s.contains(&v6) {
-                    rec.ipv6s.push(v6);
+        match (ipv4, ipv6) {
+            (Some(v4), v6_opt) => {
+                let id = self.observe_ipv4(mac, v4, now);
+                if let Some(v6) = v6_opt {
+                    if is_client_ipv6(&v6) {
+                        if let Some(mut rec) = self.base_records.get(&id).cloned() {
+                            if !rec.ipv6s.contains(&v6) {
+                                rec.ipv6s.push(v6);
+                            }
+                            rec.last_seen = rec.last_seen.max(now);
+                            rec.sort_dedup();
+                            self.write_base_record(rec);
+                        }
+                    }
                 }
-                rec.last_seen = rec.last_seen.max(now);
+                Some(id)
+            }
+            (None, Some(v6)) => Some(self.observe_ipv6(mac, v6, now)),
+            (None, None) => None,
+        }
+    }
+
+    /// Remove one IPv4 observation/lease (DHCP RELEASE / NUD FAILED). Preserves
+    /// merge edges and sticky known-shared state.
+    pub fn remove_ipv4(&mut self, mac: MacAddr, ip: Ipv4Addr) -> bool {
+        if !mac.is_client() || !is_client_ipv4(&ip) {
+            return false;
+        }
+        let det_removed = self.detector.remove_ipv4(mac, ip);
+        let ids: Vec<DeviceId> = self
+            .base_records
+            .values()
+            .filter(|r| {
+                (r.primary_mac == mac || r.alias_macs.contains(&mac)) && r.ipv4s.contains(&ip)
+            })
+            .map(|r| r.device_id.clone())
+            .collect();
+        let mut removed = false;
+        for id in ids {
+            let Some(mut rec) = self.base_records.get(&id).cloned() else {
+                continue;
+            };
+            let before = rec.ipv4s.len();
+            rec.ipv4s.retain(|x| *x != ip);
+            if rec.ipv4s.len() == before {
+                continue;
+            }
+            removed = true;
+            if rec.ipv4s.is_empty() && rec.ipv6s.is_empty() && !self.is_merged_id(&id) {
+                self.remove_base_record_clean(&id);
+            } else {
                 rec.sort_dedup();
-                self.upsert_observed(rec);
+                self.write_base_record(rec);
             }
         }
-        Some(id)
+        removed || det_removed
     }
 
     /// Re-evaluate shared-MAC grace timers at monotonic `now`, splitting any
@@ -323,38 +393,49 @@ impl DeviceResolver {
     pub fn refresh_modes(&mut self, now: Instant) {
         let macs = self.detector.candidate_shared_macs(now);
         for mac in macs {
-            if self.detector.is_shared(&mac, now) {
+            let shared = self.detector.is_shared(&mac, now)
+                || self.detector.is_known_shared(&mac)
+                || self.existing_ipv4_record_count(&mac) > 1
+                || mac.is_docker();
+            if shared {
                 let ips = self.detector.active_ipv4s(&mac, now);
-                self.apply_ip_split(mac, &ips, now);
+                if !ips.is_empty() {
+                    self.apply_ip_split(mac, &ips, now);
+                }
             }
         }
     }
 
-    /// Pin or unpin a device's identity mode. Explicit pins override LAA/shared
-    /// auto-detection until cleared.
+    /// Pin or unpin one device's own base record (never a merged sibling's).
+    /// Explicit per-device pins override auto Docker/shared mode.
     pub fn set_pinned_mode(
         &mut self,
         id: &DeviceId,
         pinned: Option<IdentityMode>,
         now: Instant,
     ) -> Result<(), DeviceError> {
-        let root = self.canonical_id(id);
-        let Some(mut rec) = self.base_records.get(&root).cloned() else {
+        let Some(mut rec) = self.base_records.get(id).cloned() else {
             return Err(DeviceError::DeviceNotFound(id.to_string()));
         };
         let mac = rec.primary_mac;
-        let shared = self.detector.is_shared(&mac, now);
+        let shared_hint = self.effective_shared(&mac, now);
         rec.pinned_mode = pinned;
-        rec.identity_mode = pinned.unwrap_or_else(|| {
-            if shared || mac.is_laa() {
-                IdentityMode::Ip
-            } else {
-                IdentityMode::Mac
+        rec.identity_mode = match pinned {
+            Some(p) => p,
+            None => {
+                if shared_hint
+                    || rec.is_docker()
+                    || self.detector.is_known_shared(&mac)
+                    || self.existing_ipv4_record_count(&mac) > 1
+                {
+                    IdentityMode::Ip
+                } else {
+                    IdentityMode::Mac
+                }
             }
-        });
-        self.base_records.insert(root.clone(), rec.clone());
-        self.records.insert(root.clone(), rec);
-        self.recompute_root(&root);
+        };
+        rec.sort_dedup();
+        self.write_base_record(rec);
         Ok(())
     }
 
@@ -426,16 +507,13 @@ impl DeviceResolver {
     }
 
     /// Undo a merge by alias key. Base records are untouched, so canonical
-    /// views are recomputed and the exact original split is restored even when
-    /// undoing an older link in a chain or sibling merge.
+    /// views are recomputed and exact original splits are restored.
     pub fn undo_merge(&mut self, alias_key: &str) -> Result<(), DeviceError> {
         let Some(record) = self.merges.get(alias_key).cloned() else {
             return Err(DeviceError::UndoNotFound(alias_key.to_string()));
         };
         self.parents.remove(&record.src_id);
         self.merges.remove(alias_key);
-        // src_id becomes the root of its own sub-tree; dst_id's tree may have
-        // its own root above it.
         self.recompute_root(&record.src_id);
         let dst_root = self.canonical_id(&record.dst_id);
         self.recompute_root(&dst_root);
@@ -457,23 +535,139 @@ impl DeviceResolver {
             .map(|r| r.device_id.clone())
     }
 
-    fn upsert_observed(&mut self, record: DeviceRecord) {
-        let id = record.device_id.clone();
-        self.base_records.insert(id.clone(), record.clone());
-        if self.parents.is_empty() {
-            self.records.insert(id, record);
-            return;
-        }
-        let root = self.canonical_id(&id);
-        self.recompute_root(&root);
+    fn existing_ipv4_record_count(&self, mac: &MacAddr) -> usize {
+        self.base_records
+            .values()
+            .filter(|r| {
+                !r.ipv4s.is_empty() && (r.primary_mac == *mac || r.alias_macs.contains(mac))
+            })
+            .count()
     }
 
-    fn remove_base_record(&mut self, id: &DeviceId) {
+    fn is_mac_shared_state(&self, mac: &MacAddr) -> bool {
+        self.detector.is_known_shared(mac) || self.existing_ipv4_record_count(mac) > 1
+    }
+
+    fn record_is_shared_or_docker(&self, rec: &DeviceRecord) -> bool {
+        rec.is_docker()
+            || self.is_mac_shared_state(&rec.primary_mac)
+            || rec
+                .alias_macs
+                .iter()
+                .any(|mac| self.is_mac_shared_state(mac))
+    }
+
+    fn auto_mode_for_record_unpinned(&self, rec: &DeviceRecord, shared_hint: bool) -> IdentityMode {
+        if shared_hint
+            || self.record_is_shared_or_docker(rec)
+            || (rec.pinned_mode.is_none() && rec.identity_mode == IdentityMode::Ip)
+        {
+            IdentityMode::Ip
+        } else {
+            IdentityMode::Mac
+        }
+    }
+
+    fn effective_shared(&mut self, mac: &MacAddr, now: Instant) -> bool {
+        let shared = self.detector.is_shared(mac, now)
+            || self.detector.is_known_shared(mac)
+            || self.existing_ipv4_record_count(mac) > 1
+            || mac.is_docker();
+        if shared && !mac.is_docker() {
+            self.detector.mark_known_shared(*mac);
+        }
+        shared
+    }
+
+    fn is_merged_id(&self, id: &DeviceId) -> bool {
+        self.parents.contains_key(id)
+            || self.parents.values().any(|v| v == id)
+            || self
+                .merges
+                .values()
+                .any(|m| m.src_id == *id || m.dst_id == *id)
+    }
+
+    fn remove_base_record_clean(&mut self, id: &DeviceId) {
         self.base_records.remove(id);
         self.records.remove(id);
-        self.parents.retain(|src, dst| src != id && dst != id);
-        self.merges
-            .retain(|_, m| m.src_id != *id && m.dst_id != *id);
+    }
+
+    fn evict_if_needed(&mut self) {
+        let limit = self.max_devices;
+        while self.base_records.len() >= limit {
+            let victim = self
+                .base_records
+                .values()
+                .filter(|r| r.pinned_mode.is_none())
+                .min_by_key(|r| r.last_seen)
+                .or_else(|| self.base_records.values().min_by_key(|r| r.last_seen))
+                .map(|r| r.device_id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.remove_base_record_forced(&victim);
+        }
+    }
+
+    fn remove_base_record_forced(&mut self, id: &DeviceId) {
+        self.base_records.remove(id);
+        self.records.remove(id);
+        let mut affected: BTreeSet<DeviceId> = BTreeSet::new();
+        self.parents.retain(|src, dst| {
+            if src == id {
+                affected.insert(dst.clone());
+                false
+            } else if dst == id {
+                affected.insert(src.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.merges.retain(|_, m| {
+            if m.src_id == *id || m.dst_id == *id {
+                if m.src_id != *id {
+                    affected.insert(m.src_id.clone());
+                }
+                if m.dst_id != *id {
+                    affected.insert(m.dst_id.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for a in affected {
+            if self.base_records.contains_key(&a) {
+                let root = self.canonical_id(&a);
+                self.recompute_root(&root);
+            }
+        }
+        self.recompute_all_roots();
+    }
+
+    fn recompute_all_roots(&mut self) {
+        let valid: HashSet<DeviceId> = self.base_records.keys().cloned().collect();
+        self.records.retain(|id, _| valid.contains(id));
+        let roots: BTreeSet<DeviceId> = self
+            .base_records
+            .keys()
+            .map(|id| self.canonical_id(id))
+            .collect();
+        for root in roots {
+            self.recompute_root(&root);
+        }
+    }
+
+    fn write_base_record(&mut self, record: DeviceRecord) {
+        let id = record.device_id.clone();
+        if !self.base_records.contains_key(&id) {
+            self.evict_if_needed();
+        }
+        self.base_records.insert(id.clone(), record);
+        let root = self.canonical_id(&id);
+        self.recompute_root(&root);
     }
 
     fn recompute_root(&mut self, root: &DeviceId) {
@@ -490,56 +684,65 @@ impl DeviceResolver {
         let Some(root_base) = self.base_records.get(root).cloned() else {
             return;
         };
-        if member_ids.len() == 1 {
-            self.records.insert(root.clone(), root_base);
-            return;
-        }
+        let member_records: Vec<(DeviceId, DeviceRecord)> = member_ids
+            .iter()
+            .filter_map(|id| {
+                self.base_records
+                    .get(id)
+                    .cloned()
+                    .map(|rec| (id.clone(), rec))
+            })
+            .collect();
 
         let mut merged = root_base.clone();
         merged.device_id = root.clone();
         let mut alias_set: BTreeSet<MacAddr> = root_base.alias_macs.iter().copied().collect();
         let mut v4: BTreeSet<Ipv4Addr> = root_base.ipv4s.iter().copied().collect();
         let mut v6: BTreeSet<Ipv6Addr> = root_base.ipv6s.iter().copied().collect();
-        let mut pinned = root_base.pinned_mode;
-        let mut any_ip =
-            root_base.identity_mode == IdentityMode::Ip || root_base.primary_mac.is_laa();
         let mut first_seen = root_base.first_seen;
         let mut last_seen = root_base.last_seen;
+        let mut any_shared_or_docker = self.record_is_shared_or_docker(&root_base);
+        let mut any_auto_ip = any_shared_or_docker
+            || (root_base.pinned_mode.is_none() && root_base.identity_mode == IdentityMode::Ip);
 
-        for id in &member_ids {
-            let Some(rec) = self.base_records.get(id) else {
+        for (id, rec) in &member_records {
+            if id == root {
                 continue;
-            };
-            if id != root {
-                alias_set.extend(rec.alias_macs.iter().copied());
-                alias_set.insert(rec.primary_mac);
-                v4.extend(rec.ipv4s.iter().copied());
-                v6.extend(rec.ipv6s.iter().copied());
-                any_ip |= rec.identity_mode == IdentityMode::Ip || rec.primary_mac.is_laa();
-                if pinned.is_none() {
-                    pinned = rec.pinned_mode;
-                }
-                first_seen = first_seen.min(rec.first_seen);
-                last_seen = last_seen.max(rec.last_seen);
             }
-            if id != root {
-                self.records.insert(id.clone(), rec.clone());
-            }
+            alias_set.extend(rec.alias_macs.iter().copied());
+            alias_set.insert(rec.primary_mac);
+            v4.extend(rec.ipv4s.iter().copied());
+            v6.extend(rec.ipv6s.iter().copied());
+            let is_sd = self.record_is_shared_or_docker(rec);
+            any_shared_or_docker |= is_sd;
+            any_auto_ip |=
+                is_sd || (rec.pinned_mode.is_none() && rec.identity_mode == IdentityMode::Ip);
+            first_seen = first_seen.min(rec.first_seen);
+            last_seen = last_seen.max(rec.last_seen);
         }
         alias_set.remove(&root_base.primary_mac);
         merged.alias_macs = alias_set.into_iter().collect();
         merged.ipv4s = v4.into_iter().collect();
         merged.ipv6s = v6.into_iter().collect();
-        merged.pinned_mode = pinned;
-        let auto_mode = if any_ip {
-            IdentityMode::Ip
-        } else {
-            IdentityMode::Mac
+        let root_pin = root_base.pinned_mode;
+        merged.pinned_mode = root_pin;
+        merged.identity_mode = match root_pin {
+            Some(p) if member_records.len() == 1 => p,
+            Some(IdentityMode::Ip) => IdentityMode::Ip,
+            Some(IdentityMode::Mac) if any_shared_or_docker => IdentityMode::Ip,
+            Some(p) => p,
+            None if any_shared_or_docker || any_auto_ip => IdentityMode::Ip,
+            None => IdentityMode::Mac,
         };
-        merged.identity_mode = pinned.unwrap_or(auto_mode);
         merged.first_seen = first_seen;
         merged.last_seen = last_seen;
         merged.sort_dedup();
+
+        for (id, rec) in member_records {
+            if id != *root {
+                self.records.insert(id, rec);
+            }
+        }
         self.records.insert(root.clone(), merged);
     }
 
@@ -547,85 +750,153 @@ impl DeviceResolver {
         if ips.is_empty() {
             return;
         }
-        let existing: Vec<DeviceRecord> = self
+        let active_set: HashSet<Ipv4Addr> = ips.iter().copied().collect();
+        let shared_hint = mac.is_docker()
+            || self.detector.is_known_shared(&mac)
+            || self.existing_ipv4_record_count(&mac) > 1
+            || self.detector.is_shared(&mac, now);
+
+        // Include IPv4-bearing records only; IPv6-only Ip-mode (and other
+        // IPv6-only) records are isolated and must never be destroyed here.
+        let relevant: Vec<DeviceRecord> = self
             .base_records
             .values()
-            .filter(|r| r.primary_mac == mac || r.alias_macs.contains(&mac))
+            .filter(|r| {
+                (r.primary_mac == mac || r.alias_macs.contains(&mac)) && !r.ipv4s.is_empty()
+            })
             .cloned()
             .collect();
-        let mut existing_by_ip: HashMap<Ipv4Addr, DeviceId> = HashMap::new();
-        let mut legacy_mac_id: Option<DeviceId> = None;
-        let mut first_seen = now;
-        let mut last_seen = now;
-        let mut extra_v6: BTreeSet<Ipv6Addr> = BTreeSet::new();
-        let mut extra_aliases: BTreeSet<MacAddr> = BTreeSet::new();
-        let mut pinned: Option<IdentityMode> = None;
-        for rec in &existing {
-            first_seen = first_seen.min(rec.first_seen);
-            last_seen = last_seen.max(rec.last_seen);
-            for a in &rec.alias_macs {
-                if *a != mac {
-                    extra_aliases.insert(*a);
+
+        // P0-2 fast path: single matching IP update on an already-single-IP
+        // record set is a pure in-place timestamp/mode update.
+        if ips.len() == 1 {
+            let ip = ips[0];
+            if relevant.iter().all(|r| r.ipv4s.len() <= 1) {
+                if let Some(matching) = relevant
+                    .iter()
+                    .find(|r| r.ipv4s.len() == 1 && r.ipv4s[0] == ip)
+                {
+                    let mut rec = matching.clone();
+                    rec.last_seen = rec.last_seen.max(now);
+                    rec.identity_mode = rec.pinned_mode.unwrap_or_else(|| {
+                        if shared_hint || rec.is_docker() || rec.identity_mode == IdentityMode::Ip {
+                            IdentityMode::Ip
+                        } else {
+                            IdentityMode::Mac
+                        }
+                    });
+                    rec.sort_dedup();
+                    self.write_base_record(rec);
+                    return;
                 }
             }
-            if (rec.identity_mode == IdentityMode::Mac || rec.ipv4s.is_empty())
-                && legacy_mac_id.is_none()
-            {
-                legacy_mac_id = Some(rec.device_id.clone());
-            }
-            if rec.ipv4s.len() == 1 {
-                existing_by_ip.insert(rec.ipv4s[0], rec.device_id.clone());
-            }
-            for v6 in &rec.ipv6s {
-                extra_v6.insert(*v6);
-            }
-            if rec.pinned_mode.is_some() {
-                pinned = rec.pinned_mode;
-            }
-        }
-        for rec in &existing {
-            self.remove_base_record(&rec.device_id);
         }
 
-        let mut used: HashSet<DeviceId> = HashSet::new();
-        for (idx, ip) in ips.iter().enumerate() {
-            let mut id = existing_by_ip
-                .get(ip)
-                .cloned()
-                .or_else(|| {
-                    if idx == 0 {
-                        legacy_mac_id.clone()
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| DeviceId::for_ipv4(*ip));
-            if !used.insert(id.clone()) {
-                id = DeviceId::for_ipv4(*ip);
-                used.insert(id.clone());
+        let mut existing_single: HashMap<Ipv4Addr, DeviceRecord> = HashMap::new();
+        let mut legacy_records: Vec<DeviceRecord> = Vec::new();
+        let mut all_ips: BTreeSet<Ipv4Addr> = ips.iter().copied().collect();
+        for rec in relevant {
+            for ip in &rec.ipv4s {
+                all_ips.insert(*ip);
             }
-            let first = if idx == 0 { first_seen } else { now };
-            let record = DeviceRecord {
-                device_id: id.clone(),
-                primary_mac: mac,
-                alias_macs: if idx == 0 {
-                    extra_aliases.iter().copied().collect()
+            if rec.ipv4s.len() == 1 {
+                existing_single.entry(rec.ipv4s[0]).or_insert(rec);
+            } else {
+                legacy_records.push(rec);
+            }
+        }
+        let existing_single_ips: BTreeSet<Ipv4Addr> = existing_single.keys().copied().collect();
+
+        // Preserve legacy multi-IP record IDs in place (and therefore any
+        // active merge edges on those IDs) for one selected IP; sibling IPs
+        // get fresh per-IP records. Pins stay per IP and are never smeared.
+        let mut legacy_choice: HashMap<Ipv4Addr, DeviceRecord> = HashMap::new();
+        for legacy in legacy_records {
+            let mut legacy_ips = legacy.ipv4s.clone();
+            legacy_ips.sort();
+            legacy_ips.dedup();
+            if let Some(first) = legacy_ips
+                .iter()
+                .copied()
+                .find(|ip| !existing_single_ips.contains(ip) && !legacy_choice.contains_key(ip))
+            {
+                let mut rec = legacy.clone();
+                rec.ipv4s = vec![first];
+                rec.identity_mode = rec.pinned_mode.unwrap_or_else(|| {
+                    if shared_hint || rec.is_docker() || rec.identity_mode == IdentityMode::Ip {
+                        IdentityMode::Ip
+                    } else {
+                        IdentityMode::Mac
+                    }
+                });
+                if active_set.contains(&first) {
+                    rec.last_seen = rec.last_seen.max(now);
+                }
+                rec.sort_dedup();
+                legacy_choice.insert(first, rec);
+            }
+        }
+        let legacy_choice_ips: BTreeSet<Ipv4Addr> = legacy_choice.keys().copied().collect();
+
+        // Update existing single-IP records in place, preserving each IP's own
+        // pinned_mode, merge links and IPv6 associations.
+        for (ip, mut rec) in existing_single {
+            if active_set.contains(&ip) {
+                rec.last_seen = rec.last_seen.max(now);
+            }
+            rec.identity_mode = rec.pinned_mode.unwrap_or_else(|| {
+                if shared_hint || rec.is_docker() || rec.identity_mode == IdentityMode::Ip {
+                    IdentityMode::Ip
                 } else {
-                    Vec::new()
-                },
-                ipv4s: vec![*ip],
-                ipv6s: if idx == 0 {
-                    extra_v6.iter().copied().collect()
-                } else {
-                    Vec::new()
-                },
-                identity_mode: pinned.unwrap_or(IdentityMode::Ip),
-                pinned_mode: pinned,
-                first_seen: first,
-                last_seen,
-            };
-            self.records.insert(id.clone(), record.clone());
-            self.base_records.insert(id, record);
+                    IdentityMode::Mac
+                }
+            });
+            rec.sort_dedup();
+            self.write_base_record(rec);
+        }
+
+        for (_, rec) in legacy_choice {
+            self.write_base_record(rec);
+        }
+
+        for ip in all_ips {
+            if existing_single_ips.contains(&ip) || legacy_choice_ips.contains(&ip) {
+                continue;
+            }
+            let id = DeviceId::for_ipv4(ip);
+            if let Some(mut existing) = self.base_records.get(&id).cloned() {
+                if !existing.ipv4s.contains(&ip) {
+                    existing.ipv4s.push(ip);
+                }
+                if active_set.contains(&ip) {
+                    existing.last_seen = existing.last_seen.max(now);
+                }
+                existing.identity_mode = existing.pinned_mode.unwrap_or_else(|| {
+                    if shared_hint
+                        || existing.is_docker()
+                        || existing.identity_mode == IdentityMode::Ip
+                    {
+                        IdentityMode::Ip
+                    } else {
+                        IdentityMode::Mac
+                    }
+                });
+                existing.sort_dedup();
+                self.write_base_record(existing);
+            } else {
+                let record = DeviceRecord {
+                    device_id: id.clone(),
+                    primary_mac: mac,
+                    alias_macs: Vec::new(),
+                    ipv4s: vec![ip],
+                    ipv6s: Vec::new(),
+                    identity_mode: IdentityMode::Ip,
+                    pinned_mode: None,
+                    first_seen: now,
+                    last_seen: now,
+                };
+                self.write_base_record(record);
+            }
         }
     }
 }

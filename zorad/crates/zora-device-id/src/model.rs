@@ -1,7 +1,7 @@
-//! Opaque device IDs, strict MAC/IP parsers, identity modes and shared-MAC
-//! (AP/repeater) detection.
+//! Opaque device IDs, strict client-address parsers, identity modes and
+//! shared-MAC (AP/repeater) detection with sticky shared state and caps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
@@ -13,6 +13,8 @@ use crate::error::DeviceError;
 
 pub const SHARED_MAC_GRACE_DEFAULT: Duration = Duration::from_secs(30);
 pub const SHARED_MAC_ACTIVE_TTL_DEFAULT: Duration = Duration::from_secs(300);
+pub const DEFAULT_MAX_TRACKED_MACS: usize = 4096;
+pub const DEFAULT_MAX_DEVICES: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdentityMode {
@@ -108,11 +110,12 @@ impl FromStr for DeviceId {
     type Err = DeviceError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
+        DeviceId::parse(s)
     }
 }
 
-/// Strict 48-bit MAC address parser/normalizer.
+/// Strict 48-bit unicast client MAC address parser/normalizer. Rejects
+/// multicast/broadcast, all-zero wildcard and malformed inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MacAddr([u8; 6]);
 
@@ -145,11 +148,16 @@ impl MacAddr {
             octets[i] = u8::from_str_radix(chunk, 16)
                 .map_err(|_| DeviceError::InvalidMac(raw.to_string()))?;
         }
-        // Reject mixed separators / extra groups.
         if s.matches(sep as char).count() != 5 {
             return Err(DeviceError::InvalidMac(raw.to_string()));
         }
-        Ok(Self(octets))
+        let mac = Self(octets);
+        if !mac.is_client() {
+            return Err(DeviceError::InvalidMac(format!(
+                "special/non-client MAC address: {mac}"
+            )));
+        }
+        Ok(mac)
     }
 
     /// Locally administered address bit (`(mac[0] & 0x02) != 0`).
@@ -160,6 +168,20 @@ impl MacAddr {
     /// Multicast/broadcast bit.
     pub fn is_multicast(&self) -> bool {
         (self.0[0] & 0x01) != 0
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0u8; 6]
+    }
+
+    pub fn is_broadcast(&self) -> bool {
+        self.0 == [0xffu8; 6]
+    }
+
+    /// Valid unicast client MAC (rejects zero, broadcast/multicast). Local LAA
+    /// is valid: Private Wi-Fi MACs stay Mac-keyed unless detected shared.
+    pub fn is_client(&self) -> bool {
+        !self.is_zero() && !self.is_multicast() && !self.is_broadcast()
     }
 
     /// Docker bridge default `02:42:*` locally-administered address family.
@@ -193,13 +215,37 @@ pub fn parse_mac(raw: &str) -> Result<MacAddr, DeviceError> {
     MacAddr::parse(raw)
 }
 
+pub fn is_client_ipv4(ip: &Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && *ip != Ipv4Addr::new(255, 255, 255, 255)
+        && !(o[0] == 169 && o[1] == 254) // link-local non-client
+}
+
+pub fn is_client_ipv6(ip: &Ipv6Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_unicast_link_local()
+        && ip.to_ipv4_mapped().is_none()
+}
+
 pub fn parse_ipv4(raw: &str) -> Result<Ipv4Addr, DeviceError> {
     let s = raw;
     if s.is_empty() || s.chars().any(char::is_whitespace) {
         return Err(DeviceError::InvalidIpv4(raw.to_string()));
     }
-    s.parse::<Ipv4Addr>()
-        .map_err(|_| DeviceError::InvalidIpv4(raw.to_string()))
+    let ip = s
+        .parse::<Ipv4Addr>()
+        .map_err(|_| DeviceError::InvalidIpv4(raw.to_string()))?;
+    if !is_client_ipv4(&ip) {
+        return Err(DeviceError::InvalidIpv4(format!(
+            "special/non-client IPv4 address: {ip}"
+        )));
+    }
+    Ok(ip)
 }
 
 pub fn parse_ipv6(raw: &str) -> Result<Ipv6Addr, DeviceError> {
@@ -207,8 +253,15 @@ pub fn parse_ipv6(raw: &str) -> Result<Ipv6Addr, DeviceError> {
     if s.is_empty() || s.chars().any(char::is_whitespace) || s.contains('%') {
         return Err(DeviceError::InvalidIpv6(raw.to_string()));
     }
-    s.parse::<Ipv6Addr>()
-        .map_err(|_| DeviceError::InvalidIpv6(raw.to_string()))
+    let ip = s
+        .parse::<Ipv6Addr>()
+        .map_err(|_| DeviceError::InvalidIpv6(raw.to_string()))?;
+    if !is_client_ipv6(&ip) {
+        return Err(DeviceError::InvalidIpv6(format!(
+            "special/non-client IPv6 address: {ip}"
+        )));
+    }
+    Ok(ip)
 }
 
 /// One resolved device record.
@@ -234,13 +287,13 @@ impl DeviceRecord {
         self.primary_mac.is_docker() || self.alias_macs.iter().any(MacAddr::is_docker)
     }
 
-    /// Recompute the effective identity mode from pinned override + MAC class.
-    /// Shared-MAC switching is applied by `DeviceResolver`.
+    /// Effective mode from explicit pin + shared/Docker defaults. Normal LAA
+    /// Private Wi-Fi MACs remain Mac-keyed unless detected shared (Decision #8).
     pub fn effective_mode(&self, shared_mac: bool) -> IdentityMode {
         if let Some(pinned) = self.pinned_mode {
             return pinned;
         }
-        if shared_mac || self.primary_mac.is_laa() {
+        if shared_mac || self.is_docker() {
             IdentityMode::Ip
         } else {
             IdentityMode::Mac
@@ -258,17 +311,34 @@ impl DeviceRecord {
 }
 
 /// Configurable shared-MAC / AP-repeater detector using monotonic `Instant`.
+/// Once a MAC crosses the shared threshold it stays in `known_shared` so idle
+/// repeaters (>active TTL) never revert to Mac mode. Both containers are
+/// bounded to prevent unbounded growth from spoofed observations.
 #[derive(Debug, Clone)]
 pub struct SharedMacDetector {
     grace: Duration,
     active_ttl: Duration,
+    max_tracked_macs: usize,
     by_mac: HashMap<MacAddr, MacShareState>,
+    known_shared: HashSet<MacAddr>,
+    known_shared_order: VecDeque<MacAddr>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct MacShareState {
     active_ips: HashMap<Ipv4Addr, Instant>,
     shared_since: Option<Instant>,
+    last_touched: Instant,
+}
+
+impl MacShareState {
+    fn new(now: Instant) -> Self {
+        Self {
+            active_ips: HashMap::new(),
+            shared_since: None,
+            last_touched: now,
+        }
+    }
 }
 
 impl Default for SharedMacDetector {
@@ -279,10 +349,21 @@ impl Default for SharedMacDetector {
 
 impl SharedMacDetector {
     pub fn new(grace: Duration, active_ttl: Duration) -> Self {
+        Self::with_max_tracked_macs(grace, active_ttl, DEFAULT_MAX_TRACKED_MACS)
+    }
+
+    pub fn with_max_tracked_macs(
+        grace: Duration,
+        active_ttl: Duration,
+        max_tracked_macs: usize,
+    ) -> Self {
         Self {
             grace,
             active_ttl,
+            max_tracked_macs: max_tracked_macs.max(1),
             by_mac: HashMap::new(),
+            known_shared: HashSet::new(),
+            known_shared_order: VecDeque::new(),
         }
     }
 
@@ -294,6 +375,40 @@ impl SharedMacDetector {
         self.active_ttl
     }
 
+    pub fn max_tracked_macs(&self) -> usize {
+        self.max_tracked_macs
+    }
+
+    pub fn tracked_mac_count(&self) -> usize {
+        self.by_mac.len()
+    }
+
+    pub fn known_shared_count(&self) -> usize {
+        self.known_shared.len()
+    }
+
+    pub fn is_known_shared(&self, mac: &MacAddr) -> bool {
+        self.known_shared.contains(mac)
+    }
+
+    pub fn mark_known_shared(&mut self, mac: MacAddr) {
+        if !self.known_shared.insert(mac) {
+            return;
+        }
+        self.known_shared_order.push_back(mac);
+        self.trim_known_shared();
+    }
+
+    fn trim_known_shared(&mut self) {
+        while self.known_shared_order.len() > self.max_tracked_macs {
+            if let Some(old) = self.known_shared_order.pop_front() {
+                self.known_shared.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn prune_state(state: &mut MacShareState, now: Instant, ttl: Duration) {
         state
             .active_ips
@@ -303,34 +418,103 @@ impl SharedMacDetector {
         }
     }
 
+    fn confirmed_count(state: &MacShareState) -> usize {
+        let Some(since) = state.shared_since else {
+            return 0;
+        };
+        // An IP first observed before multiple-ness was established must be
+        // re-observed at/after shared_since to confirm it; this prevents a
+        // transient DHCP renewal overlap (old+new) from permanently splitting
+        // a single client.
+        state
+            .active_ips
+            .values()
+            .filter(|last| **last >= since)
+            .count()
+    }
+
+    fn evict_oldest_mac(&mut self) {
+        let victim = self
+            .by_mac
+            .iter()
+            .min_by_key(|(_, state)| state.last_touched)
+            .map(|(mac, _)| *mac);
+        if let Some(victim) = victim {
+            self.by_mac.remove(&victim);
+        }
+    }
+
+    fn compute_shared(&mut self, mac: &MacAddr, now: Instant) -> bool {
+        let state_shared = if let Some(state) = self.by_mac.get_mut(mac) {
+            Self::prune_state(state, now, self.active_ttl);
+            if Self::confirmed_count(state) >= 2 {
+                state
+                    .shared_since
+                    .map(|since| now.saturating_duration_since(since) > self.grace)
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let shared = state_shared || self.known_shared.contains(mac);
+        if shared {
+            self.mark_known_shared(*mac);
+        }
+        shared
+    }
+
     /// Record an active IPv4 lease/neighbor observation for `mac`.
     pub fn observe_ipv4(&mut self, mac: MacAddr, ip: Ipv4Addr, now: Instant) -> bool {
-        let state = self.by_mac.entry(mac).or_default();
-        state.active_ips.insert(ip, now);
+        if !self.by_mac.contains_key(&mac) && self.by_mac.len() >= self.max_tracked_macs {
+            self.evict_oldest_mac();
+        }
+        let state = self
+            .by_mac
+            .entry(mac)
+            .or_insert_with(|| MacShareState::new(now));
+        let last = state.active_ips.entry(ip).or_insert(now);
+        // Clamp: timestamp updates never move backwards.
+        if now > *last {
+            *last = now;
+        }
+        if now > state.last_touched {
+            state.last_touched = now;
+        }
         Self::prune_state(state, now, self.active_ttl);
         if state.active_ips.len() > 1 {
             if state.shared_since.is_none() {
-                state.shared_since = Some(now);
+                // Clamp shared_since to the newest active timestamp so an
+                // out-of-order older observation cannot move it backwards.
+                let since = state.active_ips.values().copied().max().unwrap_or(now);
+                state.shared_since = Some(since);
             }
         } else {
             state.shared_since = None;
         }
-        self.is_shared(&mac, now)
+        self.compute_shared(&mac, now)
     }
 
-    /// Whether `mac` currently has >1 active IPv4 beyond the grace threshold.
-    pub fn is_shared(&mut self, mac: &MacAddr, now: Instant) -> bool {
-        let Some(state) = self.by_mac.get_mut(mac) else {
+    /// Remove one IPv4 observation (DHCP RELEASE / NUD FAILED). Sticky
+    /// known-shared state is intentionally preserved.
+    pub fn remove_ipv4(&mut self, mac: MacAddr, ip: Ipv4Addr) -> bool {
+        let Some(state) = self.by_mac.get_mut(&mac) else {
             return false;
         };
-        Self::prune_state(state, now, self.active_ttl);
+        let removed = state.active_ips.remove(&ip).is_some();
         if state.active_ips.len() <= 1 {
-            return false;
+            state.shared_since = None;
         }
-        state
-            .shared_since
-            .map(|since| now.saturating_duration_since(since) > self.grace)
-            .unwrap_or(false)
+        if state.active_ips.is_empty() {
+            self.by_mac.remove(&mac);
+        }
+        removed
+    }
+
+    /// Whether `mac` is currently/stickily shared beyond the grace threshold.
+    pub fn is_shared(&mut self, mac: &MacAddr, now: Instant) -> bool {
+        self.compute_shared(mac, now)
     }
 
     /// Active IPv4 set for `mac` after pruning stale observations.
@@ -341,18 +525,29 @@ impl SharedMacDetector {
         Self::prune_state(state, now, self.active_ttl);
         let mut ips: Vec<Ipv4Addr> = state.active_ips.keys().copied().collect();
         ips.sort();
+        if ips.is_empty() {
+            self.by_mac.remove(mac);
+        }
         ips
     }
 
-    /// Macs currently tracked (after pruning) whose active IPv4 count is >1.
+    /// Macs currently tracked (after pruning) whose active IPv4 count is >1
+    /// or that are stickily known shared with active state.
     pub fn candidate_shared_macs(&mut self, now: Instant) -> Vec<MacAddr> {
         let ttl = self.active_ttl;
+        let known: HashSet<MacAddr> = self.known_shared.clone();
+        let mut empty = Vec::new();
         let mut macs = Vec::new();
         for (mac, state) in self.by_mac.iter_mut() {
             Self::prune_state(state, now, ttl);
-            if state.active_ips.len() > 1 {
+            if state.active_ips.is_empty() {
+                empty.push(*mac);
+            } else if state.active_ips.len() > 1 || known.contains(mac) {
                 macs.push(*mac);
             }
+        }
+        for mac in empty {
+            self.by_mac.remove(&mac);
         }
         macs.sort();
         macs
@@ -360,5 +555,7 @@ impl SharedMacDetector {
 
     pub fn forget_mac(&mut self, mac: &MacAddr) {
         self.by_mac.remove(mac);
+        self.known_shared.remove(mac);
+        self.known_shared_order.retain(|m| m != mac);
     }
 }
