@@ -5196,10 +5196,12 @@ check('P6.40 Live-Chart 3-pill single-line desktop header and unblocked fine-poi
 	assert.ok(coarseIdx >= 0 && mobileWrapMatch && mobileWrapMatch.index > coarseIdx, '<=680px .zora-lc-chart-head wrap override must remain after coarse-pointer 36px rule');
 });
 
-check('P6.41 Symmetric 3-pill Latency range bar + Scheme 3 zero-color contour-only TCP/UDP tags', () => {
+check('P6.41 Symmetric 3-pill Latency range bar + Scheme B tonal TCP/UDP tags + floating bar blur + drawer card reset', () => {
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const rules = parseCssRules(css);
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const inspFlowsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/inspector_flows_history.js'), 'utf8');
+	const modulesSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/modules.js'), 'utf8');
 
 	// Latency 3-pill range bar: 15m | 24h | cal, keeping 7d valid in WP_SPANS and 1-click accessible in popover
 	assert.ok(widgetsSrc.includes("var WP_SPANS = ['15m', '24h', '7d'];"), 'widgets.js must preserve WP_SPANS including 7d');
@@ -5208,22 +5210,44 @@ check('P6.41 Symmetric 3-pill Latency range bar + Scheme 3 zero-color contour-on
 	assert.ok(widgetsSrc.includes("var calActive = (span === '7d' && !this._wpZoom) || span === 'custom';") && widgetsSrc.includes("(calActive ? ' is-active' : '')"), 'widgets.js [data-wp-cal] must highlight on 7d and custom');
 	assert.ok(widgetsSrc.includes("'class': 'zora-lc-cal-presets'") && widgetsSrc.includes("'data-wp-span-preset': '7d'") && widgetsSrc.includes("self._setWpSpan('7d')") && widgetsSrc.includes("'Last 7d'") && widgetsSrc.includes("'近 7 天'"), 'widgets.js _openWpCalPopover must render 7d quick-preset pill row');
 
-	// Scheme 3 zero-color contour-only TCP / UDP CSS rules
+	// Scheme B unified borderless compact tonal micro-pills for TCP / UDP (zero hue, distinct neutral surface + weight)
 	const protoBase = css.match(/^\.zora-proto-tag\s*\{([^}]*)\}/m);
 	const protoTcp = css.match(/^\.zora-proto-tag\.is-tcp\s*\{([^}]*)\}/m);
+	const protoTcpDark = css.match(/^html\[data-zora-mode="dark"\]\s+\.zora-proto-tag\.is-tcp[^{]*\{([^}]*)\}/m);
 	const protoUdp = css.match(/^\.zora-proto-tag\.is-udp\s*\{([^}]*)\}/m);
+	const protoUdpDark = css.match(/^html\[data-zora-mode="dark"\]\s+\.zora-proto-tag\.is-udp[^{]*\{([^}]*)\}/m);
 	const protoLf = css.match(/^\.zora-lf-meta\s*>\s*\.zora-proto-tag\s*\{([^}]*)\}/m);
 	const dfProto = css.match(/^\.zora-df-proto\s*\{([^}]*)\}/m);
-	assert.ok(protoBase && /font-family:\s*var\(--font-mono\)/.test(protoBase[1]) && /flex-shrink:\s*0/.test(protoBase[1]), '.zora-proto-tag base rule missing');
-	assert.ok(protoTcp && /border:\s*0/.test(protoTcp[1]) && /background:\s*transparent/.test(protoTcp[1]) && /color:\s*var\(--ink-muted\)/.test(protoTcp[1]), '.zora-proto-tag.is-tcp must be borderless muted mono text');
-	assert.ok(protoUdp && /border-radius:\s*999px/.test(protoUdp[1]) && /background:\s*var\(--surface-recessed\)/.test(protoUdp[1]) && /color:\s*var\(--ink-primary\)/.test(protoUdp[1]) && /--hairline-strong/.test(protoUdp[1]), '.zora-proto-tag.is-udp must be neutral 1px contour pill');
-	assert.ok(!/--accent|--ok|--warn|--danger|--proxy|--direct/i.test(protoBase[1] + protoTcp[1] + protoUdp[1]), '.zora-proto-tag rules must use zero accent/semantic colors');
-	assert.ok(protoLf && /overflow:\s*visible/.test(protoLf[1]) && /flex-shrink:\s*0/.test(protoLf[1]), '.zora-lf-meta > .zora-proto-tag must prevent pill border clipping');
-	assert.ok(dfProto && !/\b(color|border|padding)\s*:/.test(dfProto[1]), '.zora-df-proto must not override .zora-proto-tag.is-udp color/border/padding');
+	assert.ok(protoBase && /font-family:\s*var\(--font-mono\)/.test(protoBase[1]) && /border:\s*0/.test(protoBase[1]) && /border-radius:\s*5px/.test(protoBase[1]) && /flex-shrink:\s*0/.test(protoBase[1]), '.zora-proto-tag base rule must define borderless 5px micro-pill geometry');
+	assert.ok(protoTcp && /font-weight:\s*500/.test(protoTcp[1]) && /color:\s*var\(--ink-muted\)/.test(protoTcp[1]) && /background:\s*rgba\(15,\s*23,\s*42,\s*0\.05\)/.test(protoTcp[1]), '.zora-proto-tag.is-tcp must use light neutral tonal surface + weight 500');
+	assert.ok(protoUdp && /font-weight:\s*600/.test(protoUdp[1]) && /color:\s*var\(--ink-primary\)/.test(protoUdp[1]) && /background:\s*rgba\(15,\s*23,\s*42,\s*0\.12\)/.test(protoUdp[1]), '.zora-proto-tag.is-udp must use deeper neutral tonal surface + weight 600');
+	assert.ok(protoTcpDark && /rgba\(255,\s*255,\s*255,\s*0\.06\)/.test(protoTcpDark[1]) && protoUdpDark && /rgba\(255,\s*255,\s*255,\s*0\.15\)/.test(protoUdpDark[1]), 'dark mode TCP/UDP tags must use distinct neutral white alpha surfaces');
+	assert.ok(!/--accent|--ok|--warn|--danger|--proxy|--direct/i.test(protoBase[1] + protoTcp[1] + protoUdp[1] + protoTcpDark[1] + protoUdpDark[1]), '.zora-proto-tag rules must use zero accent/semantic colors');
+	assert.ok(protoLf && /overflow:\s*visible/.test(protoLf[1]) && /flex-shrink:\s*0/.test(protoLf[1]), '.zora-lf-meta > .zora-proto-tag must prevent pill clipping');
+	assert.ok(dfProto && !/\b(color|border|padding)\s*:/.test(dfProto[1]), '.zora-df-proto must not override .zora-proto-tag color/border/padding');
 
 	// Both Live Flows (widgets.js) and Device Inspector Flows (inspector_flows_history.js) emit .zora-proto-tag with is-udp/is-tcp
 	assert.ok(widgetsSrc.includes('<span class="zora-proto-tag \' + (proto === \'UDP\' ? \'is-udp\' : \'is-tcp\') + \' mono">'), 'widgets.js updateLiveFlows must emit .zora-proto-tag.is-tcp / .is-udp');
 	assert.ok(inspFlowsSrc.includes('<span class="zora-df-proto zora-proto-tag \' + (proto === \'UDP\' ? \'is-udp\' : \'is-tcp\') + \' mono">'), 'inspector_flows_history.js must emit .zora-df-proto.zora-proto-tag.is-tcp / .is-udp');
+
+	// Floating/sticky rail blur restored on :root & liquid while prefers-reduced-transparency keeps none
+	const rootRule = rules.find((r) => !r.media && r.selectors.includes(':root') && r.decls['--rail-backdrop']);
+	const liquidLight = rules.find((r) => !r.media && r.selectors.includes('html[data-zora-surface="liquid"]'));
+	const liquidDark = rules.find((r) => !r.media && r.selectors.includes('html[data-zora-mode="dark"][data-zora-surface="liquid"]'));
+	const rtLight = rules.find((r) => /prefers-reduced-transparency:\s*reduce/i.test(r.media) && r.selectors.includes('html[data-zora-surface="liquid"]'));
+	assert.ok(rootRule && rootRule.decls['--rail-backdrop'] === 'var(--glass-blur-2)' && rootRule.decls['--card-backdrop'] === 'none', ':root must set --rail-backdrop: var(--glass-blur-2) and keep --card-backdrop: none');
+	assert.ok(liquidLight && liquidLight.decls['--rail-backdrop'] === 'var(--glass-blur-2)' && liquidDark && liquidDark.decls['--rail-backdrop'] === 'var(--glass-blur-2)', 'liquid light/dark must set --rail-backdrop: var(--glass-blur-2)');
+	assert.ok(rtLight && rtLight.decls['--rail-backdrop'] === 'none', 'prefers-reduced-transparency must keep --rail-backdrop: none');
+
+	const dirtyBarRule = css.match(/^\.zora-dirty-bar\s*\{([^}]*)\}/m);
+	assert.ok(dirtyBarRule && /backdrop-filter:\s*var\(--glass-blur-2\)/.test(dirtyBarRule[1]), '.zora-dirty-bar must apply backdrop-filter: var(--glass-blur-2)');
+
+	// Module config drawer card reset & inner title hiding, plus no bento-card on drawer slots
+	const drawerCardReset = css.match(/^#zora-mod-cfg-drawer\s+\.zora-mod-drawer-card\s*\{([^}]*)\}/m);
+	assert.ok(drawerCardReset && /box-shadow:\s*none/.test(drawerCardReset[1]) && /border-radius:\s*0/.test(drawerCardReset[1]), '#zora-mod-cfg-drawer .zora-mod-drawer-card must reset box-shadow and border-radius');
+	assert.ok(/#zora-mod-cfg-drawer\s+\.zora-mod-drawer-card\s*>\s*\.card-head\s+\.card-title[\s\S]*?display:\s*none/.test(css), '#zora-mod-cfg-drawer .zora-mod-drawer-card must hide inner .card-title');
+	assert.ok(modulesSrc.includes('<article class="zora-set-card zora-mod-drawer-card" id="zora-ad-set-card" hidden></article>'), '#zora-ad-set-card must not carry bento-card');
+	assert.ok(modulesSrc.includes('<article class="zora-set-card zora-mod-drawer-card" id="zora-ext-mod-set-card" hidden></article>'), '#zora-ext-mod-set-card must not carry bento-card');
 });
 
 // ============================================================================

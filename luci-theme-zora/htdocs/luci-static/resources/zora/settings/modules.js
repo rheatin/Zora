@@ -668,8 +668,8 @@ return baseclass.extend({
 					'<button type="button" class="btn-ghost is-sm" id="zora-mod-cfg-close" aria-label="' + esc(L('关闭', 'Close')) + '">' + esc(L('关闭', 'Close')) + '</button>' +
 				'</div>' +
 				'<div class="zora-mod-drawer-body">' +
-					'<article class="bento-card zora-set-card zora-mod-drawer-card" id="zora-ad-set-card" hidden></article>' +
-					'<article class="bento-card zora-set-card zora-mod-drawer-card" id="zora-ext-mod-set-card" hidden></article>' +
+					'<article class="zora-set-card zora-mod-drawer-card" id="zora-ad-set-card" hidden></article>' +
+					'<article class="zora-set-card zora-mod-drawer-card" id="zora-ext-mod-set-card" hidden></article>' +
 				'</div>' +
 			'</aside>';
 		var verModalHtml =
@@ -1207,6 +1207,15 @@ return baseclass.extend({
 		}
 	},
 
+	_syncModOverlayLock: function() {
+		if (typeof document === 'undefined' || !document || !document.body || !document.body.classList) return;
+		var drawerOpen = !!this._modDrawerOpen;
+		var modalOpen = !!this._modVerModalOpen;
+		document.body.classList.toggle('zora-mod-drawer-open', drawerOpen);
+		if (drawerOpen || modalOpen) document.body.classList.add('zora-overlay-lock');
+		else document.body.classList.remove('zora-overlay-lock');
+	},
+
 	_openConfigDrawer: function(modId, title, subtitle) {
 		var drawer = gEl('zora-mod-cfg-drawer');
 		var bd = gEl('zora-mod-cfg-backdrop');
@@ -1222,6 +1231,8 @@ return baseclass.extend({
 			drawer.classList.add('is-open');
 			drawer.setAttribute('aria-hidden', 'false');
 		}
+		this._modDrawerOpen = true;
+		this._syncModOverlayLock();
 		this._syncModOverlayKey();
 	},
 
@@ -1236,6 +1247,8 @@ return baseclass.extend({
 			bd.classList.remove('is-open');
 			bd.setAttribute('aria-hidden', 'true');
 		}
+		this._modDrawerOpen = false;
+		this._syncModOverlayLock();
 		this._syncModOverlayKey();
 	},
 
@@ -1257,6 +1270,8 @@ return baseclass.extend({
 			bd.classList.add('is-open');
 			bd.setAttribute('aria-hidden', 'false');
 		}
+		this._modVerModalOpen = true;
+		this._syncModOverlayLock();
 		this._syncModOverlayKey();
 	},
 
@@ -1280,6 +1295,8 @@ return baseclass.extend({
 			bd.classList.remove('is-open');
 			bd.setAttribute('aria-hidden', 'true');
 		}
+		this._modVerModalOpen = false;
+		this._syncModOverlayLock();
 		this._syncModOverlayKey();
 	},
 
