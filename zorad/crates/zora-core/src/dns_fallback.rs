@@ -338,14 +338,12 @@ pub fn spawn_af_packet_dns_fallback(
                 }
                 std::cmp::Ordering::Less => {
                     let err = std::io::Error::last_os_error();
-                    let retryable = matches!(
-                        err.raw_os_error(),
-                        Some(code)
-                            if code == libc::EAGAIN
-                                || code == libc::EWOULDBLOCK
-                                || code == libc::EINTR
-                    );
-                    if retryable {
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) {
                         continue;
                     }
                     debug!(error = %err, "AF_PACKET passive DNS recv error; stopping");
