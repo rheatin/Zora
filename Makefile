@@ -9,9 +9,9 @@ PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=rheatin
 
 LUCI_TITLE:=Zora Core router control, traffic & QoS daemon
-# Minimal runtime: luci-lua-runtime provides luci.sys and pulls lua, luci.jsonc, nixio, and ucode-mod-lua.
+# Pure-Rust v4 zorad runtime (no Lua dependency).
 # Optional plugins (sing-box, honk, openclash, qosmate, lucky, tcpdump, jq) degrade cleanly at runtime.
-LUCI_DEPENDS:=+luci-base +rpcd +nftables +firewall4 +luci-lua-runtime +lua +luci-lib-jsonc +luci-lib-nixio +curl
+LUCI_DEPENDS:=+luci-base +rpcd +nftables +firewall4 +curl
 LUCI_PKGARCH:=all
 
 define Package/zora-core/conffiles
@@ -19,24 +19,15 @@ define Package/zora-core/conffiles
 /etc/zora/autodirect-priority.txt
 endef
 
-# luci.mk copies root/ without preserving the execute bit, and rpcd refuses to
-# run a handler it cannot exec, so restore the modes after the generic install.
+# luci.mk copies root/ without preserving the execute bit, so restore modes explicitly.
 define Package/zora-core/install
 	$(call Package/luci/install/template,$(1),.)
-	$(INSTALL_DIR) $(1)/usr/libexec/rpcd $(1)/usr/libexec $(1)/usr/sbin $(1)/www/cgi-bin $(1)/etc/init.d
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/libexec/rpcd/zora.core $(1)/usr/libexec/rpcd/
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/libexec/zora-realip $(1)/usr/libexec/
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zora-watch $(1)/usr/sbin/
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zora-daemon $(1)/usr/sbin/
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zora-dnslearn $(1)/usr/sbin/
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/www/cgi-bin $(1)/etc/init.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zora-autodirect $(1)/usr/sbin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zora-update $(1)/usr/sbin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/www/cgi-bin/zora-upload $(1)/www/cgi-bin/
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/etc/init.d/zora-watch $(1)/etc/init.d/
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/etc/init.d/zora-daemon $(1)/etc/init.d/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/etc/init.d/zorad $(1)/etc/init.d/
-	$(INSTALL_DIR) $(1)/usr/lib/lua/zora $(1)/usr/share/rpcd/acl.d $(1)/etc/zora
-	$(INSTALL_DATA) $(PKG_BUILD_DIR)/root/usr/lib/lua/zora/*.lua $(1)/usr/lib/lua/zora/
+	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d $(1)/etc/zora
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/root/usr/share/rpcd/acl.d/zora-core.json $(1)/usr/share/rpcd/acl.d/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/root/etc/zora/autodirect.json $(1)/etc/zora/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/root/etc/zora/autodirect-priority.txt $(1)/etc/zora/
@@ -63,58 +54,15 @@ define Package/zora-core/postinst
 
 	# LuCI logs the socket peer as the client; with a trusted proxy in front
 	# that is the proxy. Teach its login log to use the forwarded address.
-	if lua /usr/libexec/zora-realip < /dev/null >/dev/null 2>&1; then
-		/etc/init.d/uhttpd restart >/dev/null 2>&1
+	if [ -x /usr/sbin/zorad ] && /usr/sbin/zorad realip-patch >/dev/null 2>&1; then
+		/etc/init.d/uhttpd restart >/dev/null 2>&1 || true
 	fi
 
 	# Never touch fw4 or dnsmasq here (zero LAN interruption).
-	_zorad_mode="primary"
-	if [ -r /etc/zora/zorad.conf ]; then
-		_zorad_mode=$$(sed -n "s/^[[:space:]]*ZORAD_MODE=[\"' ]*\([^\"' #]*\).*/\1/p" /etc/zora/zorad.conf | tail -n 1)
-		[ -n "$${_zorad_mode}" ] || _zorad_mode="primary"
-	fi
-	if [ -x /usr/sbin/zorad ] && [ -x /etc/init.d/zorad ] && [ "$${_zorad_mode}" = "primary" ] && /usr/sbin/zorad --version >/dev/null 2>&1; then
-		if [ -x /etc/init.d/zora-daemon ]; then
-			/etc/init.d/zora-daemon stop >/dev/null 2>&1 || true
-			/etc/init.d/zora-daemon disable >/dev/null 2>&1 || true
-		fi
-		if [ -x /etc/init.d/zora-watch ]; then
-			/etc/init.d/zora-watch stop >/dev/null 2>&1 || true
-			/etc/init.d/zora-watch disable >/dev/null 2>&1 || true
-		fi
-		chmod 644 /usr/libexec/rpcd/zora.core 2>/dev/null || true
-		/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+	/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+	if [ -x /usr/sbin/zorad ] && [ -x /etc/init.d/zorad ] && /usr/sbin/zorad --version >/dev/null 2>&1; then
 		/etc/init.d/zorad enable >/dev/null 2>&1 || true
 		/etc/init.d/zorad restart >/dev/null 2>&1 || true
-	else
-		if [ -x /usr/sbin/zorad ] && [ -x /etc/init.d/zorad ] && [ "$${_zorad_mode}" = "shadow" ] && /etc/init.d/zorad enabled >/dev/null 2>&1; then
-			/etc/init.d/zorad restart >/dev/null 2>&1 || true
-		fi
-		if [ -x /usr/bin/ucode ] && [ -f /usr/lib/ucode/lua.so ] && [ -f /usr/lib/ucode/ubus.so ] && [ -f /usr/lib/ucode/uloop.so ] && [ -f /usr/lib/ucode/fs.so ] && [ -x /etc/init.d/zora-daemon ] && /usr/bin/ucode -c /usr/sbin/zora-daemon >/dev/null 2>&1; then
-			chmod 644 /usr/libexec/rpcd/zora.core 2>/dev/null || true
-			/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-			/etc/init.d/zora-daemon enable >/dev/null 2>&1 || true
-			/etc/init.d/zora-daemon restart >/dev/null 2>&1 || true
-		else
-			_miss="missing ucode-mod-uloop"
-			if [ ! -x /usr/bin/ucode ]; then _miss="missing ucode"
-			elif [ ! -f /usr/lib/ucode/lua.so ]; then _miss="missing ucode-mod-lua"
-			elif [ ! -f /usr/lib/ucode/uloop.so ]; then _miss="missing ucode-mod-uloop"
-			elif [ ! -f /usr/lib/ucode/ubus.so ]; then _miss="missing ucode-mod-ubus"
-			elif [ ! -f /usr/lib/ucode/fs.so ]; then _miss="missing ucode-mod-fs"
-			else _miss="ucode syntax check failed"
-			fi
-			echo "zora-core: rpcd exec fallback ($${_miss})"
-			if [ -x /etc/init.d/zora-daemon ]; then
-				/etc/init.d/zora-daemon stop >/dev/null 2>&1 || true
-				/etc/init.d/zora-daemon disable >/dev/null 2>&1 || true
-			fi
-			chmod 755 /usr/libexec/rpcd/zora.core 2>/dev/null || true
-			/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-			ubus list zora.core >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-		fi
-		/etc/init.d/zora-watch enable >/dev/null 2>&1
-		/etc/init.d/zora-watch restart >/dev/null 2>&1
 	fi
 
 	echo "zora-core: installed"
@@ -129,11 +77,6 @@ define Package/zora-core/prerm
 		/etc/init.d/zorad stop      >/dev/null 2>&1 || true
 		/etc/init.d/zorad disable   >/dev/null 2>&1 || true
 	fi
-	/etc/init.d/zora-watch stop     >/dev/null 2>&1
-	/etc/init.d/zora-watch disable  >/dev/null 2>&1
-	/etc/init.d/zora-daemon stop    >/dev/null 2>&1 || true
-	/etc/init.d/zora-daemon disable >/dev/null 2>&1 || true
-	pkill -f '/usr/sbin/zora-dnslearn' >/dev/null 2>&1 || true
 	if [ -f /usr/share/ucode/luci/dispatcher.uc.zora-orig ]; then
 		mv /usr/share/ucode/luci/dispatcher.uc.zora-orig /usr/share/ucode/luci/dispatcher.uc
 		/etc/init.d/uhttpd restart >/dev/null 2>&1 || true

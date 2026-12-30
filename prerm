@@ -1,11 +1,9 @@
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] || {
-	/etc/init.d/zora-watch stop    >/dev/null 2>&1
-	/etc/init.d/zora-watch disable >/dev/null 2>&1
-	/etc/init.d/zora-daemon stop    >/dev/null 2>&1
-	/etc/init.d/zora-daemon disable >/dev/null 2>&1
-	rm -f /var/run/zora-daemon.timers
-	pkill -f '/usr/sbin/zora-dnslearn' >/dev/null 2>&1 || true
+	if [ -x /etc/init.d/zorad ]; then
+		/etc/init.d/zorad stop    >/dev/null 2>&1 || true
+		/etc/init.d/zorad disable >/dev/null 2>&1 || true
+	fi
 	if [ -f /usr/share/ucode/luci/dispatcher.uc.zora-orig ]; then
 		mv /usr/share/ucode/luci/dispatcher.uc.zora-orig /usr/share/ucode/luci/dispatcher.uc
 		/etc/init.d/uhttpd restart >/dev/null 2>&1 || true
