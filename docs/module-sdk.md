@@ -1,0 +1,191 @@
+# Zora Module SDK（模块开发指南）
+
+本指南面向 Zora v4.4+ 的 **L1 / L2 模块作者**，说明独立 crate `zora-module` 的契约、安全模型、固定 broker 接口、安装/回滚、CSP UI 桥（`ZoraModuleUI`）与参考实现 `zora-module-example`。
+
+> Scope 原则：**配置与规则继续是 JSON**；模块 SDK 只定义低权限扩展契约。宿主永远不向模块暴露代理密钥、WireGuard 私钥、root 凭据或任意 host RPC。
+
+---
+
+## 1. L1 vs L2 模块
+
+| 类型 | 运行位置 | 适用场景 | 生命周期 |
+|---|---|---|---|
+| **L1** | 与 `zorad` 同进程（Rust `ZoraModule` trait） | 轻量计算、只读聚合、无隔离需求的可信内置扩展 | `start` → `tick` → `read` / `write` → `stop` |
+| **L2** | 独立低权限进程，通过 Unix Domain Socket（UDS）通信 | 第三方模块、需要崩溃隔离/重启退避的扩展 | `hello` → `status` / `read` / `write` → `stop`；宿主 supervisor 管理重启 |
+
+L1 实现 `zora_module::ZoraModule` trait（`id`、`manifest`、`start`、`tick`、`read`、`write`、`stop`），通过 `ModuleContext { data_dir, module_id }` 获取受限数据根目录。L2 使用相同的逻辑动作集合，但通过第 4 节的 UDS 协议传输。
+
+---
+
+## 2. 固定 Broker 契约（Fixed Broker）
+
+模块作者**不能注册新的宿主 RPC**。宿主只提供以下固定入口：
+
+> **状态说明（planned / not yet wired）**：以下 ubus 与 HTTP 固定 broker 端点是规划中的宿主契约（planned host integration）；当前 `zora-module` crate 只提供常量、ACL 授权与路径构造 helper，尚未接入 `zorad`/`zora-api` 的实际路由。宿主接入时必须保持本节的固定 entrypoint 语义。
+
+### ubus（`zora.v4` / `zora.core`，planned）
+
+- `module_list` — 列出已安装模块与 manifest 摘要
+- `module_status` — 查询模块状态、supervisor/breaker 状态
+- `module_read` — **只读**动作代理，ACL 强制只允许 `read_actions`
+- `module_write` — 管理员写动作代理，允许声明的 `read_actions` / `write_actions`（`BrokerAccess::ModuleWrite`）
+- `module_manage` — 安装、卸载、启用/禁用、签名策略、回滚（管理员）
+
+### HTTP Bridge（`zora-api` `:9530`，planned）
+
+统一使用固定路径模板 `http_module_action_path(id, action)` 生成的 **`/api/v1/modules/{id}/{action}`**（不再有 `/read/{action}` 等别名）：
+
+- `GET /api/v1/modules` — 对应 `module_list`
+- `GET /api/v1/modules/{id}/status` — 对应 `module_status`
+- `POST /api/v1/modules/{id}/{action}` — 由固定 broker 按 scope 路由（只读 scope 仅 `module_read`；管理 scope 走 `module_write` admin ACL）
+
+授权契约区分：
+
+- `authorize_read(manifest, action)` / `authorize(..., BrokerAccess::ModuleRead, action)`：仅 `read_actions`；对 `write_actions` 或未声明动作返回 **typed `EACCES`**。
+- `authorize_write(manifest, action)`：严格写通道（L2 `WireRequest::Write`），**仅允许 `write_actions`**；把 declared read action 发到写通道同样返回 `EACCES`。
+- `authorize_admin(manifest, action)` / `authorize(..., BrokerAccess::ModuleWrite, action)`：管理员 broker，允许声明的 `read_actions` 或 `write_actions`。
+- 所有 authorize 入口先校验 `is_safe_action(action)`（非法 token 返回 `EINVAL`），再判定 ACL。
+
+`zora_module::broker::BROKER_UBUS_METHODS` 与 `http_module_action_path(id, action)` 暴露固定常量与路径校验。
+
+---
+
+## 3. Manifest 与严格校验
+
+`ModuleManifest`（`manifest.json`）：
+
+```json
+{
+  "id": "zora.example.probe",
+  "version": "0.1.0",
+  "kind": "l2",
+  "read_actions": ["status", "probe"],
+  "write_actions": ["ping", "echo"],
+  "allowed_paths": ["data"],
+  "ui_entry": "ui/index.html",
+  "sha256": "64-lowercase-hex-package-digest",
+  "signature": "optional-hex-ed25519-signature",
+  "limits": {
+    "mem_mb": 16,
+    "rpc_timeout_ms": 2000,
+    "job_timeout_ms": 5000
+  }
+}
+```
+
+`validate_manifest` 严格拒绝：
+
+- **ID**：仅允许 `[a-z0-9][a-z0-9._-]{0,63}`，禁止大写、空白、`/`、`..`、尾部 `. - _`；用于路径/URL 前再次校验。
+- **版本**：非空 `[A-Za-z0-9._+-]`，禁止 `..`/空白/路径字符。
+- **动作**：`read_actions` 与 `write_actions` 各自唯一、合法 token，且两个集合**互不相交**（overlap 即 `EINVAL`）。
+- **路径**：`allowed_paths`、`ui_entry` 必须是安全相对路径；拒绝绝对路径、`..`、`.` 段、空段、反斜杠、引号/控制字符。`ui_entry` 仅允许静态 UI 扩展名（`.html/.htm/.js/.mjs/.css/.png/.jpg/.jpeg/.webp`，**明确禁止 `.svg`**）。
+- **严格字段**：`ModuleManifest` / `ModuleLimits` 使用 `#[serde(deny_unknown_fields)]`，未知字段直接拒绝。
+- **摘要/签名**：`sha256` 必须 64 位**小写**十六进制；签名可选但必须是可验证格式，生产环境配置 `Verifier` 后才接受签名包。
+- **规范签名载荷**：`ModuleManifest::signing_bytes()` 对所有字段和列表元素做 `u64` 大端长度前缀（不仅 `.join(",")`），因此 `["a,b"]` 与 `["a","b"]` 不会产生 canonical collision。
+- **限额**：`limits.mem_mb` `1..=1024`，`rpc_timeout_ms` `10..=60000`，`job_timeout_ms` `10..=600000`。
+
+`allowed_paths` 只是声明；运行时所有文件访问还必须走 `ConfinedDir`。
+
+---
+
+## 4. L2 UDS 线协议与 Peer 凭据
+
+帧格式：**4 字节大端长度 + UTF-8 JSON**，最大帧 `1 MiB`（`MAX_FRAME_BYTES`），超限直接拒绝。
+
+- 请求 (`WireRequest`)：`hello`（**必须显式带 `protocol` 字段**，无默认值）、`status`、`read { action, params }`、`write { action, params }`、`stop`；`len == 0` 帧直接拒绝，干净 EOF 由 `read_frame_opt`/`serve_connection` 正常处理。
+- 响应 (`WireResponse`)：`hello`、`status`、`read { data }`、`write { data }`、`stop { ok }`、`error { code, message }`
+- 协议版本：`L2_PROTOCOL_VERSION = 1`
+- 同步 SDK 辅助：`write_frame` / `read_frame` / `read_frame_opt` / `exchange`（`std::os::unix::net::UnixStream`）；`set_socket_timeouts`、`configure_stream_timeouts`、`exchange_with_timeout`、`exchange_with_manifest_timeout` 强制 `limits.rpc_timeout_ms` 的读写超时。
+- `path_confinement` 的 `open_read` 使用 `O_NONBLOCK` 并在 `fstat` 后拒绝目录；`validate_relative` 与 `manifest::is_safe_relative_path` 对齐；Linux `openat2` 使用 `libc::SYS_openat2` 并对 `EAGAIN` 重试。
+- **SO_PEERCRED**：Linux 上 `peer_credentials` 通过 `getsockopt(SOL_SOCKET, SO_PEERCRED)` 读取真实 `uid/gid/pid`，`verify_peer_credentials` 可限制 `uid/gid`；macOS 等非 Linux 平台返回明确的 `ENOSYS` 占位错误（**绝不伪造凭据**）。
+
+参考实现 `zora-module-example` 监听 `--socket <path>`，实现 `hello/status/read(probe,status)/write(ping,echo)`，只返回合成探针信息（`secrets_exposed: false`、`privileged: false`），不读取任何宿主密钥；`--manifest` 可打印 manifest。
+
+---
+
+## 5. 安全模型（Security Model）
+
+1. **最小权限**：L2 以低权限用户运行；manifest + broker ACL 是唯一授权来源。`module_read` 永远不能调用 `write_action`（`EACCES`）。
+2. **路径限制**：所有相对路径通过 `ConfinedDir`：
+   - 根目录 `open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`；
+   - Linux 5.6+ 使用 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`；
+   - Linux 旧内核 / macOS 使用逐段 `openat` + `O_NOFOLLOW`/`O_DIRECTORY` 的 fd walk（等价 realpath + fd ancestor symlink 检查），任何 symlink 或 `..`/绝对路径都被拒绝为 `PermissionDenied`。
+3. **摘要与签名（fail-closed）**：包摘要 `package_sha256` 对除根 `manifest.json` 外的 payload 按相对路径排序后计算 `len(path)||path||exec_bit||len(bytes)||bytes` 的 SHA-256（`exec_bit` 绑定 `0o111`，重复路径返回 `EINVAL`）；必须与 `manifest.sha256` 一致。`Ed25519Verifier` 使用 `ed25519-dalek` 对 `manifest.signing_bytes()` 做真实 `verify_strict`，不提供“假通过”验证器。`PackageInstaller::new()` **默认要求签名**；未配置 `Verifier` 时签名包失败（`ESIGNATURE`），未签名包在委托 verifier 前即被拒绝；仅开发/测试可显式 `.allow_unsigned(true)`。
+4. **无宿主秘密**：模块只看到 `ModuleContext.data_dir` 与公开动作参数；host proxy secrets / WG keys / root-only paths 不下发。
+5. **资源上限**：manifest `limits` 约束内存/RPC/job 超时；UI 只通过固定 CSP bridge 访问，不直接持有 token。
+
+---
+
+## 6. 原子安装与回滚
+
+`PackageInstaller` 目录布局：
+
+```
+<root>/.staging/<id>   # 暂存目录（校验 manifest / 摘要 / 可选签名）
+<root>/<id>            # 当前激活包
+<root>/.prev/<id>      # 上一版本备份（用于自动回滚/手动 rollback）
+```
+
+流程：
+
+1. 通过 `openat(O_RDONLY\|O_NOFOLLOW\|O_NONBLOCK\|O_CLOEXEC)` / `O_DIRECTORY` + `fstatat`/`fstat` 遍历源目录，拒绝符号链接、FIFO/设备等特殊文件、非 UTF-8 名称、原始名称含 `/` 或 `\`、重复路径；限制最大深度 `16`、文件数 `256`、单文件 `2 MiB`、总字节 `8 MiB`（有界 `.take(cap+1)` 读取，无 TOCTOU/无 RAM 无界）。
+2. 读取并 `validate_manifest`；计算 `package_sha256`（含 exec bit）比对；`PackageInstaller::new()` fail-closed 默认要求签名——无签名在委托 verifier 前直接拒绝，有签名必须配置 `Verifier` 并通过验证；仅显式 `.allow_unsigned(true)` 允许开发期未签名包。
+3. 用 `symlink_metadata` 检查并创建真实目录（显式 `0755`，拒绝 symlink/非目录）；写入 `.staging/<id>` 与规范化 `manifest.json`（文件 `0644`，可执行 `0755`），每个文件 `sync_all()`，并 fsync staging 与父目录。
+4. 将现有 `<root>/<id>` 备份到 `.prev/<id>`，fsync 目录后原子 `rename(.staging/<id> -> <id>)`，再次 fsync 父目录；任何错误都清理 `.staging/<id>` 并传播 rollback/chmod/fsync 错误。
+5. 对新激活目录执行 `hello_check`；失败时自动把 `.prev/<id>` 恢复回 `<id>`（首次安装失败则移除新目录），任何清理/回滚/fsync 错误都不会被吞掉。
+6. 成功保留 `.prev/<id>`；`rollback(id)` 把当前包移入 `.staging/<id>.failed` 并恢复 `.prev/<id>`。
+
+---
+
+## 7. Supervisor 重启退避与熔断
+
+`Supervisor` 是确定性状态机，宿主调度器直接驱动：
+
+- `SupervisorPolicy` 默认：`initial_backoff_secs=1`、`max_backoff_secs=60`、`circuit_breaker_crashes=5`、`circuit_breaker_window_secs=120`。
+- 时间参数 `now_secs` 必须来自**单调时钟**（使用 `zora_module::MonotonicClock::now_secs()` 或 `Instant` 派生值，禁止 wall clock/`SystemTime`）。
+- 熔断一旦触发即为 sticky：`record_crash()` 顶部检查 `self.tripped` 并持续返回 `CircuitOpen`，直到管理员 `reset()`。
+- `record_crash(now)` 返回：
+  - `SupervisorDecision::RestartAfter { delay_secs, crashes_in_window }`，退避序列 `1s -> 2s -> 4s -> 8s -> 16s -> 32s -> 60s`（封顶 60s）；
+  - 当 120 秒滑动窗口内崩溃达到 5 次：`SupervisorDecision::CircuitOpen { crashes_in_window, window_secs }` 并 `is_tripped() == true`，停止自动拉起。
+- `record_healthy()` 把指数退避恢复为初始值（保留窗口内崩溃历史）；`reset()` 供管理员手动清零熔断状态。
+- 窗口判定使用闭区间 `now - ts <= window_secs`，窗口外旧崩溃自动淘汰。
+
+---
+
+## 8. CSP UI Bridge — `ZoraModuleUI`（postMessage，planned host bridge）
+
+模块 UI 由宿主在隔离的 CSP iframe/sandbox 中托管（`manifest.ui_entry` 只能是包内安全相对路径，禁止 `.svg`）。页面**不得**直接 `fetch` 宿主内部接口或读取 token；宿主侧的 `ZoraModuleUI` 是**计划中的固定桥接层**（尚未接入 `zorad`/`zora-api`），通过 `postMessage` 与 sandbox iframe 通信：
+
+```js
+// 模块 iframe（ui/index.js，外部同源脚本；无 inline script）
+window.parent.postMessage({
+  type: 'zora-module-request',
+  requestId: 1,
+  moduleId: 'zora.example.probe',
+  action: 'probe',
+  params: {}
+}, '*');
+
+// 宿主页 ZoraModuleUI 校验 action 并转发固定 broker 后回送：
+// { type: 'zora-module-response', requestId: 1, ok: true, data: {...} }
+// 或 { type: 'zora-module-response', requestId: 1, ok: false, error: '...' }
+```
+
+- 桥接层强制将 `action` 路由到固定 `module_read` / `module_write`（UI 默认只映射只读动作；写操作需管理员授权且由宿主确认），并校验 `moduleId` 与 `action`；宿主页必须在 `message` 监听器中验证 `ev.source === iframe.contentWindow`（模块 iframe 侧也校验 `ev.source === window.parent`）后才处理响应。
+- 宿主 CSP 禁止内联脚本与任意网络域；参考实现 `ui/index.html` 仅加载外部 `ui/index.js`（不包含 `<script>` 内联代码），通过 `postMessage` 协议请求 `zora.example.probe` 的 `probe` 动作。
+- 模块 UI 永不接收 `host proxy secrets`、WireGuard 私钥或无限制的 `module_manage` 能力。
+
+---
+
+## 9. 构建与测试
+
+```sh
+# SDK 单元/集成测试（真实 tempdir Unix socket、真实 Ed25519、真实文件系统限制）
+cargo test --manifest-path zorad/crates/zora-module/Cargo.toml
+cargo clippy --manifest-path zorad/crates/zora-module/Cargo.toml --all-targets -- -D warnings
+
+# 参考 L2 模块（含端到端 UDS hello/status/read/write 测试）
+cargo test --manifest-path zorad/crates/zora-module-example/Cargo.toml
+```
+
+两个新 crate 均带独立 `[workspace]`，不修改 `zorad/Cargo.toml`，可与其它 v4 开发分支并行开发而不产生冲突。
