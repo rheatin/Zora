@@ -289,6 +289,15 @@ var viewSpec = {
 		var snapIdx = pushJob(snapWants.length > 0 ? zrpc.callModulesSnapshot(snapWants.join(',')) : zrpc.callCapabilities());
 		if (this.isWidgetVisible('apps')) { appsIdx = pushJob(this.appsRange === 'custom' && this.appsCustomStart && this.appsCustomEnd ? zrpc.callAppStats('custom', this.appsCustomStart, this.appsCustomEnd) : zrpc.callAppStats(this.appsRange)); qosListIdx = pushJob(zrpc.callQosList()); }
 		if (this.isWidgetVisible('qos')) tagIdx = pushJob(zrpc.callTagView());
+		var apsIdx = -1;
+		if (this.isWidgetVisible('aps') && typeof zrpc.callModuleRead === 'function') {
+			apsIdx = pushJob(Promise.all([
+				safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_list', '{}')),
+				safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_health', '{}')),
+				safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_radios', '{}')),
+				safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_stations', '{}'))
+			]));
+		}
 
 		this._slowPromise = Promise.all(jobs).then(function(res) {
 			self._slowInFlight = false; self._slowPromise = null;
@@ -324,6 +333,7 @@ var viewSpec = {
 				if (qosListIdx >= 0) self.qosRules = (res[qosListIdx] && res[qosListIdx].rules) || [];
 				if (logsIdx >= 0) self.logEntries = (res[logsIdx] && res[logsIdx].entries) || [];
 				if (tagIdx >= 0) self.tagData = res[tagIdx] || {};
+				if (apsIdx >= 0 && self.zwidgets && typeof self.zwidgets.ingestAps === 'function') self.zwidgets.ingestAps(res[apsIdx]);
 			}
 			return true;
 		}, function(err) { self._slowInFlight = false; self._slowPromise = null; throw err; });

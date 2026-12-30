@@ -1474,16 +1474,27 @@ return baseclass.extend({
 			addBtn.innerHTML = SVG_PLUS; addBtn._gcLang = zi18n.getLang();
 			return shell(meta.title || zi18n.t('card.groups_curfew.title'), [], [addBtn], 'zora-gc-body');
 		}
+		if (id === 'aps') {
+			var apsRefLbl = en ? 'Refresh APs' : '刷新 AP';
+			var apsRefBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-aps-refresh', title: apsRefLbl, 'aria-label': apsRefLbl, click: function(ev) { self.refreshAps(ev.currentTarget); } });
+			apsRefBtn.innerHTML = SVG_REFRESH;
+			var apsSetLbl = en ? 'Module Settings' : '模块设置';
+			var apsSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-aps-settings', title: apsSetLbl, 'aria-label': apsSetLbl, click: function() { self.ov.switchSurface('settings', false, 'modules'); } });
+			apsSetBtn.innerHTML = SVG_GEAR;
+			return shell(meta.title || zi18n.t('card.aps.title'), [
+				E('span', { 'class': 'badge-pill mono', id: 'zora-aps-pill' }, en ? 'L2' : 'L2')
+			], [apsRefBtn, apsSetBtn], 'zora-aps-body');
+		}
 		return null;
 	},
 
 	updateAll: function() {
 		var ov = this.ov;
-		['wan_pulse', 'autodirect', 'live_flows', 'dns_radar', 'groups_curfew'].forEach(function(id) { if (ov.isWidgetVisible(id)) this.updateWidget(id); }, this);
+		['wan_pulse', 'autodirect', 'live_flows', 'dns_radar', 'groups_curfew', 'aps'].forEach(function(id) { if (ov.isWidgetVisible(id)) this.updateWidget(id); }, this);
 	},
 
 	updateWidget: function(id) {
-		var map = { wan_pulse: 'updateWanPulse', autodirect: 'updateAutoDirect', live_flows: 'updateLiveFlows', dns_radar: 'updateDnsRadar', groups_curfew: 'updateGroupsCurfew' };
+		var map = { wan_pulse: 'updateWanPulse', autodirect: 'updateAutoDirect', live_flows: 'updateLiveFlows', dns_radar: 'updateDnsRadar', groups_curfew: 'updateGroupsCurfew', aps: 'updateAps' };
 		if (map[id]) this[map[id]]();
 	},
 
@@ -4809,5 +4820,123 @@ return baseclass.extend({
 			routerCard +
 			'<div class="zora-sp-grid">' + items.map(cardHtml).join('') + '</div>' +
 			sitesSection;
+	},
+
+	/* ======================================================================
+	   6. ACCESS POINTS (zora.ap.ssh L2 Module Bento Card)
+	   ====================================================================== */
+	ingestAps: function(arr) {
+		var unwrap = function(r) {
+			return (r && typeof r === 'object' && r.success !== false && r.data && typeof r.data === 'object') ? r.data : null;
+		};
+		var list = Array.isArray(arr) ? unwrap(arr[0]) : null;
+		var health = Array.isArray(arr) ? unwrap(arr[1]) : null;
+		var radios = Array.isArray(arr) ? unwrap(arr[2]) : null;
+		var stations = Array.isArray(arr) ? unwrap(arr[3]) : null;
+		if (!list && !health && !radios && !stations) {
+			this.data.aps = { available: false };
+			return;
+		}
+		this.data.aps = {
+			available: true,
+			fixtureMode: !!(list && list.fixture_mode),
+			aps: (list && Array.isArray(list.aps)) ? list.aps : [],
+			health: (health && Array.isArray(health.aps)) ? health.aps : [],
+			radios: (radios && Array.isArray(radios.radios)) ? radios.radios : [],
+			stations: (stations && Array.isArray(stations.stations)) ? stations.stations : []
+		};
+	},
+
+	refreshAps: function(btn) {
+		var self = this, startTs = Date.now();
+		if (typeof zrpc.callModuleRead !== 'function') return Promise.resolve();
+		if (btn) { btn.disabled = true; btn.classList.add('is-spinning'); }
+		return Promise.all([
+			safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_list', '{}')),
+			safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_health', '{}')),
+			safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_radios', '{}')),
+			safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_stations', '{}'))
+		]).then(function(arr) {
+			self.ingestAps(arr);
+			self.updateAps();
+		}).finally(function() { finishSpin(btn, startTs); });
+	},
+
+	updateAps: function() {
+		var ov = this.ov, box = ov.byId('zora-aps-body'), pill = ov.byId('zora-aps-pill');
+		if (!box) return;
+		var en = zi18n.isEn(), d = this.data.aps;
+		if (!d) {
+			box.innerHTML = emptyBox(esc(zi18n.t('common.loading')));
+			this.refreshAps();
+			return;
+		}
+		if (!d.available) {
+			if (pill) { pill.className = 'badge-pill'; pill.textContent = en ? 'Offline' : '未启用'; }
+			box.innerHTML = this.renderInactiveCard('aps', en ? 'AP SSH Module Inactive' : 'AP 模块未运行', en ? 'Enable zora.ap.ssh in Settings → Modules' : '请在「设置 → 模块」中启用 zora.ap.ssh');
+			this.bindHideButtons(box);
+			return;
+		}
+		var aps = Array.isArray(d.aps) ? d.aps : [], health = Array.isArray(d.health) ? d.health : [];
+		var radios = Array.isArray(d.radios) ? d.radios : [], stations = Array.isArray(d.stations) ? d.stations : [];
+		var maxTemp = 0;
+		health.forEach(function(h) { var t = Number(h && h.max_temp_c); if (isFinite(t) && t > maxTemp) maxTemp = t; });
+		if (pill) {
+			pill.className = 'badge-pill is-ok mono tabular';
+			pill.textContent = aps.length + ' AP' + (aps.length === 1 ? '' : 's') + (maxTemp > 0 ? (' · ' + Math.round(maxTemp) + '°C') : '') + (d.fixtureMode ? ' · Demo' : '');
+		}
+		if (!aps.length) {
+			box.innerHTML = emptyBox(en ? 'No AP configured yet. Add one in Settings → Modules.' : '暂未配置 AP，请在「设置 → 模块」中添加。');
+			return;
+		}
+		var fmtUp = function(sec) {
+			var n = Number(sec); if (!isFinite(n) || n <= 0) return '—';
+			var days = Math.floor(n / 86400), hrs = Math.floor((n % 86400) / 3600), mins = Math.floor((n % 3600) / 60);
+			return days > 0 ? (days + 'd ' + hrs + 'h') : (hrs > 0 ? (hrs + 'h ' + mins + 'm') : (mins + 'm'));
+		};
+		var hById = {}; health.forEach(function(h) { if (h && h.ap_id) hById[h.ap_id] = h; });
+		var apHtml = aps.map(function(ap) {
+			var h = hById[ap.id] || {};
+			var online = String(h.status || '').toLowerCase() === 'online';
+			var apRadios = radios.filter(function(r) { return r.ap_id === ap.id; });
+			var apStas = stations.filter(function(s) { return s.ap_id === ap.id; });
+			var memTxt = (h.memory_used_mb != null && h.memory_total_mb) ? (Math.round(h.memory_used_mb) + '/' + Math.round(h.memory_total_mb) + 'M') : '—';
+			var tempTxt = (h.max_temp_c != null && isFinite(Number(h.max_temp_c))) ? (Number(h.max_temp_c).toFixed(1) + '°C') : '—';
+			var radioChips = apRadios.map(function(r) {
+				var label = [r.band || r.iface, r.channel != null ? ('CH' + r.channel) : '', r.width_mhz ? (r.width_mhz + 'M') : '', r.txpower_dbm != null ? (r.txpower_dbm + 'dBm') : ''].filter(Boolean).join(' · ');
+				return '<span class="badge-pill mono tabular">' + esc(label) + '</span>';
+			}).join('');
+			var staRows = apStas.slice(0, 6).map(function(s) {
+				var rssi = (s.rssi != null && isFinite(Number(s.rssi))) ? (Math.round(Number(s.rssi)) + 'dBm') : '—';
+				var rate = s.txrate || (s.txrate_mbps ? (s.txrate_mbps + 'M') : '—');
+				return '<div class="zora-compact-row" style="padding:5px 0;">' +
+					'<div class="zora-compact-main" style="gap:6px;flex-wrap:wrap;">' +
+						'<span class="mono" style="font-size:12px;">' + esc(s.mac || '—') + '</span>' +
+						(s.band ? '<span class="badge-pill is-xs mono">' + esc(s.band) + '</span>' : '') +
+						(s.mlo ? '<span class="badge-pill is-xs is-accent mono">MLO</span>' : '') +
+					'</div>' +
+					'<span class="mono tabular zora-muted-note" style="font-size:11.5px;">' + esc(rssi + ' · ' + rate) + '</span>' +
+				'</div>';
+			}).join('');
+			return '<div class="zora-drawer-card" style="padding:10px 12px;display:flex;flex-direction:column;gap:8px;">' +
+				'<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+					'<div style="display:flex;align-items:center;gap:6px;min-width:0;">' +
+						'<span class="zora-status-dot" style="background:' + (online ? 'var(--ok)' : 'var(--ink-muted)') + ';"></span>' +
+						'<strong style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(ap.name || ap.id) + '</strong>' +
+						(h.driver ? '<span class="badge-pill is-xs mono">' + esc(h.driver) + '</span>' : '') +
+					'</div>' +
+					'<span class="badge-pill is-xs ' + (online ? 'is-ok' : '') + '">' + esc(online ? (en ? 'Online' : '在线') : (h.status || '—')) + '</span>' +
+				'</div>' +
+				'<div class="mono tabular zora-muted-note" style="font-size:11.5px;display:flex;gap:10px;flex-wrap:wrap;">' +
+					'<span>' + esc(en ? 'Up ' : '运行 ') + esc(fmtUp(h.uptime_sec)) + '</span>' +
+					'<span>RAM ' + esc(memTxt) + '</span>' +
+					'<span>' + esc(en ? 'Temp ' : '温度 ') + esc(tempTxt) + '</span>' +
+					'<span>' + esc(apStas.length + (en ? ' clients' : ' 终端')) + '</span>' +
+				'</div>' +
+				(radioChips ? '<div style="display:flex;gap:5px;flex-wrap:wrap;">' + radioChips + '</div>' : '') +
+				(staRows ? '<div style="border-top:1px solid var(--hairline);padding-top:4px;">' + staRows + '</div>' : '') +
+			'</div>';
+		}).join('');
+		box.innerHTML = '<div style="display:flex;flex-direction:column;gap:8px;">' + apHtml + '</div>';
 	}
 });
