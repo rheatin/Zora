@@ -194,6 +194,19 @@ function check(name, fn) {
 	}
 }
 
+async function checkAsync(name, fn) {
+	try {
+		await fn();
+		totalPass++;
+		console.log(`PASS ${name}`);
+	} catch (err) {
+		totalFail++;
+		const msg = err && err.message ? err.message : String(err);
+		failures.push({ name, msg });
+		console.log(`FAIL ${name}: ${msg}`);
+	}
+}
+
 function forall(name, gen, prop, opts = {}) {
 	const runs = opts.runs || PBT_RUNS;
 	const edgeCases = Array.isArray(opts.edgeCases) ? opts.edgeCases : [];
@@ -283,6 +296,36 @@ function makeFakeElement(tag = 'div') {
 	};
 }
 
+function createFakeTimers() {
+	let now = 0;
+	let seq = 0;
+	const tasks = new Map();
+	function setTimeoutFn(fn, ms) {
+		const id = ++seq;
+		tasks.set(id, { fn, due: now + Math.max(0, Number(ms) || 0) });
+		return id;
+	}
+	function clearTimeoutFn(id) {
+		tasks.delete(id);
+	}
+	function advance(ms) {
+		now += Math.max(0, Number(ms) || 0);
+		while (true) {
+			const due = [...tasks.entries()].filter(([, t]) => t.due <= now).sort((a, b) => a[1].due - b[1].due);
+			if (!due.length) break;
+			const [id, task] = due[0];
+			tasks.delete(id);
+			task.fn();
+		}
+	}
+	return {
+		setTimeout: setTimeoutFn,
+		clearTimeout: clearTimeoutFn,
+		advance,
+		pendingCount: () => tasks.size
+	};
+}
+
 function createLuciSandbox(opts = {}) {
 	const storageMap = new Map();
 	const docEl = makeFakeElement('html');
@@ -309,6 +352,7 @@ function createLuciSandbox(opts = {}) {
 		removeEventListener() {}
 	};
 
+	const lazyRequires = [];
 	const ctxObj = {
 		console,
 		document,
@@ -334,7 +378,14 @@ function createLuciSandbox(opts = {}) {
 		L: {
 			env: { lang: 'zh_cn' },
 			resource(p) { return '/luci-static/resources/' + p; },
-			url(p) { return '/cgi-bin/luci/' + p; }
+			url(p) { return '/cgi-bin/luci/' + p; },
+			require(modName) {
+				lazyRequires.push(modName);
+				if (typeof opts.requireHandler === 'function') {
+					return Promise.resolve().then(() => opts.requireHandler(modName));
+				}
+				return Promise.resolve().then(() => load(modName));
+			}
 		},
 		matchMedia() { return { matches: false, addEventListener() {}, removeEventListener() {} }; },
 		addEventListener() {},
@@ -490,7 +541,7 @@ function createLuciSandbox(opts = {}) {
 		return result;
 	}
 
-	return { load, ctx: ctxObj, storageMap };
+	return { load, ctx: ctxObj, storageMap, lazyRequires };
 }
 
 // ============================================================================
@@ -3778,6 +3829,206 @@ check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-cha
 			assert.equal(Object.prototype.hasOwnProperty.call(viewSpec, k), false, `[${mode}] viewSpec must not copy LuCI internal key ${k}`);
 		}
 	}
+});
+
+
+// ============================================================================
+// Suite 6.36: Opportunistic WS transport & lazy settings tabs
+// ============================================================================
+
+check('P6.36e system getBudgetCaps derives isTiny from storage_tier and gates has1s', () => {
+	const systemSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/system.js'), 'utf8');
+	assert.ok(
+		systemSrc.includes("var isTiny = !!((caps && caps.storage_tier === 'tiny') || (st && st.storage_tier === 'tiny'));"),
+		'getBudgetCaps must derive isTiny from storage_tier === tiny on caps/storage status'
+	);
+	assert.ok(
+		systemSrc.includes('var has1s = !isTiny && (supports1s || (!capsLoaded && hasSqlite && !sqliteOnly));'),
+		'getBudgetCaps must gate has1s on !isTiny'
+	);
+	assert.ok(
+		systemSrc.includes('return { hasSqlite: hasSqlite, has1s: has1s, sqliteOnly: sqliteOnly, isTiny: isTiny };'),
+		'getBudgetCaps must return isTiny'
+	);
+});
+
+function makeWsSandbox(locationPatch, opts = {}) {
+	const sb = createLuciSandbox(opts);
+	const timers = createFakeTimers();
+	sb.ctx.setTimeout = timers.setTimeout;
+	sb.ctx.clearTimeout = timers.clearTimeout;
+	sb.ctx.location = Object.assign({
+		protocol: 'http:',
+		host: 'router.lan',
+		hostname: 'router.lan',
+		port: '',
+		pathname: '/cgi-bin/luci/admin/zora',
+		search: '',
+		hash: ''
+	}, locationPatch || {});
+	return { sb, timers };
+}
+
+function makeRecordingWebSocket() {
+	const instances = [];
+	class RecordingWebSocket {
+		constructor(url) {
+			this.url = url;
+			this.readyState = 0;
+			this.closed = false;
+			this.sent = [];
+			instances.push(this);
+		}
+		close() {
+			this.closed = true;
+			this.readyState = 3;
+		}
+		send(data) {
+			this.sent.push(data);
+		}
+	}
+	return { instances, WebSocketImpl: RecordingWebSocket };
+}
+
+await checkAsync('P6.36a WS probe is skipped for HTTPS mixed-content ws:// and uses wss:// otherwise', async () => {
+	// Explicit mixed-content ws:// override on an HTTPS page must never construct a socket.
+	const a = makeWsSandbox({ protocol: 'https:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsA = makeRecordingWebSocket();
+	a.sb.ctx.WebSocket = wsA.WebSocketImpl;
+	a.sb.ctx.__ZORA_WS_URL = 'ws://router.lan/zora-ws';
+	const zrpcA = a.sb.load('zora.rpc');
+	assert.equal(wsA.instances.length, 0, 'HTTPS page must never attempt mixed-content ws://');
+	assert.equal(zrpcA.getTransportStatus(), 'ubus');
+	assert.equal(zrpcA.transportStatus, 'ubus');
+
+	// Without an override, HTTPS derives same-origin wss:// (never ws://).
+	const b = makeWsSandbox({ protocol: 'https:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsB = makeRecordingWebSocket();
+	b.sb.ctx.WebSocket = wsB.WebSocketImpl;
+	const zrpcB = b.sb.load('zora.rpc');
+	assert.equal(wsB.instances.length, 1, 'HTTPS probe must use wss:// once');
+	assert.equal(wsB.instances[0].url, 'wss://router.lan/zora-ws');
+	assert.equal(zrpcB.getTransportStatus(), 'ubus', 'status must not fake ws before open');
+});
+
+await checkAsync('P6.36b WS probe 1.5s timeout silently falls back to permanent /ubus with zero unhandled rejections', async () => {
+	const unhandled = [];
+	const onUnhandled = (err) => unhandled.push(err);
+	process.on('unhandledRejection', onUnhandled);
+	try {
+		const t = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' }, {
+			rpcHandlers: { selfcheck: () => ({ success: true, transport: 'ubus' }) }
+		});
+		const ws = makeRecordingWebSocket();
+		t.sb.ctx.WebSocket = ws.WebSocketImpl;
+		const zrpcWs = t.sb.load('zora.rpc');
+		assert.equal(ws.instances.length, 1, 'exactly one opportunistic probe attempt');
+		assert.equal(ws.instances[0].url, 'ws://router.lan/zora-ws');
+		assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+		t.timers.advance(1499);
+		assert.equal(ws.instances[0].closed, false, 'probe must wait until 1.5s timeout');
+		t.timers.advance(1);
+		assert.equal(ws.instances[0].closed, true, 'timed-out probe socket closed silently');
+		assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+		assert.equal(t.timers.pendingCount(), 0, 'failed initial probe must not schedule retries');
+		// Subsequent RPC uses LuCI /ubus fallback without surfacing any WS failure.
+		const res = await zrpcWs.callSelfCheck();
+		assert.equal(res.transport, 'ubus');
+		await new Promise((resolve) => process.nextTick(resolve));
+		await Promise.resolve();
+		assert.equal(unhandled.length, 0, `probe failure caused unhandled rejection: ${unhandled.map(String).join('; ')}`);
+	} finally {
+		process.off('unhandledRejection', onUnhandled);
+	}
+});
+
+await checkAsync('P6.36c Working WS transport uses RPC frames and reconnects with exponential backoff after drop', async () => {
+	const t = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/zora-panel' }, {
+		rpcHandlers: { selfcheck: () => ({ success: true, transport: 'ubus' }) }
+	});
+	const ws = makeRecordingWebSocket();
+	t.sb.ctx.WebSocket = ws.WebSocketImpl;
+	const zrpcWs = t.sb.load('zora.rpc');
+	assert.equal(ws.instances[0].url, 'ws://router.lan/api/v1/ws', 'standalone page probes /api/v1/ws');
+	ws.instances[0].onopen();
+	assert.equal(zrpcWs.getTransportStatus(), 'ws');
+	assert.equal(zrpcWs.transportStatus, 'ws');
+	ws.instances[0].send = function(data) {
+		const req = JSON.parse(data);
+		this.sent.push(req);
+		this.onmessage({ data: JSON.stringify({ id: req.id, result: { success: true, via: 'ws' } }) });
+	};
+	const res = await zrpcWs.callSelfCheck();
+	assert.equal(res.via, 'ws', 'RPC must travel over WS while active');
+	assert.equal(ws.instances[0].sent[0].type, 'rpc');
+	assert.equal(ws.instances[0].sent[0].method, 'selfcheck');
+
+	// Drop active WS -> immediate ubus status, reconnect after 1s backoff.
+	ws.instances[0].onclose();
+	assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+	const fallback = await zrpcWs.callSelfCheck();
+	assert.equal(fallback.transport, 'ubus', 'drop falls back silently to /ubus');
+	t.timers.advance(999);
+	assert.equal(ws.instances.length, 1);
+	t.timers.advance(1);
+	assert.equal(ws.instances.length, 2, 'first reconnect after 1s');
+	// Failed reconnect doubles delay to 2s.
+	ws.instances[1].onerror();
+	t.timers.advance(1999);
+	assert.equal(ws.instances.length, 2);
+	t.timers.advance(1);
+	assert.equal(ws.instances.length, 3, 'second reconnect after 2s');
+	ws.instances[2].onopen();
+	assert.equal(zrpcWs.getTransportStatus(), 'ws', 'reconnected WS restored status');
+});
+
+await checkAsync('P6.36d Settings tab modules lazy-load on first open, cache, and retry after failure', async () => {
+	const required = [];
+	let failGuardOnce = true;
+	const sb = createLuciSandbox({
+		requireHandler: (modName) => {
+			required.push(modName);
+			if (modName === 'zora.settings.guard' && failGuardOnce) {
+				failGuardOnce = false;
+				return Promise.reject(new Error('simulated chunk load failure'));
+			}
+			return {
+				renderAppearance: function() { this._rendered = (this._rendered || 0) + 1; return 'appearance-rendered'; },
+				renderGuard: function() { this._rendered = (this._rendered || 0) + 1; return 'guard-rendered'; },
+				formatWallpaperMeta: function() { return 'meta'; }
+			};
+		}
+	});
+	const settingsMod = sb.load('zora.settings', ['settingsProto']);
+	assert.deepEqual(required, [], 'settings.js must not eagerly require tab modules on load');
+	const ctrl = settingsMod.exports.create({ section: 'appearance' });
+	ctrl.hostEl = makeFakeElement('div');
+	ctrl.bodyEl = makeFakeElement('div');
+	ctrl.hostEl.querySelector = () => null;
+	ctrl.bodyEl.querySelector = () => null;
+	ctrl.bodyEl.querySelectorAll = () => [];
+
+	const p1 = ctrl.switchSection('appearance', true);
+	assert.ok(String(ctrl.bodyEl.innerHTML).includes('data-zora-tab-loading="appearance"'), 'clean loading state while tab loads');
+	await p1;
+	assert.deepEqual(required, ['zora.settings.appearance'], 'only opened tab module loaded');
+	assert.equal(ctrl._rendered, 1);
+	await ctrl.switchSection('appearance', true);
+	assert.deepEqual(required, ['zora.settings.appearance'], 'subsequent open uses cached module');
+	assert.equal(ctrl._rendered, 2);
+	assert.equal(await ctrl.renderAppearance(true), 'appearance-rendered', 'lazy proxy method works after load');
+
+	// First guard open fails gracefully with retry state, no unhandled rejection.
+	await ctrl.switchSection('guard', true);
+	assert.ok(String(ctrl.bodyEl.innerHTML).includes('data-zora-tab-error="guard"'), 'error state rendered with retry');
+	assert.deepEqual(required, ['zora.settings.appearance', 'zora.settings.guard']);
+	assert.equal(ctrl._rendered, 3, 'failed tab does not render partial content');
+	// Retry succeeds because failed load promise was cleared.
+	await ctrl.switchSection('guard', true, true);
+	assert.deepEqual(required, ['zora.settings.appearance', 'zora.settings.guard', 'zora.settings.guard']);
+	assert.equal(ctrl._rendered, 4);
+	assert.equal(await ctrl.renderGuard(true), 'guard-rendered');
+	assert.equal(required.length, 3, 'guard module cached after successful retry');
 });
 
 // ============================================================================

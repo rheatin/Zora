@@ -5,14 +5,6 @@
 'require zora.rpc as zrpc';
 'require zora.ui_controls as zui';
 'require zora.settings.shared as S';
-'require zora.settings.appearance as tabAppearance';
-'require zora.settings.guard as tabGuard';
-'require zora.settings.feeds as tabFeeds';
-'require zora.settings.qos as tabQos';
-'require zora.settings.wg as tabWg';
-'require zora.settings.notify as tabNotify';
-'require zora.settings.system as tabSystem';
-'require zora.settings.logs as tabLogs';
 
 var esc = S.esc, triggerTransientAnim = S.triggerTransientAnim, safeCall = S.safeCall;
 var L = S.L, zConfirm = S.zConfirm, callUpdateCheck = S.callUpdateCheck;
@@ -29,16 +21,75 @@ var SECTION_RENDERERS = {
 	logs: 'renderLogs'
 };
 
-var TAB_MODULES = {
-	appearance: tabAppearance,
-	guard: tabGuard,
-	feeds: tabFeeds,
-	qos: tabQos,
-	wg: tabWg,
-	notify: tabNotify,
-	system: tabSystem,
-	logs: tabLogs
+// Tab modules are loaded lazily via L.require('zora.settings.<tab>') on first
+// open of that tab; the module-level cache deduplicates concurrent opens.
+var TAB_METHODS = {
+	appearance: ['formatWallpaperMeta', 'syncAppearanceSegments', 'renderAppearance'],
+	guard: ['renderGuard', 'paintGuard', 'formatDomainCountHint', 'renderDomainChipsHtml', 'renderDomainAllowChipsHtml', 'renderIpRowsHtml', 'bindGuardEvents'],
+	feeds: ['renderFeeds', 'paintFeeds', 'buildGeoipCardInner', 'updateGeoipCardDom', 'startGeoipPoll', 'bindGeoipHandlers'],
+	qos: ['renderQos', 'paintQos'],
+	wg: ['renderWg', 'paintWg', 'showWgModal'],
+	notify: ['renderNotify', 'bindNotifyEvents', 'paintNotify'],
+	system: ['renderSystem', 'updateSystemUpdateCard', 'buildStorageParts', 'bindStorageHandlers', 'refreshStorageCard', 'renderUpdateStatusBadge', 'paintSystem'],
+	logs: ['stopLogsPoll', 'updateLogsLatestButton', 'isLogsAutoPausedByPage', 'refreshActiveLogs', 'syncLogsPollTimer', 'renderLogs', 'switchLogsSubtab', 'renderActiveLogsPanel', 'jumpToStorageRetention', 'renderLogsEventsPanel', 'renderLogsDnsPanel', 'loadDnsLog', 'paintDnsLogState', 'renderLogsFlowsPanel', 'loadFlowLog', 'paintFlowLogState', 'loadLogs', 'paintLogsState', 'renderLogRowsHtml', 'exportLogs']
 };
+
+var _settingsTabPromises = Object.create(null);
+var _settingsTabModules = Object.create(null);
+
+function loadSettingsTab(tabKey) {
+	if (_settingsTabModules[tabKey]) return Promise.resolve(_settingsTabModules[tabKey]);
+	if (_settingsTabPromises[tabKey]) return _settingsTabPromises[tabKey];
+	var modName = 'zora.settings.' + tabKey;
+	var luciL = (typeof window !== 'undefined' && window && window.L) ? window.L
+		: ((typeof globalThis !== 'undefined' && globalThis && globalThis.L) ? globalThis.L : null);
+	if (!luciL || typeof luciL.require !== 'function')
+		return Promise.reject(new Error('L.require unavailable for ' + modName));
+	var p = Promise.resolve().then(function() {
+		return luciL.require(modName);
+	}).then(function(mod) {
+		if (!mod || (typeof mod !== 'object' && typeof mod !== 'function'))
+			throw new Error('Invalid settings module: ' + modName);
+		_settingsTabModules[tabKey] = mod;
+		delete _settingsTabPromises[tabKey];
+		return mod;
+	}, function(err) {
+		// Clear the cached promise so the retry button can try loading again.
+		delete _settingsTabPromises[tabKey];
+		throw err;
+	});
+	_settingsTabPromises[tabKey] = p;
+	return p;
+}
+
+function lazySettingsMethod(tabKey, methodName) {
+	return function() {
+		var self = this, args = arguments;
+		var loaded = _settingsTabModules[tabKey];
+		if (loaded && typeof loaded[methodName] === 'function')
+			return loaded[methodName].apply(self, args);
+		return loadSettingsTab(tabKey).then(function(mod) {
+			if (!mod || typeof mod[methodName] !== 'function')
+				throw new Error('Settings tab method missing: ' + tabKey + '.' + methodName);
+			return mod[methodName].apply(self, args);
+		});
+	};
+}
+
+function renderSettingsTabLoading(ctrl, sec) {
+	if (!ctrl.bodyEl) return;
+	ctrl.bodyEl.innerHTML = '<div class="zora-settings-grid"><article class="bento-card zora-set-card" data-zora-tab-loading="' + esc(sec) + '"><div class="zora-empty"><div class="spinning">' + esc(L('正在加载设置…', 'Loading settings…')) + '</div></div></article></div>';
+}
+
+function renderSettingsTabError(ctrl, sec, err) {
+	if (!ctrl.bodyEl) return;
+	var msg = (err && err.message) ? String(err.message) : L('未知错误', 'Unknown error');
+	ctrl.bodyEl.innerHTML = '<div class="zora-settings-grid"><article class="bento-card zora-set-card" data-zora-tab-error="' + esc(sec) + '"><div class="zora-empty">' + esc(L('设置页加载失败：', 'Failed to load settings: ')) + esc(msg) + '<div style="margin-top:12px;"><button type="button" class="btn-tactile" id="zora-settings-tab-retry" data-zora-tab-retry="' + esc(sec) + '">' + esc(L('重试', 'Retry')) + '</button></div></div></article></div>';
+	var retry = ctrl.byId ? ctrl.byId('zora-settings-tab-retry') : null;
+	if (retry && typeof retry.addEventListener === 'function') {
+		retry.addEventListener('click', function() { ctrl.switchSection(sec, false, true); });
+	}
+}
 
 var settingsProto = {
 	SECTIONS: getSections(),
@@ -93,7 +144,8 @@ var settingsProto = {
 		this._logsSubtab = sub;
 		if (this.hostEl && !this.hostEl.hidden) {
 			if (this.section !== 'logs') this.switchSection('logs', false);
-			else this.switchLogsSubtab(sub);
+			else if (_settingsTabModules.logs) this.switchLogsSubtab(sub);
+			else this.renderSection('logs', false);
 		} else {
 			window.dispatchEvent(new CustomEvent('zora:navigate', { detail: { sub: 'settings:logs' } }));
 			if (this.opts && typeof this.opts.onSectionChange === 'function') this.opts.onSectionChange('logs');
@@ -354,15 +406,46 @@ var settingsProto = {
 	},
 
 	renderSection: function(sec, silent) {
+		var self = this;
 		var name = SECTION_RENDERERS[sec];
-		if (!name || typeof this[name] !== 'function') return;
+		if (!name) return Promise.resolve();
 		this.clearDirtyState();
-		if (!silent && this.bodyEl) this.bodyEl.innerHTML = zui.skeletonSettingsGridHtml();
-		this[name](silent);
+		var loaded = _settingsTabModules[sec];
+		if (loaded && typeof loaded[name] === 'function') {
+			try {
+				var r = loaded[name].call(this, silent);
+				return Promise.resolve(r);
+			} catch (err) {
+				renderSettingsTabError(this, sec, err);
+				return Promise.resolve();
+			}
+		}
+		renderSettingsTabLoading(this, sec);
+		var reqSec = sec;
+		return loadSettingsTab(sec).then(function(mod) {
+			if (self.section !== reqSec) return;
+			var fn = (mod && typeof mod[name] === 'function') ? mod[name] : self[name];
+			if (typeof fn !== 'function') throw new Error('Settings renderer missing: ' + sec + '.' + name);
+			return fn.call(self, silent);
+		}).catch(function(err) {
+			if (self.section !== reqSec) return;
+			renderSettingsTabError(self, reqSec, err);
+			return Promise.resolve();
+		});
 	},
 
 	stopGeoipPoll: function() {
 		if (this._geoipPollTimer) { clearInterval(this._geoipPollTimer); this._geoipPollTimer = null; }
+	},
+
+	// Lightweight orchestrator-owned stop so switching away from another tab
+	// never forces the lazy logs module to load; delegate if it is already loaded.
+	stopLogsPoll: function() {
+		if (this._logsPollTimer) { clearInterval(this._logsPollTimer); this._logsPollTimer = null; }
+		var loaded = _settingsTabModules.logs;
+		if (loaded && typeof loaded.stopLogsPoll === 'function') {
+			try { loaded.stopLogsPoll.call(this); } catch (e) {}
+		}
 	},
 
 	switchSection: function(rawSec, silent, forceDiscard) {
@@ -399,34 +482,21 @@ var settingsProto = {
 			}
 		}
 		if (!silent && this.opts.onSectionChange) this.opts.onSectionChange(sec);
-		this.renderSection(sec, silent);
+		var renderPromise = this.renderSection(sec, silent);
 		if (!silent && changed) window.scrollTo(0, 0);
 		if (this.bodyEl) triggerTransientAnim(this.bodyEl, 'zora-sec-enter', ['zora-sec-enter'], 260);
+		return renderPromise;
 	}
 };
 
-var SKIP_TAB_KEYS = {
-	__init__: 1, __name__: 1, __base__: 1, 'super': 1, extend: 1,
-	instantiate: 1, singleton: 1, isSubclass: 1, varargs: 1,
-	call: 1, apply: 1, bind: 1, constructor: 1, toString: 1,
-	rgbToHex: 1, hexToRgb: 1, rgbToHsv: 1, hsvToRgb: 1, hsvToHex: 1, hexToHsv: 1,
-	parseGameExprPreview: 1, normGameMode: 1
-};
-
-Object.keys(TAB_MODULES).forEach(function(tabKey) {
-	var mod = TAB_MODULES[tabKey];
-	if (!mod) return;
-	for (var cur = mod; cur && cur !== Object.prototype; cur = Object.getPrototypeOf ? Object.getPrototypeOf(cur) : null) {
-		Object.keys(cur).forEach(function(k) {
-			if (SKIP_TAB_KEYS[k] || Object.prototype.hasOwnProperty.call(Object.prototype, k)) return;
-			if (typeof mod[k] === 'function' && !Object.prototype.hasOwnProperty.call(settingsProto, k)) {
-				settingsProto[k] = mod[k];
-			}
-		});
-	}
+Object.keys(TAB_METHODS).forEach(function(tabKey) {
+	TAB_METHODS[tabKey].forEach(function(methodName) {
+		if (!Object.prototype.hasOwnProperty.call(settingsProto, methodName))
+			settingsProto[methodName] = lazySettingsMethod(tabKey, methodName);
+	});
 });
 
-var parseGameExprPreview = tabQos.parseGameExprPreview, normGameMode = tabQos.normGameMode;
-var hexToRgb = tabAppearance.hexToRgb, rgbToHex = tabAppearance.rgbToHex, rgbToHsv = tabAppearance.rgbToHsv, hsvToRgb = tabAppearance.hsvToRgb, hsvToHex = tabAppearance.hsvToHex, hexToHsv = tabAppearance.hexToHsv;
+var parseGameExprPreview = S.parseGameExprPreview, normGameMode = S.normGameMode;
+var hexToRgb = S.hexToRgb, rgbToHex = S.rgbToHex, rgbToHsv = S.rgbToHsv, hsvToRgb = S.hsvToRgb, hsvToHex = S.hsvToHex, hexToHsv = S.hexToHsv;
 
 return baseclass.extend(settingsProto);

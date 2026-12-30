@@ -17,6 +17,272 @@ function unwrapWrite(fn) {
 	};
 }
 
+// ---------------------------------------------------------------------------
+// Opportunistic WebSocket transport (WS-first, permanent LuCI /ubus fallback)
+// ---------------------------------------------------------------------------
+// The stock OpenWrt uhttpd cannot reverse-proxy WebSocket upgrades and HTTPS
+// pages must never attempt ws:// (mixed-content). We therefore probe once on
+// module load only when appropriate, with a strict 1.5s timeout, and silently
+// keep LuCI rpc.declare (/ubus) as the permanent fallback transport.
+// Wire protocol (when a compatible /zora-ws or /api/v1/ws endpoint answers):
+//   request:  {"type":"rpc","id":1,"object":"zora.core","method":"selfcheck","params":{}}
+//   response: {"id":1,"result":{...}} | {"id":1,"error":"..."}
+var _wsTransportStatus = 'ubus';
+var _wsProbeAttempted = false;
+var _wsPermanentlyFailed = false;
+var _wsSocket = null;
+var _wsOpen = false;
+var _wsEverConnected = false;
+var _wsReconnectTimer = null;
+var _wsReconnectDelay = 1000;
+var _wsSeq = 0;
+var _wsPending = Object.create(null);
+var _wsUrl = null;
+var _wsProbeTimeoutMs = 1500;
+
+function _wsSetTimeout(fn, ms) {
+	if (typeof window !== 'undefined' && window && typeof window.setTimeout === 'function') return window.setTimeout(fn, ms);
+	return setTimeout(fn, ms);
+}
+function _wsClearTimeout(id) {
+	if (typeof window !== 'undefined' && window && typeof window.clearTimeout === 'function') window.clearTimeout(id);
+	else clearTimeout(id);
+}
+function _wsLoc() {
+	if (typeof window !== 'undefined' && window && window.location) return window.location;
+	if (typeof location !== 'undefined') return location;
+	return {};
+}
+function _wsIsStandalone(loc) {
+	var path = String((loc && loc.pathname) || '');
+	return !(path === '/luci' || path.indexOf('/luci/') === 0 || path.indexOf('/cgi-bin/luci') === 0);
+}
+function _wsHost(loc) {
+	if (loc && loc.host) return String(loc.host);
+	var hn = (loc && loc.hostname) ? String(loc.hostname) : '';
+	if (!hn) return '';
+	return (loc && loc.port) ? (hn + ':' + String(loc.port)) : hn;
+}
+function _wsUrlHost(url) {
+	var m = /^wss?:\/\/([^\/?#]+)/i.exec(String(url || ''));
+	return m ? m[1] : '';
+}
+function _wsBuildUrl() {
+	var loc = _wsLoc();
+	var pageProto = String((loc && loc.protocol) || 'http:').toLowerCase();
+	var host = _wsHost(loc);
+	if (!host) return null;
+	if (typeof window !== 'undefined' && window && typeof window.__ZORA_WS_URL === 'string' && window.__ZORA_WS_URL) {
+		var overrideUrl = window.__ZORA_WS_URL.trim();
+		if (!/^wss?:\/\//i.test(overrideUrl)) return null;
+		if (pageProto === 'https:' && /^ws:\/\//i.test(overrideUrl)) return null;
+		if (_wsUrlHost(overrideUrl).toLowerCase() !== host.toLowerCase()) return null;
+		return overrideUrl;
+	}
+	var scheme = (pageProto === 'https:') ? 'wss://' : 'ws://';
+	var path = _wsIsStandalone(loc) ? '/api/v1/ws' : '/zora-ws';
+	var url = scheme + host + path;
+	if (pageProto === 'https:' && /^ws:\/\//i.test(url)) return null;
+	return url;
+}
+function _wsCanProbe() {
+	if (typeof window === 'undefined' || !window || typeof window.WebSocket !== 'function') return false;
+	if (window.__ZORA_WS_DISABLE === true) return false;
+	var loc = _wsLoc();
+	if (String((loc && loc.protocol) || '').toLowerCase() === 'file:') return false;
+	return !!_wsBuildUrl();
+}
+function _wsEmitStatus() {
+	if (typeof window !== 'undefined' && window && typeof window.dispatchEvent === 'function' && typeof window.CustomEvent === 'function') {
+		try {
+			window.dispatchEvent(new window.CustomEvent('zora:transport-changed', { detail: { status: _wsTransportStatus, url: _wsUrl } }));
+		} catch (e) {}
+	}
+}
+function _wsSetStatus(status) {
+	var next = (status === 'ws') ? 'ws' : 'ubus';
+	if (_wsTransportStatus === next) return;
+	_wsTransportStatus = next;
+	_wsEmitStatus();
+}
+function getTransportStatus() { return _wsTransportStatus; }
+function getTransport() { return _wsTransportStatus; }
+function isWsTransportActive() { return _wsTransportStatus === 'ws'; }
+function _wsTransportError(message) {
+	var err = new Error(message || 'WebSocket transport unavailable');
+	err.__wsTransportError = true;
+	return err;
+}
+function _wsClearPending() {
+	Object.keys(_wsPending).forEach(function(id) {
+		var p = _wsPending[id];
+		delete _wsPending[id];
+		if (p && p.timer) _wsClearTimeout(p.timer);
+		if (p && p.reject) p.reject(_wsTransportError('WebSocket transport closed'));
+	});
+}
+function _wsHandleMessage(ev) {
+	var raw = ev && (ev.data !== undefined ? ev.data : ev);
+	if (typeof raw !== 'string') return;
+	var msg;
+	try { msg = JSON.parse(raw); } catch (e) { return; }
+	if (!msg || typeof msg !== 'object') return;
+	if (msg.id !== undefined && msg.id !== null) {
+		var p = _wsPending[String(msg.id)];
+		if (!p) return;
+		delete _wsPending[String(msg.id)];
+		if (p.timer) _wsClearTimeout(p.timer);
+		if (msg.error || msg.ok === false || msg.success === false) {
+			var errMsg = (typeof msg.error === 'string') ? msg.error : ((msg.error && msg.error.message) || 'RPC rejected over WebSocket');
+			var err = new Error(errMsg);
+			err.__rpcError = true;
+			p.reject(err);
+		} else {
+			var result = Object.prototype.hasOwnProperty.call(msg, 'result') ? msg.result
+				: (Object.prototype.hasOwnProperty.call(msg, 'data') ? msg.data : msg);
+			p.resolve(result);
+		}
+	}
+}
+function _wsScheduleReconnect() {
+	if (_wsPermanentlyFailed || !_wsEverConnected || _wsReconnectTimer) return;
+	var delay = _wsReconnectDelay;
+	_wsReconnectDelay = Math.min(_wsReconnectDelay * 2, 30000);
+	_wsReconnectTimer = _wsSetTimeout(function() {
+		_wsReconnectTimer = null;
+		if (_wsPermanentlyFailed) return;
+		_wsOpenAttempt(true);
+	}, delay);
+}
+function _wsHandleClosed(ws) {
+	if (ws !== _wsSocket) return;
+	_wsSocket = null;
+	_wsOpen = false;
+	_wsSetStatus('ubus');
+	_wsClearPending();
+	if (!_wsEverConnected) {
+		_wsPermanentlyFailed = true;
+		return;
+	}
+	_wsScheduleReconnect();
+}
+function _wsOpenAttempt(isReconnect) {
+	if (!_wsCanProbe()) {
+		_wsPermanentlyFailed = true;
+		_wsSetStatus('ubus');
+		return;
+	}
+	var url = _wsBuildUrl();
+	if (!url) {
+		_wsPermanentlyFailed = true;
+		_wsSetStatus('ubus');
+		return;
+	}
+	_wsUrl = url;
+	var ws;
+	try {
+		ws = new window.WebSocket(url);
+	} catch (e) {
+		if (isReconnect && _wsEverConnected) _wsScheduleReconnect();
+		else { _wsPermanentlyFailed = true; _wsSetStatus('ubus'); }
+		return;
+	}
+	_wsSocket = ws;
+	_wsOpen = false;
+	var settled = false;
+	var openTimer = _wsSetTimeout(function() {
+		if (settled || ws !== _wsSocket) return;
+		settled = true;
+		try { if (typeof ws.close === 'function') ws.close(); } catch (e) {}
+		_wsHandleClosed(ws);
+	}, _wsProbeTimeoutMs);
+	ws.onopen = function() {
+		if (settled || ws !== _wsSocket) return;
+		settled = true;
+		_wsClearTimeout(openTimer);
+		_wsOpen = true;
+		_wsEverConnected = true;
+		_wsReconnectDelay = 1000;
+		_wsSetStatus('ws');
+	};
+	ws.onmessage = function(ev) {
+		if (ws !== _wsSocket) return;
+		_wsHandleMessage(ev);
+	};
+	ws.onerror = function() {
+		if (ws !== _wsSocket) return;
+		try { if (typeof ws.close === 'function') ws.close(); } catch (e) {}
+		if (!settled) { settled = true; _wsClearTimeout(openTimer); }
+		_wsHandleClosed(ws);
+	};
+	ws.onclose = function() {
+		if (ws !== _wsSocket) return;
+		if (!settled) { settled = true; _wsClearTimeout(openTimer); }
+		_wsHandleClosed(ws);
+	};
+}
+function _initWsTransport() {
+	if (_wsProbeAttempted) return;
+	_wsProbeAttempted = true;
+	if (!_wsCanProbe()) {
+		_wsSetStatus('ubus');
+		return;
+	}
+	_wsOpenAttempt(false);
+}
+function _wsRpcCall(spec, args) {
+	return new Promise(function(resolve, reject) {
+		if (_wsTransportStatus !== 'ws' || !_wsSocket || !_wsOpen || typeof _wsSocket.send !== 'function') {
+			reject(_wsTransportError('WebSocket transport not connected'));
+			return;
+		}
+		var id = ++_wsSeq;
+		var params = {};
+		if (Array.isArray(spec.params)) {
+			spec.params.forEach(function(name, idx) {
+				if (idx < args.length && args[idx] !== undefined) params[name] = args[idx];
+			});
+		}
+		var payload = {
+			type: 'rpc',
+			id: id,
+			object: spec.object || 'zora.core',
+			method: spec.method,
+			params: params
+		};
+		var timer = _wsSetTimeout(function() {
+			var p = _wsPending[String(id)];
+			if (!p) return;
+			delete _wsPending[String(id)];
+			p.reject(_wsTransportError('WebSocket RPC timeout'));
+		}, 5000);
+		_wsPending[String(id)] = { resolve: resolve, reject: reject, timer: timer };
+		try {
+			_wsSocket.send(JSON.stringify(payload));
+		} catch (e) {
+			_wsClearTimeout(timer);
+			delete _wsPending[String(id)];
+			reject(_wsTransportError('WebSocket send failed'));
+		}
+	});
+}
+function declareRpc(spec) {
+	var ubusFn = rpc.declare(spec);
+	var fn = function() {
+		var args = Array.prototype.slice.call(arguments);
+		if (_wsTransportStatus === 'ws' && _wsOpen) {
+			return _wsRpcCall(spec, args).catch(function(err) {
+				if (err && err.__rpcError) throw err;
+				// Permanent /ubus fallback: never surface transport failures.
+				return ubusFn.apply(null, args);
+			});
+		}
+		return ubusFn.apply(null, args);
+	};
+	fn._spec = (ubusFn && ubusFn._spec) ? ubusFn._spec : spec;
+	return fn;
+}
+
 // [ubusMethod, csvParamsOrNull, isWrite] ('' => params:[], null/omitted => no params)
 var RPC_DEFS = {
 	callList: ['list', 'probe'], callKnownList: ['knownlist'], callKnownAdd: ['knownadd', 'mac', 1],
@@ -89,15 +355,15 @@ function declareMap(defs) {
 	Object.keys(defs).forEach(function(key) {
 		var d = defs[key], spec = { object: 'zora.core', method: d[0] };
 		if (typeof d[1] === 'string') spec.params = d[1] ? d[1].split(',') : [];
-		var fn = rpc.declare(spec);
+		var fn = declareRpc(spec);
 		out[key] = d[2] ? unwrapWrite(fn) : fn;
 	});
 	return out;
 }
 
 var rpcApi = declareMap(RPC_DEFS);
-var _callTrafficLive = rpc.declare({ object: 'zora.core', method: 'trafficlive', params: ['range', 'day', 'start_at', 'end_at', 'start_ts', 'end_ts'] });
-var _callTrafficLiveV4 = rpc.declare({ object: 'zora.core', method: 'trafficlive', params: ['range', 'day', 'start_at', 'end_at', 'start_ts', 'end_ts', 'want_1s'] });
+var _callTrafficLive = declareRpc({ object: 'zora.core', method: 'trafficlive', params: ['range', 'day', 'start_at', 'end_at', 'start_ts', 'end_ts'] });
+var _callTrafficLiveV4 = declareRpc({ object: 'zora.core', method: 'trafficlive', params: ['range', 'day', 'start_at', 'end_at', 'start_ts', 'end_ts', 'want_1s'] });
 function callTrafficLive() {
 	var args = Array.prototype.slice.call(arguments), opts = null;
 	if (args.length && args[args.length - 1] && typeof args[args.length - 1] === 'object') opts = args.pop();
@@ -113,7 +379,7 @@ function callTrafficLive() {
 	}
 	return _callTrafficLive.apply(null, base);
 }
-var _callDnsLog = rpc.declare({ object: 'zora.core', method: 'dnslog', params: ['q', 'client', 'status', 'qtype', 'offset', 'limit'] });
+var _callDnsLog = declareRpc({ object: 'zora.core', method: 'dnslog', params: ['q', 'client', 'status', 'qtype', 'offset', 'limit'] });
 function callDnsLog(opts) {
 	var o = (opts && typeof opts === 'object') ? opts : {};
 	return _callDnsLog(
@@ -125,7 +391,7 @@ function callDnsLog(opts) {
 		o.limit != null ? String(o.limit) : '50'
 	);
 }
-var _callFlowLog = rpc.declare({ object: 'zora.core', method: 'flowlog', params: ['q', 'client', 'mode', 'app', 'offset', 'limit'] });
+var _callFlowLog = declareRpc({ object: 'zora.core', method: 'flowlog', params: ['q', 'client', 'mode', 'app', 'offset', 'limit'] });
 function callFlowLog(opts) {
 	var o = (opts && typeof opts === 'object') ? opts : {};
 	return _callFlowLog(
@@ -833,6 +1099,9 @@ function syncLuciLang(pref) {
 
 var extras = {
 	hasZoraCore: hasZoraCore,
+	getTransportStatus: getTransportStatus,
+	getTransport: getTransport,
+	isWsTransportActive: isWsTransportActive,
 	callTrafficLive: callTrafficLive, callDnsLog: callDnsLog, callFlowLog: callFlowLog, uploadCustomWallpaper: uploadCustomWallpaper,
 	i18n: zi18n, t: zi18n.t, isEn: zi18n.isEn, getLang: zi18n.getLang, getLangPref: zi18n.getLangPref, syncLuciLang: syncLuciLang,
 	setLang: function(v, skipRemote) {
@@ -878,4 +1147,13 @@ var extras = {
 };
 Object.keys(extras).forEach(function(k) { rpcApi[k] = extras[k]; });
 
+_initWsTransport();
+
+try {
+	Object.defineProperty(rpcApi, 'transportStatus', {
+		enumerable: false,
+		configurable: true,
+		get: function() { return _wsTransportStatus; }
+	});
+} catch (e) {}
 return baseclass.extend(rpcApi);
