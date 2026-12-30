@@ -1,7 +1,6 @@
 'use strict';
 'require baseclass';
 'require ui';
-'require uci';
 'require zora.dom as dom';
 'require zora.i18n as zi18n';
 'require zora.rpc as zrpc';
@@ -1735,11 +1734,10 @@ return baseclass.extend({
 	switchLuciTheme: function(mediaUrlBase, btn) {
 		var self = this; if (btn) btn.disabled = true;
 		self.showToast(Ltxt('正在通过 UCI 切换主题: ', 'Switching theme via UCI: ') + mediaUrlBase);
-		uci.load('luci').then(function() { uci.set('luci', 'main', 'mediaurlbase', mediaUrlBase); return uci.save(); })
-			.then(function() { return uci.apply(); }).then(function() { window.location.reload(); }).catch(function(err) {
-				if (btn) btn.disabled = false;
-				self.showToast(Ltxt('切换失败，请前往 系统 / 系统设置 手动切换: ', 'Theme switch failed, please switch under System -> System: ') + (err && err.message ? err.message : ''), 'danger');
-			});
+		zrpc.commitLuciOption('mediaurlbase', mediaUrlBase).then(function() { window.location.reload(); }).catch(function(err) {
+			if (btn) btn.disabled = false;
+			self.showToast(Ltxt('切换失败，请前往 系统 / 系统设置 手动切换: ', 'Theme switch failed, please switch under System -> System: ') + (err && err.message ? err.message : ''), 'danger');
+		});
 	},
 
 	getThemePref: function() {
@@ -2058,20 +2056,28 @@ return baseclass.extend({
 				'<div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--ink-muted);"><span>' + escHtml(badge) + '</span><span class="mono">' + escHtml(st && st.message ? st.message : '') + '</span></div></div>';
 		} else {
 			var bodyStr = (typeof info.body === 'string') ? info.body.trim() : '';
-			var relUrl = (typeof info.html_url === 'string' && /^https?:\/\//i.test(info.html_url.trim())) ? info.html_url.trim()
-				: (latestVer ? ('https://github.com/rheatin/zora/releases/tag/v' + String(latestVer).replace(/^[vV]/, '')) : 'https://github.com/rheatin/zora/releases');
+			var relCount = Math.max(0, Number(info.release_count) || 0);
+			var cmpUrl = (typeof info.compare_url === 'string' && /^https?:\/\//i.test(info.compare_url.trim())) ? info.compare_url.trim() : '';
+			var relUrl = (hasUpd && relCount > 1 && cmpUrl) ? cmpUrl
+				: ((typeof info.html_url === 'string' && /^https?:\/\//i.test(info.html_url.trim())) ? info.html_url.trim()
+					: (latestVer ? ('https://github.com/rheatin/zora/releases/tag/v' + String(latestVer).replace(/^[vV]/, '')) : 'https://github.com/rheatin/zora/releases'));
 			var ghBtn = function(txt) { return '<div style="white-space:normal;margin-top:8px;"><a class="btn-ghost" href="' + escHtml(relUrl) + '" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:5px;">' + escHtml(txt) + ' ' + SVG_EXT + '</a></div>'; };
 			var notes = '', showHead = false, isMd = false;
 			if (this._updChecking) notes = escHtml(T('update.checking'));
-			else if (bodyStr) { showHead = true; isMd = true; notes = self.renderMarkdown(bodyStr); }
+			else if (bodyStr) {
+				showHead = true; isMd = true; notes = self.renderMarkdown(bodyStr);
+				if (info.notes_truncated) notes += '<div style="margin-top:10px;font-size:11px;color:var(--ink-muted);">' + escHtml(Ltxt('更新内容较长已截断，', 'Release notes truncated. ')) + '<a href="' + escHtml(relUrl) + '" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:none;">' + escHtml(Ltxt('查看完整对比', 'View full comparison')) + '</a></div>';
+			}
 			else if (info.status === 'offline') notes = escHtml(Ltxt('无法连接 GitHub 发布服务：', 'Unable to reach release service: ') + (info.error || 'offline'));
 			else if (info.status === 'no_release') notes = escHtml(Ltxt('当前仓库暂无已发布的 Release 包。', 'No published releases found.'));
-			else if (hasUpd) { showHead = true; notes = '<div>' + escHtml(Ltxt('已检测到新版本，点击下方「立即更新」即可执行校验安装。', 'A new release is available for installation.')) + '</div>' + ghBtn(Ltxt('在 GitHub 查看更新说明', 'View Release Notes on GitHub')); }
+			else if (hasUpd) { showHead = true; notes = '<div>' + escHtml(Ltxt('已检测到新版本，点击下方「立即更新」即可执行校验安装。', 'A new release is available for installation.')) + '</div>' + ghBtn(cmpUrl ? Ltxt('在 GitHub 对比全部变更', 'Compare All Changes on GitHub') : Ltxt('在 GitHub 查看更新说明', 'View Release Notes on GitHub')); }
 			else if (info.checked_at) notes = '<div>' + escHtml(T('update.uptodate') + ' (v' + curVer + ')') + '</div>' + ghBtn(Ltxt('查看 GitHub Release 页面', 'View GitHub Release'));
 			else notes = escHtml(T('update.checking'));
 
-			var headHtml = showHead ? ('<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:-6px;"><span class="zora-sec-label">' + escHtml(T('update.release_notes')) + '</span>' +
-				(bodyStr ? ('<a href="' + escHtml(relUrl) + '" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:3px;font-size:11px;color:var(--accent);text-decoration:none;">GitHub ' + SVG_EXT + '</a>') : '') + '</div>') : '';
+			var headLbl = T('update.release_notes') + (hasUpd && relCount > 1 ? Ltxt(' · 共 ' + relCount + ' 个版本', ' · ' + relCount + ' releases') : '');
+			var linkLbl = (hasUpd && relCount > 1 && cmpUrl) ? Ltxt('完整对比 ', 'Compare ') : 'GitHub ';
+			var headHtml = showHead ? ('<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:-6px;"><span class="zora-sec-label">' + escHtml(headLbl) + '</span>' +
+				(bodyStr ? ('<a href="' + escHtml(relUrl) + '" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;gap:3px;font-size:11px;color:var(--accent);text-decoration:none;">' + escHtml(linkLbl) + SVG_EXT + '</a>') : '') + '</div>') : '';
 			bodyHtml = headHtml + '<div class="zora-upd-notes' + (isMd ? ' zora-md' : '') + '">' + notes + '</div>' + (hasUpd ? '<div class="zora-muted-note">' + escHtml(T('update.confirm_hint')) + '</div>' : '');
 		}
 
