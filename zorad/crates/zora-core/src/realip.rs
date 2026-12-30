@@ -165,11 +165,10 @@ pub fn patch_dispatcher(target: &Path) -> Result<RealIpPatchOutcome, String> {
         write_atomic(&orig, &cur)
             .map_err(|e| format!("cannot write backup {}: {e}", orig.display()))?;
         cur
+    } else if let Ok(backup) = fs::read_to_string(&orig) {
+        backup
     } else {
-        match fs::read_to_string(&orig) {
-            Ok(backup) => backup,
-            Err(_) => return Ok(RealIpPatchOutcome::AlreadyPatched),
-        }
+        return Ok(RealIpPatchOutcome::AlreadyPatched);
     };
 
     if src.contains(OLD_IMPORT) {

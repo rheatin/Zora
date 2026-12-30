@@ -103,13 +103,10 @@ pub fn parse_dnsmasq_reply_line(line: &str) -> Option<DnsParsed> {
     if !line.contains("dnsmasq") {
         return None;
     }
-    let rest = if let Some(pos) = line.find(" reply ") {
-        &line[pos + 7..]
-    } else if let Some(pos) = line.find(" cached ") {
-        &line[pos + 8..]
-    } else {
-        return None;
-    };
+    let rest = line
+        .split_once(" reply ")
+        .or_else(|| line.split_once(" cached "))?
+        .1;
 
     let mut parts = rest.split_whitespace();
     let dom_raw = parts.next()?;
