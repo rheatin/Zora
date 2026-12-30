@@ -756,14 +756,23 @@ return baseclass.extend({
 		var panel = this.byId('zora-logs-panel');
 		if (!panel) return;
 		var st = this._flowLogState || (this._flowLogState = {
-			q: '', client: '', mode: 'all', app: '', offset: 0, limit: 50,
+			q: '', client: '', mode: 'all', proto: 'all', app: '', offset: 0, limit: 50,
 			total: 0, matched: 0, max_rows: 2000, stats: {}, entries: [], running: true
 		});
+		if (!st.proto) st.proto = 'all';
 
 		var modes = [
 			{ id: 'all',    label: zi18n.t('logs.flow_mode_all') },
 			{ id: 'proxy',  label: zi18n.t('logs.flow_mode_proxy') },
 			{ id: 'direct', label: zi18n.t('logs.flow_mode_direct') }
+		];
+		var protos = [
+			{ id: 'all',   label: L('全部协议', 'All Protocols') },
+			{ id: 'tcp',   label: 'TCP' },
+			{ id: 'udp',   label: 'UDP' },
+			{ id: 'quic',  label: 'QUIC' },
+			{ id: 'icmp',  label: 'ICMP' },
+			{ id: 'other', label: L('其他', 'Other') }
 		];
 
 		panel.innerHTML =
@@ -803,6 +812,11 @@ return baseclass.extend({
 							return '<button type="button" class="seg-btn' + (active ? ' is-active' : '') + '" data-flowlog-mode="' + esc(m.id) + '" aria-pressed="' + (active ? 'true' : 'false') + '">' + esc(m.label) + '</button>';
 						}).join('') +
 					'</div>' +
+					'<select class="zora-select zora-log-select" id="zora-flowlog-proto" aria-label="' + esc(L('按协议筛选', 'Filter by protocol')) + '">' +
+						protos.map(function(p) {
+							return '<option value="' + esc(p.id) + '"' + (st.proto === p.id ? ' selected' : '') + '>' + esc(p.label) + '</option>';
+						}).join('') +
+					'</select>' +
 				'</div>' +
 				'<div class="zora-ringlog-table-wrap" id="zora-flowlog-wrap">' +
 					'<table class="zora-ringlog-table zora-flowlog-table">' +
@@ -865,6 +879,16 @@ return baseclass.extend({
 			});
 		}
 
+		var protoSel = this.byId('zora-flowlog-proto');
+		if (protoSel) {
+			protoSel.addEventListener('change', function() {
+				st.proto = protoSel.value || 'all';
+				st.offset = 0;
+				self.syncLogsPollTimer();
+				self.loadFlowLog(false);
+			});
+		}
+
 		var prevBtn = this.byId('zora-flowlog-prev');
 		if (prevBtn) {
 			prevBtn.addEventListener('click', function() {
@@ -915,6 +939,7 @@ return baseclass.extend({
 			q: st.q || '',
 			client: st.client || '',
 			mode: (st.mode && st.mode !== 'all') ? st.mode : '',
+			proto: (st.proto && st.proto !== 'all') ? st.proto : '',
 			app: (st.app && st.app !== 'all') ? st.app : '',
 			offset: String(st.offset || 0),
 			limit: String(st.limit || 50)
@@ -970,7 +995,11 @@ return baseclass.extend({
 					var dstIp = String(row.dst_ip || '').trim();
 					var dstPort = Number(row.dst_port) || 0;
 					var dstAddr = dstIp ? (dstPort > 0 ? (dstIp + ':' + dstPort) : dstIp) : '';
-					var proto = String(row.proto || 'tcp').toUpperCase();
+					var rawProto = String(row.proto || row.network || 'tcp').trim().toLowerCase() || 'tcp';
+					var isQuic = (rawProto === 'udp' && dstPort === 443);
+					var proto = isQuic ? 'QUIC' : rawProto.toUpperCase();
+					var protoCls = isQuic ? 'is-quic' : (rawProto === 'udp' ? 'is-udp' : (rawProto === 'tcp' ? 'is-tcp' : 'is-other'));
+					var protoTitle = isQuic ? ' title="QUIC (UDP/443)"' : '';
 					var app = String(row.app || '').trim();
 					var isProxy = String(row.mode || '').toLowerCase() === 'proxy';
 					var routeParts = [String(row.outbound || '').trim(), String(row.node || '').trim()].filter(Boolean);
@@ -998,7 +1027,7 @@ return baseclass.extend({
 									? '<button type="button" class="zora-log-copy mono" data-copy-text="' + esc(domain) + '" title="' + esc(domain + ' · ' + zi18n.t('logs.copy_hint')) + '"><span>' + highlightLogText(domain, q) + '</span>' + COPY_SVG + '</button>'
 									: '') +
 								'<div class="zora-log-target-sub">' +
-									'<span class="zora-log-proto mono">' + esc(proto) + '</span>' +
+									'<span class="zora-proto-tag ' + protoCls + ' mono"' + protoTitle + '>' + esc(proto) + '</span>' +
 									(dstAddr
 										? '<button type="button" class="zora-log-copy is-sub mono" data-copy-text="' + esc(dstAddr) + '" title="' + esc(dstAddr + ' · ' + zi18n.t('logs.copy_hint')) + '"><span>' + highlightLogText(dstAddr, q) + '</span>' + COPY_SVG + '</button>'
 										: '<span class="zora-muted-note">—</span>') +

@@ -5196,11 +5196,15 @@ check('P6.40 Live-Chart 3-pill single-line desktop header and unblocked fine-poi
 	assert.ok(coarseIdx >= 0 && mobileWrapMatch && mobileWrapMatch.index > coarseIdx, '<=680px .zora-lc-chart-head wrap override must remain after coarse-pointer 36px rule');
 });
 
-check('P6.41 Symmetric 3-pill Latency range bar + Scheme B tonal TCP/UDP tags + floating bar blur + drawer card reset', () => {
+check('P6.41 Symmetric 3-pill Latency range bar + Scheme B 4-way proto tags/filters + L1 Liquid Glass rails + drawer card reset', () => {
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	const rules = parseCssRules(css);
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const inspFlowsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/inspector_flows_history.js'), 'utf8');
+	const logsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/logs.js'), 'utf8');
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
 	const modulesSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/modules.js'), 'utf8');
 
 	// Latency 3-pill range bar: 15m | 24h | cal, keeping 7d valid in WP_SPANS and 1-click accessible in popover
@@ -5210,34 +5214,56 @@ check('P6.41 Symmetric 3-pill Latency range bar + Scheme B tonal TCP/UDP tags + 
 	assert.ok(widgetsSrc.includes("var calActive = (span === '7d' && !this._wpZoom) || span === 'custom';") && widgetsSrc.includes("(calActive ? ' is-active' : '')"), 'widgets.js [data-wp-cal] must highlight on 7d and custom');
 	assert.ok(widgetsSrc.includes("'class': 'zora-lc-cal-presets'") && widgetsSrc.includes("'data-wp-span-preset': '7d'") && widgetsSrc.includes("self._setWpSpan('7d')") && widgetsSrc.includes("'Last 7d'") && widgetsSrc.includes("'近 7 天'"), 'widgets.js _openWpCalPopover must render 7d quick-preset pill row');
 
-	// Scheme B unified borderless compact tonal micro-pills for TCP / UDP (zero hue, distinct neutral surface + weight)
+	// Scheme B unified borderless compact tonal micro-pills for TCP / UDP / QUIC / OTHER (zero hue, distinct neutral surface + weight)
 	const protoBase = css.match(/^\.zora-proto-tag\s*\{([^}]*)\}/m);
 	const protoTcp = css.match(/^\.zora-proto-tag\.is-tcp\s*\{([^}]*)\}/m);
 	const protoTcpDark = css.match(/^html\[data-zora-mode="dark"\]\s+\.zora-proto-tag\.is-tcp[^{]*\{([^}]*)\}/m);
 	const protoUdp = css.match(/^\.zora-proto-tag\.is-udp\s*\{([^}]*)\}/m);
 	const protoUdpDark = css.match(/^html\[data-zora-mode="dark"\]\s+\.zora-proto-tag\.is-udp[^{]*\{([^}]*)\}/m);
+	const protoQuic = css.match(/^\.zora-proto-tag\.is-quic\s*\{([^}]*)\}/m);
+	const protoQuicDark = css.match(/^html\[data-zora-mode="dark"\]\s+\.zora-proto-tag\.is-quic[^{]*\{([^}]*)\}/m);
+	const protoOther = css.match(/^\.zora-proto-tag\.is-other\s*\{([^}]*)\}/m);
+	const protoOtherDark = css.match(/^html\[data-zora-mode="dark"\]\s+\.zora-proto-tag\.is-other[^{]*\{([^}]*)\}/m);
 	const protoLf = css.match(/^\.zora-lf-meta\s*>\s*\.zora-proto-tag\s*\{([^}]*)\}/m);
 	const dfProto = css.match(/^\.zora-df-proto\s*\{([^}]*)\}/m);
 	assert.ok(protoBase && /font-family:\s*var\(--font-mono\)/.test(protoBase[1]) && /border:\s*0/.test(protoBase[1]) && /border-radius:\s*5px/.test(protoBase[1]) && /flex-shrink:\s*0/.test(protoBase[1]), '.zora-proto-tag base rule must define borderless 5px micro-pill geometry');
 	assert.ok(protoTcp && /font-weight:\s*500/.test(protoTcp[1]) && /color:\s*var\(--ink-muted\)/.test(protoTcp[1]) && /background:\s*rgba\(15,\s*23,\s*42,\s*0\.05\)/.test(protoTcp[1]), '.zora-proto-tag.is-tcp must use light neutral tonal surface + weight 500');
 	assert.ok(protoUdp && /font-weight:\s*600/.test(protoUdp[1]) && /color:\s*var\(--ink-primary\)/.test(protoUdp[1]) && /background:\s*rgba\(15,\s*23,\s*42,\s*0\.12\)/.test(protoUdp[1]), '.zora-proto-tag.is-udp must use deeper neutral tonal surface + weight 600');
-	assert.ok(protoTcpDark && /rgba\(255,\s*255,\s*255,\s*0\.06\)/.test(protoTcpDark[1]) && protoUdpDark && /rgba\(255,\s*255,\s*255,\s*0\.15\)/.test(protoUdpDark[1]), 'dark mode TCP/UDP tags must use distinct neutral white alpha surfaces');
-	assert.ok(!/--accent|--ok|--warn|--danger|--proxy|--direct/i.test(protoBase[1] + protoTcp[1] + protoUdp[1] + protoTcpDark[1] + protoUdpDark[1]), '.zora-proto-tag rules must use zero accent/semantic colors');
+	assert.ok(protoQuic && /font-weight:\s*600/.test(protoQuic[1]) && /color:\s*var\(--ink-primary\)/.test(protoQuic[1]) && /background:\s*rgba\(15,\s*23,\s*42,\s*0\.16\)/.test(protoQuic[1]), '.zora-proto-tag.is-quic must use strongest neutral tonal surface + weight 600');
+	assert.ok(protoOther && /font-weight:\s*500/.test(protoOther[1]) && /color:\s*var\(--ink-secondary\)/.test(protoOther[1]) && /background:\s*rgba\(15,\s*23,\s*42,\s*0\.08\)/.test(protoOther[1]), '.zora-proto-tag.is-other must use mid neutral tonal surface + weight 500');
+	assert.ok(protoTcpDark && /rgba\(255,\s*255,\s*255,\s*0\.06\)/.test(protoTcpDark[1]) && protoUdpDark && /rgba\(255,\s*255,\s*255,\s*0\.15\)/.test(protoUdpDark[1]) && protoQuicDark && /rgba\(255,\s*255,\s*255,\s*0\.20\)/.test(protoQuicDark[1]) && protoOtherDark && /rgba\(255,\s*255,\s*255,\s*0\.10\)/.test(protoOtherDark[1]), 'dark mode TCP/UDP/QUIC/OTHER tags must use distinct neutral white alpha surfaces');
+	assert.ok(!/--accent|--ok|--warn|--danger|--proxy|--direct/i.test(protoBase[1] + protoTcp[1] + protoUdp[1] + protoQuic[1] + protoOther[1] + protoTcpDark[1] + protoUdpDark[1] + protoQuicDark[1] + protoOtherDark[1]), '.zora-proto-tag rules must use zero accent/semantic colors');
 	assert.ok(protoLf && /overflow:\s*visible/.test(protoLf[1]) && /flex-shrink:\s*0/.test(protoLf[1]), '.zora-lf-meta > .zora-proto-tag must prevent pill clipping');
 	assert.ok(dfProto && !/\b(color|border|padding)\s*:/.test(dfProto[1]), '.zora-df-proto must not override .zora-proto-tag color/border/padding');
 
-	// Both Live Flows (widgets.js) and Device Inspector Flows (inspector_flows_history.js) emit .zora-proto-tag with is-udp/is-tcp
-	assert.ok(widgetsSrc.includes('<span class="zora-proto-tag \' + (proto === \'UDP\' ? \'is-udp\' : \'is-tcp\') + \' mono">'), 'widgets.js updateLiveFlows must emit .zora-proto-tag.is-tcp / .is-udp');
-	assert.ok(inspFlowsSrc.includes('<span class="zora-df-proto zora-proto-tag \' + (proto === \'UDP\' ? \'is-udp\' : \'is-tcp\') + \' mono">'), 'inspector_flows_history.js must emit .zora-df-proto.zora-proto-tag.is-tcp / .is-udp');
+	// Live Flows (widgets.js), Device Inspector Flows (inspector_flows_history.js), and Flow Log (settings/logs.js) emit 4-way .zora-proto-tag with QUIC (UDP/443) + protocol filter selects
+	for (const [name, src] of [['widgets.js', widgetsSrc], ['inspector_flows_history.js', inspFlowsSrc], ['settings/logs.js', logsSrc]]) {
+		assert.ok(src.includes("var proto = isQuic ? 'QUIC' : rawProto.toUpperCase();"), `${name} must label UDP/443 as QUIC`);
+		assert.ok(src.includes("var protoCls = isQuic ? 'is-quic' : (rawProto === 'udp' ? 'is-udp' : (rawProto === 'tcp' ? 'is-tcp' : 'is-other'));"), `${name} must emit 4-way proto classes is-quic/is-udp/is-tcp/is-other`);
+		assert.ok(src.includes('title="QUIC (UDP/443)"'), `${name} must expose QUIC (UDP/443) tooltip`);
+	}
+	assert.ok(widgetsSrc.includes('<span class="zora-proto-tag \' + protoCls + \' mono"\' + protoTitle + \'>'), 'widgets.js updateLiveFlows must emit .zora-proto-tag with protoCls');
+	assert.ok(widgetsSrc.includes("id: 'zora-lf-proto'") && widgetsSrc.includes("zrpc.callLiveFlows('30', this.flowsMode || 'all', '', protoParam)"), 'widgets.js must render #zora-lf-proto select and pass proto to callLiveFlows');
+	assert.ok(inspFlowsSrc.includes('<span class="zora-df-proto zora-proto-tag \' + protoCls + \' mono"\' + protoTitle + \'>'), 'inspector_flows_history.js must emit .zora-df-proto.zora-proto-tag with protoCls');
+	assert.ok(inspFlowsSrc.includes('data-df-proto="1"') && inspFlowsSrc.includes("zrpc.callLiveFlows('20', 'all', ip, protoParam)"), 'inspector_flows_history.js must render [data-df-proto] select and pass proto to callLiveFlows');
+	assert.ok(logsSrc.includes('<span class="zora-proto-tag \' + protoCls + \' mono"\' + protoTitle + \'>'), 'settings/logs.js must emit .zora-proto-tag with protoCls');
+	assert.ok(logsSrc.includes('id="zora-flowlog-proto"') && logsSrc.includes("proto: (st.proto && st.proto !== 'all') ? st.proto : ''"), 'settings/logs.js must render #zora-flowlog-proto select and pass proto to callFlowLog');
+	assert.ok(settingsSrc.includes("'zora-flowlog-proto': 1"), 'settings.js SKIP_DIRTY must include zora-flowlog-proto');
+	assert.ok(rpcSrc.includes("callLiveFlows: ['liveflows', 'limit,mode,ip,proto']"), 'rpc.js callLiveFlows must include proto param');
+	assert.ok(rpcSrc.includes("method: 'flowlog', params: ['q', 'client', 'mode', 'app', 'offset', 'limit', 'proto']"), 'rpc.js callFlowLog must include proto param');
 
-	// Floating/sticky rail blur restored on :root & liquid while prefers-reduced-transparency keeps none
+	// Floating/sticky rail blur & L1 Liquid Glass optical chrome (refractive --glass-blur-2, pointer sheen, no dock isolation)
 	const rootRule = rules.find((r) => !r.media && r.selectors.includes(':root') && r.decls['--rail-backdrop']);
 	const liquidLight = rules.find((r) => !r.media && r.selectors.includes('html[data-zora-surface="liquid"]'));
 	const liquidDark = rules.find((r) => !r.media && r.selectors.includes('html[data-zora-mode="dark"][data-zora-surface="liquid"]'));
 	const rtLight = rules.find((r) => /prefers-reduced-transparency:\s*reduce/i.test(r.media) && r.selectors.includes('html[data-zora-surface="liquid"]'));
 	assert.ok(rootRule && rootRule.decls['--rail-backdrop'] === 'var(--glass-blur-2)' && rootRule.decls['--card-backdrop'] === 'none', ':root must set --rail-backdrop: var(--glass-blur-2) and keep --card-backdrop: none');
 	assert.ok(liquidLight && liquidLight.decls['--rail-backdrop'] === 'var(--glass-blur-2)' && liquidDark && liquidDark.decls['--rail-backdrop'] === 'var(--glass-blur-2)', 'liquid light/dark must set --rail-backdrop: var(--glass-blur-2)');
+	assert.ok(liquidLight && /blur\(\d+px\)\s+saturate\(\d+%\)\s+brightness\([\d.]+\)/.test(liquidLight.decls['--glass-blur-2'] || ''), 'liquid light --glass-blur-2 must define refractive blur + saturate + brightness');
+	assert.ok(liquidDark && /blur\(\d+px\)\s+saturate\(\d+%\)\s+brightness\([\d.]+\)/.test(liquidDark.decls['--glass-blur-2'] || ''), 'liquid dark --glass-blur-2 must define refractive blur + saturate + brightness');
 	assert.ok(rtLight && rtLight.decls['--rail-backdrop'] === 'none', 'prefers-reduced-transparency must keep --rail-backdrop: none');
+	assert.ok(/function initLiquidRailSheen\(\)/.test(menuSrc) && menuSrc.includes('initLiquidRailSheen();') && menuSrc.includes("'--lg-x'") && menuSrc.includes("'--lg-y'") && menuSrc.includes("'--lg-o'"), 'menu-zora.js must define and invoke initLiquidRailSheen()');
+	assert.ok(/@media \(hover: hover\) and \(pointer: fine\) and \(prefers-reduced-motion: no-preference\)\s*\{[\s\S]*?var\(--lg-x,\s*50%\) var\(--lg-y,\s*0%\)/.test(css), 'cascade.css must gate Liquid rail pointer sheen behind fine-pointer + no-reduced-motion');
 
 	const dirtyBarRule = css.match(/^\.zora-dirty-bar\s*\{([^}]*)\}/m);
 	assert.ok(dirtyBarRule && /backdrop-filter:\s*var\(--glass-blur-2\)/.test(dirtyBarRule[1]), '.zora-dirty-bar must apply backdrop-filter: var(--glass-blur-2)');

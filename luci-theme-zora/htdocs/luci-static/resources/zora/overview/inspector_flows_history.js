@@ -24,7 +24,16 @@ return baseclass.extend({
 		this._inspDevFlowsExpanded = false;
 		this._inspDevFlowsPaused = false;
 		this._inspDevFlowsBusy = false;
+		this._inspDevFlowsProto = 'all';
 		var lastFlows = [], hasLoaded = false, isLoading = false, isErr = false;
+		var protoOpts = [
+			{ k: 'all', l: Ltxt('全部协议', 'All Proto') },
+			{ k: 'tcp', l: 'TCP' },
+			{ k: 'udp', l: 'UDP' },
+			{ k: 'quic', l: 'QUIC' },
+			{ k: 'icmp', l: 'ICMP' },
+			{ k: 'other', l: Ltxt('其他', 'Other') }
+		];
 
 		box.classList.remove('is-open');
 		box.innerHTML =
@@ -35,6 +44,11 @@ return baseclass.extend({
 					'<span class="zora-df-cnt mono tabular is-hidden" data-df="cnt"></span>' +
 				'</div>' +
 				'<div class="zora-df-head-right">' +
+					'<select class="zora-select zora-df-proto-sel is-hidden" data-df-proto="1" aria-label="' + esc(Ltxt('按协议筛选', 'Filter by protocol')) + '">' +
+						protoOpts.map(function(o) {
+							return '<option value="' + esc(o.k) + '"' + (o.k === 'all' ? ' selected' : '') + '>' + esc(o.l) + '</option>';
+						}).join('') +
+					'</select>' +
 					hBtn('zora-df-pause-btn is-hidden', SVG_LIVE_PAUSE + '<span>' + esc(T('insp.flows_pause')) + '</span>', { 'data-df-pause': '1', 'aria-pressed': 'false', title: T('insp.flows_pause_tip') }) +
 					'<span class="zora-df-hint" data-df="hint">' + esc(T('insp.flows_expand')) + '</span>' +
 				'</div>' +
@@ -51,6 +65,7 @@ return baseclass.extend({
 		var bodyEl = box.querySelector('[data-df="body"]');
 		var listEl = box.querySelector('[data-df="list"]');
 		var cntEl = box.querySelector('[data-df="cnt"]');
+		var protoSel = box.querySelector('[data-df-proto]');
 		var pauseBtn = box.querySelector('[data-df-pause]');
 		var hintEl = box.querySelector('[data-df="hint"]');
 
@@ -72,6 +87,22 @@ return baseclass.extend({
 				}
 			}
 			if (hintEl) hintEl.classList.toggle('is-hidden', expanded);
+			if (protoSel) {
+				protoSel.classList.toggle('is-hidden', !expanded);
+				var curProto = self._inspDevFlowsProto || 'all';
+				if (protoSel.value !== curProto) protoSel.value = curProto;
+				var pLang = isEn() ? 'en' : 'zh';
+				if (protoSel._dfProtoLang !== pLang) {
+					protoSel._dfProtoLang = pLang;
+					var enP = (pLang === 'en');
+					setAttrIf(protoSel, 'aria-label', enP ? 'Filter by protocol' : '按协议筛选');
+					var pLabels = { all: enP ? 'All Proto' : '全部协议', tcp: 'TCP', udp: 'UDP', quic: 'QUIC', icmp: 'ICMP', other: enP ? 'Other' : '其他' };
+					for (var pi = 0; pi < protoSel.options.length; pi++) {
+						var opt = protoSel.options[pi], lbl = pLabels[opt.value];
+						if (lbl && opt.textContent !== lbl) opt.textContent = lbl;
+					}
+				}
+			}
 			if (pauseBtn) {
 				pauseBtn.classList.toggle('is-hidden', !expanded);
 				pauseBtn.classList.toggle('is-paused', paused);
@@ -94,7 +125,7 @@ return baseclass.extend({
 			if (self._inspDevFlowsToken !== token || !document.body.contains(box) || !listEl) return;
 			flows = asArr(flows);
 			var en = isEn(), loadingFirst = isLoading && !hasLoaded;
-			var sig = (en ? 'en' : 'zh') + '|' + (loadingFirst ? 'L' : (errFlag ? 'E' : 'O')) + '|' + flows.map(function(f) {
+			var sig = (en ? 'en' : 'zh') + '|' + (self._inspDevFlowsProto || 'all') + '|' + (loadingFirst ? 'L' : (errFlag ? 'E' : 'O')) + '|' + flows.map(function(f) {
 				return [f.domain || '', f.dst_ip || '', f.dst_port || 0, f.dst_geo || f.geo || '', f.dst_cc || f.cc || '', f.network || '', f.is_direct ? 1 : 0, f.is_final ? 1 : 0, f.outbound || '', f.node || '', f.app || '', f.bytes || 0, Number(f.up_bps) || 0, Number(f.dn_bps) || 0].join('~');
 			}).join('|');
 			if (listEl._dfListSig === sig) return;
@@ -123,13 +154,17 @@ return baseclass.extend({
 				var dstGeoHtml = (rawGeo || rawCc) ? fmtGeoHtml(rawGeo, rawCc) : '';
 				var target = domName || dstAddr || '—';
 				var targetTip = ((domName && dstAddr) ? (domName + ' (' + dstAddr + ')') : target) + (dstGeo ? (' · ' + dstGeo) : '');
-				var proto = String(f.network || 'tcp').toUpperCase();
+				var rawProto = String(f.network || 'tcp').trim().toLowerCase() || 'tcp';
+				var isQuic = (rawProto === 'udp' && Number(f.dst_port) === 443);
+				var proto = isQuic ? 'QUIC' : rawProto.toUpperCase();
+				var protoCls = isQuic ? 'is-quic' : (rawProto === 'udp' ? 'is-udp' : (rawProto === 'tcp' ? 'is-tcp' : 'is-other'));
+				var protoTitle = isQuic ? ' title="QUIC (UDP/443)"' : '';
 				var routeCls = f.is_final ? 'is-final' : (f.is_direct ? 'is-direct' : 'is-proxy');
 				var routeTxt = f.is_final ? 'Final' : (f.is_direct ? T('common.direct') : (zrpc.stripEmoji(f.outbound) || zrpc.stripEmoji(f.node) || T('common.proxy')));
 				var rawApp = String(f.app || '').trim();
 				var appTxt = (rawApp && rawApp !== '未识别' && rawApp !== 'Unclassified') ? formatAppName(rawApp) : '';
 
-				var line2Meta = ['<span class="zora-df-proto zora-proto-tag ' + (proto === 'UDP' ? 'is-udp' : 'is-tcp') + ' mono">' + esc(proto) + '</span>'];
+				var line2Meta = ['<span class="zora-df-proto zora-proto-tag ' + protoCls + ' mono"' + protoTitle + '>' + esc(proto) + '</span>'];
 				if (dstAddr) {
 					line2Meta.push(hBtn('zora-df-ip-copy mono tabular', esc(dstAddr), { 'data-df-copy': dstAddr, title: T('insp.flows_copy_tip', { addr: dstAddr }) }));
 				} else {
@@ -177,27 +212,29 @@ return baseclass.extend({
 			renderList(lastFlows, false);
 		};
 
-		var loadDevFlows = function(silent) {
+		var loadDevFlows = function(silent, force) {
 			if (self._inspDevFlowsToken !== token || !document.body.contains(box) || !self._inspDevFlowsExpanded) return;
-			if (self._inspDevFlowsBusy) return;
+			if (self._inspDevFlowsBusy && !force) return;
 			self._inspDevFlowsBusy = true;
 			var mySeq = ++reqSeq;
+			var protoParam = (self._inspDevFlowsProto && self._inspDevFlowsProto !== 'all') ? self._inspDevFlowsProto : '';
 			isLoading = true;
 			if (!hasLoaded) {
 				syncHeader(lastFlows);
 				renderList(lastFlows, false);
 			}
-			zrpc.callLiveFlows('20', 'all', ip).then(function(res) {
+			zrpc.callLiveFlows('20', 'all', ip, protoParam).then(function(res) {
 				if (self._inspDevFlowsToken !== token) return;
+				if (mySeq !== reqSeq) return;
 				self._inspDevFlowsBusy = false;
 				isLoading = false;
-				if (mySeq !== reqSeq) return;
 				applyDevFlows(res, silent);
 			}).catch(function() {
 				if (self._inspDevFlowsToken !== token) return;
+				if (mySeq !== reqSeq) return;
 				self._inspDevFlowsBusy = false;
 				isLoading = false;
-				if (mySeq !== reqSeq || !document.body.contains(box) || !self._inspDevFlowsExpanded) return;
+				if (!document.body.contains(box) || !self._inspDevFlowsExpanded) return;
 				if (!hasLoaded) {
 					isErr = true;
 					syncHeader([]);
@@ -226,15 +263,24 @@ return baseclass.extend({
 
 		if (headEl) {
 			headEl.addEventListener('click', function(ev) {
-				if (ev && ev.target && ev.target.closest('[data-df-pause]')) return;
+				if (ev && ev.target && ev.target.closest('[data-df-pause], [data-df-proto]')) return;
 				toggleExpand();
 			});
 			headEl.addEventListener('keydown', function(ev) {
-				if (ev && ev.target && ev.target.closest('[data-df-pause]')) return;
+				if (ev && ev.target && ev.target.closest('[data-df-pause], [data-df-proto]')) return;
 				if (ev && (ev.key === 'Enter' || ev.key === ' ')) {
 					ev.preventDefault();
 					toggleExpand();
 				}
+			});
+		}
+		if (protoSel) {
+			protoSel.addEventListener('click', function(ev) { if (ev) ev.stopPropagation(); });
+			protoSel.addEventListener('keydown', function(ev) { if (ev) ev.stopPropagation(); });
+			protoSel.addEventListener('change', function(ev) {
+				if (ev) ev.stopPropagation();
+				self._inspDevFlowsProto = protoSel.value || 'all';
+				if (self._inspDevFlowsExpanded) loadDevFlows(false, true);
 			});
 		}
 		if (pauseBtn) {
@@ -256,6 +302,10 @@ return baseclass.extend({
 		}
 
 		this._inspDevFlowsApply = function(res, silent) {
+			if (self._inspDevFlowsProto && self._inspDevFlowsProto !== 'all') {
+				if (self._inspDevFlowsExpanded) loadDevFlows(true);
+				return;
+			}
 			reqSeq++;
 			applyDevFlows(res, silent);
 		};

@@ -468,7 +468,7 @@ var RPC_DEFS = {
 	callAppSeed: ['appseed', '', 1], callCapabilities: ['capabilities'], callModulesSnapshot: ['modules_snapshot', 'wants'],
 	callProxyLedger: ['proxyledger', 'range,show_stale'], callProxyLedgerPrune: ['proxyledgerprune', 'mode', 1],
 	callProxyMap: ['proxymap'], callDeviceTimeline: ['devicetimeline'], callDeviceTraffic: ['devicetraffic', 'ip,day'],
-	callAutoDirectView: ['autodirectview'], callAutoDirectStatus: ['autodirectstatus', '', 1], callLiveFlows: ['liveflows', 'limit,mode,ip'], callWanPulse: ['wanpulse'],
+	callAutoDirectView: ['autodirectview'], callAutoDirectStatus: ['autodirectstatus', '', 1], callLiveFlows: ['liveflows', 'limit,mode,ip,proto'], callWanPulse: ['wanpulse'],
 	callWanPulseSeries: ['wanpulseseries', 'span,start_ts,end_ts,max_points'],
 	callIngressRadar: ['ingressradar'], callDnsRadar: ['dnsradar', 'range'], callGroupList: ['grouplist'],
 	callPortList: ['portlist'], callPortPresets: ['portpresets'], callDomainHits: ['domainhits', 'limit,range'],
@@ -539,16 +539,19 @@ function callDnsLog(opts) {
 		o.limit != null ? String(o.limit) : '50'
 	);
 }
-var _callFlowLog = rpc.declare({ object: 'zora.core', method: 'flowlog', params: ['q', 'client', 'mode', 'app', 'offset', 'limit'] });
+var _callFlowLog = rpc.declare({ object: 'zora.core', method: 'flowlog', params: ['q', 'client', 'mode', 'app', 'offset', 'limit', 'proto'] });
 function callFlowLog(opts) {
 	var o = (opts && typeof opts === 'object') ? opts : {};
+	var proto = o.proto != null ? String(o.proto).trim() : '';
+	if (proto.toLowerCase() === 'all') proto = '';
 	return _callFlowLog(
 		o.q != null ? String(o.q) : '',
 		o.client != null ? String(o.client) : '',
 		o.mode != null ? String(o.mode) : '',
 		o.app != null ? String(o.app) : '',
 		o.offset != null ? String(o.offset) : '0',
-		o.limit != null ? String(o.limit) : '50'
+		o.limit != null ? String(o.limit) : '50',
+		proto
 	);
 }
 

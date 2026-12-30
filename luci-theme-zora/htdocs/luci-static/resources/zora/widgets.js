@@ -1174,7 +1174,7 @@ return baseclass.extend({
 	create: function(ov) {
 		var inst = Object.create(this);
 		Object.assign(inst, {
-			ov: ov, data: {}, flowsMode: 'all', flowsFrozen: false, dnsTab: 'samples', dnsRange: '24h', dnsHitsView: 'top', dnsFrozen: false,
+			ov: ov, data: {}, flowsMode: 'all', flowsProto: 'all', flowsFrozen: false, dnsTab: 'samples', dnsRange: '24h', dnsHitsView: 'top', dnsFrozen: false,
 			_dnsLiveTimer: null, _dnsLiveIntervalMs: 0, _dnsInFlight: false, _lfLiveBusy: false, editingGroupId: null, _flowsSeq: 0, _classifyTarget: null,
 			_adDryOpen: false, _adDryPending: false, _adDryDismissed: false, _adDryTimers: [],
 			groupDrawerEl: null, classifyModalEl: null, splitDrawerEl: null, _classifyKeepInspector: false,
@@ -1256,11 +1256,11 @@ return baseclass.extend({
 		if (!snap || typeof snap !== 'object') return;
 		var mods = snap.modules || {}, self = this;
 		Object.keys(mods).forEach(function(k) {
-			if (k === 'live_flows' && (self.flowsFrozen || self.flowsMode !== 'all')) return;
+			if (k === 'live_flows' && (self.flowsFrozen || self.flowsMode !== 'all' || self.flowsProto !== 'all')) return;
 			if (k === 'dns_radar' && (self.dnsFrozen || (self.dnsRange && self.dnsRange !== '24h'))) return;
 			self.data[k] = mods[k];
 		});
-		if (mods.live_flows && this.flowsMode !== 'all' && !this.flowsFrozen && this.ov.isWidgetVisible('live_flows')) this.refreshLiveFlows(true, false);
+		if (mods.live_flows && (this.flowsMode !== 'all' || this.flowsProto !== 'all') && !this.flowsFrozen && this.ov.isWidgetVisible('live_flows')) this.refreshLiveFlows(true, false);
 		if (mods.dns_radar && this.dnsRange && this.dnsRange !== '24h' && !this.dnsFrozen && this.ov.isWidgetVisible('dns_radar')) this.refreshDnsRadar(true);
 	},
 
@@ -1442,12 +1442,32 @@ return baseclass.extend({
 				if (!self.flowsFrozen) self.refreshLiveFlows(false, true);
 				toast(self.flowsFrozen ? (isEn ? 'Live flows paused' : '实时流已暂停') : (isEn ? 'Live flows resumed' : '实时流已恢复'));
 			});
+			var protoSel = E('select', {
+				'class': 'zora-select zora-lf-proto-sel', id: 'zora-lf-proto',
+				'aria-label': L('按协议筛选', 'Filter by protocol'),
+				change: function(ev) {
+					self.flowsProto = (ev.currentTarget && ev.currentTarget.value) || 'all';
+					self.updateLiveFlowsHeader();
+					self.refreshLiveFlows(false, true);
+				}
+			}, [
+				{ k: 'all', l: L('全部协议', 'All Proto') },
+				{ k: 'tcp', l: 'TCP' },
+				{ k: 'udp', l: 'UDP' },
+				{ k: 'quic', l: 'QUIC' },
+				{ k: 'icmp', l: 'ICMP' },
+				{ k: 'other', l: L('其他', 'Other') }
+			].map(function(o) {
+				var attrs = { value: o.k };
+				if (self.flowsProto === o.k) attrs.selected = 'selected';
+				return E('option', attrs, o.l);
+			}));
 			return shell(meta.title || zi18n.t('card.live_flows.title'), [E('span', { 'class': 'badge-pill is-accent', id: 'zora-lf-mode' }, en ? 'Split' : '分流')], [
 				E('div', { 'class': 'seg-control zora-mini-seg', id: 'zora-lf-filters' }, [
 					{ k: 'all', l: en ? 'All' : '全部' }, { k: 'proxy', l: en ? 'Proxy' : '代理' }, { k: 'direct', l: en ? 'Direct' : '直连' }, { k: 'final', l: 'Final' }
 				].map(function(o) {
 					return E('button', { type: 'button', 'class': 'seg-btn' + (self.flowsMode === o.k ? ' is-active' : ''), 'data-lf-filter': o.k, click: function() { self.flowsMode = o.k; self.updateLiveFlowsHeader(); self.refreshLiveFlows(false, true); } }, o.l);
-				})), freezeBtn
+				})), protoSel, freezeBtn
 			], 'zora-lf-body');
 		}
 		if (id === 'dns_radar') {
@@ -3363,7 +3383,8 @@ return baseclass.extend({
 	refreshLiveFlows: function(silent, force, btn) {
 		var self = this, seq = ++this._flowsSeq, startTs = Date.now();
 		if (btn) { btn.disabled = true; btn.classList.add('is-spinning'); }
-		return safeCall(zrpc.callLiveFlows('30', this.flowsMode || 'all', '')).then(function(res) {
+		var protoParam = (this.flowsProto && this.flowsProto !== 'all') ? this.flowsProto : '';
+		return safeCall(zrpc.callLiveFlows('30', this.flowsMode || 'all', '', protoParam)).then(function(res) {
 			if (seq !== self._flowsSeq) return;
 			if (res && res.success !== false) { self.data.live_flows = res; self.updateLiveFlows(!!force); if (!silent) toast(zi18n.isEn() ? 'Flows refreshed' : '连接已刷新', 'ok'); }
 		}).finally(function() { finishSpin(btn, startTs); });
@@ -3371,7 +3392,7 @@ return baseclass.extend({
 
 	tickLiveFlows: function(didSlow) {
 		var self = this;
-		if (didSlow && this.flowsMode === 'all') return;
+		if (didSlow && this.flowsMode === 'all' && this.flowsProto === 'all') return;
 		if (document.hidden || this.flowsFrozen || this._lfLiveBusy) return;
 		if (this.ov && (this.ov.surface !== 'dashboard' || this.ov.livePaused || !this.ov.isWidgetVisible('live_flows'))) return;
 		var box = document.getElementById('zora-lf-body');
@@ -3407,6 +3428,18 @@ return baseclass.extend({
 				b.classList.toggle('is-active', self.flowsMode === k);
 			});
 		}
+		var protoEl = ov.byId('zora-lf-proto');
+		if (protoEl) {
+			var curProto = this.flowsProto || 'all';
+			if (protoEl.value !== curProto) protoEl.value = curProto;
+			var protoAria = en ? 'Filter by protocol' : '按协议筛选';
+			if (protoEl.getAttribute('aria-label') !== protoAria) protoEl.setAttribute('aria-label', protoAria);
+			var protoLabels = { all: en ? 'All Proto' : '全部协议', tcp: 'TCP', udp: 'UDP', quic: 'QUIC', icmp: 'ICMP', other: en ? 'Other' : '其他' };
+			for (var pi = 0; pi < protoEl.options.length; pi++) {
+				var pOpt = protoEl.options[pi], pLbl = protoLabels[pOpt.value];
+				if (pLbl && pOpt.textContent !== pLbl) pOpt.textContent = pLbl;
+			}
+		}
 		syncFreezeBtn(ov.byId('zora-lf-freeze'), this.flowsFrozen, '_lfFreezeSig');
 		var lfLogBtn = ov.byId('zora-lf-open-log');
 		if (lfLogBtn) { var lfLbl = zi18n.t('logs.open_flow_log'); if (lfLogBtn.textContent !== lfLbl) lfLogBtn.textContent = lfLbl; }
@@ -3419,9 +3452,9 @@ return baseclass.extend({
 		var d = this.data.live_flows;
 		if (!d) { safeHtmlPatch(box, '_lfSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))) + cardLogLinkHtml('flows'); }); return; }
 		var flows = Array.isArray(d.flows) ? d.flows : [];
-		if (!flows.length) { safeHtmlPatch(box, '_lfSig', 'empty:' + lang + ':' + this.flowsMode, function() { return emptyBox(en ? 'No active flows matching filter' : '当前筛选条件下暂无活跃连接') + cardLogLinkHtml('flows'); }); return; }
+		if (!flows.length) { safeHtmlPatch(box, '_lfSig', 'empty:' + lang + ':' + this.flowsMode + ':' + (this.flowsProto || 'all'), function() { return emptyBox(en ? 'No active flows matching filter' : '当前筛选条件下暂无活跃连接') + cardLogLinkHtml('flows'); }); return; }
 
-		var lfSig = lang + '|' + this.flowsMode + '|' + flows.map(function(f) {
+		var lfSig = lang + '|' + this.flowsMode + '|' + (this.flowsProto || 'all') + '|' + flows.map(function(f) {
 			var rk = f.is_final ? 'F' : (f.is_direct ? 'D' : ('P:' + (f.outbound || '') + ':' + (f.node || '')));
 			var upBps = Number(f.up_bps) || 0, dnBps = Number(f.dn_bps) || 0;
 			return [f.src_ip || '', f.src_port || 0, f.dev_name || '', f.ingress || '', f.ingress_tag || '', f.dst_ip || '', f.dst_port || 0, f.dst_geo || '', f.domain || '', f.network || '', f.app || '', f.app_class || f.class || '', rk, f.bytes || 0, f.dn || 0, f.up || 0, dnBps, upBps].join('~');
@@ -3447,7 +3480,11 @@ return baseclass.extend({
 				if (dnBps > 0) rateParts.push('<span class="zora-dir-dn">&darr; ' + esc(fmtRate(dnBps)) + '</span>');
 				if (upBps > 0) rateParts.push('<span class="zora-dir-up">&uarr; ' + esc(fmtRate(upBps)) + '</span>');
 				var rateEl = rateParts.length ? ('<span class="zora-lf-rate tabular" data-tip="' + esc(liveTip) + '">' + rateParts.join('') + '</span>') : '';
-				var proto = String(f.network || 'tcp').toUpperCase();
+				var rawProto = String(f.network || 'tcp').trim().toLowerCase() || 'tcp';
+				var isQuic = (rawProto === 'udp' && Number(f.dst_port) === 443);
+				var proto = isQuic ? 'QUIC' : rawProto.toUpperCase();
+				var protoCls = isQuic ? 'is-quic' : (rawProto === 'udp' ? 'is-udp' : (rawProto === 'tcp' ? 'is-tcp' : 'is-other'));
+				var protoTitle = isQuic ? ' title="QUIC (UDP/443)"' : '';
 
 				return '<div class="zora-lf-row' + (liveBps > 0 ? ' is-active-rate' : '') + '"><div class="zora-lf-line1">' +
 					liveDotEl +
@@ -3456,7 +3493,7 @@ return baseclass.extend({
 					'<span class="zora-lf-target mono" title="' + esc((dom ? (dom + ' (' + dstAddr + ')') : dstAddr) + (dstGeo ? (' · ' + dstGeo) : '')) + '">' + esc(dom || dstAddr) + '</span>' + appEl + '</div>' +
 					'<div class="zora-lf-line2" style="flex-wrap:nowrap;gap:6px;min-width:0;">' +
 						'<div class="zora-lf-meta tabular" style="flex-wrap:nowrap;overflow:hidden;min-width:0;gap:5px;white-space:nowrap;">' +
-							'<span class="zora-proto-tag ' + (proto === 'UDP' ? 'is-udp' : 'is-tcp') + ' mono">' + esc(proto) + '</span><span style="opacity:0.35;flex-shrink:0;">·</span>' +
+							'<span class="zora-proto-tag ' + protoCls + ' mono"' + protoTitle + '>' + esc(proto) + '</span><span style="opacity:0.35;flex-shrink:0;">·</span>' +
 							'<span style="display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden;color:' + routeColor + ';font-weight:500;" title="' + esc(routeText) + '"><span class="zora-status-dot"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(routeText) + '</span></span>' +
 							(dstGeo ? ('<span style="opacity:0.35;flex-shrink:0;">·</span><span class="zora-lf-geo zora-muted-note" style="font-size:inherit;" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span>') : '') +
 							'<span style="opacity:0.35;flex-shrink:0;">·</span><span class="mono zora-muted-note tabular" style="flex-shrink:0;" title="' + esc(bytesTip) + '">' + fmtBytes(f.bytes || 0) + '</span>' + rateEl + '</div>' +
