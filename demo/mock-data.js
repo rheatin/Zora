@@ -1103,11 +1103,70 @@
 			case 'wanpulseseries': return buildWanPulseSeries(p);
 			case 'liveflows': return buildLiveFlows(p);
 			case 'flows': return buildLiveFlows(p);
-			case 'appstats':
-				var ar = String(p.range || 'today'), am = ar === '7d' || ar === 'week' ? 6.4 : (ar === 'this_week' ? 4.2 : (ar === 'this_month' || ar === '30d' ? 14.5 : (ar === 'all' ? 28.0 : (ar === 'custom' ? 3.2 : 1.0))));
-				var scaledApps = APPS.map(function (a) { return Object.assign({}, a, { bytes: Math.round(a.bytes * am), direct: Math.round(a.direct * am), proxy: Math.round(a.proxy * am), dd: Math.round(a.dd * am), du: Math.round(a.du * am), pd: Math.round(a.pd * am), pu: Math.round(a.pu * am), dd_bytes: Math.round(a.dd * am), du_bytes: Math.round(a.du * am), pd_bytes: Math.round(a.pd * am), pu_bytes: Math.round(a.pu * am), dn_bytes: Math.round(a.dn_bytes * am), up_bytes: Math.round(a.up_bytes * am), hits: Math.round(a.hits * am), mins: Math.round(a.mins * (ar === '7d' ? 5.2 : 1)) }); });
+			case 'appstats': {
+				var ar = String(p.range || 'today');
+				var am = ar === '7d' || ar === 'week' ? 6.4 : (ar === 'this_week' ? 4.2 : (ar === 'this_month' || ar === '30d' ? 14.5 : (ar === 'all' ? 28.0 : (ar === 'custom' ? 3.2 : (ar === 'yesterday' ? 0.9 : 1.0)))));
+				var scaledApps = APPS.map(function (a) {
+					var dd = Math.round(a.dd * am), du = Math.round(a.du * am), pd = Math.round(a.pd * am), pu = Math.round(a.pu * am);
+					var b = dd + du + pd + pu;
+					return Object.assign({}, a, { bytes: b, direct: dd + du, proxy: pd + pu, dd: dd, du: du, pd: pd, pu: pu, dd_bytes: dd, du_bytes: du, pd_bytes: pd, pu_bytes: pu, dn_bytes: dd + pd, up_bytes: du + pu, hits: Math.round(a.hits * am), mins: Math.round(a.mins * (ar === '7d' || ar === 'week' ? 5.2 : (ar === 'all' ? 18 : 1))) });
+				});
+				var perAppMap = {}, devBuckets = {};
+				var appDevWeights = {
+					'YouTube': [[0, 0.34], [1, 0.22], [2, 0.32], [5, 0.12]],
+					'Apple': [[0, 0.36], [1, 0.28], [2, 0.16], [5, 0.12], [6, 0.08]],
+					'Netflix': [[2, 0.72], [0, 0.18], [5, 0.10]],
+					'GitHub': [[0, 0.68], [3, 0.32]],
+					'Steam': [[4, 0.76], [0, 0.24]],
+					'微信': [[1, 0.56], [0, 0.30], [5, 0.14]],
+					'Bilibili': [[1, 0.42], [2, 0.36], [0, 0.22]],
+					'ChatGPT': [[0, 0.72], [1, 0.28]],
+					'Google': [[0, 0.46], [1, 0.28], [2, 0.14], [5, 0.12]],
+					'Docker': [[3, 0.64], [0, 0.36]],
+					'Zoom': [[0, 0.70], [1, 0.30]],
+					'Spotify': [[1, 0.44], [6, 0.36], [0, 0.20]]
+				};
+				scaledApps.forEach(function (a) {
+					var dist = appDevWeights[a.name] || [[0, 0.5], [1, 0.5]];
+					var pa = [];
+					dist.forEach(function (pair) {
+						var dv = DEVICES[pair[0]], w = pair[1];
+						if (!dv) return;
+						var dd = Math.round(a.dd_bytes * w), du = Math.round(a.du_bytes * w), pd = Math.round(a.pd_bytes * w), pu = Math.round(a.pu_bytes * w);
+						var b = dd + du + pd + pu;
+						if (b <= 0) return;
+						pa.push({ ip: dv.ip, bytes: b });
+						var slot = devBuckets[dv.ip] || (devBuckets[dv.ip] = { ip: dv.ip, mac: dv.mac, name: dv.host, vendor: dv.vendor, bytes: 0, up_bytes: 0, dn_bytes: 0, dd_bytes: 0, du_bytes: 0, pd_bytes: 0, pu_bytes: 0, apps: [] });
+						slot.bytes += b; slot.dd_bytes += dd; slot.du_bytes += du; slot.pd_bytes += pd; slot.pu_bytes += pu;
+						slot.dn_bytes += dd + pd; slot.up_bytes += du + pu;
+						slot.apps.push({ name: a.name, class: a.class || '', bytes: b });
+					});
+					pa.sort(function (x, y) { return y.bytes - x.bytes; });
+					perAppMap[a.name] = pa;
+				});
+				var devListOut = Object.keys(devBuckets).map(function (k) {
+					var s = devBuckets[k];
+					s.apps.sort(function (x, y) { return y.bytes - x.bytes; });
+					return s;
+				}).sort(function (x, y) { return y.bytes - x.bytes; });
+				var totalB = scaledApps.reduce(function (s, a) { return s + a.bytes; }, 0);
+				var totalDn = scaledApps.reduce(function (s, a) { return s + a.dn_bytes; }, 0);
+				var totalUp = scaledApps.reduce(function (s, a) { return s + a.up_bytes; }, 0);
+				var proxyTot = scaledApps.reduce(function (s, a) { return s + a.proxy; }, 0);
 				var availDays = []; for (var di = 0; di < 14; di++) availDays.push(fmtYmd(new Date(Date.now() - di * 86400000)));
-				return { success: true, running: true, range: ar, apps: scaledApps, total: scaledApps.reduce(function (a, b) { return a + b.bytes; }, 0), avail_days: availDays };
+				var todayStr = fmtYmd(new Date());
+				return {
+					success: true, running: true, range: ar, day: todayStr,
+					requested_start: p.start || todayStr, requested_end: p.end || todayStr,
+					granularity: ar === 'all' || ar === 'this_month' || ar === '30d' ? 'daily' : 'hourly',
+					hourly_available: ar !== 'all' && ar !== 'this_month' && ar !== '30d',
+					hourly_days: 7, fallback_daily_only: false,
+					apps: scaledApps, dev: devListOut, per_app: perAppMap,
+					proxy: [], proxy_total: proxyTot,
+					total: totalB, total_bytes: totalB, total_dn_bytes: totalDn, total_up_bytes: totalUp,
+					avail_days: availDays
+				};
+			}
 			case 'applist': return { success: true, running: true, apps: APPS };
 			case 'devapps': return buildDevApps(p);
 			case 'appendpoints': return buildAppEndpoints(p);
