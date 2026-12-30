@@ -3717,7 +3717,7 @@ check('P6.34 Recalibrated x86_64-musl SQLite + 1s RAM/Flash budget calculator & 
 		() => ({ hasSqlite: true, has1s: true })
 	);
 
-	// Empirical PVE CT 102 x86_64-musl (mallocng) measured presets (MiB)
+	// Empirical PVE CT 102 x86_64-musl (mallocng) Step 2 measured presets (SQLite-only history.db + logs.db, MiB)
 	const baseLogs = { ld: 35, dh: 30, wp: 7, kb: 256, ev: 800, dl: 2000, fl: 2000, ts2s: 5, bsec: 60, tsH: 24, tsF: 50, tsA: 0 };
 	assert.ok(
 		i18nSrc.includes('1s/2s {m2s}'),
@@ -3731,55 +3731,120 @@ check('P6.34 Recalibrated x86_64-musl SQLite + 1s RAM/Flash budget calculator & 
 	);
 	const sqOnly = calcPolicyBudget(
 		{ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 },
-		{ hasSqlite: true, has1s: true, sqliteOnly: true }
+		{ hasSqlite: true, has1s: true, sqliteOnly: true, storageTier: 'balanced' }
 	);
 	assert.equal(sqOnly.sqliteOnly, true);
-	assert.equal(sqOnly.jsonFlash, 0, 'SQLite-only history must drop the eliminated JSON dual-write flash term');
+	assert.equal(sqOnly.jsonFlash, 0, 'SQLite-only history must have 0 legacy JSON flash');
+	assert.equal(sqOnly.storageTier, 'balanced');
+
+	// 2a) ALL 6 measured Step 2 history.db presets (steady main + 900s -wal + 32 KiB -shm) within ±2.0%
 	const presets = [
-		{ name: 'default_7d',     p: { ...baseLogs, '1m': 7,  '1h': 30,  '1d': 90,  app: 7,   pr: 7   }, sqliteMeas: 3.20,  jsonMeas: 2.19 },
-		{ name: 'balanced_30d',   p: { ...baseLogs, '1m': 30, '1h': 30,  '1d': 90,  app: 30,  pr: 30  }, sqliteMeas: 8.81,  jsonMeas: 6.60 },
-		{ name: 'halfyear_180d',  p: { ...baseLogs, '1m': 30, '1h': 180, '1d': 365, app: 180, pr: 180 }, sqliteMeas: 31.26, jsonMeas: 21.47 },
-		{ name: 'year_365d',      p: { ...baseLogs, '1m': 30, '1h': 365, '1d': 365, app: 365, pr: 365 }, sqliteMeas: 47.39, jsonMeas: 31.91 },
-		{ name: 'year_ui_preset', p: { ...baseLogs, '1m': 60, '1h': 365, '1d': 730, app: 365, pr: 365 }, sqliteMeas: 49.19, jsonMeas: 34.09 }
+		{ name: 'tier_tiny',      p: { ...baseLogs, '1m': 3,  '1h': 14,  '1d': 60,  app: 3,   pr: 3   }, tier: 'tiny',     sqliteMeas: 1.91  },
+		{ name: 'default_7d',     p: { ...baseLogs, '1m': 7,  '1h': 30,  '1d': 90,  app: 7,   pr: 7   }, tier: 'balanced', sqliteMeas: 3.57  },
+		{ name: 'balanced_30d',   p: { ...baseLogs, '1m': 30, '1h': 30,  '1d': 90,  app: 30,  pr: 30  }, tier: 'balanced', sqliteMeas: 10.08 },
+		{ name: 'halfyear_180d',  p: { ...baseLogs, '1m': 30, '1h': 180, '1d': 365, app: 180, pr: 180 }, tier: 'archive',  sqliteMeas: 34.82 },
+		{ name: 'year_365d',      p: { ...baseLogs, '1m': 30, '1h': 365, '1d': 365, app: 365, pr: 365 }, tier: 'archive',  sqliteMeas: 51.56 },
+		{ name: 'year_ui_preset', p: { ...baseLogs, '1m': 60, '1h': 365, '1d': 730, app: 365, pr: 365 }, tier: 'archive',  sqliteMeas: 53.17 }
 	];
 	for (const c of presets) {
-		const r = calcPolicyBudget(c.p, { hasSqlite: true, has1s: true });
+		const r = calcPolicyBudget(c.p, { hasSqlite: true, has1s: true, storageTier: c.tier });
 		const sqErr = Math.abs(r.sqliteFlash - c.sqliteMeas) / c.sqliteMeas;
-		const jsErr = Math.abs(r.jsonFlash - c.jsonMeas) / c.jsonMeas;
-		const totMeas = c.sqliteMeas + c.jsonMeas;
-		const totEst = r.sqliteFlash + r.jsonFlash;
-		const totErr = Math.abs(totEst - totMeas) / totMeas;
-		assert.ok(sqErr <= 0.03, `${c.name} sqliteFlash ${r.sqliteFlash.toFixed(2)} vs measured ${c.sqliteMeas} exceeded 3% (${(sqErr * 100).toFixed(2)}%)`);
-		assert.ok(jsErr <= 0.03, `${c.name} jsonFlash ${r.jsonFlash.toFixed(2)} vs measured ${c.jsonMeas} exceeded 3% (${(jsErr * 100).toFixed(2)}%)`);
-		assert.ok(totErr <= 0.03, `${c.name} total SQLite+JSON flash ${totEst.toFixed(2)} vs measured ${totMeas.toFixed(2)} exceeded 3% (${(totErr * 100).toFixed(2)}%)`);
+		assert.ok(sqErr <= 0.02, `${c.name} sqliteFlash ${r.sqliteFlash.toFixed(3)} vs measured ${c.sqliteMeas} exceeded 2% (${(sqErr * 100).toFixed(2)}%)`);
+		assert.equal(r.jsonFlash, 0, `${c.name} must have 0 legacy JSON flash`);
+		assert.equal(r.sqliteOnly, true);
 		assert.equal(r.hasSqlite, true);
-		assert.equal(r.has1s, true);
+		assert.equal(r.storageTier, c.tier);
+		assert.equal(r.has1s, c.tier !== 'tiny');
 		assert.equal(r.genDisk, r.genFlash);
 		assert.equal(r.ram2s, r.ram2sTyp);
 		assert.equal(r.ramAgg, r.ramAggTyp);
 	}
 
+	// 2b) logs.db flash accuracy across dns / flow / evlog sweeps (within ±2.0% for all >= 0.23 MiB checkpoints)
+	const logsSweeps = [
+		{ name: '2k_dns',   dl: 2000,  fl: 0,     ev: 0,    meas: 0.23 },
+		{ name: '20k_dns',  dl: 20000, fl: 0,     ev: 0,    meas: 1.77 },
+		{ name: '50k_dns',  dl: 50000, fl: 0,     ev: 0,    meas: 4.40 },
+		{ name: '2k_flow',  dl: 0,     fl: 2000,  ev: 0,    meas: 0.30 },
+		{ name: '20k_flow', dl: 0,     fl: 20000, ev: 0,    meas: 2.45 },
+		{ name: '50k_flow', dl: 0,     fl: 50000, ev: 0,    meas: 6.13 },
+		{ name: '5k_ev',    dl: 0,     fl: 0,     ev: 5000, meas: 1.10 }
+	];
+	for (const s of logsSweeps) {
+		const r = calcPolicyBudget(
+			{ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, dl: s.dl, fl: s.fl, ev: s.ev },
+			{ storageTier: 'balanced', has1s: true }
+		);
+		const err = Math.abs(r.logsDbFlash - s.meas) / s.meas;
+		assert.ok(err <= 0.02, `logs.db ${s.name} flash ${r.logsDbFlash.toFixed(4)} vs measured ${s.meas} exceeded 2% (${(err * 100).toFixed(2)}%)`);
+	}
+	const ev500 = calcPolicyBudget(
+		{ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, dl: 0, fl: 0, ev: 500 },
+		{ storageTier: 'balanced', has1s: true }
+	);
+	assert.ok(Math.abs(ev500.logsDbFlash - 0.17) <= 0.01, `logs.db 500_ev flash ${ev500.logsDbFlash.toFixed(4)} should be within 0.01 MiB of 0.17 MiB`);
+	const combLogs = calcPolicyBudget(
+		{ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, dl: 2000, fl: 2000, ev: 1500 },
+		{ storageTier: 'balanced', has1s: true }
+	);
+	assert.ok(Math.abs(combLogs.logsDbFlash - 0.75) <= 0.05, `logs.db combined default truncated ${combLogs.logsDbFlash.toFixed(3)} should track 0.75 MiB`);
+	assert.ok(Math.abs((combLogs.logsDbFlash + combLogs.logsDbWal) - 1.10) <= 0.05, `logs.db combined pre-ckpt active WAL ${(combLogs.logsDbFlash + combLogs.logsDbWal).toFixed(3)} should track 1.10 MiB`);
+	assert.ok(combLogs.diskPeak > combLogs.diskTotal, 'Balanced diskPeak must include logs.db active WAL headroom');
+
+	// 2c) Tiny tier moves logs.db from Flash to RAM/tmpfs and uses cache_size=-512 HistoryDb/LogsDb RSS
+	const tinyLow = calcPolicyBudget(
+		{ ...baseLogs, '1m': 3, '1h': 14, '1d': 60, app: 3, pr: 3, dl: 2000, fl: 2000, ev: 1500 },
+		{ storageTier: 'tiny', has1s: true }
+	);
+	const tinyHigh = calcPolicyBudget(
+		{ ...baseLogs, '1m': 3, '1h': 14, '1d': 60, app: 3, pr: 3, dl: 20000, fl: 2000, ev: 1500 },
+		{ storageTier: 'tiny', has1s: true }
+	);
+	const balSame = calcPolicyBudget(
+		{ ...baseLogs, '1m': 3, '1h': 14, '1d': 60, app: 3, pr: 3, dl: 2000, fl: 2000, ev: 1500 },
+		{ storageTier: 'balanced', has1s: true }
+	);
+	const balMaxLogs = calcPolicyBudget(
+		{ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, dl: 50000, fl: 50000, ev: 5000 },
+		{ storageTier: 'balanced', has1s: true }
+	);
+	assert.equal(tinyLow.storageTier, 'tiny');
+	assert.equal(tinyLow.has1s, false, 'Tiny tier must gate has1s off');
+	assert.equal(tinyLow.logsDbFlash, 0, 'Tiny tier logs.db lives on tmpfs and contributes 0 Flash');
+	assert.equal(tinyLow.genFlash, tinyHigh.genFlash, 'Growing logs.db rows on Tiny tier must not increase Flash');
+	const expectedTmpfsDelta = (18000 * 0.0890) / 1024;
+	assert.ok(Math.abs((tinyHigh.genRam - tinyLow.genRam) - expectedTmpfsDelta) < 1e-9, 'Growing logs.db rows on Tiny tier must add exact tmpfs delta to genRam');
+	assert.ok(Math.abs(tinyLow.histRam - 3.65) < 1e-9, `Tiny HistoryDb RSS must be 3.65 MiB (-512 cache), got ${tinyLow.histRam}`);
+	assert.ok(tinyLow.histRam < balSame.histRam, 'Tiny HistoryDb RSS (-512) must be lower than Balanced (-2000)');
+	assert.ok(Math.abs(tinyLow.logsRam - (2.12 + balSame.logsDbFlash)) < 1e-9, 'Tiny LogsDb RSS must be 2.12 + logsDb tmpfs size');
+	assert.ok(Math.abs(balSame.logsRam - (2.15 + 5500 * 0.000032)) < 1e-9, 'Balanced LogsDb RSS must match calibrated 5.5k row delta');
+	assert.ok(Math.abs(balMaxLogs.logsRam - 3.75) < 1e-9, `Balanced LogsDb RSS must cap at 3.75 MiB at >=50k rows, got ${balMaxLogs.logsRam}`);
+
 	// 3) 90d hourly fold inflection: app_days > 90 marginal daily growth drops by >= 3.5x vs <= 90
-	const p89 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 89, pr: 7 }, { hasSqlite: true, has1s: true });
-	const p90 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 90, pr: 7 }, { hasSqlite: true, has1s: true });
-	const p91 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 91, pr: 7 }, { hasSqlite: true, has1s: true });
+	const p89 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 89, pr: 7 }, { storageTier: 'balanced', has1s: true });
+	const p90 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 90, pr: 7 }, { storageTier: 'balanced', has1s: true });
+	const p91 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 91, pr: 7 }, { storageTier: 'balanced', has1s: true });
 	const dPre = p90.genFlash - p89.genFlash;
 	const dPost = p91.genFlash - p90.genFlash;
 	assert.ok(dPre / dPost >= 3.5, `expected >= 3.5x drop in marginal daily flash after 90d fold, got ${(dPre / dPost).toFixed(2)}x`);
 	assert.ok((p90.sqliteFlash - p89.sqliteFlash) / (p91.sqliteFlash - p90.sqliteFlash) >= 3.5, 'SQLite marginal daily growth must drop >= 3.5x after 90d');
 
 	// 4) On-demand 1s sampling doubles peak 1s/2s ring RAM exactly (2.0x)
-	const p1sOn = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, ts2s: 15, tsF: 100 }, { hasSqlite: true, has1s: true });
-	const p1sOff = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, ts2s: 15, tsF: 100 }, { hasSqlite: true, has1s: false });
+	const p1sOn = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, ts2s: 15, tsF: 100 }, { storageTier: 'balanced', has1s: true });
+	const p1sOff = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, ts2s: 15, tsF: 100 }, { storageTier: 'balanced', has1s: false });
 	assert.ok(Math.abs((p1sOn.ram2sPeak / p1sOff.ram2sPeak) - 2.0) < 1e-9, `expected exact 2.0x ram2sPeak with has1s=true, got ${p1sOn.ram2sPeak / p1sOff.ram2sPeak}`);
 	assert.equal(p1sOn.ram2sTyp, p1sOff.ram2sTyp, 'steady 2s background ram2sTyp must stay identical regardless of 1s peak ceiling');
 
-	// 5) Steady genRam with SQLite stays bounded (< 10 MB) even at year_365d due to PRAGMA cache_size=-2000
-	const yr = calcPolicyBudget(presets[3].p, { hasSqlite: true, has1s: true });
-	assert.ok(yr.genRam > 0 && yr.genRam < 10, `expected bounded steady genRam < 10 MB at year_365d, got ${yr.genRam.toFixed(2)} MB`);
-	assert.ok(Math.abs((yr.genRamPeak - yr.genRam) - 1.48) < 1e-9, `expected TrafficRamState surge delta 1.48 MB, got ${(yr.genRamPeak - yr.genRam).toFixed(4)}`);
+	// 5) 730d (2-year) long-run monotonicity & bounded RAM sanity
+	const yr365 = calcPolicyBudget(presets[4].p, { storageTier: 'archive', has1s: true });
+	const yrUi = calcPolicyBudget(presets[5].p, { storageTier: 'archive', has1s: true });
+	const yr730 = calcPolicyBudget({ ...baseLogs, '1m': 60, '1h': 730, '1d': 730, app: 730, pr: 730 }, { storageTier: 'archive', has1s: true });
+	assert.ok(yr365.sqliteFlash < yrUi.sqliteFlash && yrUi.sqliteFlash < yr730.sqliteFlash, 'history.db flash must stay strictly monotonic through 730d');
+	assert.ok(yr730.sqliteFlash > 70 && yr730.sqliteFlash < 100, `730d sqliteFlash expected in (70, 100) MiB, got ${yr730.sqliteFlash.toFixed(2)} MiB`);
+	assert.ok(yr365.genRam > 0 && yr365.genRam < 10 && yr730.genRam < 10, `expected bounded steady genRam < 10 MB at 365d/730d, got ${yr730.genRam.toFixed(2)} MB`);
+	assert.ok(Math.abs((yr365.genRamPeak - yr365.genRam) - 1.48) < 1e-9, `expected TrafficRamState surge delta 1.48 MB, got ${(yr365.genRamPeak - yr365.genRam).toFixed(4)}`);
 
-	// 6) Legacy v3 !hasSqlite branch is retired: SQLite model is always used.
+	// 6) Legacy v3 !hasSqlite branch is retired: SQLite-only model is always used.
 	assert.ok(
 		!/opts\.hasSqlite/.test(fnSrc) && !/if\s*\(\s*hasSqlite\s*\)/.test(fnSrc) && !/hasSqlite\s*\?/.test(fnSrc) && !/appHrV3|appFoldV3/.test(fnSrc),
 		'calcPolicyBudget must not contain the dead !hasSqlite legacy v3 branch'
@@ -3787,12 +3852,13 @@ check('P6.34 Recalibrated x86_64-musl SQLite + 1s RAM/Flash budget calculator & 
 	const legacyOpt = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 }, { hasSqlite: false, has1s: false });
 	const sqliteOpt = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 }, { hasSqlite: true, has1s: false });
 	assert.equal(legacyOpt.hasSqlite, true, 'calcPolicyBudget always reports SQLite model');
+	assert.equal(legacyOpt.jsonFlash, 0, 'legacy JSON flash is permanently 0 in SQLite-only v4');
 	assert.ok(legacyOpt.sqliteFlash > 0, 'SQLite flash model must always be used');
 	assert.equal(legacyOpt.sqliteFlash, sqliteOpt.sqliteFlash, 'hasSqlite option must no longer switch to a legacy model');
 	const l89 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 89, pr: 7 }, { hasSqlite: false, has1s: false });
 	const l90 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 90, pr: 7 }, { hasSqlite: false, has1s: false });
 	const l91 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 91, pr: 7 }, { hasSqlite: false, has1s: false });
-	assert.ok((l90.jsonFlash - l89.jsonFlash) / (l91.jsonFlash - l90.jsonFlash) >= 3.5, 'SQLite model must fold app_hourly at 90d');
+	assert.ok((l90.sqliteFlash - l89.sqliteFlash) / (l91.sqliteFlash - l90.sqliteFlash) >= 3.5, 'SQLite model must fold app_hourly at 90d');
 });
 
 check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-chain mixin preservation', () => {
@@ -3981,23 +4047,34 @@ check('P6.36e getBudgetCaps executes with storage_tier tiny gating has1s', () =>
 	const tinyStorage = { storage_tier: 'tiny', sqlite_only: true, history_mode: 'sqlite', items: [{ id: 'history_db', sqlite_only: true }] };
 	let r = runBudgetCaps(tinyCaps, tinyStorage);
 	assert.equal(r.isTiny, true, 'tiny caps/storage must derive isTiny');
+	assert.equal(r.storageTier, 'tiny', 'tiny caps/storage must report storageTier=tiny');
 	assert.equal(r.has1s, false, 'tiny tier must gate has1s off even when supports_1s_sampling is true');
 	assert.equal(r.hasSqlite, true);
 	assert.equal(r.sqliteOnly, true);
 
 	r = runBudgetCaps({ supports_1s_sampling: true }, { storage_tier: 'tiny', items: [{ id: 'history_db' }] });
 	assert.equal(r.isTiny, true, 'storage_tier tiny alone must derive isTiny');
+	assert.equal(r.storageTier, 'tiny', 'storage_tier tiny alone must report storageTier=tiny');
 	assert.equal(r.has1s, false, 'storage_tier tiny alone must gate has1s off');
 
 	const balancedCaps = { storage_tier: 'balanced', supports_1s_sampling: true, sqlite_only: true, history_mode: 'sqlite' };
 	const balancedStorage = { storage_tier: 'balanced', sqlite_only: true, history_mode: 'sqlite', items: [{ id: 'history_db', sqlite_only: true }] };
 	r = runBudgetCaps(balancedCaps, balancedStorage);
 	assert.equal(r.isTiny, false);
+	assert.equal(r.storageTier, 'balanced');
 	assert.equal(r.has1s, true, 'balanced tier with 1s support allows has1s');
 
-	// Legacy/no-capability fallback remains honest (unknown non-tiny -> has1s when sqlite available).
+	const archiveCaps = { storage_tier: 'archive', supports_1s_sampling: true, sqlite_only: true, history_mode: 'sqlite' };
+	const archiveStorage = { storage_tier: 'archive', sqlite_only: true, history_mode: 'sqlite', items: [{ id: 'history_db', sqlite_only: true }] };
+	r = runBudgetCaps(archiveCaps, archiveStorage);
+	assert.equal(r.isTiny, false);
+	assert.equal(r.storageTier, 'archive');
+	assert.equal(r.has1s, true, 'archive tier with 1s support allows has1s');
+
+	// Legacy/no-capability fallback remains honest (unknown non-tiny -> balanced & has1s when sqlite available).
 	r = runBudgetCaps({}, null);
 	assert.equal(r.isTiny, false);
+	assert.equal(r.storageTier, 'balanced');
 	assert.equal(r.hasSqlite, true);
 	assert.equal(r.has1s, true);
 });

@@ -1678,39 +1678,46 @@ return baseclass.extend({
 					|| !!(st && (st.sqlite_only === true || st.history_mode === 'sqlite'))
 					|| (hasItems && st.items.some(function(i) { return !!(i && i.id === 'history_db' && i.sqlite_only === true); }));
 				var isTiny = !!((caps && caps.storage_tier === 'tiny') || (st && st.storage_tier === 'tiny'));
+				var rawTier = String((caps && caps.storage_tier) || (st && st.storage_tier) || (isTiny ? 'tiny' : 'balanced')).toLowerCase();
+				var storageTier = (rawTier === 'tiny' || rawTier === 'balanced' || rawTier === 'archive') ? rawTier : 'balanced';
 				var hasSqlite = hasHistoryDb || supports1s || sqliteOnly || !hasItems;
 				var has1s = !isTiny && (supports1s || (!capsLoaded && hasSqlite && !isTiny));
-				return { hasSqlite: hasSqlite, has1s: has1s, sqliteOnly: sqliteOnly, isTiny: isTiny };
+				return { hasSqlite: hasSqlite, has1s: has1s, sqliteOnly: sqliteOnly, isTiny: isTiny, storageTier: storageTier };
 			};
-			// Empirically calibrated x86_64-musl (mallocng) VmRSS, SQLite WAL & gzip archive model (R^2 >= 0.998)
-			// logs_db is a separate high-churn SQLite WAL DB; its footprint model is pending T4B PVE calibration,
-			// so no fabricated logs_db term is included here (the storage card shows actual usage only).
+			// Empirically calibrated x86_64-musl (mallocng) VmRSS, SQLite-only history.db + logs.db WAL & gzip archive model (R^2 >= 0.9999)
 			var calcPolicyBudget = function(p) {
 				var opts = arguments[1] || getBudgetCaps();
-				var has1s = opts.has1s !== undefined ? !!opts.has1s : true;
-				var hasSqliteOnly = opts.sqliteOnly === true || opts.sqlite_only === true
-					|| opts.history_mode === 'sqlite' || opts.historyMode === 'sqlite';
+				var rawTier = opts.storageTier || opts.storage_tier || opts.tier || (opts.isTiny ? 'tiny' : 'balanced');
+				var storageTier = String(rawTier).toLowerCase();
+				if (storageTier !== 'tiny' && storageTier !== 'balanced' && storageTier !== 'archive') storageTier = 'balanced';
+				var isTiny = (storageTier === 'tiny');
+				var has1s = isTiny ? false : (opts.has1s !== undefined ? !!opts.has1s : true);
 				var d1m = p['1m'], d1h = p['1h'], d1d = p['1d'], dld = p.ld, dapp = p.app, dpr = p.pr, ddh = p.dh, dwp = p.wp;
 				var kb = p.kb, ev = p.ev, dl = p.dl, fl = p.fl;
 				var m2s = p.ts2s, bsec = normBsec(p.bsec), hours = p.tsH, flows = p.tsF, archiveDays = p.tsA;
 
-				// General RAM: ring logs + TrafficRamState (+live.json) + SQLite VmRSS (cache_size=-2000).
-				// v3 Lua legacy JSON model is retired (SQLite-only v4).
-				var ringLogRam = (dl * 0.000445) + (fl * 0.000470) + (ev * 0.00028) +
-					((dl * 0.000203) + (fl * 0.000275));
-				var histRam = 3.40 + 0.0018 * dapp + (ddh * 12 + dwp * 40) / 1024;
-				var genRam = ringLogRam + 0.41 + histRam;
-				var genRamPeak = ringLogRam + 1.89 + histRam;
+				// logs.db (zora-logs-db): truncated steady logs.db + shm (R^2 = 0.99995) + pre-checkpoint active WAL headroom.
+				// On Tiny tier, logs.db lives on /tmp/zora-logs.db (tmpfs): 0 Flash, counted in genRam instead.
+				var logsDbSize = 0.06 + (dl * 0.0890 + fl * 0.1246 + ev * 0.2118) / 1024;
+				var logsDbWal = (dl + fl + ev > 0) ? 0.35 : 0;
+				var logsDbFlash = isTiny ? 0 : logsDbSize;
 
-				// General Flash: ring logs gz + misc logs + SQLite (history.db+wal+shm, 90d hourly fold) + optional coexisting JSON checkpoints
-				var miscFlash = (dl * 0.0000282) + (fl * 0.0000573) +
-					(dld * 8 + ddh * 12 + dwp * 40) / 1024 + (kb * 2) / 1024 + (ev * 0.00022) + 0.30;
+				// General RAM: HistoryDb VmRSS + LogsDb VmRSS (+tmpfs on Tiny) + misc state + TrafficRamState (+live.json).
+				// v3 Lua legacy JSON model is retired (SQLite-only v4).
+				var histRam = isTiny ? 3.65 : (4.20 + 0.0005 * Math.min(dapp, 365));
+				var logsRam = isTiny ? (2.12 + logsDbSize) : (2.15 + Math.min(1.60, (dl + fl + ev) * 0.000032));
+				var miscRam = (ddh * 12 + dwp * 40) / 1024;
+				var genRam = histRam + logsRam + miscRam + 0.41;
+				var genRamPeak = histRam + logsRam + miscRam + 1.89;
+
+				// General Flash: SQLite-only history.db (+900s -wal + 32 KiB -shm, 90d hourly fold) + logs.db + misc logs/state.
+				var miscFlash = (dld * 8 + ddh * 12 + dwp * 40) / 1024 + (kb * 2) / 1024 + 0.30;
 				var appHr = Math.min(dapp, 90);
 				var appFold = Math.max(0, dapp - 90);
-				var sqliteFlash = 0.40 + (d1m * 44.44 + d1h * 32.57 + d1d * 1.36 + appHr * 203.48 + appFold * 47.72 + dpr * 8.16) / 1024;
-				// SQLite-only history: legacy full-cycle JSON history files are no longer written.
-				var jsonFlash = hasSqliteOnly ? 0 : (d1m * 60.96 + d1h * 26.16 + d1d * 1.11 + appHr * 128.8 + appFold * 25.09 + dpr * 6.51) / 1024;
-				var genFlash = miscFlash + sqliteFlash + jsonFlash;
+				var walBase = 0.665 + 0.005 * Math.min(dapp, 365);
+				var sqliteFlash = walBase + (d1m * 44.16 + d1h * 24.64 + d1d * 1.02 + appHr * 238.44 + appFold * 51.40 + dpr * 10.88) / 1024;
+				var jsonFlash = 0;
+				var genFlash = miscFlash + sqliteFlash + logsDbFlash;
 
 				// Time-Slice 2s / 1s ring (typical 2s steady 15c×4a vs saturated 32c×8a; 2× frames when 1s enabled)
 				var effF_2s = Math.min(flows, 50);
@@ -1735,18 +1742,19 @@ return baseclass.extend({
 				var ramTotal = Math.max(0.5, genRam + ram2sTyp + ramAggTyp);
 				var ramPeak = Math.max(0.5, genRamPeak + ram2sPeak + ramAggPeak);
 				var diskTotal = Math.max(0, genFlash + diskTsTyp);
-				var diskPeak = Math.max(0, genFlash + diskTsPeak);
+				var diskPeak = Math.max(0, genFlash + (isTiny ? 0 : logsDbWal) + diskTsPeak);
 				return {
 					genRam: genRam, genRamPeak: genRamPeak,
+					histRam: histRam, logsRam: logsRam,
 					ram2s: ram2sTyp, ram2sTyp: ram2sTyp, ram2sPeak: ram2sPeak,
 					ramAgg: ramAggTyp, ramAggTyp: ramAggTyp, ramAggPeak: ramAggPeak,
 					ramTotal: ramTotal, ramPeak: ramPeak,
 					genDisk: genFlash, genFlash: genFlash,
-					sqliteFlash: sqliteFlash, jsonFlash: jsonFlash,
+					sqliteFlash: sqliteFlash, logsDbFlash: logsDbFlash, logsDbWal: isTiny ? 0 : logsDbWal, jsonFlash: jsonFlash,
 					diskPerDay: perDayTyp, perDayTyp: perDayTyp, diskPerDayPeak: perDayPeak, perDayPeak: perDayPeak,
 					diskArchive: diskTsTyp, diskTsTyp: diskTsTyp, diskArchivePeak: diskTsPeak, diskTsPeak: diskTsPeak,
 					diskTotal: diskTotal, diskPeak: diskPeak,
-					hasSqlite: true, has1s: has1s, sqliteOnly: hasSqliteOnly
+					hasSqlite: true, has1s: has1s, sqliteOnly: true, storageTier: storageTier
 				};
 			};
 			var getRouterRamMb = function() {
