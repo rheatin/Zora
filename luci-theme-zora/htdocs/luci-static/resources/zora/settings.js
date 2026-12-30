@@ -14,6 +14,7 @@ var SECTION_RENDERERS = {
 	appearance: 'renderAppearance',
 	guard: 'renderGuard',
 	feeds: 'renderFeeds',
+	modules: 'renderModules',
 	qos: 'renderQos',
 	wg: 'renderWg',
 	notify: 'renderNotify',
@@ -27,10 +28,11 @@ var TAB_METHODS = {
 	appearance: ['formatWallpaperMeta', 'syncAppearanceSegments', 'renderAppearance'],
 	guard: ['renderGuard', 'paintGuard', 'formatDomainCountHint', 'renderDomainChipsHtml', 'renderDomainAllowChipsHtml', 'renderIpRowsHtml', 'bindGuardEvents'],
 	feeds: ['renderFeeds', 'paintFeeds', 'buildGeoipCardInner', 'updateGeoipCardDom', 'startGeoipPoll', 'bindGeoipHandlers'],
+	modules: ['renderModules', 'paintModules', 'bindModulesEvents', 'handleModuleAction', 'openModuleViewer', 'closeModuleViewer', 'stopModulesViewer'],
 	qos: ['renderQos', 'paintQos'],
 	wg: ['renderWg', 'paintWg', 'showWgModal'],
 	notify: ['renderNotify', 'bindNotifyEvents', 'paintNotify'],
-	system: ['renderSystem', 'updateSystemUpdateCard', 'buildStorageParts', 'bindStorageHandlers', 'refreshStorageCard', 'renderUpdateStatusBadge', 'paintSystem'],
+	system: ['renderSystem', 'updateSystemUpdateCard', 'buildDoctorParts', 'buildStorageParts', 'bindStorageHandlers', 'refreshStorageCard', 'renderUpdateStatusBadge', 'paintSystem'],
 	logs: ['stopLogsPoll', 'updateLogsLatestButton', 'isLogsAutoPausedByPage', 'refreshActiveLogs', 'syncLogsPollTimer', 'renderLogs', 'switchLogsSubtab', 'renderActiveLogsPanel', 'jumpToStorageRetention', 'renderLogsEventsPanel', 'renderLogsDnsPanel', 'loadDnsLog', 'paintDnsLogState', 'renderLogsFlowsPanel', 'loadFlowLog', 'paintFlowLogState', 'loadLogs', 'paintLogsState', 'renderLogRowsHtml', 'exportLogs']
 };
 
@@ -344,6 +346,10 @@ var settingsProto = {
 		if (this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = null; }
 		this.stopGeoipPoll();
 		this.stopLogsPoll();
+		var modLoaded = _settingsTabModules.modules;
+		if (modLoaded && typeof modLoaded.stopModulesViewer === 'function') {
+			try { modLoaded.stopModulesViewer.call(this); } catch (e) {}
+		}
 		this.clearDirtyState();
 		var bar = (this.rootEl && this.rootEl.querySelector ? this.rootEl.querySelector('#zora-dirty-bar') : null) || document.getElementById('zora-dirty-bar');
 		if (bar && bar.parentNode) bar.parentNode.removeChild(bar);
@@ -485,6 +491,12 @@ var settingsProto = {
 		if (this.section === 'system' && sec !== 'system' && this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = null; }
 		if (sec !== 'feeds') this.stopGeoipPoll();
 		if (sec !== 'logs') this.stopLogsPoll();
+		if (sec !== 'modules') {
+			var modLoaded = _settingsTabModules.modules;
+			if (modLoaded && typeof modLoaded.stopModulesViewer === 'function') {
+				try { modLoaded.stopModulesViewer.call(this); } catch (e) {}
+			}
+		}
 		this.section = sec;
 		if (this.pillsEl) {
 			var activeBtn = null;

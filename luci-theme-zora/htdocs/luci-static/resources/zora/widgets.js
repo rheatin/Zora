@@ -933,10 +933,6 @@ function getDepStatus(depId, caps) {
 			reason: adReason,
 			singbox_version: String(src.singbox_version != null ? src.singbox_version : (c.singbox_version || ''))
 		});
-		if (adSt === 'missing' && /\bjq\b/i.test(adReason) && adInfo.has_jq !== true) {
-			adInfo.has_jq = false;
-			adInfo.no_jq = true;
-		}
 		return {
 			status: adSt,
 			info: adInfo,
@@ -1009,12 +1005,9 @@ function renderDepGuideHtml(depId, caps, opts) {
 		: (status === 'readonly' ? 'dep.status_readonly' : 'dep.status_missing'));
 	var title = zi18n.t('dep.' + id + '.title');
 
-	var isNoJq = (id === 'autodirect') && (info.has_jq === false || info.no_jq === true || info.missing_jq === true || info.reason_code === 'no_jq');
 	var desc = '';
 	var mountHintHtml = '';
-	if (id === 'autodirect' && isNoJq) {
-		desc = zi18n.t('dep.autodirect.no_jq');
-	} else if (id === 'autodirect' && status === 'readonly') {
+	if (id === 'autodirect' && status === 'readonly') {
 		var eng = normalizeProxyEngineLabel(info.engine || info.engine_label || (caps && caps.proxy_label), info.proxy_engine || (caps && caps.proxy_engine));
 		var adAdapter = String(info.adapter || '');
 		var sbOld = isSingboxOldVersion(info);
@@ -1079,8 +1072,7 @@ function renderDepGuideHtml(depId, caps, opts) {
 				? '/etc/init.d/qosmate enable && /etc/init.d/qosmate start'
 				: 'sh -c "$(wget -O - https://raw.githubusercontent.com/hudra0/qosmate/main/install.sh)"';
 		} else if (id === 'autodirect') {
-			if (isNoJq) cmd = 'apk add jq';
-			else if (status === 'stopped') cmd = '/etc/init.d/honk start';
+			if (status === 'stopped') cmd = '/etc/init.d/honk start';
 		} else if (id === 'proxy') {
 			if (status === 'stopped') cmd = '/etc/init.d/honk start';
 		} else if (id === 'wg') {
@@ -3105,7 +3097,7 @@ return baseclass.extend({
 		}
 		if (!d.available) {
 			var adDepSt = getDepStatus('autodirect', adEffCaps);
-			var adDepSig = adDepSt.status + ':' + ((adDepSt.info && (adDepSt.info.has_jq === false || adDepSt.info.no_jq)) ? 'nojq' : '') + ':' + ((adDepSt.info && adDepSt.info.engine) || '');
+			var adDepSig = adDepSt.status + ':' + ((adDepSt.info && adDepSt.info.engine) || '');
 			if (safeHtmlPatch(box, '_adSig', 'inactive:' + lang + ':' + adDepSig, function() {
 				var guideHtml = renderDepGuideHtml('autodirect', adEffCaps, { compact: true });
 				return '<div class="zora-inactive-card zora-inactive-dep">' + guideHtml +

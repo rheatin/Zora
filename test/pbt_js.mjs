@@ -24,6 +24,7 @@ const SETTINGS_BUNDLE_FILES = [
 	'zora/settings/appearance.js',
 	'zora/settings/guard.js',
 	'zora/settings/feeds.js',
+	'zora/settings/modules.js',
 	'zora/settings/qos.js',
 	'zora/settings/wg.js',
 	'zora/settings/notify.js',
@@ -3778,12 +3779,20 @@ check('P6.34 Recalibrated x86_64-musl SQLite + 1s RAM/Flash budget calculator & 
 	assert.ok(yr.genRam > 0 && yr.genRam < 10, `expected bounded steady genRam < 10 MB at year_365d, got ${yr.genRam.toFixed(2)} MB`);
 	assert.ok(Math.abs((yr.genRamPeak - yr.genRam) - 1.48) < 1e-9, `expected TrafficRamState surge delta 1.48 MB, got ${(yr.genRamPeak - yr.genRam).toFixed(4)}`);
 
-	// 6) v3 Lua fallback (!hasSqlite): sqliteFlash === 0 and 7d app_hourly fold
-	const v3d7 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 }, { hasSqlite: false, has1s: false });
-	const v3d6 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 6, pr: 7 }, { hasSqlite: false, has1s: false });
-	const v3d8 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 8, pr: 7 }, { hasSqlite: false, has1s: false });
-	assert.equal(v3d7.sqliteFlash, 0, 'v3 Lua fallback must report 0 sqliteFlash');
-	assert.ok((v3d7.jsonFlash - v3d6.jsonFlash) / (v3d8.jsonFlash - v3d7.jsonFlash) >= 3.5, 'v3 Lua fallback must fold app_hourly at 7d');
+	// 6) Legacy v3 !hasSqlite branch is retired: SQLite model is always used.
+	assert.ok(
+		!/opts\.hasSqlite/.test(fnSrc) && !/if\s*\(\s*hasSqlite\s*\)/.test(fnSrc) && !/hasSqlite\s*\?/.test(fnSrc) && !/appHrV3|appFoldV3/.test(fnSrc),
+		'calcPolicyBudget must not contain the dead !hasSqlite legacy v3 branch'
+	);
+	const legacyOpt = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 }, { hasSqlite: false, has1s: false });
+	const sqliteOpt = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 }, { hasSqlite: true, has1s: false });
+	assert.equal(legacyOpt.hasSqlite, true, 'calcPolicyBudget always reports SQLite model');
+	assert.ok(legacyOpt.sqliteFlash > 0, 'SQLite flash model must always be used');
+	assert.equal(legacyOpt.sqliteFlash, sqliteOpt.sqliteFlash, 'hasSqlite option must no longer switch to a legacy model');
+	const l89 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 89, pr: 7 }, { hasSqlite: false, has1s: false });
+	const l90 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 90, pr: 7 }, { hasSqlite: false, has1s: false });
+	const l91 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 91, pr: 7 }, { hasSqlite: false, has1s: false });
+	assert.ok((l90.jsonFlash - l89.jsonFlash) / (l91.jsonFlash - l90.jsonFlash) >= 3.5, 'SQLite model must fold app_hourly at 90d');
 });
 
 check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-chain mixin preservation', () => {
@@ -3808,7 +3817,7 @@ check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-cha
 		`zora/overview/format.js must not require view.zora.overview or zora.overview.*: ${overviewFormatReqs.join(', ')}`
 	);
 
-	const settingsTabs = ['appearance', 'guard', 'feeds', 'qos', 'wg', 'notify', 'system', 'logs'];
+	const settingsTabs = ['appearance', 'guard', 'feeds', 'modules', 'qos', 'wg', 'notify', 'system', 'logs'];
 	for (const tab of settingsTabs) {
 		const reqs = extractRequires(`zora/settings/${tab}.js`);
 		assert.ok(!reqs.includes('zora.settings'), `zora/settings/${tab}.js must not require zora.settings`);
@@ -3852,10 +3861,11 @@ check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-cha
 		'renderAppearance', 'syncAppearanceSegments', 'formatWallpaperMeta',
 		'renderGuard', 'paintGuard', 'bindGuardEvents',
 		'renderFeeds', 'paintFeeds', 'buildGeoipCardInner', 'startGeoipPoll',
+		'renderModules', 'paintModules', 'bindModulesEvents', 'openModuleViewer', 'closeModuleViewer',
 		'renderQos', 'paintQos',
 		'renderWg', 'paintWg', 'showWgModal',
 		'renderNotify', 'paintNotify', 'bindNotifyEvents',
-		'renderSystem', 'paintSystem', 'refreshStorageCard', 'buildStorageParts',
+		'renderSystem', 'paintSystem', 'refreshStorageCard', 'buildDoctorParts', 'buildStorageParts',
 		'renderLogs', 'switchLogsSubtab', 'stopLogsPoll', 'syncLogsPollTimer', 'loadLogs', 'loadDnsLog', 'loadFlowLog'
 	];
 	const expectedOverviewMethods = [
@@ -3883,7 +3893,7 @@ check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-cha
 			assert.equal(typeof settingsProto[fnName], 'function', `[${mode}] settingsProto missing method ${fnName}`);
 		}
 		const ctrl = settingsExports.create({ section: 'appearance' });
-		for (const fnName of ['renderAppearance', 'renderGuard', 'renderFeeds', 'renderQos', 'renderWg', 'renderNotify', 'renderSystem', 'renderLogs']) {
+		for (const fnName of ['renderAppearance', 'renderGuard', 'renderFeeds', 'renderModules', 'renderQos', 'renderWg', 'renderNotify', 'renderSystem', 'renderLogs']) {
 			assert.equal(typeof ctrl[fnName], 'function', `[${mode}] settings controller instance missing ${fnName}`);
 		}
 		for (const k of forbiddenCopiedInternals) {
@@ -4434,6 +4444,73 @@ await checkAsync('P6.36f settings lazy tabs avoid double/async A->B->A renders, 
 	const seqBefore = ctrl3._renderSeq;
 	await ctrl3.renderSection('appearance', true);
 	assert.equal(ctrl3._renderSeq, seqBefore, 'destroyed controller ignores renderSection');
+});
+
+check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup hooks, device identity hooks, logs_db metadata, jq removal and i18n parity', () => {
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const sharedSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/shared.js'), 'utf8');
+	const modulesSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/modules.js'), 'utf8');
+	const systemSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/system.js'), 'utf8');
+	const inspectorSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/inspector.js'), 'utf8');
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
+
+	// 1) Lazy-loaded Settings -> Modules tab (never eagerly required)
+	assert.ok(settingsSrc.includes("modules: 'renderModules'") && /modules:\s*\[[^\]]*renderModules/.test(settingsSrc), 'settings.js must register modules in SECTION_RENDERERS and TAB_METHODS');
+	assert.ok(sharedSrc.includes("id: 'modules'") && sharedSrc.includes("'modules'"), 'settings/shared.js must expose modules section in SECTION_IDS/getSections');
+	assert.ok(!/^['"]require\s+zora\.settings\.modules['"]/m.test(settingsSrc) && !/^['"]require\s+zora\.settings\.modules['"]/m.test(sharedSrc), 'settings.js/shared.js must lazy-load settings/modules.js');
+	assert.ok(modulesSrc.includes("require zora.settings.shared as S"), 'settings/modules.js must reuse shared helpers');
+
+	// 2) Fixed broker RPCs + sandboxed iframe + unsigned warning + graceful empty/unavailable states
+	for (const method of ['module_list', 'module_status', 'module_read', 'module_write', 'module_manage']) {
+		assert.ok(rpcSrc.includes("['" + method + "'"), `rpc.js missing fixed broker RPC ${method}`);
+	}
+	for (const fn of ['callModuleList', 'callModuleStatus', 'callModuleRead', 'callModuleWrite', 'callModuleManage']) {
+		assert.ok(modulesSrc.includes('zrpc.' + fn), `settings/modules.js must call zrpc.${fn}`);
+	}
+	assert.ok(modulesSrc.includes('sandbox="allow-scripts"') && !modulesSrc.includes('allow-same-origin'), 'module iframe must be sandboxed with allow-scripts only');
+	assert.ok(modulesSrc.includes('ev.source === iframe.contentWindow'), 'module postMessage listener must enforce ev.source === iframe.contentWindow');
+	assert.ok(modulesSrc.includes('未签名') && modulesSrc.includes('Unsigned') && modulesSrc.includes('Enable Unsigned Module?') && modulesSrc.includes('zConfirm'), 'unsigned module enable must require explicit confirmation warning');
+	assert.ok(modulesSrc.includes('模块 broker 暂不可用') && modulesSrc.includes('尚未安装任何 L1 / L2 模块'), 'modules tab must handle broker unavailable and empty states');
+
+	// 3) Doctor panel + safe SQLite VACUUM INTO backup/restore hooks
+	assert.ok(rpcSrc.includes("callDoctor: ['doctor']") && systemSrc.includes('zrpc.callDoctor()'), 'system.js must call doctor RPC');
+	assert.ok(systemSrc.includes('zora-doctor-card') && systemSrc.includes('quick_check') && systemSrc.includes('logs_db') && systemSrc.includes('flow_offloading') && systemSrc.includes('ctnetlink') && systemSrc.includes('ebpf') && systemSrc.includes('proxy_core') && systemSrc.includes('storage_tier'), 'doctor panel must cover WAL/quick_check, logs.db, flow offloading, ctnetlink/eBPF, proxy core and tier');
+	assert.ok(systemSrc.includes('VACUUM INTO') && systemSrc.includes('zrpc.callBackupCreate') && systemSrc.includes('zrpc.callBackupRestore') && systemSrc.includes('zora-db-backup-create'), 'system.js must expose VACUUM INTO backup/restore UI hooks');
+	assert.ok(!systemSrc.includes("raw copy" ) && !/cp history\.db/.test(systemSrc), 'backup UI must not suggest raw cp of WAL databases');
+
+	// 4) logs_db storage metadata + pending T4B PVE calibration + no legacy !hasSqlite branch
+	assert.ok(systemSrc.includes("logs_db: 'logs_db'") && systemSrc.includes("L('SQLite 日志库', 'SQLite Logs DB')") && systemSrc.includes('T4B PVE') && systemSrc.includes('pendingCalibration'), 'system.js must register logs_db with pending T4B PVE calibration marker');
+	const startSig = '\t\t\tvar calcPolicyBudget = function(p) {';
+	const endSig = '\t\t\tvar getRouterRamMb = function() {';
+	const start = systemSrc.indexOf(startSig);
+	const end = systemSrc.indexOf(endSig, start);
+	assert.ok(start > 0 && end > start, 'calcPolicyBudget must remain extractable');
+	const fnSrc = systemSrc.slice(start, end);
+	assert.ok(!/opts\.hasSqlite/.test(fnSrc) && !/if\s*\(\s*hasSqlite\s*\)/.test(fnSrc) && !/hasSqlite\s*\?/.test(fnSrc) && !/appHrV3|appFoldV3/.test(fnSrc), 'calcPolicyBudget must not contain dead !hasSqlite legacy v3 branch');
+	const normBsec = (v) => { const n = (v != null && Number.isFinite(Number(v))) ? Number(v) : 60; return n <= 20 ? 10 : (n <= 45 ? 30 : 60); };
+	const calcPolicyBudget = new Function('normBsec', 'getBudgetCaps', `${fnSrc}\nreturn calcPolicyBudget;`)(normBsec, () => ({ hasSqlite: false, has1s: false }));
+	const budget = calcPolicyBudget({ '1m': 7, '1h': 30, '1d': 90, ld: 35, app: 7, pr: 7, dh: 30, wp: 7, kb: 256, ev: 800, dl: 2000, fl: 2000, ts2s: 5, bsec: 60, tsH: 24, tsF: 50, tsA: 0 }, { hasSqlite: false, has1s: false });
+	assert.equal(budget.hasSqlite, true);
+	assert.ok(budget.sqliteFlash > 0, 'SQLite budget must always be computed');
+
+	// 5) Device identity hooks in inspector + RPC wrappers
+	for (const needle of ['device_id', 'identity_mode', 'devicepinmode', 'devicemerge', 'devicemergeundo']) {
+		assert.ok(inspectorSrc.includes(needle) || rpcSrc.includes(needle), `device identity hook missing: ${needle}`);
+	}
+	assert.ok(rpcSrc.includes("callDevicePinMode: ['devicepinmode'") && rpcSrc.includes("callDeviceMerge: ['devicemerge'") && rpcSrc.includes("callDeviceMergeUndo: ['devicemergeundo'"), 'rpc.js must declare device identity RPCs');
+	assert.ok(inspectorSrc.includes('zrpc.callDevicePinMode') && inspectorSrc.includes('zrpc.callDeviceMerge') && inspectorSrc.includes('zrpc.callDeviceMergeUndo'), 'inspector.js must wire pin/merge/undo RPCs');
+	assert.ok(inspectorSrc.includes('confirmIdentityAction') && inspectorSrc.includes('后端 RPC 不可用'), 'inspector identity actions must confirm and handle absent RPC errors cleanly');
+
+	// 6) Obsolete +jq AutoDirect requirement copy removed
+	assert.ok(!widgetsSrc.includes('apk add jq') && !widgetsSrc.includes('no_jq') && !widgetsSrc.includes('has_jq'), 'widgets.js must not carry obsolete AutoDirect jq requirement');
+	assert.ok(!i18nSrc.includes('dep.autodirect.no_jq') && !i18nSrc.includes('+jq'), 'i18n.js must not carry obsolete AutoDirect jq requirement copy');
+
+	// 7) zh/en key parity remains exact
+	const zhKeys = Object.keys(zi18n.DICT.zh).sort();
+	const enKeys = Object.keys(zi18n.DICT.en).sort();
+	assert.deepEqual(zhKeys, enKeys, 'i18n zh/en keys must stay strictly paired');
 });
 
 // ============================================================================

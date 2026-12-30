@@ -524,7 +524,6 @@ var PAIRS = {
 	'dep.autodirect.mode_writable': ['{engine} · 可写', '{engine} · Writable'],
 	'dep.autodirect.mode_unmounted': ['{engine} · 待挂载规则集', '{engine} · Mount rule-set'],
 	'dep.autodirect.mode_readonly': ['{engine} · 只读', '{engine} · Read-only'],
-	'dep.autodirect.no_jq': ['缺少 jq 工具，无法更新直连规则。', 'Install jq to enable rule updates.'],
 	'dep.wg.title': ['未检测到隧道服务', 'No tunnel service'],
 	'dep.wg.desc': ['支持 WireGuard、Tailscale、ZeroTier 等隧道。', 'Supports WireGuard, Tailscale, ZeroTier, and more.'],
 	'dep.wg.stopped': ['隧道服务已安装但未启动。', 'Tunnel service is installed but stopped.'],
