@@ -129,7 +129,7 @@ return baseclass.extend({
 				var rawApp = String(f.app || '').trim();
 				var appTxt = (rawApp && rawApp !== '未识别' && rawApp !== 'Unclassified') ? formatAppName(rawApp) : '';
 
-				var line2Meta = ['<span class="zora-df-proto mono">' + esc(proto) + '</span>'];
+				var line2Meta = ['<span class="zora-df-proto zora-proto-tag ' + (proto === 'UDP' ? 'is-udp' : 'is-tcp') + ' mono">' + esc(proto) + '</span>'];
 				if (dstAddr) {
 					line2Meta.push(hBtn('zora-df-ip-copy mono tabular', esc(dstAddr), { 'data-df-copy': dstAddr, title: T('insp.flows_copy_tip', { addr: dstAddr }) }));
 				} else {

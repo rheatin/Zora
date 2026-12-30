@@ -16,13 +16,28 @@ function loadLazyConfigModule(ctrl, modId, uiModule) {
 	var reqPath = validUiModule(uiModule);
 	if (!reqPath) return Promise.reject(new Error('No ui_module for ' + modId));
 	if (!ctrl._lazyModCache) ctrl._lazyModCache = Object.create(null);
+	if (!ctrl._lazyModPromises) ctrl._lazyModPromises = Object.create(null);
 	if (ctrl._lazyModCache[reqPath]) return Promise.resolve(ctrl._lazyModCache[reqPath]);
+	if (ctrl._lazyModPromises[reqPath]) return ctrl._lazyModPromises[reqPath];
 	var Lref = (typeof window !== 'undefined' && window.L) || (typeof L !== 'undefined' ? L : null);
 	if (!Lref || typeof Lref.require !== 'function') return Promise.reject(new Error('L.require unavailable'));
-	return Promise.resolve(Lref.require(reqPath)).then(function(mod) {
+	var p = Promise.resolve(Lref.require(reqPath)).then(function(mod) {
 		ctrl._lazyModCache[reqPath] = mod;
+		delete ctrl._lazyModPromises[reqPath];
 		return mod;
+	}, function(err) {
+		delete ctrl._lazyModPromises[reqPath];
+		throw err;
 	});
+	ctrl._lazyModPromises[reqPath] = p;
+	return p;
+}
+function renderModSkelHtml() {
+	return '<div class="zora-mod-skel" aria-busy="true" aria-label="' + esc(L('正在加载配置…', 'Loading config…')) + '">' +
+		'<div class="zora-mod-skel-bar is-w60"></div>' +
+		'<div class="zora-mod-skel-bar is-w90"></div>' +
+		'<div class="zora-mod-skel-bar is-w75"></div>' +
+	'</div>';
 }
 
 function asArray(v) { return Array.isArray(v) ? v : []; }
@@ -184,7 +199,6 @@ function buildModuleCard(m, idx, catalogById) {
 	var catItem = (catalogById && catalogById[id]) ? catalogById[id] : null;
 	var canUpgrade = !!(catItem && catItem.update_available === true && catItem.arch_supported !== false && catItem.compatible !== false);
 	var catSrcAttr = (catItem && catItem.source_id) ? (' data-cat-source-id="' + esc(String(catItem.source_id)) + '"') : '';
-	var hasPrev = m.has_prev === true;
 	var primaryBtns = '';
 	if (hasCfg) primaryBtns += '<button type="button" class="btn-tactile is-sm is-primary" data-mod-config="' + esc(id) + '">' + esc(L('配置', 'Configure')) + '</button>';
 	if (canUpgrade) primaryBtns += '<button type="button" class="btn-tactile is-sm is-primary" data-cat-install="upgrade" data-cat-id="' + esc(id) + '"' + catSrcAttr + '>' + esc(L('升级', 'Upgrade')) + (catItem.version ? (' v' + esc(catItem.version)) : '') + '</button>';
@@ -192,8 +206,10 @@ function buildModuleCard(m, idx, catalogById) {
 	if (enabled !== true) secBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="enable" data-mod-id="' + esc(id) + '">' + esc(L('启用', 'Enable')) + '</button>';
 	if (enabled !== false) secBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="disable" data-mod-id="' + esc(id) + '">' + esc(L('禁用', 'Disable')) + '</button>';
 	secBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="reload" data-mod-id="' + esc(id) + '">' + esc(L('重载', 'Reload')) + '</button>';
-	if (hasPrev) secBtns += '<button type="button" class="btn-ghost is-sm" data-mod-action="rollback" data-mod-id="' + esc(id) + '">' + esc(L('回滚', 'Rollback')) + '</button>';
-	if (source !== 'builtin') secBtns += '<button type="button" class="btn-ghost is-sm is-danger-txt" data-mod-action="uninstall" data-mod-id="' + esc(id) + '">' + esc(L('卸载', 'Uninstall')) + '</button>';
+	if (source !== 'builtin') {
+		secBtns += '<button type="button" class="btn-ghost is-sm" data-mod-versions="' + esc(id) + '">' + esc(L('版本历史', 'Versions')) + '</button>';
+		secBtns += '<button type="button" class="btn-ghost is-sm is-danger-txt" data-mod-action="uninstall" data-mod-id="' + esc(id) + '">' + esc(L('卸载', 'Uninstall')) + '</button>';
+	}
 	var statusDetail = String(m.status_detail || m.error || m.last_error || '');
 	return '<article class="bento-card zora-set-card zora-mod-card" data-module-card="' + esc(id) + '">' +
 		'<div class="zora-mod-card-head">' +
@@ -300,6 +316,7 @@ function renderCatalogZoneHtml(catState) {
 		activeSrc = 'all';
 	}
 	var sourcesOpen = c.sourcesOpen === true;
+	var isCompact = (status === 'idle' && !sourcesOpen);
 	var headBadges = '';
 	if (status === 'loaded') {
 		headBadges += (c.verified === true)
@@ -307,10 +324,13 @@ function renderCatalogZoneHtml(catState) {
 			: '<span class="badge-pill is-warn">' + esc(L('未签名', 'Unsigned')) + '</span>';
 		if (c.arch) headBadges += '<span class="badge-pill mono">' + esc(c.arch) + '</span>';
 		if (c.zorad_version) headBadges += '<span class="badge-pill mono">zorad v' + esc(c.zorad_version) + '</span>';
+	} else {
+		headBadges += '<span class="badge-pill">' + esc(L('按需加载', 'On-demand')) + '</span>';
+		if (c.arch) headBadges += '<span class="badge-pill mono">' + esc(c.arch) + '</span>';
 	}
 	var allMods = asArray(c.modules);
 	var filterRowHtml = '';
-	if (enabledSources.length > 1 || (status === 'loaded' && enabledSources.length > 0)) {
+	if ((status === 'loaded' && enabledSources.length > 0) || (sourcesOpen && enabledSources.length > 1)) {
 		var pills = '<button type="button" class="zora-toggle-chip zora-cat-filter-pill' + (activeSrc === 'all' ? ' is-active' : '') + '" data-cat-filter-src="all" aria-pressed="' + (activeSrc === 'all' ? 'true' : 'false') + '">' +
 			esc(L('全部', 'All')) + (status === 'loaded' ? (' (' + allMods.length + ')') : '') +
 		'</button>';
@@ -374,7 +394,7 @@ function renderCatalogZoneHtml(catState) {
 	'</div>';
 	var body = '';
 	if (status === 'loading') {
-		body = '<div class="zora-empty"><div class="spinning">' + esc(L('正在拉取模块目录…', 'Fetching module catalog…')) + '</div></div>';
+		body = renderModSkelHtml();
 	} else if (status === 'error') {
 		body = '<div class="zora-compact-row" style="justify-content:space-between;gap:12px;">' +
 			'<div class="zora-muted-note mono" style="font-size:12px;color:var(--danger);">' + esc(c.error || L('目录暂不可用（离线或校验失败）', 'Catalog unavailable (offline or verification failed)')) + '</div>' +
@@ -389,33 +409,177 @@ function renderCatalogZoneHtml(catState) {
 		} else {
 			body = '<div class="zora-mod-cat-grid">' + list.map(function(m) { return buildCatalogCard(m, c.verified, c.busyId); }).join('') + '</div>';
 		}
-	} else {
-		body = '<div class="zora-compact-row" style="justify-content:space-between;gap:12px;">' +
-			'<div class="zora-muted-note" style="font-size:12px;">' + esc(L('页面打开时不会自动联网。点击「加载目录」从已启用的 HTTPS 源获取可下载模块。', 'No automatic network fetch on load. Click "Load Catalog" to fetch downloadable modules from enabled HTTPS sources.')) + '</div>' +
-			'<button type="button" class="btn-tactile is-sm is-primary" data-cat-load="1">' + esc(L('加载目录', 'Load Catalog')) + '</button>' +
-		'</div>';
 	}
-	var loadLabel = status === 'loaded' ? L('刷新目录', 'Refresh Catalog') : L('加载目录', 'Load Catalog');
-	return '<article class="bento-card zora-set-card" id="zora-mod-catalog-card" style="grid-column:1 / -1;">' +
+	var loadLabel = status === 'loaded' ? L('刷新目录', 'Refresh Catalog') : (status === 'loading' ? L('加载中…', 'Loading…') : L('浏览目录', 'Browse Catalog'));
+	var loadCls = status === 'idle' ? 'btn-tactile is-sm is-primary' : 'btn-tactile is-sm';
+	return '<article class="bento-card zora-set-card zora-cat-bar' + (isCompact ? ' is-compact' : '') + '" id="zora-mod-catalog-card" style="grid-column:1 / -1;">' +
 		'<div class="card-head zora-cat-head">' +
-			'<div style="min-width:0;flex:1;">' +
-				'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+			'<div class="zora-cat-head-main">' +
+				'<div class="zora-cat-title-row">' +
 					'<h2 class="card-title">' + esc(L('模块目录（可下载）', 'Module Catalog')) + '</h2>' +
 					headBadges +
 				'</div>' +
-				'<p class="zora-card-desc">' + esc(L('手动从 HTTPS 源拉取 index.json，安装前校验 SHA-256 与 Ed25519 签名。', 'Manually fetch index.json over HTTPS; packages are verified by SHA-256 and Ed25519 before install.')) + '</p>' +
+				(!isCompact ? '<p class="zora-card-desc">' + esc(L('手动从 HTTPS 源拉取 index.json，安装前校验 SHA-256 与 Ed25519 签名。', 'Manually fetch index.json over HTTPS; packages are verified by SHA-256 and Ed25519 before install.')) + '</p>' : '') +
 			'</div>' +
 			'<div class="zora-btn-row">' +
 				'<button type="button" class="btn-ghost is-sm zora-cat-src-btn' + (sourcesOpen ? ' is-active' : '') + '" data-cat-toggle-sources="1" aria-expanded="' + (sourcesOpen ? 'true' : 'false') + '">' + esc(L('管理源', 'Sources')) + ' (' + sources.length + ')</button>' +
-				'<button type="button" class="btn-tactile is-sm" data-cat-load="1"' + (status === 'loading' ? ' disabled' : '') + '>' + esc(loadLabel) + '</button>' +
+				'<button type="button" class="' + loadCls + '" data-cat-load="1"' + (status === 'loading' ? ' disabled' : '') + '>' + esc(loadLabel) + '</button>' +
 			'</div>' +
 		'</div>' +
-		'<div class="zora-set-stack" style="gap:10px;">' +
+		'<div class="zora-set-stack zora-cat-expand' + (isCompact ? ' is-compact-empty' : '') + '">' +
 			filterRowHtml +
 			srcDrawerHtml +
 			body +
 		'</div>' +
 	'</article>';
+}
+function buildVersionModalHtml(mod, catItem, catState) {
+	var id = moduleIdOf(mod);
+	var mf = manifestOf(mod);
+	var name = String((mod && (mod.name || mod.display_name || mod.title)) || mf.name || id);
+	var curVer = String((mod && mod.version) || mf.version || '').trim();
+	var unsigned = moduleIsUnsigned(mod);
+	var hasPrev = !!(mod && mod.has_prev === true);
+	var prevVer = String((mod && mod.prev_version) || '').trim();
+	var c = catState || {};
+	var catStatus = c.status || 'idle';
+	var isBusy = !!(c.busyId && c.busyId === id);
+
+	var prevHtml = '';
+	if (hasPrev) {
+		prevHtml = '<div class="zora-mod-ver-sec">' +
+			'<div class="zora-mod-ver-sec-lbl">' + esc(L('本地备份快照', 'Local Backup Snapshot')) + '</div>' +
+			'<div class="zora-mod-ver-row">' +
+				'<div class="zora-mod-ver-info">' +
+					'<div class="zora-mod-ver-top">' +
+						'<strong class="mono">' + esc(prevVer ? ('v' + prevVer) : L('上一版本', 'Previous')) + '</strong>' +
+						'<span class="zora-mod-tag is-accent">' + esc(L('本地备份', 'Local Backup')) + '</span>' +
+					'</div>' +
+					'<div class="zora-mod-ver-sub">' + esc(L('切换回本地 .prev 快照，保留 data/ 目录中的配置与密钥。', 'Switch back to local .prev snapshot; config and keys in data/ are preserved.')) + '</div>' +
+				'</div>' +
+				'<button type="button" class="btn-tactile is-sm" data-mod-action="rollback" data-mod-id="' + esc(id) + '"' + (isBusy ? ' disabled' : '') + '>' + esc(L('切换此版本', 'Switch to Version')) + '</button>' +
+			'</div>' +
+		'</div>';
+	}
+
+	var catBodyHtml = '';
+	if (catStatus === 'loading') {
+		catBodyHtml = renderModSkelHtml();
+	} else if (catStatus === 'error') {
+		catBodyHtml = '<div class="zora-mod-ver-empty">' +
+			'<span class="mono" style="color:var(--danger);">' + esc(c.error || L('目录加载失败', 'Catalog load failed')) + '</span>' +
+			'<button type="button" class="btn-tactile is-sm" data-mod-ver-load-cat="1">' + esc(L('重试加载', 'Retry')) + '</button>' +
+		'</div>';
+	} else if (catStatus !== 'loaded') {
+		catBodyHtml = '<div class="zora-mod-ver-empty">' +
+			'<span>' + esc(L('尚未加载远程目录，点击加载查看可安装的历史或最新版本。', 'Catalog not loaded yet. Load catalog to browse available or historical releases.')) + '</span>' +
+			'<button type="button" class="btn-tactile is-sm is-primary" data-mod-ver-load-cat="1">' + esc(L('加载目录历史版本', 'Load Catalog Versions')) + '</button>' +
+		'</div>';
+	} else if (!catItem) {
+		catBodyHtml = '<div class="zora-mod-ver-empty"><span>' + esc(L('当前已启用的目录源中未找到该模块。', 'Module not found in enabled catalog sources.')) + '</span></div>';
+	} else {
+		var entries = [];
+		var seen = Object.create(null);
+		var topVer = String(catItem.version || '').trim();
+		var defSrcId = String(catItem.source_id || '').trim();
+		var rawList = asArray(catItem.versions);
+		if (topVer && topVer !== curVer) {
+			var topInList = rawList.some(function(v) { return String((v && v.version) || '').trim() === topVer; });
+			if (!topInList) {
+				seen[topVer] = true;
+				entries.push({
+					version: topVer,
+					changelog: String(catItem.changelog || '').trim(),
+					size_bytes: catItem.size_bytes,
+					source_id: defSrcId,
+					verified: catItem.verified,
+					signed: catItem.signed,
+					arch_supported: catItem.arch_supported,
+					compatible: catItem.compatible,
+					isLatest: true
+				});
+			}
+		}
+		rawList.forEach(function(item) {
+			var obj = asObject(item);
+			var v = String(obj.version || '').trim();
+			if (!v || seen[v]) return;
+			seen[v] = true;
+			entries.push({
+				version: v,
+				changelog: String(obj.changelog || '').trim(),
+				size_bytes: obj.size_bytes != null ? obj.size_bytes : catItem.size_bytes,
+				source_id: String(obj.source_id || defSrcId).trim(),
+				verified: obj.verified !== undefined ? obj.verified : catItem.verified,
+				signed: obj.signed !== undefined ? obj.signed : catItem.signed,
+				arch_supported: obj.arch_supported !== undefined ? obj.arch_supported : catItem.arch_supported,
+				compatible: obj.compatible !== undefined ? obj.compatible : catItem.compatible,
+				isLatest: v === topVer
+			});
+		});
+		if (!entries.length) {
+			catBodyHtml = '<div class="zora-mod-ver-empty"><span>' + esc(curVer ? L('当前已安装目录最新版本 v' + curVer + '，暂无其他历史版本。', 'Installed version v' + curVer + ' is the latest in catalog; no other historical versions listed.') : L('目录暂无可安装版本。', 'No installable versions in catalog.')) + '</span></div>';
+		} else {
+			catBodyHtml = '<div class="zora-mod-ver-list">' + entries.map(function(ent) {
+				var isCur = !!(curVer && ent.version === curVer);
+				var entArchOk = ent.arch_supported !== false;
+				var entCompatOk = ent.compatible !== false;
+				var entVerified = (ent.verified === false || ent.signed === false)
+					? false
+					: ((ent.verified === true || ent.signed === true) ? true : (c.verified === true));
+				var sz = (ent.size_bytes != null && isFinite(Number(ent.size_bytes)) && Number(ent.size_bytes) > 0) ? fmtBytes(Number(ent.size_bytes)) : '';
+				var srcAttr = ent.source_id ? (' data-cat-source-id="' + esc(ent.source_id) + '"') : '';
+				var actHtml = '';
+				if (isCur) {
+					actHtml = '<span class="badge-pill is-ok">' + esc(L('当前版本', 'Current')) + '</span>';
+				} else if (!entArchOk || !entCompatOk) {
+					actHtml = '<button type="button" class="btn-ghost is-sm" disabled>' + esc(L('不兼容', 'Incompatible')) + '</button>';
+				} else {
+					actHtml = '<button type="button" class="btn-tactile is-sm is-primary" data-mod-ver-install="upgrade" data-cat-id="' + esc(id) + '" data-cat-version="' + esc(ent.version) + '"' + srcAttr + (isBusy ? ' disabled' : '') + '>' + esc(isBusy ? L('安装中…', 'Installing…') : L('安装此版本', 'Install Version')) + '</button>';
+				}
+				return '<div class="zora-mod-ver-row' + (isCur ? ' is-current' : '') + '" data-mod-ver-item="' + esc(ent.version) + '">' +
+					'<div class="zora-mod-ver-info">' +
+						'<div class="zora-mod-ver-top">' +
+							'<strong class="mono">v' + esc(ent.version) + '</strong>' +
+							(ent.isLatest ? '<span class="zora-mod-tag is-accent">' + esc(L('最新', 'Latest')) + '</span>' : '') +
+							(entVerified ? '<span class="zora-mod-tag is-ok">' + esc(L('已签名', 'Signed')) + '</span>' : '<span class="zora-mod-tag is-warn">' + esc(L('未签名', 'Unsigned')) + '</span>') +
+							(sz ? '<span class="zora-mod-tag mono">' + esc(sz) + '</span>' : '') +
+						'</div>' +
+						(ent.changelog ? '<div class="zora-mod-ver-sub">' + esc(ent.changelog) + '</div>' : '') +
+					'</div>' +
+					actHtml +
+				'</div>';
+			}).join('') + '</div>';
+		}
+	}
+
+	return '<div class="zora-mod-ver-head">' +
+		'<div class="zora-mod-ver-heading">' +
+			'<h3 class="zora-overlay-title">' + esc(L('版本历史', 'Version History')) + '</h3>' +
+			'<span class="zora-mod-drawer-sub mono">' + esc(name + ' · ' + id) + '</span>' +
+		'</div>' +
+		'<button type="button" class="btn-ghost is-sm" data-mod-ver-close="1" aria-label="' + esc(L('关闭', 'Close')) + '">' + esc(L('关闭', 'Close')) + '</button>' +
+	'</div>' +
+	'<div class="zora-mod-ver-body">' +
+		'<div class="zora-mod-ver-sec">' +
+			'<div class="zora-mod-ver-sec-lbl">' + esc(L('当前已安装版本', 'Current Installed Version')) + '</div>' +
+			'<div class="zora-mod-ver-row is-current">' +
+				'<div class="zora-mod-ver-info">' +
+					'<div class="zora-mod-ver-top">' +
+						'<strong class="mono">' + esc(curVer ? ('v' + curVer) : L('未知版本', 'Unknown')) + '</strong>' +
+						'<span class="badge-pill is-ok">' + esc(L('当前版本', 'Current')) + '</span>' +
+						(unsigned ? '<span class="zora-mod-tag is-warn">' + esc(L('未签名', 'Unsigned')) + '</span>' : '<span class="zora-mod-tag is-ok">' + esc(L('已签名', 'Signed')) + '</span>') +
+					'</div>' +
+					'<div class="zora-mod-ver-sub">' + esc(L('切换或升级版本时默认保留 data/ 持久化数据。', 'Persistent data under data/ is preserved across version switches.')) + '</div>' +
+				'</div>' +
+			'</div>' +
+		'</div>' +
+		prevHtml +
+		'<div class="zora-mod-ver-sec">' +
+			'<div class="zora-mod-ver-sec-lbl">' + esc(L('目录可用 / 历史版本', 'Catalog Available & Historical Versions')) + '</div>' +
+			catBodyHtml +
+		'</div>' +
+	'</div>';
 }
 
 return baseclass.extend({
@@ -493,11 +657,26 @@ return baseclass.extend({
 		} else {
 			bodyHtml = d.modules.map(function(m, i) { return buildModuleCard(m, i, catalogById); }).join('');
 		}
-		var configSlotHtml =
-			'<article class="bento-card zora-set-card" id="zora-ad-set-card" style="grid-column:1 / -1;" hidden></article>' +
-			'<article class="bento-card zora-set-card" id="zora-ext-mod-set-card" style="grid-column:1 / -1;" hidden></article>';
+		var drawerHtml =
+			'<div class="zora-mod-drawer-backdrop" id="zora-mod-cfg-backdrop" aria-hidden="true"></div>' +
+			'<aside class="glass-overlay-panel zora-mod-drawer" id="zora-mod-cfg-drawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="zora-mod-cfg-title">' +
+				'<div class="zora-mod-drawer-head">' +
+					'<div class="zora-mod-drawer-heading">' +
+						'<h2 class="zora-overlay-title" id="zora-mod-cfg-title">' + esc(L('模块配置', 'Module Config')) + '</h2>' +
+						'<span class="zora-mod-drawer-sub mono" id="zora-mod-cfg-sub"></span>' +
+					'</div>' +
+					'<button type="button" class="btn-ghost is-sm" id="zora-mod-cfg-close" aria-label="' + esc(L('关闭', 'Close')) + '">' + esc(L('关闭', 'Close')) + '</button>' +
+				'</div>' +
+				'<div class="zora-mod-drawer-body">' +
+					'<article class="bento-card zora-set-card zora-mod-drawer-card" id="zora-ad-set-card" hidden></article>' +
+					'<article class="bento-card zora-set-card zora-mod-drawer-card" id="zora-ext-mod-set-card" hidden></article>' +
+				'</div>' +
+			'</aside>';
+		var verModalHtml =
+			'<div class="zora-mod-ver-backdrop" id="zora-mod-ver-backdrop" aria-hidden="true"></div>' +
+			'<div class="glass-overlay-panel zora-mod-ver-modal" id="zora-mod-ver-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-label="' + esc(L('版本历史', 'Version History')) + '"></div>';
 		var catalogHtml = renderCatalogZoneHtml(catState);
-		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' + installedHeadHtml + bodyHtml + configSlotHtml + catalogHtml + '</div>';
+		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' + catalogHtml + installedHeadHtml + bodyHtml + '</div>' + drawerHtml + verModalHtml;
 		this.bindModulesEvents();
 		var pendingCfg = (typeof window !== 'undefined' && window.__zoraPendingModuleConfig) ? String(window.__zoraPendingModuleConfig) : '';
 		if (pendingCfg) {
@@ -511,12 +690,28 @@ return baseclass.extend({
 			var aMod = findModule(this, this._activeModuleConfig);
 			if (aMod && validUiModule(aMod.ui_module)) this._openApConfig(this._activeModuleConfig, aMod.ui_module);
 		}
+		if (this._activeVersionModId && d.available) {
+			if (findModule(this, this._activeVersionModId)) this._paintModuleVersionsModal(this._activeVersionModId);
+			else this.closeModuleVersions();
+		}
 	},
 
 	bindModulesEvents: function() {
 		var self = this;
 		if (!this.bodyEl || this.bodyEl._zoraModulesBound) return;
 		this.bodyEl._zoraModulesBound = true;
+		this.bodyEl.addEventListener('pointerenter', function(ev) {
+			if (self.section !== 'modules') return;
+			var t = ev.target;
+			if (!t || !t.closest) return;
+			var cfgBtn = t.closest('[data-mod-config]');
+			if (!cfgBtn) return;
+			var cfgId = cfgBtn.getAttribute('data-mod-config');
+			if (!cfgId || cfgId === 'zora.autodirect') return;
+			var targetMod = findModule(self, cfgId);
+			var uiMod = targetMod && validUiModule(targetMod.ui_module || manifestOf(targetMod).ui_module);
+			if (uiMod) loadLazyConfigModule(self, cfgId, uiMod).catch(function() {});
+		}, true);
 		this.bodyEl.addEventListener('click', function(ev) {
 			if (self.section !== 'modules') return;
 			var t = ev.target;
@@ -552,6 +747,35 @@ return baseclass.extend({
 				);
 				return;
 			}
+			var verBtn = t.closest('[data-mod-versions]');
+			if (verBtn) {
+				ev.preventDefault();
+				self.openModuleVersions(verBtn.getAttribute('data-mod-versions'));
+				return;
+			}
+			var verClose = t.closest('[data-mod-ver-close]') || (t.id === 'zora-mod-ver-backdrop' ? t : null);
+			if (verClose) {
+				ev.preventDefault();
+				self.closeModuleVersions();
+				return;
+			}
+			var verLoadCat = t.closest('[data-mod-ver-load-cat]');
+			if (verLoadCat) {
+				ev.preventDefault();
+				self.loadCatalog(true);
+				return;
+			}
+			var verInst = t.closest('[data-mod-ver-install]');
+			if (verInst) {
+				ev.preventDefault();
+				self.handleCatalogInstall(
+					verInst.getAttribute('data-mod-ver-install'),
+					verInst.getAttribute('data-cat-id'),
+					verInst.getAttribute('data-cat-source-id'),
+					verInst.getAttribute('data-cat-version')
+				);
+				return;
+			}
 			var cfgBtn = t.closest('[data-mod-config]');
 			if (cfgBtn) {
 				ev.preventDefault();
@@ -565,6 +789,14 @@ return baseclass.extend({
 					if (self._activeModuleConfig === cfgId) self._closeApConfig();
 					else if (uiMod) self._openApConfig(cfgId, uiMod);
 				}
+				return;
+			}
+			var drawerClose = t.closest('#zora-mod-cfg-close') || (t.id === 'zora-mod-cfg-backdrop' ? t : null);
+			if (drawerClose) {
+				ev.preventDefault();
+				if (self._activeModuleConfig === 'zora.autodirect') self._closeAutoDirectConfig();
+				else self._closeApConfig();
+				self._closeConfigDrawer();
 				return;
 			}
 			var adClose = t.closest('#zora-ad-set-close');
@@ -800,21 +1032,32 @@ return baseclass.extend({
 		});
 	},
 
-	handleCatalogInstall: function(op, id, sourceId) {
+	handleCatalogInstall: function(op, id, sourceId, targetVersion) {
 		var self = this;
 		var act = (op === 'upgrade') ? 'upgrade' : 'install';
 		var modId = String(id || '').trim();
 		if (!modId) return Promise.resolve();
 		var reqSrcId = String(sourceId || '').trim();
+		var reqVer = String(targetVersion || '').trim();
 		var cat = this.catalogData || {};
 		var entry = null;
 		asArray(cat.modules).forEach(function(item) {
 			if (moduleIdOf(item) !== modId) return;
 			if (!entry || (reqSrcId && String(item.source_id || '') === reqSrcId)) entry = item;
 		});
-		var effectiveSrcId = reqSrcId || String((entry && entry.source_id) || '').trim();
-		var entryVerified = entry
-			? ((entry.verified === false || entry.signed === false) ? false : ((entry.verified === true || entry.signed === true) ? true : (cat.verified === true)))
+		var verEntry = null;
+		if (reqVer && entry && Array.isArray(entry.versions)) {
+			for (var vi = 0; vi < entry.versions.length; vi++) {
+				if (entry.versions[vi] && String(entry.versions[vi].version || '').trim() === reqVer) {
+					verEntry = entry.versions[vi];
+					break;
+				}
+			}
+		}
+		var effectiveSrcId = reqSrcId || String((verEntry && verEntry.source_id) || (entry && entry.source_id) || '').trim();
+		var vSrc = verEntry || entry;
+		var entryVerified = vSrc
+			? ((vSrc.verified === false || vSrc.signed === false) ? false : ((vSrc.verified === true || vSrc.signed === true) ? true : (entry && (entry.verified === true || entry.signed === true) ? true : (cat.verified === true))))
 			: (cat.verified === true);
 		var isUnsigned = !entryVerified;
 		var execute = function(allowUnsigned) {
@@ -826,11 +1069,12 @@ return baseclass.extend({
 			self.paintModules();
 			var opts = { allow_unsigned: !!allowUnsigned };
 			if (effectiveSrcId) opts.source_id = effectiveSrcId;
+			if (reqVer) opts.version = reqVer;
 			var optsJson = JSON.stringify(opts);
 			return Promise.resolve(zrpc.callModuleManage(act, modId, optsJson)).then(function(res) {
 				if (res && res.success === false) throw new Error(res.error || res.message || L('操作失败', 'Operation failed'));
 				if (self._destroyed || self.section !== 'modules') return;
-				toast(L('模块 ' + modId + (act === 'upgrade' ? ' 已升级' : ' 已安装'), 'Module ' + modId + (act === 'upgrade' ? ' upgraded' : ' installed')), 'ok');
+				toast(L('模块 ' + modId + (reqVer ? (' v' + reqVer) : '') + (act === 'upgrade' ? ' 已升级' : ' 已安装'), 'Module ' + modId + (reqVer ? (' v' + reqVer) : '') + (act === 'upgrade' ? ' upgraded' : ' installed')), 'ok');
 				self.catalogData = Object.assign({}, self.catalogData || {}, { busyId: '' });
 				return self.renderModules(true).then(function() {
 					if (self.catalogData && self.catalogData.status === 'loaded') return self.loadCatalog(false);
@@ -938,7 +1182,108 @@ return baseclass.extend({
 		return run();
 	},
 
-	_closeApConfig: function() {
+	_syncModOverlayKey: function() {
+		var self = this;
+		var need = !!(this._activeModuleConfig || this._activeVersionModId);
+		if (typeof document === 'undefined' || !document || typeof document.addEventListener !== 'function') return;
+		if (need && !this._onModOverlayKey) {
+			this._onModOverlayKey = function(ev) {
+				if (!ev || ev.key !== 'Escape') return;
+				if (document.querySelector && document.querySelector('.zora-confirm-backdrop')) return;
+				if (self._activeVersionModId) {
+					ev.preventDefault();
+					self.closeModuleVersions();
+				} else if (self._activeModuleConfig) {
+					ev.preventDefault();
+					if (self._activeModuleConfig === 'zora.autodirect') self._closeAutoDirectConfig();
+					else self._closeApConfig();
+					self._closeConfigDrawer();
+				}
+			};
+			document.addEventListener('keydown', this._onModOverlayKey);
+		} else if (!need && this._onModOverlayKey) {
+			try { document.removeEventListener('keydown', this._onModOverlayKey); } catch (e) {}
+			this._onModOverlayKey = null;
+		}
+	},
+
+	_openConfigDrawer: function(modId, title, subtitle) {
+		var drawer = gEl('zora-mod-cfg-drawer');
+		var bd = gEl('zora-mod-cfg-backdrop');
+		var titleEl = gEl('zora-mod-cfg-title');
+		var subEl = gEl('zora-mod-cfg-sub');
+		if (titleEl && title) titleEl.textContent = String(title);
+		if (subEl) subEl.textContent = subtitle ? String(subtitle) : (modId ? String(modId) : '');
+		if (bd) {
+			bd.classList.add('is-open');
+			bd.setAttribute('aria-hidden', 'false');
+		}
+		if (drawer) {
+			drawer.classList.add('is-open');
+			drawer.setAttribute('aria-hidden', 'false');
+		}
+		this._syncModOverlayKey();
+	},
+
+	_closeConfigDrawer: function() {
+		var drawer = gEl('zora-mod-cfg-drawer');
+		var bd = gEl('zora-mod-cfg-backdrop');
+		if (drawer) {
+			drawer.classList.remove('is-open');
+			drawer.setAttribute('aria-hidden', 'true');
+		}
+		if (bd) {
+			bd.classList.remove('is-open');
+			bd.setAttribute('aria-hidden', 'true');
+		}
+		this._syncModOverlayKey();
+	},
+
+	_paintModuleVersionsModal: function(modId) {
+		var id = String(modId || this._activeVersionModId || '').trim();
+		var mod = findModule(this, id);
+		var modal = gEl('zora-mod-ver-modal');
+		var bd = gEl('zora-mod-ver-backdrop');
+		if (!mod) { this.closeModuleVersions(); return; }
+		var catState = this._ensureCatalogState();
+		var catById = indexCatalogById(catState);
+		var html = buildVersionModalHtml(mod, catById[id] || null, catState);
+		if (modal) {
+			modal.innerHTML = html;
+			modal.classList.add('is-open');
+			modal.setAttribute('aria-hidden', 'false');
+		}
+		if (bd) {
+			bd.classList.add('is-open');
+			bd.setAttribute('aria-hidden', 'false');
+		}
+		this._syncModOverlayKey();
+	},
+
+	openModuleVersions: function(modId) {
+		var id = String(modId || '').trim();
+		if (!id || !findModule(this, id)) return;
+		this._activeVersionModId = id;
+		this._paintModuleVersionsModal(id);
+	},
+
+	closeModuleVersions: function() {
+		this._activeVersionModId = null;
+		var modal = gEl('zora-mod-ver-modal');
+		var bd = gEl('zora-mod-ver-backdrop');
+		if (modal) {
+			modal.classList.remove('is-open');
+			modal.setAttribute('aria-hidden', 'true');
+			modal.innerHTML = '';
+		}
+		if (bd) {
+			bd.classList.remove('is-open');
+			bd.setAttribute('aria-hidden', 'true');
+		}
+		this._syncModOverlayKey();
+	},
+
+	_closeApConfig: function(opts) {
 		var card = gEl('zora-ext-mod-set-card');
 		var uiMod = this._activeUiModule;
 		var mod = uiMod && this._lazyModCache && this._lazyModCache[uiMod];
@@ -946,6 +1291,7 @@ return baseclass.extend({
 		this._activeUiModule = null;
 		if (this._activeModuleConfig && this._activeModuleConfig !== 'zora.autodirect') this._activeModuleConfig = null;
 		if (card) { card.hidden = true; card.innerHTML = ''; }
+		if (!(opts && opts.keepDrawer) && !this._activeModuleConfig) this._closeConfigDrawer();
 	},
 
 	_openApConfig: function(modId, uiModule) {
@@ -953,11 +1299,14 @@ return baseclass.extend({
 		var targetId = String(modId || '');
 		var reqPath = validUiModule(uiModule);
 		if (!card || !targetId || !reqPath) return Promise.resolve();
-		this._closeAutoDirectConfig();
+		this._closeAutoDirectConfig({ keepDrawer: true });
 		this._activeModuleConfig = targetId;
 		this._activeUiModule = reqPath;
+		var targetMod = findModule(this, targetId);
+		var targetName = String((targetMod && (targetMod.name || targetMod.display_name || targetMod.title)) || targetId);
 		card.hidden = false;
-		card.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(L('正在加载模块配置…', 'Loading module config…')) + '</div></div>';
+		card.innerHTML = renderModSkelHtml();
+		this._openConfigDrawer(targetId, targetName, targetId);
 		return loadLazyConfigModule(self, targetId, reqPath).then(function(mod) {
 			if (self._destroyed || self.section !== 'modules' || self._activeModuleConfig !== targetId) return;
 			if (mod && typeof mod.openConfig === 'function') return mod.openConfig(self, card);
@@ -977,21 +1326,23 @@ return baseclass.extend({
 		}).catch(function() {});
 	},
 
-	_closeAutoDirectConfig: function() {
+	_closeAutoDirectConfig: function(opts) {
 		if (this._activeModuleConfig === 'zora.autodirect') this._activeModuleConfig = null;
 		var card = gEl('zora-ad-set-card');
 		if (card) { card.hidden = true; card.innerHTML = ''; }
 		if (typeof this.clearDirtyState === 'function') this.clearDirtyState();
+		if (!(opts && opts.keepDrawer) && !this._activeModuleConfig) this._closeConfigDrawer();
 	},
 
 	_openAutoDirectConfig: function() {
 		var self = this;
 		var card = gEl('zora-ad-set-card');
 		if (!card) return;
-		this._closeApConfig();
+		this._closeApConfig({ keepDrawer: true });
 		this._activeModuleConfig = 'zora.autodirect';
 		card.hidden = false;
-		card.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(L('正在加载自动直连配置…', 'Loading Auto-Direct config…')) + '</div></div>';
+		card.innerHTML = renderModSkelHtml();
+		this._openConfigDrawer('zora.autodirect', L('自动直连', 'Auto-Direct'), 'zora.autodirect');
 		var reqSeq = (this._adCfgSeq || 0) + 1;
 		this._adCfgSeq = reqSeq;
 		Promise.all([
@@ -1002,7 +1353,6 @@ return baseclass.extend({
 			if (pair[1] && typeof pair[1] === 'object') self.caps = pair[1];
 			self._adConfigData = pair[0] || {};
 			self._paintAutoDirectConfigCard(self._adConfigData);
-			try { card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
 		});
 	},
 
@@ -1376,5 +1726,8 @@ return baseclass.extend({
 	stopModulesViewer: function() {
 		this._closeAutoDirectConfig();
 		this._closeApConfig();
+		this._closeConfigDrawer();
+		this.closeModuleVersions();
+		this._syncModOverlayKey();
 	}
 });

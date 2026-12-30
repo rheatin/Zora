@@ -303,6 +303,7 @@ var WP_SCRUB_FAIL_MS = 30000;
 var WP_SVG_W = 540, WP_SVG_H = 120, WP_PLOT_W = 530, WP_SCRUB_W = 540, WP_SCRUB_H = 22;
 var WP_SPAN_SEC = { '15m': 900, '24h': 86400, '7d': 7 * 86400, 'custom': 86400 };
 var WP_SPANS = ['15m', '24h', '7d'];
+var WP_INLINE_SPANS = ['15m', '24h'];
 
 function fmtClockShort(ts) {
 	var n = Number(ts) || 0; if (!n) return '--:--';
@@ -2036,7 +2037,16 @@ return baseclass.extend({
 
 		var overlays = document.getElementById('zora-overlays-root') || document.body;
 		var pop = E('div', { id: 'zora-wp-cal-pop', 'class': 'glass-popover zora-range-popover glass-overlay-panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': en ? 'Custom latency time range' : '自定义延迟查询区间' });
+		var presetRow = E('div', { 'class': 'zora-lc-cal-presets' }, [
+			E('button', {
+				type: 'button',
+				'class': 'micro-pill is-xs' + (!self._wpZoom && self._wpSpan === '7d' ? ' is-active' : ''),
+				'data-wp-span-preset': '7d',
+				click: function() { closePop(); self._setWpSpan('7d'); }
+			}, en ? 'Last 7d' : '近 7 天')
+		]);
 		var host = E('div', {});
+		pop.appendChild(presetRow);
 		pop.appendChild(host);
 
 		var closed = false;
@@ -2678,12 +2688,13 @@ return baseclass.extend({
 			'24h': en ? 'Last 24 hours' : '近 24 小时',
 			'7d': en ? 'Last 7 days' : '近 7 天'
 		};
+		var calActive = (span === '7d' && !this._wpZoom) || span === 'custom';
 		var rangesHtml = '<div class="zora-wp-ranges" role="tablist" aria-label="' + esc(en ? 'Latency range' : '延迟时间范围') + '">' +
-			WP_SPANS.map(function(k) {
+			WP_INLINE_SPANS.map(function(k) {
 				var act = (k === '15m' ? isLive : (span === k && !this._wpZoom));
 				return '<button type="button" class="zora-wp-range-btn' + (act ? ' is-active' : '') + '" data-wp-range="' + k + '" role="tab" aria-selected="' + (act ? 'true' : 'false') + '" title="' + esc(spanTips[k]) + '">' + k + '</button>';
 			}, this).join('') +
-			'<button type="button" class="zora-wp-range-btn zora-wp-cal-btn' + (span === 'custom' ? ' is-active' : '') + '" data-wp-cal="1" title="' + esc(en ? 'Custom date & hour range' : '自定义日期与时段范围') + '" aria-label="' + esc(en ? 'Custom date & hour range' : '自定义日期与时段范围') + '">' + SVG_WP_CAL + '</button>' +
+			'<button type="button" class="zora-wp-range-btn zora-wp-cal-btn' + (calActive ? ' is-active' : '') + '" data-wp-cal="1" title="' + esc(en ? 'More ranges & custom dates' : '更多区间与自定义日期') + '" aria-label="' + esc(en ? 'More ranges & custom dates' : '更多区间与自定义日期') + '">' + SVG_WP_CAL + '</button>' +
 		'</div>';
 
 		var hidden = this._wpHidden || { cn: false, dns: false, prx: false };
@@ -3436,6 +3447,7 @@ return baseclass.extend({
 				if (dnBps > 0) rateParts.push('<span class="zora-dir-dn">&darr; ' + esc(fmtRate(dnBps)) + '</span>');
 				if (upBps > 0) rateParts.push('<span class="zora-dir-up">&uarr; ' + esc(fmtRate(upBps)) + '</span>');
 				var rateEl = rateParts.length ? ('<span class="zora-lf-rate tabular" data-tip="' + esc(liveTip) + '">' + rateParts.join('') + '</span>') : '';
+				var proto = String(f.network || 'tcp').toUpperCase();
 
 				return '<div class="zora-lf-row' + (liveBps > 0 ? ' is-active-rate' : '') + '"><div class="zora-lf-line1">' +
 					liveDotEl +
@@ -3444,7 +3456,7 @@ return baseclass.extend({
 					'<span class="zora-lf-target mono" title="' + esc((dom ? (dom + ' (' + dstAddr + ')') : dstAddr) + (dstGeo ? (' · ' + dstGeo) : '')) + '">' + esc(dom || dstAddr) + '</span>' + appEl + '</div>' +
 					'<div class="zora-lf-line2" style="flex-wrap:nowrap;gap:6px;min-width:0;">' +
 						'<div class="zora-lf-meta tabular" style="flex-wrap:nowrap;overflow:hidden;min-width:0;gap:5px;white-space:nowrap;">' +
-							'<span class="mono" style="color:var(--ink-secondary);font-weight:600;flex-shrink:0;">' + esc(String(f.network || 'tcp').toUpperCase()) + '</span><span style="opacity:0.35;flex-shrink:0;">·</span>' +
+							'<span class="zora-proto-tag ' + (proto === 'UDP' ? 'is-udp' : 'is-tcp') + ' mono">' + esc(proto) + '</span><span style="opacity:0.35;flex-shrink:0;">·</span>' +
 							'<span style="display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden;color:' + routeColor + ';font-weight:500;" title="' + esc(routeText) + '"><span class="zora-status-dot"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(routeText) + '</span></span>' +
 							(dstGeo ? ('<span style="opacity:0.35;flex-shrink:0;">·</span><span class="zora-lf-geo zora-muted-note" style="font-size:inherit;" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span>') : '') +
 							'<span style="opacity:0.35;flex-shrink:0;">·</span><span class="mono zora-muted-note tabular" style="flex-shrink:0;" title="' + esc(bytesTip) + '">' + fmtBytes(f.bytes || 0) + '</span>' + rateEl + '</div>' +

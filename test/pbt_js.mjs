@@ -2514,9 +2514,9 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(widgetsSrc.includes("id: 'zora-wp-pause-btn'") && widgetsSrc.includes('_wpPaused: false') && widgetsSrc.includes("if (this._wpPaused && !this._wpForceRender)") && widgetsSrc.includes('this._wpLiveDirty = true;') && widgetsSrc.includes('self._wpLiveDirty = false; self.updateWanPulse();'), 'Latency pause button/state/_wpPaused guard missing');
 	assert.ok(/syncFreezeBtn\(ov\.byId\('zora-wp-pause-btn'\), this\._wpPaused, '_wpPauseSig'\)/.test(widgetsSrc), 'Latency pause button must reuse syncFreezeBtn states');
 	assert.ok(/svg_pause|SVG_PAUSE/.test(widgetsSrc) && /SVG_PAUSE_ICON/.test(liveSrc), 'pause/play SVG assets missing');
-	assert.ok(liveSrc.includes('zora-lc-chart-head') && liveSrc.includes('zora-wp-ranges zora-lc-ranges') && liveSrc.includes('data-lc-range="') && liveSrc.includes("['3m', '1h', '24h', '7d'].map") && liveSrc.includes('SVG_CALENDAR'), 'Real-Time segmented range toggle + calendar icon missing');
+	assert.ok(liveSrc.includes('zora-lc-chart-head') && liveSrc.includes('zora-wp-ranges zora-lc-ranges') && liveSrc.includes('data-lc-range="') && liveSrc.includes("['3m', '24h'].map") && liveSrc.includes('SVG_CALENDAR'), 'Real-Time segmented range toggle + calendar icon missing');
 	assert.ok(liveSrc.includes("if (act === 'cal') self._openCustomCalPopover(btn);") && liveSrc.includes('else self._setSpan(act);'), 'Real-Time range button handlers missing');
-	assert.ok(liveSrc.includes('zora-lc-cal-presets') && liveSrc.includes("'30d'") && liveSrc.includes("'90d'") && liveSrc.includes("'180d'") && liveSrc.includes("'all'") && liveSrc.includes("zh: '半年'") && liveSrc.includes("zh: '全部'"), 'Real-Time calendar popover quick presets missing');
+	assert.ok(liveSrc.includes('zora-lc-cal-presets') && liveSrc.includes("'1h'") && liveSrc.includes("'7d'") && liveSrc.includes("'30d'") && liveSrc.includes("'90d'") && liveSrc.includes("'180d'") && liveSrc.includes("'all'") && liveSrc.includes("zh: '半年'") && liveSrc.includes("zh: '全部'"), 'Real-Time calendar popover quick presets missing');
 	assert.ok(liveSrc.includes('activeKey = (!this.zoomWindow && quickKeys.indexOf(this.span) !== -1) ? this.span : \'\''), 'Real-Time range active sync missing');
 	assert.ok(!liveSrc.includes("最近 ' + spanMins + ' 分钟") && !liveSrc.includes("Last ' + spanMins + 'm"), 'Real-Time live detail compact span must be removed');
 	assert.ok(widgetsSrc.includes("fmtWpWindowRange(winStart, winEnd, resolution) + ' · ' + resolution") && widgetsSrc.includes('id="zora-wp-zb-range"') && !widgetsSrc.includes('zora-wp-zb-res'), 'Latency zoombar must combine range + resolution into one .zora-zb-badge pill');
@@ -4626,7 +4626,7 @@ await checkAsync('P6.37b modules fail-closed unsigned, two-zone catalog, and saf
 
 	const l1CardHtml = buildModuleCard({ id: 'zora.autodirect', kind: 'l1', scope: 'local', source: 'builtin', enabled: true, verified: true }, 0, {});
 	assert.ok((l1CardHtml.includes('本地') || l1CardHtml.includes('Local')) && (l1CardHtml.includes('内置') || l1CardHtml.includes('Built-in')), 'L1 builtin card must display local/builtin badges');
-	assert.ok(!l1CardHtml.includes('data-mod-action="uninstall"'), 'builtin L1 module must NOT show Uninstall button');
+	assert.ok(!l1CardHtml.includes('data-mod-action="uninstall"') && !l1CardHtml.includes('data-mod-versions='), 'builtin L1 module must NOT show Uninstall or Versions buttons');
 
 	const apCardHtml = buildModuleCard(
 		{ id: 'zora.ap.ssh', kind: 'l2', scope: 'remote', source: 'installed', has_prev: true, enabled: true, verified: true, version: '0.1.2', ui_module: 'zora.modules.ap_ssh', ui_entry: 'ui/index.html', read_actions: ['ap_list'], write_actions: ['ap_upsert'] },
@@ -4636,7 +4636,8 @@ await checkAsync('P6.37b modules fail-closed unsigned, two-zone catalog, and saf
 	assert.ok(apCardHtml.includes('data-mod-config="zora.ap.ssh"'), 'zora.ap.ssh card must expose Configure button');
 	assert.ok(apCardHtml.includes('远程') || apCardHtml.includes('Remote'), 'remote module card must show remote scope badge');
 	assert.ok(apCardHtml.includes('已安装') || apCardHtml.includes('Installed'), 'installed module card must show installed source badge');
-	assert.ok(apCardHtml.includes('data-mod-action="rollback"'), 'has_prev module card must expose Rollback button');
+	assert.ok(!apCardHtml.includes('data-mod-action="rollback"'), 'installed module card must NOT render bare Rollback button in card footer');
+	assert.ok(apCardHtml.includes('data-mod-versions="zora.ap.ssh"'), 'installed L2 module card must expose Versions modal button');
 	assert.ok(apCardHtml.includes('data-mod-action="uninstall"'), 'installed module card must expose Uninstall button');
 	assert.ok(apCardHtml.includes('data-cat-install="upgrade"'), 'update_available catalog entry must expose Upgrade button on installed card');
 	assert.ok(!apCardHtml.includes('data-mod-ui') && !apCardHtml.includes('打开界面') && !apCardHtml.includes('Open UI') && !apCardHtml.includes('<iframe'), 'module card must not expose Open UI button or iframe');
@@ -4672,15 +4673,20 @@ await checkAsync('P6.37b modules fail-closed unsigned, two-zone catalog, and saf
 	await ctrl.renderModules(true);
 	assert.equal(manageCalls.length, 0, 'renderModules must NEVER auto-fetch catalog on page load');
 	const extCard = makeFakeElement('article'), adCard = makeFakeElement('article');
+	const cfgDrawer = makeFakeElement('aside'), cfgBackdrop = makeFakeElement('div');
 	extCard.hidden = true; adCard.hidden = true;
-	const elems = { 'zora-ext-mod-set-card': extCard, 'zora-ad-set-card': adCard };
+	const elems = { 'zora-ext-mod-set-card': extCard, 'zora-ad-set-card': adCard, 'zora-mod-cfg-drawer': cfgDrawer, 'zora-mod-cfg-backdrop': cfgBackdrop };
 	sb2.ctx.document.getElementById = (id) => elems[id] || null;
 	await ctrl._openApConfig('zora.demo.ext', 'zora.modules.demo_ext');
 	assert.equal(extCard.hidden, false, 'opening dynamic ui_module config must unhide card');
+	assert.equal(cfgDrawer.classList.contains('is-open'), true, 'opening dynamic ui_module config must open right-side drawer');
+	assert.equal(cfgBackdrop.classList.contains('is-open'), true, 'opening dynamic ui_module config must open drawer backdrop');
 	assert.ok(extCard.innerHTML.includes('zora-ext-save') && extCard.innerHTML.includes('192.0.2.1'), 'dynamic ui_module config card must render');
 	assert.equal(ctrl._activeModuleConfig, 'zora.demo.ext');
 	ctrl._closeApConfig();
 	assert.equal(extCard.hidden, true);
+	assert.equal(cfgDrawer.classList.contains('is-open'), false, 'closing config must close right-side drawer');
+	assert.equal(cfgBackdrop.classList.contains('is-open'), false, 'closing config must close drawer backdrop');
 	assert.equal(writeCalls.length, 0);
 });
 
@@ -4966,19 +4972,21 @@ await checkAsync('P6.38 Standalone Web Panel (:9530): zora-panel.html, standalon
 	assert.deepEqual(dlCalls, ['zora-backup-1.tar.gz']);
 });
 
-await checkAsync('P6.39 Modules UI: 2-column compact cards, folded permissions, and multi-source catalog manager', async () => {
+await checkAsync('P6.39 Modules UI: top compact catalog strip, right config drawer, Version History modal, and multi-source manager', async () => {
 	const modulesSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/modules.js'), 'utf8');
 	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	for (const op of ['catalog_sources', 'catalog_add_source', 'catalog_remove_source', 'catalog_toggle_source']) {
 		assert.ok(modulesSrc.includes("'" + op + "'"), `settings/modules.js must wire multi-source RPC ${op}`);
 	}
-	for (const cls of ['.zora-mod-card', '.zora-mod-perms-fold', '.zora-mod-cat-grid', '.zora-cat-src-panel']) {
+	for (const cls of ['.zora-mod-card', '.zora-mod-perms-fold', '.zora-mod-cat-grid', '.zora-cat-src-panel', '.zora-mod-drawer', '.zora-mod-drawer-backdrop', '.zora-mod-skel', '.zora-mod-ver-modal']) {
 		assert.ok(cssSrc.includes(cls), `cascade.css must style ${cls}`);
 	}
+	assert.ok(/\.zora-mod-drawer\.is-open\s*\{[^}]*transform:\s*translateX\(0\)[^}]*320ms cubic-bezier\(0\.22,\s*1,\s*0\.36,\s*1\)/.test(cssSrc), 'config drawer must animate with 320ms cubic-bezier(0.22, 1, 0.36, 1) translateX(0)');
+	assert.ok(modulesSrc.includes("addEventListener('pointerenter'") && modulesSrc.includes('renderModSkelHtml()'), 'modules.js must preload ui_module on pointerenter and render 3-bar skeleton shimmer');
 
 	const sb = createLuciSandbox();
-	const mod = sb.load('zora.settings.modules', ['buildModuleCard', 'buildCatalogCard', 'renderCatalogZoneHtml']);
-	const { buildModuleCard, buildCatalogCard, renderCatalogZoneHtml } = mod.locals;
+	const mod = sb.load('zora.settings.modules', ['buildModuleCard', 'buildCatalogCard', 'renderCatalogZoneHtml', 'buildVersionModalHtml']);
+	const { buildModuleCard, buildCatalogCard, renderCatalogZoneHtml, buildVersionModalHtml } = mod.locals;
 
 	const cardHtml = buildModuleCard(
 		{
@@ -4987,6 +4995,7 @@ await checkAsync('P6.39 Modules UI: 2-column compact cards, folded permissions, 
 			kind: 'l2',
 			scope: 'remote',
 			source: 'installed',
+			has_prev: true,
 			enabled: true,
 			verified: true,
 			version: '4.4.0',
@@ -5001,13 +5010,45 @@ await checkAsync('P6.39 Modules UI: 2-column compact cards, folded permissions, 
 	assert.ok(cardHtml.includes('zora-mod-card') && cardHtml.includes('zora-mod-card-foot'), 'buildModuleCard must render .zora-mod-card and footer bar');
 	assert.ok(cardHtml.includes('<details class="zora-mod-perms-fold">') && !cardHtml.includes('<details class="zora-mod-perms-fold" open'), 'buildModuleCard must fold permissions inside collapsed <details class="zora-mod-perms-fold">');
 	assert.ok(cardHtml.includes('list_items') && cardHtml.includes('save_item'), 'folded permissions must preserve read/write action pills');
+	assert.ok(!cardHtml.includes('data-mod-action="rollback"') && cardHtml.includes('data-mod-versions="zora.demo.mod"'), 'installed L2 card must replace bare rollback with data-mod-versions button');
+
+	// Compact idle catalog strip: single header row, no redundant second Load Catalog banner
+	const compactIdleHtml = renderCatalogZoneHtml({ status: 'idle', url: 'https://official.example/index.json', modules: [], sourcesOpen: false });
+	assert.ok(compactIdleHtml.includes('is-compact') && compactIdleHtml.includes('is-compact-empty'), 'idle catalog strip with closed sources must render compact class');
+	assert.equal((compactIdleHtml.match(/data-cat-load="1"/g) || []).length, 1, 'compact idle catalog strip must have only 1 catalog load button (no redundant banner)');
+
+	// Version History Modal: current version, local .prev snapshot, unloaded catalog prompt, and loaded catalog historical versions
+	const verIdleHtml = buildVersionModalHtml(
+		{ id: 'zora.demo.mod', name: 'Demo Mod', version: '0.1.2', has_prev: true, prev_version: '0.1.1', verified: true },
+		null,
+		{ status: 'idle', modules: [] }
+	);
+	assert.ok(verIdleHtml.includes('v0.1.2') && verIdleHtml.includes('v0.1.1') && verIdleHtml.includes('data-mod-action="rollback"') && verIdleHtml.includes('data-mod-ver-load-cat="1"'), 'version modal must render current version, local .prev rollback button, and catalog load CTA when idle');
+
+	const verLoadedHtml = buildVersionModalHtml(
+		{ id: 'zora.demo.mod', name: 'Demo Mod', version: '0.1.2', has_prev: true, prev_version: '0.1.1', verified: true },
+		{
+			id: 'zora.demo.mod',
+			version: '0.2.0',
+			source_id: 'official',
+			verified: true,
+			changelog: 'new dashboard hooks',
+			size_bytes: 4096,
+			versions: [
+				{ version: '0.1.2', changelog: 'current build', size_bytes: 3072 },
+				{ version: '0.1.0', changelog: 'initial release', size_bytes: 2048 }
+			]
+		},
+		{ status: 'loaded', verified: true, modules: [] }
+	);
+	assert.ok(verLoadedHtml.includes('data-mod-ver-install="upgrade"') && verLoadedHtml.includes('data-cat-version="0.2.0"') && verLoadedHtml.includes('data-cat-version="0.1.0"') && verLoadedHtml.includes('initial release'), 'loaded version modal must render catalog latest + historical versions with versioned install actions');
 
 	const multiSources = [
 		{ id: 'official', name: 'Official', url: 'https://official.example/index.json', enabled: true, official: true },
 		{ id: 'src_comm', name: 'Community', url: 'https://community.example/index.json', enabled: true, official: false, pubkey_hex: 'a'.repeat(64) }
 	];
 	const multiMods = [
-		{ id: 'zora.m1', name: 'Mod One', version: '1.0.0', scope: 'local', source_id: 'official', source_name: 'Official', source_official: true, verified: true, arch_supported: true, compatible: true },
+		{ id: 'zora.m1', name: 'Mod One', version: '1.0.0', scope: 'local', source_id: 'official', source_name: 'Official', source_official: true, verified: true, arch_supported: true, compatible: true, versions: [{ version: '0.9.0', changelog: 'prev' }] },
 		{ id: 'zora.m2', name: 'Mod Two', version: '2.0.0', scope: 'remote', source_id: 'src_comm', source_name: 'Community', source_official: false, verified: false, arch_supported: true, compatible: true }
 	];
 	const loadedCatHtml = renderCatalogZoneHtml({
@@ -5045,11 +5086,12 @@ await checkAsync('P6.39 Modules UI: 2-column compact cards, folded permissions, 
 	const catCardWithSrc = buildCatalogCard(multiMods[1], true, '');
 	assert.ok(catCardWithSrc.includes('data-cat-source-id="src_comm"') && catCardWithSrc.includes('Community'), 'catalog card must tag source_id and source_name');
 
-	// Runtime RPC delegation for multi-source CRUD and source_id propagation on install
+	// Runtime RPC delegation for layout order, multi-source CRUD, drawer slots, version modal, and versioned install
 	const manageCalls = [];
 	const sbRun = createLuciSandbox({
 		rpcHandlers: {
-			module_list: () => ({ success: true, modules: [] }),
+			module_list: () => ({ success: true, modules: [{ id: 'zora.m1', name: 'Mod One', kind: 'l2', scope: 'local', source: 'installed', version: '1.0.0', has_prev: true, enabled: true, verified: true }] }),
+			module_status: () => ({ success: true, state: 'running', enabled: true, verified: true }),
 			module_manage: (op, id, arg) => {
 				manageCalls.push({ op, id, arg });
 				if (op === 'catalog_sources') return { success: true, sources: multiSources };
@@ -5065,14 +5107,27 @@ await checkAsync('P6.39 Modules UI: 2-column compact cards, folded permissions, 
 	const ctrl = Object.create(modRun);
 	ctrl.section = 'modules';
 	ctrl.bodyEl = makeFakeElement('div');
-	ctrl.modulesData = { available: true, modules: [], error: '' };
+	ctrl.modulesData = { available: true, modules: [{ id: 'zora.m1', name: 'Mod One', kind: 'l2', scope: 'local', source: 'installed', version: '1.0.0', has_prev: true, enabled: true, verified: true }], error: '' };
+	ctrl.paintModules();
+	const paintedHtml = ctrl.bodyEl.innerHTML;
+	const catIdx = paintedHtml.indexOf('id="zora-mod-catalog-card"');
+	const instHeadIdx = Math.max(paintedHtml.indexOf('已安装模块'), paintedHtml.indexOf('Installed Modules'));
+	const drawerIdx = paintedHtml.indexOf('id="zora-mod-cfg-drawer"');
+	const adSlotIdx = paintedHtml.indexOf('id="zora-ad-set-card"');
+	const extSlotIdx = paintedHtml.indexOf('id="zora-ext-mod-set-card"');
+	assert.ok(catIdx >= 0 && instHeadIdx > catIdx, 'paintModules must render #zora-mod-catalog-card BEFORE Installed Modules');
+	assert.ok(drawerIdx > instHeadIdx && adSlotIdx > drawerIdx && extSlotIdx > drawerIdx, '#zora-ad-set-card and #zora-ext-mod-set-card must live inside #zora-mod-cfg-drawer');
+
 	await ctrl.toggleCatalogSources();
 	assert.equal(manageCalls[0].op, 'catalog_sources', 'opening source manager must fetch catalog_sources');
 
+	const fakeVerModal = makeFakeElement('div'), fakeVerBackdrop = makeFakeElement('div');
 	const fakeInputs = {
 		'zora-cat-src-name': { value: 'Mirror' },
 		'zora-cat-src-url': { value: 'https://mirror.example/index.json' },
-		'zora-cat-src-pubkey': { value: 'b'.repeat(64) }
+		'zora-cat-src-pubkey': { value: 'b'.repeat(64) },
+		'zora-mod-ver-modal': fakeVerModal,
+		'zora-mod-ver-backdrop': fakeVerBackdrop
 	};
 	sbRun.ctx.document.getElementById = (id) => fakeInputs[id] || null;
 	await ctrl.addCatalogSource();
@@ -5089,29 +5144,86 @@ await checkAsync('P6.39 Modules UI: 2-column compact cards, folded permissions, 
 	assert.ok(rmCall && rmCall.id === 'src_comm', 'removeCatalogSource must invoke catalog_remove_source');
 
 	ctrl.catalogData = Object.assign({}, ctrl.catalogData, { status: 'loaded', verified: true, modules: multiMods });
+	ctrl.openModuleVersions('zora.m1');
+	assert.equal(fakeVerModal.classList.contains('is-open'), true, 'openModuleVersions must open #zora-mod-ver-modal');
+	assert.ok(fakeVerModal.innerHTML.includes('data-mod-action="rollback"') && fakeVerModal.innerHTML.includes('data-cat-version="0.9.0"'), 'openModuleVersions must populate local rollback and historical catalog versions');
+	ctrl.closeModuleVersions();
+	assert.equal(fakeVerModal.classList.contains('is-open'), false, 'closeModuleVersions must close #zora-mod-ver-modal');
+
 	await ctrl.handleCatalogInstall('install', 'zora.m1', 'official');
 	const instCall = manageCalls.find((c) => c.op === 'install');
 	assert.ok(instCall && instCall.id === 'zora.m1', 'handleCatalogInstall must invoke install');
 	assert.deepEqual(JSON.parse(instCall.arg), { allow_unsigned: false, source_id: 'official' }, 'install must forward source_id in path JSON');
 
-	// Verify settings.js TAB_METHODS.modules exposes all multi-source methods for lazy delegation
+	await ctrl.handleCatalogInstall('upgrade', 'zora.m1', 'official', '0.9.0');
+	const verInstCall = manageCalls.find((c) => c.op === 'upgrade');
+	assert.ok(verInstCall && verInstCall.id === 'zora.m1', 'versioned handleCatalogInstall must invoke upgrade');
+	assert.deepEqual(JSON.parse(verInstCall.arg), { allow_unsigned: false, source_id: 'official', version: '0.9.0' }, 'versioned install must forward version + source_id + allow_unsigned');
+
+	// Verify settings.js TAB_METHODS.modules exposes all multi-source, drawer, and version-modal methods for lazy delegation
 	const settingsShellSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
-	for (const fnName of ['_ensureCatalogState', 'toggleCatalogSources', 'setCatalogSourceFilter', 'loadCatalogSources', 'addCatalogSource', 'removeCatalogSource', 'toggleCatalogSource']) {
+	for (const fnName of ['_ensureCatalogState', 'toggleCatalogSources', 'setCatalogSourceFilter', 'loadCatalogSources', 'addCatalogSource', 'removeCatalogSource', 'toggleCatalogSource', '_syncModOverlayKey', '_openConfigDrawer', '_closeConfigDrawer', '_paintModuleVersionsModal', 'openModuleVersions', 'closeModuleVersions']) {
 		assert.ok(settingsShellSrc.includes("'" + fnName + "'"), `settings.js TAB_METHODS.modules missing lazy proxy for ${fnName}`);
 	}
 });
 
-check('P6.40 Live-Chart detail bar shrinkability and responsive narrow/medium wrap rules', () => {
+check('P6.40 Live-Chart 3-pill single-line desktop header and unblocked fine-pointer hover-to-hide', () => {
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const liveSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/live_chart.js'), 'utf8');
+
+	// 3 inline pills (3m | 24h | cal) + 1h & 7d selectable in calendar popover + cal button active on 1h/7d/30d/custom
+	assert.ok(liveSrc.includes("['3m', '24h'].map") && !liveSrc.includes("['3m', '1h', '24h']"), 'live_chart.js must render 3 inline range pills (3m | 24h | cal)');
+	assert.ok(liveSrc.includes("var quickKeys = ['3m', '24h'];"), 'live_chart.js _syncHeader must treat 1h/7d/30d/custom as active on .zora-lc-cal-btn');
+	assert.ok(liveSrc.includes("{ k: '1h', zh: '1h', en: '1h' }") && liveSrc.includes("{ k: '7d', zh: '7d', en: '7d' }"), 'live_chart.js calendar popover must include 1h and 7d presets');
+
+	// Strictly single-line desktop header with shrinkable detail bar
+	const baseHeadMatch = css.match(/^\.zora-lc-chart-head\s*\{([^}]*)\}/m);
+	assert.ok(baseHeadMatch && /flex-wrap:\s*nowrap/.test(baseHeadMatch[1]) && /height:\s*28px/.test(baseHeadMatch[1]) && /min-height:\s*28px/.test(baseHeadMatch[1]), '.zora-lc-chart-head must stay strictly 1-line (28px nowrap) on desktop');
 	const baseDetailMatch = css.match(/^\.zora-lc-detail\s*\{([^}]*)\}/m);
 	assert.ok(baseDetailMatch, 'base .zora-lc-detail rule missing');
 	assert.ok(!/flex-shrink:\s*0/.test(baseDetailMatch[1]), '.zora-lc-detail must not contain stray flex-shrink: 0 that clips .zora-lc-ranges');
-	assert.ok(/flex:\s*1 1 auto/.test(baseDetailMatch[1]) && /min-width:\s*0/.test(baseDetailMatch[1]), '.zora-lc-detail must keep flex: 1 1 auto and min-width: 0');
-	assert.ok(/\.zora-lc-wrap\.is-w4\s+\.zora-lc-chart-head\s*\{[^}]*flex-wrap:\s*wrap[^}]*\}/.test(css) && /\.zora-lc-wrap\.is-w4\s+\.zora-lc-ranges\s*\{[^}]*margin-left:\s*auto/.test(css), '.is-w4 narrow card must wrap .zora-lc-chart-head and right-align .zora-lc-ranges');
-	assert.ok(/@media \(max-width: 1360px\) and \(min-width: 761px\)\s*\{[\s\S]*?\.bento-w-6\.bento-widget-live_chart\s+\.zora-lc-chart-head\s*\{[^}]*flex-wrap:\s*wrap[\s\S]*?\.bento-w-6\.bento-widget-live_chart\s+\.zora-lc-ranges\s*\{[^}]*margin-left:\s*auto/.test(css), 'medium laptop viewport must wrap .bento-w-6 live_chart range bar cleanly');
+	assert.ok(/flex:\s*1 1 auto/.test(baseDetailMatch[1]) && /min-width:\s*0/.test(baseDetailMatch[1]) && /overflow:\s*hidden/.test(baseDetailMatch[1]) && /white-space:\s*nowrap/.test(baseDetailMatch[1]), '.zora-lc-detail must stay shrinkable single-line');
+
+	// No desktop 2-row wrapping overrides and ZERO inline-flex hover-to-hide blockers
+	assert.ok(!/\.zora-lc-wrap\.is-w4\s+\.zora-lc-chart-head/.test(css), '.is-w4 2-row wrap override must be removed');
+	assert.ok(!/@media \(max-width: 1360px\) and \(min-width: 761px\)\s*\{[\s\S]*?\.bento-w-6\.bento-widget-live_chart\s+\.zora-lc-chart-head/.test(css), '761..1360px 2-row wrap override must be removed');
+	assert.ok(!/\.is-hovering\s*>\s*\.zora-lc-ranges\s*\{[^}]*display:\s*inline-flex/.test(css), 'all .is-hovering > .zora-lc-ranges { display: inline-flex; } overrides must be removed');
+	assert.ok(/@media \(hover: hover\) and \(pointer: fine\)\s*\{\s*\.zora-lc-chart-head\.is-hovering\s*>\s*\.zora-lc-ranges,\s*\.zora-wp-chart-head\.is-hovering\s*>\s*\.zora-wp-ranges\s*\{\s*display:\s*none;\s*\}/.test(css), 'fine-pointer hover-to-hide rule must remain active');
+
+	// Mobile <=680px wrap rule preserved after coarse-pointer 36px rule (without blocking hover-to-hide)
 	const coarseIdx = css.indexOf('.zora-lc-chart-head, .zora-lc-detail { height: 36px;');
 	const mobileWrapMatch = /@media \(max-width: 680px\)\s*\{\s*\.zora-lc-chart-head\s*\{[^}]*height:\s*auto[^}]*max-height:\s*none[^}]*flex-wrap:\s*wrap[\s\S]*?\.zora-lc-ranges\s*\{[^}]*margin-left:\s*auto/.exec(css);
-	assert.ok(coarseIdx >= 0 && mobileWrapMatch && mobileWrapMatch.index > coarseIdx, '<=680px .zora-lc-chart-head wrap override must appear after coarse-pointer 36px rule');
+	assert.ok(coarseIdx >= 0 && mobileWrapMatch && mobileWrapMatch.index > coarseIdx, '<=680px .zora-lc-chart-head wrap override must remain after coarse-pointer 36px rule');
+});
+
+check('P6.41 Symmetric 3-pill Latency range bar + Scheme 3 zero-color contour-only TCP/UDP tags', () => {
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const inspFlowsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/inspector_flows_history.js'), 'utf8');
+
+	// Latency 3-pill range bar: 15m | 24h | cal, keeping 7d valid in WP_SPANS and 1-click accessible in popover
+	assert.ok(widgetsSrc.includes("var WP_SPANS = ['15m', '24h', '7d'];"), 'widgets.js must preserve WP_SPANS including 7d');
+	assert.ok(widgetsSrc.includes("var WP_INLINE_SPANS = ['15m', '24h'];"), 'widgets.js must define WP_INLINE_SPANS = [15m, 24h]');
+	assert.ok(widgetsSrc.includes('WP_INLINE_SPANS.map(') && !widgetsSrc.includes('WP_SPANS.map('), 'widgets.js must render 3 inline Latency range pills (15m | 24h | cal)');
+	assert.ok(widgetsSrc.includes("var calActive = (span === '7d' && !this._wpZoom) || span === 'custom';") && widgetsSrc.includes("(calActive ? ' is-active' : '')"), 'widgets.js [data-wp-cal] must highlight on 7d and custom');
+	assert.ok(widgetsSrc.includes("'class': 'zora-lc-cal-presets'") && widgetsSrc.includes("'data-wp-span-preset': '7d'") && widgetsSrc.includes("self._setWpSpan('7d')") && widgetsSrc.includes("'Last 7d'") && widgetsSrc.includes("'近 7 天'"), 'widgets.js _openWpCalPopover must render 7d quick-preset pill row');
+
+	// Scheme 3 zero-color contour-only TCP / UDP CSS rules
+	const protoBase = css.match(/^\.zora-proto-tag\s*\{([^}]*)\}/m);
+	const protoTcp = css.match(/^\.zora-proto-tag\.is-tcp\s*\{([^}]*)\}/m);
+	const protoUdp = css.match(/^\.zora-proto-tag\.is-udp\s*\{([^}]*)\}/m);
+	const protoLf = css.match(/^\.zora-lf-meta\s*>\s*\.zora-proto-tag\s*\{([^}]*)\}/m);
+	const dfProto = css.match(/^\.zora-df-proto\s*\{([^}]*)\}/m);
+	assert.ok(protoBase && /font-family:\s*var\(--font-mono\)/.test(protoBase[1]) && /flex-shrink:\s*0/.test(protoBase[1]), '.zora-proto-tag base rule missing');
+	assert.ok(protoTcp && /border:\s*0/.test(protoTcp[1]) && /background:\s*transparent/.test(protoTcp[1]) && /color:\s*var\(--ink-muted\)/.test(protoTcp[1]), '.zora-proto-tag.is-tcp must be borderless muted mono text');
+	assert.ok(protoUdp && /border-radius:\s*999px/.test(protoUdp[1]) && /background:\s*var\(--surface-recessed\)/.test(protoUdp[1]) && /color:\s*var\(--ink-primary\)/.test(protoUdp[1]) && /--hairline-strong/.test(protoUdp[1]), '.zora-proto-tag.is-udp must be neutral 1px contour pill');
+	assert.ok(!/--accent|--ok|--warn|--danger|--proxy|--direct/i.test(protoBase[1] + protoTcp[1] + protoUdp[1]), '.zora-proto-tag rules must use zero accent/semantic colors');
+	assert.ok(protoLf && /overflow:\s*visible/.test(protoLf[1]) && /flex-shrink:\s*0/.test(protoLf[1]), '.zora-lf-meta > .zora-proto-tag must prevent pill border clipping');
+	assert.ok(dfProto && !/\b(color|border|padding)\s*:/.test(dfProto[1]), '.zora-df-proto must not override .zora-proto-tag.is-udp color/border/padding');
+
+	// Both Live Flows (widgets.js) and Device Inspector Flows (inspector_flows_history.js) emit .zora-proto-tag with is-udp/is-tcp
+	assert.ok(widgetsSrc.includes('<span class="zora-proto-tag \' + (proto === \'UDP\' ? \'is-udp\' : \'is-tcp\') + \' mono">'), 'widgets.js updateLiveFlows must emit .zora-proto-tag.is-tcp / .is-udp');
+	assert.ok(inspFlowsSrc.includes('<span class="zora-df-proto zora-proto-tag \' + (proto === \'UDP\' ? \'is-udp\' : \'is-tcp\') + \' mono">'), 'inspector_flows_history.js must emit .zora-df-proto.zora-proto-tag.is-tcp / .is-udp');
 });
 
 // ============================================================================
