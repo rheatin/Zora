@@ -138,26 +138,30 @@ return baseclass.extend({
 				if (dstGeoHtml) {
 					line2Meta.push('<span class="zora-df-geo" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span>');
 				}
-				var pillsHtml =
-					(appTxt ? ('<span class="zora-df-app" title="' + esc(appTxt) + '">' + zicons.appBadgeHTML(rawApp, String(f.class || ''), 14, 'is-micro') + '<span class="zora-df-app-txt">' + esc(appTxt) + '</span></span>') : '') +
-					'<span class="zora-df-route ' + routeCls + '" title="' + esc(routeTxt) + '">' + esc(routeTxt) + '</span>';
+				var routePillHtml = '<span class="zora-df-route ' + routeCls + '" title="' + esc(routeTxt) + '">' + esc(routeTxt) + '</span>';
+				var appPillHtml = appTxt
+					? ('<span class="zora-df-app" title="' + esc(appTxt) + '">' + zicons.appBadgeHTML(rawApp, String(f.class || ''), 14, 'is-micro') + '<span class="zora-df-app-txt">' + esc(appTxt) + '</span></span>')
+					: '';
 
 				var rightHtml = liveBps > 0
 					? buildLiveRatePillHtml(upBps, dnBps)
 					: ('<span class="zora-df-idle mono tabular">' + esc(fmtBytesCompact(f.bytes || 0)) + '</span>');
 
 				return '<div class="zora-df-row' + (liveBps > 0 ? ' is-active-rate' : '') + '">' +
-					'<div class="zora-df-main">' +
-						'<div class="zora-df-line1">' +
+					'<div class="zora-df-line1">' +
+						'<div class="zora-df-target-wrap">' +
 							(liveBps > 0 ? '<span class="zora-lf-live-dot" aria-hidden="true"></span>' : '') +
 							'<span class="zora-df-target mono" title="' + esc(targetTip) + '">' + esc(target) + '</span>' +
 						'</div>' +
-						'<div class="zora-df-line2 tabular">' +
-							pillsHtml +
+						routePillHtml +
+					'</div>' +
+					'<div class="zora-df-line2 tabular">' +
+						'<div class="zora-df-line2-left">' +
+							appPillHtml +
 							'<span class="zora-df-meta">' + line2Meta.join('<span class="zora-df-sep">&middot;</span>') + '</span>' +
 						'</div>' +
+						'<div class="zora-df-right">' + rightHtml + '</div>' +
 					'</div>' +
-					'<div class="zora-df-right">' + rightHtml + '</div>' +
 				'</div>';
 			}).join('');
 			listEl.scrollTop = prevScroll;
