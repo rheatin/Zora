@@ -917,7 +917,10 @@ function bindSmoothDetails() {
 	var DET_SEL = 'details.zora-qos-fold, details.zora-ts-app, details.zora-ts-app-dev, details.zora-ts-fold, details.zora-ep-ref, details.zora-wdg-dep-det, details.zora-pal-custom-panel, details.zora-mod-perms-fold, details.zora-insp-id-fold, details.zora-cat-legacy-details';
 	var EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 	var cancelAnims = function(d) {
-		if (d._zoraAnim) { try { d._zoraAnim.cancel(); } catch (e) {} d._zoraAnim = null; }
+		if (d._zoraAnim) {
+			try { d._zoraAnim.onfinish = null; d._zoraAnim.oncancel = null; d._zoraAnim.cancel(); } catch (e) {}
+			d._zoraAnim = null;
+		}
 		if (d._zoraBodyAnims) {
 			for (var i = 0; i < d._zoraBodyAnims.length; i++) {
 				try { d._zoraBodyAnims[i].cancel(); } catch (e) {}
@@ -997,7 +1000,8 @@ function bindSmoothDetails() {
 			var cs = window.getComputedStyle ? window.getComputedStyle(det) : null;
 			var padV = cs ? ((parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0)) : 0;
 			var bdrV = cs ? ((parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0)) : 0;
-			var closeH = Math.round((sum.offsetHeight || 0) + padV + bdrV);
+			var sumH = (sum.getBoundingClientRect && sum.getBoundingClientRect().height) || sum.offsetHeight || 0;
+			var closeH = Math.round(sumH + padV + bdrV);
 			if (startH <= closeH) {
 				det.open = false;
 				det.classList.remove('is-closing');
@@ -1010,32 +1014,31 @@ function bindSmoothDetails() {
 			try {
 				var closeAnim = det.animate(
 					[{ height: startH + 'px' }, { height: closeH + 'px' }],
-					{ duration: 290, easing: EASE }
+					{ duration: 290, easing: EASE, fill: 'forwards' }
 				);
 				det._zoraAnim = closeAnim;
 				var closeBodies = [];
 				for (var bi = 0; bi < bodyEls.length; bi++) {
 					try {
-						/* Fade out over ~210ms (offset 0.72 of 290ms) and hold at 0 until det.open = false without fill: 'both' */
+						/* Fade out over ~210ms (offset 0.72 of 290ms) and hold at 0 via fill: 'forwards' until det.open = false, then cancel synchronously */
 						closeBodies.push(bodyEls[bi].animate(
 							[
 								{ opacity: 1, transform: 'translateY(0)', offset: 0 },
 								{ opacity: 0, transform: 'translateY(-3px)', offset: 0.72 },
 								{ opacity: 0, transform: 'translateY(-3px)', offset: 1 }
 							],
-							{ duration: 290, easing: EASE }
+							{ duration: 290, easing: EASE, fill: 'forwards' }
 						));
 					} catch (e) {}
 				}
 				det._zoraBodyAnims = closeBodies;
 				closeAnim.onfinish = function() {
 					if (det._zoraAnimSeq !== seq) return;
-					det._zoraAnim = null;
-					det._zoraBodyAnims = null;
 					det._zoraDetState = '';
 					det.open = false;
 					det.classList.remove('is-closing');
 					det.style.overflow = '';
+					cancelAnims(det);
 					if (_zoraSyncScrollFades) _zoraSyncScrollFades(det.parentElement || document);
 				};
 				closeAnim.oncancel = function() {
