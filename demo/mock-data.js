@@ -1068,7 +1068,14 @@
 			case 'trafficseries': return buildTrafficSeries(p);
 			case 'snapshotslice': return buildSnapshotSlice(p);
 			case 'proxymap': return buildProxyMap();
-			case 'proxyledger': return { success: true, running: true, range: p.range || 'today', total_bytes: PROXY_NODES.reduce(function (s, n) { return s + n.bytes_total; }, 0), nodes: PROXY_NODES };
+			case 'proxyledger':
+				var lr = String(p.range || 'total');
+				var lm = lr === 'today' ? 0.35 : (lr === 'yesterday' ? 0.31 : (lr === 'this_week' || lr === '7d' ? 1.8 : (lr === 'month' || lr === 'this_month' ? 5.2 : (lr === 'total' || lr === 'all' ? 12.4 : 0.9))));
+				var lNodes = PROXY_NODES.map(function (n) { var b = Math.round(n.bytes_total * lm); return Object.assign({}, n, { bytes: b, effective_bytes: b, mult: 1 }); });
+				var grpMap = {};
+				lNodes.forEach(function (n) { (n.groups || []).forEach(function (g) { grpMap[g] = (grpMap[g] || 0) + Math.round(n.bytes / Math.max(1, n.groups.length)); }); });
+				var lGroups = Object.keys(grpMap).map(function (g) { return { name: g, bytes: grpMap[g], effective_bytes: grpMap[g], mult: 1 }; }).sort(function (a, b) { return b.bytes - a.bytes; });
+				return { success: true, running: true, available: true, range: lr, total_bytes: lNodes.reduce(function (s, n) { return s + n.bytes; }, 0), groups: lGroups, nodes: lNodes };
 			case 'devicetimeline': return buildDeviceTimeline();
 			case 'devicetraffic': return buildDeviceTraffic(p);
 			case 'trend': return buildTrafficLive({ range: p.range || 'today' });
@@ -1077,8 +1084,8 @@
 			case 'liveflows': return buildLiveFlows(p);
 			case 'flows': return buildLiveFlows(p);
 			case 'appstats':
-				var ar = String(p.range || 'today'), am = ar === '7d' ? 6.4 : (ar === 'custom' ? 3.2 : 1.0);
-				var scaledApps = APPS.map(function (a) { return Object.assign({}, a, { bytes: Math.round(a.bytes * am), direct: Math.round(a.direct * am), proxy: Math.round(a.proxy * am), dd: Math.round(a.dd * am), du: Math.round(a.du * am), pd: Math.round(a.pd * am), pu: Math.round(a.pu * am), dn_bytes: Math.round(a.dn_bytes * am), up_bytes: Math.round(a.up_bytes * am), hits: Math.round(a.hits * am), mins: Math.round(a.mins * (ar === '7d' ? 5.2 : 1)) }); });
+				var ar = String(p.range || 'today'), am = ar === '7d' || ar === 'week' ? 6.4 : (ar === 'this_week' ? 4.2 : (ar === 'this_month' || ar === '30d' ? 14.5 : (ar === 'all' ? 28.0 : (ar === 'custom' ? 3.2 : 1.0))));
+				var scaledApps = APPS.map(function (a) { return Object.assign({}, a, { bytes: Math.round(a.bytes * am), direct: Math.round(a.direct * am), proxy: Math.round(a.proxy * am), dd: Math.round(a.dd * am), du: Math.round(a.du * am), pd: Math.round(a.pd * am), pu: Math.round(a.pu * am), dd_bytes: Math.round(a.dd * am), du_bytes: Math.round(a.du * am), pd_bytes: Math.round(a.pd * am), pu_bytes: Math.round(a.pu * am), dn_bytes: Math.round(a.dn_bytes * am), up_bytes: Math.round(a.up_bytes * am), hits: Math.round(a.hits * am), mins: Math.round(a.mins * (ar === '7d' ? 5.2 : 1)) }); });
 				var availDays = []; for (var di = 0; di < 14; di++) availDays.push(fmtYmd(new Date(Date.now() - di * 86400000)));
 				return { success: true, running: true, range: ar, apps: scaledApps, total: scaledApps.reduce(function (a, b) { return a + b.bytes; }, 0), avail_days: availDays };
 			case 'applist': return { success: true, running: true, apps: APPS };
@@ -1119,7 +1126,7 @@
 				return { success: true };
 			case 'featuresget': return { success: true, features: Object.assign({}, FEATURES) };
 			case 'selfcheck': return { success: true, ok: true, running: true, checks: [{ id: 'nftset', ok: true, detail: 'synced' }, { id: 'demo', ok: true, msg: 'Demo mode active' }] };
-			case 'updatecheck': return { success: true, current: '4.4.0', latest: '4.4.0', has_update: false };
+			case 'updatecheck': return { success: true, current: '4.5.0', latest: '4.5.0', has_update: false };
 			case 'updatestatus': return { success: true, state: 'idle' };
 			case 'wgget': return { success: true, running: true, enabled: true, listen_port: 51820, address: '10.66.0.1/24', peers: [{ name: 'Demo-Laptop', pubkey: 'DEMO_PUBKEY_PLACEHOLDER', allowed_ips: '10.66.0.2/32', online: true }, { name: 'Demo-Phone', pubkey: 'DEMO_PUBKEY_PLACEHOLDER_2', allowed_ips: '10.66.0.3/32', online: false }] };
 			case 'tunnelsget': return { success: true, running: true, tunnels: [{ id: 'wg-home', name: 'wg-home', kind: 'wireguard', online: true, peers: 2 }] };
@@ -1181,6 +1188,64 @@
 			case 'unblock':
 				DEVICES.forEach(function (d) { if (d.mac === p.mac) d.blocked = false; });
 				return { success: true };
+			case 'module_list':
+				return {
+					success: true,
+					modules: [
+						{ id: 'zora.autodirect', name: 'AutoDirect', kind: 'l1', scope: 'local', source: 'builtin', version: '4.5.0', enabled: true, state: 'running', verified: true, description: 'Built-in L1 passive direct-routing engine (Demo)', read_actions: ['autodirect_status', 'autodirect_view'], write_actions: ['autodirect_set', 'autodirect_run'], limits: { max_rss_mb: 32, rpc_timeout_ms: 2000, task_timeout_ms: 10000 } },
+						{ id: 'zora.ap.ssh', name: 'AP SSH', kind: 'l2', scope: 'remote', source: 'installed', version: '0.1.2', enabled: true, state: 'running', verified: true, ui_module: 'zora.modules.ap_ssh', ui_entry: 'ui/index.html', description: 'Read-only AP health, radio, MLO and client telemetry over SSH (Demo)', read_actions: ['ap_list', 'ap_health', 'ap_radios', 'ap_stations'], write_actions: ['ap_upsert', 'ap_remove', 'sta_kick', 'led_set'], limits: { max_rss_mb: 32, rpc_timeout_ms: 5000, task_timeout_ms: 15000 } }
+					]
+				};
+			case 'module_status':
+				return { success: true, id: String(p.id || 'zora.ap.ssh'), state: 'running', enabled: true, verified: true };
+			case 'module_read': {
+				var mid = String(p.id || ''), act = String(p.action || '');
+				if (mid === 'zora.ap.ssh') {
+					var demoAps = [
+						{ id: 'ap-office', name: 'Office-AP-Pro', host: '192.0.2.10', port: 22, user: 'root', driver: 'qca_wlanconfig', enabled: true, readonly: true },
+						{ id: 'ap-living', name: 'Living-AP-Lite', host: '192.0.2.11', port: 22, user: 'root', driver: 'iw_nl80211', enabled: true, readonly: true }
+					];
+					var data = {};
+					if (act === 'ap_list') {
+						data = { aps: demoAps, fixture_mode: true, errors: [] };
+					} else if (act === 'ap_health') {
+						data = {
+							fixture_mode: true, errors: [],
+							health: [
+								{ ap_id: 'ap-office', status: 'online', uptime_s: 86400 * 14 + 7200, load_1m: 0.24, mem_used_pct: 42, max_temp_c: 56 },
+								{ ap_id: 'ap-living', status: 'online', uptime_s: 86400 * 9 + 1800, load_1m: 0.12, mem_used_pct: 36, max_temp_c: 49 }
+							]
+						};
+					} else if (act === 'ap_radios') {
+						data = {
+							fixture_mode: true, errors: [],
+							radios: [
+								{ ap_id: 'ap-office', iface: 'ath0', band: '2.4GHz', ssid: 'Zora-Home', channel: 6, width_mhz: 20, txpower_dbm: 18, mode: 'AP' },
+								{ ap_id: 'ap-office', iface: 'ath1', band: '5GHz', ssid: 'Zora-Home-5G', channel: 36, width_mhz: 160, txpower_dbm: 23, mode: 'AP', mlo: true },
+								{ ap_id: 'ap-living', iface: 'wlan0', band: '2.4GHz', ssid: 'Zora-Home', channel: 11, width_mhz: 20, txpower_dbm: 17, mode: 'AP' },
+								{ ap_id: 'ap-living', iface: 'wlan1', band: '5GHz', ssid: 'Zora-Home-5G', channel: 149, width_mhz: 80, txpower_dbm: 21, mode: 'AP' }
+							]
+						};
+					} else if (act === 'ap_stations') {
+						data = {
+							fixture_mode: true, errors: [],
+							stations: [
+								{ ap_id: 'ap-office', iface: 'ath1', mac: '02:11:22:33:44:01', hostname: 'Studio-MacBook', ip: '192.168.10.11', band: '5GHz', rssi: -46, snr: 49, txrate_mbps: 2401, rxrate_mbps: 2161, mode: '11be EHT', rxnss: 2, txnss: 2, assoc_s: 14200 },
+								{ ap_id: 'ap-office', iface: 'ath1', mac: '02:11:22:33:44:02', hostname: 'iPhone-16-Pro', ip: '192.168.10.12', band: '5GHz', rssi: -54, snr: 41, txrate_mbps: 1200, rxrate_mbps: 1080, mode: '11ax HE', rxnss: 2, txnss: 2, assoc_s: 9800 },
+								{ ap_id: 'ap-office', iface: 'ath0', mac: '02:11:22:33:44:08', hostname: 'Desk-Camera', ip: '192.168.10.61', band: '2.4GHz', rssi: -68, snr: 26, txrate_mbps: 144, rxrate_mbps: 130, mode: '11ax HE', rxnss: 1, txnss: 1, assoc_s: 43200 },
+								{ ap_id: 'ap-living', iface: 'wlan1', mac: '02:11:22:33:44:03', hostname: 'Apple-TV-4K', ip: '192.168.10.20', band: '5GHz', rssi: -51, snr: 44, txrate_mbps: 1200, rxrate_mbps: 1200, mode: '11ax HE', rxnss: 2, txnss: 2, assoc_s: 86400 },
+								{ ap_id: 'ap-living', iface: 'wlan0', mac: '02:11:22:33:44:07', hostname: 'HomePod-Mini', ip: '192.168.10.55', band: '2.4GHz', rssi: -59, snr: 35, txrate_mbps: 72, rxrate_mbps: 65, mode: '11n HT', rxnss: 1, txnss: 1, assoc_s: 61200 }
+							]
+						};
+					}
+					return { success: true, id: mid, action: act, data: data };
+				}
+				return { success: true, id: mid, action: act, data: {} };
+			}
+			case 'module_write':
+				return { success: true, demo: true, message: 'Demo mode: changes are simulated in memory.' };
+			case 'module_manage':
+				return { success: true, demo: true, modules: [] };
 			case 'rename':
 				DEVICES.forEach(function (d) { if (d.mac === p.mac && p.name) d.host = String(p.name); });
 				return { success: true };

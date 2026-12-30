@@ -393,6 +393,8 @@ return baseclass.extend({
 		var overlays = document.getElementById('zora-overlays-root') || document.body;
 		var pop = E('div', { id: 'zora-lc-cal-pop', 'class': 'glass-popover zora-range-popover glass-overlay-panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': en ? 'Custom chart date range' : '自定义实时图表区间' });
 		var presetDefs = [
+			{ k: '1h', zh: '1h', en: '1h' },
+			{ k: '7d', zh: '7d', en: '7d' },
 			{ k: '30d', zh: '30d', en: '30d' },
 			{ k: '90d', zh: '90d', en: '90d' },
 			{ k: '180d', zh: '半年', en: '180d' },
@@ -636,7 +638,7 @@ return baseclass.extend({
 
 		var rangesEl = byId(ov, 'zora-lc-ranges');
 		if (rangesEl) {
-			var quickKeys = ['3m', '1h', '24h', '7d'];
+			var quickKeys = ['3m', '24h'];
 			var activeKey = (!this.zoomWindow && quickKeys.indexOf(this.span) !== -1) ? this.span : '';
 			rangesEl.querySelectorAll('[data-lc-range]').forEach(function(btn) {
 				var k = btn.getAttribute('data-lc-range');
@@ -765,7 +767,7 @@ return baseclass.extend({
 	},
 
 	_ensureSkeleton: function(box, cfg) {
-		var stageH = this._getStageHeight(cfg), w = Number(cfg && cfg.w) || 6, h = Number(cfg && cfg.h) || 2, lang = zi18n.getLang(), en = (lang === 'en');
+		var self = this, stageH = this._getStageHeight(cfg), w = Number(cfg && cfg.w) || 6, h = Number(cfg && cfg.h) || 2, lang = zi18n.getLang(), en = (lang === 'en');
 		var existingStage = byId(this.ov, 'zora-lc-stage');
 		var keepCustomBar = byId(this.ov, 'zora-lc-custom-bar');
 		if (existingStage && box.contains(existingStage) && this._renderedH === h && this._renderedW === w && this._renderedLang === lang) {
@@ -798,11 +800,11 @@ return baseclass.extend({
 				'<div class="zora-lc-chart-head">' +
 					'<div class="zora-lc-detail tabular" id="zora-lc-detail"></div>' +
 					'<div class="zora-wp-ranges zora-lc-ranges" id="zora-lc-ranges" role="tablist" aria-label="' + esc(en ? 'Chart range' : '图表时间范围') + '">' +
-						['3m', '1h', '24h', '7d'].map(function(k) {
+						['3m', '24h'].map(function(k) {
 							var act = !self.zoomWindow && self.span === k;
 							return '<button type="button" class="zora-wp-range-btn' + (act ? ' is-active' : '') + '" data-lc-range="' + k + '" role="tab" aria-selected="' + (act ? 'true' : 'false') + '" title="' + esc(en ? ('Range ' + k) : ('时间范围 ' + k)) + '">' + k + '</button>';
 						}).join('') +
-						'<button type="button" class="zora-wp-range-btn zora-wp-cal-btn zora-lc-cal-btn' + ((!self.zoomWindow && ['3m', '1h', '24h', '7d'].indexOf(self.span) !== -1) ? '' : ' is-active') + '" data-lc-range="cal" title="' + esc(en ? 'More ranges & custom dates' : '更多区间与自定义日期') + '" aria-label="' + esc(en ? 'More ranges & custom dates' : '更多区间与自定义日期') + '">' + SVG_CALENDAR + '</button>' +
+						'<button type="button" class="zora-wp-range-btn zora-wp-cal-btn zora-lc-cal-btn' + ((!self.zoomWindow && ['3m', '24h'].indexOf(self.span) !== -1) ? '' : ' is-active') + '" data-lc-range="cal" title="' + esc(en ? 'More ranges & custom dates' : '更多区间与自定义日期') + '" aria-label="' + esc(en ? 'More ranges & custom dates' : '更多区间与自定义日期') + '">' + SVG_CALENDAR + '</button>' +
 					'</div>' +
 				'</div>' +
 				'<div class="zora-chart-zoombar" id="zora-lc-zoombar" hidden>' +
