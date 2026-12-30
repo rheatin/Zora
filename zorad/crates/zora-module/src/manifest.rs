@@ -171,7 +171,7 @@ pub fn is_safe_version(version: &str) -> bool {
     let Some(first) = bytes.next() else {
         return false;
     };
-    if !(first.is_ascii_alphanumeric()) {
+    if !first.is_ascii_alphanumeric() {
         return false;
     }
     version

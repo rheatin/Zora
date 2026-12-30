@@ -152,7 +152,7 @@ impl Supervisor {
             };
         }
         // Backoff for the N-th crash: initial * 2^(N-1), capped at max.
-        let shift = (self.consecutive_crashes.saturating_sub(1)).min(63);
+        let shift = self.consecutive_crashes.saturating_sub(1).min(63);
         let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
         let delay_secs = self
             .policy

@@ -208,7 +208,7 @@ mod platform {
                         0,
                         &kernel as *const libc::sockaddr_nl as *const libc::sockaddr,
                         size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-                    ) as isize,
+                    ),
                     "netlink send dump request",
                 )
             };

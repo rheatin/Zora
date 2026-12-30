@@ -38,7 +38,7 @@ const CTA_PROTOINFO_TCP_STATE: u16 = 1;
 const NEW_FLAGS: u16 = 0x600; // NLM_F_CREATE | NLM_F_EXCL
 use zora_ctnetlink::{
     detect_flow_offload, parse_netlink_messages, CtCounters, CtEntry, CtEventKind, CtMessageKind,
-    CtTuple, Error, FlowKey, IpAddr, Tracker, AF_INET, AF_INET6, FLOW_OFFLOAD_ACCOUNTING_NOTE,
+    CtTuple, FlowKey, IpAddr, Tracker, AF_INET, AF_INET6, FLOW_OFFLOAD_ACCOUNTING_NOTE,
     NLA_F_NESTED, NLMSG_DONE, NLMSG_ERROR, NLM_F_DUMP, NLM_F_MULTI, NLM_F_REPLACE, NLM_F_REQUEST,
     NFCT_MSG_DESTROY, NFCT_MSG_NEW, NFNL_SUBSYS_CTNETLINK,
 };
@@ -48,7 +48,7 @@ fn nla(typ: u16, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
     out.extend_from_slice(&typ.to_ne_bytes());
     out.extend_from_slice(payload);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
     out
@@ -282,7 +282,7 @@ fn parse_ipv4_udp_and_icmp_and_counter32_fallback() {
     assert_eq!(entry.counters_orig, Some(CtCounters::new(2, 200)));
 
     // ICMP with id/type/code.
-    let icmp_orig = vec![
+    let icmp_orig = [
         nested(
             CTA_TUPLE_IP,
             &[
@@ -371,7 +371,7 @@ fn parse_ipv6_tcp_and_icmpv6_ports() {
     );
     assert!(entry.tuple_orig.src.is_v6());
 
-    let icmp6_orig = vec![
+    let icmp6_orig = [
         nested(
             CTA_TUPLE_IP,
             &[
@@ -445,7 +445,7 @@ fn parser_rejects_malformed_truncated_len_zero_and_len_three_without_panics() {
     assert!(parse_netlink_messages(&[]).unwrap().is_empty());
 
     for bad_len in [0u32, 3, 15, 16, 19, 9999] {
-        let mut raw = vec![0u8; 16];
+        let mut raw = [0u8; 16];
         raw[0..4].copy_from_slice(&bad_len.to_ne_bytes());
         raw[4..6].copy_from_slice(&NFCT_MSG_NEW.to_ne_bytes());
         assert!(
@@ -1003,6 +1003,7 @@ fn dump_result_requires_done_without_intr_or_enobufs() {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn non_linux_transport_is_clean_unsupported_platform_stub() {
+    use zora_ctnetlink::Error;
     assert_eq!(
         zora_ctnetlink::open_netfilter_socket(0).unwrap_err(),
         Error::UnsupportedPlatform

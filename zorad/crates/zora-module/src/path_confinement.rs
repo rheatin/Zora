@@ -167,6 +167,7 @@ impl ConfinedDir {
             } else {
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
             };
+            #[allow(clippy::unnecessary_cast)]
             let fd = unsafe { libc::openat(cur.as_raw_fd(), c.as_ptr(), step_flags, mode as libc::c_uint) };
             if fd < 0 {
                 // If a symlink was encountered anywhere, report a clear permission error.
@@ -250,7 +251,7 @@ fn openat2_beneath(
     let c = cstring(rel.as_os_str())?;
     let how = OpenHow {
         flags: (flags as u32) as u64,
-        mode: (mode as u32) as u64,
+        mode: u64::from(mode),
         resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
     };
     // openat2 may transiently return EAGAIN under path resolution races; retry

@@ -439,16 +439,8 @@ pub fn detect_flow_offload(nft_ruleset_or_flag: &str) -> FlowOffloadInfo {
     let software_from_nft = trimmed.contains("flow add @") || trimmed.contains("flow offload @");
     let hardware_from_nft = flowtable_has_hw_offload(trimmed);
 
-    let software_offload = match uci_sw {
-        Some(false) => false,
-        Some(true) => true,
-        None => software_from_nft,
-    };
-    let hardware_offload = match uci_hw {
-        Some(false) => false,
-        Some(true) => true,
-        None => hardware_from_nft,
-    };
+    let software_offload = uci_sw.unwrap_or(software_from_nft);
+    let hardware_offload = uci_hw.unwrap_or(hardware_from_nft);
     FlowOffloadInfo {
         software_offload,
         hardware_offload,

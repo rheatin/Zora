@@ -153,7 +153,7 @@ fn batch_insert_filtered_queries_exact_order_and_mode_0644() {
     assert!(db.quick_check_ok().unwrap());
     assert_eq!(db.quarantined_backup(), None);
 
-    let dns_batch: Vec<DnsLogRow> = vec![
+    let dns_batch = [
         dns_row(100, "ip:10.0.0.1", "a.example", false),
         dns_row(200, "ip:10.0.0.2", "b.example", true),
         dns_row(300, "ip:10.0.0.1", "c.example", false),
@@ -218,7 +218,7 @@ fn batch_insert_filtered_queries_exact_order_and_mode_0644() {
         .unwrap();
     assert!(inject.is_empty());
 
-    let flow_batch = vec![
+    let flow_batch = [
         flow_row(10, "10.0.0.1", "Web", "a.example", 10, 90),
         flow_row(30, "10.0.0.2", "Video", "b.example", 20, 180),
         flow_row(20, "10.0.0.1", "Video", "c.example", 30, 270),
@@ -250,7 +250,7 @@ fn batch_insert_filtered_queries_exact_order_and_mode_0644() {
     assert_eq!(domain_flow.len(), 1);
     assert_eq!(domain_flow[0].ts, 30);
 
-    let ev_batch = vec![
+    let ev_batch = [
         evlog_row(5, "info", "action", "aa:bb", "one"),
         evlog_row(15, "warn", "auth", "aa:bb", "two"),
         evlog_row(25, "error", "system", "cc:dd", "three"),
@@ -333,7 +333,7 @@ fn strict_max_rows_ttl_prune_and_incremental_vacuum() {
         .all(|r| r.ts > now - 500));
 
     // Add old rows that are within max rows but older than TTL.
-    let old_rows = vec![
+    let old_rows = [
         dns_row(now - 300, "c", "old1.example", false),
         dns_row(now - 200, "c", "old2.example", false),
     ];
@@ -342,7 +342,7 @@ fn strict_max_rows_ttl_prune_and_incremental_vacuum() {
     // explicit TTL path with flow/evlog below where rows are not MAX_ROWS-trimmed.
     assert_eq!(db.count_dns().unwrap(), 5);
 
-    let flow_rows = vec![
+    let flow_rows = [
         flow_row(now - 300, "s", "Old", "old.example", 1, 2),
         flow_row(now - 200, "s", "Old", "old.example", 1, 2),
         flow_row(now - 10, "s", "New", "new.example", 1, 2),
@@ -351,7 +351,7 @@ fn strict_max_rows_ttl_prune_and_incremental_vacuum() {
     db.insert_flow_batch(&flow_rows).unwrap();
     assert_eq!(db.count_flow().unwrap(), 3);
 
-    let ev_rows = vec![
+    let ev_rows = [
         evlog_row(now - 300, "info", "old", "d", "old"),
         evlog_row(now - 10, "info", "new", "d", "new"),
     ];

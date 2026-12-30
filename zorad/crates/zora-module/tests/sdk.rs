@@ -352,10 +352,10 @@ fn installer_verifies_real_ed25519_signature_and_digest() {
         manifest.sha256,
         sha256_hex(&{
             let mut h = Vec::new();
-            h.extend_from_slice(&(11u64).to_be_bytes());
+            h.extend_from_slice(&11u64.to_be_bytes());
             h.extend_from_slice(b"payload.txt");
             h.push(0);
-            h.extend_from_slice(&(6u64).to_be_bytes());
+            h.extend_from_slice(&6u64.to_be_bytes());
             h.extend_from_slice(b"signed");
             h
         })

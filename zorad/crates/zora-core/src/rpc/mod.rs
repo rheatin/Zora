@@ -1056,7 +1056,7 @@ impl ZoraDispatcher {
                     return Err(format!("save failed: {e}"));
                 }
 
-                let old_db = (*guard).replace(new_db);
+                let old_db = guard.replace(new_db);
                 drop(old_db);
                 Ok(sqlite_only)
             },

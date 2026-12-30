@@ -148,6 +148,9 @@ pub fn parse_dnsmasq_reply_line(line: &str) -> Option<DnsParsed> {
     })
 }
 
+/// Predicate checked periodically by the AF_PACKET passive DNS fallback loop.
+pub type CapturePredicate = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Spawn a kernel-filtered `AF_PACKET` (`SOCK_DGRAM`) passive DNS listener on Linux
 /// when `zora-ebpf` TCX is not active. Returns `None` on non-Linux hosts.
 ///
@@ -167,7 +170,7 @@ pub fn spawn_af_packet_dns_fallback_checked(
     ebpf: Arc<EbpfRuntime>,
     active_flag: Arc<AtomicBool>,
     shutdown: watch::Receiver<bool>,
-    should_capture: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    should_capture: Option<CapturePredicate>,
 ) -> Option<JoinHandle<()>> {
     use tracing::{debug, info};
 
@@ -371,7 +374,7 @@ pub fn spawn_af_packet_dns_fallback_checked(
         let mut buf = [0u8; 1600];
         let mut iteration: u32 = 0;
         while !*shutdown.borrow() {
-            if iteration % 10 == 0 && should_capture.as_ref().is_some_and(|check| !check()) {
+            if iteration.is_multiple_of(10) && should_capture.as_ref().is_some_and(|check| !check()) {
                 debug!("dns_learn feature disabled; stopping AF_PACKET passive DNS fallback");
                 break;
             }
@@ -424,7 +427,7 @@ pub fn spawn_af_packet_dns_fallback_checked(
     ebpf: Arc<EbpfRuntime>,
     active_flag: Arc<AtomicBool>,
     shutdown: watch::Receiver<bool>,
-    should_capture: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    should_capture: Option<CapturePredicate>,
 ) -> Option<JoinHandle<()>> {
     active_flag.store(false, Ordering::Release);
     let _ = (ebpf, shutdown, should_capture);

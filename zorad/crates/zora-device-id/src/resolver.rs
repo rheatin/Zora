@@ -917,7 +917,7 @@ impl DeviceResolver {
             self.write_base_record(rec);
         }
 
-        for (_, rec) in legacy_choice {
+        for rec in legacy_choice.into_values() {
             self.write_base_record(rec);
         }
 
