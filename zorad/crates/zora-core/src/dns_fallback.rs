@@ -162,20 +162,15 @@ pub fn spawn_af_packet_dns_fallback(
     use tracing::{debug, info};
 
     const ETH_P_ALL: u16 = 0x0003;
-    const BPF_LD: u16 = 0x00;
-    const BPF_LDX: u16 = 0x01;
-    const BPF_ALU: u16 = 0x04;
-    const BPF_JMP: u16 = 0x05;
-    const BPF_RET: u16 = 0x06;
-    const BPF_B: u16 = 0x10;
-    const BPF_H: u16 = 0x08;
-    const BPF_ABS: u16 = 0x20;
-    const BPF_IND: u16 = 0x40;
-    const BPF_MSH: u16 = 0xa0;
-    const BPF_AND: u16 = 0x50;
-    const BPF_JEQ: u16 = 0x10;
-    const BPF_JSET: u16 = 0x40;
-    const BPF_K: u16 = 0x00;
+    // Standard Linux cBPF opcodes (include/uapi/linux/bpf_common.h):
+    const BPF_LD_B_ABS: u16 = 0x30; // BPF_LD | BPF_B | BPF_ABS
+    const BPF_LD_H_ABS: u16 = 0x28; // BPF_LD | BPF_H | BPF_ABS
+    const BPF_LD_H_IND: u16 = 0x48; // BPF_LD | BPF_H | BPF_IND
+    const BPF_LDX_B_MSH: u16 = 0xb1; // BPF_LDX | BPF_B | BPF_MSH
+    const BPF_ALU_AND_K: u16 = 0x54; // BPF_ALU | BPF_AND | BPF_K
+    const BPF_JMP_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+    const BPF_JMP_JSET_K: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
+    const BPF_RET_K: u16 = 0x06; // BPF_RET | BPF_K
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -216,39 +211,39 @@ pub fn spawn_af_packet_dns_fallback(
     // accept non-fragmented IPv4 UDP sport=53 or IPv6 UDP sport=53 (up to 1500B), drop all else.
     const UDP53_FILTER: [SockFilter; 17] = [
         // 0: A = pkt[0]
-        SockFilter { code: BPF_LD | BPF_B | BPF_ABS, jt: 0, jf: 0, k: 0 },
+        SockFilter { code: BPF_LD_B_ABS, jt: 0, jf: 0, k: 0 },
         // 1: A = A & 0xf0
-        SockFilter { code: BPF_ALU | BPF_AND | BPF_K, jt: 0, jf: 0, k: 0xf0 },
+        SockFilter { code: BPF_ALU_AND_K, jt: 0, jf: 0, k: 0xf0 },
         // 2: if IPv4 (0x40) -> 3, else -> 10 (IPv6 check)
-        SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 7, k: 0x40 },
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 7, k: 0x40 },
         // 3: A = ipv4.proto (pkt[9])
-        SockFilter { code: BPF_LD | BPF_B | BPF_ABS, jt: 0, jf: 0, k: 9 },
+        SockFilter { code: BPF_LD_B_ABS, jt: 0, jf: 0, k: 9 },
         // 4: if UDP (17) -> 5, else -> 16 (drop)
-        SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 11, k: 17 },
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 11, k: 17 },
         // 5: A = ipv4.frag_off (pkt[6..8])
-        SockFilter { code: BPF_LD | BPF_H | BPF_ABS, jt: 0, jf: 0, k: 6 },
+        SockFilter { code: BPF_LD_H_ABS, jt: 0, jf: 0, k: 6 },
         // 6: if fragmented -> 16 (drop), else -> 7
-        SockFilter { code: BPF_JMP | BPF_JSET | BPF_K, jt: 9, jf: 0, k: 0x1fff },
+        SockFilter { code: BPF_JMP_JSET_K, jt: 9, jf: 0, k: 0x1fff },
         // 7: X = ipv4 IHL ((pkt[0] & 0x0f) * 4)
-        SockFilter { code: BPF_LDX | BPF_B | BPF_MSH, jt: 0, jf: 0, k: 0 },
+        SockFilter { code: BPF_LDX_B_MSH, jt: 0, jf: 0, k: 0 },
         // 8: A = udp.sport (pkt[X + 0..2])
-        SockFilter { code: BPF_LD | BPF_H | BPF_IND, jt: 0, jf: 0, k: 0 },
+        SockFilter { code: BPF_LD_H_IND, jt: 0, jf: 0, k: 0 },
         // 9: if sport == 53 -> 15 (accept), else -> 16 (drop)
-        SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 5, jf: 6, k: 53 },
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 5, jf: 6, k: 53 },
         // 10: if IPv6 (0x60) -> 11, else -> 16 (drop)
-        SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 5, k: 0x60 },
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 5, k: 0x60 },
         // 11: A = ipv6.next_header (pkt[6])
-        SockFilter { code: BPF_LD | BPF_B | BPF_ABS, jt: 0, jf: 0, k: 6 },
+        SockFilter { code: BPF_LD_B_ABS, jt: 0, jf: 0, k: 6 },
         // 12: if UDP (17) -> 13, else -> 16 (drop)
-        SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 3, k: 17 },
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 3, k: 17 },
         // 13: A = udp.sport (pkt[40..42])
-        SockFilter { code: BPF_LD | BPF_H | BPF_ABS, jt: 0, jf: 0, k: 40 },
+        SockFilter { code: BPF_LD_H_ABS, jt: 0, jf: 0, k: 40 },
         // 14: if sport == 53 -> 15 (accept), else -> 16 (drop)
-        SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 1, k: 53 },
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: 53 },
         // 15: accept up to 1500 bytes
-        SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: 1500 },
+        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: 1500 },
         // 16: drop
-        SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: 0 },
+        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: 0 },
     ];
 
     Some(tokio::task::spawn_blocking(move || {
