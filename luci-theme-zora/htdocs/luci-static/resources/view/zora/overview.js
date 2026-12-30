@@ -61,7 +61,7 @@ var viewSpec = {
 			pollSec: zrpc.getPollIntervalSec(), slowPollSec: readSlowPollSec(), pollTick: 0, livePaused: false,
 			layout: zrpc.loadBentoLayout(), trafficRange: 'today', customStart: '', customEnd: '',
 			_trafficReqSeq: 0, _slowReqSeq: 0, _appsReqSeq: 0, _trendDrawerSeq: 0,
-			_fastInFlight: false, _fastPromise: null, _slowInFlight: false, _slowPromise: null, _queuedSlowRefresh: false, _queuedSlowPromise: null,
+			_fastInFlight: false, _fastPromise: null, _slowInFlight: false, _slowPromise: null, _queuedSlowRefresh: false, _queuedSlowPromise: null, _moduleLanes: {},
 			clientsFilter: 'all', clientsSort: 'total_desc', clientsQuery: '', clientsSearchOpen: false,
 			trendMode: '4way', trendSelectedIdx: null, _trendState: null, trendDrawerIdx: null, trendDrawerSort: 'total', _trendDrawerData: null,
 			appsRange: 'today', appsCustomStart: '', appsCustomEnd: '', appsViewMode: 'app', _inspStack: [], activeDrawerIp: null, activeDrawerMac: null,
@@ -289,15 +289,6 @@ var viewSpec = {
 		var snapIdx = pushJob(snapWants.length > 0 ? zrpc.callModulesSnapshot(snapWants.join(',')) : zrpc.callCapabilities());
 		if (this.isWidgetVisible('apps')) { appsIdx = pushJob(this.appsRange === 'custom' && this.appsCustomStart && this.appsCustomEnd ? zrpc.callAppStats('custom', this.appsCustomStart, this.appsCustomEnd) : zrpc.callAppStats(this.appsRange)); qosListIdx = pushJob(zrpc.callQosList()); }
 		if (this.isWidgetVisible('qos')) tagIdx = pushJob(zrpc.callTagView());
-		var apsIdx = -1;
-		if (this.isWidgetVisible('aps') && typeof zrpc.callModuleRead === 'function') {
-			apsIdx = pushJob(Promise.all([
-				safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_list', '{}')),
-				safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_health', '{}')),
-				safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_radios', '{}')),
-				safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_stations', '{}'))
-			]));
-		}
 
 		this._slowPromise = Promise.all(jobs).then(function(res) {
 			self._slowInFlight = false; self._slowPromise = null;
@@ -333,7 +324,6 @@ var viewSpec = {
 				if (qosListIdx >= 0) self.qosRules = (res[qosListIdx] && res[qosListIdx].rules) || [];
 				if (logsIdx >= 0) self.logEntries = (res[logsIdx] && res[logsIdx].entries) || [];
 				if (tagIdx >= 0) self.tagData = res[tagIdx] || {};
-				if (apsIdx >= 0 && self.zwidgets && typeof self.zwidgets.ingestAps === 'function') self.zwidgets.ingestAps(res[apsIdx]);
 			}
 			return true;
 		}, function(err) { self._slowInFlight = false; self._slowPromise = null; throw err; });
@@ -360,13 +350,93 @@ var viewSpec = {
 		}
 	},
 
+	// Lane C: isolated per-module background scheduler.
+	// Any L2/external plugin runs detached with single-flight, timeout, and exponential backoff
+	// so a slow or hung plugin can NEVER stall 1s fast polling or first-load core paint.
+	scheduleModulePoll: function(modId, opts) {
+		var self = this, o = opts || {};
+		if (!modId || typeof o.run !== 'function') return;
+		if (o.widgetId && !this.isWidgetVisible(o.widgetId)) return;
+		if (!this._moduleLanes) this._moduleLanes = {};
+		var lane = this._moduleLanes[modId];
+		if (!lane) lane = this._moduleLanes[modId] = { inFlight: false, lastFetch: 0, fails: 0, nextRetryAt: 0 };
+		if (lane.inFlight) return;
+		var now = Date.now();
+		var intervalMs = Math.max(5000, Number(o.intervalMs) || 15000);
+		var timeoutMs = Math.max(2000, Number(o.timeoutMs) || 8000);
+		if (!o.force) {
+			if (now < lane.nextRetryAt) return;
+			if (lane.lastFetch > 0 && (now - lane.lastFetch) < intervalMs) return;
+		}
+		lane.inFlight = true;
+		lane.lastFetch = now;
+		var timer = 0, settled = false;
+		var finish = function(ok) {
+			if (settled) return;
+			settled = true;
+			if (timer) { clearTimeout(timer); timer = 0; }
+			lane.inFlight = false;
+			if (ok) {
+				lane.fails = 0;
+				lane.nextRetryAt = 0;
+			} else {
+				lane.fails = Math.min(6, lane.fails + 1);
+				lane.nextRetryAt = Date.now() + Math.min(120000, intervalMs * Math.pow(2, lane.fails));
+			}
+		};
+		timer = setTimeout(function() { finish(false); }, timeoutMs + Math.max(0, Number(o.deferMs) || 0));
+		// Defer out of the current microtask/tick so LuCI rpc.batch() NEVER packs a slow
+		// plugin call into the same POST /ubus/ HTTP batch array as core Zora RPCs.
+		var deferMs = Math.max(16, Number(o.deferMs) || 20);
+		setTimeout(function() {
+			if (settled) return;
+			Promise.resolve().then(function() { return o.run(); }).then(function(res) {
+				if (settled) return;
+				finish(res !== false);
+			}, function() {
+				if (settled) return;
+				finish(false);
+			});
+		}, deferMs);
+	},
+
+	scheduleExternalModules: function(force) {
+		var self = this;
+		var baseInt = Math.max(15000, this.getSlowPollMs());
+		var deferMs = this._corePainted ? 30 : 260;
+		if (this.zwidgets && typeof this.zwidgets.refreshAps === 'function') {
+			this.scheduleModulePoll('zora.ap.ssh', {
+				widgetId: 'aps',
+				intervalMs: baseInt,
+				timeoutMs: 8000,
+				deferMs: deferMs,
+				force: !!force,
+				run: function() { return self.zwidgets.refreshAps(null); }
+			});
+		}
+	},
+
 	fetchAllDashboardData: function(forceSlow) {
-		if (forceSlow) return Promise.all([this.fetchFastTraffic(), this.fetchSlowDashboard(true)]).then(function() { return { didSlow: true }; });
+		var self = this;
+		// Always trigger external L2 plugins completely detached on Lane C.
+		this.scheduleExternalModules(!!forceSlow);
+		if (forceSlow) {
+			// Stream fast (20ms) and slow core (~170ms) independently; never wait on Lane C plugins.
+			var fJob = this.fetchFastTraffic().then(function() {
+				if (self.surface === 'dashboard') self.updateAllWidgets(false);
+			}).catch(function() {});
+			var sJob = this.fetchSlowDashboard(true).then(function() {
+				self._corePainted = true;
+				if (self.surface === 'dashboard') self.updateAllWidgets(true);
+			}).catch(function() {});
+			return Promise.all([fJob, sJob]).then(function() { return { didSlow: true }; });
+		}
 		var needSlow = (Date.now() - this.lastSlowFetch >= this.getSlowPollMs()), isHistorical = (this.trafficRange === 'yesterday' || this.trafficRange === 'custom');
 		if (needSlow && !this._slowInFlight) {
-			var slowJob = this.fetchSlowDashboard(false).catch(function() { return false; });
-			if (isHistorical || this._fastInFlight) return slowJob.then(function(u) { return u ? { didSlow: true } : { didSlow: false, skipped: true }; });
-			return Promise.all([this.fetchFastTraffic(), slowJob]).then(function(res) { return { didSlow: !!res[1] }; });
+			// Detached Lane B: slow core refreshes without delaying Lane A 1s traffic ticks.
+			this.fetchSlowDashboard(false).then(function(ok) {
+				if (ok && self.surface === 'dashboard') self.updateAllWidgets(true);
+			}).catch(function() {});
 		}
 		if (isHistorical || this._fastInFlight) return Promise.resolve({ didSlow: false, skipped: true });
 		return this.fetchFastTraffic().then(function() { return { didSlow: false }; });

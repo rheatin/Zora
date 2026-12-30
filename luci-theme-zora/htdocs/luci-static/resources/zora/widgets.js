@@ -4856,9 +4856,10 @@ return baseclass.extend({
 
 	refreshAps: function(btn) {
 		var self = this, startTs = Date.now();
-		if (typeof zrpc.callModuleRead !== 'function') return Promise.resolve();
+		if (typeof zrpc.callModuleRead !== 'function') return Promise.resolve(false);
+		if (this._apsPromise) return this._apsPromise;
 		if (btn) { btn.disabled = true; btn.classList.add('is-spinning'); }
-		return Promise.all([
+		this._apsPromise = Promise.all([
 			safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_list', '{}')),
 			safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_health', '{}')),
 			safeCall(zrpc.callModuleRead('zora.ap.ssh', 'ap_radios', '{}')),
@@ -4866,7 +4867,14 @@ return baseclass.extend({
 		]).then(function(arr) {
 			self.ingestAps(arr);
 			self.updateAps();
-		}).finally(function() { finishSpin(btn, startTs); });
+			return true;
+		}, function() {
+			return false;
+		}).finally(function() {
+			self._apsPromise = null;
+			finishSpin(btn, startTs);
+		});
+		return this._apsPromise;
 	},
 
 	_lookupApClient: function(macRaw) {
@@ -5082,7 +5090,6 @@ return baseclass.extend({
 		}
 		if (!d) {
 			box.innerHTML = emptyBox(esc(zi18n.t('common.loading')));
-			this.refreshAps();
 			return;
 		}
 		if (!d.available) {

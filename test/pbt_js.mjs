@@ -4807,6 +4807,21 @@ await checkAsync('P6.37f v4 RPC MethodSpec param alignment and ops.rs doctor che
 	assert.ok(flatParts.listHtml.includes('balanced'), 'flat backward-compatible doctor shape must still render tier');
 });
 
+await checkAsync('P6.37g 3-lane non-blocking scheduler isolates slow plugins from 1s poll and first load', async () => {
+	const ovSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const wSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const slowStart = ovSrc.indexOf('fetchSlowDashboard: function(');
+	const slowEnd = ovSrc.indexOf('getSlowPollSecSafe: function(');
+	assert.ok(slowStart > 0 && slowEnd > slowStart, 'fetchSlowDashboard must be extractable');
+	const slowBody = ovSrc.slice(slowStart, slowEnd);
+	assert.ok(!slowBody.includes('callModuleRead'), 'fetchSlowDashboard must NEVER await external/L2 module_read RPCs');
+	assert.ok(ovSrc.includes('scheduleModulePoll: function(') && ovSrc.includes('nextRetryAt') && ovSrc.includes('timeoutMs'), 'overview.js must isolate external plugins with single-flight, timeout, and backoff');
+	assert.ok(ovSrc.includes('scheduleExternalModules: function('), 'overview.js must dispatch external modules on Lane C');
+	assert.ok(!/Promise\.all\(\[this\.fetchFastTraffic\(\),\s*slowJob\]\)/.test(ovSrc), '1s fast poll must NEVER block on slow core dashboard refresh');
+	assert.ok(ovSrc.includes('deferMs') && ovSrc.includes('setTimeout(function()'), 'Lane C must defer outside current tick to avoid LuCI rpc.batch() head-of-line blocking');
+	assert.ok(wSrc.includes('if (this._apsPromise) return this._apsPromise;'), 'refreshAps must be single-flight');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================
