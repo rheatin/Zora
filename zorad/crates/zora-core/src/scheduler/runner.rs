@@ -205,10 +205,17 @@ pub fn spawn_background_schedulers(
                 && !dispatcher.ebpf.is_active()
                 && dispatcher.feature_enabled(&dispatcher.load_features(), "dns_learn")
             {
-                crate::dns_fallback::spawn_af_packet_dns_fallback(
+                let dns_feature_disp = Arc::clone(&dispatcher);
+                let dns_should_capture: Arc<dyn Fn() -> bool + Send + Sync> =
+                    Arc::new(move || {
+                        let feat = dns_feature_disp.load_features();
+                        dns_feature_disp.feature_enabled(&feat, "dns_learn")
+                    });
+                crate::dns_fallback::spawn_af_packet_dns_fallback_checked(
                     Arc::clone(&dispatcher.ebpf),
                     Arc::clone(&dispatcher.dns_fallback_active),
                     shutdown.clone(),
+                    Some(dns_should_capture),
                 )
             } else {
                 None

@@ -46,9 +46,13 @@ if command -v uci >/dev/null 2>&1; then
 	uci -q delete luci.themes.Zora || true
 	uci -q commit luci || true
 fi
-if [ -f /usr/share/ucode/luci/dispatcher.uc.zora-orig ]; then
-	mv /usr/share/ucode/luci/dispatcher.uc.zora-orig /usr/share/ucode/luci/dispatcher.uc
-	/etc/init.d/uhttpd restart >/dev/null 2>&1 || true
+if [ -f /usr/share/ucode/luci/dispatcher.uc.zora-orig ] && [ ! -L /usr/share/ucode/luci/dispatcher.uc.zora-orig ]; then
+	if [ -f /usr/share/ucode/luci/dispatcher.uc ] && ! grep -qF 'zora-realip: real client address' /usr/share/ucode/luci/dispatcher.uc 2>/dev/null; then
+		rm -f /usr/share/ucode/luci/dispatcher.uc.zora-orig
+	else
+		mv /usr/share/ucode/luci/dispatcher.uc.zora-orig /usr/share/ucode/luci/dispatcher.uc
+		/etc/init.d/uhttpd restart >/dev/null 2>&1 || true
+	fi
 fi
 
 echo "==> removing files"

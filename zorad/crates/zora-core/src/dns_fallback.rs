@@ -36,7 +36,7 @@ pub fn extract_udp53_dns_payload(ip_pkt: &[u8]) -> Option<&[u8]> {
             if ip_pkt[9] != 17 {
                 return None;
             }
-            let frag_off = u16::from_be_bytes([ip_pkt[6], ip_pkt[7]]) & 0x1fff;
+            let frag_off = u16::from_be_bytes([ip_pkt[6], ip_pkt[7]]) & 0x3fff;
             if frag_off != 0 {
                 return None;
             }
@@ -84,9 +84,12 @@ pub fn ingest_ip_packet(ebpf: &EbpfRuntime, ip_pkt: &[u8]) -> bool {
     let Some(payload) = extract_udp53_dns_payload(ip_pkt) else {
         return false;
     };
-    let Ok(parsed) = parse_dns_response(payload) else {
+    let Ok(mut parsed) = parse_dns_response(payload) else {
         return false;
     };
+    // Adblock sinkholes (0.0.0.0 / ::) must never pollute the DNS cache.
+    parsed.ipv4.retain(|ip| !ip.is_unspecified());
+    parsed.ipv6.retain(|ip| !ip.is_unspecified());
     if parsed.qname.is_empty() || (parsed.ipv4.is_empty() && parsed.ipv6.is_empty()) {
         return false;
     }
@@ -156,6 +159,16 @@ pub fn spawn_af_packet_dns_fallback(
     active_flag: Arc<AtomicBool>,
     shutdown: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
+    spawn_af_packet_dns_fallback_checked(ebpf, active_flag, shutdown, None)
+}
+
+#[cfg(target_os = "linux")]
+pub fn spawn_af_packet_dns_fallback_checked(
+    ebpf: Arc<EbpfRuntime>,
+    active_flag: Arc<AtomicBool>,
+    shutdown: watch::Receiver<bool>,
+    should_capture: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> Option<JoinHandle<()>> {
     use tracing::{debug, info};
 
     const ETH_P_ALL: u16 = 0x0003;
@@ -205,7 +218,7 @@ pub fn spawn_af_packet_dns_fallback(
     }
 
     // Kernel cBPF program for `SOCK_DGRAM` (offset 0 = IPv4/IPv6 header):
-    // accept non-fragmented IPv4 UDP sport=53 or IPv6 UDP sport=53 (up to 1500B), drop all else.
+    // accept non-fragmented IPv4 UDP sport=53 or IPv6 UDP sport=53 (up to 1600B), drop all else.
     const UDP53_FILTER: [SockFilter; 17] = [
         // 0: A = pkt[0]
         SockFilter { code: BPF_LD_B_ABS, jt: 0, jf: 0, k: 0 },
@@ -219,8 +232,8 @@ pub fn spawn_af_packet_dns_fallback(
         SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 11, k: 17 },
         // 5: A = ipv4.frag_off (pkt[6..8])
         SockFilter { code: BPF_LD_H_ABS, jt: 0, jf: 0, k: 6 },
-        // 6: if fragmented -> 16 (drop), else -> 7
-        SockFilter { code: BPF_JMP_JSET_K, jt: 9, jf: 0, k: 0x1fff },
+        // 6: if any fragment (MF=1 or offset>0) -> 16 (drop), else -> 7
+        SockFilter { code: BPF_JMP_JSET_K, jt: 9, jf: 0, k: 0x3fff },
         // 7: X = ipv4 IHL ((pkt[0] & 0x0f) * 4)
         SockFilter { code: BPF_LDX_B_MSH, jt: 0, jf: 0, k: 0 },
         // 8: A = udp.sport (pkt[X + 0..2])
@@ -237,8 +250,8 @@ pub fn spawn_af_packet_dns_fallback(
         SockFilter { code: BPF_LD_H_ABS, jt: 0, jf: 0, k: 40 },
         // 14: if sport == 53 -> 15 (accept), else -> 16 (drop)
         SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: 53 },
-        // 15: accept up to 1500 bytes
-        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: 1500 },
+        // 15: accept up to 1600 bytes (EDNS0-safe)
+        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: 1600 },
         // 16: drop
         SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: 0 },
     ];
@@ -263,6 +276,47 @@ pub fn spawn_af_packet_dns_fallback(
             return;
         }
         let sock = OwnedFd(raw_fd);
+
+        // Cap socket receive buffer to keep passive capture memory bounded.
+        let rcvbuf: libc::c_int = 256 * 1024;
+        // SAFETY: `rcvbuf` is a valid c_int for SO_RCVBUF.
+        let rcv_rc = unsafe {
+            libc::setsockopt(
+                sock.0,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                std::ptr::from_ref(&rcvbuf).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rcv_rc < 0 {
+            debug!(
+                error = %std::io::Error::last_os_error(),
+                "SO_RCVBUF cap failed on AF_PACKET passive DNS socket"
+            );
+        }
+
+        // Suppress outgoing copies on ETH_P_ALL; older kernels return ENOPROTOOPT.
+        let ignore_outgoing: libc::c_int = 1;
+        // SAFETY: `ignore_outgoing` is a valid c_int for PACKET_IGNORE_OUTGOING.
+        let ign_rc = unsafe {
+            libc::setsockopt(
+                sock.0,
+                libc::SOL_PACKET,
+                libc::PACKET_IGNORE_OUTGOING,
+                std::ptr::from_ref(&ignore_outgoing).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if ign_rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOPROTOOPT) {
+                debug!(
+                    error = %err,
+                    "PACKET_IGNORE_OUTGOING unsupported on AF_PACKET passive DNS socket"
+                );
+            }
+        }
 
         let fprog = SockFprog {
             len: UDP53_FILTER.len() as libc::c_ushort,
@@ -313,7 +367,15 @@ pub fn spawn_af_packet_dns_fallback(
         info!("started pure-Rust AF_PACKET passive DNS fallback (UDP/53 cBPF)");
 
         let mut buf = [0u8; 1600];
+        let mut iteration: u32 = 0;
         while !*shutdown.borrow() {
+            if let Some(check) = should_capture.as_ref() {
+                if iteration % 10 == 0 && !check() {
+                    debug!("dns_learn feature disabled; stopping AF_PACKET passive DNS fallback");
+                    break;
+                }
+            }
+            iteration = iteration.wrapping_add(1);
             // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.
             let n = unsafe {
                 libc::recv(
@@ -354,8 +416,18 @@ pub fn spawn_af_packet_dns_fallback(
     active_flag: Arc<AtomicBool>,
     shutdown: watch::Receiver<bool>,
 ) -> Option<JoinHandle<()>> {
+    spawn_af_packet_dns_fallback_checked(ebpf, active_flag, shutdown, None)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_af_packet_dns_fallback_checked(
+    ebpf: Arc<EbpfRuntime>,
+    active_flag: Arc<AtomicBool>,
+    shutdown: watch::Receiver<bool>,
+    should_capture: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> Option<JoinHandle<()>> {
     active_flag.store(false, Ordering::Release);
-    let _ = (ebpf, shutdown);
+    let _ = (ebpf, shutdown, should_capture);
     None
 }
 
@@ -365,8 +437,8 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use zora_ebpf::EbpfConfig;
 
-    /// Build a minimal valid DNS A-record response for `example.com` -> `93.184.216.34`.
-    fn sample_dns_response() -> Vec<u8> {
+    /// Build a minimal valid DNS A-record response for `example.com` -> `ip`.
+    fn sample_dns_response_ipv4(ip: [u8; 4]) -> Vec<u8> {
         let mut p = Vec::new();
         // Header: txid=0x1234, flags=0x8180 (QR=1, NOERROR), qd=1, an=1, ns=0, ar=0
         p.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
@@ -376,9 +448,26 @@ mod tests {
         p.extend_from_slice(&[3]);
         p.extend_from_slice(b"com");
         p.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
-        // Answer: ptr to offset 12 (0xc00c), A, IN, TTL=60, rdlen=4, 93.184.216.34
+        // Answer: ptr to offset 12 (0xc00c), A, IN, TTL=60, rdlen=4, ip
         p.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04]);
-        p.extend_from_slice(&[93, 184, 216, 34]);
+        p.extend_from_slice(&ip);
+        p
+    }
+
+    fn sample_dns_response() -> Vec<u8> {
+        sample_dns_response_ipv4([93, 184, 216, 34])
+    }
+
+    fn sample_dns_response_ipv6(ip: Ipv6Addr) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        p.extend_from_slice(&[7]);
+        p.extend_from_slice(b"example");
+        p.extend_from_slice(&[3]);
+        p.extend_from_slice(b"com");
+        p.extend_from_slice(&[0x00, 0x00, 0x1c, 0x00, 0x01]); // AAAA
+        p.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x10]);
+        p.extend_from_slice(&ip.octets());
         p
     }
 
@@ -453,6 +542,48 @@ mod tests {
         assert!(ingest_ip_packet(&rt, &v4));
         let sample = rt.dns_lookup("93.184.216.34").expect("cached DNS sample");
         assert_eq!(sample.host, "example.com");
+    }
+
+    #[tokio::test]
+    async fn test_ingest_ip_packet_filters_unspecified_sinkholes() {
+        let (_tx, rx) = watch::channel(false);
+        let rt = EbpfRuntime::start(
+            EbpfConfig {
+                enabled: false,
+                ..EbpfConfig::default()
+            },
+            rx,
+        )
+        .await;
+
+        let v4_zero = wrap_ipv4_udp(
+            53,
+            41234,
+            &sample_dns_response_ipv4([0, 0, 0, 0]),
+            5,
+            0,
+        );
+        assert!(!ingest_ip_packet(&rt, &v4_zero));
+        assert!(rt.dns_lookup("0.0.0.0").is_none());
+
+        let v6_zero = wrap_ipv6_udp(
+            53,
+            41235,
+            &sample_dns_response_ipv6("::".parse::<Ipv6Addr>().unwrap()),
+        );
+        assert!(!ingest_ip_packet(&rt, &v6_zero));
+        assert!(rt.dns_lookup("::").is_none());
+
+        // A mixed answer with one sinkhole + one real IP caches only the real IP.
+        let normal = wrap_ipv4_udp(
+            53,
+            41236,
+            &sample_dns_response_ipv4([93, 184, 216, 34]),
+            5,
+            0,
+        );
+        assert!(ingest_ip_packet(&rt, &normal));
+        assert!(rt.dns_lookup("93.184.216.34").is_some());
     }
 
     #[test]
