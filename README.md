@@ -45,12 +45,12 @@ Zora（`zora-core` / `zorad` + `luci-theme-zora`）面向 OpenWrt 23.05–25.12+
 
 ## 核心特性
 
-- **零构建 Liquid Glass 主题壳** — 原生 ucode + Vanilla JS，支持暗色 / 浅色 / 跟随系统、Flat / Liquid Glass 质感切换、纯色与壁纸、中英实时同步、移动端自适应输入比例与底部抽屉。
+- **零构建 L1 光学玻璃主题壳** — 原生 ucode + Vanilla JS，支持暗色 / 浅色 / 跟随系统、Flat / Liquid Glass（L1 光学玻璃导航轨）切换、纯色与壁纸、中英实时同步、移动端自适应输入比例与底部抽屉。
 - **纯 Rust + CO-RE eBPF 引擎（`zorad`）** — 11 包纯 Rust 工作区编译的静态 `musl` 二进制，零 Lua 运行时、零 `jq`、零 `zora-update`/`zora-autodirect` Shell 脚本；Linux `6.6+` 零重定位 TCX 与 `honk` 共存，旧内核自动降级为纯 Rust `AF_PACKET` cBPF / `ctnetlink`（含软件流卸载检测与 procfs 回退）。
 - **四向实时遥测与 3 通道非阻塞调度** — 直连/代理 × 上/下行实时波形、离线世界拓扑、24 小时设备上下线动态，任意时间点一键下钻设备、应用、连接与 DNS；**Lane A/B/C 三通道调度器**（跨 tick 绕开 LuCI `rpc.batch()` 队头阻塞）将慢插件彻底隔离于 `1s` 实时采样之外。
 - **精准规则与零中断防护** — 独立 `nftables` 表（`inet zora_block` / `zora_limit` / `zora_tag`）与 `dnsmasq SIGHUP` 热加载，原子批处理 `nft -c -f -` 校验，绝不触发 `fw4 reload`。
-- **双仓库完全解耦的签名模块生态** — 核心宿主仓库 **`rheatin/Zora`** 与外部插件仓库 [**`rheatin/zora-modules`**](https://github.com/rheatin/zora-modules) 100% 物理分离（宿主核心与 UI **零硬编码插件代码**）；L2 模块通过 **Ed25519 + SHA-256 签名目录（`index.json`）** 管理，支持一键安装、升级、回滚、卸载（默认保留 `data/`），并支持**同包签名热下发原生 LuCI 前端（`luci/*.js`）**。
-- **开放外部面板 API 与能力自适应** — 内置 `:9530` HTTP/WebSocket API（OpenAPI 3.1.0，**9 条实时路由**、**177 个 RPC**：`72` 读 + `95` 写 = `167` 外部 RPC，`10` 内部方法严禁外部调用；含 Token 权限隔离、`1 Hz` RFC 7396 增量推送与 `auth_ok`/一次性票据鉴权）；无代理、无 `qosmate`、无 `tcpdump` 均可优雅降级，支持 `luci-theme-bootstrap` 一键回退与 `zorad doctor` 服务诊断。
+- **双仓库完全解耦的签名模块生态** — 核心宿主仓库 **`rheatin/Zora`** 与外部插件仓库 [**`rheatin/zora-modules`**](https://github.com/rheatin/zora-modules) 100% 物理分离（宿主核心与 UI **零硬编码插件代码**）；支持**多源目录（`index.json`）**、版本历史定向安装/回滚（`prev_version`）、卸载默认保留 `data/`，以及**仅限官方签名包的 `luci/*.js` 同包热下发**。
+- **开放外部面板 API 与独立 `:9530` 面板壳** — 内置 `:9530` HTTP/WebSocket API（OpenAPI 3.1.0，**11 条实时 `/api/v1/*` 路由** + 可选 `/` 零冗余独立面板壳，含原生文件上传/备份下载、**177 个 RPC**：`72` 读 + `95` 写 = `167` 外部 RPC，`10` 内部方法严禁外部调用；Token 权限隔离、`1 Hz` RFC 7396 增量推送与 `auth_ok`/一次性票据鉴权）；无代理、无 `qosmate`、无 `tcpdump` 均可优雅降级，支持 `luci-theme-bootstrap` 一键回退与 `zorad doctor` 服务诊断。
 
 ---
 
@@ -185,7 +185,7 @@ opkg install tcpdump wireguard-tools
 | 历史 `History` | 4 向堆叠柱图，点击任意时段下钻终端明细 | 无代理退化直连双色 |
 | 延迟 `Latency` | 站点 HTTP 探针 + Proxy/WAN/DNS 延迟曲线 + 分流自检 | 无 `honk` 隐藏代理曲线 |
 | 应用 `Apps` | 被动 AppID 排行、`今日 / 7天 / 自定义`、按应用/设备 | 仅基于域名/IP，绝不纯端口猜 |
-| 连接 `Flows` | 实时四元组流、冻结、行内归类、一键封禁域名/IP | 无代理仅直连 conntrack |
+| 连接 `Flows` | 实时四元组流、协议筛选（`TCP / UDP / QUIC / ICMP`）与 `QUIC` 徽章、冻结、行内归类、一键封禁域名/IP | 无代理仅直连 conntrack |
 | 自动直连 `Auto-Direct` | 内置 L1 模块（`zora.autodirect`）巡检兜底域名、直连测速、加入直连或指定策略组 | 写入需 `honk` 或兼容规则集；其他代理只读 |
 | 安全 `Security` | 登录审计、待审新设备、24h 攻击源 GeoIP、规则对账 | 反代真实 IP 需 `zorad realip-patch` |
 | 域名 `Domains` | DNSSEC、被动学习样本、拦截排行（`1h–All`）与放行 | 样本需 eBPF / `logqueries` / `tcpdump` |
@@ -262,7 +262,7 @@ node test/pbt_js.mjs
 
 ## 文档与协议
 
-- [`docs/api.md`](docs/api.md) — 177 个 `zora.core` RPC 接口文档（`ubus` + `:9530` 外部面板 API，9 条实时路由）
+- [`docs/api.md`](docs/api.md) — 177 个 `zora.core` RPC 接口文档（`ubus` + `:9530` 外部面板 API，11 条实时 `/api/v1/*` 路由）
 - [`docs/openapi-v4.yaml`](docs/openapi-v4.yaml) — External Panel API 规范契约（OpenAPI 3.1.0，含实时模块 Broker 与 CSP 沙箱 UI 路由）
 - [`docs/v4-architecture.md`](docs/v4-architecture.md) — v4 纯 Rust + CO-RE eBPF 架构、双库存储与安全模型
 - [`docs/module-sdk.md`](docs/module-sdk.md) — L1 / L2 模块 SDK、签名目录（`index.json`）、`luci/*.js` 同包热下发与动态 `ui_module` 懒加载指南

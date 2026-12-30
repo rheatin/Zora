@@ -45,12 +45,12 @@ Zora (`zora-core` / `zorad` + `luci-theme-zora`) is a decoupled router console f
 
 ## Highlights
 
-- **Zero-build Liquid Glass shell** — Native ucode + Vanilla JS with Dark / Light / Auto themes, optional Flat / Liquid Glass surface mode, solid or wallpaper backgrounds, live ZH/EN sync, tuned mobile input proportions, and mobile bottom-sheets.
+- **Zero-build L1 optical glass shell** — Native ucode + Vanilla JS with Dark / Light / Auto themes, optional Flat / Liquid Glass (L1 optical glass rails) surface mode, solid or wallpaper backgrounds, live ZH/EN sync, tuned mobile input proportions, and mobile bottom-sheets.
 - **Pure-Rust + CO-RE eBPF daemon (`zorad`)** — 11-package pure-Rust workspace compiled into a static `musl` binary with zero Lua runtime, zero `jq`, and zero shell `zora-update`/`zora-autodirect` scripts; 0-relocation TCX on Linux `6.6+` coexisting cleanly with `honk`, plus pure-Rust `AF_PACKET` cBPF / `ctnetlink` (with Software Flow Offloading detection & procfs fallback).
 - **4-way telemetry & 3-lane non-blocking scheduler** — Mirrored direct/proxy × up/down waveform, offline world topology, 24h presence timeline, and click-to-inspect device/app/flow/DNS slices; **Lane A/B/C scheduling** defers external plugin polls outside the tick to bypass LuCI `rpc.batch()` head-of-line blocking and keep `1s` sampling rock-solid.
 - **Zero-disruption firewall reconciliation** — Standalone `nftables` tables (`inet zora_block` / `zora_limit` / `zora_tag`), atomic `nft -c -f -` validated batches, and `dnsmasq SIGHUP` reloads — never calls `fw4 reload`.
-- **Two-repo decoupled signed module ecosystem** — Host core **`rheatin/Zora`** and plugin center [**`rheatin/zora-modules`**](https://github.com/rheatin/zora-modules) are 100% physically separated (**zero hardcoded plugin code** in the host UI); L2 packages ship via **Ed25519 + SHA-256 signed `index.json` catalogs** with one-click install/upgrade/rollback/uninstall (preserving `data/` by default) and **same-package signed `luci/*.js` hot-delivery**.
-- **External Panel API & graceful fallback** — Built-in `:9530` HTTP/WS API (OpenAPI 3.1.0, **9 live routes**, **177 RPCs**: `72` read-only + `95` admin write = `167` external RPCs, `10` internal-only blocked), scoped tokens, `auth_ok` / single-use ticket auth, and `1 Hz` RFC 7396 deltas; runs cleanly without proxy engines, `qosmate`, or `tcpdump` with instant `luci-theme-bootstrap` fallback and `zorad doctor`.
+- **Two-repo decoupled signed module ecosystem** — Host core **`rheatin/Zora`** and plugin center [**`rheatin/zora-modules`**](https://github.com/rheatin/zora-modules) are 100% physically separated (**zero hardcoded plugin code** in the host UI); supports **multi-source `index.json` catalogs**, targeted version-history install/rollback (`prev_version`), uninstall preserving `data/` by default, and **official-signature-only `luci/*.js` same-package hot-delivery**.
+- **External Panel API & standalone `:9530` shell** — Built-in `:9530` HTTP/WS API (OpenAPI 3.1.0, **11 live `/api/v1/*` routes** plus optional `/` zero-duplication standalone panel shell with native upload/backup download, **177 RPCs**: `72` read-only + `95` admin write = `167` external RPCs, `10` internal-only blocked), scoped tokens, `auth_ok` / single-use ticket auth, and `1 Hz` RFC 7396 deltas; runs cleanly without proxy engines, `qosmate`, or `tcpdump` with instant `luci-theme-bootstrap` fallback and `zorad doctor`.
 
 ---
 
@@ -185,7 +185,7 @@ opkg install tcpdump wireguard-tools
 | `History` | 4-way stacked bars, click any bucket for client breakdown | Direct-only without proxy |
 | `Latency` | Browser HTTP probes + Proxy/WAN/DNS RTT + Split-Routing check | Hides Proxy RTT without `honk` |
 | `Apps` | Passive AppID (`Today / 7d / Custom`), By App / By Device | Hostname/IP only, never port-only |
-| `Flows` | Live 4-tuple flows, freeze, inline classify, Block Host/IP | Conntrack-only without proxy |
+| `Flows` | Live 4-tuple flows, protocol filter (`TCP / UDP / QUIC / ICMP`) &amp; `QUIC` badge, freeze, inline classify, Block Host/IP | Conntrack-only without proxy |
 | `Auto-Direct` | Built-in L1 module (`zora.autodirect`) fallback discovery, direct probing, group routing | Writes need `honk` or compatible rule sets; read-only otherwise |
 | `Security` | Login audit, unknown device inbox, 24h WAN attack GeoIP | Real IP behind proxy needs `zorad realip-patch` |
 | `Domains` | DNSSEC, passive DNS samples, blocked hits (`1h–All`) | Samples need eBPF / `logqueries` / `tcpdump` |
@@ -262,7 +262,7 @@ node test/pbt_js.mjs
 
 ## Docs &amp; License
 
-- [`docs/api.md`](docs/api.md) — Complete 177-RPC reference (`ubus` + `:9530` External Panel API, 9 live routes)
+- [`docs/api.md`](docs/api.md) — Complete 177-RPC reference (`ubus` + `:9530` External Panel API, 11 live `/api/v1/*` routes)
 - [`docs/openapi-v4.yaml`](docs/openapi-v4.yaml) — Canonical OpenAPI 3.1.0 External Panel API contract (9 live routes including module broker & CSP static UI)
 - [`docs/v4-architecture.md`](docs/v4-architecture.md) — v4 Rust + CO-RE eBPF architecture, dual-DB storage &amp; security model
 - [`docs/module-sdk.md`](docs/module-sdk.md) — L1 / L2 module SDK, signed catalog (`index.json`), `luci/*.js` hot-delivery &amp; dynamic `ui_module` guide
