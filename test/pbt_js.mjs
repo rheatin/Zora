@@ -2917,15 +2917,12 @@ check('P6.26 Optional Liquid Glass surface: SSR seed, pre-paint hydration, Light
 	const rtBlurOff = rules.some((r) => /prefers-reduced-transparency:\s*reduce/i.test(r.media) && r.selectors.some((s) => s.includes('html[data-zora-surface="liquid"]')) && /none/i.test(r.decls['backdrop-filter'] || ''));
 	assert.ok(rtBlurOff, 'prefers-reduced-transparency must explicitly disable backdrop-filter on liquid surfaces');
 
-	// 4) Backend PREF_KEYS (Rust + Lua) and UI controls (menu-zora.js + settings.js) wire "surface".
+	// 4) Backend PREF_KEYS (Rust) and UI controls (menu-zora.js + settings.js) wire "surface".
 	const rpcRust = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/rpc_write_config.rs'), 'utf8');
-	const appsLua = fs.readFileSync(path.join(REPO_ROOT, 'root/usr/lib/lua/zora/apps.lua'), 'utf8');
 	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
 	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
 	const rustPrefKeysMatch = rpcRust.match(/const\s+PREF_KEYS:\s*\[&str;\s*\d+\]\s*=\s*\[[\s\S]*?\];/);
 	assert.ok(rustPrefKeysMatch && rustPrefKeysMatch[0].includes('"surface"'), 'rpc_write_config.rs PREF_KEYS must include "surface"');
-	const luaPrefKeysMatch = appsLua.match(/local\s+PREF_KEYS\s*=\s*\{[^}]*\}/);
-	assert.ok(luaPrefKeysMatch && /\bsurface\s*=\s*true\b/.test(luaPrefKeysMatch[0]), 'apps.lua PREF_KEYS must include surface = true');
 	assert.ok(menuSrc.includes('data-zora-set-surface'), 'menu-zora.js must wire data-zora-set-surface');
 	assert.ok(settingsSrc.includes('data-set-surface'), 'settings.js must wire data-set-surface');
 });
@@ -3267,12 +3264,12 @@ check('P6.29 Desktop wide-screen Settings layouts (feeds, qos master-detail, sys
 	assert.ok(/\.zora-tunnel-grid\s*\{[^}]*repeat\(auto-fit,\s*minmax\(250px,\s*1fr\)\)/.test(css), 'cascade.css .zora-tunnel-grid must use auto-fit minmax(250px, 1fr)');
 });
 
-check('P6.30 Scheme C Time-Slice 3-tier slider UI, archive-lock hot hours, unified borderless budget & Lua parity', () => {
+check('P6.30 Scheme C Time-Slice 3-tier slider UI, archive-lock hot hours, unified borderless budget & Rust parity', () => {
 	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
 	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
 	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
-	const jsonLua = fs.readFileSync(path.join(REPO_ROOT, 'root/usr/lib/lua/zora/json.lua'), 'utf8');
+	const stateRs = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/state.rs'), 'utf8');
 
 	// 1) settings.js: all 12 general + 4 Time-Slice sliders, 3-option bsec segmented pill, archive-disables-hot-hours, unified borderless .zora-sp-budget
 	assert.ok(settingsSrc.includes('class="zora-ts-cfg-box"') && settingsSrc.includes('id="zora-ts-cfg-box"'), 'settings.js must render .zora-ts-cfg-box sub-panel');
@@ -3369,12 +3366,12 @@ check('P6.30 Scheme C Time-Slice 3-tier slider UI, archive-lock hot hours, unifi
 		'cascade.css must define .zora-sp-slider-field, .zora-sp-range, .zora-ts-bsec-seg, borderless .zora-sp-budget, 3px .zora-ts-meter, and remove nested .zora-ts-calc-card'
 	);
 
-	// 4) json.lua: policy defaults, bounds & 10|30|60 snap parity
+	// 4) state.rs: policy defaults, bounds & 10|30|60 snap parity
 	for (const k of ['timeslice_2s_minutes', 'timeslice_bucket_sec', 'timeslice_1m_hours', 'timeslice_1m_max_flows', 'timeslice_archive_days', 'dns_log_max_rows', 'flow_log_max_rows']) {
-		assert.ok(jsonLua.includes(k), `json.lua missing policy field "${k}"`);
+		assert.ok(stateRs.includes(k), `state.rs missing policy field "${k}"`);
 	}
-	assert.ok(/timeslice_2s_minutes\s*=\s*5/.test(jsonLua) && /timeslice_2s_minutes\s*=\s*\{\s*5,\s*60\s*\}/.test(jsonLua), 'json.lua timeslice_2s_minutes default=5 bounds=5..60');
-	assert.ok(/timeslice_bucket_sec\s*=\s*60/.test(jsonLua) && /timeslice_bucket_sec\s*=\s*\{\s*10,\s*60\s*\}/.test(jsonLua) && jsonLua.includes('out.timeslice_bucket_sec = 30'), 'json.lua timeslice_bucket_sec default=60 bounds=10..60 with 10|30|60 snap');
+	assert.ok(/timeslice_2s_minutes:\s*5/.test(stateRs) && stateRs.includes('normalize_timeslice_bucket_sec'), 'state.rs must define timeslice_2s_minutes default=5 and normalize_timeslice_bucket_sec');
+	assert.ok(/timeslice_bucket_sec:\s*60/.test(stateRs), 'state.rs must define timeslice_bucket_sec default=60');
 
 	// 5) i18n.js: Scheme C, slider readouts & unified budget symmetric zh/en keys present
 	for (const key of [
@@ -3459,13 +3456,11 @@ check('P6.32 Unified App Hourly Ledger UI contract: hours picker, exact key pass
 	assert.ok(overviewSrc.includes('sK.hr') && overviewSrc.includes('eK.hr') && overviewSrc.includes('–'), 'getAppsRangeLabel must format compact hour ranges');
 	assert.ok(i18nSrc.includes("'apps.daily_only_note'") && i18nSrc.includes("'apps.hour_fallback_note'") && i18nSrc.includes("'apps.daily_only_tip'"), 'i18n must define daily-only fallback labels');
 	assert.ok(rpcSrc.includes("callAppStats: ['appstats', 'range,start,end']"), 'appstats RPC must accept start/end bounds');
-	// Rust/Lua unified ledger invariants and hour-range contract.
+	// Rust unified ledger invariants and hour-range contract.
 	const rustSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/app_ledger.rs'), 'utf8');
 	const rpcAppSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/rpc_appid.rs'), 'utf8');
-	const luaLedger = fs.readFileSync(path.join(REPO_ROOT, 'root/usr/lib/lua/zora/app_ledger.lua'), 'utf8');
 	assert.ok(rustSrc.includes('pub struct AppLedgerDoc') && rustSrc.includes('pub hours: BTreeMap') && rustSrc.includes('fn fold_hours'), 'Rust unified ledger model missing');
 	assert.ok(rpcAppSrc.includes('hourly_available') && rpcAppSrc.includes('fallback_daily_only') && rpcAppSrc.includes('parse_ledger_bound'), 'Rust appstats hour-range/fallback contract missing');
-	assert.ok(luaLedger.includes('hourly_available') && luaLedger.includes('fallback_daily_only') && luaLedger.includes('record_events'), 'Lua unified ledger parity missing');
 });
 
 check('P6.33 Apps header custom-hour guard: preset week with folded history never shows hour-filter-ignored warning', () => {

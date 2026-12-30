@@ -4552,82 +4552,39 @@ impl ZoraDispatcher {
                 out.insert("blocked_v6_raw".to_string(), Value::from(raw_v6));
                 ok_resp(out)
             }
-            "watcher" | "appstats" | "logread" => {
-                if !self.cfg.read_only && self.scheduler_running() {
-                    // Primary zorad mode: scheduler & logread watcher are supervised in-process;
-                    // never invoke retired `/etc/init.d/zora-watch restart`.
-                    if id == "appstats" {
-                        let _ = self.rpc_qosrefresh().await;
-                    }
-                    append_evlog(
-                        &self.cfg.tmp_dir,
-                        "info",
-                        "fix",
-                        &format!("fixed {id}: managed internally by zorad scheduler"),
-                    );
-                    let mut out = Map::new();
-                    out.insert("action".to_string(), Value::String("managed".to_string()));
-                    out.insert("id".to_string(), Value::String(id.to_string()));
-                    out.insert("managed_by".to_string(), Value::String("zorad".to_string()));
-                    out.insert(
-                        "detail".to_string(),
-                        Value::String("managed internally by zorad scheduler".to_string()),
-                    );
-                    ok_resp(out)
-                } else {
-                    if self.cfg.run_nft_selfcheck && Path::new("/etc/init.d/zora-watch").exists() {
-                        let _ = run_cmd_bounded("/etc/init.d/zora-watch", &["restart"], 15).await;
-                    }
-                    append_evlog(
-                        &self.cfg.tmp_dir,
-                        "info",
-                        "fix",
-                        &format!("fixed {id} via zora-watch restart"),
-                    );
-                    let mut out = Map::new();
-                    out.insert("action".to_string(), Value::String("restart".to_string()));
-                    out.insert("id".to_string(), Value::String(id.to_string()));
-                    ok_resp(out)
+            "watcher" | "appstats" | "logread" | "daemon_timers" => {
+                if id == "appstats" {
+                    let _ = self.rpc_qosrefresh().await;
                 }
-            }
-            "daemon_timers" => {
-                if !self.cfg.read_only && self.scheduler_running() {
-                    append_evlog(
-                        &self.cfg.tmp_dir,
-                        "info",
-                        "fix",
-                        "fixed daemon_timers: managed internally by zorad tokio schedulers",
-                    );
-                    let mut out = Map::new();
-                    out.insert("action".to_string(), Value::String("managed".to_string()));
-                    out.insert("id".to_string(), Value::String(id.to_string()));
-                    out.insert("managed_by".to_string(), Value::String("zorad".to_string()));
-                    out.insert(
-                        "detail".to_string(),
-                        Value::String("managed internally by zorad tokio schedulers".to_string()),
-                    );
-                    ok_resp(out)
+                let detail = if !self.cfg.read_only && self.scheduler_running() {
+                    "managed internally by zorad scheduler"
                 } else {
-                    if self.cfg.run_nft_selfcheck && Path::new("/etc/init.d/zora-daemon").exists() {
-                        let _ = run_cmd_bounded("/etc/init.d/zora-daemon", &["restart"], 15).await;
-                    }
-                    append_evlog(
-                        &self.cfg.tmp_dir,
-                        "info",
-                        "fix",
-                        "fixed daemon_timers via zora-daemon restart",
-                    );
-                    let mut out = Map::new();
-                    out.insert("action".to_string(), Value::String("restart".to_string()));
-                    out.insert("id".to_string(), Value::String(id.to_string()));
-                    ok_resp(out)
-                }
+                    "managed by zorad (restart /etc/init.d/zorad if scheduler is stopped)"
+                };
+                append_evlog(
+                    &self.cfg.tmp_dir,
+                    "info",
+                    "fix",
+                    &format!("fixed {id}: {detail}"),
+                );
+                let mut out = Map::new();
+                out.insert("action".to_string(), Value::String("managed".to_string()));
+                out.insert("id".to_string(), Value::String(id.to_string()));
+                out.insert("managed_by".to_string(), Value::String("zorad".to_string()));
+                out.insert("detail".to_string(), Value::String(detail.to_string()));
+                ok_resp(out)
             }
             "luci_realip" => {
-                if self.cfg.run_nft_selfcheck && Path::new("/usr/libexec/zora-realip").exists() {
-                    let _ = run_cmd_bounded("lua", &["/usr/libexec/zora-realip"], 10).await;
-                    if Path::new("/etc/init.d/uhttpd").exists() {
-                        let _ = run_cmd_bounded("/etc/init.d/uhttpd", &["restart"], 15).await;
+                if self.cfg.run_nft_selfcheck && self.cfg.dispatcher_uc_path.exists() {
+                    match crate::realip::patch_dispatcher(&self.cfg.dispatcher_uc_path) {
+                        Ok(_) => {
+                            if Path::new("/etc/init.d/uhttpd").exists() {
+                                let _ = run_cmd_bounded("/etc/init.d/uhttpd", &["restart"], 15).await;
+                            }
+                        }
+                        Err(err) => {
+                            return err_resp(format!("realip patch failed: {err}"));
+                        }
                     }
                 }
                 append_evlog(&self.cfg.tmp_dir, "info", "fix", "fixed luci_realip");
@@ -4707,8 +4664,6 @@ mod tests {
                 wg_sb_conf_path: self.state.join("wg-config.json"),
                 wg_sock_path: self.tmp.join("wg0.sock"),
                 rule_file: self.tmp.join("90-zora-block.nft"),
-                watch_pid_file: self.tmp.join("zora-watch.pid"),
-                daemon_timers_file: self.tmp.join("zora-daemon.timers"),
                 dispatcher_uc_path: self.tmp.join("dispatcher.uc"),
                 uci_dir: self.tmp.join("uci"),
                 run_nft_selfcheck: false,
@@ -5282,8 +5237,7 @@ game.example.gg\tBetaGame\t2
         let f_bad = disp.rpc_fix(&json!({"id": "unknown_check"})).await;
         assert_eq!(f_bad["success"], false);
 
-        // Primary zorad mode: watcher/logread/appstats/daemon_timers return managed-by-zorad
-        // without invoking retired `/etc/init.d/zora-watch restart`.
+        // zorad manages watcher/logread/appstats/daemon_timers internally without v3 init scripts.
         disp.scheduler_running.store(true, Ordering::Release);
         for id in ["watcher", "logread", "appstats", "daemon_timers"] {
             let res = disp.rpc_fix(&json!({"id": id})).await;
@@ -5292,9 +5246,10 @@ game.example.gg\tBetaGame\t2
             assert_eq!(res["managed_by"], "zorad");
         }
         disp.scheduler_running.store(false, Ordering::Release);
-        let legacy = disp.rpc_fix(&json!({"id": "watcher"})).await;
-        assert_eq!(legacy["success"], true);
-        assert_eq!(legacy["action"], "restart");
+        let stopped = disp.rpc_fix(&json!({"id": "watcher"})).await;
+        assert_eq!(stopped["success"], true);
+        assert_eq!(stopped["action"], "managed");
+        assert_eq!(stopped["managed_by"], "zorad");
     }
 
     #[tokio::test]

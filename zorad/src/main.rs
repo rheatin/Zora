@@ -92,6 +92,7 @@ enum TokenCommand {
 enum Command {
     Serve(Box<ServeOptions>),
     Token(TokenCommand),
+    RealipPatch { target: PathBuf },
     Version,
     Help,
 }
@@ -104,6 +105,7 @@ fn help_text() -> &'static str {
         "USAGE:\n",
         "    zorad [serve] [OPTIONS]\n",
         "    zorad token <create|list|revoke> [OPTIONS]\n",
+        "    zorad realip-patch [--target PATH]\n",
         "    zorad --version | --help\n\n",
         "SERVE OPTIONS:\n",
         "    --ubus-sock PATH        ubusd Unix socket (default: /var/run/ubus/ubus.sock)\n",
@@ -125,7 +127,9 @@ fn help_text() -> &'static str {
         "TOKEN COMMANDS:\n",
         "    zorad token create --name <NAME> [--scope readonly|admin] [--token-file PATH] [--json]\n",
         "    zorad token list [--token-file PATH] [--json]\n",
-        "    zorad token revoke <ID> [--token-file PATH]\n"
+        "    zorad token revoke <ID> [--token-file PATH]\n\n",
+        "REALIP PATCH COMMAND:\n",
+        "    zorad realip-patch [--target PATH]   Patch LuCI dispatcher.uc for trusted-proxy client IPs\n"
     )
 }
 
@@ -363,6 +367,30 @@ fn parse_token_args(args: &[String]) -> Result<Command, String> {
     }
 }
 
+fn parse_realip_args(args: &[String]) -> Result<Command, String> {
+    let mut target = PathBuf::from(zora_core::realip::DEFAULT_DISPATCHER_PATH);
+    let mut iter = args.iter();
+
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--target" => {
+                let val = next_value(flag, inline, &mut iter)?;
+                if val.trim().is_empty() {
+                    return Err("--target cannot be empty".to_string());
+                }
+                target = PathBuf::from(val);
+            }
+            other => {
+                return Err(format!("unknown argument for 'realip-patch': {other}"));
+            }
+        }
+    }
+
+    Ok(Command::RealipPatch { target })
+}
+
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let Some(first) = args.first().map(String::as_str) else {
         return Ok(Command::Serve(Box::default()));
@@ -373,11 +401,24 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         "-V" | "--version" | "version" => Ok(Command::Version),
         "serve" => parse_serve_args(&args[1..]),
         "token" => parse_token_args(&args[1..]),
+        "realip-patch" => parse_realip_args(&args[1..]),
         other if other.starts_with('-') => parse_serve_args(args),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected: serve, token, --version, --help)"
+            "unknown subcommand '{other}' (expected: serve, token, realip-patch, --version, --help)"
         )),
     }
+}
+
+fn run_realip_patch(target: &std::path::Path) -> Result<(), String> {
+    match zora_core::realip::patch_dispatcher(target)? {
+        zora_core::realip::RealIpPatchOutcome::AlreadyPatched => {
+            println!("already patched");
+        }
+        zora_core::realip::RealIpPatchOutcome::Patched { call_sites } => {
+            println!("patched, {call_sites} call sites");
+        }
+    }
+    Ok(())
 }
 
 fn sha256_prefix(hex: &str) -> &str {
@@ -836,6 +877,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::RealipPatch { target } => match run_realip_patch(&target) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Serve(opts) => {
             let rt = match build_serve_runtime() {
                 Ok(rt) => rt,
@@ -977,6 +1025,26 @@ mod tests {
         assert!(parse_args(&sv(&["token", "create"])).is_err());
         assert!(parse_args(&sv(&["token", "revoke"])).is_err());
         assert!(parse_args(&sv(&["--http-bind", "not-an-addr"])).is_err());
+
+        assert_eq!(
+            parse_args(&sv(&["realip-patch"])).unwrap(),
+            Command::RealipPatch {
+                target: PathBuf::from(zora_core::realip::DEFAULT_DISPATCHER_PATH),
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["realip-patch", "--target", "/tmp/dispatcher.uc"])).unwrap(),
+            Command::RealipPatch {
+                target: PathBuf::from("/tmp/dispatcher.uc"),
+            }
+        );
+        assert_eq!(
+            parse_args(&sv(&["realip-patch", "--target=/tmp/dispatcher.uc"])).unwrap(),
+            Command::RealipPatch {
+                target: PathBuf::from("/tmp/dispatcher.uc"),
+            }
+        );
+        assert!(parse_args(&sv(&["realip-patch", "--unknown"])).is_err());
     }
 
     #[test]

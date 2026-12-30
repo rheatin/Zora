@@ -42,11 +42,7 @@ now_epoch() { date +%s; }
 sort_u() { sort -u "$1" > "$1.s" && mv "$1.s" "$1"; }
 notify_dispatch() {
 	local ev=$1 title=$2 body=$3
-	command -v lua >/dev/null 2>&1 || return 0
-	(
-		export ZORA_EV="$ev" ZORA_TITLE="$title" ZORA_BODY="$body"
-		nice -n 19 lua -e 'package.path="/usr/lib/lua/?.lua;/usr/lib/lua/?/init.lua;"..package.path; local ok,n=pcall(require,"zora.notify"); if not ok or type(n)~="table" then return end; n.setup({notify_file="/etc/zora/notify.json",state_dir="/etc/zora"}); pcall(n.event,os.getenv("ZORA_EV"),os.getenv("ZORA_TITLE"),os.getenv("ZORA_BODY"))'
-	) >/dev/null 2>&1 || true
+	command -v logger >/dev/null 2>&1 && logger -t zora-autodirect "${ev}: ${title} — ${body}" >/dev/null 2>&1 || true
 }
 persist_summary() {
 	local kept=${1:-0} dropped=${2:-0} added=${3:-0} new_probed=${4:-0} suspects=${5:-0} failed=${6:-0} convicted=${7:-0} deferred=${8:-0} err=${9:-}

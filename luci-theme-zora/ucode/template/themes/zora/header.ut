@@ -11,7 +11,7 @@
 	const req_key = join('-', ctx.dispatch_path ?? ctx.request_path);
 	let has_zora_core = false;
 	try {
-		has_zora_core = !!(fs.access('/usr/libexec/rpcd/zora.core') || fs.access('/usr/sbin/zora-daemon'));
+		has_zora_core = !!fs.access('/usr/sbin/zorad');
 	} catch (e) {}
 	const home_url = has_zora_core ? dispatcher.build_url('admin/zora') : dispatcher.build_url('admin', 'status', 'overview');
 	const is_zora = has_zora_core && (req_key == 'admin-zora' || req_key == 'admin');

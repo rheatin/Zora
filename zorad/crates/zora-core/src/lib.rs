@@ -3,10 +3,12 @@
 //! declarative nftables/dnsmasq reconciliation, and pooled Honk HTTP/1.1 client.
 
 pub mod app_ledger;
+pub mod dns_fallback;
 pub mod history_db;
 pub mod honk;
 pub mod netlink;
 pub mod params;
+pub mod realip;
 pub mod ringlog;
 pub mod rpc;
 pub mod rpc_appid;

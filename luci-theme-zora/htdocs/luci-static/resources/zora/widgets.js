@@ -1088,9 +1088,7 @@ function renderDepGuideHtml(depId, caps, opts) {
 				? '/etc/init.d/wg-home start'
 				: 'apk add kmod-wireguard wireguard-tools';
 		} else if (id === 'dns_learn') {
-			cmd = status === 'stopped'
-				? '/etc/init.d/zora-dnslearn start'
-				: 'apk add tcpdump';
+			cmd = '/etc/init.d/zorad restart';
 		} else if (id === 'appid') {
 			cmd = 'apk add tcpdump';
 		} else if (id === 'dnsmasq') {
