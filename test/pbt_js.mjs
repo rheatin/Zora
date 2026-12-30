@@ -18,6 +18,39 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const RESOURCES_DIR = path.join(REPO_ROOT, 'luci-theme-zora/htdocs/luci-static/resources');
 const CASCADE_CSS_PATH = path.join(REPO_ROOT, 'luci-theme-zora/htdocs/luci-static/zora/cascade.css');
 
+const SETTINGS_BUNDLE_FILES = [
+	'zora/settings.js',
+	'zora/settings/shared.js',
+	'zora/settings/appearance.js',
+	'zora/settings/guard.js',
+	'zora/settings/feeds.js',
+	'zora/settings/qos.js',
+	'zora/settings/wg.js',
+	'zora/settings/notify.js',
+	'zora/settings/system.js',
+	'zora/settings/logs.js'
+];
+const OVERVIEW_BUNDLE_FILES = [
+	'view/zora/overview.js',
+	'zora/overview/format.js',
+	'zora/overview/bento.js',
+	'zora/overview/time_slice.js',
+	'zora/overview/trend_drawer.js',
+	'zora/overview/icon_picker.js',
+	'zora/overview/inspector_apps.js',
+	'zora/overview/inspector_endpoints.js',
+	'zora/overview/inspector_flows_history.js',
+	'zora/overview/inspector.js'
+];
+
+function readSettingsBundleSrc() {
+	return SETTINGS_BUNDLE_FILES.map((rel) => fs.readFileSync(path.join(RESOURCES_DIR, rel), 'utf8')).join('\n');
+}
+
+function readOverviewBundleSrc() {
+	return OVERVIEW_BUNDLE_FILES.map((rel) => fs.readFileSync(path.join(RESOURCES_DIR, rel), 'utf8')).join('\n');
+}
+
 const PBT_SEED = parseInt(process.env.PBT_SEED || '20261226', 10) || 20261226;
 const PBT_RUNS = Math.max(1, parseInt(process.env.PBT_RUNS || '100', 10) || 100);
 
@@ -161,6 +194,19 @@ function check(name, fn) {
 	}
 }
 
+async function checkAsync(name, fn) {
+	try {
+		await fn();
+		totalPass++;
+		console.log(`PASS ${name}`);
+	} catch (err) {
+		totalFail++;
+		const msg = err && err.message ? err.message : String(err);
+		failures.push({ name, msg });
+		console.log(`FAIL ${name}: ${msg}`);
+	}
+}
+
 function forall(name, gen, prop, opts = {}) {
 	const runs = opts.runs || PBT_RUNS;
 	const edgeCases = Array.isArray(opts.edgeCases) ? opts.edgeCases : [];
@@ -250,6 +296,70 @@ function makeFakeElement(tag = 'div') {
 	};
 }
 
+function createFakeTimers() {
+	let now = 0;
+	let seq = 0;
+	const tasks = new Map();
+	function setTimeoutFn(fn, ms) {
+		const id = ++seq;
+		tasks.set(id, { fn, due: now + Math.max(0, Number(ms) || 0) });
+		return id;
+	}
+	function clearTimeoutFn(id) {
+		tasks.delete(id);
+	}
+	function advance(ms) {
+		now += Math.max(0, Number(ms) || 0);
+		while (true) {
+			const due = [...tasks.entries()].filter(([, t]) => t.due <= now).sort((a, b) => a[1].due - b[1].due);
+			if (!due.length) break;
+			const [id, task] = due[0];
+			tasks.delete(id);
+			task.fn();
+		}
+	}
+	return {
+		setTimeout: setTimeoutFn,
+		clearTimeout: clearTimeoutFn,
+		advance,
+		pendingCount: () => tasks.size
+	};
+}
+
+async function flushMicrotasks(rounds = 10) {
+	for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
+function deferred() {
+	let resolve, reject;
+	const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+	return { promise, resolve, reject };
+}
+
+function installTestEventBus(ctx) {
+	const listeners = new Map();
+	ctx.addEventListener = function(type, fn) {
+		if (!listeners.has(type)) listeners.set(type, []);
+		listeners.get(type).push(fn);
+	};
+	ctx.removeEventListener = function(type, fn) {
+		const arr = listeners.get(type);
+		if (!arr) return;
+		const idx = arr.indexOf(fn);
+		if (idx >= 0) arr.splice(idx, 1);
+	};
+	ctx.dispatchEvent = function(ev) {
+		const arr = (listeners.get(ev && ev.type) || []).slice();
+		for (const fn of arr) fn(ev);
+		return true;
+	};
+	return {
+		listeners,
+		fire(type, detail) { return ctx.dispatchEvent({ type, detail }); },
+		count(type) { return (listeners.get(type) || []).length; }
+	};
+}
+
 function createLuciSandbox(opts = {}) {
 	const storageMap = new Map();
 	const docEl = makeFakeElement('html');
@@ -276,6 +386,7 @@ function createLuciSandbox(opts = {}) {
 		removeEventListener() {}
 	};
 
+	const lazyRequires = [];
 	const ctxObj = {
 		console,
 		document,
@@ -301,7 +412,14 @@ function createLuciSandbox(opts = {}) {
 		L: {
 			env: { lang: 'zh_cn' },
 			resource(p) { return '/luci-static/resources/' + p; },
-			url(p) { return '/cgi-bin/luci/' + p; }
+			url(p) { return '/cgi-bin/luci/' + p; },
+			require(modName) {
+				lazyRequires.push(modName);
+				if (typeof opts.requireHandler === 'function') {
+					return Promise.resolve().then(() => opts.requireHandler(modName));
+				}
+				return Promise.resolve().then(() => load(modName));
+			}
 		},
 		matchMedia() { return { matches: false, addEventListener() {}, removeEventListener() {} }; },
 		addEventListener() {},
@@ -322,6 +440,58 @@ function createLuciSandbox(opts = {}) {
 	const vmCtx = vm.createContext(ctxObj);
 
 	function extendClass(proto) {
+		if (opts.protoExtend === 'demo_constructor') {
+			var DemoParent = this && this.prototype ? this : function DemoBase() {};
+			function DemoSub() {
+				if (this && typeof this.__init__ === 'function') return this.__init__.apply(this, arguments);
+			}
+			DemoSub.prototype = Object.create(DemoParent.prototype || Object.prototype);
+			DemoSub.prototype.constructor = DemoSub;
+			DemoSub.extend = extendClass;
+			DemoSub.instantiate = function(args) {
+				var inst = Object.create(DemoSub.prototype);
+				if (typeof inst.__init__ === 'function') inst.__init__.apply(inst, args || []);
+				return inst;
+			};
+			DemoSub.singleton = function(props) {
+				var obj = Object.create(DemoSub.prototype);
+				if (props) Object.assign(obj, props);
+				return obj;
+			};
+			if (proto && typeof proto === 'object') Object.assign(DemoSub.prototype, proto);
+			return DemoSub;
+		}
+		if (opts.protoExtend === 'object_create') {
+			const spec = Object.create(this);
+			if (proto && typeof proto === 'object') {
+				Object.defineProperties(spec, Object.getOwnPropertyDescriptors(proto));
+			}
+			return Object.create(spec);
+		}
+		if (opts.protoExtend === 'luci_class') {
+			const baseProto = Object.create(Object.prototype);
+			baseProto.__init__ = function() {};
+			baseProto.__name__ = 'LuCI.baseclass';
+			baseProto.__base__ = null;
+			baseProto.super = function() {};
+			baseProto.extend = extendClass;
+			baseProto.instantiate = function() { return Object.create(this); };
+			baseProto.singleton = function(p) { return extendClass.call(this, p); };
+			baseProto.isSubclass = function() { return false; };
+			baseProto.varargs = function() { return []; };
+			baseProto.call = function() {};
+			baseProto.apply = function() {};
+			baseProto.bind = function() {};
+			function SubClass() {
+				this._luciInst = true;
+			}
+			SubClass.prototype = Object.create(baseProto);
+			SubClass.prototype.constructor = SubClass;
+			if (proto && typeof proto === 'object') {
+				Object.defineProperties(SubClass.prototype, Object.getOwnPropertyDescriptors(proto));
+			}
+			return new SubClass();
+		}
 		const obj = Object.create(this);
 		if (proto && typeof proto === 'object') {
 			Object.defineProperties(obj, Object.getOwnPropertyDescriptors(proto));
@@ -426,7 +596,7 @@ function createLuciSandbox(opts = {}) {
 		return result;
 	}
 
-	return { load, ctx: ctxObj, storageMap };
+	return { load, ctx: ctxObj, storageMap, lazyRequires };
 }
 
 // ============================================================================
@@ -1484,10 +1654,11 @@ check('P6.6a Every Zora JS module under resources/ exports baseclass.extend(...)
 			/^['"]require\s+(?:baseclass|view)['"];?\s*$/m,
 			`${rel} must declare 'require baseclass' or 'require view'`
 		);
-		assert.match(
-			src,
-			/\nreturn\s+(?:baseclass|view)\.extend\(/,
-			`${rel} must export return baseclass.extend(...) or return view.extend(...)`
+		const directExport = /\nreturn\s+(?:baseclass|view)\.extend\(/.test(src);
+		const assignedExport = /\nvar\s+([A-Za-z_$][\w$]*)\s*=\s*(?:baseclass|view)\.extend\([\s\S]*?\nreturn\s+\1\s*;/.test(src);
+		assert.ok(
+			directExport || assignedExport,
+			`${rel} must export baseclass.extend(...) or view.extend(...) (returned directly or via assigned module var)`
 		);
 
 		const modName = rel.replace(/\.js$/, '').replace(/\//g, '.');
@@ -1746,7 +1917,7 @@ check('P6.8b Flows app badge is the classify/reclassify button; separate row but
 });
 
 check('P6.9a Space-saving UI: History/Security/Domains/Topology/Real-Time', () => {
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const proxySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
 	const liveSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/live_chart.js'), 'utf8');
@@ -1784,7 +1955,7 @@ check('P6.9a Space-saving UI: History/Security/Domains/Topology/Real-Time', () =
 });
 
 check('P6.9b Space-saving UI: Curfew/QoS/Flows overflow menu', () => {
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	// #11 Curfew: compact edit icon, quiet status text, no colored pill stack
@@ -1819,7 +1990,7 @@ check('P6.10a No undefined Ltxt() helper calls in standalone widget modules', ()
 });
 
 check('P6.10d Gateway 4 action buttons use strict 1-row 4-column grid with compact spacing', () => {
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	assert.ok(overviewSrc.includes("E('div', { 'class': 'orb-quick-row' }, ["), 'Gateway quick row container missing');
 	for (const act of ['ipv6', 'panic', 'sync', 'adblock']) {
@@ -1835,7 +2006,7 @@ check('P6.10d Gateway 4 action buttons use strict 1-row 4-column grid with compa
 });
 
 check('P6.10e Apps device mode #10A uses inline micro app icons instead of second-row wide chips', () => {
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	assert.ok(overviewSrc.includes('/* space #10A:'), '#10A marker missing');
 	assert.ok(overviewSrc.includes('zora-apps-inline-icons') && overviewSrc.includes('zora-apps-inline-ico'), 'inline app icon strip missing');
@@ -1853,7 +2024,7 @@ check('P6.10e Apps device mode #10A uses inline micro app icons instead of secon
 
 check('P6.10c DNS/Flows log links sit at end of single .bento-body scroller (no nested list scroll)', () => {
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	assert.ok(/E\('div', \{ 'class': 'bento-body', id: bodyId \}\)/.test(widgetsSrc), 'widget shell body must be the single .bento-body scroller');
 	assert.ok(widgetsSrc.includes("}).join('') + '</div>' + cardLogLinkHtml('flows');"), 'Flows log link must follow .zora-lf-list inside #zora-lf-body');
@@ -1917,9 +2088,9 @@ check('P6.11a Polling cadence tiers/defaults and capability-gated 1s sampling ar
 	assert.equal(zrpc.getPollIntervalSec(), 1, 'stored 1s is effective when v4 capability is confirmed');
 	sandbox.storageMap.delete(pollKey);
 
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
 	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
 	assert.ok(rpcSrc.includes("'want_1s'") && rpcSrc.includes('setLive1sSupport'), 'rpc.js must expose v4 want_1s demand and capability gate');
@@ -1932,7 +2103,7 @@ check('P6.11a Polling cadence tiers/defaults and capability-gated 1s sampling ar
 });
 
 check('P6.11b Clients total live speed sits right-aligned on bottom split row; header capsule stays iface+mode', () => {
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	const capStart = overviewSrc.indexOf("'id': 'zora-wan-meta'");
 	assert.ok(capStart > 0, 'Clients header capsule missing');
@@ -1951,7 +2122,7 @@ check('P6.11b Clients total live speed sits right-aligned on bottom split row; h
 check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions', () => {
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	assert.ok(i18nSrc.includes("'card.autodirect.title': ['自动直连', 'Auto-Direct']"), 'card title must be 自动直连 / Auto-Direct');
 	assert.ok(i18nSrc.includes("'card.autodirect.badge': ['自动直连', 'Auto-Direct']"), 'card badge must be 自动直连 / Auto-Direct');
@@ -2001,7 +2172,7 @@ check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions'
 
 check('P6.13 Full error visibility: AutoDirect banner, Feeds inline error, wrapping error toasts', () => {
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	// AutoDirect: any non-empty last_run.error triggers banner, not only status == failed.
@@ -2058,7 +2229,7 @@ check('P6.14 Curfew UI polish: fixed-height schedule button, locked popover edge
 
 check('P6.15 Three-mode Block Schedules: weekly/monthly/once backend UI, formatting, expired state', () => {
 	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	// rpc.js trailing optional args preserve existing callers while exposing new params.
@@ -2156,7 +2327,7 @@ check('P6.16 Topology drawer triggers: no floating popover, Proxy Egress / Direc
 
 check('P6.18 Overview row-level icon buttons: shared .zora-act-ico, flows/domains/security/groups/autodirect icons', () => {
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	// Shared crisp icon button system + SVG contract.
 	assert.ok(/\.btn-ghost\.is-ico,\s*\.btn-ghost\.is-ico\.zora-act-ico,\s*\.zora-act-ico\s*\{/.test(css), 'shared .btn-ghost.is-ico/.zora-act-ico rule missing');
@@ -2290,7 +2461,7 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
 	const liveSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/live_chart.js'), 'utf8');
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	// RPC registration + exported callable.
 	assert.ok(rpcSrc.includes("callSnapshotSlice: ['snapshotslice', 'ts,window_sec']"), 'callSnapshotSlice RPC def missing');
@@ -2422,7 +2593,7 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	// Backend hierarchical schema + history nesting + 1m ring / disk archive assertions.
 	const timesliceSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/timeslice.rs'), 'utf8');
 	const schedulerSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/scheduler.rs'), 'utf8');
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	assert.ok(timesliceSrc.includes('pub const TOP_CLIENT_APPS: usize = 8;') && timesliceSrc.includes('pub const TOP_FLOWS: usize = 50;'), 'TOP_CLIENT_APPS=8 / TOP_FLOWS=50 missing');
 	assert.ok(timesliceSrc.includes('pub struct MinuteSliceRing'), 'MinuteSliceRing missing in timeslice.rs');
 	assert.ok(settingsSrc.includes('timeslice_archive_days') && settingsSrc.includes('zora-sp-ts-archive') && settingsSrc.includes('timeslice_archive'), 'timeslice_archive_days UI/storage wiring missing in settings.js');
@@ -2437,7 +2608,7 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 	const headerSrc = fs.readFileSync('luci-theme-zora/ucode/template/themes/zora/header.ut', 'utf8');
 	const sysauthSrc = fs.readFileSync('luci-theme-zora/ucode/template/themes/zora/sysauth.ut', 'utf8');
 	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const liveChartSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/live_chart.js'), 'utf8');
 	const paletteSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/palette.js'), 'utf8');
 	const rpcRust = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/rpc_write_config.rs'), 'utf8');
@@ -2753,7 +2924,7 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 
 check('P6.22 Bento layout save never poisoned by legacy cadence + immediate Done flush', () => {
 	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	// Hydrate normalizes cadence values back into _remotePrefsCache.
 	for (const pair of [
 		['poll_sec', 'ppNorm'], ['slow_poll_sec', 'spNorm'], ['dns_poll_sec', 'dpNorm'],
@@ -2801,7 +2972,7 @@ check('P6.22 Bento layout save never poisoned by legacy cadence + immediate Done
 check('P6.23 Dashboard header-left 3-tier primitives: live status, unified badge-pill, muted meta, Apps/QoS wrappers', () => {
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const proxySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
 	// Live status tier: Latency + Domains use .zora-card-status + .zora-status-dot (no bespoke pill box).
 	assert.ok(widgetsSrc.includes("'class': 'zora-card-status', id: 'zora-wp-grade'") && widgetsSrc.includes("E('span', { 'class': 'zora-status-dot', 'aria-hidden': 'true' })") && widgetsSrc.includes("gradeEl.className = 'zora-card-status'"), 'Latency #zora-wp-grade must use .zora-card-status + dot');
@@ -2829,7 +3000,7 @@ check('P6.23 Dashboard header-left 3-tier primitives: live status, unified badge
 });
 
 check('P6.24 AutoDirect excluded domains searchable table: no textarea, search, normalize/dedup, remove, dirty, array payload', () => {
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	// Textarea replaced by structured searchable table/list.
@@ -2869,7 +3040,7 @@ check('P6.24 AutoDirect excluded domains searchable table: no textarea, search, 
 
 check('P6.25 Apps custom date calendar + AutoDirect manual policy group route_to', () => {
 	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	assert.ok(rpcSrc.includes("callAppStats: ['appstats', 'range,start,end']"), 'callAppStats must accept start/end');
@@ -2920,7 +3091,7 @@ check('P6.26 Optional Liquid Glass surface: SSR seed, pre-paint hydration, Light
 	// 4) Backend PREF_KEYS (Rust) and UI controls (menu-zora.js + settings.js) wire "surface".
 	const rpcRust = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/rpc_write_config.rs'), 'utf8');
 	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const rustPrefKeysMatch = rpcRust.match(/const\s+PREF_KEYS:\s*\[&str;\s*\d+\]\s*=\s*\[[\s\S]*?\];/);
 	assert.ok(rustPrefKeysMatch && rustPrefKeysMatch[0].includes('"surface"'), 'rpc_write_config.rs PREF_KEYS must include "surface"');
 	assert.ok(menuSrc.includes('data-zora-set-surface'), 'menu-zora.js must wire data-zora-set-surface');
@@ -2931,9 +3102,9 @@ check('P6.27 Multi-core Auto-Direct UI: callAutoDirectStatus, Mihomo/sing-box i1
 	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
 	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const proxySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 
 	// 1) rpc.js declares callAutoDirectStatus
 	assert.ok(rpcSrc.includes("callAutoDirectStatus: ['autodirectstatus', '', 1]"), 'rpc.js must declare callAutoDirectStatus');
@@ -3061,7 +3232,7 @@ check('P6.27 Multi-core Auto-Direct UI: callAutoDirectStatus, Mihomo/sing-box i1
 
 check('P6.28 Multi-core Auto-Direct P2 hardening: numeric sing-box version check, badge precedence, mounted-rejected guide & callAutoDirectStatus wiring', () => {
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const sb = createLuciSandbox();
 	const sbI18n = sb.load('zora.i18n');
 	const sbWidgets = sb.load('zora.widgets');
@@ -3206,7 +3377,7 @@ check('P6.28 Multi-core Auto-Direct P2 hardening: numeric sing-box version check
 });
 
 check('P6.29 Desktop wide-screen Settings layouts (feeds, qos master-detail, system balanced stacks, wg auto-fit)', () => {
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 
 	// 1) Feeds tab: 2-col zora-settings-grid, orphan single-preset full-width guard, 2-row feed form, full-width feed list
@@ -3265,8 +3436,8 @@ check('P6.29 Desktop wide-screen Settings layouts (feeds, qos master-detail, sys
 });
 
 check('P6.30 Scheme C Time-Slice 3-tier slider UI, archive-lock hot hours, unified borderless budget & Rust parity', () => {
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
+	const overviewSrc = readOverviewBundleSrc();
 	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	const stateRs = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/state.rs'), 'utf8');
@@ -3394,7 +3565,7 @@ check('P6.30 Scheme C Time-Slice 3-tier slider UI, archive-lock hot hours, unifi
 });
 
 check('P6.31 Polling-interval label honesty for Gateway slowPollSec & Domains dns_poll_sec', () => {
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
 
@@ -3446,7 +3617,7 @@ check('P6.31 Polling-interval label honesty for Gateway slowPollSec & Domains dn
 });
 
 check('P6.32 Unified App Hourly Ledger UI contract: hours picker, exact key pass-through, honest daily-only fallback + i18n', () => {
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
 	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
 	assert.ok(overviewSrc.includes('showHours: true'), 'Apps calendar must enable showHours');
@@ -3464,7 +3635,7 @@ check('P6.32 Unified App Hourly Ledger UI contract: hours picker, exact key pass
 });
 
 check('P6.33 Apps header custom-hour guard: preset week with folded history never shows hour-filter-ignored warning', () => {
-	const overviewSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const overviewSrc = readOverviewBundleSrc();
 	const sig = '\tupdateAppsHeader: function() {';
 	const start = overviewSrc.indexOf(sig);
 	const end = overviewSrc.indexOf('\n\tupdateAppsCard: function()', start);
@@ -3504,7 +3675,7 @@ check('P6.33 Apps header custom-hour guard: preset week with folded history neve
 });
 
 check('P6.34 Recalibrated x86_64-musl SQLite + 1s RAM/Flash budget calculator & history_db storage metadata', () => {
-	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const settingsSrc = readSettingsBundleSrc();
 	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
 
 	// 1) Storage item metadata for history_db + refreshStorageCard re-sync + 1s/2s RAM split copy
@@ -3592,6 +3763,656 @@ check('P6.34 Recalibrated x86_64-musl SQLite + 1s RAM/Flash budget calculator & 
 	const v3d8 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 8, pr: 7 }, { hasSqlite: false, has1s: false });
 	assert.equal(v3d7.sqliteFlash, 0, 'v3 Lua fallback must report 0 sqliteFlash');
 	assert.ok((v3d7.jsonFlash - v3d6.jsonFlash) / (v3d8.jsonFlash - v3d7.jsonFlash) >= 3.5, 'v3 Lua fallback must fold app_hourly at 7d');
+});
+
+check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-chain mixin preservation', () => {
+	function extractRequires(relPath) {
+		const src = fs.readFileSync(path.join(RESOURCES_DIR, relPath), 'utf8');
+		const out = [];
+		const re = /^['"]require\s+([a-zA-Z0-9_.-]+)(?:\s+as\s+[a-zA-Z0-9_$]+)?['"];?\s*$/gm;
+		let m;
+		while ((m = re.exec(src)) !== null) out.push(m[1]);
+		return out;
+	}
+
+	// 1) Acyclic DAG rules for settings & overview split modules
+	const settingsSharedReqs = extractRequires('zora/settings/shared.js');
+	assert.ok(
+		!settingsSharedReqs.some((r) => r === 'zora.settings' || r.startsWith('zora.settings.')),
+		`zora/settings/shared.js must not require zora.settings or zora.settings.*: ${settingsSharedReqs.join(', ')}`
+	);
+	const overviewFormatReqs = extractRequires('zora/overview/format.js');
+	assert.ok(
+		!overviewFormatReqs.some((r) => r === 'view.zora.overview' || r.startsWith('zora.overview.')),
+		`zora/overview/format.js must not require view.zora.overview or zora.overview.*: ${overviewFormatReqs.join(', ')}`
+	);
+
+	const settingsTabs = ['appearance', 'guard', 'feeds', 'qos', 'wg', 'notify', 'system', 'logs'];
+	for (const tab of settingsTabs) {
+		const reqs = extractRequires(`zora/settings/${tab}.js`);
+		assert.ok(!reqs.includes('zora.settings'), `zora/settings/${tab}.js must not require zora.settings`);
+		const badSiblings = reqs.filter((r) => r.startsWith('zora.settings.') && r !== 'zora.settings.shared');
+		assert.deepEqual(badSiblings, [], `zora/settings/${tab}.js must not require sibling tab(s): ${badSiblings.join(', ')}`);
+	}
+
+	const overviewMods = ['bento', 'time_slice', 'trend_drawer', 'icon_picker', 'inspector_apps', 'inspector_endpoints', 'inspector_flows_history', 'inspector'];
+	for (const mod of overviewMods) {
+		const reqs = extractRequires(`zora/overview/${mod}.js`);
+		assert.ok(!reqs.includes('view.zora.overview'), `zora/overview/${mod}.js must not require view.zora.overview`);
+		const badSiblings = reqs.filter((r) => r.startsWith('zora.overview.') && r !== 'zora.overview.format');
+		assert.deepEqual(badSiblings, [], `zora/overview/${mod}.js must not require sibling module(s): ${badSiblings.join(', ')}`);
+	}
+
+	// Global DFS cycle check across all JS modules under resources/
+	const graph = new Map();
+	for (const file of walkJsFiles(RESOURCES_DIR)) {
+		const rel = path.relative(RESOURCES_DIR, file).replace(/\\/g, '/');
+		const modName = rel.replace(/\.js$/, '').replace(/\//g, '.');
+		graph.set(modName, extractRequires(rel));
+	}
+	const state = new Map(); // 0=unvisited, 1=visiting, 2=done
+	function dfs(node, trail) {
+		state.set(node, 1);
+		for (const dep of graph.get(node) || []) {
+			if (!graph.has(dep)) continue;
+			const st = state.get(dep) || 0;
+			assert.notEqual(st, 1, `Circular require detected: ${trail.concat(dep).join(' -> ')}`);
+			if (st === 0) dfs(dep, trail.concat(dep));
+		}
+		state.set(node, 2);
+	}
+	for (const node of graph.keys()) {
+		if (!state.get(node)) dfs(node, [node]);
+	}
+
+	// 2) Prototype-chain mixin compatibility under both Object.create(spec) and LuCI Class.extend
+	const expectedSettingsMethods = [
+		'create', 'mount', 'buildShell', 'switchSection', 'renderSection', 'destroy',
+		'renderAppearance', 'syncAppearanceSegments', 'formatWallpaperMeta',
+		'renderGuard', 'paintGuard', 'bindGuardEvents',
+		'renderFeeds', 'paintFeeds', 'buildGeoipCardInner', 'startGeoipPoll',
+		'renderQos', 'paintQos',
+		'renderWg', 'paintWg', 'showWgModal',
+		'renderNotify', 'paintNotify', 'bindNotifyEvents',
+		'renderSystem', 'paintSystem', 'refreshStorageCard', 'buildStorageParts',
+		'renderLogs', 'switchLogsSubtab', 'stopLogsPoll', 'syncLogsPollTimer', 'loadLogs', 'loadDnsLog', 'loadFlowLog'
+	];
+	const expectedOverviewMethods = [
+		'load', 'render', 'switchSurface', 'updateAllWidgets', 'updateWidget', 'bindEvents', 'destroy',
+		'buildEditToolbar', 'setEditMode', 'rebuildBentoGrid', 'mountWidgetDrawer', 'openWidgetDrawer', 'closeWidgetDrawer',
+		'mountTimeSliceDrawer', 'openTimeSliceDrawer', 'renderTimeSliceDrawer', 'renderTimeSliceBody', 'closeTimeSliceDrawer',
+		'mountTrendDrawer', 'openTrendDrawer', 'renderTrendDrawerBody', 'closeTrendDrawer',
+		'closeIconPicker', 'toggleIconPicker', 'applyDeviceIcon',
+		'_ensureInspectorAppsShell', 'mountInspectorApps', 'renderInspectorApps', 'findDevAppBlockRule',
+		'renderAppInspector', 'renderDevAppInspector', 'renderEndpointsSection',
+		'mountDeviceInspectorFlows', 'mountInspectorHistory', 'renderInspectorHistory',
+		'mountDeviceDrawer', 'openInspector', 'openAppInspector', 'pushInspector', 'popInspector', 'closeInspector'
+	];
+	const forbiddenCopiedInternals = [
+		'__init__', '__name__', '__base__', 'super', 'extend', 'varargs', 'call', 'apply', 'bind', 'instantiate', 'singleton', 'isSubclass', 'constructor'
+	];
+
+	for (const mode of ['object_create', 'luci_class']) {
+		const sb = createLuciSandbox({ protoExtend: mode });
+		const settingsMod = sb.load('zora.settings', ['settingsProto']);
+		const settingsExports = settingsMod.exports;
+		const settingsProto = settingsMod.locals.settingsProto;
+		for (const fnName of expectedSettingsMethods) {
+			assert.equal(typeof settingsExports[fnName], 'function', `[${mode}] zora.settings missing method ${fnName}`);
+			assert.equal(typeof settingsProto[fnName], 'function', `[${mode}] settingsProto missing method ${fnName}`);
+		}
+		const ctrl = settingsExports.create({ section: 'appearance' });
+		for (const fnName of ['renderAppearance', 'renderGuard', 'renderFeeds', 'renderQos', 'renderWg', 'renderNotify', 'renderSystem', 'renderLogs']) {
+			assert.equal(typeof ctrl[fnName], 'function', `[${mode}] settings controller instance missing ${fnName}`);
+		}
+		for (const k of forbiddenCopiedInternals) {
+			assert.equal(Object.prototype.hasOwnProperty.call(settingsProto, k), false, `[${mode}] settingsProto must not copy LuCI internal key ${k}`);
+		}
+
+		const overviewMod = sb.load('view.zora.overview', ['viewSpec']);
+		const overviewExports = overviewMod.exports;
+		const viewSpec = overviewMod.locals.viewSpec;
+		for (const fnName of expectedOverviewMethods) {
+			assert.equal(typeof overviewExports[fnName], 'function', `[${mode}] view.zora.overview missing method ${fnName}`);
+			assert.equal(typeof viewSpec[fnName], 'function', `[${mode}] viewSpec missing method ${fnName}`);
+		}
+		for (const k of forbiddenCopiedInternals) {
+			assert.equal(Object.prototype.hasOwnProperty.call(viewSpec, k), false, `[${mode}] viewSpec must not copy LuCI internal key ${k}`);
+		}
+	}
+});
+
+
+// ============================================================================
+// Suite 6.36: Real WS telemetry stream & lazy settings tabs
+// ============================================================================
+
+function makeWsSandbox(locationPatch, opts = {}) {
+	const sb = createLuciSandbox(opts);
+	const timers = createFakeTimers();
+	sb.ctx.setTimeout = timers.setTimeout;
+	sb.ctx.clearTimeout = timers.clearTimeout;
+	const bus = installTestEventBus(sb.ctx);
+	sb.ctx.location = Object.assign({
+		protocol: 'http:',
+		host: 'router.lan',
+		hostname: 'router.lan',
+		port: '',
+		pathname: '/cgi-bin/luci/admin/zora',
+		search: '',
+		hash: ''
+	}, locationPatch || {});
+	return { sb, timers, bus };
+}
+
+function makeRecordingWebSocket() {
+	const instances = [];
+	class RecordingWebSocket {
+		constructor(url) {
+			this.url = url;
+			this.readyState = 0;
+			this.closed = false;
+			this.sent = [];
+			instances.push(this);
+		}
+		close() {
+			this.closed = true;
+			this.readyState = 3;
+		}
+		send(data) {
+			this.sent.push(data);
+		}
+	}
+	return { instances, WebSocketImpl: RecordingWebSocket };
+}
+
+check('P6.36e getBudgetCaps executes with storage_tier tiny gating has1s', () => {
+	const systemSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/system.js'), 'utf8');
+	const startSig = '\t\t\tvar getBudgetCaps = function() {';
+	const endSig = '\t\t\t// Empirically calibrated';
+	const start = systemSrc.indexOf(startSig);
+	const end = systemSrc.indexOf(endSig, start);
+	assert.ok(start > 0 && end > start, 'getBudgetCaps must be extractable from system.js');
+	const fnSrc = systemSrc.slice(start, end);
+	const mockZrpc = {
+		supports1sSampling: () => true,
+		supportsLive1s: () => true
+	};
+	const makeGetBudgetCaps = new Function('self', 'zrpc', `${fnSrc}\nreturn getBudgetCaps;`);
+	function makeSelf(caps, storage) {
+		return { getCaps: () => caps, sysData: { storage }, storageData: null };
+	}
+	function runBudgetCaps(caps, storage) {
+		const fn = makeGetBudgetCaps(makeSelf(caps, storage), mockZrpc);
+		return fn();
+	}
+	const tinyCaps = { storage_tier: 'tiny', supports_1s_sampling: true, sqlite_only: true, history_mode: 'sqlite' };
+	const tinyStorage = { storage_tier: 'tiny', sqlite_only: true, history_mode: 'sqlite', items: [{ id: 'history_db', sqlite_only: true }] };
+	let r = runBudgetCaps(tinyCaps, tinyStorage);
+	assert.equal(r.isTiny, true, 'tiny caps/storage must derive isTiny');
+	assert.equal(r.has1s, false, 'tiny tier must gate has1s off even when supports_1s_sampling is true');
+	assert.equal(r.hasSqlite, true);
+	assert.equal(r.sqliteOnly, true);
+
+	r = runBudgetCaps({ supports_1s_sampling: true }, { storage_tier: 'tiny', items: [{ id: 'history_db' }] });
+	assert.equal(r.isTiny, true, 'storage_tier tiny alone must derive isTiny');
+	assert.equal(r.has1s, false, 'storage_tier tiny alone must gate has1s off');
+
+	const balancedCaps = { storage_tier: 'balanced', supports_1s_sampling: true, sqlite_only: true, history_mode: 'sqlite' };
+	const balancedStorage = { storage_tier: 'balanced', sqlite_only: true, history_mode: 'sqlite', items: [{ id: 'history_db', sqlite_only: true }] };
+	r = runBudgetCaps(balancedCaps, balancedStorage);
+	assert.equal(r.isTiny, false);
+	assert.equal(r.has1s, true, 'balanced tier with 1s support allows has1s');
+
+	// Legacy/no-capability fallback remains honest (unknown non-tiny -> has1s when sqlite available).
+	r = runBudgetCaps({}, null);
+	assert.equal(r.isTiny, false);
+	assert.equal(r.hasSqlite, true);
+	assert.equal(r.has1s, true);
+});
+
+await checkAsync('P6.36a no implicit /zora-ws probe; explicit HTTPS ws:// refused; standalone token/ticket uses real /api/v1/ws', async () => {
+	// Stock LuCI page without explicit opt-in: zero WebSocket attempts.
+	const luci = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsL = makeRecordingWebSocket();
+	luci.sb.ctx.WebSocket = wsL.WebSocketImpl;
+	const zrpcL = luci.sb.load('zora.rpc');
+	assert.equal(wsL.instances.length, 0, 'stock LuCI page must never probe /zora-ws or any implicit WS endpoint');
+	assert.equal(zrpcL.getTransportStatus(), 'ubus');
+	assert.equal(zrpcL.transportStatus, 'ubus');
+
+	// HTTPS page + explicit mixed-content ws:// URL must never construct a socket.
+	const mixed = makeWsSandbox({ protocol: 'https:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsM = makeRecordingWebSocket();
+	mixed.sb.ctx.WebSocket = wsM.WebSocketImpl;
+	mixed.sb.ctx.__ZORA_WS_URL = 'ws://router.lan/api/v1/ws';
+	mixed.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_mixed';
+	const zrpcM = mixed.sb.load('zora.rpc');
+	assert.equal(wsM.instances.length, 0, 'HTTPS mixed-content ws:// must be refused before construction');
+	assert.equal(zrpcM.getTransportStatus(), 'ubus');
+
+	// HTTPS page with explicit same-origin wss:// uses first-frame auth and waits for auth_ok.
+	const sec = makeWsSandbox({ protocol: 'https:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsS = makeRecordingWebSocket();
+	sec.sb.ctx.WebSocket = wsS.WebSocketImpl;
+	sec.sb.ctx.__ZORA_WS_URL = 'wss://router.lan/api/v1/ws';
+	sec.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_secure';
+	const zrpcS = sec.sb.load('zora.rpc');
+	assert.equal(wsS.instances.length, 1);
+	assert.equal(wsS.instances[0].url, 'wss://router.lan/api/v1/ws');
+	assert.equal(zrpcS.getTransportStatus(), 'ubus', 'status must stay ubus until auth_ok');
+	wsS.instances[0].onopen();
+	assert.deepEqual(JSON.parse(wsS.instances[0].sent[0]), { type: 'auth', token: 'zora_tok_secure' });
+	assert.equal(zrpcS.getTransportStatus(), 'ubus', 'onopen alone must never flip status to ws');
+	wsS.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcS.getTransportStatus(), 'ws');
+	assert.equal(zrpcS.transportStatus, 'ws', 'post-extend transportStatus getter must stay live');
+
+	// Standalone page + __ZORA_WS_TOKEN derives /api/v1/ws (no token in query).
+	const standalone = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const wsT = makeRecordingWebSocket();
+	standalone.sb.ctx.WebSocket = wsT.WebSocketImpl;
+	standalone.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_standalone';
+	const zrpcT = standalone.sb.load('zora.rpc');
+	assert.equal(wsT.instances.length, 1);
+	assert.equal(wsT.instances[0].url, 'ws://router.lan/api/v1/ws');
+	assert.ok(!wsT.instances[0].url.includes('zora_tok_standalone'), 'permanent token must never be in query string');
+	wsT.instances[0].onopen();
+	assert.deepEqual(JSON.parse(wsT.instances[0].sent[0]), { type: 'auth', token: 'zora_tok_standalone' });
+	assert.equal(zrpcT.getTransportStatus(), 'ubus');
+	wsT.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'admin' }) });
+	assert.equal(zrpcT.getTransportStatus(), 'ws');
+
+	// Standalone ticket endpoint opt-in fetches /api/v1/ws-ticket and connects with ?ticket=.
+	const ticketEnv = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const wsK = makeRecordingWebSocket();
+	ticketEnv.sb.ctx.WebSocket = wsK.WebSocketImpl;
+	ticketEnv.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_ticket';
+	ticketEnv.sb.ctx.__ZORA_WS_USE_TICKET = true;
+	const fetchCalls = [];
+	ticketEnv.sb.ctx.fetch = (url, init) => {
+		fetchCalls.push({ url, init });
+		return Promise.resolve({
+			ok: true,
+			json: () => Promise.resolve({ ticket: 'tkt+123', expires_in: 30 })
+		});
+	};
+	const zrpcK = ticketEnv.sb.load('zora.rpc');
+	await flushMicrotasks();
+	assert.equal(fetchCalls.length, 1);
+	assert.equal(fetchCalls[0].url, 'http://router.lan/api/v1/ws-ticket');
+	assert.equal(fetchCalls[0].init.method, 'POST');
+	assert.equal(fetchCalls[0].init.headers.Authorization, 'Bearer zora_tok_ticket');
+	assert.equal(wsK.instances.length, 1);
+	assert.equal(wsK.instances[0].url, 'ws://router.lan/api/v1/ws?ticket=tkt%2B123');
+	wsK.instances[0].onopen();
+	assert.equal(wsK.instances[0].sent.length, 0, 'ticket-auth connection must not send first-frame auth');
+	assert.equal(zrpcK.getTransportStatus(), 'ubus');
+	wsK.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcK.getTransportStatus(), 'ws');
+});
+
+await checkAsync('P6.36g demo/luci-shim Object.assign class extend preserves live transportStatus getter', async () => {
+	const sb = createLuciSandbox({ protoExtend: 'demo_constructor' });
+	const timers = createFakeTimers();
+	sb.ctx.setTimeout = timers.setTimeout;
+	sb.ctx.clearTimeout = timers.clearTimeout;
+	installTestEventBus(sb.ctx);
+	sb.ctx.location = { protocol: 'http:', host: 'router.lan', hostname: 'router.lan', port: '', pathname: '/panel' };
+	const ws = makeRecordingWebSocket();
+	sb.ctx.WebSocket = ws.WebSocketImpl;
+	sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_demo_shim';
+	const RpcClass = sb.load('zora.rpc');
+	assert.equal(typeof RpcClass, 'function', 'baseclass.extend returns a constructor under demo shim semantics');
+	const zrpcDemo = new RpcClass();
+	assert.equal(zrpcDemo.getTransportStatus(), 'ubus');
+	assert.equal(zrpcDemo.transportStatus, 'ubus', 'post-extend prototype getter must survive demo Object.assign');
+	ws.instances[0].onopen();
+	ws.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcDemo.getTransportStatus(), 'ws');
+	assert.equal(zrpcDemo.transportStatus, 'ws', 'demo shim getter must remain live after auth_ok');
+});
+
+await checkAsync('P6.36b 1.5s auth timeout and 4001 latch permanent /ubus fallback without reconnect loop', async () => {
+	const unhandled = [];
+	const onUnhandled = (err) => unhandled.push(err);
+	process.on('unhandledRejection', onUnhandled);
+	try {
+		const t = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' }, {
+			rpcHandlers: { selfcheck: () => ({ success: true, transport: 'ubus' }) }
+		});
+		const ws = makeRecordingWebSocket();
+		t.sb.ctx.WebSocket = ws.WebSocketImpl;
+		t.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_timeout';
+		const zrpcWs = t.sb.load('zora.rpc');
+		assert.equal(ws.instances.length, 1);
+		ws.instances[0].onopen();
+		// Pre-auth telemetry must not flip status or populate snapshot.
+		ws.instances[0].onmessage({ data: JSON.stringify({ type: 'telemetry', mode: 'full', seq: 1, data: { secret: 1 } }) });
+		assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+		assert.equal(zrpcWs.getTelemetrySnapshot(), null);
+		t.timers.advance(1499);
+		assert.equal(ws.instances[0].closed, false, 'must wait full 1.5s for auth_ok');
+		t.timers.advance(1);
+		assert.equal(ws.instances[0].closed, true);
+		assert.equal(ws.instances[0].onopen, null, 'onopen cleaned up on close');
+		assert.equal(ws.instances[0].onmessage, null, 'onmessage cleaned up on close');
+		assert.equal(ws.instances[0].onerror, null, 'onerror cleaned up on close');
+		assert.equal(ws.instances[0].onclose, null, 'onclose cleaned up on close');
+		assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+		assert.equal(t.timers.pendingCount(), 0, 'auth timeout must latch permanent fallback, no reconnect timer');
+		t.timers.advance(60000);
+		assert.equal(ws.instances.length, 1, 'no reconnect loop after auth timeout');
+		const res = await zrpcWs.callSelfCheck();
+		assert.equal(res.transport, 'ubus');
+		await flushMicrotasks();
+		assert.equal(unhandled.length, 0, `auth timeout caused unhandled rejection: ${unhandled.map(String).join('; ')}`);
+
+		// Close code 4001 immediately latches permanent fallback (no 1s reconnect DoS).
+		const t2 = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+		const ws2 = makeRecordingWebSocket();
+		t2.sb.ctx.WebSocket = ws2.WebSocketImpl;
+		t2.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_bad';
+		const zrpcB = t2.sb.load('zora.rpc');
+		ws2.instances[0].onopen();
+		ws2.instances[0].onclose({ code: 4001, reason: 'unauthorized' });
+		assert.equal(ws2.instances[0].onclose, null);
+		assert.equal(zrpcB.getTransportStatus(), 'ubus');
+		assert.equal(t2.timers.pendingCount(), 0, '4001 must clear timers and latch permanent fallback');
+		t2.timers.advance(60000);
+		assert.equal(ws2.instances.length, 1, '4001 must never reconnect');
+	} finally {
+		process.off('unhandledRejection', onUnhandled);
+	}
+});
+
+await checkAsync('P6.36c real auth_ok telemetry full/delta/resync/subscribe while all RPCs stay permanently on /ubus', async () => {
+	const ubusCalls = { selfcheck: 0, ipadd: 0 };
+	const t = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' }, {
+		rpcHandlers: {
+			selfcheck: () => { ubusCalls.selfcheck += 1; return { success: true, via: 'ubus' }; },
+			ipadd: () => { ubusCalls.ipadd += 1; return { success: true }; }
+		}
+	});
+	const ws = makeRecordingWebSocket();
+	t.sb.ctx.WebSocket = ws.WebSocketImpl;
+	t.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_real';
+	const zrpcWs = t.sb.load('zora.rpc');
+	const sock = ws.instances[0];
+	assert.equal(sock.url, 'ws://router.lan/api/v1/ws');
+	sock.onopen();
+	assert.deepEqual(JSON.parse(sock.sent[0]), { type: 'auth', token: 'zora_tok_real' });
+	sock.onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcWs.getTransportStatus(), 'ws');
+
+	// Full telemetry frame populates the snapshot.
+	const full1 = { type: 'telemetry', ts: 1, status: { ok: true }, trafficlive: { rx: 10, tx: 2 }, ebpf: { active: false }, obsolete: { drop: true } };
+	sock.onmessage({ data: JSON.stringify({ type: 'telemetry', mode: 'full', seq: 1, data: full1 }) });
+	assert.equal(JSON.stringify(zrpcWs.getTelemetrySnapshot()), JSON.stringify(full1));
+
+	// Delta frame applies RFC 7396 merge patch.
+	sock.onmessage({
+		data: JSON.stringify({
+			type: 'telemetry',
+			mode: 'delta',
+			seq: 2,
+			base_seq: 1,
+			patch: { trafficlive: { rx: 25, tx: 5 }, extra: { a: 1 }, obsolete: null }
+		})
+	});
+	const snap2 = zrpcWs.getTelemetrySnapshot();
+	assert.equal(snap2.trafficlive.rx, 25);
+	assert.equal(snap2.trafficlive.tx, 5);
+	assert.equal(snap2.status.ok, true);
+	assert.equal(snap2.extra.a, 1);
+	assert.equal(Object.prototype.hasOwnProperty.call(snap2, 'obsolete'), false, 'null merge-patch key must be deleted');
+
+	// Gap delta requests resync and clears stale snapshot until full frame arrives.
+	sock.onmessage({
+		data: JSON.stringify({
+			type: 'telemetry',
+			mode: 'delta',
+			seq: 5,
+			base_seq: 4,
+			patch: { trafficlive: { rx: 99 } }
+		})
+	});
+	assert.equal(zrpcWs.getTelemetrySnapshot(), null, 'gap delta must not fabricate state');
+	assert.deepEqual(JSON.parse(sock.sent[sock.sent.length - 1]), { type: 'resync' });
+	assert.equal(zrpcWs.wsSubscribe({ delta: false, want_1s: true }), true);
+	assert.deepEqual(JSON.parse(sock.sent[sock.sent.length - 1]), { type: 'subscribe', delta: false, want_1s: true });
+	assert.equal(zrpcWs.wsResync(), true);
+	assert.deepEqual(JSON.parse(sock.sent[sock.sent.length - 1]), { type: 'resync' });
+
+	// ALL RPCs stay permanently on LuCI /ubus, including reads, and writes execute once.
+	const readRes = await zrpcWs.callSelfCheck();
+	assert.equal(readRes.via, 'ubus');
+	assert.equal(ubusCalls.selfcheck, 1);
+	const writeRes = await zrpcWs.callIpAdd('1.2.3.4', 'note', '', '', '', '');
+	assert.equal(writeRes.success, true);
+	assert.equal(ubusCalls.ipadd, 1, 'write RPC must execute exactly once on ubus');
+	const sentFrames = sock.sent.map((x) => {
+		try { return JSON.parse(x); } catch (_) { return {}; }
+	});
+	assert.ok(!sentFrames.some((f) => f.type === 'rpc'), 'zero invented WS RPC frames');
+	assert.ok(!sentFrames.some((f) => f.method === 'selfcheck' || f.method === 'ipadd'), 'no RPC method over WS');
+	assert.equal(ubusCalls.ipadd, 1, 'no WS write retry/double execution');
+});
+
+await checkAsync('P6.36d working WS drop reconnects with capped exponential backoff; 4001/pagehide stop cleanly', async () => {
+	const t = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const ws = makeRecordingWebSocket();
+	t.sb.ctx.WebSocket = ws.WebSocketImpl;
+	t.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_reconnect';
+	const zrpcWs = t.sb.load('zora.rpc');
+	const first = ws.instances[0];
+	first.onopen();
+	first.onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcWs.getTransportStatus(), 'ws');
+
+	// Authenticated socket drops -> ubus immediately + handlers cleaned + 1s backoff.
+	first.onclose({ code: 1006 });
+	assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+	assert.equal(first.onopen, null);
+	assert.equal(first.onmessage, null);
+	assert.equal(first.onerror, null);
+	assert.equal(first.onclose, null);
+	assert.equal(t.timers.pendingCount(), 1);
+	// Reconnect network failures follow 1s,2s,4s,8s,16s,30s,30s cap.
+	const expectedDelays = [1000, 2000, 4000, 8000, 16000, 30000, 30000];
+	for (const delay of expectedDelays) {
+		const before = ws.instances.length;
+		t.timers.advance(delay - 1);
+		assert.equal(ws.instances.length, before, `reconnect too early before ${delay}ms`);
+		t.timers.advance(1);
+		assert.equal(ws.instances.length, before + 1, `missing reconnect after ${delay}ms`);
+		const attempt = ws.instances[ws.instances.length - 1];
+		attempt.onclose({ code: 1006 });
+	}
+	// Next reconnect after the 30s cap authenticates successfully.
+	const afterCap = ws.instances.length;
+	t.timers.advance(30000);
+	assert.equal(ws.instances.length, afterCap + 1, 'reconnect after capped 30s backoff');
+	const last = ws.instances[ws.instances.length - 1];
+	last.onopen();
+	last.onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcWs.getTransportStatus(), 'ws');
+	// auth_ok resets backoff back to 1s.
+	last.onclose({ code: 1006 });
+	const beforeReset = ws.instances.length;
+	t.timers.advance(999);
+	assert.equal(ws.instances.length, beforeReset);
+	t.timers.advance(1);
+	assert.equal(ws.instances.length, beforeReset + 1, 'auth_ok must reset reconnect backoff to 1s');
+	// Reconnect auth timeout latches permanent fallback (no ongoing 429 DoS).
+	const authAttempt = ws.instances[ws.instances.length - 1];
+	authAttempt.onopen();
+	t.timers.advance(1500);
+	assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+	assert.equal(t.timers.pendingCount(), 0, 'reconnect auth failure must not reschedule');
+	const countAfterLatch = ws.instances.length;
+	t.timers.advance(60000);
+	assert.equal(ws.instances.length, countAfterLatch);
+
+	// 4001 after a working stream also latches permanent fallback.
+	const t2 = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const ws2 = makeRecordingWebSocket();
+	t2.sb.ctx.WebSocket = ws2.WebSocketImpl;
+	t2.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_4001';
+	const zrpc2 = t2.sb.load('zora.rpc');
+	ws2.instances[0].onopen();
+	ws2.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpc2.getTransportStatus(), 'ws');
+	ws2.instances[0].onclose({ code: 4001 });
+	assert.equal(zrpc2.getTransportStatus(), 'ubus');
+	assert.equal(t2.timers.pendingCount(), 0);
+	t2.timers.advance(60000);
+	assert.equal(ws2.instances.length, 1, '4001 after drop must not reconnect');
+	assert.equal(ws2.instances[0].onclose, null);
+
+	// Static single-use ?ticket= connects once and latches on drop (burned ticket must not reconnect).
+	const staticTicket = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const wsST = makeRecordingWebSocket();
+	staticTicket.sb.ctx.WebSocket = wsST.WebSocketImpl;
+	staticTicket.sb.ctx.__ZORA_WS_TICKET = 'single-use-ticket';
+	const zrpcST = staticTicket.sb.load('zora.rpc');
+	assert.equal(wsST.instances.length, 1);
+	assert.equal(wsST.instances[0].url, 'ws://router.lan/api/v1/ws?ticket=single-use-ticket');
+	wsST.instances[0].onopen();
+	wsST.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcST.getTransportStatus(), 'ws');
+	wsST.instances[0].onclose({ code: 1006 });
+	assert.equal(zrpcST.getTransportStatus(), 'ubus');
+	assert.equal(staticTicket.timers.pendingCount(), 0, 'static single-use ticket must latch with zero reconnect timer');
+	staticTicket.timers.advance(120000);
+	assert.equal(wsST.instances.length, 1, 'burned static ticket must never reconnect');
+	// Explicit URL with existing ?ticket= plus __ZORA_WS_TICKET must not duplicate ticket=.
+	const noDup = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsND = makeRecordingWebSocket();
+	noDup.sb.ctx.WebSocket = wsND.WebSocketImpl;
+	noDup.sb.ctx.__ZORA_WS_URL = 'ws://router.lan/api/v1/ws?ticket=already';
+	noDup.sb.ctx.__ZORA_WS_TICKET = 'ignored-dup';
+	noDup.sb.load('zora.rpc');
+	assert.equal(wsND.instances.length, 1);
+	assert.equal(wsND.instances[0].url, 'ws://router.lan/api/v1/ws?ticket=already', 'must not append duplicate ticket=');
+
+	// pagehide clears pending reconnect timers and closes the socket.
+	const t3 = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const ws3 = makeRecordingWebSocket();
+	t3.sb.ctx.WebSocket = ws3.WebSocketImpl;
+	t3.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_pagehide';
+	const zrpc3 = t3.sb.load('zora.rpc');
+	ws3.instances[0].onopen();
+	ws3.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	ws3.instances[0].onclose({ code: 1006 });
+	assert.equal(t3.timers.pendingCount(), 1);
+	t3.bus.fire('pagehide');
+	assert.equal(t3.timers.pendingCount(), 0, 'pagehide must clear reconnect timer');
+	assert.equal(zrpc3.getTransportStatus(), 'ubus');
+	const countBeforeAdvance = ws3.instances.length;
+	t3.timers.advance(120000);
+	assert.equal(ws3.instances.length, countBeforeAdvance, 'pagehide must prevent future reconnects');
+});
+
+await checkAsync('P6.36f settings lazy tabs avoid double/async A->B->A renders, poll-changed never loads logs, and revert/destroy are safe', async () => {
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	assert.ok(settingsSrc.includes('return this.renderSection(this.section, true);'), 'revertDirtyChanges must route through renderSection');
+
+	// 1) Double-click while the same tab is loading -> one render only.
+	const required1 = [];
+	const appDef = deferred();
+	const sb1 = createLuciSandbox({
+		requireHandler: (modName) => {
+			required1.push(modName);
+			if (modName === 'zora.settings.appearance') return appDef.promise;
+			return Promise.resolve({});
+		}
+	});
+	const mod1 = sb1.load('zora.settings', ['settingsProto']);
+	const ctrl1 = mod1.exports.create({ section: 'appearance' });
+	ctrl1.hostEl = makeFakeElement('div');
+	ctrl1.bodyEl = makeFakeElement('div');
+	ctrl1.hostEl.querySelector = () => null;
+	ctrl1.bodyEl.querySelector = () => null;
+	const p1 = ctrl1.switchSection('appearance', true);
+	const p2 = ctrl1.switchSection('appearance', true);
+	await flushMicrotasks(3);
+	assert.deepEqual(required1, ['zora.settings.appearance'], 'concurrent opens share one lazy require');
+	appDef.resolve({ renderAppearance: function() { this._appRenders = (this._appRenders || 0) + 1; return 'app'; } });
+	await Promise.all([p1, p2]);
+	assert.equal(ctrl1._appRenders, 1, 'double-click must not render twice');
+
+	// 2) A -> B -> A mid-load: only the final A request renders; stale B/A resolutions ignored.
+	const required2 = [];
+	const appDef2 = deferred();
+	const guardDef2 = deferred();
+	const sb2 = createLuciSandbox({
+		requireHandler: (modName) => {
+			required2.push(modName);
+			if (modName === 'zora.settings.appearance') return appDef2.promise;
+			if (modName === 'zora.settings.guard') return guardDef2.promise;
+			return Promise.resolve({});
+		}
+	});
+	const mod2 = sb2.load('zora.settings', ['settingsProto']);
+	const ctrl2 = mod2.exports.create({ section: 'appearance' });
+	ctrl2.hostEl = makeFakeElement('div');
+	ctrl2.bodyEl = makeFakeElement('div');
+	ctrl2.hostEl.querySelector = () => null;
+	ctrl2.bodyEl.querySelector = () => null;
+	const pa = ctrl2.switchSection('appearance', true);
+	const pb = ctrl2.switchSection('guard', true);
+	const pa2 = ctrl2.switchSection('appearance', true);
+	await flushMicrotasks(3);
+	assert.deepEqual(required2, ['zora.settings.appearance', 'zora.settings.guard']);
+	guardDef2.resolve({ renderGuard: function() { this._guardRenders = (this._guardRenders || 0) + 1; return 'guard'; } });
+	await flushMicrotasks();
+	assert.equal(ctrl2._guardRenders || 0, 0, 'stale guard load must not render after A->B->A');
+	appDef2.resolve({
+		renderAppearance: function() { this._appRenders = (this._appRenders || 0) + 1; return 'app'; },
+		syncAppearanceSegments: function() { this._syncApp = (this._syncApp || 0) + 1; }
+	});
+	await Promise.all([pa, pb, pa2]);
+	assert.equal(ctrl2._appRenders, 1, 'only final A render happens');
+	assert.equal(ctrl2._guardRenders || 0, 0);
+
+	// 3) zora:poll-changed must never defeat lazy loading of logs.
+	const required3 = [];
+	const sb3 = createLuciSandbox({
+		requireHandler: (modName) => {
+			required3.push(modName);
+			return {
+				renderAppearance: function() { this._appRenders3 = (this._appRenders3 || 0) + 1; return 'appearance'; },
+				syncAppearanceSegments: function() { this._syncApp3 = (this._syncApp3 || 0) + 1; }
+			};
+		}
+	});
+	const bus3 = installTestEventBus(sb3.ctx);
+	const mod3 = sb3.load('zora.settings', ['settingsProto']);
+	const ctrl3 = mod3.exports.create({ section: 'appearance' });
+	const host3 = makeFakeElement('div');
+	host3.hidden = false;
+	host3.querySelector = () => null;
+	ctrl3.mount(host3, 'appearance');
+	await flushMicrotasks();
+	assert.deepEqual(required3, ['zora.settings.appearance']);
+	bus3.fire('zora:poll-changed', { detail: { key: 'poll_sec' } });
+	bus3.fire('zora:poll-changed', { detail: { key: 'evlog_poll_sec' } });
+	bus3.fire('zora:theme-changed');
+	await flushMicrotasks();
+	assert.deepEqual(required3, ['zora.settings.appearance'], 'poll-changed/theme-changed must not load lazy logs module');
+	assert.equal(ctrl3._syncApp3, 3, 'appearance sync runs when appearance already loaded');
+	const rendersBeforeRevert = ctrl3._appRenders3 || 0;
+	await ctrl3.revertDirtyChanges();
+	assert.equal(ctrl3._appRenders3, rendersBeforeRevert + 1, 'revertDirtyChanges must re-render via renderSection');
+	assert.equal(bus3.count('zora:open-settings'), 1);
+	ctrl3.destroy();
+	assert.equal(bus3.count('zora:open-settings'), 0, 'destroy must remove _onOpenSettings listener');
+	assert.equal(bus3.count('zora:open-logs'), 0, 'destroy must remove _onOpenLogs listener');
+	// destroyed controller never renders again.
+	const seqBefore = ctrl3._renderSeq;
+	await ctrl3.renderSection('appearance', true);
+	assert.equal(ctrl3._renderSeq, seqBefore, 'destroyed controller ignores renderSection');
 });
 
 // ============================================================================
