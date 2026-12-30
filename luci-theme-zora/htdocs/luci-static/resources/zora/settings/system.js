@@ -1389,7 +1389,7 @@ return baseclass.extend({
 					|| (hasItems && st.items.some(function(i) { return !!(i && i.id === 'history_db' && i.sqlite_only === true); }));
 				var isTiny = !!((caps && caps.storage_tier === 'tiny') || (st && st.storage_tier === 'tiny'));
 				var hasSqlite = hasHistoryDb || supports1s || sqliteOnly || !hasItems;
-				var has1s = !isTiny && (supports1s || (!capsLoaded && hasSqlite && !sqliteOnly));
+				var has1s = !isTiny && (supports1s || (!capsLoaded && hasSqlite && !isTiny));
 				return { hasSqlite: hasSqlite, has1s: has1s, sqliteOnly: sqliteOnly, isTiny: isTiny };
 			};
 			// Empirically calibrated x86_64-musl (mallocng) VmRSS, SQLite WAL & gzip archive model (R^2 >= 0.998)

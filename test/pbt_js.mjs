@@ -3713,6 +3713,22 @@ check('P6.34 Recalibrated x86_64-musl SQLite + 1s RAM/Flash budget calculator & 
 
 	// Empirical PVE CT 102 x86_64-musl (mallocng) measured presets (MiB)
 	const baseLogs = { ld: 35, dh: 30, wp: 7, kb: 256, ev: 800, dl: 2000, fl: 2000, ts2s: 5, bsec: 60, tsH: 24, tsF: 50, tsA: 0 };
+	assert.ok(
+		i18nSrc.includes('1s/2s {m2s}'),
+		'i18n.js st.ts_calc_ram_split should label the ring as 1s/2s {m2s}'
+	);
+	assert.ok(
+		settingsSrc.includes("caps.storage_tier === 'tiny'") &&
+		settingsSrc.includes("st.storage_tier === 'tiny'") &&
+		settingsSrc.includes('hasSqlite && !isTiny'),
+		'getBudgetCaps must derive isTiny from storage_tier and gate has1s on !isTiny (not !sqliteOnly)'
+	);
+	const sqOnly = calcPolicyBudget(
+		{ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 },
+		{ hasSqlite: true, has1s: true, sqliteOnly: true }
+	);
+	assert.equal(sqOnly.sqliteOnly, true);
+	assert.equal(sqOnly.jsonFlash, 0, 'SQLite-only history must drop the eliminated JSON dual-write flash term');
 	const presets = [
 		{ name: 'default_7d',     p: { ...baseLogs, '1m': 7,  '1h': 30,  '1d': 90,  app: 7,   pr: 7   }, sqliteMeas: 3.20,  jsonMeas: 2.19 },
 		{ name: 'balanced_30d',   p: { ...baseLogs, '1m': 30, '1h': 30,  '1d': 90,  app: 30,  pr: 30  }, sqliteMeas: 8.81,  jsonMeas: 6.60 },

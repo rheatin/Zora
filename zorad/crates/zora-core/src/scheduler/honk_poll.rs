@@ -1269,8 +1269,10 @@ impl ZoraDispatcher {
                 let cur_bsec = mring.bucket_sec().max(1);
                 let hot_keep_frames = (3600 / cur_bsec as usize).max(1);
                 if mring.max_frames() < hot_keep_frames + 20 {
-                    let pol =
-                        read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
+                    let pol = read_storage_policy_for_mem(
+                        &self.cfg.state_dir,
+                        self.mem_total_mb.load(Ordering::Relaxed),
+                    );
                     if pol.timeslice_archive_days > 0 {
                         let cap = crate::timeslice::effective_minute_ring_cap_for_bucket(
                             pol.timeslice_1m_hours as u32,
@@ -1290,18 +1292,9 @@ impl ZoraDispatcher {
                 mring.max_flows()
             };
             let max_frames_2s = self.snapshot_2s_cap.load(Ordering::Relaxed);
-            // Keep the 2x frame ceiling only where on-demand 1s sampling is supported;
-            // tiny tier avoids the 2x ring expansion entirely.
-            let max_frames = if self.supports_1s_sampling() {
-                max_frames_2s.saturating_mul(2)
-            } else {
-                max_frames_2s
-            };
-            let retain_secs = if self.supports_1s_sampling() {
-                max_frames_2s.saturating_mul(2) as u64
-            } else {
-                max_frames_2s as u64
-            };
+            // Tiny/read-only keep 1x frames (no 2x 1s ring expansion) but always retain
+            // the full 2s-frame time window (e.g. 150 frames -> 300s).
+            let (max_frames, retain_secs) = self.snapshot_ring_limits(max_frames_2s);
             let mut ring = self
                 .snapshot_ring
                 .lock()

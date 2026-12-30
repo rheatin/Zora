@@ -2763,24 +2763,26 @@ impl ZoraDispatcher {
         }
     }
 
-    fn migrate_renamed_app_files(&self, rename_map: &HashMap<String, String>) {
+    async fn migrate_renamed_app_files(&self, rename_map: &HashMap<String, String>) {
         if rename_map.is_empty() {
             return;
         }
         // 1. unified appstats.json ledger (via shared RAM-cache-aware mutation helper)
         let today = format_local_day(now_unix_secs() as i64);
-        let _ = self.mutate_app_ledger(&today, |ledger| {
-            let mut ch = false;
-            for (old, new) in rename_map {
-                if old != new && ledger.rename_app(old, new) {
-                    ch = true;
+        let _ = self
+            .mutate_app_ledger(&today, |ledger| {
+                let mut ch = false;
+                for (old, new) in rename_map {
+                    if old != new && ledger.rename_app(old, new) {
+                        ch = true;
+                    }
                 }
-            }
-            Ok(((), ch))
-        });
+                Ok(((), ch))
+            })
+            .await;
         for (old, new) in rename_map {
             if old != new {
-                self.history_rename_app(old, new);
+                self.history_rename_app(old, new).await;
             }
         }
         // 2. app_ips.json
@@ -2865,7 +2867,7 @@ impl ZoraDispatcher {
     // =========================================================================
     // 1. appdel
     // =========================================================================
-    pub(crate) fn rpc_appdel(&self, params: &Value) -> Value {
+    pub(crate) async fn rpc_appdel(&self, params: &Value) -> Value {
         if let Err(e) = self.ensure_writable("appdel") {
             return json!({"success": false, "error": e});
         }
@@ -2958,11 +2960,13 @@ impl ZoraDispatcher {
             }
 
             let today = format_local_day(now_unix_secs() as i64);
-            let _ = self.mutate_app_ledger(&today, |ledger| {
-                let ch = ledger.delete_app(&del_name);
-                Ok(((), ch))
-            });
-            self.history_delete_app(&del_name);
+            let _ = self
+                .mutate_app_ledger(&today, |ledger| {
+                    let ch = ledger.delete_app(&del_name);
+                    Ok(((), ch))
+                })
+                .await;
+            self.history_delete_app(&del_name).await;
         }
 
         append_evlog(
@@ -2977,7 +2981,7 @@ impl ZoraDispatcher {
     // =========================================================================
     // 2. appseed
     // =========================================================================
-    pub(crate) fn rpc_appseed(&self) -> Value {
+    pub(crate) async fn rpc_appseed(&self) -> Value {
         if let Err(e) = self.ensure_writable("appseed") {
             return json!({"success": false, "error": e});
         }
@@ -2993,7 +2997,7 @@ impl ZoraDispatcher {
             return err_resp(e);
         }
         self.invalidate_path(&apps_path);
-        self.migrate_renamed_app_files(&renames);
+        self.migrate_renamed_app_files(&renames).await;
 
         append_evlog(
             &self.cfg.tmp_dir,
@@ -3254,7 +3258,7 @@ impl ZoraDispatcher {
     // =========================================================================
     // 5. sigrestore
     // =========================================================================
-    pub(crate) fn rpc_sigrestore(&self, params: &Value) -> Value {
+    pub(crate) async fn rpc_sigrestore(&self, params: &Value) -> Value {
         if let Err(e) = self.ensure_writable("sigrestore") {
             return json!({"success": false, "error": e});
         }
@@ -3307,7 +3311,7 @@ impl ZoraDispatcher {
             return err_resp(e);
         }
         self.invalidate_path(&apps_path);
-        self.migrate_renamed_app_files(&preset_renames);
+        self.migrate_renamed_app_files(&preset_renames).await;
 
         append_evlog(
             &self.cfg.tmp_dir,
@@ -4482,11 +4486,11 @@ mod tests {
         let disp = env.dispatcher(true).await;
 
         let checks = vec![
-            disp.rpc_appdel(&json!({"id": 1, "confirm": "yes"})),
-            disp.rpc_appseed(),
+            disp.rpc_appdel(&json!({"id": 1, "confirm": "yes"})).await,
+            disp.rpc_appseed().await,
             disp.rpc_sigadd(&json!({"name": "Custom", "host": "a.example.com"})),
             disp.rpc_sigdel(&json!({"name": "Custom", "idx": 1})),
-            disp.rpc_sigrestore(&json!({"name": "Custom"})),
+            disp.rpc_sigrestore(&json!({"name": "Custom"})).await,
             disp.rpc_feedadd(&json!({"name": "f", "url": "https://example.com/list.txt"})),
             disp.rpc_feeddel(&json!({"id": 1})).await,
             disp.rpc_feedset(&json!({"id": 1, "interval": 3600})),
@@ -4847,7 +4851,7 @@ game.example.gg\tBetaGame\t2
         let env = TestEnv::new("sigs");
         let disp = env.dispatcher(false).await;
 
-        assert_eq!(disp.rpc_appseed()["success"], true);
+        assert_eq!(disp.rpc_appseed().await["success"], true);
 
         // Bare port-only guessing on non-game app must be rejected.
         assert_eq!(
@@ -4884,7 +4888,7 @@ game.example.gg\tBetaGame\t2
         assert_eq!(del["count"], before_cnt - 1);
         assert_eq!(del["excluded_count"], 1);
 
-        let rest = disp.rpc_sigrestore(&json!({"name": "GitHub"}));
+        let rest = disp.rpc_sigrestore(&json!({"name": "GitHub"})).await;
         assert_eq!(rest["success"], true);
         assert_eq!(rest["count"], before_cnt);
         assert_eq!(rest["excluded"].as_array().unwrap().len(), 0);
@@ -4904,7 +4908,7 @@ game.example.gg\tBetaGame\t2
         let created = disp.rpc_sigadd(&json!({"name": "UserCustomApp", "host": "my.custom.dev"}));
         assert_eq!(created["success"], true);
 
-        let seeded = disp.rpc_appseed();
+        let seeded = disp.rpc_appseed().await;
         assert_eq!(seeded["success"], true);
         assert_eq!(seeded["seeded"], APP_PRESETS.len());
         assert_eq!(seeded["preset_ver"], PRESET_VER);
@@ -4918,10 +4922,10 @@ game.example.gg\tBetaGame\t2
         let builtin_id = builtin["id"].as_u64().unwrap();
 
         // Missing confirm rejected.
-        assert_eq!(disp.rpc_appdel(&json!({"id": custom_id}))["success"], false);
+        assert_eq!(disp.rpc_appdel(&json!({"id": custom_id})).await["success"], false);
         // Built-in curated app cannot be deleted even with confirm=yes.
         assert_eq!(
-            disp.rpc_appdel(&json!({"id": builtin_id, "confirm": "yes"}))["success"],
+            disp.rpc_appdel(&json!({"id": builtin_id, "confirm": "yes"})).await["success"],
             false
         );
 
@@ -4932,7 +4936,7 @@ game.example.gg\tBetaGame\t2
             0o644,
         )
         .unwrap();
-        let del = disp.rpc_appdel(&json!({"id": custom_id, "confirm": true}));
+        let del = disp.rpc_appdel(&json!({"id": custom_id, "confirm": true})).await;
         assert_eq!(del["success"], true);
 
         let q = read_json_object_fresh(&env.state.join("app_qos.json"));
@@ -5246,7 +5250,7 @@ game.example.gg\tBetaGame\t2
         assert!(env.state.join("history.db").exists());
 
         // appseed renames custom alias "wechat" -> preset "微信", merging old+new in RAM/JSON/DB.
-        assert_eq!(disp.rpc_appseed()["success"], true);
+        assert_eq!(disp.rpc_appseed().await["success"], true);
         let app_res = disp.rpc_appstats(&json!({"range": "today"}));
         assert_eq!(app_res["total_bytes"], json!(3700));
         let app_names: Vec<&str> = app_res["apps"]
@@ -5286,7 +5290,7 @@ game.example.gg\tBetaGame\t2
         assert_eq!(sum_dev, sum_apps);
 
         // appdel removes GhostCustom from RAM/JSON/DB; no resurrection on reads or after checkpoint.
-        let del = disp.rpc_appdel(&json!({"name": "GhostCustom", "confirm": "yes"}));
+        let del = disp.rpc_appdel(&json!({"name": "GhostCustom", "confirm": "yes"})).await;
         assert_eq!(del["success"], true);
         let after_del = disp.rpc_appstats(&json!({"range": "today"}));
         assert_eq!(after_del["total_bytes"], json!(3000));

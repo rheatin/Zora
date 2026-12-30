@@ -252,6 +252,8 @@ pub fn spawn_background_schedulers(
                         }
                     }
                     _ = iv_1s.tick() => {
+                        // Throttled to once per 60s monotonic inside; normally only an atomic check.
+                        dispatcher.refresh_storage_tier_cache(false, None);
                         let now_ms = dispatcher.mono_ms();
                         let want_1s = dispatcher.supports_1s_sampling()
                             && dispatcher.is_1s_demand_active_at(now_ms);

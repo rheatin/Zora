@@ -294,7 +294,10 @@ impl ZoraDispatcher {
             .unwrap_or(now);
         let window_sec = (param_usize(params, "window_sec", 30).clamp(5, 3600)) as u64;
         let fallback_latency = self.lookup_wan_pulse_latency_near(ts, window_sec);
-        let pol = read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
+        let pol = read_storage_policy_for_mem(
+            &self.cfg.state_dir,
+            self.mem_total_mb.load(std::sync::atomic::Ordering::Acquire),
+        );
         let archive_days = pol.timeslice_archive_days;
         let snapshot_2s_minutes = pol.timeslice_2s_minutes;
         let archive_dir = crate::timeslice::archive_dir_for(&self.cfg.state_dir);

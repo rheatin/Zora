@@ -211,6 +211,7 @@ impl ZoraDispatcher {
 
         let now = now_unix_secs();
         let mono_now = self.mono_secs();
+        self.refresh_storage_tier_cache(false, None);
 
         // 4a. Expire timed bans & evaluate active curfew schedules (never runs fw4 reload)
         let exp = self.rpc_expire().await;
@@ -318,7 +319,7 @@ impl ZoraDispatcher {
     /// (120s soft / 60s hard) so normal 61–90 MiB RSS on 2 GB routers has 0 hits and
     /// sustained pressure never spams `evlog` on every tick.
     pub(crate) fn enforce_adaptive_memory_watermark(&self, now_sec: u64) -> (MemoryCredibility, bool) {
-        let total_mb = read_meminfo().total_mb;
+        let total_mb = self.mem_total_mb.load(Ordering::Acquire);
         let (rss_kb, hwm_kb) = read_proc_self_memory_kb();
         let evicted = self.enforce_adaptive_memory_watermark_for(rss_kb, total_mb, now_sec);
         let (soft_limit_kb, hard_limit_kb) = adaptive_memory_limits_for_mem_mb(total_mb);
@@ -642,7 +643,10 @@ impl ZoraDispatcher {
         {
             return;
         }
-        let pol = read_storage_policy_for_mem(&self.cfg.state_dir, read_meminfo().total_mb);
+        let pol = read_storage_policy_for_mem(
+            &self.cfg.state_dir,
+            self.mem_total_mb.load(Ordering::Relaxed),
+        );
         let bsec = crate::state::normalize_timeslice_bucket_sec(pol.timeslice_bucket_sec);
         let hot_keep_frames = (3600 / bsec as usize).max(1);
         let keep_hot = if force { 0 } else { hot_keep_frames };

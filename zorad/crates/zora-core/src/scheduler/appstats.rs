@@ -6,7 +6,7 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -862,7 +862,7 @@ impl ZoraDispatcher {
     /// `appstats_registry()` lock, preserves buffered RAM deltas, applies the mutation to a
     /// cloned in-memory ledger, writes both durable state and tmpfs atomically (`0o644`),
     /// retires legacy split files, and refreshes `ledger_key`.
-    pub(crate) fn mutate_app_ledger<R>(
+    pub(crate) async fn mutate_app_ledger<R>(
         &self,
         fallback_day: &str,
         mutate: impl FnOnce(&mut AppLedgerDoc) -> Result<(R, bool), String>,
@@ -876,54 +876,67 @@ impl ZoraDispatcher {
         let devapps_ckpt = self.state_path("devapps.json");
         let reg_key = (self.cfg.state_dir.clone(), self.cfg.tmp_dir.clone());
         let sqlite_only = self.sqlite_only_history();
-        let mut reg = appstats_registry()
-            .lock()
-        .unwrap_or_else(|e| e.into_inner());
-        let st = reg.entry(reg_key).or_default();
-        let migrated = if sqlite_only {
-            if !st.ledger_loaded {
-                st.ledger = AppLedgerDoc::new_v2(fallback_day);
-                st.ledger.day = fallback_day.to_string();
-                st.ledger_loaded = true;
-            }
-            false
-        } else {
-            st.sync_ledger_from_disk(
-                &appstats_tmp,
-                &appstats_ckpt,
-                &devapps_tmp,
-                &devapps_ckpt,
-                fallback_day,
-            )
-        };
-        let mut next = st.ledger.clone();
-        let (out, want_persist) = mutate(&mut next)?;
         if sqlite_only {
-            st.ledger = next;
-            st.ledger_loaded = true;
-            st.ledger_dirty = true;
-            st.ledger_ckpt_dirty = true;
-            let proxy_only = AppLedgerDoc {
-                proxy: st.ledger.proxy.clone(),
-                node: st.ledger.node.clone(),
-                ph: st.ledger.ph.clone(),
-                pdays: st.ledger.pdays.clone(),
-                ..AppLedgerDoc::default()
-            };
-            drop(reg);
-            if want_persist || migrated {
-                let mut guard = self
-                    .history_db
+            let (out, do_sync, proxy_only) = {
+                let mut reg = appstats_registry()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(db) = guard.as_mut() {
-                    if let Err(e) = db.replace_proxy_ledger(&proxy_only) {
-                        warn!(error = %e, "history.db proxy ledger sync failed");
+                let st = reg.entry(reg_key).or_default();
+                if !st.ledger_loaded {
+                    st.ledger = AppLedgerDoc::new_v2(fallback_day);
+                    st.ledger.day = fallback_day.to_string();
+                    st.ledger_loaded = true;
+                }
+                let mut next = st.ledger.clone();
+                let (out, want_persist) = mutate(&mut next)?;
+                st.ledger = next;
+                st.ledger_loaded = true;
+                st.ledger_dirty = true;
+                st.ledger_ckpt_dirty = true;
+                let proxy_only = AppLedgerDoc {
+                    proxy: st.ledger.proxy.clone(),
+                    node: st.ledger.node.clone(),
+                    ph: st.ledger.ph.clone(),
+                    pdays: st.ledger.pdays.clone(),
+                    ..AppLedgerDoc::default()
+                };
+                (out, want_persist, proxy_only)
+            };
+            if do_sync {
+                let db_arc = Arc::clone(&self.history_db);
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(db) = guard.as_mut() {
+                        db.replace_proxy_ledger(&proxy_only)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => warn!(error = %e, "history.db proxy ledger sync failed"),
+                    Err(e) => {
+                        warn!(error = %e, "history.db proxy ledger sync blocking task failed")
                     }
                 }
             }
             return Ok(out);
         }
+
+        let mut reg = appstats_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let st = reg.entry(reg_key).or_default();
+        let migrated = st.sync_ledger_from_disk(
+            &appstats_tmp,
+            &appstats_ckpt,
+            &devapps_tmp,
+            &devapps_ckpt,
+            fallback_day,
+        );
+        let mut next = st.ledger.clone();
+        let (out, want_persist) = mutate(&mut next)?;
         let persist = want_persist || migrated;
         if !persist {
             st.ledger = next;

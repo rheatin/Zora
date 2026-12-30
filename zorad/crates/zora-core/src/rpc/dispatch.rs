@@ -137,16 +137,16 @@ impl ZoraDispatcher {
             "proxydel" => Ok(self.rpc_proxydel(&params)),
             // M3A Proxy / WireGuard / GeoIP (sync)
             "proxybudgetset" => Ok(self.rpc_proxybudgetset(&params)),
-            "proxyledgerprune" => Ok(self.rpc_proxyledgerprune(&params)),
+            "proxyledgerprune" => Ok(self.rpc_proxyledgerprune(&params).await),
             "wgrename" => Ok(self.rpc_wgrename(&params)),
             "geoipset" => Ok(self.rpc_geoipset(&params)),
             "geoipdel" => Ok(self.rpc_geoipdel(&params)),
-            // M3A Apps / Feeds (sync)
-            "appdel" => Ok(self.rpc_appdel(&params)),
-            "appseed" => Ok(self.rpc_appseed()),
+            // M3A Apps / Feeds
+            "appdel" => Ok(self.rpc_appdel(&params).await),
+            "appseed" => Ok(self.rpc_appseed().await),
             "sigadd" => Ok(self.rpc_sigadd(&params)),
             "sigdel" => Ok(self.rpc_sigdel(&params)),
-            "sigrestore" => Ok(self.rpc_sigrestore(&params)),
+            "sigrestore" => Ok(self.rpc_sigrestore(&params).await),
             "feedadd" => Ok(self.rpc_feedadd(&params)),
             "feedset" => Ok(self.rpc_feedset(&params)),
             // Internal-Only (sync)

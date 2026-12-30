@@ -12,7 +12,7 @@ mod tests;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -148,9 +148,17 @@ pub struct ZoraDispatcher {
     /// Monotonic epoch seconds of the last history.db batched checkpoint.
     pub(crate) last_history_db_flush_ts: AtomicU64,
     /// Active history.db path (default `<state_dir>/history.db` or policy override).
-    pub(crate) history_db_path: PathBuf,
+    pub(crate) history_db_path: std::sync::RwLock<PathBuf>,
     /// True once `history.db` imported legacy JSON (`meta.json_imported_v1=1`): JSON history dual-writes stop.
     pub(crate) sqlite_only_history: AtomicBool,
+    /// Cached total RAM MB sampled once at startup (never re-read on hot paths).
+    pub(crate) mem_total_mb: AtomicU64,
+    /// Cached adaptive StorageTier code (0=tiny, 1=balanced, 2=archive).
+    pub(crate) storage_tier_code: AtomicU8,
+    /// Cached supports-on-demand-1s flag derived from tier + read_only.
+    pub(crate) supports_1s_cached: AtomicBool,
+    /// Monotonic seconds of the last storage-tier refresh.
+    pub(crate) last_tier_refresh_ts: AtomicU64,
     /// Async serializer preventing overlapping `rpc_honkpoll` executions from racing on RAM baselines.
     pub(crate) honkpoll_lock: tokio::sync::Mutex<()>,
     /// Monotonic milliseconds of the last active 1s live-sampling demand.
@@ -244,6 +252,13 @@ impl ZoraDispatcher {
             .as_ref()
             .map(|db| db.sqlite_only_enabled())
             .unwrap_or(false);
+        let startup_tier = crate::state::classify_storage_tier(
+            mem_mb,
+            crate::state::free_mb_for_path(&history_path),
+        );
+        let startup_supports_1s =
+            !cfg.read_only && startup_tier != crate::state::StorageTier::Tiny;
+        let startup_tier_code = Self::encode_storage_tier(startup_tier);
         let disp = Self {
             cfg,
             cache,
@@ -293,8 +308,12 @@ impl ZoraDispatcher {
             traffic_ram: Mutex::new(traffic_ram),
             history_db: Arc::new(Mutex::new(history_db)),
             last_history_db_flush_ts: AtomicU64::new(1),
-            history_db_path: history_path,
+            history_db_path: std::sync::RwLock::new(history_path),
             sqlite_only_history: AtomicBool::new(sqlite_only),
+            mem_total_mb: AtomicU64::new(mem_mb),
+            storage_tier_code: AtomicU8::new(startup_tier_code),
+            supports_1s_cached: AtomicBool::new(startup_supports_1s),
+            last_tier_refresh_ts: AtomicU64::new(1),
             honkpoll_lock: tokio::sync::Mutex::new(()),
             last_1s_demand_ms: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -309,28 +328,89 @@ impl ZoraDispatcher {
         self.sqlite_only_history.load(Ordering::Acquire)
     }
 
+    /// Active history.db path currently opened by this dispatcher.
+    pub(crate) fn active_history_db_path(&self) -> PathBuf {
+        self.history_db_path
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Effective configured history.db path (policy override validated, else state default).
     pub(crate) fn configured_history_db_path(&self) -> PathBuf {
         let pol = crate::state::read_storage_policy(&self.cfg.state_dir);
         crate::state::resolve_history_db_path(&self.cfg.state_dir, &pol)
     }
 
-    /// Adaptive storage tier from RAM and free space on the history.db mount.
+    fn decode_storage_tier(code: u8) -> crate::state::StorageTier {
+        match code {
+            0 => crate::state::StorageTier::Tiny,
+            2 => crate::state::StorageTier::Archive,
+            _ => crate::state::StorageTier::Balanced,
+        }
+    }
+
+    fn encode_storage_tier(tier: crate::state::StorageTier) -> u8 {
+        match tier {
+            crate::state::StorageTier::Tiny => 0,
+            crate::state::StorageTier::Balanced => 1,
+            crate::state::StorageTier::Archive => 2,
+        }
+    }
+
+    /// Store a refreshed adaptive tier and derived 1s-sampling capability.
+    pub(crate) fn set_storage_tier_cached(&self, tier: crate::state::StorageTier) {
+        self.storage_tier_code
+            .store(Self::encode_storage_tier(tier), Ordering::Release);
+        self.supports_1s_cached.store(
+            !self.cfg.read_only && tier != crate::state::StorageTier::Tiny,
+            Ordering::Release,
+        );
+        self.last_tier_refresh_ts
+            .store(self.mono_secs(), Ordering::Release);
+    }
+
+    /// Refresh tier cache at most once per 60s monotonic (or immediately when `force` is true).
+    pub(crate) fn refresh_storage_tier_cache(&self, force: bool, path_override: Option<&Path>) {
+        let mono_now = self.mono_secs();
+        let last = self.last_tier_refresh_ts.load(Ordering::Acquire);
+        if !force && last > 0 && mono_now.saturating_sub(last) < 60 {
+            return;
+        }
+        let path = path_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.configured_history_db_path());
+        let mem_mb = self.mem_total_mb.load(Ordering::Acquire);
+        let free_mb = crate::state::free_mb_for_path(&path);
+        let tier = crate::state::classify_storage_tier(mem_mb, free_mb);
+        self.set_storage_tier_cached(tier);
+    }
+
+    /// Adaptive storage tier from cached RAM + free space on the history.db mount.
     pub(crate) fn storage_tier(&self) -> &'static str {
-        let mem_mb = read_meminfo().total_mb;
-        let free_mb = crate::state::free_mb_for_path(&self.configured_history_db_path());
-        crate::state::classify_storage_tier(mem_mb, free_mb).as_str()
+        Self::decode_storage_tier(self.storage_tier_code.load(Ordering::Acquire)).as_str()
     }
 
     /// 1s live sampling requires writable non-readonly dispatcher and is disabled on tiny tier
-    /// to avoid the 2x snapshot ring expansion.
+    /// to avoid the 2x snapshot ring expansion. Reads the cached tier flag (zero disk/procfs).
     pub(crate) fn supports_1s_sampling(&self) -> bool {
-        if self.cfg.read_only {
-            return false;
-        }
-        let mem_mb = read_meminfo().total_mb;
-        let free_mb = crate::state::free_mb_for_path(&self.configured_history_db_path());
-        crate::state::classify_storage_tier(mem_mb, free_mb) != crate::state::StorageTier::Tiny
+        self.supports_1s_cached.load(Ordering::Acquire)
+    }
+
+    /// Shared snapshot-ring limits: only `max_frames` doubles for 1s sampling;
+    /// `retain_secs` is always the full 2-second frame window (`cap_2s * 2s`).
+    pub(crate) fn snapshot_ring_limits(&self, cap_2s: usize) -> (usize, u64) {
+        let max_frames = if self.supports_1s_sampling() {
+            cap_2s.saturating_mul(2)
+        } else {
+            cap_2s
+        };
+        (max_frames, cap_2s.saturating_mul(2) as u64)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_storage_tier_for_test(&self, tier: crate::state::StorageTier) {
+        self.set_storage_tier_cached(tier);
     }
 
     pub fn with_defaults(geoip: Arc<GeoIpManager>, ebpf: Arc<EbpfRuntime>) -> Self {
@@ -699,34 +779,302 @@ impl ZoraDispatcher {
         }
     }
 
-    pub(crate) fn history_delete_app(&self, name: &str) {
+    pub(crate) async fn history_delete_app(&self, name: &str) {
         if self.cfg.read_only || name.is_empty() {
             return;
         }
-        let mut guard = self
-            .history_db
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(db) = guard.as_mut() {
-            if let Err(e) = db.delete_app(name) {
-                warn!(error = %e, app = name, "history.db delete_app failed");
+        let db_arc = Arc::clone(&self.history_db);
+        let name = name.to_string();
+        let log_name = name.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.delete_app(&name)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, app = %log_name, "history.db delete_app failed"),
+            Err(e) => {
+                warn!(error = %e, app = %log_name, "history.db delete_app blocking task failed")
             }
         }
     }
 
-    pub(crate) fn history_rename_app(&self, old: &str, new: &str) {
+    pub(crate) async fn history_rename_app(&self, old: &str, new: &str) {
         if self.cfg.read_only || old.is_empty() || new.is_empty() || old == new {
             return;
         }
-        let mut guard = self
-            .history_db
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(db) = guard.as_mut() {
-            if let Err(e) = db.rename_app(old, new) {
-                warn!(error = %e, old, new, "history.db rename_app failed");
+        let db_arc = Arc::clone(&self.history_db);
+        let old = old.to_string();
+        let new = new.to_string();
+        let log_old = old.clone();
+        let log_new = new.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.rename_app(&old, &new)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!(error = %e, old = %log_old, new = %log_new, "history.db rename_app failed")
+            }
+            Err(e) => {
+                warn!(error = %e, old = %log_old, new = %log_new, "history.db rename_app blocking task failed")
             }
         }
+    }
+
+    /// Atomically migrate the live SQLite history DB to `target` and write the new
+    /// `storage_policy.json` value while holding `self.history_db` for the entire
+    /// vacuum -> target/sidecar swap -> open_writable -> Option swap sequence.
+    /// On failure the old DB remains active and the policy file keeps its old value.
+    pub(crate) async fn migrate_history_db_async(
+        &self,
+        target: &Path,
+        policy_path: &Path,
+        new_policy_val: &Value,
+        old_policy_val: &Value,
+    ) -> Result<bool, String> {
+        fn restore_target(
+            target: &Path,
+            installed_new: bool,
+            backup_main: &Option<PathBuf>,
+            backup_wal: &Option<PathBuf>,
+            backup_shm: &Option<PathBuf>,
+            target_preexisted: bool,
+            old_present: bool,
+        ) {
+            let target_wal = PathBuf::from(format!("{}-wal", target.display()));
+            let target_shm = PathBuf::from(format!("{}-shm", target.display()));
+            if installed_new {
+                let _ = fs::remove_file(target);
+                let _ = fs::remove_file(&target_wal);
+                let _ = fs::remove_file(&target_shm);
+            }
+            if let Some(b) = backup_main {
+                let _ = fs::rename(b, target);
+            }
+            if let Some(b) = backup_wal {
+                let _ = fs::rename(b, &target_wal);
+            }
+            if let Some(b) = backup_shm {
+                let _ = fs::rename(b, &target_shm);
+            }
+            if !old_present && !target_preexisted && !installed_new {
+                let _ = fs::remove_file(target);
+                let _ = fs::remove_file(&target_wal);
+                let _ = fs::remove_file(&target_shm);
+            }
+        }
+
+        let db_arc = Arc::clone(&self.history_db);
+        let target_owned = target.to_path_buf();
+        let target_for_swap = target_owned.clone();
+        let policy_path = policy_path.to_path_buf();
+        let new_policy_val = new_policy_val.clone();
+        let old_policy_val = old_policy_val.clone();
+        let res = tokio::task::spawn_blocking(
+            move || -> Result<bool, String> {
+                let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let old_present = guard.is_some();
+                let target_preexisted = target_owned.exists();
+                let ts = now_unix_secs();
+                let mut backup_main: Option<PathBuf> = None;
+                let mut backup_wal: Option<PathBuf> = None;
+                let mut backup_shm: Option<PathBuf> = None;
+                let mut installed_new = false;
+
+                if old_present {
+                    let mut temp =
+                        PathBuf::from(format!("{}.migrate.tmp.{}", target_owned.display(), ts));
+                    let mut n = 1u64;
+                    while temp.exists()
+                        || PathBuf::from(format!("{}-wal", temp.display())).exists()
+                        || PathBuf::from(format!("{}-shm", temp.display())).exists()
+                    {
+                        temp = PathBuf::from(format!(
+                            "{}.migrate.tmp.{}.{}",
+                            target_owned.display(),
+                            ts,
+                            n
+                        ));
+                        n += 1;
+                    }
+                    let db = guard.as_mut().expect("old_present checked");
+                    if let Err(e) = db.vacuum_into(&temp) {
+                        let _ = fs::remove_file(&temp);
+                        return Err(e);
+                    }
+
+                    if target_owned.exists() {
+                        let mut backup = PathBuf::from(format!(
+                            "{}.bak.{}",
+                            target_owned.display(),
+                            ts
+                        ));
+                        let mut n = 1u64;
+                        while backup.exists()
+                            || PathBuf::from(format!("{}-wal", backup.display())).exists()
+                            || PathBuf::from(format!("{}-shm", backup.display())).exists()
+                        {
+                            backup = PathBuf::from(format!(
+                                "{}.bak.{}.{}",
+                                target_owned.display(),
+                                ts,
+                                n
+                            ));
+                            n += 1;
+                        }
+                        if let Err(e) = fs::rename(&target_owned, &backup) {
+                            let _ = fs::remove_file(&temp);
+                            return Err(format!(
+                                "cannot back up existing target history.db: {e}"
+                            ));
+                        }
+                        backup_main = Some(backup.clone());
+                        for suffix in ["-wal", "-shm"] {
+                            let src = PathBuf::from(format!(
+                                "{}{}",
+                                target_owned.display(),
+                                suffix
+                            ));
+                            if !src.exists() {
+                                continue;
+                            }
+                            let dst = PathBuf::from(format!(
+                                "{}{}",
+                                backup.display(),
+                                suffix
+                            ));
+                            if let Err(e) = fs::rename(&src, &dst) {
+                                restore_target(
+                                    &target_owned,
+                                    installed_new,
+                                    &backup_main,
+                                    &backup_wal,
+                                    &backup_shm,
+                                    target_preexisted,
+                                    old_present,
+                                );
+                                let _ = fs::remove_file(&temp);
+                                return Err(format!(
+                                    "cannot move stale target{} sidecar aside: {e}",
+                                    suffix
+                                ));
+                            }
+                            if suffix == "-wal" {
+                                backup_wal = Some(dst);
+                            } else {
+                                backup_shm = Some(dst);
+                            }
+                        }
+                    } else {
+                        for suffix in ["-wal", "-shm"] {
+                            let src = PathBuf::from(format!(
+                                "{}{}",
+                                target_owned.display(),
+                                suffix
+                            ));
+                            if src.exists() {
+                                if let Err(e) = fs::remove_file(&src) {
+                                    restore_target(
+                                        &target_owned,
+                                        installed_new,
+                                        &backup_main,
+                                        &backup_wal,
+                                        &backup_shm,
+                                        target_preexisted,
+                                        old_present,
+                                    );
+                                    let _ = fs::remove_file(&temp);
+                                    return Err(format!(
+                                        "cannot remove stale target{} sidecar: {e}",
+                                        suffix
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    if let Err(e) = fs::rename(&temp, &target_owned) {
+                        restore_target(
+                            &target_owned,
+                            installed_new,
+                            &backup_main,
+                            &backup_wal,
+                            &backup_shm,
+                            target_preexisted,
+                            old_present,
+                        );
+                        let _ = fs::remove_file(&temp);
+                        return Err(format!(
+                            "cannot move migrated history.db into place: {e}"
+                        ));
+                    }
+                    installed_new = true;
+                }
+
+                let new_db = match crate::history_db::HistoryDb::open_writable(&target_owned) {
+                    Ok(db) => db,
+                    Err(e) => {
+                        restore_target(
+                            &target_owned,
+                            installed_new,
+                            &backup_main,
+                            &backup_wal,
+                            &backup_shm,
+                            target_preexisted,
+                            old_present,
+                        );
+                        return Err(format!("cannot open migrated history.db: {e}"));
+                    }
+                };
+                let sqlite_only = new_db.sqlite_only_enabled();
+
+                if let Err(e) = write_json_atomic(&policy_path, &new_policy_val, 0o644) {
+                    drop(new_db);
+                    restore_target(
+                        &target_owned,
+                        installed_new,
+                        &backup_main,
+                        &backup_wal,
+                        &backup_shm,
+                        target_preexisted,
+                        old_present,
+                    );
+                    let _ = write_json_atomic(&policy_path, &old_policy_val, 0o644);
+                    return Err(format!("save failed: {e}"));
+                }
+
+                let old_db = (*guard).replace(new_db);
+                drop(old_db);
+                Ok(sqlite_only)
+            },
+        )
+        .await
+        .map_err(|e| format!("history.db migration blocking task failed: {e}"))?;
+        let sqlite_only = res?;
+        {
+            let mut w = self
+                .history_db_path
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *w = target_for_swap;
+        }
+        self.sqlite_only_history
+            .store(sqlite_only, Ordering::Release);
+        self.last_history_db_flush_ts
+            .store(self.mono_secs(), Ordering::Release);
+        Ok(sqlite_only)
     }
 
     /// Load the hot JSON ledger and seamlessly merge SQLite historical days/ranges without

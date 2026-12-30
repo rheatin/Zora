@@ -394,7 +394,7 @@ impl ZoraDispatcher {
     // =========================================================================
     // 3. proxyledgerprune
     // =========================================================================
-    pub(crate) fn rpc_proxyledgerprune(&self, params: &Value) -> Value {
+    pub(crate) async fn rpc_proxyledgerprune(&self, params: &Value) -> Value {
         if let Err(e) = self.ensure_writable("proxyledgerprune") {
             return json!({"success": false, "error": e});
         }
@@ -406,16 +406,18 @@ impl ZoraDispatcher {
 
         let today = crate::state::format_local_day(now_unix_secs() as i64);
         if mode == "all" {
-            let res = self.mutate_app_ledger(&today, |ledger| {
-                let rg = ledger.proxy.len();
-                let rn = ledger.node.len();
-                let rh = ledger.ph.len();
-                ledger.proxy.clear();
-                ledger.node.clear();
-                ledger.ph.clear();
-                ledger.pdays.clear();
-                Ok(((rg, rn, rh), true))
-            });
+            let res = self
+                .mutate_app_ledger(&today, |ledger| {
+                    let rg = ledger.proxy.len();
+                    let rn = ledger.node.len();
+                    let rh = ledger.ph.len();
+                    ledger.proxy.clear();
+                    ledger.node.clear();
+                    ledger.ph.clear();
+                    ledger.pdays.clear();
+                    Ok(((rg, rn, rh), true))
+                })
+                .await;
             let (rg, rn, rh) = match res {
                 Ok(v) => v,
                 Err(e) => return err_running(e),
@@ -440,17 +442,19 @@ impl ZoraDispatcher {
 
         // mode == "stale": prune non-proxy outbounds and zero-byte counters across
         // proxy/node/ph/pdays, plus non-proxy keys in proxy_budget.json.
-        let res = self.mutate_app_ledger(&today, |ledger| {
-            let removed_groups = prune_ledger_counter_map(&mut ledger.proxy);
-            let removed_nodes = prune_ledger_counter_map(&mut ledger.node);
-            let mut removed_hosts = prune_ledger_ph_map(&mut ledger.ph);
-            for pd in ledger.pdays.values_mut() {
-                let _ = prune_ledger_counter_map(&mut pd.g);
-                let _ = prune_ledger_counter_map(&mut pd.n);
-                removed_hosts += prune_ledger_ph_map(&mut pd.h);
-            }
-            Ok(((removed_groups, removed_nodes, removed_hosts), true))
-        });
+        let res = self
+            .mutate_app_ledger(&today, |ledger| {
+                let removed_groups = prune_ledger_counter_map(&mut ledger.proxy);
+                let removed_nodes = prune_ledger_counter_map(&mut ledger.node);
+                let mut removed_hosts = prune_ledger_ph_map(&mut ledger.ph);
+                for pd in ledger.pdays.values_mut() {
+                    let _ = prune_ledger_counter_map(&mut pd.g);
+                    let _ = prune_ledger_counter_map(&mut pd.n);
+                    removed_hosts += prune_ledger_ph_map(&mut pd.h);
+                }
+                Ok(((removed_groups, removed_nodes, removed_hosts), true))
+            })
+            .await;
         let (removed_groups, removed_nodes, removed_hosts) = match res {
             Ok(v) => v,
             Err(e) => return err_running(e),
@@ -4156,7 +4160,7 @@ mod tests {
         let results = vec![
             ("proxyselect", disp.rpc_proxyselect(&json!({"group": "G", "node": "N"})).await),
             ("proxybudgetset", disp.rpc_proxybudgetset(&json!({"kind": "node", "name": "HK", "mult": 1.5}))),
-            ("proxyledgerprune", disp.rpc_proxyledgerprune(&json!({"mode": "stale"}))),
+            ("proxyledgerprune", disp.rpc_proxyledgerprune(&json!({"mode": "stale"})).await),
             ("autodirectact", disp.rpc_autodirectact(&json!({"action": "toggle"})).await),
             ("autodirectact:probe_one", disp.rpc_autodirectact(&json!({"action": "probe_one", "target": "cdn.example.com"})).await),
             ("autodirectact:add_member", disp.rpc_autodirectact(&json!({"action": "add_member", "target": "cdn.example.com"})).await),
@@ -4315,11 +4319,11 @@ mod tests {
 
         let disp = make_dispatcher(sd.path(), td.path(), false).await;
         assert_eq!(
-            disp.rpc_proxyledgerprune(&json!({"mode": "invalid"}))["success"],
+            disp.rpc_proxyledgerprune(&json!({"mode": "invalid"})).await["success"],
             false
         );
 
-        let rs = disp.rpc_proxyledgerprune(&json!({"mode": "stale"}));
+        let rs = disp.rpc_proxyledgerprune(&json!({"mode": "stale"})).await;
         assert_eq!(rs["success"], true);
         assert_eq!(rs["mode"], "stale");
         // Legacy flat migration drops zero-valued counters before typed ledger pruning,
@@ -4336,7 +4340,7 @@ mod tests {
         assert!(after_stale.ph.contains_key("keep.example.com"));
         assert!(!after_stale.ph.contains_key("drop.example.com"));
 
-        let ra = disp.rpc_proxyledgerprune(&json!({"mode": "all"}));
+        let ra = disp.rpc_proxyledgerprune(&json!({"mode": "all"})).await;
         assert_eq!(ra["success"], true);
         assert_eq!(ra["mode"], "all");
         assert_eq!(ra["removed_groups"], 1);

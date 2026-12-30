@@ -116,7 +116,7 @@ impl ZoraDispatcher {
             })
             .unwrap_or_default();
 
-        let mem_mb = read_meminfo().total_mb;
+        let mem_mb = self.mem_total_mb.load(std::sync::atomic::Ordering::Acquire);
         let ebpf_st = self.ebpf.stats();
         let recommend_full =
             feat.get("profile").and_then(|v| v.as_str()) == Some("light") && mem_mb >= 512;
@@ -324,9 +324,23 @@ impl ZoraDispatcher {
                 json!(if self.sqlite_only_history() { "sqlite" } else { "json" }),
             );
             obj.insert("storage_tier".to_string(), json!(self.storage_tier()));
+            let active_path = self.active_history_db_path();
+            let configured_path = self.configured_history_db_path();
             obj.insert(
                 "history_db_path".to_string(),
-                json!(self.configured_history_db_path().to_string_lossy()),
+                json!(active_path.to_string_lossy()),
+            );
+            obj.insert(
+                "active_history_db_path".to_string(),
+                json!(active_path.to_string_lossy()),
+            );
+            obj.insert(
+                "configured_history_db_path".to_string(),
+                json!(configured_path.to_string_lossy()),
+            );
+            obj.insert(
+                "restart_required".to_string(),
+                json!(active_path != configured_path),
             );
         }
         caps_out

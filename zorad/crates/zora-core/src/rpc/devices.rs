@@ -502,13 +502,23 @@ impl ZoraDispatcher {
         out
     }
 
+    fn presence_state_from_db(&self) -> Option<Value> {
+        let guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|db| db.load_presence_state())
+    }
+
     pub(crate) fn load_presence_lite(&self) -> Option<PresenceLiteSlim> {
         let sqlite_only = self.sqlite_only_history();
         read_json_typed::<PresenceLiteSlim>(&self.tmp_path("zora-presence.json"))
             .filter(|v| v.devs.is_some())
             .or_else(|| {
                 if sqlite_only {
-                    None
+                    self.presence_state_from_db()
+                        .and_then(|v| serde_json::from_value::<PresenceLiteSlim>(v).ok())
+                        .filter(|v| v.devs.is_some())
                 } else {
                     read_json_typed::<PresenceLiteSlim>(&self.state_path("presence.json"))
                         .filter(|v| v.devs.is_some())
@@ -522,7 +532,9 @@ impl ZoraDispatcher {
             .filter(|v| v.devs.is_some())
             .or_else(|| {
                 if sqlite_only {
-                    None
+                    self.presence_state_from_db()
+                        .and_then(|v| serde_json::from_value::<PresenceFullSlim>(v).ok())
+                        .filter(|v| v.devs.is_some())
                 } else {
                     read_json_typed::<PresenceFullSlim>(&self.state_path("presence.json"))
                         .filter(|v| v.devs.is_some())
