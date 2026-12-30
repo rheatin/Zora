@@ -12,10 +12,10 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, Transaction};
@@ -132,7 +132,8 @@ pub const fn default_cache_size_for_tier(tier: LogsTier) -> i64 {
 #[derive(Debug, Clone)]
 pub struct LogsDbConfig {
     pub path: PathBuf,
-    /// SQLite `PRAGMA cache_size` value in KiB pages (negative = KiB limit).
+    /// SQLite `PRAGMA cache_size` value (negative = cache size in KiB,
+    /// e.g. `-2000` ≈ 2 MiB).
     pub cache_size: i64,
     pub read_only: bool,
     /// Explicit static-snapshot read-only open (uses SQLite `immutable=1`).
@@ -879,8 +880,21 @@ fn ensure_dir_0755(dir: &Path) -> Result<(), LogsError> {
 
 pub(crate) fn chmod_sqlite_files(path: &Path) -> Result<(), LogsError> {
     for p in sqlite_sidecar_paths(path) {
-        if symlink_exists(&p) {
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o644))?;
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(LogsError::Io(e)),
+        };
+        // Never follow symlinks, FIFOs or directories; only regular files.
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        match fs::set_permissions(&p, fs::Permissions::from_mode(0o644)) {
+            Ok(()) => {}
+            // The file may vanish between committed writes/sidecar removal;
+            // ignore only NotFound while still propagating EPERM/real errors.
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(LogsError::Io(e)),
         }
     }
     Ok(())
@@ -1051,13 +1065,38 @@ impl OpenLock {
             .and_then(|s| s.to_str())
             .unwrap_or("logs.db");
         let lock_path = parent.join(format!(".{name}.open.lock"));
+        const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+        const LOCK_RETRY: Duration = Duration::from_millis(25);
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&lock_path)?;
-        file.lock().map_err(LogsError::Io)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(LogsError::invalid(format!(
+                "open lock path is not a regular file: {}",
+                lock_path.display()
+            )));
+        }
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(LogsError::Io(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            format!("timed out acquiring open lock {}", lock_path.display()),
+                        )));
+                    }
+                    std::thread::sleep(LOCK_RETRY);
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(LogsError::Io(e)),
+            }
+        }
         Ok(Self { file })
     }
 }
@@ -1230,5 +1269,60 @@ fn create_backup_temp_dir(
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(LogsError::Io(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zora-logs-db-unit-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn chmod_sqlite_files_skips_symlinks_dirs_and_missing_sidecars() {
+        let dir = unique_tmp_dir("chmod");
+        let db = dir.join("logs.db");
+        fs::write(&db, b"db").unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Symlink sidecar must never be followed/chmodded.
+        let target = dir.join("target.txt");
+        fs::write(&target, b"target").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        symlink(&target, &wal).unwrap();
+
+        // Directory sidecar is skipped too (not a regular file).
+        let shm = PathBuf::from(format!("{}-shm", db.display()));
+        fs::create_dir(&shm).unwrap();
+        fs::set_permissions(&shm, fs::Permissions::from_mode(0o700)).unwrap();
+
+        chmod_sqlite_files(&db).unwrap();
+        assert_eq!(mode_of(&db), 0o644);
+        assert_eq!(mode_of(&target), 0o600, "symlink target was chmodded");
+        assert!(fs::symlink_metadata(&wal).unwrap().file_type().is_symlink());
+        assert_eq!(mode_of(&shm), 0o700, "directory sidecar was chmodded");
+
+        // Missing main/WAL/SHM/journal sidecars are ignored cleanly.
+        let missing = dir.join("missing.db");
+        chmod_sqlite_files(&missing).unwrap();
+
+        let _ = fs::remove_file(&wal);
+        let _ = fs::remove_dir(&shm);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

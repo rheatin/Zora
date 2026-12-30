@@ -9,4 +9,5 @@ description = "Dedicated WAL SQLite logs.db and compressed timeslice blob store 
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
