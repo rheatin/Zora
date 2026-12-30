@@ -201,7 +201,7 @@ return baseclass.extend({
 							'</p>' +
 							'<div class="zora-dg-inline-row">' +
 								'<label class="zora-field zora-dg-compact-field" title="' + esc(L('次日 0–23 时', 'Next day 0–23h')) + '"><span>' + esc(L('发送时间', 'Hour')) + '</span><select class="zora-select tabular" id="zora-ac-hour" style="width:auto;min-width:86px;">' + dgHourOpts + '</select></label>' +
-								'<label class="zora-field zora-dg-compact-field" title="' + esc(L('排行数量 1–10', 'Top N items (1–10)')) + '"><span>' + esc(L('Top N 数量', 'Top N')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-top', min: 1, max: 10, step: 1, value: ac.report_top !== undefined ? ac.report_top : 3 }) + '</label>' +
+								'<div class="zora-field zora-dg-compact-field" title="' + esc(L('排行数量 1–10', 'Top N items (1–10)')) + '"><label for="zora-ac-top">' + esc(L('Top N 数量', 'Top N')) + '</label>' + zui.buildStepperHtml({ id: 'zora-ac-top', min: 1, max: 10, step: 1, value: ac.report_top !== undefined ? ac.report_top : 3 }) + '</div>' +
 								'<div class="zora-field zora-dg-compact-field"><span>' + esc(L('消息格式', 'Format')) + '</span>' +
 									'<div class="seg-control" id="zora-dg-format">' +
 										'<button type="button" class="seg-btn' + (dgFormat === 'compact' ? ' is-active' : '') + '" data-dg-format="compact">' + esc(L('精简', 'Compact')) + '</button>' +
@@ -257,10 +257,10 @@ return baseclass.extend({
 						'</div>' +
 						'<div class="zora-set-stack">' +
 							'<div class="zora-form-grid-2">' +
-								'<label class="zora-field"><span>' + esc(L('CT 阈值 (%)', 'Conntrack (%)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-ct', min: 20, max: 99, step: 1, value: ac.ct_pct !== undefined ? ac.ct_pct : 80 }) + '</label>' +
-								'<label class="zora-field"><span>' + esc(L('可用内存 (MB)', 'Min Free Mem (MB)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-mem', min: 32, max: 1500, step: 10, value: ac.mem_avail_mb !== undefined ? ac.mem_avail_mb : 200 }) + '</label>' +
-								'<label class="zora-field"><span>' + esc(L('冷却时间 (分)', 'Cooldown (min)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-syscd', min: 5, max: 1440, step: 5, value: ac.sys_cooldown_min !== undefined ? ac.sys_cooldown_min : 30 }) + '</label>' +
-								'<label class="zora-field"><span>' + esc(L('1:11 丢包阈值', '1:11 Drop Min')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ac-qosdrop', min: 1, max: 1000, step: 1, value: ac.qos_rt_drop_min !== undefined ? ac.qos_rt_drop_min : 1 }) + '</label>' +
+								'<div class="zora-field"><label for="zora-ac-ct">' + esc(L('CT 阈值 (%)', 'Conntrack (%)')) + '</label>' + zui.buildStepperHtml({ id: 'zora-ac-ct', min: 20, max: 99, step: 1, value: ac.ct_pct !== undefined ? ac.ct_pct : 80 }) + '</div>' +
+								'<div class="zora-field"><label for="zora-ac-mem">' + esc(L('可用内存 (MB)', 'Min Free Mem (MB)')) + '</label>' + zui.buildStepperHtml({ id: 'zora-ac-mem', min: 32, max: 1500, step: 10, value: ac.mem_avail_mb !== undefined ? ac.mem_avail_mb : 200 }) + '</div>' +
+								'<div class="zora-field"><label for="zora-ac-syscd">' + esc(L('冷却时间 (分)', 'Cooldown (min)')) + '</label>' + zui.buildStepperHtml({ id: 'zora-ac-syscd', min: 5, max: 1440, step: 5, value: ac.sys_cooldown_min !== undefined ? ac.sys_cooldown_min : 30 }) + '</div>' +
+								'<div class="zora-field"><label for="zora-ac-qosdrop">' + esc(L('1:11 丢包阈值', '1:11 Drop Min')) + '</label>' + zui.buildStepperHtml({ id: 'zora-ac-qosdrop', min: 1, max: 1000, step: 1, value: ac.qos_rt_drop_min !== undefined ? ac.qos_rt_drop_min : 1 }) + '</div>' +
 							'</div>' +
 							'<div class="zora-chip-toggles">' +
 								'<label class="zora-check-pill' + (ac.oom_enabled !== false ? ' is-on' : '') + '"><input type="checkbox" id="zora-ac-oom" ' + (ac.oom_enabled !== false ? 'checked' : '') + '><span>' + esc(L('OOM 杀进程告警', 'OOM Kill Alert')) + '</span></label>' +

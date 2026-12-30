@@ -5420,6 +5420,186 @@ check('P6.43 Centered SVG icon buttons, in-place QoS sig-pane patching, and unif
 	);
 });
 
+check('P6.44 Trend Drawer pure helpers, close/cal/race/filter contracts, and CSS/settings polish invariants', () => {
+	const tdSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/trend_drawer.js'), 'utf8');
+	const uiCtrlSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/ui_controls.js'), 'utf8');
+	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const modulesSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/modules.js'), 'utf8');
+
+	// 1) Execute trend_drawer.js pure helpers in VM sandbox
+	const appStatsCalls = [];
+	const sb = createLuciSandbox({
+		rpcHandlers: {
+			appstats: (range, start, end) => {
+				appStatsCalls.push({ range, start, end });
+				return { success: true, apps: [] };
+			}
+		}
+	});
+	const { locals } = sb.load('zora.overview.trend_drawer', [
+		'normalizeCustomBound',
+		'hasCustomHourBounds',
+		'ledgerRangeOf',
+		'appStatsCallFor',
+		'rangeTitle'
+	]);
+	const { normalizeCustomBound, hasCustomHourBounds, ledgerRangeOf, appStatsCallFor, rangeTitle } = locals;
+	assert.equal(typeof normalizeCustomBound, 'function', 'normalizeCustomBound must be exposed');
+	assert.equal(typeof hasCustomHourBounds, 'function', 'hasCustomHourBounds must be exposed');
+	assert.equal(typeof ledgerRangeOf, 'function', 'ledgerRangeOf must be exposed');
+	assert.equal(typeof appStatsCallFor, 'function', 'appStatsCallFor must be exposed');
+	assert.equal(typeof rangeTitle, 'function', 'rangeTitle must be exposed');
+
+	// normalizeCustomBound: valid dates/hours & rejection of impossible dates/hours
+	assert.equal(normalizeCustomBound('2026-04-01'), '2026-04-01');
+	assert.equal(normalizeCustomBound('  2026-04-01   09  '), '2026-04-01 09');
+	assert.equal(normalizeCustomBound('2026-02-28 23'), '2026-02-28 23');
+	assert.equal(normalizeCustomBound('2024-02-29 00'), '2024-02-29 00');
+	assert.equal(normalizeCustomBound('2026-02-30'), '', 'impossible Feb 30 must be rejected');
+	assert.equal(normalizeCustomBound('2026-13-01'), '', 'month 13 must be rejected');
+	assert.equal(normalizeCustomBound('2026-04-01 25'), '', 'hour 25 must be rejected');
+	assert.equal(normalizeCustomBound(''), '', 'empty bound must be rejected');
+	assert.equal(normalizeCustomBound(null), '', 'null bound must be rejected');
+
+	// hasCustomHourBounds
+	assert.equal(hasCustomHourBounds({ kind: 'range', range: 'custom', cs: '2026-04-01 08', ce: '2026-04-01 18' }), true);
+	assert.equal(hasCustomHourBounds({ kind: 'range', range: 'custom', cs: '2026-04-01 08', ce: '2026-04-02' }), true);
+	assert.equal(hasCustomHourBounds({ kind: 'range', range: 'custom', cs: '2026-04-01', ce: '2026-04-02 20' }), true);
+	assert.equal(hasCustomHourBounds({ kind: 'range', range: 'custom', cs: '2026-04-01', ce: '2026-04-02' }), false);
+	assert.equal(hasCustomHourBounds({ kind: 'range', range: 'today', cs: '2026-04-01 08', ce: '2026-04-01 18' }), false);
+	assert.equal(hasCustomHourBounds({ kind: 'bar', range: 'custom', cs: '2026-04-01 08', ce: '2026-04-01 18' }), false);
+	assert.equal(hasCustomHourBounds(null), false);
+
+	// ledgerRangeOf
+	assert.equal(ledgerRangeOf({ kind: 'range', range: 'all' }), 'total');
+	assert.equal(ledgerRangeOf({ kind: 'range', range: 'this_week' }), 'this_week');
+	assert.equal(ledgerRangeOf({ kind: 'range', range: '30d' }), '30d');
+	assert.equal(ledgerRangeOf({ kind: 'range', range: 'week' }), '7d');
+	assert.equal(ledgerRangeOf({ kind: 'range', range: 'custom', cs: '2026-04-05', ce: '2026-04-05' }), '2026-04-05');
+	assert.equal(ledgerRangeOf({ kind: 'range', range: 'custom', cs: '2026-04-01 08', ce: '2026-04-05 18' }), '2026-04-01..2026-04-05');
+	assert.equal(ledgerRangeOf({ kind: 'range', range: 'custom', cs: '2026-04-09', ce: '2026-04-03' }), '2026-04-03..2026-04-09', 'reversed custom dates must be normalized');
+	assert.equal(ledgerRangeOf({ kind: 'range', range: 'custom', cs: '2026-02-30', ce: '2026-04-05' }), 'today', 'invalid custom bound must fall back to today, never total');
+	assert.equal(ledgerRangeOf({ kind: 'range', range: 'custom', cs: '', ce: '' }), 'today', 'empty custom bounds must fall back to today, never total');
+	assert.equal(ledgerRangeOf({ kind: 'bar', key: '2026-04-05 14' }), '2026-04-05');
+	assert.equal(ledgerRangeOf({ kind: 'bar', key: '2026-04-05' }), '2026-04-05');
+
+	// appStatsCallFor
+	appStatsCalls.length = 0;
+	appStatsCallFor({ kind: 'range', range: 'all' });
+	appStatsCallFor({ kind: 'range', range: 'this_week' });
+	appStatsCallFor({ kind: 'range', range: '30d' });
+	appStatsCallFor({ kind: 'range', range: 'custom', cs: '2026-04-01 08', ce: '2026-04-02 20' });
+	appStatsCallFor({ kind: 'range', range: 'custom', cs: '2026-04-03 18', ce: '2026-04-01 06' });
+	appStatsCallFor({ kind: 'range', range: 'custom', cs: '2026-02-30', ce: '2026-04-01' });
+	appStatsCallFor({ kind: 'range', range: 'custom', cs: '', ce: '' });
+	assert.deepEqual(appStatsCalls.map((c) => [c.range, c.start, c.end]), [
+		['all', undefined, undefined],
+		['this_week', undefined, undefined],
+		['30d', undefined, undefined],
+		['custom', '2026-04-01 08', '2026-04-02 20'],
+		['custom', '2026-04-01 06', '2026-04-03 18'],
+		['today', undefined, undefined],
+		['today', undefined, undefined]
+	], 'appStatsCallFor must pass presets, normalized custom hour bounds, and safe today fallback');
+
+	// rangeTitle
+	assert.equal(rangeTitle('custom', '2026-04-01 08', '2026-04-01 18'), '2026-04-01 08 ~ 2026-04-01 18');
+	assert.ok(rangeTitle('all').length > 0 && rangeTitle('this_week').length > 0 && rangeTitle('30d').length > 0 && rangeTitle('unknown').length > 0);
+
+	// 2) Structural/contract assertions on trend_drawer.js & ui_controls.js
+	const bindStaticStart = tdSrc.indexOf('var bindStaticEvents = function()');
+	const bindStaticEnd = tdSrc.indexOf('var langKey =', bindStaticStart);
+	assert.ok(bindStaticStart > 0 && bindStaticEnd > bindStaticStart, 'bindStaticEvents block must exist');
+	const bindStaticSlice = tdSrc.slice(bindStaticStart, bindStaticEnd);
+	assert.ok(
+		bindStaticSlice.includes("if (target.closest('#zora-td-close'))") &&
+		bindStaticSlice.includes('self.closeTrendDrawer(true)') &&
+		!/byId\(['"]zora-td-close['"]\)\s*\.addEventListener/.test(tdSrc),
+		'#zora-td-close must be handled via delegated click handler without one-shot addEventListener'
+	);
+
+	const toggleCalStart = tdSrc.indexOf('var toggleCalBox = function(forceOpen)');
+	const toggleCalEnd = tdSrc.indexOf('var bindStaticEvents = function()', toggleCalStart);
+	const toggleCalSlice = (toggleCalStart > 0 && toggleCalEnd > toggleCalStart) ? tdSrc.slice(toggleCalStart, toggleCalEnd) : '';
+	assert.ok(
+		toggleCalSlice.includes("if (!nextOpen)") &&
+		toggleCalSlice.includes("if (typeof calHost._zoraCalDestroy === 'function') calHost._zoraCalDestroy();"),
+		'toggleCalBox(false) must invoke _zoraCalDestroy()'
+	);
+	const closeDrawerStart = tdSrc.indexOf('closeTrendDrawer: function(alsoCloseScrim)');
+	const closeDrawerSlice = closeDrawerStart > 0 ? tdSrc.slice(closeDrawerStart) : '';
+	assert.ok(
+		closeDrawerSlice.includes("if (calHost && typeof calHost._zoraCalDestroy === 'function') calHost._zoraCalDestroy();"),
+		'closeTrendDrawer() must invoke _zoraCalDestroy()'
+	);
+
+	const renderListStart = tdSrc.indexOf('_renderTrendDrawerList: function(resetScroll)');
+	const renderListEnd = tdSrc.indexOf('closeTrendDrawer: function(', renderListStart);
+	const renderListSlice = (renderListStart > 0 && renderListEnd > renderListStart) ? tdSrc.slice(renderListStart, renderListEnd) : '';
+	assert.ok(
+		renderListSlice.includes('if (!listEl || !comp || !data || data.loading) return;'),
+		'_renderTrendDrawerList must guard on data.loading'
+	);
+	const pUnavailIdx = renderListSlice.indexOf('if (pRes.available === false)');
+	const pUnavailSlice = pUnavailIdx > 0 ? renderListSlice.slice(pUnavailIdx, pUnavailIdx + 360) : '';
+	assert.ok(
+		pUnavailSlice.includes("listEl.style.opacity = '';"),
+		'pRes.available === false branch must reset listEl.style.opacity'
+	);
+	assert.ok(
+		renderListSlice.includes('hasCustomHourBounds(data.scope)') &&
+		renderListSlice.includes('<div class="ztd-note">') &&
+		renderListSlice.includes('hour bounds ignored'),
+		'Proxy tab must render honest daily-only .ztd-note when hasCustomHourBounds(data.scope)'
+	);
+	assert.ok(
+		tdSrc.includes('devSumDirect: devSumDirect') &&
+		tdSrc.includes('devSumProxy: devSumProxy') &&
+		renderListSlice.includes('comp.devSumProxy > 0 ? comp.devSumProxy : comp.sumProxy') &&
+		renderListSlice.includes('comp.devSumDirect > 0 ? comp.devSumDirect : comp.sumDirect') &&
+		tdSrc.includes("'data-td-sort': o[0], hidden: o[0] === 'proxy' && !honkOn") &&
+		tdSrc.includes("if (sk === 'proxy') b.hidden = !honkOn;") &&
+		renderListSlice.includes("var fallbackSeg = honkOn ? '<span class=\"seg-pd\" style=\"width:100%\"></span>' : '<span class=\"seg-dd\" style=\"width:100%\"></span>';"),
+		'trend_drawer.js must use devSumProxy/devSumDirect, hide [data-td-sort="proxy"] when !honkOn, and use .seg-dd fallback on apps when !honkOn'
+	);
+
+	assert.ok(
+		/if\s*\(state\.startYmd\s*&&\s*state\.endYmd\s*&&\s*state\.startYmd\s*>\s*state\.endYmd\)\s*\{[\s\S]{0,180}state\.startHour\s*=\s*state\.endHour;\s*state\.endHour\s*=\s*th;/.test(uiCtrlSrc) &&
+		/if\s*\(state\.startYmd\s*&&\s*state\.startYmd\s*===\s*state\.endYmd\s*&&\s*state\.startHour\s*>\s*state\.endHour\)\s*\{[\s\S]{0,140}state\.startHour\s*=\s*state\.endHour;\s*state\.endHour\s*=\s*sh;/.test(uiCtrlSrc) &&
+		/if\s*\(sY\s*===\s*eY\s*&&\s*sHr\s*>\s*eHr\)\s*\{[\s\S]{0,100}sHr\s*=\s*eHr;\s*eHr\s*=\s*hx;/.test(uiCtrlSrc),
+		'ui_controls.js must swap startHour/endHour when startYmd > endYmd and clamp same-day startHour > endHour'
+	);
+
+	// 3) Structural assertions on CSS/settings fixes
+	const tdContentRule = css.match(/^\.zora-td-content\s*\{([^}]*)\}/m);
+	assert.ok(
+		tdContentRule && /overflow-y:\s*auto/.test(tdContentRule[1]) && /overflow-x:\s*hidden/.test(tdContentRule[1]),
+		'.zora-td-content must scroll vertically (overflow-y: auto) with overflow-x: hidden'
+	);
+	assert.ok(
+		/@media \(pointer: coarse\)\s*\{[\s\S]*?\.zora-evlog-toolbar\s*>\s*\.seg-control[\s\S]*?\.zora-dg-compact-field\s+\.seg-control[\s\S]*?\.zora-sch-mode-seg\.seg-control\s*\{[^}]*height:\s*auto/.test(css),
+		'@media (pointer: coarse) must allow fixed-height .seg-control tracks to expand via height: auto'
+	);
+	assert.ok(
+		/^\.zora-stepper:focus-within\s*\{[^}]*border-color:\s*var\(--accent\)[^}]*box-shadow:/m.test(css) &&
+		css.includes('#maincontent input:not(.zora-bare-input):not(.cmd-input):not(.zora-menu-filter-input):not(.zora-stepper-inp):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not(:where(.oc *)):focus') &&
+		css.includes('#maincontent input[type="number"]:not(.zora-input):not(.zora-stepper-inp):not(:where(.oc *))') &&
+		css.includes('.modal input[type="number"]:not(.zora-stepper-inp):not(:where(.oc *))'),
+		'cascade.css must define .zora-stepper:focus-within and exclude .zora-stepper-inp from generic input/focus rules'
+	);
+
+	const uiModCalls = modulesSrc.match(/\bmoduleUiModule\([A-Za-z0-9_$]+\)/g) || [];
+	// 1 definition + 5 call sites = 6 matches
+	assert.equal(uiModCalls.length, 6, 'modules.js must define moduleUiModule and use it across all 5 sites');
+	assert.ok(
+		modulesSrc.includes("querySelector('details.zora-cat-legacy-details')") &&
+		modulesSrc.includes("findCatEl(ctrl, 'zora-cat-url')") &&
+		modulesSrc.includes('if (legDet2 && legacyOpen) legDet2.open = true;') &&
+		modulesSrc.includes('if (legUrlEl2 && hasLegacyUrl) legUrlEl2.value = draftLegacyUrl;'),
+		'modules.js patchCatalogSourcesPanel must preserve zora-cat-legacy-details open state and #zora-cat-url draft'
+	);
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

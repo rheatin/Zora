@@ -459,21 +459,38 @@ function initZoraSelects() {
 		if (!sel || sel.tagName !== 'SELECT' || sel._zoraCSelect || !sel.parentNode || sel.multiple || (sel.size && Number(sel.size) > 1) || sel.hasAttribute('data-zora-native') || sel.hidden || (sel.style && sel.style.display === 'none')) return;
 		if (sel.closest && (sel.closest('.oc') || sel.closest('.cbi-dropdown') || sel.closest('[data-zora-no-enhance]'))) return;
 
-		var isPill = sel.classList.contains('zora-sort-select') || sel.classList.contains('micro-pill') || sel.classList.contains('zora-lf-proto-sel') || sel.classList.contains('zora-df-proto-sel'), isCbi = !isPill && !sel.classList.contains('zora-select'), isBlock = false;
+		var isPill = sel.classList.contains('zora-sort-select') || sel.classList.contains('micro-pill') || sel.classList.contains('zora-lf-proto-sel') || sel.classList.contains('zora-df-proto-sel'), isCbi = !isPill && !sel.classList.contains('zora-select'), isBlock = false, isAutoInline = false;
 		if (!isPill) {
 			var explicitAuto = !!(sel.style && sel.style.width === 'auto');
+			var explicitFlexAuto = !!(sel.style && (/^\s*0\s+0\s+auto\b/.test(String(sel.style.flex || '')) || (sel.style.flexGrow === '0' && sel.style.flexShrink === '0' && sel.style.flexBasis === 'auto')));
 			if (sel.style && sel.style.width === '100%') {
 				isBlock = true;
-			} else if (explicitAuto || sel.classList.contains('zora-log-select') || sel.classList.contains('zora-dp-group')) {
+			} else if (explicitAuto || explicitFlexAuto || sel.classList.contains('zora-log-select') || sel.classList.contains('zora-dp-group')) {
 				isBlock = false;
+				if (explicitAuto || explicitFlexAuto) isAutoInline = true;
 			} else if (sel.classList.contains('zora-select')) {
 				var pEl = sel.parentElement;
 				var inInline = !!(pEl && (pEl.classList.contains('zora-feed-controls') || pEl.classList.contains('zora-evlog-toolbar')));
 				var hasCtrlSib = false;
 				if (pEl) {
-					for (var si0 = 0; si0 < pEl.childNodes.length; si0++) {
-						var sn0 = pEl.childNodes[si0];
-						if (sn0 !== sel && sn0.nodeType === 1 && /^(INPUT|BUTTON|SELECT|LABEL)$/.test(sn0.tagName)) { hasCtrlSib = true; break; }
+					var isHorizFlex = pEl.classList.contains('zora-inline-form');
+					if (!isHorizFlex) {
+						var gcs = (typeof window !== 'undefined' && window.getComputedStyle) || (typeof getComputedStyle === 'function' ? getComputedStyle : null);
+						if (gcs) {
+							try {
+								var pcs = gcs(pEl);
+								if (pcs && String(pcs.display || '').indexOf('flex') >= 0 && pcs.flexDirection !== 'column' && pcs.flexDirection !== 'column-reverse') isHorizFlex = true;
+							} catch (e) {}
+						}
+					}
+					if (isHorizFlex) {
+						for (var si0 = 0; si0 < pEl.childNodes.length; si0++) {
+							var sn0 = pEl.childNodes[si0];
+							if (sn0 === sel || sn0.nodeType !== 1) continue;
+							if (sn0.hidden || (sn0.hasAttribute && sn0.hasAttribute('hidden'))) continue;
+							if (sn0.tagName === 'INPUT' && String(sn0.type || (sn0.getAttribute && sn0.getAttribute('type')) || '').toLowerCase() === 'hidden') continue;
+							if (/^(INPUT|BUTTON|SELECT|LABEL)$/.test(sn0.tagName)) { hasCtrlSib = true; break; }
+						}
 					}
 				}
 				isBlock = !(inInline || hasCtrlSib);
@@ -488,7 +505,8 @@ function initZoraSelects() {
 			}
 		}
 
-		var wrap = mkEl('span', 'zora-cselect-wrap' + (isBlock ? ' is-block' : '') + (isCbi ? ' is-cbi' : ''));
+		var wrap = mkEl('span', 'zora-cselect-wrap' + (isBlock ? ' is-block' : '') + (isAutoInline ? ' is-auto-inline' : '') + (isCbi ? ' is-cbi' : ''));
+		if (isAutoInline && sel.style && sel.style.minWidth) wrap.style.minWidth = sel.style.minWidth;
 		var trigger = mkEl('button', isPill ? 'micro-pill zora-cselect-trigger is-pill' : 'zora-cselect-trigger is-form', { type: 'button', 'aria-haspopup': 'listbox', 'aria-expanded': 'false' });
 		if (sel.id) {
 			try {
@@ -896,7 +914,7 @@ function initFrostedWallpaper() {
 function bindSmoothDetails() {
 	if (window.__zoraSmoothDetailsInit) return;
 	window.__zoraSmoothDetailsInit = true;
-	var DET_SEL = 'details.zora-qos-fold, details.zora-ts-app, details.zora-ts-app-dev, details.zora-ts-fold, details.zora-ep-ref, details.zora-wdg-dep-det, details.zora-pal-custom-panel, details.zora-mod-perms-fold, details.zora-insp-id-fold';
+	var DET_SEL = 'details.zora-qos-fold, details.zora-ts-app, details.zora-ts-app-dev, details.zora-ts-fold, details.zora-ep-ref, details.zora-wdg-dep-det, details.zora-pal-custom-panel, details.zora-mod-perms-fold, details.zora-insp-id-fold, details.zora-cat-legacy-details';
 	var EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 	var cancelAnims = function(d) {
 		if (d._zoraAnim) { try { d._zoraAnim.cancel(); } catch (e) {} d._zoraAnim = null; }

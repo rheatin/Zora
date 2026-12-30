@@ -93,6 +93,7 @@ return baseclass.extend({
 		var intervals = getFeedIntervals(), initKind = 'ip', initGuide = FEED_GUIDE[initKind];
 		var initFileTip = L('支持格式：', 'Supported: ') + initGuide.suffixes;
 
+		var singlePreset = (adPresets.length > 0) !== (appidPresets.length > 0);
 		var adPresetsOpts = { noStack: true };
 		if (!appidPresets.length) adPresetsOpts.style = 'grid-column:1 / -1;';
 		var adPresetsHtml = adPresets.length ? secCard(
@@ -163,9 +164,10 @@ return baseclass.extend({
 		var addCardHtml = secCard(L('添加订阅', 'Add Feed'), L('支持 IP/CIDR、DNS 广告拦截、应用特征、Geosite 与应用扩展包；支持本地上传', 'Supports IP/CIDR, DNS AdBlock, AppID signatures, Geosite, or URL packs; local upload supported'), addBody, { noStack: true });
 		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' +
 			listCardHtml +
+			(singlePreset ? (adPresetsHtml || appidPresetsHtml) : '') +
 			'<div class="zora-masonry-2">' +
-				'<div class="zora-masonry-col">' + adPresetsHtml + geoipCardHtml + '</div>' +
-				'<div class="zora-masonry-col">' + appidPresetsHtml + addCardHtml + '</div>' +
+				'<div class="zora-masonry-col">' + (singlePreset ? '' : adPresetsHtml) + geoipCardHtml + '</div>' +
+				'<div class="zora-masonry-col">' + (singlePreset ? '' : appidPresetsHtml) + addCardHtml + '</div>' +
 			'</div>' +
 		'</div>';
 		this.bindGeoipHandlers();

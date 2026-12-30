@@ -44,6 +44,7 @@ function asArray(v) { return Array.isArray(v) ? v : []; }
 function asObject(v) { return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {}; }
 function moduleIdOf(m) { return String((m && (m.id || m.module || m.module_id)) || '').trim(); }
 function manifestOf(m) { return asObject((m && (m.manifest || m.manifest_summary || m.meta)) || m); }
+function moduleUiModule(m) { return validUiModule((m && m.ui_module) || manifestOf(m).ui_module); }
 function moduleKind(m) {
 	var mf = manifestOf(m), k = String((m && (m.kind || m.type)) || mf.kind || '').trim().toLowerCase();
 	return k === 'l2' ? 'L2' : (k === 'l1' ? 'L1' : '');
@@ -195,7 +196,7 @@ function buildModuleCard(m, idx, catalogById) {
 	if (limits.mem_mb != null) limitBits.push(L('内存 ≤ ' + limits.mem_mb + ' MB', 'Memory ≤ ' + limits.mem_mb + ' MB'));
 	if (limits.rpc_timeout_ms != null) limitBits.push('RPC ' + limits.rpc_timeout_ms + ' ms');
 	if (limits.job_timeout_ms != null) limitBits.push(L('任务 ' + limits.job_timeout_ms + ' ms', 'Job ' + limits.job_timeout_ms + ' ms'));
-	var hasCfg = !!BUILTIN_CONFIG_MODULES[id] || !!validUiModule(m.ui_module || mf.ui_module);
+	var hasCfg = !!BUILTIN_CONFIG_MODULES[id] || !!moduleUiModule(m);
 	var catItem = (catalogById && catalogById[id]) ? catalogById[id] : null;
 	var canUpgrade = !!(catItem && catItem.update_available === true && catItem.arch_supported !== false && catItem.compatible !== false);
 	var catSrcAttr = (catItem && catItem.source_id) ? (' data-cat-source-id="' + esc(String(catItem.source_id)) + '"') : '';
@@ -418,23 +419,35 @@ function patchCatalogSourcesPanel(ctrl, opts) {
 	if (!panelEl) return false;
 	var cat = ctrl._ensureCatalogState();
 	var preserveDraft = !!(opts && opts.preserveDraft);
-	var draftName = '', draftUrl = '', draftPk = '';
+	var draftName = '', draftUrl = '', draftPk = '', legacyOpen = false, hasLegacyUrl = false, draftLegacyUrl = '';
 	if (preserveDraft) {
 		var nEl = findCatEl(ctrl, 'zora-cat-src-name');
 		var uEl = findCatEl(ctrl, 'zora-cat-src-url');
 		var pEl = findCatEl(ctrl, 'zora-cat-src-pubkey');
+		var legDet = (typeof panelEl.querySelector === 'function' && panelEl.querySelector('details.zora-cat-legacy-details')) || queryInCatBody(ctrl, 'details.zora-cat-legacy-details');
+		var legUrlEl = findCatEl(ctrl, 'zora-cat-url');
 		if (nEl) draftName = String(nEl.value || '');
 		if (uEl) draftUrl = String(uEl.value || '');
 		if (pEl) draftPk = String(pEl.value || '');
+		if (legDet) legacyOpen = !!legDet.open;
+		if (legUrlEl) {
+			var curLegUrl = String(legUrlEl.value || '');
+			var isDirtyLegUrl = (legUrlEl.defaultValue !== undefined) ? (curLegUrl !== String(legUrlEl.defaultValue || '')) : !!curLegUrl;
+			if (isDirtyLegUrl) { hasLegacyUrl = true; draftLegacyUrl = curLegUrl; }
+		}
 	}
 	panelEl.innerHTML = renderCatalogSourcesInnerHtml(cat);
 	if (preserveDraft) {
 		var nEl2 = findCatEl(ctrl, 'zora-cat-src-name');
 		var uEl2 = findCatEl(ctrl, 'zora-cat-src-url');
 		var pEl2 = findCatEl(ctrl, 'zora-cat-src-pubkey');
+		var legDet2 = (typeof panelEl.querySelector === 'function' && panelEl.querySelector('details.zora-cat-legacy-details')) || queryInCatBody(ctrl, 'details.zora-cat-legacy-details');
+		var legUrlEl2 = findCatEl(ctrl, 'zora-cat-url');
 		if (nEl2 && draftName) nEl2.value = draftName;
 		if (uEl2 && draftUrl) uEl2.value = draftUrl;
 		if (pEl2 && draftPk) pEl2.value = draftPk;
+		if (legDet2 && legacyOpen) legDet2.open = true;
+		if (legUrlEl2 && hasLegacyUrl) legUrlEl2.value = draftLegacyUrl;
 	}
 	syncCatalogSourcesUi(ctrl);
 	var filterEl = findCatEl(ctrl, 'zora-cat-filter-row');
@@ -773,12 +786,16 @@ return baseclass.extend({
 			window.__zoraPendingModuleConfig = null;
 			var pMod = d.available ? findModule(this, pendingCfg) : null;
 			if (pendingCfg === 'zora.autodirect' && pMod) this._openAutoDirectConfig();
-			else if (pMod && validUiModule(pMod.ui_module)) this._openApConfig(pendingCfg, pMod.ui_module);
+			else {
+				var pUiMod = pMod ? moduleUiModule(pMod) : '';
+				if (pUiMod) this._openApConfig(pendingCfg, pUiMod);
+			}
 		} else if (this._activeModuleConfig === 'zora.autodirect' && d.available && findModule(this, 'zora.autodirect')) {
 			this._openAutoDirectConfig();
 		} else if (this._activeModuleConfig && d.available) {
 			var aMod = findModule(this, this._activeModuleConfig);
-			if (aMod && validUiModule(aMod.ui_module)) this._openApConfig(this._activeModuleConfig, aMod.ui_module);
+			var aUiMod = aMod ? moduleUiModule(aMod) : '';
+			if (aUiMod) this._openApConfig(this._activeModuleConfig, aUiMod);
 		}
 		if (this._activeVersionModId && d.available) {
 			if (findModule(this, this._activeVersionModId)) this._paintModuleVersionsModal(this._activeVersionModId);
@@ -799,7 +816,7 @@ return baseclass.extend({
 			var cfgId = cfgBtn.getAttribute('data-mod-config');
 			if (!cfgId || cfgId === 'zora.autodirect') return;
 			var targetMod = findModule(self, cfgId);
-			var uiMod = targetMod && validUiModule(targetMod.ui_module || manifestOf(targetMod).ui_module);
+			var uiMod = targetMod && moduleUiModule(targetMod);
 			if (uiMod) loadLazyConfigModule(self, cfgId, uiMod).catch(function() {});
 		}, true);
 		this.bodyEl.addEventListener('click', function(ev) {
@@ -875,7 +892,7 @@ return baseclass.extend({
 					else self._openAutoDirectConfig();
 				} else {
 					var targetMod = findModule(self, cfgId);
-					var uiMod = targetMod && validUiModule(targetMod.ui_module);
+					var uiMod = targetMod && moduleUiModule(targetMod);
 					if (self._activeModuleConfig === cfgId) self._closeApConfig();
 					else if (uiMod) self._openApConfig(cfgId, uiMod);
 				}
@@ -1660,11 +1677,11 @@ return baseclass.extend({
 					'<label class="zora-field"><span>' + esc(L('来源分组 (兜底代理)', 'Source Group (Fallback Proxy)')) + '</span><select class="zora-select" id="zora-ad-set-src"' + adDisAttr + '>' + adGroupOptsHtml(adGroups, adSrcGrp) + '</select></label>' +
 					'<label class="zora-field"><span>' + esc(L('目标分组 (自动直连)', 'Target Group (Auto-Direct)')) + '</span><select class="zora-select" id="zora-ad-set-tgt"' + adDisAttr + '>' + adGroupOptsHtml(adGroups, adTgtGrp) + '</select></label>' +
 					'<label class="zora-field"><span>' + esc(L('每日检查时间', 'Daily Check Hour')) + '</span><select class="zora-select tabular" id="zora-ad-set-hour"' + adDisAttr + '>' + adHourOpts + '</select></label>' +
-					'<label class="zora-field"><span>' + esc(L('单次新探上限 (1–200)', 'Max New Probes (1–200)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ad-set-maxnew', min: 1, max: 200, step: 1, value: adMaxNew }) + '</label>' +
-					'<label class="zora-field"><span>' + esc(L('疑似复测上限 (0–100)', 'Max Retests (0–100)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ad-set-retest', min: 0, max: 100, step: 1, value: adRetest }) + '</label>' +
-					'<label class="zora-field"><span>' + esc(L('失败冷却 (天, 1–90)', 'Failure Cooldown (1–90d)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ad-set-retry', min: 1, max: 90, step: 1, value: adRetry }) + '</label>' +
-					'<label class="zora-field"><span>' + esc(L('TLS 耗时阈值 (秒, 0.5–30)', 'TLS Threshold (0.5–30s)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ad-set-tls', min: 0.5, max: 30, step: 0.5, value: adTls }) + '</label>' +
-					'<label class="zora-field"><span>' + esc(L('单次超时 (秒, 3–60)', 'Probe Timeout (3–60s)')) + '</span>' + zui.buildStepperHtml({ id: 'zora-ad-set-timeout', min: 3, max: 60, step: 1, value: adTimeout }) + '</label>' +
+					'<div class="zora-field"><label for="zora-ad-set-maxnew">' + esc(L('单次新探上限 (1–200)', 'Max New Probes (1–200)')) + '</label>' + zui.buildStepperHtml({ id: 'zora-ad-set-maxnew', min: 1, max: 200, step: 1, value: adMaxNew }) + '</div>' +
+					'<div class="zora-field"><label for="zora-ad-set-retest">' + esc(L('疑似复测上限 (0–100)', 'Max Retests (0–100)')) + '</label>' + zui.buildStepperHtml({ id: 'zora-ad-set-retest', min: 0, max: 100, step: 1, value: adRetest }) + '</div>' +
+					'<div class="zora-field"><label for="zora-ad-set-retry">' + esc(L('失败冷却 (天, 1–90)', 'Failure Cooldown (1–90d)')) + '</label>' + zui.buildStepperHtml({ id: 'zora-ad-set-retry', min: 1, max: 90, step: 1, value: adRetry }) + '</div>' +
+					'<div class="zora-field"><label for="zora-ad-set-tls">' + esc(L('TLS 耗时阈值 (秒, 0.5–30)', 'TLS Threshold (0.5–30s)')) + '</label>' + zui.buildStepperHtml({ id: 'zora-ad-set-tls', min: 0.5, max: 30, step: 0.5, value: adTls }) + '</div>' +
+					'<div class="zora-field"><label for="zora-ad-set-timeout">' + esc(L('单次超时 (秒, 3–60)', 'Probe Timeout (3–60s)')) + '</label>' + zui.buildStepperHtml({ id: 'zora-ad-set-timeout', min: 3, max: 60, step: 1, value: adTimeout }) + '</div>' +
 				'</div>' +
 				'<div class="zora-ad-excl" id="zora-ad-excl-wrap">' +
 					'<div class="zora-ad-excl-head">' +
