@@ -355,7 +355,7 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         ),
         // M2 AppID (5)
         MethodSpec::new("applist", vec![]),
-        MethodSpec::new("appstats", vec![s("range"), s("start"), s("end")]),
+        MethodSpec::new("appstats", vec![s("range"), s("start"), s("end"), s("detail")]),
         MethodSpec::new("appendpoints", vec![s("app"), s("ip"), s("mac")]),
         MethodSpec::new("devapps", vec![s("ip"), s("mac"), s("range")]),
         MethodSpec::new("siglist", vec![s("name")]),

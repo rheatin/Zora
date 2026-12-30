@@ -353,10 +353,7 @@ impl ZoraDispatcher {
         };
         let start_at = param_str(params, "start_at", "");
         let end_at = param_str(params, "end_at", "");
-        let s_ts = param_i64(params, "start_ts")
-            .or_else(|| (!start_at.is_empty()).then(|| start_at.parse::<i64>().ok()).flatten());
-        let e_ts = param_i64(params, "end_ts")
-            .or_else(|| (!end_at.is_empty()).then(|| end_at.parse::<i64>().ok()).flatten());
+        let (s_ts, e_ts) = resolve_trafficlive_custom_ts(params, &start_at, &end_at);
         let live_generation = {
             let ram = self
                 .traffic_ram
@@ -387,10 +384,7 @@ impl ZoraDispatcher {
         };
         let start_at = param_str(params, "start_at", "");
         let end_at = param_str(params, "end_at", "");
-        let s_ts = param_i64(params, "start_ts")
-            .or_else(|| (!start_at.is_empty()).then(|| start_at.parse::<i64>().ok()).flatten());
-        let e_ts = param_i64(params, "end_ts")
-            .or_else(|| (!end_at.is_empty()).then(|| end_at.parse::<i64>().ok()).flatten());
+        let (s_ts, e_ts) = resolve_trafficlive_custom_ts(params, &start_at, &end_at);
 
         let live = self.current_live_traffic();
         let mut hist: TrafficHistSlim =
@@ -577,7 +571,9 @@ impl ZoraDispatcher {
                 }
             }
         } else if range == "yesterday" {
-            let day = format_local_day(now - 86400);
+            let today = format_local_day(now);
+            let day = crate::app_ledger::shift_day(&today, 1)
+                .unwrap_or_else(|| format_local_day(now - 86400));
             merge_bucket(bucket_at(days_map, &day));
             for h in 0..24 {
                 let k = format!("{day} {h:02}");
@@ -1987,4 +1983,258 @@ fn merge_traffic_device_row(dst: &mut Value, src: &Value) {
         })
         .collect();
     d.insert("days".to_string(), Value::Array(merged_days));
+}
+
+/// Parse a `trafficlive` custom range bound (`start_at` / `end_at`).
+/// Accepts local `'YYYY-MM-DD'` (`00:00:00` for start, `23:59:59` for end),
+/// local `'YYYY-MM-DD HH'` (`HH:00:00` for start, `HH:59:59` for end), or an
+/// integer Unix epoch string.
+fn parse_trafficlive_bound(raw: &str, is_end: bool) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.is_ascii() {
+        if let Some(day) = (s.len() == 10)
+            .then(|| crate::app_ledger::valid_strict_day(s))
+            .flatten()
+        {
+            let y: i32 = day[0..4].parse().ok()?;
+            let m: i32 = day[5..7].parse().ok()?;
+            let d: i32 = day[8..10].parse().ok()?;
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            tm.tm_year = y - 1900;
+            tm.tm_mon = m - 1;
+            tm.tm_mday = d;
+            if is_end {
+                tm.tm_hour = 23;
+                tm.tm_min = 59;
+                tm.tm_sec = 59;
+            }
+            tm.tm_isdst = -1;
+            let ts = unsafe { libc::mktime(&mut tm) };
+            return (ts >= 0).then_some(ts as i64);
+        }
+        if s.len() == 13 && s.as_bytes()[10] == b' ' {
+            let day = crate::app_ledger::valid_strict_day(&s[0..10])?;
+            let hh = &s[11..13];
+            if !hh.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let h: i32 = hh.parse().ok()?;
+            if !(0..=23).contains(&h) {
+                return None;
+            }
+            let y: i32 = day[0..4].parse().ok()?;
+            let m: i32 = day[5..7].parse().ok()?;
+            let d: i32 = day[8..10].parse().ok()?;
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            tm.tm_year = y - 1900;
+            tm.tm_mon = m - 1;
+            tm.tm_mday = d;
+            tm.tm_hour = h;
+            if is_end {
+                tm.tm_min = 59;
+                tm.tm_sec = 59;
+            }
+            tm.tm_isdst = -1;
+            let ts = unsafe { libc::mktime(&mut tm) };
+            return (ts >= 0).then_some(ts as i64);
+        }
+    }
+    s.parse::<i64>().ok()
+}
+
+fn resolve_trafficlive_custom_ts(
+    params: &Value,
+    start_at: &str,
+    end_at: &str,
+) -> (Option<i64>, Option<i64>) {
+    let p_s = param_i64(params, "start_ts");
+    let p_e = param_i64(params, "end_ts");
+    let mut s_ts = p_s.or_else(|| parse_trafficlive_bound(start_at, false));
+    let mut e_ts = p_e.or_else(|| parse_trafficlive_bound(end_at, true));
+    if matches!((p_s, p_e, s_ts, e_ts), (None, None, Some(st), Some(et)) if st > et) {
+        s_ts = parse_trafficlive_bound(end_at, false);
+        e_ts = parse_trafficlive_bound(start_at, true);
+    }
+    (s_ts, e_ts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::ZoraConfig;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::watch;
+    use zora_ebpf::{EbpfConfig, EbpfRuntime};
+    use zora_geoip::{GeoIpConfig, GeoIpManager};
+
+    static TRAFFICLIVE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    async fn build_local_dispatcher(state_dir: &Path, tmp_dir: &Path) -> ZoraDispatcher {
+        let geo_cfg = GeoIpConfig {
+            cfg_file: state_dir.join("geoip.json"),
+            managed_dir: state_dir.join("ipdb"),
+            dl_status_file: tmp_dir.join("zora-geoip-dl.json"),
+            v4_candidates: vec![],
+            v6_candidates: vec![],
+            overlay_path: state_dir.to_path_buf(),
+        };
+        let geoip = Arc::new(GeoIpManager::new(geo_cfg));
+        let (_tx, rx) = watch::channel(false);
+        let ebpf_cfg = EbpfConfig {
+            enabled: false,
+            ..EbpfConfig::default()
+        };
+        let ebpf = Arc::new(EbpfRuntime::start(ebpf_cfg, rx).await);
+        let cfg = ZoraConfig {
+            state_dir: state_dir.to_path_buf(),
+            tmp_dir: tmp_dir.to_path_buf(),
+            wal_dir: tmp_dir.join(".wal"),
+            wal_flush_secs: 120,
+            leases_path: tmp_dir.join("dhcp.leases"),
+            dhcp_uci_path: tmp_dir.join("uci").join("dhcp"),
+            arp_path: tmp_dir.join("arp"),
+            conntrack_path: tmp_dir.join("nf_conntrack"),
+            wg_conf_path: state_dir.join("wg0.conf"),
+            wg_sb_conf_path: state_dir.join("wg-config.json"),
+            wg_sock_path: tmp_dir.join("wg0.sock"),
+            rule_file: tmp_dir.join("90-zora-block.nft"),
+            dispatcher_uc_path: tmp_dir.join("dispatcher.uc"),
+            uci_dir: tmp_dir.join("uci"),
+            run_nft_selfcheck: false,
+            read_only: false,
+        };
+        ZoraDispatcher::new(cfg, geoip, ebpf)
+    }
+
+    #[test]
+    fn test_parse_trafficlive_bound_dates_hours_epochs_and_invalid() {
+        let d_start = parse_trafficlive_bound("2026-04-12", false).unwrap();
+        let d_end = parse_trafficlive_bound("2026-04-12", true).unwrap();
+        assert_eq!(format_local_hour(d_start), "2026-04-12 00");
+        assert_eq!(format_local_hour(d_end), "2026-04-12 23");
+        assert_eq!(d_end - d_start, 86_399);
+
+        let h_start = parse_trafficlive_bound(" 2026-04-12 14 ", false).unwrap();
+        let h_end = parse_trafficlive_bound("2026-04-12 14", true).unwrap();
+        assert_eq!(format_local_hour(h_start), "2026-04-12 14");
+        assert_eq!(format_local_hour(h_end), "2026-04-12 14");
+        assert_eq!(h_end - h_start, 3_599);
+
+        // 10-digit Unix epoch string must still parse cleanly
+        assert_eq!(parse_trafficlive_bound("1776211200", false), Some(1_776_211_200));
+
+        // Impossible dates, bad hours, and non-ASCII 10-byte strings are rejected
+        for bad in ["", "2026-02-30", "2026-13-45", "0000-00-00", "2026-04-12 24", "bad", "中文测试ab"] {
+            assert_eq!(parse_trafficlive_bound(bad, false), None, "expected None for '{bad}'");
+            assert_eq!(parse_trafficlive_bound(bad, true), None, "expected None for '{bad}'");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_build_trafficlive_custom_date_and_hour_strings() {
+        let seq = TRAFFICLIVE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root: PathBuf = std::env::temp_dir().join(format!(
+            "zora-trafficlive-custom-{}-{seq}",
+            std::process::id()
+        ));
+        let state = root.join("state");
+        let tmp = root.join("tmp");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+
+        let make_b = |total: u64| {
+            let du = total / 10;
+            let dd = total - du;
+            json!({
+                "du": du, "dd": dd, "pu": 0, "pd": 0,
+                "dev": { "192.168.1.10": [du, dd, 0, 0] }
+            })
+        };
+        fs::write(
+            tmp.join("zora-traffic-hist.json"),
+            json!({
+                "hours": {
+                    "2026-04-12 09": make_b(100),
+                    "2026-04-12 10": make_b(200),
+                    "2026-04-12 14": make_b(300)
+                },
+                "days": {
+                    "2026-04-10": make_b(100),
+                    "2026-04-11": make_b(200),
+                    "2026-04-12": make_b(300),
+                    "2026-04-13": make_b(400),
+                    "2026-04-14": make_b(500)
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let disp = build_local_dispatcher(&state, &tmp).await;
+
+        // Single hour string ("YYYY-MM-DD HH")
+        let r_h1 = disp.build_trafficlive(&json!({
+            "range": "custom",
+            "start_at": "2026-04-12 14",
+            "end_at": "2026-04-12 14"
+        }));
+        let s_h1 = r_h1["series"].as_array().unwrap();
+        assert_eq!(s_h1.len(), 1);
+        assert_eq!(s_h1[0]["key"], "2026-04-12 14");
+        assert_eq!(r_h1["totals"]["total_bytes"], 300);
+
+        // Multi-hour string
+        let r_h2 = disp.build_trafficlive(&json!({
+            "range": "custom",
+            "start_at": "2026-04-12 09",
+            "end_at": "2026-04-12 10"
+        }));
+        let s_h2 = r_h2["series"].as_array().unwrap();
+        assert_eq!(s_h2.len(), 2);
+        assert_eq!(s_h2[0]["key"], "2026-04-12 09");
+        assert_eq!(s_h2[1]["key"], "2026-04-12 10");
+        assert_eq!(r_h2["totals"]["total_bytes"], 300);
+
+        // Single day string ("YYYY-MM-DD") -> 24 hourly points
+        let r_d1 = disp.build_trafficlive(&json!({
+            "range": "custom",
+            "start_at": "2026-04-12",
+            "end_at": "2026-04-12"
+        }));
+        assert_eq!(r_d1["series"].as_array().unwrap().len(), 24);
+        assert_eq!(r_d1["totals"]["total_bytes"], 600);
+
+        // 5-day span (>72h -> daily) forward and reversed
+        for (sa, ea) in [("2026-04-10", "2026-04-14"), ("2026-04-14", "2026-04-10")] {
+            let r_5d = disp.build_trafficlive(&json!({
+                "range": "custom",
+                "start_at": sa,
+                "end_at": ea
+            }));
+            let s_5d = r_5d["series"].as_array().unwrap();
+            assert_eq!(s_5d.len(), 5);
+            assert_eq!(s_5d[0]["key"], "2026-04-10");
+            assert_eq!(s_5d[4]["key"], "2026-04-14");
+            assert_eq!(r_5d["totals"]["total_bytes"], 1500);
+        }
+
+        // Reversed 2-day span (<=72h -> all 48 hours, not truncated to 2 hours)
+        let r_rev2 = disp.build_trafficlive(&json!({
+            "range": "custom",
+            "start_at": "2026-04-13",
+            "end_at": "2026-04-12"
+        }));
+        let s_rev2 = r_rev2["series"].as_array().unwrap();
+        assert_eq!(s_rev2.len(), 48);
+        assert_eq!(s_rev2[0]["key"], "2026-04-12 00");
+        assert_eq!(s_rev2[47]["key"], "2026-04-13 23");
+        assert_eq!(r_rev2["totals"]["total_bytes"], 600);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
