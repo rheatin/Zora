@@ -1,0 +1,1046 @@
+//! RPC dispatcher, [`ZoraConfig`], [`ZoraDispatcher`], and domain sub-modules.
+
+mod devices;
+mod dispatch;
+mod helpers;
+mod system;
+mod telemetry;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use serde_json::{json, Value};
+use tracing::{debug, info, warn};
+use zora_ebpf::{DnsSample, EbpfRuntime, EbpfStatsSnapshot};
+use zora_geoip::GeoIpManager;
+use zora_ubus::MethodSpec;
+
+use crate::honk::HonkClient;
+use crate::ringlog::{DnsLogEntry, FlowLogEntry, PersistentRingLog};
+use crate::snapshot::SnapshotHub;
+use crate::state::{
+    adaptive_memory_limits_kb, format_local_day, memory_pressure_label_for_limits, now_unix_secs,
+    read_json_typed, read_meminfo, read_proc_self_memory_kb, read_storage_policy_for_mem,
+    read_trimmed, snapshot_2s_cap, JsonFileCache, MemoryCredibility, SummaryCache,
+    TelemetryTruncation, TrafficLiveSlim, TrafficRamState,
+};
+use crate::ubus_method_specs;
+use crate::wal::{
+    WalConfig, WalDnsSample, WalIpSample, WalStatus, WalStore, WAL_COMPACT_BYTES,
+};
+use crate::write_util::{append_evlog, write_json_atomic};
+
+pub(crate) use helpers::{
+    build_ip_to_mac, check_dnssec_proxy, flow_4tuple_key, is_non_proxy_ob, is_yyyy_mm_dd,
+    json_id_opt, resolve_alias_mac, top_hosts_json, val_u64, ActiveFlowMeta, BlockedDomainsCache,
+    BlockedDomainsSnapshot, CompactDomainSet, DeviceRow, DnsHitsMem, FinalWatchMem, FlowRate2s,
+    FlowRateTracker, HonkPendingFlow, LanInfo, PendingDnsHit, TrafficHistHoursSlim,
+};
+
+/// How long a 1s sampling demand stays active after the last subscriber request.
+pub(crate) const LIVE_1S_DEMAND_TTL_MS: u64 = 15_000;
+
+/// Runtime path configuration for [`ZoraDispatcher`].
+#[derive(Debug, Clone)]
+pub struct ZoraConfig {
+    pub state_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub wal_dir: PathBuf,
+    pub wal_flush_secs: u64,
+    pub leases_path: PathBuf,
+    pub dhcp_uci_path: PathBuf,
+    pub arp_path: PathBuf,
+    pub conntrack_path: PathBuf,
+    pub wg_conf_path: PathBuf,
+    pub wg_sb_conf_path: PathBuf,
+    pub wg_sock_path: PathBuf,
+    pub rule_file: PathBuf,
+    pub dispatcher_uc_path: PathBuf,
+    pub uci_dir: PathBuf,
+    pub run_nft_selfcheck: bool,
+    /// When `true` (`--read-only`), all mutating write RPCs reject cleanly with 403/permission-denied.
+    pub read_only: bool,
+}
+
+impl Default for ZoraConfig {
+    fn default() -> Self {
+        Self {
+            state_dir: PathBuf::from("/etc/zora"),
+            tmp_dir: PathBuf::from("/tmp"),
+            wal_dir: PathBuf::from("/tmp/zora-v4-wal"),
+            wal_flush_secs: 120,
+            leases_path: PathBuf::from("/tmp/dhcp.leases"),
+            dhcp_uci_path: PathBuf::from("/etc/config/dhcp"),
+            arp_path: PathBuf::from("/proc/net/arp"),
+            conntrack_path: PathBuf::from("/proc/net/nf_conntrack"),
+            wg_conf_path: PathBuf::from("/etc/wg-home/wg0.conf"),
+            wg_sb_conf_path: PathBuf::from("/etc/wg-home/config.json"),
+            wg_sock_path: PathBuf::from("/var/run/wireguard/wg0.sock"),
+            rule_file: PathBuf::from("/usr/share/nftables.d/ruleset-post/90-zora-block.nft"),
+            dispatcher_uc_path: PathBuf::from("/usr/share/ucode/luci/dispatcher.uc"),
+            uci_dir: PathBuf::from("/etc/config"),
+            run_nft_selfcheck: true,
+            read_only: false,
+        }
+    }
+}
+
+/// Core M1 read-only RPC dispatcher serving both `zora-ubus` (`zora.v4`) and `zora-api` (`:9530`).
+pub struct ZoraDispatcher {
+    pub(crate) cfg: ZoraConfig,
+    pub(crate) cache: JsonFileCache,
+    pub(crate) summaries: SummaryCache,
+    pub(crate) honk: HonkClient,
+    pub(crate) geoip: Arc<GeoIpManager>,
+    pub(crate) ebpf: Arc<EbpfRuntime>,
+    pub(crate) wal: WalStore,
+    pub(crate) snapshots: SnapshotHub,
+    pub(crate) flow_rates: FlowRateTracker,
+    pub(crate) flow_rates_2s: Mutex<HashMap<String, FlowRate2s>>,
+    pub(crate) stun_cache: Mutex<Option<(Instant, Value)>>,
+    pub(crate) update_cache: Mutex<Option<(Instant, Value)>>,
+    pub(crate) cpu_prev: Mutex<Option<(u64, u64, f64)>>,
+    pub(crate) scheduler_running: Arc<AtomicBool>,
+    pub(crate) logread_alive: Arc<AtomicBool>,
+    pub(crate) dns_fallback_active: Arc<AtomicBool>,
+    pub(crate) autodirect_inflight: Arc<AtomicBool>,
+    pub(crate) final_watch_mem: Mutex<FinalWatchMem>,
+    pub(crate) dns_log: Arc<Mutex<PersistentRingLog<DnsLogEntry>>>,
+    pub(crate) flow_log: Arc<Mutex<PersistentRingLog<FlowLogEntry>>>,
+    pub(crate) active_flows_meta: Mutex<HashMap<String, ActiveFlowMeta>>,
+    pub snapshot_ring: Arc<Mutex<VecDeque<crate::timeslice::TickSnapshot>>>,
+    pub(crate) snapshot_2s_cap: AtomicUsize,
+    pub(crate) minute_slice_ring: Arc<Mutex<crate::timeslice::MinuteSliceRing>>,
+    pub(crate) blocked_domains_cache: Mutex<BlockedDomainsCache>,
+    pub(crate) dnshits_mem: Mutex<DnsHitsMem>,
+    pub(crate) honk_pending_mem: Mutex<HashMap<String, HonkPendingFlow>>,
+    pub(crate) last_watermark_evict_ts: AtomicU64,
+    pub(crate) last_timeslice_archive_ts: AtomicU64,
+    pub(crate) honk_pending_legacy_cleaned: AtomicBool,
+    /// Pure-RAM honkpoll state: seen/ct/wan baselines + live rates/ring.
+    pub(crate) traffic_ram: Mutex<TrafficRamState>,
+    /// Long-term SQLite WAL history engine (None in --read-only when no DB exists).
+    pub(crate) history_db: Arc<Mutex<Option<crate::history_db::HistoryDb>>>,
+    /// Monotonic epoch seconds of the last history.db batched checkpoint.
+    pub(crate) last_history_db_flush_ts: AtomicU64,
+    /// Active history.db path (default `<state_dir>/history.db` or policy override).
+    pub(crate) history_db_path: PathBuf,
+    /// True once `history.db` imported legacy JSON (`meta.json_imported_v1=1`): JSON history dual-writes stop.
+    pub(crate) sqlite_only_history: AtomicBool,
+    /// Async serializer preventing overlapping `rpc_honkpoll` executions from racing on RAM baselines.
+    pub(crate) honkpoll_lock: tokio::sync::Mutex<()>,
+    /// Monotonic milliseconds of the last active 1s live-sampling demand.
+    pub(crate) last_1s_demand_ms: AtomicU64,
+    /// Monotonic anchor for sub-second sample dt and demand TTL math.
+    pub(crate) started_at: Instant,
+}
+
+impl ZoraDispatcher {
+    pub fn new(cfg: ZoraConfig, geoip: Arc<GeoIpManager>, ebpf: Arc<EbpfRuntime>) -> Self {
+        let cache = JsonFileCache::new();
+        let summaries = SummaryCache::new();
+        let honk = HonkClient::new(cfg.state_dir.clone(), cfg.tmp_dir.clone(), cache.clone());
+        let (wal, replay) = WalStore::open(WalConfig {
+            dir: cfg.wal_dir.clone(),
+            flush_secs: cfg.wal_flush_secs,
+            compact_bytes: WAL_COMPACT_BYTES,
+        });
+        let restored_dns = replay.dns_entries.len();
+        for rec in replay.dns_entries {
+            ebpf.restore_dns_sample(DnsSample {
+                ip: rec.ip,
+                host: rec.host,
+                cnames: rec.cnames,
+                ts: rec.ts,
+                ifindex: rec.ifindex,
+            });
+        }
+        if replay.recovered_records > 0 || replay.truncated_tail_bytes > 0 {
+            info!(
+                dir = %cfg.wal_dir.display(),
+                recovered_records = replay.recovered_records,
+                restored_dns,
+                truncated_tail_bytes = replay.truncated_tail_bytes,
+                "replayed crash-safe Delta WAL on startup"
+            );
+        }
+        let mem_mb = read_meminfo().total_mb;
+        let sp = read_storage_policy_for_mem(&cfg.state_dir, mem_mb);
+        let dns_log = Arc::new(Mutex::new(PersistentRingLog::open(
+            cfg.tmp_dir.join("zora-dns-log.jsonl"),
+            cfg.state_dir.join("dns-log.jsonl"),
+            sp.dns_log_max_rows as usize,
+        )));
+        let flow_log = Arc::new(Mutex::new(PersistentRingLog::open(
+            cfg.tmp_dir.join("zora-flow-log.jsonl"),
+            cfg.state_dir.join("flow-log.jsonl"),
+            sp.flow_log_max_rows as usize,
+        )));
+        let snap_2s_cap = snapshot_2s_cap(sp.timeslice_2s_minutes);
+        let minute_slice_ring = Arc::new(Mutex::new(
+            crate::timeslice::MinuteSliceRing::load_tmpfs_with_bucket(
+                &cfg.tmp_dir.join("zora-timeslice-1m.json"),
+                crate::timeslice::effective_minute_ring_cap_for_bucket(
+                    sp.timeslice_1m_hours as u32,
+                    sp.timeslice_archive_days as u32,
+                    sp.timeslice_bucket_sec,
+                ),
+                sp.timeslice_1m_max_flows as usize,
+                sp.timeslice_bucket_sec,
+            ),
+        ));
+        let mut traffic_ram = TrafficRamState::default();
+        let now_sec = now_unix_secs();
+        if let Some(live) =
+            read_json_typed::<TrafficLiveSlim>(&cfg.tmp_dir.join("zora-traffic-live.json"))
+                .and_then(|l| l.normalize_fresh_seed(now_sec))
+        {
+            traffic_ram.live = live;
+        }
+        let mut history_db = None;
+        let history_path = crate::state::resolve_history_db_path(&cfg.state_dir, &sp);
+        if !cfg.read_only {
+            match crate::history_db::HistoryDb::open_writable(&history_path) {
+                Ok(mut db) => {
+                    if let Err(e) = db.import_json_if_needed(&cfg.state_dir, &cfg.tmp_dir, now_sec)
+                    {
+                        warn!(error = %e, "history.db JSON import failed");
+                    }
+                    if let Err(e) = db.apply_retention(now_sec, &sp) {
+                        warn!(error = %e, "history.db startup retention failed");
+                    }
+                    history_db = Some(db);
+                }
+                Err(e) => warn!(error = %e, "history.db open failed"),
+            }
+        } else if history_path.is_file() {
+            history_db = crate::history_db::HistoryDb::open_read_only_existing(&history_path);
+        }
+        let sqlite_only = history_db
+            .as_ref()
+            .map(|db| db.sqlite_only_enabled())
+            .unwrap_or(false);
+        let disp = Self {
+            cfg,
+            cache,
+            summaries,
+            honk,
+            geoip,
+            ebpf,
+            wal,
+            snapshots: SnapshotHub::new(),
+            flow_rates: FlowRateTracker::default(),
+            flow_rates_2s: Mutex::new(HashMap::new()),
+            stun_cache: Mutex::new(None),
+            update_cache: Mutex::new(None),
+            cpu_prev: Mutex::new(None),
+            scheduler_running: Arc::new(AtomicBool::new(false)),
+            logread_alive: Arc::new(AtomicBool::new(false)),
+            dns_fallback_active: Arc::new(AtomicBool::new(false)),
+            autodirect_inflight: Arc::new(AtomicBool::new(false)),
+            final_watch_mem: Mutex::new(FinalWatchMem::default()),
+            dns_log,
+            flow_log,
+            active_flows_meta: Mutex::new(HashMap::new()),
+            snapshot_ring: Arc::new(Mutex::new(VecDeque::with_capacity(snap_2s_cap.min(256)))),
+            snapshot_2s_cap: AtomicUsize::new(snap_2s_cap),
+            minute_slice_ring,
+            blocked_domains_cache: Mutex::new(BlockedDomainsCache::default()),
+            dnshits_mem: Mutex::new(DnsHitsMem::default()),
+            honk_pending_mem: Mutex::new(HashMap::new()),
+            last_watermark_evict_ts: AtomicU64::new(0),
+            last_timeslice_archive_ts: AtomicU64::new(0),
+            honk_pending_legacy_cleaned: AtomicBool::new(false),
+            traffic_ram: Mutex::new(traffic_ram),
+            history_db: Arc::new(Mutex::new(history_db)),
+            last_history_db_flush_ts: AtomicU64::new(now_sec),
+            history_db_path: history_path,
+            sqlite_only_history: AtomicBool::new(sqlite_only),
+            honkpoll_lock: tokio::sync::Mutex::new(()),
+            last_1s_demand_ms: AtomicU64::new(0),
+            started_at: Instant::now(),
+        };
+        if sqlite_only && !disp.cfg.read_only {
+            disp.restore_sqlite_only_hot_state(now_sec);
+        }
+        disp
+    }
+
+    pub(crate) fn sqlite_only_history(&self) -> bool {
+        self.sqlite_only_history.load(Ordering::Acquire)
+    }
+
+    /// Effective configured history.db path (policy override validated, else state default).
+    pub(crate) fn configured_history_db_path(&self) -> PathBuf {
+        let pol = crate::state::read_storage_policy(&self.cfg.state_dir);
+        crate::state::resolve_history_db_path(&self.cfg.state_dir, &pol)
+    }
+
+    /// Adaptive storage tier from RAM and free space on the history.db mount.
+    pub(crate) fn storage_tier(&self) -> &'static str {
+        let mem_mb = read_meminfo().total_mb;
+        let free_mb = crate::state::free_mb_for_path(&self.configured_history_db_path());
+        crate::state::classify_storage_tier(mem_mb, free_mb).as_str()
+    }
+
+    /// 1s live sampling requires writable non-readonly dispatcher and is disabled on tiny tier
+    /// to avoid the 2x snapshot ring expansion.
+    pub(crate) fn supports_1s_sampling(&self) -> bool {
+        if self.cfg.read_only {
+            return false;
+        }
+        let mem_mb = read_meminfo().total_mb;
+        let free_mb = crate::state::free_mb_for_path(&self.configured_history_db_path());
+        crate::state::classify_storage_tier(mem_mb, free_mb) != crate::state::StorageTier::Tiny
+    }
+
+    pub fn with_defaults(geoip: Arc<GeoIpManager>, ebpf: Arc<EbpfRuntime>) -> Self {
+        Self::new(ZoraConfig::default(), geoip, ebpf)
+    }
+
+    /// Returns `true` while the in-process writable Tokio background scheduler loop is active.
+    pub fn scheduler_running(&self) -> bool {
+        self.scheduler_running.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` while the in-process `logread -f` brute-force watcher child is alive.
+    pub fn logread_alive(&self) -> bool {
+        self.logread_alive.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` while the non-eBPF pure-Rust `AF_PACKET` passive DNS fallback is active.
+    pub fn dns_fallback_active(&self) -> bool {
+        self.dns_fallback_active.load(Ordering::Acquire)
+    }
+
+    /// Monotonic milliseconds since this dispatcher was constructed (never wall-clock jitter).
+    pub(crate) fn mono_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// Mark an active 1s live-sampling demand at the current monotonic instant.
+    pub(crate) fn note_1s_demand(&self) {
+        self.note_1s_demand_at(self.mono_ms());
+    }
+
+    pub(crate) fn note_1s_demand_at(&self, now_ms: u64) {
+        self.last_1s_demand_ms.store(now_ms.max(1), Ordering::Release);
+    }
+
+    pub(crate) fn is_1s_demand_active(&self) -> bool {
+        self.is_1s_demand_active_at(self.mono_ms())
+    }
+
+    pub(crate) fn is_1s_demand_active_at(&self, now_ms: u64) -> bool {
+        let last = self.last_1s_demand_ms.load(Ordering::Acquire);
+        last > 0 && now_ms.saturating_sub(last) <= LIVE_1S_DEMAND_TTL_MS
+    }
+
+    /// Actual scheduler sample cadence at a given monotonic instant: 1s while demanded, else 2s.
+    #[cfg(test)]
+    pub(crate) fn active_live_sample_sec_at(&self, now_ms: u64) -> u64 {
+        if self.is_1s_demand_active_at(now_ms) {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Actual scheduler sample cadence right now: 1s while a subscriber demands it, else 2s.
+    pub(crate) fn active_live_sample_sec(&self) -> u64 {
+        if self.is_1s_demand_active() {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Return the authoritative live traffic snapshot from RAM (lazy-seeding from an existing
+    /// tmpfs snapshot only when RAM has never been populated, e.g. offline tests or a fresh boot).
+    pub(crate) fn current_live_traffic(&self) -> TrafficLiveSlim {
+        let disk_path = self.tmp_path("zora-traffic-live.json");
+        let mut ram = self
+            .traffic_ram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ram.live.ts == 0
+            && ram.live.bps.is_empty()
+            && ram.live.conns.is_empty()
+            && ram.live.ring.is_empty()
+        {
+            if let Some(live) = read_json_typed::<TrafficLiveSlim>(&disk_path)
+                .and_then(|l| l.normalize_fresh_seed(now_unix_secs()))
+            {
+                ram.live = live;
+            }
+        }
+        ram.live.clone()
+    }
+
+    /// Flush the current in-RAM live traffic snapshot to `/tmp/zora-traffic-live.json`
+    /// for external inspectors. Throttling is enforced by callers; this method always writes.
+    pub(crate) fn flush_live_traffic_snapshot(&self) -> bool {
+        if self.cfg.read_only {
+            return false;
+        }
+        let path = self.tmp_path("zora-traffic-live.json");
+        let doc = {
+            let ram = self
+                .traffic_ram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ram.live.ts == 0
+                && ram.live.bps.is_empty()
+                && ram.live.conns.is_empty()
+                && ram.live.ring.is_empty()
+            {
+                return false;
+            }
+            serde_json::to_value(&ram.live).unwrap_or(Value::Null)
+        };
+        if write_json_atomic(&path, &doc, 0o644).is_ok() {
+            self.cache.invalidate(&path);
+            let now_ms = self.mono_ms();
+            let mut ram = self
+                .traffic_ram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ram.last_live_snapshot_write_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replace the in-RAM capped-client set and mirror the live snapshot when it changed.
+    pub(crate) fn replace_live_capped_set(
+        &self,
+        capped: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        let _ = self.current_live_traffic();
+        let new_map: HashMap<String, bool> =
+            capped.iter().map(|ip| (ip.clone(), true)).collect();
+        let changed = {
+            let mut ram = self
+                .traffic_ram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ram.live.capped == new_map {
+                false
+            } else {
+                ram.live.capped = new_map;
+                ram.generation = ram.generation.wrapping_add(1);
+                true
+            }
+        };
+        if changed {
+            self.flush_live_traffic_snapshot();
+        }
+        changed
+    }
+
+    pub(crate) fn clear_live_capped_ip(&self, ip: &str) {
+        let _ = self.current_live_traffic();
+        let removed = {
+            let mut ram = self
+                .traffic_ram
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let removed = ram.live.capped.remove(ip).is_some();
+            if removed {
+                ram.generation = ram.generation.wrapping_add(1);
+            }
+            removed
+        };
+        if removed {
+            self.flush_live_traffic_snapshot();
+        }
+    }
+
+    /// Reset pure-RAM traffic state (used by `trafficreset`).
+    pub(crate) fn reset_traffic_ram_state(&self) {
+        let mut ram = self
+            .traffic_ram
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ram.seen.clear();
+        ram.ct.clear();
+        ram.wan = None;
+        ram.live = TrafficLiveSlim::default();
+        ram.last_sample_ms = None;
+        ram.last_live_snapshot_write_ms = 0;
+        ram.generation = ram.generation.wrapping_add(1);
+        ram.reset_epoch = ram.reset_epoch.wrapping_add(1);
+        drop(ram);
+        self.flow_rates_2s
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.honk_pending_mem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// True when the SQLite history engine is available (writable, or read-only existing DB).
+    pub(crate) fn history_db_active(&self) -> bool {
+        self.history_db
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Effective app hourly retention: lifted to 90 days when SQLite history is active.
+    pub(crate) fn app_hourly_keep_days(&self, app_days: u64) -> usize {
+        crate::state::app_hourly_keep_days_with_sqlite(app_days, self.history_db_active())
+    }
+
+    /// Flush pending telemetry to SQLite in one batched transaction (unit-test sync helper).
+    #[cfg(test)]
+    pub(crate) fn flush_history_db(&self, now: u64, force: bool) {
+        if self.cfg.read_only {
+            return;
+        }
+        let last = self.last_history_db_flush_ts.load(Ordering::Acquire);
+        if !force && last > 0 && now.saturating_sub(last) < 900 {
+            return;
+        }
+        let policy = crate::state::read_storage_policy(&self.cfg.state_dir);
+        let sqlite_only = self.sqlite_only_history();
+        let payload = if sqlite_only {
+            Some(self.build_sqlite_only_flush_payload())
+        } else {
+            None
+        };
+        let mut guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = guard.as_mut() {
+            let res = if let Some(payload) = payload {
+                db.flush_checkpoint_payload(payload, now, &policy, force)
+            } else {
+                db.flush_checkpoint(&self.cfg.state_dir, &self.cfg.tmp_dir, now, &policy, force)
+            };
+            match res {
+                Ok(()) => {
+                    self.last_history_db_flush_ts
+                        .store(now.max(1), Ordering::Release);
+                }
+                Err(e) => warn!(error = %e, "history.db checkpoint failed"),
+            }
+        }
+    }
+
+    /// Offload batched SQLite checkpoint (and shutdown TRUNCATE + incremental_vacuum)
+    /// to Tokio's blocking pool so the 2-thread async worker pool never stalls.
+    pub(crate) async fn flush_history_db_async(&self, now: u64, force: bool) {
+        if self.cfg.read_only {
+            return;
+        }
+        let last = self.last_history_db_flush_ts.load(Ordering::Acquire);
+        if !force && last > 0 && now.saturating_sub(last) < 900 {
+            return;
+        }
+        let db_arc = Arc::clone(&self.history_db);
+        let state_dir = self.cfg.state_dir.clone();
+        let tmp_dir = self.cfg.tmp_dir.clone();
+        let sqlite_only = self.sqlite_only_history();
+        let payload = if sqlite_only {
+            Some(self.build_sqlite_only_flush_payload())
+        } else {
+            None
+        };
+        let res = tokio::task::spawn_blocking(move || {
+            let policy = crate::state::read_storage_policy(&state_dir);
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                let r = if let Some(payload) = payload {
+                    db.flush_checkpoint_payload(payload, now, &policy, force)
+                } else {
+                    db.flush_checkpoint(&state_dir, &tmp_dir, now, &policy, force)
+                };
+                r.map(|()| true)
+            } else {
+                Ok(false)
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(true)) => {
+                self.last_history_db_flush_ts
+                    .store(now.max(1), Ordering::Release);
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!(error = %e, "history.db checkpoint failed"),
+            Err(e) => warn!(error = %e, "history.db checkpoint blocking task failed"),
+        }
+    }
+
+    /// Offload SQLite retention pruning + incremental_vacuum to Tokio's blocking pool.
+    pub(crate) async fn apply_history_db_retention_async(
+        &self,
+        now: u64,
+        policy: crate::state::StoragePolicy,
+    ) {
+        if self.cfg.read_only {
+            return;
+        }
+        let db_arc = Arc::clone(&self.history_db);
+        let res = tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.apply_retention(now, &policy)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(error = %e, "history.db retention failed"),
+            Err(e) => warn!(error = %e, "history.db retention blocking task failed"),
+        }
+    }
+
+    /// Offload SQLite table clear + WAL TRUNCATE + VACUUM to Tokio's blocking pool.
+    pub(crate) async fn clear_history_db_target_async(&self, target: &str) -> u64 {
+        if self.cfg.read_only {
+            return 0;
+        }
+        let db_arc = Arc::clone(&self.history_db);
+        let target = target.to_string();
+        match tokio::task::spawn_blocking(move || {
+            let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = guard.as_mut() {
+                db.clear_target(&target).unwrap_or(0)
+            } else {
+                0
+            }
+        })
+        .await
+        {
+            Ok(freed) => freed,
+            Err(e) => {
+                warn!(error = %e, "history.db clear blocking task failed");
+                0
+            }
+        }
+    }
+
+    pub(crate) fn history_delete_app(&self, name: &str) {
+        if self.cfg.read_only || name.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = guard.as_mut() {
+            if let Err(e) = db.delete_app(name) {
+                warn!(error = %e, app = name, "history.db delete_app failed");
+            }
+        }
+    }
+
+    pub(crate) fn history_rename_app(&self, old: &str, new: &str) {
+        if self.cfg.read_only || old.is_empty() || new.is_empty() || old == new {
+            return;
+        }
+        let mut guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = guard.as_mut() {
+            if let Err(e) = db.rename_app(old, new) {
+                warn!(error = %e, old, new, "history.db rename_app failed");
+            }
+        }
+    }
+
+    /// Load the hot JSON ledger and seamlessly merge SQLite historical days/ranges without
+    /// double-counting overlapping day/hour/row keys (JSON/hot wins for each exact key).
+    pub(crate) fn load_ledger_merged_range(
+        &self,
+        today: &str,
+        start_day: Option<&str>,
+        end_day: Option<&str>,
+    ) -> crate::app_ledger::AppLedgerDoc {
+        let mut ledger = if self.sqlite_only_history() {
+            // SQLite-only: legacy JSON history files may be stale backups; never read them.
+            let mut l = crate::scheduler::appstats_memory_ledger(
+                &self.cfg.state_dir,
+                &self.cfg.tmp_dir,
+            )
+            .unwrap_or_else(|| {
+                let mut d = crate::app_ledger::AppLedgerDoc::new_v2(today);
+                d.day = today.to_string();
+                d
+            });
+            if l.day.is_empty() {
+                l.day = today.to_string();
+            }
+            l
+        } else {
+            let (mut l, _) = crate::app_ledger::load_ledger(
+                &self.tmp_path("zora-appstats.json"),
+                &self.state_path("appstats.json"),
+                &self.tmp_path("zora-devapps.json"),
+                &self.state_path("devapps.json"),
+                today,
+            );
+            if let Some(mem) =
+                crate::scheduler::appstats_memory_ledger(&self.cfg.state_dir, &self.cfg.tmp_dir)
+            {
+                crate::history_db::merge_hot_ledger(&mut l, mem);
+            }
+            l
+        };
+        let guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = guard.as_ref() {
+            let db_doc = db.load_app_ledger_range(start_day, end_day);
+            crate::history_db::merge_ledger_history(&mut ledger, db_doc);
+        }
+        ledger
+    }
+
+    /// Load the proxy ledger from hot RAM (SQLite-only) or legacy appstats JSON.
+    pub(crate) fn load_proxy_ledger_doc(&self) -> crate::app_ledger::AppLedgerDoc {
+        if self.sqlite_only_history() {
+            let mut doc = crate::scheduler::appstats_memory_ledger(
+                &self.cfg.state_dir,
+                &self.cfg.tmp_dir,
+            )
+            .unwrap_or_default();
+            if doc.proxy.is_empty()
+                && doc.node.is_empty()
+                && doc.ph.is_empty()
+                && doc.pdays.is_empty()
+            {
+                if let Ok(guard) = self.history_db.lock() {
+                    if let Some(db) = guard.as_ref() {
+                        db.load_proxy_ledger_into(&mut doc);
+                    }
+                }
+            }
+            doc
+        } else {
+            let (doc, _) = crate::app_ledger::load_ledger(
+                &self.tmp_path("zora-appstats.json"),
+                &self.state_path("appstats.json"),
+                &self.tmp_path("zora-devapps.json"),
+                &self.state_path("devapps.json"),
+                &format_local_day(now_unix_secs() as i64),
+            );
+            doc
+        }
+    }
+
+    pub(crate) fn history_db_distinct_days(&self) -> Vec<String> {
+        let guard = self
+            .history_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|db| db.distinct_app_days())
+            .unwrap_or_default()
+    }
+
+    /// Synchronously flush dirty kernel eBPF IP counters and DNS samples to the Delta WAL.
+    pub fn flush_wal_sync(&self, reason: &str) -> usize {
+        let stats = self.ebpf.stats();
+        let (ips, dns) = self.collect_wal_samples_from(&stats);
+        match self.wal.flush_if_dirty(&ips, &dns, reason) {
+            Ok(n) => n,
+            Err(err) => {
+                warn!(reason, error = %err, "WAL flush failed");
+                0
+            }
+        }
+    }
+
+    /// Compute pending dirty deltas and return current WAL operational status.
+    pub fn wal_status(&self) -> WalStatus {
+        let stats = self.ebpf.stats();
+        self.wal_status_with_stats(&stats)
+    }
+
+    /// Evaluate adaptive daemon memory watermarks (`state::adaptive_memory_limits_kb()`).
+    /// When VmRSS exceeds the adaptive soft watermark (160 MiB on 2 GB RAM, 96 MiB on 256–1024 MB),
+    /// flushes dirty WAL deltas and evicts non-essential read caches with cooldown protection
+    /// (120s soft / 60s hard, preserving the hot compact `blocked_domains_cache` until the
+    /// adaptive hard watermark to prevent evict->reload->evict thrashing) without ever dropping
+    /// live eBPF telemetry or WAL state. Emits `evlog` only when actual eviction runs.
+    pub fn enforce_memory_watermark(&self) -> MemoryCredibility {
+        let (rss_kb, _) = read_proc_self_memory_kb();
+        let _ = self.enforce_memory_watermark_for_rss(rss_kb, now_unix_secs());
+        let stats = self.ebpf.stats();
+        let wal_st = self.wal_status_with_stats(&stats);
+        self.build_memory_credibility(&stats, &wal_st)
+    }
+
+    /// Adaptive watermark enforcement parameterized by `(rss_kb, now_sec)` using host
+    /// MemTotal-scaled limits from [`adaptive_memory_limits_kb`]. Returns `true` only when
+    /// eviction ran, `false` when below soft limit or in cooldown.
+    pub(crate) fn enforce_memory_watermark_for_rss(&self, rss_kb: u64, now_sec: u64) -> bool {
+        let (soft_limit_kb, hard_limit_kb) = adaptive_memory_limits_kb();
+        self.enforce_memory_watermark_for_limits(rss_kb, soft_limit_kb, hard_limit_kb, now_sec)
+    }
+
+    /// Deterministic core watermark enforcement logic parameterized by
+    /// `(rss_kb, soft_limit_kb, hard_limit_kb, now_sec)`. Returns `true` when eviction ran,
+    /// `false` when below `soft_limit_kb` or within cooldown.
+    pub(crate) fn enforce_memory_watermark_for_limits(
+        &self,
+        rss_kb: u64,
+        soft_limit_kb: u64,
+        hard_limit_kb: u64,
+        now_sec: u64,
+    ) -> bool {
+        const SOFT_WATERMARK_COOLDOWN_SECS: u64 = 120;
+        const HARD_WATERMARK_COOLDOWN_SECS: u64 = 60;
+
+        if rss_kb <= soft_limit_kb {
+            return false;
+        }
+        let hard = rss_kb > hard_limit_kb;
+        let cooldown = if hard {
+            HARD_WATERMARK_COOLDOWN_SECS
+        } else {
+            SOFT_WATERMARK_COOLDOWN_SECS
+        };
+        let prev_ts = self.last_watermark_evict_ts.load(Ordering::Acquire);
+        if prev_ts > 0 && now_sec.saturating_sub(prev_ts) < cooldown {
+            debug!(
+                rss_kb,
+                soft_limit_kb,
+                hard_limit_kb,
+                hard,
+                cooldown_secs = cooldown,
+                "adaptive memory watermark eviction skipped within cooldown"
+            );
+            return false;
+        }
+        self.last_watermark_evict_ts
+            .store(now_sec.max(1), Ordering::Release);
+
+        let flushed = self.flush_wal_sync(if hard {
+            "memory_hard_watermark"
+        } else {
+            "memory_soft_watermark"
+        });
+        self.cache.clear();
+        self.snapshots.clear();
+        self.honk.clear_pool();
+        {
+            let mut g = self.stun_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *g = None;
+        }
+        {
+            let mut g = self.update_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *g = None;
+        }
+        // Only evict the hot compact blocked-domains cache under hard memory pressure;
+        // evicting it at the soft watermark causes immediate 2s reload thrashing on `honkpoll`.
+        if hard {
+            let mut g = self
+                .blocked_domains_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.stat_key = None;
+            g.snapshot = Arc::new(BlockedDomainsSnapshot::default());
+            {
+                let mut ring = self
+                    .snapshot_ring
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                crate::timeslice::resize_snapshot_ring(
+                    &mut ring,
+                    crate::timeslice::SNAPSHOT_RING_CAP,
+                );
+            }
+        }
+        let pressure = memory_pressure_label_for_limits(rss_kb, soft_limit_kb, hard_limit_kb);
+        if !self.cfg.read_only {
+            append_evlog(
+                &self.cfg.tmp_dir,
+                "warn",
+                "watermark",
+                &format!(
+                    "zorad rss={}KB exceeded soft limit {}KB (hard={}KB, pressure={})",
+                    rss_kb, soft_limit_kb, hard_limit_kb, pressure
+                ),
+            );
+        }
+        warn!(
+            rss_kb,
+            soft_limit_kb,
+            hard_limit_kb,
+            hard,
+            flushed,
+            "adaptive memory watermark exceeded; flushed WAL and cleared read caches"
+        );
+        true
+    }
+
+    fn collect_wal_samples_from(
+        &self,
+        stats: &EbpfStatsSnapshot,
+    ) -> (Vec<WalIpSample>, Vec<WalDnsSample>) {
+        let ips = stats
+            .ip_counters
+            .iter()
+            .map(|c| WalIpSample {
+                ip: c.ip.clone(),
+                family: c.family,
+                rx_bytes: c.rx_bytes,
+                tx_bytes: c.tx_bytes,
+                rx_pkts: c.rx_pkts,
+                tx_pkts: c.tx_pkts,
+            })
+            .collect();
+        let dns = self
+            .ebpf
+            .dns_snapshot(0)
+            .into_iter()
+            .map(|d| WalDnsSample {
+                ip: d.ip,
+                host: d.host,
+                cnames: d.cnames,
+                ts: d.ts,
+                ifindex: d.ifindex,
+            })
+            .collect();
+        (ips, dns)
+    }
+
+    fn wal_status_with_stats(&self, stats: &EbpfStatsSnapshot) -> WalStatus {
+        let (ips, dns) = self.collect_wal_samples_from(stats);
+        let _ = self.wal.compute_pending_deltas(&ips, &dns);
+        self.wal.status()
+    }
+
+    fn build_memory_credibility(
+        &self,
+        stats: &EbpfStatsSnapshot,
+        wal_st: &WalStatus,
+    ) -> MemoryCredibility {
+        let (rss_kb, hwm_kb) = read_proc_self_memory_kb();
+        let (soft_limit_kb, hard_limit_kb) = adaptive_memory_limits_kb();
+        MemoryCredibility {
+            rss_kb,
+            hwm_kb,
+            soft_limit_kb,
+            hard_limit_kb,
+            pressure: memory_pressure_label_for_limits(rss_kb, soft_limit_kb, hard_limit_kb)
+                .to_string(),
+            ip_map_entries: stats.ip_map_entries,
+            ip_map_capacity: stats.ip_map_capacity,
+            dns_events_dropped: stats.dns_events_dropped,
+            wal_pending_deltas: wal_st.pending_deltas,
+            wal_last_flush_ts: wal_st.last_flush_ts,
+            truncated: TelemetryTruncation {
+                ip_map: stats.ip_map_truncated || stats.ip_map_entries >= stats.ip_map_capacity,
+                dns_ringbuf: stats.dns_events_dropped > 0,
+            },
+        }
+    }
+
+    /// Returns `zora_ubus::MethodSpec` definitions for all 18 M1 ubus methods.
+    pub fn ubus_method_specs(&self) -> Vec<MethodSpec> {
+        ubus_method_specs()
+    }
+
+    pub(crate) fn state_path(&self, name: &str) -> PathBuf {
+        self.cfg.state_dir.join(name)
+    }
+
+    pub(crate) fn tmp_path(&self, name: &str) -> PathBuf {
+        self.cfg.tmp_dir.join(name)
+    }
+
+    /// Returns hot tmpfs `zora-appstats.json` when present, falling back to flash `appstats.json`.
+    pub(crate) fn appstats_read_path(&self) -> PathBuf {
+        let tmp = self.tmp_path("zora-appstats.json");
+        if tmp.exists() {
+            tmp
+        } else {
+            self.state_path("appstats.json")
+        }
+    }
+
+    /// Returns hot tmpfs `zora-login.log` when present and non-empty, falling back to flash `login.log`.
+    pub(crate) fn login_log_read_path(&self) -> PathBuf {
+        let tmp = self.tmp_path("zora-login.log");
+        if fs::metadata(&tmp)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+        {
+            tmp
+        } else {
+            self.state_path("login.log")
+        }
+    }
+
+    /// Returns hot tmpfs `zora-final-seen.json` when present, falling back to flash `final_seen.json`.
+    pub(crate) fn final_seen_read_path(&self) -> PathBuf {
+        let tmp = self.tmp_path("zora-final-seen.json");
+        if tmp.exists() {
+            tmp
+        } else {
+            self.state_path("final_seen.json")
+        }
+    }
+
+    pub(crate) fn invalidate_path(&self, path: &Path) {
+        self.cache.invalidate(path);
+        self.summaries.clear();
+        self.snapshots.clear();
+    }
+
+    pub(crate) fn ensure_writable(&self, method: &str) -> Result<(), String> {
+        if self.cfg.read_only {
+            return Err(format!("daemon is running in --read-only mode; write RPC '{method}' rejected"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn current_version(&self) -> String {
+        read_trimmed(&self.state_path("version"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "3.10.1".to_string())
+    }
+
+    pub(crate) fn load_features(&self) -> Value {
+        if let Some(doc) = self.cache.load(&self.state_path("features.json")) {
+            if doc.is_object() {
+                return (*doc).clone();
+            }
+        }
+        json!({
+            "profile": "full",
+            "appid": true,
+            "adblock": true,
+            "presence": true,
+            "dns_learn": true,
+            "dns_radar": true,
+            "wg": true,
+            "qos": true
+        })
+    }
+
+    pub(crate) fn feature_enabled(&self, feat: &Value, key: &str) -> bool {
+        feat.get(key).and_then(|v| v.as_bool()).unwrap_or(true)
+    }
+}
