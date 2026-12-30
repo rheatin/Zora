@@ -45,6 +45,7 @@ Zora (`zora-core` / `zorad` + `luci-theme-zora`) is a decoupled router console f
 
 ## Highlights
 
+- **Decoupled, standalone OpenWrt theme** — `luci-theme-zora` is completely separated from `zorad` with **zero backend dependencies**; users who only want a modern OpenWrt LuCI UI can install the theme package standalone (`--theme-only` or `luci-theme-zora_*.apk`) without touching router services.
 - **Zero-build L1 optical glass shell** — Native ucode + Vanilla JS with Dark / Light / Auto themes, optional Flat / Liquid Glass (L1 optical glass rails) surface mode, solid or wallpaper backgrounds, live ZH/EN sync, tuned mobile input proportions, and mobile bottom-sheets.
 - **Pure-Rust + CO-RE eBPF daemon (`zorad`)** — 11-package pure-Rust workspace compiled into a static `musl` binary with zero Lua runtime, zero `jq`, and zero shell `zora-update`/`zora-autodirect` scripts; 0-relocation TCX on Linux `6.6+` coexisting cleanly with `honk`, plus pure-Rust `AF_PACKET` cBPF / `ctnetlink` (with Software Flow Offloading detection & procfs fallback).
 - **4-way telemetry & 3-lane non-blocking scheduler** — Mirrored direct/proxy × up/down waveform, offline world topology, 24h presence timeline, and click-to-inspect device/app/flow/DNS slices; **Lane A/B/C scheduling** defers external plugin polls outside the tick to bypass LuCI `rpc.batch()` head-of-line blocking and keep `1s` sampling rock-solid.
@@ -97,11 +98,21 @@ Zora (`zora-core` / `zorad` + `luci-theme-zora`) is a decoupled router console f
 
 One-line installer (auto-detects `apk` / `opkg` and verifies SHA-256):
 
+#### Full install (`zorad` backend + `luci-theme-zora` theme)
+
 ```sh
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora.sh)"
 ```
 
-<sub>Swap `curl -fsSL` for `wget -qO-` if needed. Flags: `--theme-only -y` (zero backend deps), `--full --mirror https://ghfast.top/ -y` (mirror), `--uninstall -y` (remove and restore Bootstrap).</sub>
+#### Theme only (standalone package, zero backend deps)
+
+If you only want the modern OpenWrt LuCI theme without the `zorad` telemetry/control backend:
+
+```sh
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora.sh)" -- --theme-only -y
+```
+
+<sub>Or download just `luci-theme-zora_*.apk` from Releases and run `apk add --allow-untrusted luci-theme-zora_*.apk`. Swap `curl -fsSL` for `wget -qO-` if needed; supports `--mirror https://ghfast.top/` and `--uninstall -y` (restores Bootstrap).</sub>
 
 <details>
 <summary><strong>Other install methods, upgrade, diagnostics &amp; uninstall</strong></summary>
