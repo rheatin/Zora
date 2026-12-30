@@ -1479,7 +1479,7 @@ return baseclass.extend({
 			var apsRefBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-aps-refresh', title: apsRefLbl, 'aria-label': apsRefLbl, click: function(ev) { self.refreshAps(ev.currentTarget); } });
 			apsRefBtn.innerHTML = ACT_ICO_REFRESH;
 			var apsSetLbl = en ? 'Module Settings' : '模块设置';
-			var apsSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-aps-settings', title: apsSetLbl, 'aria-label': apsSetLbl, click: function() { window.__zoraPendingModuleConfig = 'zora.ap.ssh'; self.ov.switchSurface('settings', false, 'modules'); } });
+			var apsSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-aps-settings', title: apsSetLbl, 'aria-label': apsSetLbl, click: function() { var ent = self._extByWidget && self._extByWidget.aps; if (ent && ent.id) window.__zoraPendingModuleConfig = ent.id; self.ov.switchSurface('settings', false, 'modules'); } });
 			apsSetBtn.innerHTML = SVG_GEAR;
 			var apsModeSeg = E('div', { 'class': 'seg-control zora-mini-seg', id: 'zora-aps-modes' }, [
 				{ k: 'list', l: en ? 'List' : '列表' },
@@ -4830,9 +4830,11 @@ return baseclass.extend({
 	},
 
 	/* ======================================================================
-	   6. EXTERNAL MODULE BENTO CARDS (lazy-loaded via zora.modules.*)
+	   6. EXTERNAL MODULE BENTO CARDS (100% dynamic via module_list ui_module)
 	   ====================================================================== */
 	_loadExtModule: function(requirePath) {
+		if (!/^zora\.modules\.[a-z0-9_]{1,48}$/.test(String(requirePath || '')))
+			return Promise.reject(new Error('Invalid ui_module path'));
 		if (!this._extModCache) this._extModCache = Object.create(null);
 		if (this._extModCache[requirePath]) return Promise.resolve(this._extModCache[requirePath]);
 		if (!this._extModPromises) this._extModPromises = Object.create(null);
@@ -4850,39 +4852,80 @@ return baseclass.extend({
 		return this._extModPromises[requirePath];
 	},
 
-	getExternalModules: function() {
+	discoverExternalModules: function(force) {
 		var self = this;
-		return [
-			{
-				id: 'zora.ap.ssh',
-				widgetId: 'aps',
-				defaultScope: 'remote',
-				run: function() { return self.refreshAps(null); }
-			}
-		];
+		if (typeof zrpc.callModuleList !== 'function') return Promise.resolve([]);
+		var now = Date.now();
+		if (!force && this._extDiscoverTs && (now - this._extDiscoverTs) < 60000 && this._extDiscovered)
+			return Promise.resolve(this._extDiscovered);
+		if (this._extDiscoverPromise) return this._extDiscoverPromise;
+		this._extDiscoverPromise = safeCall(zrpc.callModuleList()).then(function(res) {
+			var list = (res && Array.isArray(res.modules)) ? res.modules : [];
+			var byWidget = Object.create(null), entries = [];
+			var jobs = list.filter(function(m) {
+				return m && m.enabled !== false && /^zora\.modules\.[a-z0-9_]{1,48}$/.test(String(m.ui_module || ''));
+			}).map(function(m) {
+				var uiMod = String(m.ui_module);
+				return self._loadExtModule(uiMod).then(function(mod) {
+					if (!mod) return;
+					var wid = String(mod.widgetId || '');
+					var ent = {
+						id: String(m.id || mod.id || ''),
+						widgetId: wid,
+						defaultScope: String(m.scope || mod.defaultScope || 'remote'),
+						uiModule: uiMod,
+						mod: mod,
+						run: function() { return (typeof mod.refresh === 'function') ? mod.refresh(self, null) : false; }
+					};
+					entries.push(ent);
+					if (wid) byWidget[wid] = ent;
+				}).catch(function() {});
+			});
+			return Promise.all(jobs).then(function() {
+				self._extByWidget = byWidget;
+				self._extDiscovered = entries;
+				self._extDiscoverTs = Date.now();
+				if (self.ov && typeof self.ov.scheduleExternalModules === 'function' && entries.length) {
+					self.ov.scheduleExternalModules(true);
+				} else if (byWidget.aps && typeof byWidget.aps.mod.renderCard === 'function') {
+					byWidget.aps.mod.renderCard(self);
+				} else {
+					self.updateAps();
+				}
+				return entries;
+			});
+		}, function() { return []; }).finally(function() { self._extDiscoverPromise = null; });
+		return this._extDiscoverPromise;
+	},
+
+	getExternalModules: function() {
+		if (this._extDiscovered && this._extDiscovered.length) return this._extDiscovered;
+		return [];
 	},
 
 	ingestAps: function(arr) {
-		var mod = this._extModCache && this._extModCache['zora.modules.ap_ssh'];
-		if (mod && typeof mod.ingest === 'function') mod.ingest(this, arr);
+		var ent = this._extByWidget && this._extByWidget.aps;
+		if (ent && ent.mod && typeof ent.mod.ingest === 'function') ent.mod.ingest(this, arr);
 	},
 
 	refreshAps: function(btn) {
-		var self = this;
-		if (this._apsPromise) return this._apsPromise;
-		return this._loadExtModule('zora.modules.ap_ssh').then(function(mod) {
-			return (mod && typeof mod.refresh === 'function') ? mod.refresh(self, btn) : false;
-		}, function() { return false; });
+		var self = this, ent = this._extByWidget && this._extByWidget.aps;
+		if (ent && ent.mod && typeof ent.mod.refresh === 'function') return ent.mod.refresh(this, btn);
+		return this.discoverExternalModules(true).then(function() {
+			var e2 = self._extByWidget && self._extByWidget.aps;
+			return (e2 && e2.mod && typeof e2.mod.refresh === 'function') ? e2.mod.refresh(self, btn) : false;
+		});
 	},
 
 	updateAps: function() {
-		var self = this;
-		var mod = this._extModCache && this._extModCache['zora.modules.ap_ssh'];
-		if (mod && typeof mod.renderCard === 'function') { mod.renderCard(this); return; }
-		var box = this.ov && this.ov.byId ? this.ov.byId('zora-aps-body') : null;
-		if (box && !this.data.aps) box.innerHTML = emptyBox(esc(zi18n.t('common.loading')));
-		this._loadExtModule('zora.modules.ap_ssh').then(function(m) {
-			if (m && typeof m.renderCard === 'function') m.renderCard(self);
-		}).catch(function() {});
+		var ent = this._extByWidget && this._extByWidget.aps;
+		if (ent && ent.mod && typeof ent.mod.renderCard === 'function') { ent.mod.renderCard(this); return; }
+		var ov = this.ov, box = ov && ov.byId ? ov.byId('zora-aps-body') : null, pill = ov && ov.byId ? ov.byId('zora-aps-pill') : null;
+		if (!box) return;
+		var en = zi18n.isEn();
+		if (!this._extDiscoverTs) { box.innerHTML = emptyBox(esc(zi18n.t('common.loading'))); return; }
+		if (pill) { pill.className = 'badge-pill'; pill.textContent = en ? 'Offline' : '未启用'; }
+		box.innerHTML = this.renderInactiveCard('aps', en ? 'No AP Module Installed' : '未安装 AP 模块', en ? 'Install an AP module in Settings → Modules' : '请在「设置 → 模块」中安装并启用 AP 模块');
+		this.bindHideButtons(box);
 	}
 });

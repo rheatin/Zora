@@ -413,6 +413,16 @@ var viewSpec = {
 		var scopes = this._moduleScopes || {};
 		var deferMs = this._corePainted ? 30 : 260;
 		var list = this.zwidgets.getExternalModules();
+		if (!list.length && typeof this.zwidgets.discoverExternalModules === 'function') {
+			this.scheduleModulePoll('_discover', {
+				intervalMs: 60000,
+				timeoutMs: 5000,
+				deferMs: deferMs,
+				force: false,
+				run: function() { return self.zwidgets.discoverExternalModules(!!force); }
+			});
+			return;
+		}
 		for (var i = 0; i < list.length; i++) {
 			(function(spec) {
 				if (!spec || !spec.id || typeof spec.run !== 'function') return;
@@ -1434,7 +1444,7 @@ var viewSpec = {
 				lSpan.title = tipParts.join(' · ');
 				var lblTxt = isWifi ? (cMeta.bandShort || (bLow.indexOf('6') >= 0 ? '6G' : (bLow.indexOf('5') >= 0 ? '5G' : ((bLow.indexOf('2.4') >= 0 || bLow.indexOf('2g') >= 0) ? '2.4G' : 'Wi-Fi')))) : Ltxt('有线', 'LAN');
 				var linkSvg = isWifi
-					? '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>'
+					? '<svg width="11" height="9" viewBox="3 9.5 18 12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>'
 					: '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>';
 				lSpan.innerHTML = linkSvg + '<span>' + esc(lblTxt) + '</span>';
 				if (refs.ingressEl && refs.ingressEl.parentNode === refs.nameRow) refs.nameRow.insertBefore(lSpan, refs.ingressEl);

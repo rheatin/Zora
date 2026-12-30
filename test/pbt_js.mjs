@@ -4552,21 +4552,20 @@ check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup ho
 	for (const method of ['module_list', 'module_status', 'module_read', 'module_write', 'module_manage']) {
 		assert.ok(rpcSrc.includes("['" + method + "'"), `rpc.js missing fixed broker RPC ${method}`);
 	}
-	const apModSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/modules/ap_ssh.js'), 'utf8');
-	for (const fn of ['callModuleList', 'callModuleStatus', 'callModuleRead', 'callModuleWrite', 'callModuleManage']) {
-		assert.ok(modulesSrc.includes('zrpc.' + fn) || apModSrc.includes('zrpc.' + fn), `modules UI must call zrpc.${fn}`);
+	for (const fn of ['callModuleList', 'callModuleStatus', 'callModuleManage']) {
+		assert.ok(modulesSrc.includes('zrpc.' + fn), `settings/modules.js must call zrpc.${fn}`);
 	}
 	assert.ok(!modulesSrc.includes('data-mod-ui') && !modulesSrc.includes('打开界面') && !modulesSrc.includes('<iframe'), 'settings/modules.js must only expose configuration panels, not an Open UI iframe viewer');
 	for (const needle of ['已安装模块', 'Installed Modules', '模块目录（可下载）', 'Module Catalog', '本地', '远程', 'catalog', 'set_catalog_url', 'upgrade', 'rollback', 'uninstall', 'purge_data']) {
 		assert.ok(modulesSrc.includes(needle), `settings/modules.js missing two-zone module manager hook: ${needle}`);
 	}
-	assert.ok(apModSrc.includes('已配私钥（留空保持不变）'), 'zora/modules/ap_ssh.js must preserve configured SSH key on blank input');
-	assert.ok(modulesSrc.includes('zora-ad-set-card') && modulesSrc.includes('zora-ap-set-card') && modulesSrc.includes('LAZY_CONFIG_MODULES') && apModSrc.includes('ap_upsert') && apModSrc.includes('ap_remove'), 'AutoDirect builtin and lazy AP SSH config module must be wired');
+	assert.ok(modulesSrc.includes('zora-ad-set-card') && modulesSrc.includes('zora-ext-mod-set-card') && modulesSrc.includes('BUILTIN_CONFIG_MODULES') && modulesSrc.includes('validUiModule'), 'AutoDirect builtin and dynamic ui_module loader must be wired');
+	assert.ok(!modulesSrc.includes('zora.ap.ssh') && !modulesSrc.includes('ap_ssh'), 'settings/modules.js must stay 100% plugin-agnostic');
 	assert.ok(!widgetsSrc.includes('SVG_REFRESH'), 'widgets.js must not reference undefined SVG_REFRESH');
 	assert.ok(modulesSrc.includes('未签名') && modulesSrc.includes('Unsigned') && modulesSrc.includes('Enable Unsigned Module?') && modulesSrc.includes('zConfirm'), 'unsigned module enable must require explicit confirmation warning');
 	assert.ok(modulesSrc.includes('Install Unsigned Module?') && modulesSrc.includes('allow_unsigned'), 'unsigned catalog install must require explicit confirmation warning');
 	assert.ok(modulesSrc.includes('模块 broker 暂不可用') && modulesSrc.includes('尚未安装任何 L1 / L2 模块'), 'modules tab must handle broker unavailable and empty states');
-	assert.ok(!modulesSrc.includes('清除已配置私钥？') && !apModSrc.includes('清除已配置私钥？'), 'AP SSH edit must no longer warn that blank key_file clears existing key');
+	assert.ok(!modulesSrc.includes('清除已配置私钥？'), 'settings/modules.js must not carry stale AP SSH warnings');
 
 	// 3) Doctor panel + safe SQLite VACUUM INTO backup/restore hooks
 	assert.ok(rpcSrc.includes("callDoctor: ['doctor']") && systemSrc.includes('zrpc.callDoctor()'), 'system.js must call doctor RPC');
@@ -4630,7 +4629,7 @@ await checkAsync('P6.37b modules fail-closed unsigned, two-zone catalog, and saf
 	assert.ok(!l1CardHtml.includes('data-mod-action="uninstall"'), 'builtin L1 module must NOT show Uninstall button');
 
 	const apCardHtml = buildModuleCard(
-		{ id: 'zora.ap.ssh', kind: 'l2', scope: 'remote', source: 'installed', has_prev: true, enabled: true, verified: true, version: '0.1.0', ui_entry: 'ui/index.html', read_actions: ['ap_list'], write_actions: ['ap_upsert'] },
+		{ id: 'zora.ap.ssh', kind: 'l2', scope: 'remote', source: 'installed', has_prev: true, enabled: true, verified: true, version: '0.1.2', ui_module: 'zora.modules.ap_ssh', ui_entry: 'ui/index.html', read_actions: ['ap_list'], write_actions: ['ap_upsert'] },
 		0,
 		{ 'zora.ap.ssh': { id: 'zora.ap.ssh', version: '0.2.0', update_available: true, arch_supported: true, compatible: true } }
 	);
@@ -4656,30 +4655,32 @@ await checkAsync('P6.37b modules fail-closed unsigned, two-zone catalog, and saf
 	const writeCalls = [], manageCalls = [];
 	const sb2 = createLuciSandbox({
 		rpcHandlers: {
-			module_list: () => ({ success: true, modules: [{ id: 'zora.ap.ssh', kind: 'l2', scope: 'remote', source: 'installed', enabled: true, verified: true }] }),
+			module_list: () => ({ success: true, modules: [{ id: 'zora.demo.ext', kind: 'l2', scope: 'remote', source: 'installed', ui_module: 'zora.modules.demo_ext', enabled: true, verified: true }] }),
 			module_status: () => ({ success: true, state: 'running', enabled: true, verified: true }),
-			module_read: () => ({ success: true, data: { fixture_mode: true, aps: [{ id: 'ap1', name: 'Test AP', host: '192.0.2.1', port: 22, user: 'root', key_configured: true }] } }),
-			module_write: (...args) => { writeCalls.push(args); return { success: true }; },
 			module_manage: (...args) => { manageCalls.push(args); return { success: true, modules: [] }; }
 		}
 	});
 	const mod2 = sb2.load('zora.settings.modules');
-	sb2.ctx.window.L = { require: (name) => Promise.resolve(sb2.load(name)) };
+	const fakeExtMod = {
+		openConfig: (c, card) => { card.innerHTML = '<button id="zora-ext-save">Save</button>192.0.2.1'; return Promise.resolve(); },
+		closeConfig: (c, card) => { card.hidden = true; card.innerHTML = ''; }
+	};
+	sb2.ctx.window.L = { require: (name) => name === 'zora.modules.demo_ext' ? Promise.resolve(fakeExtMod) : Promise.reject(new Error('unexpected ' + name)) };
 	const ctrl = Object.create(mod2);
 	ctrl.section = 'modules';
 	ctrl.bodyEl = makeFakeElement('div');
 	await ctrl.renderModules(true);
 	assert.equal(manageCalls.length, 0, 'renderModules must NEVER auto-fetch catalog on page load');
-	const apCard = makeFakeElement('article'), adCard = makeFakeElement('article');
-	apCard.hidden = true; adCard.hidden = true;
-	const elems = { 'zora-ap-set-card': apCard, 'zora-ad-set-card': adCard };
+	const extCard = makeFakeElement('article'), adCard = makeFakeElement('article');
+	extCard.hidden = true; adCard.hidden = true;
+	const elems = { 'zora-ext-mod-set-card': extCard, 'zora-ad-set-card': adCard };
 	sb2.ctx.document.getElementById = (id) => elems[id] || null;
-	await ctrl._openApConfig();
-	assert.equal(apCard.hidden, false, 'opening AP config must unhide card');
-	assert.ok(apCard.innerHTML.includes('zora-ap-save') && apCard.innerHTML.includes('192.0.2.1'), 'AP config card must render list and upsert form');
-	assert.equal(ctrl._activeModuleConfig, 'zora.ap.ssh');
+	await ctrl._openApConfig('zora.demo.ext', 'zora.modules.demo_ext');
+	assert.equal(extCard.hidden, false, 'opening dynamic ui_module config must unhide card');
+	assert.ok(extCard.innerHTML.includes('zora-ext-save') && extCard.innerHTML.includes('192.0.2.1'), 'dynamic ui_module config card must render');
+	assert.equal(ctrl._activeModuleConfig, 'zora.demo.ext');
 	ctrl._closeApConfig();
-	assert.equal(apCard.hidden, true);
+	assert.equal(extCard.hidden, true);
 	assert.equal(writeCalls.length, 0);
 });
 
@@ -4859,13 +4860,12 @@ await checkAsync('P6.37g 3-lane non-blocking scheduler isolates slow plugins fro
 	assert.ok(ovSrc.includes('timingForScope') && ovSrc.includes('30000 : 15000') && ovSrc.includes('8000 : 4000'), 'scheduleExternalModules must pick default intervalMs/timeoutMs by scope (remote 30s/8s, local 15s/4s)');
 	assert.ok(!/Promise\.all\(\[this\.fetchFastTraffic\(\),\s*slowJob\]\)/.test(ovSrc), '1s fast poll must NEVER block on slow core dashboard refresh');
 	assert.ok(ovSrc.includes('deferMs') && ovSrc.includes('setTimeout(function()'), 'Lane C must defer outside current tick to avoid LuCI rpc.batch() head-of-line blocking');
-	assert.ok(wSrc.includes('if (this._apsPromise) return this._apsPromise;'), 'refreshAps must be single-flight');
+	assert.ok(wSrc.includes('discoverExternalModules: function(') && !wSrc.includes('zora.ap.ssh'), 'widgets.js must discover external modules dynamically via ui_module');
 });
 
-await checkAsync('P6.37h decoupled client link metadata API and UniFi-style AP card convergence', async () => {
+await checkAsync('P6.37h decoupled client link metadata API and plugin-agnostic Zora host UI', async () => {
 	const ovSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
 	const wSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
-	const apModSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/modules/ap_ssh.js'), 'utf8');
 	const cssSrc = fs.readFileSync(path.join(RESOURCES_DIR, '../zora/cascade.css'), 'utf8');
 
 	// Decoupling: Clients renderer reads normalized getClientMeta() only, zero AP plugin coupling.
@@ -4874,9 +4874,10 @@ await checkAsync('P6.37h decoupled client link metadata API and UniFi-style AP c
 	const clPatchEnd = ovSrc.indexOf('updateTrendHeader: function(');
 	const patchBody = (clPatchStart > 0 && clPatchEnd > clPatchStart) ? ovSrc.slice(clPatchStart, clPatchEnd) : ovSrc.slice(clPatchStart, clPatchStart + 4500);
 	assert.ok(patchBody.includes('this.getClientMeta(d.mac)'), '_patchClientCardEl must read normalized getClientMeta(d.mac)');
+	assert.ok(patchBody.includes('viewBox="3 9.5 18 12"'), 'Wi-Fi badge SVG must use tightly centered viewBox');
 	assert.ok(!patchBody.includes('zora.ap.ssh') && !patchBody.includes('ap_stations'), 'Clients renderer must stay decoupled from AP module');
 	assert.ok(clStart > 0 && (!ovSrc.slice(clStart, clPatchStart).includes('zora.ap.ssh')));
-	assert.ok(!wSrc.includes('ap_stations') && !wSrc.includes('ap_radios') && !wSrc.includes('ap_health'), 'widgets.js must NOT inline AP SSH RPC logic');
+	assert.ok(!wSrc.includes('ap_stations') && !wSrc.includes('ap_radios') && !wSrc.includes('ap_health') && !wSrc.includes('ap_ssh'), 'widgets.js must NOT contain AP SSH plugin code');
 
 	// Functional check on setClientMeta/getClientMeta merging & clearing
 	const fnStart = ovSrc.indexOf('setClientMeta: function(');
@@ -4892,11 +4893,6 @@ await checkAsync('P6.37h decoupled client link metadata API and UniFi-style AP c
 	assert.equal(metaObj.getClientMeta('aa:bb:cc:dd:ee:01'), null, 'clearing AP source must remove stale wireless badges');
 	assert.equal(metaObj.getClientMeta('aa:bb:cc:dd:ee:02').link, 'wired', 'clearing one source must preserve other sources');
 
-	// UniFi-style AP card lives in lazy zora/modules/ap_ssh.js
-	assert.ok(apModSrc.includes('publishClientMeta: function(') && apModSrc.includes('ov.setClientMeta(MODULE_ID'), 'ap_ssh.js must publish AP stations via decoupled setClientMeta');
-	assert.ok(apModSrc.includes('zora-ap-radio-load') && apModSrc.includes('zora-ap-radio-bar'), 'AP radio cards must show per-band client load & share bar');
-	assert.ok(apModSrc.includes('data-ap-toggle-stas') && apModSrc.includes('host._apsExpanded'), 'AP station list must be collapsible (default collapsed)');
-	assert.ok(apModSrc.includes('data-ap-jump-weak'), 'AP card must offer weak-signal jump filter');
 	assert.ok(cssSrc.includes('.client-link-badge') && cssSrc.includes('.zora-ap-radio-bar'), 'cascade.css must style link badges and radio load bars');
 });
 

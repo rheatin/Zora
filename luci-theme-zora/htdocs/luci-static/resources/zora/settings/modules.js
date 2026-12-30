@@ -8,19 +8,19 @@
 'require zora.settings.shared as S';
 
 var esc = S.esc, safeCall = S.safeCall, fmtBytes = S.fmtBytes, fmtTime = S.fmtTime, toast = S.toast, AD_TRASH_SVG = S.AD_TRASH_SVG, L = S.L, zConfirm = S.zConfirm, gEl = S.gEl;
-var LAZY_CONFIG_MODULES = { 'zora.ap.ssh': 'zora.modules.ap_ssh' };
-var NATIVE_CONFIG_MODULES = { 'zora.autodirect': 1, 'zora.ap.ssh': 1 };
+var BUILTIN_CONFIG_MODULES = { 'zora.autodirect': 1 };
+function validUiModule(v) { var s = String(v || '').trim(); return /^zora\.modules\.[a-z0-9_]{1,48}$/.test(s) ? s : ''; }
 var DEFAULT_CATALOG_URL = 'https://github.com/rheatin/zora-modules/releases/latest/download/index.json';
 
-function loadLazyConfigModule(ctrl, modId) {
-	var reqPath = LAZY_CONFIG_MODULES[modId];
-	if (!reqPath) return Promise.reject(new Error('No lazy config module for ' + modId));
+function loadLazyConfigModule(ctrl, modId, uiModule) {
+	var reqPath = validUiModule(uiModule);
+	if (!reqPath) return Promise.reject(new Error('No ui_module for ' + modId));
 	if (!ctrl._lazyModCache) ctrl._lazyModCache = Object.create(null);
-	if (ctrl._lazyModCache[modId]) return Promise.resolve(ctrl._lazyModCache[modId]);
+	if (ctrl._lazyModCache[reqPath]) return Promise.resolve(ctrl._lazyModCache[reqPath]);
 	var Lref = (typeof window !== 'undefined' && window.L) || (typeof L !== 'undefined' ? L : null);
 	if (!Lref || typeof Lref.require !== 'function') return Promise.reject(new Error('L.require unavailable'));
 	return Promise.resolve(Lref.require(reqPath)).then(function(mod) {
-		ctrl._lazyModCache[modId] = mod;
+		ctrl._lazyModCache[reqPath] = mod;
 		return mod;
 	});
 }
@@ -130,7 +130,7 @@ function buildModuleCard(m, idx, catalogById) {
 	if (limits.mem_mb != null) limitBits.push(L('内存 ≤ ' + limits.mem_mb + ' MB', 'Memory ≤ ' + limits.mem_mb + ' MB'));
 	if (limits.rpc_timeout_ms != null) limitBits.push('RPC ' + limits.rpc_timeout_ms + ' ms');
 	if (limits.job_timeout_ms != null) limitBits.push(L('任务 ' + limits.job_timeout_ms + ' ms', 'Job ' + limits.job_timeout_ms + ' ms'));
-	var hasCfg = !!NATIVE_CONFIG_MODULES[id];
+	var hasCfg = !!BUILTIN_CONFIG_MODULES[id] || !!validUiModule(m.ui_module || mf.ui_module);
 	var catItem = (catalogById && catalogById[id]) ? catalogById[id] : null;
 	var canUpgrade = !!(catItem && catItem.update_available === true && catItem.arch_supported !== false && catItem.compatible !== false);
 	var hasPrev = m.has_prev === true;
@@ -352,22 +352,21 @@ return baseclass.extend({
 		}
 		var configSlotHtml =
 			'<article class="bento-card zora-set-card" id="zora-ad-set-card" style="grid-column:1 / -1;" hidden></article>' +
-			'<article class="bento-card zora-set-card" id="zora-ap-set-card" style="grid-column:1 / -1;" hidden></article>';
+			'<article class="bento-card zora-set-card" id="zora-ext-mod-set-card" style="grid-column:1 / -1;" hidden></article>';
 		var catalogHtml = renderCatalogZoneHtml(catState);
 		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' + installedHeadHtml + bodyHtml + configSlotHtml + catalogHtml + '</div>';
 		this.bindModulesEvents();
 		var pendingCfg = (typeof window !== 'undefined' && window.__zoraPendingModuleConfig) ? String(window.__zoraPendingModuleConfig) : '';
 		if (pendingCfg) {
 			window.__zoraPendingModuleConfig = null;
-			if (pendingCfg === 'zora.autodirect' && d.available && findModule(this, pendingCfg)) {
-				this._openAutoDirectConfig();
-			} else if (pendingCfg === 'zora.ap.ssh' && d.available && findModule(this, pendingCfg)) {
-				this._openApConfig();
-			}
+			var pMod = d.available ? findModule(this, pendingCfg) : null;
+			if (pendingCfg === 'zora.autodirect' && pMod) this._openAutoDirectConfig();
+			else if (pMod && validUiModule(pMod.ui_module)) this._openApConfig(pendingCfg, pMod.ui_module);
 		} else if (this._activeModuleConfig === 'zora.autodirect' && d.available && findModule(this, 'zora.autodirect')) {
 			this._openAutoDirectConfig();
-		} else if (this._activeModuleConfig === 'zora.ap.ssh' && d.available && findModule(this, 'zora.ap.ssh')) {
-			this._openApConfig();
+		} else if (this._activeModuleConfig && d.available) {
+			var aMod = findModule(this, this._activeModuleConfig);
+			if (aMod && validUiModule(aMod.ui_module)) this._openApConfig(this._activeModuleConfig, aMod.ui_module);
 		}
 	},
 
@@ -398,15 +397,17 @@ return baseclass.extend({
 				if (cfgId === 'zora.autodirect') {
 					if (self._activeModuleConfig === 'zora.autodirect') self._closeAutoDirectConfig();
 					else self._openAutoDirectConfig();
-				} else if (cfgId === 'zora.ap.ssh') {
-					if (self._activeModuleConfig === 'zora.ap.ssh') self._closeApConfig();
-					else self._openApConfig();
+				} else {
+					var targetMod = findModule(self, cfgId);
+					var uiMod = targetMod && validUiModule(targetMod.ui_module);
+					if (self._activeModuleConfig === cfgId) self._closeApConfig();
+					else if (uiMod) self._openApConfig(cfgId, uiMod);
 				}
 				return;
 			}
 			var adClose = t.closest('#zora-ad-set-close');
 			if (adClose) { ev.preventDefault(); self._closeAutoDirectConfig(); return; }
-			var apClose = t.closest('#zora-ap-set-close');
+			var apClose = t.closest('#zora-ap-set-close, #zora-ext-mod-set-close');
 			if (apClose) { ev.preventDefault(); self._closeApConfig(); return; }
 			var actBtn = t.closest('[data-mod-action]');
 			if (actBtn) {
@@ -614,22 +615,27 @@ return baseclass.extend({
 	},
 
 	_closeApConfig: function() {
-		var card = gEl('zora-ap-set-card');
-		var mod = this._lazyModCache && this._lazyModCache['zora.ap.ssh'];
-		if (mod && typeof mod.closeConfig === 'function') { mod.closeConfig(this, card); return; }
-		if (this._activeModuleConfig === 'zora.ap.ssh') this._activeModuleConfig = null;
+		var card = gEl('zora-ext-mod-set-card');
+		var uiMod = this._activeUiModule;
+		var mod = uiMod && this._lazyModCache && this._lazyModCache[uiMod];
+		if (mod && typeof mod.closeConfig === 'function') { mod.closeConfig(this, card); }
+		this._activeUiModule = null;
+		if (this._activeModuleConfig && this._activeModuleConfig !== 'zora.autodirect') this._activeModuleConfig = null;
 		if (card) { card.hidden = true; card.innerHTML = ''; }
 	},
 
-	_openApConfig: function() {
-		var self = this, card = gEl('zora-ap-set-card');
-		if (!card) return Promise.resolve();
+	_openApConfig: function(modId, uiModule) {
+		var self = this, card = gEl('zora-ext-mod-set-card');
+		var targetId = String(modId || '');
+		var reqPath = validUiModule(uiModule);
+		if (!card || !targetId || !reqPath) return Promise.resolve();
 		this._closeAutoDirectConfig();
-		this._activeModuleConfig = 'zora.ap.ssh';
+		this._activeModuleConfig = targetId;
+		this._activeUiModule = reqPath;
 		card.hidden = false;
 		card.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(L('正在加载模块配置…', 'Loading module config…')) + '</div></div>';
-		return loadLazyConfigModule(self, 'zora.ap.ssh').then(function(mod) {
-			if (self._destroyed || self.section !== 'modules' || self._activeModuleConfig !== 'zora.ap.ssh') return;
+		return loadLazyConfigModule(self, targetId, reqPath).then(function(mod) {
+			if (self._destroyed || self.section !== 'modules' || self._activeModuleConfig !== targetId) return;
 			if (mod && typeof mod.openConfig === 'function') return mod.openConfig(self, card);
 		}).catch(function(err) {
 			if (self._destroyed || self.section !== 'modules') return;
@@ -638,11 +644,11 @@ return baseclass.extend({
 	},
 
 	_paintApConfigCard: function(dataInput) {
-		var self = this, card = gEl('zora-ap-set-card');
-		if (!card) return;
-		var cached = this._lazyModCache && this._lazyModCache['zora.ap.ssh'];
+		var self = this, card = gEl('zora-ext-mod-set-card'), reqPath = this._activeUiModule;
+		if (!card || !reqPath) return;
+		var cached = this._lazyModCache && this._lazyModCache[reqPath];
 		if (cached && typeof cached.paintConfigCard === 'function') { cached.paintConfigCard(this, card, dataInput); return; }
-		loadLazyConfigModule(self, 'zora.ap.ssh').then(function(mod) {
+		loadLazyConfigModule(self, this._activeModuleConfig || '', reqPath).then(function(mod) {
 			if (mod && typeof mod.paintConfigCard === 'function') mod.paintConfigCard(self, card, dataInput);
 		}).catch(function() {});
 	},

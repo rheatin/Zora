@@ -30,9 +30,10 @@ use zora_module::{
 
 use crate::autodirect_l1::AutoDirectModule;
 use crate::module_download::{
-    check_free_space, create_stage_dir, fetch_and_verify_catalog, fetch_https_bytes,
-    has_prev_version, host_arch, install_and_control_procd, load_trusted_verifiers,
-    read_catalog_url, save_catalog_url, uninstall_module_files, verify_and_extract_archive,
+    check_free_space, create_stage_dir, detect_luci_module_name, fetch_and_verify_catalog,
+    fetch_https_bytes, has_prev_version, host_arch, install_and_control_procd,
+    load_trusted_verifiers, read_catalog_url, remove_luci_assets, save_catalog_url,
+    sync_luci_assets, uninstall_module_files, verify_and_extract_archive,
 };
 use crate::write_util::{write_json_atomic, write_text_atomic};
 
@@ -403,6 +404,7 @@ impl ModuleBroker {
                     "read_actions": e.manifest.read_actions,
                     "write_actions": e.manifest.write_actions,
                     "ui_entry": e.manifest.ui_entry,
+                    "ui_module": detect_luci_module_name(&self.state_dir.join("modules").join(&e.manifest.id)),
                 }));
             }
         }
@@ -501,6 +503,7 @@ impl ModuleBroker {
             "read_actions": entry.manifest.read_actions,
             "write_actions": entry.manifest.write_actions,
             "ui_entry": entry.manifest.ui_entry,
+            "ui_module": detect_luci_module_name(&self.state_dir.join("modules").join(&entry.manifest.id)),
             "details": details,
         }))
     }
@@ -882,6 +885,7 @@ impl ModuleBroker {
                 let _guard = self.install_lock.lock().await;
                 let _ = install_and_control_procd(target_id, &self.state_dir, "stop");
                 let root = self.state_dir.join("modules");
+                remove_luci_assets(&root.join(target_id));
                 let live_data = root.join(target_id).join("data");
                 let temp_data = root.join(format!(".data-preserve-{target_id}"));
                 let moved_data = if live_data.is_dir() {
@@ -898,6 +902,8 @@ impl ModuleBroker {
                     let _ = fs::rename(&temp_data, &dst_data);
                 }
                 res.map_err(|e| BrokerRpcError::from_module_err(&e))?;
+                sync_luci_assets(&root.join(target_id))
+                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
                 self.sync_installed_manifest(target_id)?;
                 let _ = install_and_control_procd(target_id, &self.state_dir, "install_and_start");
                 let _ = self.reload_l2_manifests();
@@ -1015,6 +1021,9 @@ impl ModuleBroker {
                 })?
                 .map_err(|e| BrokerRpcError::from_module_err(&e))?;
 
+                let installed_dir = self.state_dir.join("modules").join(&report.id);
+                let luci_files = sync_luci_assets(&installed_dir)
+                    .map_err(|e| BrokerRpcError::from_module_err(&e))?;
                 self.sync_installed_manifest(&report.id)?;
                 let _ = install_and_control_procd(&report.id, &self.state_dir, "install_and_start");
                 let _ = self.reload_l2_manifests();
@@ -1024,6 +1033,8 @@ impl ModuleBroker {
                     "id": report.id,
                     "version": report.version,
                     "files_installed": report.files_installed,
+                    "luci_files": luci_files,
+                    "ui_module": detect_luci_module_name(&installed_dir),
                     "verified": verified,
                 }))
             }
@@ -1467,6 +1478,23 @@ mod tests {
         assert!(mod_data.join("secret.json").is_file());
         uninstall_module_files(&dir, "zora.demo.mod", true).unwrap();
         assert!(!dir.join("modules/zora.demo.mod").exists());
+
+        // LuCI JS hot-delivery sync, detection, invalid-name rejection, and removal.
+        let fake_mod = dir.join("modules/zora.demo.ui");
+        let fake_luci_root = dir.join("www-modules");
+        fs::create_dir_all(fake_mod.join("luci")).unwrap();
+        fs::write(fake_mod.join("luci/demo_ui.js"), b"'use strict';\n").unwrap();
+        assert_eq!(
+            detect_luci_module_name(&fake_mod).as_deref(),
+            Some("zora.modules.demo_ui")
+        );
+        let synced = crate::module_download::sync_luci_assets_to(&fake_mod, &fake_luci_root).unwrap();
+        assert_eq!(synced, vec!["demo_ui.js".to_string()]);
+        assert!(fake_luci_root.join("demo_ui.js").is_file());
+        crate::module_download::remove_luci_assets_from(&fake_mod, &fake_luci_root);
+        assert!(!fake_luci_root.join("demo_ui.js").exists());
+        fs::write(fake_mod.join("luci/Bad-Name.js"), b"x").unwrap();
+        assert!(crate::module_download::sync_luci_assets_to(&fake_mod, &fake_luci_root).is_err());
 
         // Read-only broker blocks all manage ops.
         let ro = ModuleBroker::new(dir.clone(), dir.clone(), true);

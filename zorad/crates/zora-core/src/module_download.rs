@@ -28,6 +28,8 @@ pub(crate) const OFFICIAL_MODULES_PUBKEY_HEX: &str =
 
 const L2_SOCKET_REAL_DIR: &str = "/tmp/run/zora-modules";
 const STATIC_UI_BASE_DIR: &str = "/www/luci-static/zora-modules";
+const LUCI_MODULES_DIR: &str = "/www/luci-static/resources/zora/modules";
+const MAX_LUCI_JS_BYTES: u64 = 256 * 1024;
 const INIT_DIR: &str = "/etc/init.d";
 
 static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -382,6 +384,129 @@ pub(crate) fn install_and_control_procd(
     Ok(())
 }
 
+/// Validate a flat LuCI JS module filename (`<name>.js`, lowercase/digit/underscore).
+pub(crate) fn is_valid_luci_js_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".js") else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.len() <= 48
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Detect the first valid `luci/<stem>.js` bundled inside an installed module directory.
+/// Returns its LuCI `L.require` path (`zora.modules.<stem>`).
+pub(crate) fn detect_luci_module_name(mod_dir: &Path) -> Option<String> {
+    let luci_dir = mod_dir.join("luci");
+    let rd = fs::read_dir(&luci_dir).ok()?;
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_valid_luci_js_name(n))
+        .collect();
+    names.sort();
+    let first = names.into_iter().next()?;
+    let path = luci_dir.join(&first);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_LUCI_JS_BYTES {
+        return None;
+    }
+    let stem = first.strip_suffix(".js")?;
+    Some(format!("zora.modules.{stem}"))
+}
+
+/// Atomically copy verified `luci/<name>.js` assets from `mod_dir/luci/` into `luci_root` (`0644`).
+/// Rejects symlinks, subdirectories, invalid filenames, and files > 256 KiB.
+pub(crate) fn sync_luci_assets_to(
+    mod_dir: &Path,
+    luci_root: &Path,
+) -> Result<Vec<String>, ModuleError> {
+    let luci_dir = mod_dir.join("luci");
+    if !luci_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let rd = fs::read_dir(&luci_dir)
+        .map_err(|e| ModuleError::from_io("read module luci dir", e))?;
+    let mut files = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent
+            .file_name()
+            .into_string()
+            .map_err(|_| ModuleError::einval("non-UTF8 filename in luci/"))?;
+        if !is_valid_luci_js_name(&name) {
+            return Err(ModuleError::einval(format!(
+                "invalid luci asset filename '{name}'"
+            )));
+        }
+        let src = ent.path();
+        let meta = fs::symlink_metadata(&src)
+            .map_err(|e| ModuleError::from_io("stat luci asset", e))?;
+        if !meta.file_type().is_file() {
+            return Err(ModuleError::einval(format!(
+                "luci asset '{name}' must be a regular file"
+            )));
+        }
+        if meta.len() > MAX_LUCI_JS_BYTES {
+            return Err(ModuleError::einval(format!(
+                "luci asset '{name}' exceeds {MAX_LUCI_JS_BYTES} bytes"
+            )));
+        }
+        let bytes = fs::read(&src).map_err(|e| ModuleError::from_io("read luci asset", e))?;
+        files.push((name, bytes));
+    }
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    fs::create_dir_all(luci_root)
+        .map_err(|e| ModuleError::from_io("create luci modules dir", e))?;
+    let _ = fs::set_permissions(luci_root, fs::Permissions::from_mode(0o755));
+    let mut installed = Vec::with_capacity(files.len());
+    for (name, bytes) in files {
+        let dst = luci_root.join(&name);
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| ModuleError::einval(format!("luci asset '{name}' must be valid UTF-8")))?;
+        write_text_atomic(&dst, text, 0o644)
+            .map_err(|e| ModuleError::eio(format!("write luci asset '{name}': {e}")))?;
+        installed.push(name);
+    }
+    Ok(installed)
+}
+
+pub(crate) fn sync_luci_assets(mod_dir: &Path) -> Result<Vec<String>, ModuleError> {
+    if !is_openwrt_procd_host() {
+        return Ok(Vec::new());
+    }
+    sync_luci_assets_to(mod_dir, Path::new(LUCI_MODULES_DIR))
+}
+
+/// Remove only the exact `luci/<name>.js` files belonging to `mod_dir` from `luci_root`.
+pub(crate) fn remove_luci_assets_from(mod_dir: &Path, luci_root: &Path) {
+    let luci_dir = mod_dir.join("luci");
+    let Ok(rd) = fs::read_dir(&luci_dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let Ok(name) = ent.file_name().into_string() else {
+            continue;
+        };
+        if !is_valid_luci_js_name(&name) {
+            continue;
+        }
+        let target = luci_root.join(name);
+        if target.is_file() {
+            let _ = fs::remove_file(&target);
+        }
+    }
+}
+
+pub(crate) fn remove_luci_assets(mod_dir: &Path) {
+    if is_openwrt_procd_host() {
+        remove_luci_assets_from(mod_dir, Path::new(LUCI_MODULES_DIR));
+    }
+}
+
 /// Remove installed module payload while preserving `data/` unless `purge_data` is true.
 pub(crate) fn uninstall_module_files(
     state_dir: &Path,
@@ -398,12 +523,13 @@ pub(crate) fn uninstall_module_files(
             .map_err(|e| ModuleError::from_io("remove modules.d manifest", e))?;
     }
     let mod_dir = state_dir.join("modules").join(id);
+    remove_luci_assets(&mod_dir);
     if mod_dir.exists() {
         if purge_data {
             fs::remove_dir_all(&mod_dir)
                 .map_err(|e| ModuleError::from_io("purge module dir", e))?;
         } else {
-            for sub in ["bin", "ui", "fixtures"] {
+            for sub in ["bin", "ui", "luci", "fixtures"] {
                 let p = mod_dir.join(sub);
                 if p.exists() {
                     let _ = fs::remove_dir_all(&p);
