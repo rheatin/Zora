@@ -36,7 +36,7 @@ pub fn extract_udp53_dns_payload(ip_pkt: &[u8]) -> Option<&[u8]> {
             if ip_pkt[9] != 17 {
                 return None;
             }
-            let frag_off = u16::from_be_bytes([ip_pkt[6], ip_pkt[7]]) & 0x1fff;
+            let frag_off = u16::from_be_bytes([ip_pkt[6], ip_pkt[7]]) & 0x3fff;
             if frag_off != 0 {
                 return None;
             }

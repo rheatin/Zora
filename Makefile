@@ -13,6 +13,7 @@ LUCI_TITLE:=Zora Core router control, traffic & QoS daemon
 # Optional plugins (sing-box, honk, openclash, qosmate, lucky, tcpdump, jq) degrade cleanly at runtime.
 LUCI_DEPENDS:=+luci-base +rpcd +nftables +firewall4 +curl
 # Arch-specific package: zora-core bundles /usr/sbin/zorad and must match target arch.
+LUCI_PKGARCH:=$(ARCH_PACKAGES)
 
 define Package/zora-core/conffiles
 /etc/zora/autodirect.json
@@ -23,7 +24,7 @@ endef
 define Package/zora-core/install
 	$(call Package/luci/install/template,$(1),.)
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/www/cgi-bin $(1)/etc/init.d
-	test -x $(PKG_BUILD_DIR)/root/usr/sbin/zorad || { echo "ERROR: zora-core package requires arch-specific /usr/sbin/zorad (inject build-zorad artifact before compile)"; exit 1; }
+	test -s $(PKG_BUILD_DIR)/root/usr/sbin/zorad || { echo "ERROR: zora-core package requires arch-specific /usr/sbin/zorad (inject build-zorad artifact before compile)"; exit 1; }
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zorad $(1)/usr/sbin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zora-autodirect $(1)/usr/sbin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/root/usr/sbin/zora-update $(1)/usr/sbin/

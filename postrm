@@ -4,7 +4,7 @@
 # `postrm purge` / ZORA_PURGE_STATE=1).
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
 case "${1:-}" in
-	purge|uninstall|remove) ;;
+	purge|uninstall) ;;
 	*) [ "${ZORA_PURGE_STATE:-0}" = "1" ] || exit 0 ;;
 esac
 rm -rf /etc/zora
