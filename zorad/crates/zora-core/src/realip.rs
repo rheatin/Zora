@@ -115,25 +115,24 @@ pub fn is_patched(content: &str) -> bool {
     content.contains(MARKER)
 }
 
+fn write_file_0644(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(path)?;
+    f.write_all(content.as_bytes())?;
+    f.flush()
+}
+
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = OsString::from(path.as_os_str());
     tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp_os);
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
+    if let Err(err) = write_file_0644(&tmp, content) {
         let _ = fs::remove_file(&tmp);
         return Err(err.to_string());
     }

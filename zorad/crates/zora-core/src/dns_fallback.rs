@@ -282,7 +282,7 @@ pub fn spawn_af_packet_dns_fallback(
                 sock.0,
                 libc::SOL_SOCKET,
                 libc::SO_ATTACH_FILTER,
-                (&fprog as *const SockFprog).cast::<libc::c_void>(),
+                std::ptr::from_ref(&fprog).cast::<libc::c_void>(),
                 std::mem::size_of::<SockFprog>() as libc::socklen_t,
             )
         };
@@ -305,7 +305,7 @@ pub fn spawn_af_packet_dns_fallback(
                 sock.0,
                 libc::SOL_SOCKET,
                 libc::SO_RCVTIMEO,
-                (&tv as *const libc::timeval).cast::<libc::c_void>(),
+                std::ptr::from_ref(&tv).cast::<libc::c_void>(),
                 std::mem::size_of::<libc::timeval>() as libc::socklen_t,
             )
         };
@@ -331,23 +331,27 @@ pub fn spawn_af_packet_dns_fallback(
                     0,
                 )
             };
-            if n > 0 {
-                let len = (n as usize).min(buf.len());
-                let _ = ingest_ip_packet(&ebpf, &buf[..len]);
-            } else if n < 0 {
-                let err = std::io::Error::last_os_error();
-                let retryable = matches!(
-                    err.raw_os_error(),
-                    Some(code)
-                        if code == libc::EAGAIN
-                            || code == libc::EWOULDBLOCK
-                            || code == libc::EINTR
-                );
-                if retryable {
-                    continue;
+            match n.cmp(&0) {
+                std::cmp::Ordering::Greater => {
+                    let len = (n as usize).min(buf.len());
+                    let _ = ingest_ip_packet(&ebpf, &buf[..len]);
                 }
-                debug!(error = %err, "AF_PACKET passive DNS recv error; stopping");
-                break;
+                std::cmp::Ordering::Less => {
+                    let err = std::io::Error::last_os_error();
+                    let retryable = matches!(
+                        err.raw_os_error(),
+                        Some(code)
+                            if code == libc::EAGAIN
+                                || code == libc::EWOULDBLOCK
+                                || code == libc::EINTR
+                    );
+                    if retryable {
+                        continue;
+                    }
+                    debug!(error = %err, "AF_PACKET passive DNS recv error; stopping");
+                    break;
+                }
+                std::cmp::Ordering::Equal => {}
             }
         }
         debug!("AF_PACKET passive DNS fallback stopped cleanly");

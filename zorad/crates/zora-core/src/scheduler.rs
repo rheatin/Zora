@@ -2198,6 +2198,19 @@ impl ZoraDispatcher {
         self.handle_dnsmasq_query_at(now_unix_secs(), dq);
     }
 
+    pub(crate) fn handle_dnsmasq_reply_line(&self, line: &str) {
+        if self.ebpf.is_active() {
+            return;
+        }
+        let Some(parsed) = crate::dns_fallback::parse_dnsmasq_reply_line(line) else {
+            return;
+        };
+        let feat = self.load_features();
+        if self.feature_enabled(&feat, "dns_learn") {
+            self.ebpf.record_dns_sample(0, &parsed);
+        }
+    }
+
     fn handle_dnsmasq_query_at(&self, now: u64, dq: &ParsedDnsmasqQuery) {
         let snap = self.load_blocked_domains_snapshot();
         let Some(matched_rule) = match_blocked_domain(&snap, now, &dq.domain) else {
@@ -6209,14 +6222,8 @@ fn spawn_logread_watcher_with_cmd(
                                     let _ = dispatcher.handle_logread_event(&ev).await;
                                 } else if let Some(dq) = parse_dnsmasq_query_line(&line) {
                                     dispatcher.handle_dnsmasq_query(&dq);
-                                } else if let Some(parsed) = (!dispatcher.ebpf.is_active())
-                                    .then(|| crate::dns_fallback::parse_dnsmasq_reply_line(&line))
-                                    .flatten()
-                                {
-                                    let feat = dispatcher.load_features();
-                                    if dispatcher.feature_enabled(&feat, "dns_learn") {
-                                        dispatcher.ebpf.record_dns_sample(0, &parsed);
-                                    }
+                                } else {
+                                    dispatcher.handle_dnsmasq_reply_line(&line);
                                 }
                             }
                             Ok(None) => {
