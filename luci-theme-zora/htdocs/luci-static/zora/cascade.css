@@ -5079,7 +5079,8 @@ html[data-zora-mode="dark"] .zora-ap-kpi, html[data-darkmode="true"] .zora-ap-kp
 .zora-ap-bar-fill { height: 100%; border-radius: 99px; background: var(--accent); transition: width 240ms var(--ease-out); }
 .zora-ap-bar-fill.is-warn { background: var(--warn); }
 .zora-ap-bar-fill.is-danger { background: var(--danger); }
-.zora-ap-radios { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; }
+.zora-ap-radios { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+@media (max-width: 480px) { .zora-ap-radios { grid-template-columns: 1fr; } }
 .zora-ap-radio { display: flex; flex-direction: column; gap: 3px; padding: 6px 9px; border-radius: 9px; background: var(--surface-pure); border: 1px solid var(--hairline); min-width: 0; }
 html[data-zora-mode="dark"] .zora-ap-radio, html[data-darkmode="true"] .zora-ap-radio { background: rgba(255, 255, 255, 0.03); border-color: rgba(255, 255, 255, 0.07); }
 .zora-ap-radio-top { display: flex; align-items: center; gap: 6px; min-width: 0; }

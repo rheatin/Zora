@@ -4902,7 +4902,7 @@ return baseclass.extend({
 		var self = this;
 		var hasRealMlo = function(v) {
 			var s = String(v == null ? '' : v).trim().toLowerCase();
-			return !!s && s !== 'none' && s !== 'disabled' && s !== 'false' && s !== '0' && s !== '-';
+			return !!s && s !== 'none' && s !== 'no' && s !== 'disabled' && s !== 'false' && s !== '0' && s !== '-';
 		};
 		var bandColor = function(b) {
 			var s = String(b || '').toLowerCase();
@@ -4924,17 +4924,22 @@ return baseclass.extend({
 		var rByAp = {}; radios.forEach(function(r) { if (r && r.ap_id) { if (!rByAp[r.ap_id]) rByAp[r.ap_id] = []; rByAp[r.ap_id].push(r); } });
 		var sByAp = {}; stations.forEach(function(s) { if (s && s.ap_id) { if (!sByAp[s.ap_id]) sByAp[s.ap_id] = []; sByAp[s.ap_id].push(s); } });
 
-		var maxNodes = Math.max(2, stations.length, aps.length);
-		var W = 580, rowH = 54, padY = 26;
-		var H = Math.max(220, Math.min(460, padY * 2 + maxNodes * rowH + Math.max(0, aps.length - 1) * 18));
+		// Group into band buckets when many stations (>6) so real 20+ device APs stay crisp and non-overlapping
+		var useGrouped = stations.length > 6;
+		var bandOrder = ['6GHz', '5GHz', '2.4GHz'];
+		var maxNodes = useGrouped ? Math.max(2, bandOrder.length) : Math.max(2, stations.length, aps.length);
+		var W = 580, rowH = useGrouped ? 64 : 54, padY = 26;
+		var H = Math.max(220, Math.min(360, padY * 2 + maxNodes * rowH + Math.max(0, aps.length - 1) * 18));
 		var rx = 14, rw = 108, rh = 58, ry = (H - rh) / 2;
 		var ax = 178, aw = 146, ah = 60;
-		var sx = 412, sw = 156, sh = 42;
+		var sx = 412, sw = 156, sh = useGrouped ? 48 : 42;
 
 		var paths = [];
 		var nodes = [];
 		var staSlot = 0;
-		var totalSta = Math.max(1, stations.length);
+		var activeGroups = useGrouped ? bandOrder.filter(function(b) { return stations.some(function(s) { return String(s.band || '') === b; }); }) : [];
+		if (useGrouped && !activeGroups.length) activeGroups = ['Wi-Fi'];
+		var totalSta = useGrouped ? Math.max(1, activeGroups.length) : Math.max(1, stations.length);
 		var staSpan = Math.max(rh, H - padY * 2);
 		var apSlotGap = aps.length > 1 ? ((H - padY * 2 - aps.length * ah) / Math.max(1, aps.length - 1)) : 0;
 
@@ -4955,9 +4960,13 @@ return baseclass.extend({
 			var online = String(h.status || '').toLowerCase() === 'online';
 			var apStas = (sByAp[ap.id] || []).slice().sort(function(a, b) {
 				var rk = function(x) { var b0 = String(x.band || '').toLowerCase(); return b0.indexOf('6') >= 0 ? 0 : (b0.indexOf('5') >= 0 ? 1 : 2); };
-				return rk(a) - rk(b) || (Number(b.rssi) || -999) - (Number(a.rssi) || -999);
+				return rk(a) - rk(b) || (Number(b.rssi || b.snr) || -999) - (Number(a.rssi || a.snr) || -999);
 			});
-			var apRads = rByAp[ap.id] || [];
+			var apRads = (rByAp[ap.id] || []).filter(function(r) {
+				var ifn = String(r && r.iface || '').toLowerCase();
+				return !/^(wifi|bh|hostap|mld-)/.test(ifn) && !!String(r && r.ssid || '').trim();
+			});
+			var radCount = apRads.length || (rByAp[ap.id] || []).length;
 			var ay = aps.length === 1 ? ((H - ah) / 2) : (padY + ai * (ah + apSlotGap));
 			var x1 = rx + rw, y1 = ry + rh / 2, x2 = ax, y2 = ay + ah / 2;
 			var cx = (x1 + x2) / 2;
@@ -4967,7 +4976,7 @@ return baseclass.extend({
 			);
 			var apMeta = [];
 			if (h.max_temp_c != null && isFinite(Number(h.max_temp_c))) apMeta.push(Number(h.max_temp_c).toFixed(0) + '°C');
-			apMeta.push(apRads.length + (en ? 'R' : '射频'));
+			apMeta.push(radCount + (en ? 'R' : '射频'));
 			nodes.push(
 				'<g class="zora-apf-node is-ap">' +
 					'<rect x="' + ax + '" y="' + ay + '" width="' + aw + '" height="' + ah + '" rx="12"/>' +
@@ -4977,40 +4986,71 @@ return baseclass.extend({
 				'</g>'
 			);
 
-			apStas.forEach(function(st) {
-				var idx = staSlot++;
-				var cy = padY + (staSpan / totalSta) * (idx + 0.5);
-				var sy = cy - sh / 2;
-				var sx1 = ax + aw, sy1 = ay + ah / 2, sx2 = sx, sy2 = cy;
-				var scx = (sx1 + sx2) / 2;
-				var col = bandColor(st.band);
-				var mloOn = hasRealMlo(st.mlo);
-				var mbps = Number(st.txrate_mbps || st.rxrate_mbps || 0);
-				var swLine = Math.max(1.4, Math.min(3.4, mbps > 0 ? (1.2 + Math.log10(mbps + 10) * 0.55) : 1.6));
-				var edgeLbl = [st.band || '', mloOn ? 'MLO' : ''].filter(Boolean).join(' · ');
-				var lblY = sy2 < sy1 ? (sy2 - 10) : (sy2 > sy1 ? (sy2 + 17) : (sy2 - 10));
-				paths.push(
-					'<path class="zora-apf-edge is-wifi' + (mloOn ? ' is-mlo' : '') + '" d="M' + sx1 + ',' + sy1 + ' C' + scx + ',' + sy1 + ' ' + scx + ',' + sy2 + ' ' + sx2 + ',' + sy2 + '" stroke="' + col + '" stroke-width="' + swLine.toFixed(2) + '"/>' +
-					'<circle cx="' + sx2 + '" cy="' + sy2 + '" r="3" fill="' + col + '"/>' +
-					(edgeLbl ? ('<text x="' + (sx2 - 10) + '" y="' + lblY.toFixed(1) + '" text-anchor="end" class="zora-apf-edge-lbl mono" fill="' + col + '">' + esc(edgeLbl) + '</text>') : '')
-				);
-				var cli = self._lookupApClient(st.mac);
-				var nameTxt = trunc((cli && cli.name) ? cli.name : (st.mac || '—'), 18);
-				var gen = fmtModeShort(st.mode);
-				var rateTxt = st.txrate || (st.txrate_mbps ? (Math.round(st.txrate_mbps) + 'M') : '');
-				var rssiTxt = (st.rssi != null && isFinite(Number(st.rssi))) ? (Math.round(Number(st.rssi)) + 'dBm') : '';
-				var subTxt = [gen, rssiTxt, rateTxt].filter(Boolean).join(' · ');
-				var clickAttrs = (cli && (cli.ip || cli.mac))
-					? (' data-ap-open-ip="' + esc(cli.ip || '') + '" data-ap-open-mac="' + esc(cli.mac || st.mac || '') + '" style="cursor:pointer;"')
-					: '';
-				nodes.push(
-					'<g class="zora-apf-node is-sta' + (cli ? ' is-linked' : '') + '"' + clickAttrs + '>' +
-						'<rect x="' + sx + '" y="' + sy + '" width="' + sw + '" height="' + sh + '" rx="10" stroke-opacity="0.45"/>' +
-						'<text x="' + (sx + 10) + '" y="' + (sy + 18) + '" class="zora-apf-sta-name' + (cli && cli.name ? '' : ' mono') + '">' + esc(nameTxt) + '</text>' +
-						'<text x="' + (sx + 10) + '" y="' + (sy + 33) + '" class="zora-apf-sub mono">' + esc(subTxt || '—') + '</text>' +
-					'</g>'
-				);
-			});
+			if (useGrouped) {
+				activeGroups.forEach(function(bandName) {
+					var grpStas = apStas.filter(function(s) { return bandName === 'Wi-Fi' || String(s.band || '') === bandName; });
+					if (!grpStas.length) return;
+					var idx = staSlot++;
+					var cy = padY + (staSpan / totalSta) * (idx + 0.5);
+					var sy = cy - sh / 2;
+					var sx1 = ax + aw, sy1 = ay + ah / 2, sx2 = sx, sy2 = cy;
+					var scx = (sx1 + sx2) / 2;
+					var col = bandColor(bandName);
+					var radMatch = apRads.find(function(r) { return String(r.band || '') === bandName && !/^mimesh/i.test(String(r.ssid || '')); }) || {};
+					var maxMbps = grpStas.reduce(function(m, s) { return Math.max(m, Number(s.txrate_mbps || s.rxrate_mbps || 0)); }, 0);
+					var swLine = Math.max(1.8, Math.min(4.2, 1.4 + Math.log10(grpStas.length + 1) * 1.4));
+					var lblY = sy2 < sy1 ? (sy2 - 10) : (sy2 > sy1 ? (sy2 + 17) : (sy2 - 10));
+					var edgeLbl = grpStas.length + (en ? ' dev' : ' 台');
+					var grpSub = [radMatch.channel != null ? ('CH' + radMatch.channel) : '', radMatch.width_mhz ? (radMatch.width_mhz + 'M') : '', maxMbps > 0 ? ('≤' + Math.round(maxMbps) + 'M') : ''].filter(Boolean).join(' · ');
+					paths.push(
+						'<path class="zora-apf-edge is-wifi" d="M' + sx1 + ',' + sy1 + ' C' + scx + ',' + sy1 + ' ' + scx + ',' + sy2 + ' ' + sx2 + ',' + sy2 + '" stroke="' + col + '" stroke-width="' + swLine.toFixed(2) + '"/>' +
+						'<circle cx="' + sx2 + '" cy="' + sy2 + '" r="3.2" fill="' + col + '"/>' +
+						'<text x="' + (sx2 - 10) + '" y="' + lblY.toFixed(1) + '" text-anchor="end" class="zora-apf-edge-lbl mono" fill="' + col + '">' + esc(edgeLbl) + '</text>'
+					);
+					nodes.push(
+						'<g class="zora-apf-node is-sta">' +
+							'<rect x="' + sx + '" y="' + sy + '" width="' + sw + '" height="' + sh + '" rx="10" stroke-opacity="0.55"/>' +
+							'<text x="' + (sx + 10) + '" y="' + (sy + 19) + '" class="zora-apf-sta-name" fill="' + col + '">' + esc(trunc(bandName + (radMatch.ssid ? (' · ' + radMatch.ssid) : ''), 20)) + '</text>' +
+							'<text x="' + (sx + 10) + '" y="' + (sy + 36) + '" class="zora-apf-sub mono">' + esc(grpSub || (grpStas.length + (en ? ' clients' : ' 终端'))) + '</text>' +
+						'</g>'
+					);
+				});
+			} else {
+				apStas.forEach(function(st) {
+					var idx = staSlot++;
+					var cy = padY + (staSpan / totalSta) * (idx + 0.5);
+					var sy = cy - sh / 2;
+					var sx1 = ax + aw, sy1 = ay + ah / 2, sx2 = sx, sy2 = cy;
+					var scx = (sx1 + sx2) / 2;
+					var col = bandColor(st.band);
+					var mloOn = hasRealMlo(st.mlo);
+					var mbps = Number(st.txrate_mbps || st.rxrate_mbps || 0);
+					var swLine = Math.max(1.4, Math.min(3.4, mbps > 0 ? (1.2 + Math.log10(mbps + 10) * 0.55) : 1.6));
+					var edgeLbl = [st.band || '', mloOn ? 'MLO' : ''].filter(Boolean).join(' · ');
+					var lblY = sy2 < sy1 ? (sy2 - 10) : (sy2 > sy1 ? (sy2 + 17) : (sy2 - 10));
+					paths.push(
+						'<path class="zora-apf-edge is-wifi' + (mloOn ? ' is-mlo' : '') + '" d="M' + sx1 + ',' + sy1 + ' C' + scx + ',' + sy1 + ' ' + scx + ',' + sy2 + ' ' + sx2 + ',' + sy2 + '" stroke="' + col + '" stroke-width="' + swLine.toFixed(2) + '"/>' +
+						'<circle cx="' + sx2 + '" cy="' + sy2 + '" r="3" fill="' + col + '"/>' +
+						(edgeLbl ? ('<text x="' + (sx2 - 10) + '" y="' + lblY.toFixed(1) + '" text-anchor="end" class="zora-apf-edge-lbl mono" fill="' + col + '">' + esc(edgeLbl) + '</text>') : '')
+					);
+					var cli = self._lookupApClient(st.mac);
+					var nameTxt = trunc((cli && cli.name) ? cli.name : (st.mac || '—'), 18);
+					var gen = fmtModeShort(st.mode);
+					var rateTxt = st.txrate || (st.txrate_mbps ? (Math.round(st.txrate_mbps) + 'M') : '');
+					var sigTxt = (st.rssi != null && isFinite(Number(st.rssi))) ? (Math.round(Number(st.rssi)) + 'dBm') : (st.snr != null ? ('SNR ' + Math.round(Number(st.snr))) : '');
+					var subTxt = [gen, sigTxt, rateTxt].filter(Boolean).join(' · ');
+					var clickAttrs = (cli && (cli.ip || cli.mac))
+						? (' data-ap-open-ip="' + esc(cli.ip || '') + '" data-ap-open-mac="' + esc(cli.mac || st.mac || '') + '" style="cursor:pointer;"')
+						: '';
+					nodes.push(
+						'<g class="zora-apf-node is-sta' + (cli ? ' is-linked' : '') + '"' + clickAttrs + '>' +
+							'<rect x="' + sx + '" y="' + sy + '" width="' + sw + '" height="' + sh + '" rx="10" stroke-opacity="0.45"/>' +
+							'<text x="' + (sx + 10) + '" y="' + (sy + 18) + '" class="zora-apf-sta-name' + (cli && cli.name ? '' : ' mono') + '">' + esc(nameTxt) + '</text>' +
+							'<text x="' + (sx + 10) + '" y="' + (sy + 33) + '" class="zora-apf-sub mono">' + esc(subTxt || '—') + '</text>' +
+						'</g>'
+					);
+				});
+			}
 		});
 
 		var legend =
@@ -5055,7 +5095,7 @@ return baseclass.extend({
 		var radios = Array.isArray(d.radios) ? d.radios : [], stations = Array.isArray(d.stations) ? d.stations : [];
 		var hasRealMlo = function(v) {
 			var s = String(v == null ? '' : v).trim().toLowerCase();
-			return !!s && s !== 'none' && s !== 'disabled' && s !== 'false' && s !== '0' && s !== '-';
+			return !!s && s !== 'none' && s !== 'no' && s !== 'disabled' && s !== 'false' && s !== '0' && s !== '-';
 		};
 		var maxTemp = 0, onlineCnt = 0;
 		health.forEach(function(h) {
@@ -5109,13 +5149,71 @@ return baseclass.extend({
 			var days = Math.floor(n / 86400), hrs = Math.floor((n % 86400) / 3600), mins = Math.floor((n % 3600) / 60);
 			return days > 0 ? (days + 'd ' + hrs + 'h') : (hrs > 0 ? (hrs + 'h ' + mins + 'm') : (Math.max(1, mins) + 'm'));
 		};
+		var normMemMb = function(v) {
+			var n = Number(v);
+			if (!isFinite(n) || n <= 0) return null;
+			return n > 16384 ? (n / 1024) : n;
+		};
+		var hasRealMld = function(v) {
+			var s = String(v || '').trim().toLowerCase();
+			return !!s && s !== '00:00:00:00:00:00' && s !== 'none';
+		};
+		var filterVisibleRadios = function(list) {
+			var userSsids = list.filter(function(r) {
+				var ifn = String(r && r.iface || '').toLowerCase();
+				var ssid = String(r && r.ssid || '').trim();
+				if (/^(wifi|bh|hostap|mld-)/.test(ifn)) return false;
+				return !!ssid && !/^mimesh/i.test(ssid);
+			});
+			if (userSsids.length) return userSsids;
+			var withSsid = list.filter(function(r) {
+				var ifn = String(r && r.iface || '').toLowerCase();
+				if (/^(wifi|bh|hostap|mld-)/.test(ifn)) return false;
+				return !!String(r && r.ssid || '').trim();
+			});
+			return withSsid.length ? withSsid : list;
+		};
 		var fmtMode = function(m) {
 			var s = String(m || '').toLowerCase();
+			if (!s || s === 'wme') return '';
 			if (s.indexOf('11be') >= 0 || s.indexOf('eht') >= 0) return 'Wi-Fi 7';
 			if (s.indexOf('11ax') >= 0 || s.indexOf('he') >= 0) return 'Wi-Fi 6';
 			if (s.indexOf('11ac') >= 0 || s.indexOf('vht') >= 0) return 'Wi-Fi 5';
 			if (s.indexOf('11n') >= 0 || s.indexOf('ht') >= 0) return 'Wi-Fi 4';
-			return m ? String(m).toUpperCase() : '';
+			if (s.indexOf('11g') >= 0) return 'Wi-Fi 3';
+			if (s.indexOf('11a') >= 0 || s.indexOf('11b') >= 0) return '802.11';
+			return '';
+		};
+		var fmtNss = function(txN, rxN) {
+			var t = Number(txN), r = Number(rxN);
+			var okT = isFinite(t) && t >= 1 && t <= 8;
+			var okR = isFinite(r) && r >= 1 && r <= 8;
+			if (okT && okR) return t + '×' + r;
+			if (okT) return t + '×' + t;
+			if (okR) return r + '×' + r;
+			return '';
+		};
+		var sigInfoOf = function(st) {
+			var rssi = Number(st && st.rssi);
+			if (st && st.rssi != null && isFinite(rssi)) {
+				if (rssi >= -55) return { level: 4, cls: 'is-ok', text: Math.round(rssi) + ' dBm' };
+				if (rssi >= -65) return { level: 3, cls: 'is-ok', text: Math.round(rssi) + ' dBm' };
+				if (rssi >= -75) return { level: 2, cls: 'is-warn', text: Math.round(rssi) + ' dBm' };
+				return { level: 1, cls: 'is-danger', text: Math.round(rssi) + ' dBm' };
+			}
+			var snr = Number(st && st.snr);
+			if (st && st.snr != null && isFinite(snr) && snr > 0) {
+				if (snr >= 38) return { level: 4, cls: 'is-ok', text: 'SNR ' + Math.round(snr) + 'dB' };
+				if (snr >= 28) return { level: 3, cls: 'is-ok', text: 'SNR ' + Math.round(snr) + 'dB' };
+				if (snr >= 18) return { level: 2, cls: 'is-warn', text: 'SNR ' + Math.round(snr) + 'dB' };
+				return { level: 1, cls: 'is-danger', text: 'SNR ' + Math.round(snr) + 'dB' };
+			}
+			return { level: 0, cls: '', text: '—' };
+		};
+		var signalBarsHtml = function(info) {
+			var h = '';
+			for (var i = 1; i <= 4; i++) h += '<span class="zora-ap-bar' + (i <= info.level ? ' is-on' : '') + '"></span>';
+			return '<span class="zora-ap-bars ' + info.cls + '" aria-hidden="true">' + h + '</span>';
 		};
 		var bandCls = function(b) {
 			var s = String(b || '').toLowerCase();
@@ -5131,19 +5229,6 @@ return baseclass.extend({
 			if (s.indexOf('2.4') >= 0 || s.indexOf('2g') >= 0) return 2;
 			return 3;
 		};
-		var rssiInfo = function(rssi) {
-			var v = Number(rssi);
-			if (!isFinite(v)) return { level: 0, cls: '', text: '—' };
-			if (v >= -55) return { level: 4, cls: 'is-ok', text: Math.round(v) + ' dBm' };
-			if (v >= -65) return { level: 3, cls: 'is-ok', text: Math.round(v) + ' dBm' };
-			if (v >= -75) return { level: 2, cls: 'is-warn', text: Math.round(v) + ' dBm' };
-			return { level: 1, cls: 'is-danger', text: Math.round(v) + ' dBm' };
-		};
-		var signalBarsHtml = function(info) {
-			var h = '';
-			for (var i = 1; i <= 4; i++) h += '<span class="zora-ap-bar' + (i <= info.level ? ' is-on' : '') + '"></span>';
-			return '<span class="zora-ap-bars ' + info.cls + '" aria-hidden="true">' + h + '</span>';
-		};
 		var wifiGlyphSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>';
 		var activeFilter = String(this._apsBandFilter || 'all');
 		var hById = {}; health.forEach(function(h) { if (h && h.ap_id) hById[h.ap_id] = h; });
@@ -5151,11 +5236,17 @@ return baseclass.extend({
 		var apHtml = aps.map(function(ap) {
 			var h = hById[ap.id] || {};
 			var online = String(h.status || '').toLowerCase() === 'online';
-			var apRadios = radios.filter(function(r) { return r.ap_id === ap.id; }).slice().sort(function(a, b) { return bandRank(a.band) - bandRank(b.band); });
+			var allApRadios = radios.filter(function(r) { return r.ap_id === ap.id; });
+			var hasMeshBackhaul = allApRadios.some(function(r) { return String(r.mimesh || r.mesh || '').toLowerCase() === 'enabled' || /^mimesh/i.test(String(r.ssid || '')); });
+			var apRadios = filterVisibleRadios(allApRadios).slice().sort(function(a, b) {
+				return bandRank(a.band) - bandRank(b.band);
+			});
 			var allStas = stations.filter(function(s) { return s.ap_id === ap.id; }).slice().sort(function(a, b) {
 				var dr = bandRank(a.band) - bandRank(b.band);
 				if (dr !== 0) return dr;
-				return (Number(b.rssi) || -999) - (Number(a.rssi) || -999);
+				var sa = a.rssi != null ? Number(a.rssi) : (Number(a.snr) || -999);
+				var sb = b.rssi != null ? Number(b.rssi) : (Number(b.snr) || -999);
+				return sb - sa;
 			});
 			var mloCnt = allStas.filter(function(s) { return hasRealMlo(s.mlo); }).length;
 			var bandsPresent = [];
@@ -5173,8 +5264,8 @@ return baseclass.extend({
 				return String(s.band || '').trim() === effFilter;
 			});
 
-			var memUsed = Number(h.memory_used_mb), memTot = Number(h.memory_total_mb);
-			var memPct = (isFinite(memUsed) && isFinite(memTot) && memTot > 0) ? Math.min(100, Math.round(memUsed * 100 / memTot)) : null;
+			var memUsed = normMemMb(h.memory_used_mb), memTot = normMemMb(h.memory_total_mb);
+			var memPct = (memUsed != null && memTot != null && memTot > 0) ? Math.min(100, Math.round(memUsed * 100 / memTot)) : null;
 			var memCls = memPct != null ? (memPct >= 90 ? 'is-danger' : (memPct >= 75 ? 'is-warn' : '')) : '';
 			var tempNum = (h.max_temp_c != null && isFinite(Number(h.max_temp_c))) ? Number(h.max_temp_c) : null;
 			var tempCls = tempNum != null ? (tempNum >= 80 ? 'is-danger' : (tempNum >= 65 ? 'is-warn' : 'is-ok')) : '';
@@ -5209,7 +5300,7 @@ return baseclass.extend({
 
 			var radiosHtml = apRadios.length ? ('<div class="zora-ap-radios">' + apRadios.map(function(r) {
 				var bc = bandCls(r.band);
-				var meshOn = String(r.mimesh || r.mesh || '').toLowerCase() === 'enabled';
+				var meshOn = String(r.mimesh || r.mesh || '').toLowerCase() === 'enabled' || /^mimesh/i.test(String(r.ssid || ''));
 				var spec = [
 					r.channel != null ? ('CH' + r.channel) : '',
 					r.width_mhz ? (r.width_mhz + 'MHz') : '',
@@ -5221,7 +5312,7 @@ return baseclass.extend({
 						'<span class="zora-ap-band ' + bc + '">' + esc(r.band || r.iface || 'Wi-Fi') + '</span>' +
 						'<span class="zora-ap-ssid" title="' + esc(r.ssid || '') + '">' + esc(r.ssid || r.iface || '—') + '</span>' +
 						(meshOn ? '<span class="badge-pill is-xs is-ok">Mesh</span>' : '') +
-						(r.mld_addr ? ('<span class="badge-pill is-xs" title="MLD ' + esc(r.mld_addr) + '">MLD</span>') : '') +
+						(hasRealMld(r.mld_addr) ? ('<span class="badge-pill is-xs" title="MLD ' + esc(r.mld_addr) + '">MLD</span>') : '') +
 					'</div>' +
 					'<div class="zora-ap-radio-bot mono tabular">' +
 						'<span>' + esc(spec || '—') + '</span>' +
@@ -5240,10 +5331,10 @@ return baseclass.extend({
 
 			var staRowsHtml = filteredStas.length ? filteredStas.map(function(s) {
 				var cli = self._lookupApClient(s.mac);
-				var ri = rssiInfo(s.rssi);
+				var ri = sigInfoOf(s);
 				var gen = fmtMode(s.mode);
 				var mloReal = hasRealMlo(s.mlo);
-				var nssTxt = (s.tx_nss && s.rx_nss) ? (s.tx_nss + '×' + s.rx_nss) : '';
+				var nssTxt = fmtNss(s.tx_nss, s.rx_nss);
 				var txR = s.txrate || (s.txrate_mbps ? (Math.round(s.txrate_mbps) + 'M') : '');
 				var rxR = s.rxrate || (s.rxrate_mbps ? (Math.round(s.rxrate_mbps) + 'M') : '');
 				var rateTxt = (txR && rxR && txR !== rxR) ? ('↓' + txR + ' ↑' + rxR) : (txR || rxR || '—');
@@ -5253,7 +5344,7 @@ return baseclass.extend({
 				if (cli && cli.ip) metaParts.push(cli.ip);
 				if (cli && cli.name && s.mac) metaParts.push(s.mac);
 				if (s.chan != null) metaParts.push('CH' + s.chan);
-				if (s.snr != null && isFinite(Number(s.snr))) metaParts.push('SNR ' + Math.round(Number(s.snr)) + 'dB');
+				if (s.rssi != null && s.snr != null && isFinite(Number(s.snr))) metaParts.push('SNR ' + Math.round(Number(s.snr)) + 'dB');
 				if (s.assoc_time) metaParts.push(s.assoc_time);
 				else if (s.assoc_time_sec) metaParts.push(fmtUp(s.assoc_time_sec));
 				var clickable = !!(cli && (cli.ip || cli.mac));
@@ -5290,6 +5381,7 @@ return baseclass.extend({
 					'</div>' +
 					'<div class="zora-ap-head-right">' +
 						demoHint +
+						(hasMeshBackhaul ? '<span class="badge-pill is-xs">Mesh</span>' : '') +
 						'<span class="badge-pill is-xs ' + (online ? 'is-ok' : 'is-warn') + '">' + esc(online ? (en ? 'Online' : '在线') : (h.status || '—')) + '</span>' +
 					'</div>' +
 				'</div>' +
