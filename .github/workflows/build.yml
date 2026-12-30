@@ -51,6 +51,10 @@ jobs:
         run: |
           PBT_RUNS=100 node test/pbt_js.mjs
 
+      - name: Check OpenAPI v4 contract drift
+        run: |
+          node test/check_openapi.mjs
+
   build-zorad:
     name: Build zorad static musl (${{ matrix.arch }})
     needs: test

@@ -5,6 +5,11 @@ members = [
     "crates/zora-ebpf",
     "crates/zora-api",
     "crates/zora-core",
+    "crates/zora-module",
+    "crates/zora-module-example",
+    "crates/zora-ctnetlink",
+    "crates/zora-logs-db",
+    "crates/zora-device-id",
 ]
 resolver = "2"
 

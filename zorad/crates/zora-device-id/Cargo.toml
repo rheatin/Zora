@@ -5,7 +5,5 @@ edition = "2021"
 license = "MIT"
 description = "Opaque device identity, dual-stack resolver, reversible merge engine and safe nftables match emitter for Zora v4"
 
-[workspace]
-
 [dependencies]
 sha2 = "0.10"

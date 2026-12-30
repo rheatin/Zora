@@ -5,8 +5,6 @@ edition = "2021"
 license = "MIT"
 description = "Zora v4 standalone module SDK: manifest validation, broker ACL, UDS L2 protocol, path confinement, atomic installer, supervisor and signature verification"
 
-[workspace]
-
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
