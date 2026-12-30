@@ -378,7 +378,14 @@ impl ZoraDispatcher {
             .and_then(|d| d.get("ts"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let wp_fresh = wp_ts > 0 && now.saturating_sub(wp_ts) <= 300;
+        let wp_mono = self
+            .last_wan_pulse_mono
+            .load(std::sync::atomic::Ordering::Acquire);
+        let wp_fresh = if wp_mono > 0 {
+            self.mono_secs().saturating_sub(wp_mono) <= 300
+        } else {
+            wp_ts > 0 && now.abs_diff(wp_ts) <= 300
+        };
 
         let wan_dev = wp
             .as_ref()
@@ -1062,14 +1069,21 @@ impl ZoraDispatcher {
         } else if ok_at.is_none() && ts_err.is_empty() {
             add("appstats", true, "等待首次采样".to_string(), "", None);
         } else {
-            let age = ok_at.map(|t| now.saturating_sub(t));
+            let tick_mono = self
+                .last_tick_ok_mono
+                .load(std::sync::atomic::Ordering::Acquire);
+            let age = if tick_mono > 0 {
+                Some(self.mono_secs().saturating_sub(tick_mono))
+            } else {
+                ok_at.map(|t| now.abs_diff(t))
+            };
             let tick_fresh = age.map(|a| a <= 300).unwrap_or(false);
             let appstat_path = self.appstats_read_path();
             let appstat_age = std::fs::metadata(&appstat_path)
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| now.saturating_sub(d.as_secs()));
+                .map(|d| now.abs_diff(d.as_secs()));
             let appstat_fresh = appstat_age.map(|a| a <= 600).unwrap_or(true);
             let fresh = tick_fresh && appstat_fresh;
             let detail = match (age, appstat_age) {

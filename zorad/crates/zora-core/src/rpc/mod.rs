@@ -111,6 +111,7 @@ pub struct ZoraDispatcher {
     pub(crate) logread_alive: Arc<AtomicBool>,
     pub(crate) dns_fallback_active: Arc<AtomicBool>,
     pub(crate) autodirect_inflight: Arc<AtomicBool>,
+    pub(crate) geoip_dl_inflight: Arc<AtomicBool>,
     pub(crate) final_watch_mem: Mutex<FinalWatchMem>,
     pub(crate) dns_log: Arc<Mutex<PersistentRingLog<DnsLogEntry>>>,
     pub(crate) flow_log: Arc<Mutex<PersistentRingLog<FlowLogEntry>>>,
@@ -123,6 +124,22 @@ pub struct ZoraDispatcher {
     pub(crate) honk_pending_mem: Mutex<HashMap<String, HonkPendingFlow>>,
     pub(crate) last_watermark_evict_ts: AtomicU64,
     pub(crate) last_timeslice_archive_ts: AtomicU64,
+    pub(crate) last_presence_sample_mono: AtomicU64,
+    pub(crate) last_presence_ckpt_mono: AtomicU64,
+    pub(crate) last_wan_pulse_mono: AtomicU64,
+    pub(crate) last_wan_pulse_ckpt_mono: AtomicU64,
+    pub(crate) last_wan_pulse_mins_ckpt_mono: AtomicU64,
+    pub(crate) last_login_log_ckpt_mono: AtomicU64,
+    pub(crate) last_tick_ok_mono: AtomicU64,
+    pub(crate) ckpt_flush_mono: Mutex<HashMap<String, u64>>,
+    pub(crate) alert_cooldown_mono: Mutex<HashMap<String, u64>>,
+    pub(crate) presence_seen_mono: Mutex<HashMap<String, u64>>,
+    pub(crate) bruteforce_hits_mono: Mutex<VecDeque<(u64, String)>>,
+    pub(crate) feed_err_backoff_mono: Mutex<HashMap<String, u64>>,
+    /// In-process monotonic deadlines (`mono_secs`) guarding pre-NTP temporary bans
+    /// and adblock pauses against premature expiry when NTP jumps wall clock +56 years.
+    pub(crate) temp_ban_mono_until: Mutex<HashMap<String, u64>>,
+    pub(crate) adblock_pause_mono_until: AtomicU64,
     pub(crate) honk_pending_legacy_cleaned: AtomicBool,
     /// Pure-RAM honkpoll state: seen/ct/wan baselines + live rates/ring.
     pub(crate) traffic_ram: Mutex<TrafficRamState>,
@@ -245,6 +262,7 @@ impl ZoraDispatcher {
             logread_alive: Arc::new(AtomicBool::new(false)),
             dns_fallback_active: Arc::new(AtomicBool::new(false)),
             autodirect_inflight: Arc::new(AtomicBool::new(false)),
+            geoip_dl_inflight: Arc::new(AtomicBool::new(false)),
             final_watch_mem: Mutex::new(FinalWatchMem::default()),
             dns_log,
             flow_log,
@@ -257,10 +275,24 @@ impl ZoraDispatcher {
             honk_pending_mem: Mutex::new(HashMap::new()),
             last_watermark_evict_ts: AtomicU64::new(0),
             last_timeslice_archive_ts: AtomicU64::new(0),
+            last_presence_sample_mono: AtomicU64::new(0),
+            last_presence_ckpt_mono: AtomicU64::new(0),
+            last_wan_pulse_mono: AtomicU64::new(0),
+            last_wan_pulse_ckpt_mono: AtomicU64::new(0),
+            last_wan_pulse_mins_ckpt_mono: AtomicU64::new(0),
+            last_login_log_ckpt_mono: AtomicU64::new(0),
+            last_tick_ok_mono: AtomicU64::new(0),
+            ckpt_flush_mono: Mutex::new(HashMap::new()),
+            alert_cooldown_mono: Mutex::new(HashMap::new()),
+            presence_seen_mono: Mutex::new(HashMap::new()),
+            bruteforce_hits_mono: Mutex::new(VecDeque::new()),
+            feed_err_backoff_mono: Mutex::new(HashMap::new()),
+            temp_ban_mono_until: Mutex::new(HashMap::new()),
+            adblock_pause_mono_until: AtomicU64::new(0),
             honk_pending_legacy_cleaned: AtomicBool::new(false),
             traffic_ram: Mutex::new(traffic_ram),
             history_db: Arc::new(Mutex::new(history_db)),
-            last_history_db_flush_ts: AtomicU64::new(now_sec),
+            last_history_db_flush_ts: AtomicU64::new(1),
             history_db_path: history_path,
             sqlite_only_history: AtomicBool::new(sqlite_only),
             honkpoll_lock: tokio::sync::Mutex::new(()),
@@ -320,9 +352,36 @@ impl ZoraDispatcher {
         self.dns_fallback_active.load(Ordering::Acquire)
     }
 
-    /// Monotonic milliseconds since this dispatcher was constructed (never wall-clock jitter).
+    /// Monotonic milliseconds since this dispatcher was constructed, strictly `>= 1`
+    /// so `0` remains a clean "never set" sentinel immune to wall-clock NTP jumps.
     pub(crate) fn mono_ms(&self) -> u64 {
-        self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+        self.started_at
+            .elapsed()
+            .as_millis()
+            .min((u64::MAX - 1) as u128) as u64
+            + 1
+    }
+
+    /// Monotonic seconds since this dispatcher was constructed, strictly `>= 1`.
+    pub(crate) fn mono_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs().saturating_add(1)
+    }
+
+    /// Monotonic freshness check for the in-RAM live traffic sample.
+    /// Once an in-process sample has run (`last_sample_ms.is_some()`), freshness is
+    /// evaluated strictly on monotonic time (immune to +56y / backward NTP jumps).
+    pub(crate) fn is_live_traffic_fresh_at(
+        &self,
+        wall_now: u64,
+        mono_ms: u64,
+        max_age_sec: u64,
+    ) -> bool {
+        let ram = self.traffic_ram.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last_ms) = ram.last_sample_ms {
+            mono_ms >= last_ms && mono_ms - last_ms <= max_age_sec.saturating_mul(1000)
+        } else {
+            ram.live.ts > 0 && wall_now.abs_diff(ram.live.ts) <= max_age_sec
+        }
     }
 
     /// Mark an active 1s live-sampling demand at the current monotonic instant.
@@ -505,11 +564,16 @@ impl ZoraDispatcher {
     /// Flush pending telemetry to SQLite in one batched transaction (unit-test sync helper).
     #[cfg(test)]
     pub(crate) fn flush_history_db(&self, now: u64, force: bool) {
+        self.flush_history_db_with_mono(now, now, force);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_history_db_with_mono(&self, wall_now: u64, mono_now: u64, force: bool) {
         if self.cfg.read_only {
             return;
         }
         let last = self.last_history_db_flush_ts.load(Ordering::Acquire);
-        if !force && last > 0 && now.saturating_sub(last) < 900 {
+        if !force && last > 0 && mono_now.saturating_sub(last) < 900 {
             return;
         }
         let policy = crate::state::read_storage_policy(&self.cfg.state_dir);
@@ -525,14 +589,14 @@ impl ZoraDispatcher {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(db) = guard.as_mut() {
             let res = if let Some(payload) = payload {
-                db.flush_checkpoint_payload(payload, now, &policy, force)
+                db.flush_checkpoint_payload(payload, wall_now, &policy, force)
             } else {
-                db.flush_checkpoint(&self.cfg.state_dir, &self.cfg.tmp_dir, now, &policy, force)
+                db.flush_checkpoint(&self.cfg.state_dir, &self.cfg.tmp_dir, wall_now, &policy, force)
             };
             match res {
                 Ok(()) => {
                     self.last_history_db_flush_ts
-                        .store(now.max(1), Ordering::Release);
+                        .store(mono_now.max(1), Ordering::Release);
                 }
                 Err(e) => warn!(error = %e, "history.db checkpoint failed"),
             }
@@ -541,12 +605,12 @@ impl ZoraDispatcher {
 
     /// Offload batched SQLite checkpoint (and shutdown TRUNCATE + incremental_vacuum)
     /// to Tokio's blocking pool so the 2-thread async worker pool never stalls.
-    pub(crate) async fn flush_history_db_async(&self, now: u64, force: bool) {
+    pub(crate) async fn flush_history_db_async(&self, wall_now: u64, mono_now: u64, force: bool) {
         if self.cfg.read_only {
             return;
         }
         let last = self.last_history_db_flush_ts.load(Ordering::Acquire);
-        if !force && last > 0 && now.saturating_sub(last) < 900 {
+        if !force && last > 0 && mono_now.saturating_sub(last) < 900 {
             return;
         }
         let db_arc = Arc::clone(&self.history_db);
@@ -563,9 +627,9 @@ impl ZoraDispatcher {
             let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(db) = guard.as_mut() {
                 let r = if let Some(payload) = payload {
-                    db.flush_checkpoint_payload(payload, now, &policy, force)
+                    db.flush_checkpoint_payload(payload, wall_now, &policy, force)
                 } else {
-                    db.flush_checkpoint(&state_dir, &tmp_dir, now, &policy, force)
+                    db.flush_checkpoint(&state_dir, &tmp_dir, wall_now, &policy, force)
                 };
                 r.map(|()| true)
             } else {
@@ -576,7 +640,7 @@ impl ZoraDispatcher {
         match res {
             Ok(Ok(true)) => {
                 self.last_history_db_flush_ts
-                    .store(now.max(1), Ordering::Release);
+                    .store(mono_now.max(1), Ordering::Release);
             }
             Ok(Ok(false)) => {}
             Ok(Err(e)) => warn!(error = %e, "history.db checkpoint failed"),
@@ -784,7 +848,7 @@ impl ZoraDispatcher {
     /// live eBPF telemetry or WAL state. Emits `evlog` only when actual eviction runs.
     pub fn enforce_memory_watermark(&self) -> MemoryCredibility {
         let (rss_kb, _) = read_proc_self_memory_kb();
-        let _ = self.enforce_memory_watermark_for_rss(rss_kb, now_unix_secs());
+        let _ = self.enforce_memory_watermark_for_rss(rss_kb, self.mono_secs());
         let stats = self.ebpf.stats();
         let wal_st = self.wal_status_with_stats(&stats);
         self.build_memory_credibility(&stats, &wal_st)

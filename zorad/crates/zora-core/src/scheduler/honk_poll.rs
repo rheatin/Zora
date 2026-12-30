@@ -416,18 +416,8 @@ impl ZoraDispatcher {
                 ram.live.ring.clone(),
             )
         };
-        let gap = if prev_ts > 0 && now >= prev_ts {
-            now - prev_ts
-        } else {
-            999_999
-        };
-        let raw_dt_ms = if let Some(prev_ms) = last_sample_ms {
-            now_ms.saturating_sub(prev_ms)
-        } else if prev_ts > 0 && now > prev_ts && now - prev_ts <= 120 {
-            (now - prev_ts).saturating_mul(1000)
-        } else {
-            0
-        };
+        let mono_sec = (now_ms / 1000).max(1);
+        let raw_dt_ms = last_sample_ms.map_or(0, |prev_ms| now_ms.saturating_sub(prev_ms));
         let dt_ms = if (200..=120_000).contains(&raw_dt_ms) {
             raw_dt_ms
         } else {
@@ -439,7 +429,9 @@ impl ZoraDispatcher {
             ((bytes as u128).saturating_mul(1000) / (dt_ms_u as u128)).min(u64::MAX as u128)
                 as u64
         };
-        let cold_start = prev_ts == 0 || gap > 120 || last_sample_ms.is_none();
+        let cold_start =
+            last_sample_ms.is_none_or(|prev_ms| now_ms < prev_ms || now_ms - prev_ms > 120_000);
+        let _ = prev_ts;
 
         let mut delta_by_ip: HashMap<String, [u64; 4]> = HashMap::new(); // [du, dd, pu, pd]
         let mut conns_by_ip: HashMap<String, u64> = HashMap::new();
@@ -491,7 +483,7 @@ impl ZoraDispatcher {
                     SeenFlowBytes {
                         u: c.up,
                         d: c.dn,
-                        t: now,
+                        t: mono_sec,
                     },
                 );
                 true
@@ -555,6 +547,7 @@ impl ZoraDispatcher {
                     ActiveFlowMeta {
                         start_ts: now,
                         last_seen: now,
+                        last_seen_mono: mono_sec,
                         client_ip: src_ip.clone(),
                         client_name,
                         domain,
@@ -597,7 +590,7 @@ impl ZoraDispatcher {
             pending_updates.push((c.id.clone(), du, dd));
         }
         // Retain recently seen flows so short-gap polls don't double-count.
-        retain_recent_seen_flows(&mut cur_seen, prev_seen, now, HONK_RETAIN_SEC, HONK_SEEN_MAX);
+        retain_recent_seen_flows(&mut cur_seen, prev_seen, mono_sec, HONK_RETAIN_SEC, HONK_SEEN_MAX);
 
         // 1b. Direct traffic via /proc/net/nf_conntrack (pure-RAM baseline)
         let ct_cold = cold_start || prev_ct.is_empty();
@@ -633,7 +626,7 @@ impl ZoraDispatcher {
                     SeenFlowBytes {
                         u: e.orig_bytes,
                         d: e.rep_bytes,
-                        t: now,
+                        t: mono_sec,
                     },
                 );
                 true
@@ -672,6 +665,7 @@ impl ZoraDispatcher {
                     ActiveFlowMeta {
                         start_ts: now,
                         last_seen: now,
+                        last_seen_mono: mono_sec,
                         client_ip: client_ip.clone(),
                         client_name,
                         domain: domain.clone(),
@@ -720,7 +714,7 @@ impl ZoraDispatcher {
         }
         // Carry forward recently-seen conntrack baselines so transient seq_file skips during
         // concurrent hash-bucket mutations never trigger a lifetime byte dump on the next poll.
-        retain_recent_seen_flows(&mut cur_ct, prev_ct, now, CT_RETAIN_SEC, CT_SEEN_MAX);
+        retain_recent_seen_flows(&mut cur_ct, prev_ct, mono_sec, CT_RETAIN_SEC, CT_SEEN_MAX);
 
         // 1c. WAN interface total bytes baseline
         let wan_dev = detect_wan_dev();
@@ -924,13 +918,13 @@ impl ZoraDispatcher {
             update_honk_pending_mem(
                 &mut pend_mem,
                 &pending_updates,
-                now,
+                mono_sec,
                 HONK_PENDING_TTL_SEC,
                 HONK_PENDING_MAX,
             )
         };
 
-        // 1b-bis. Publish unified per-flow rates for liveflows (same dt as delta_by_ip).
+        // 1b-bis. Publish unified per-flow rates for liveflows (same monotonic dt as delta_by_ip).
         {
             let mut rates = self
                 .flow_rates_2s
@@ -942,11 +936,11 @@ impl ZoraDispatcher {
                     FlowRate2s {
                         up_bps: rate_bps(du),
                         dn_bps: rate_bps(dd),
-                        ts: now,
+                        ts: mono_sec,
                     },
                 );
             }
-            rates.retain(|_, r| now.saturating_sub(r.ts) <= FLOW_RATES_2S_TTL_SEC);
+            rates.retain(|_, r| mono_sec >= r.ts && mono_sec - r.ts <= FLOW_RATES_2S_TTL_SEC);
             if rates.len() > FLOW_RATES_2S_MAX {
                 let excess = rates.len() - FLOW_RATES_2S_MAX;
                 let mut oldest: Vec<(u64, String)> =
@@ -975,7 +969,7 @@ impl ZoraDispatcher {
         // 1e-bis. Accumulate appstats / devapps / app-dests in memory (tmpfs flush <=15s;
         // flash appstats.json flush on day rollover, ~55s tick, or shutdown).
         if !app_flow_deltas.is_empty() {
-            self.record_app_flow_deltas(now, &app_flow_deltas);
+            self.record_app_flow_deltas_with_mono(now, mono_sec, &app_flow_deltas);
         }
 
         // 1f. Sync eBPF DNS cache snapshot to tmpfs (strictly bounded at 512 entries)
@@ -1006,6 +1000,7 @@ impl ZoraDispatcher {
             for (k4, sighted) in flow_sightings {
                 if let Some(meta) = active.get_mut(&k4) {
                     meta.last_seen = now;
+                    meta.last_seen_mono = mono_sec;
                     meta.up = meta.up.max(sighted.up);
                     meta.dn = meta.dn.max(sighted.dn);
                     if meta.domain.is_empty() && !sighted.domain.is_empty() {
@@ -1026,7 +1021,7 @@ impl ZoraDispatcher {
             }
             let stale_keys: Vec<String> = active
                 .iter()
-                .filter(|(_, m)| now.saturating_sub(m.last_seen) >= FLOW_REAP_IDLE_SEC)
+                .filter(|(_, m)| mono_sec.saturating_sub(m.last_seen_mono) >= FLOW_REAP_IDLE_SEC)
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in stale_keys {
@@ -1066,7 +1061,7 @@ impl ZoraDispatcher {
             if !closed_flows.is_empty() {
                 fl.extend(closed_flows);
             }
-            fl.flush_tmp_if_due(now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
+            fl.flush_tmp_if_due(mono_sec, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
         }
 
         // 1g-bis. Record compact in-RAM 2s time-slice frame (zero flash/syscalls/HTTP).
@@ -1090,7 +1085,7 @@ impl ZoraDispatcher {
                     let (d_up, d_dn) = flow_deltas_2s.get(k4).copied().unwrap_or((0, 0));
                     let (dn_bps, up_bps) = rates
                         .get(k4)
-                        .filter(|r| r.ts == now)
+                        .filter(|r| r.ts == mono_sec)
                         .map(|r| (r.dn_bps, r.up_bps))
                         .unwrap_or_else(|| (rate_bps(d_dn), rate_bps(d_up)));
                     // Skip dormant flows (0 B/s and 0 delta bytes in this 2s slice) so idle
@@ -1361,10 +1356,10 @@ impl ZoraDispatcher {
                     log.push(entry);
                 }
             }
-            log.flush_tmp_if_due(now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
+            log.flush_tmp_if_due(mono_sec, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
         } else {
             let mut log = self.dns_log.lock().unwrap_or_else(|e| e.into_inner());
-            log.flush_tmp_if_due(now, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
+            log.flush_tmp_if_due(mono_sec, RINGLOG_TMP_FLUSH_SEC, false, self.cfg.read_only);
         }
 
         json!({
@@ -1779,11 +1774,18 @@ impl ZoraDispatcher {
         doc.insert("ip_changes".to_string(), Value::Array(ip_changes));
         doc.insert("dirty".to_string(), json!(true));
 
-        // 900s dirty-gated flash checkpoint
-        if now.saturating_sub(prev_flush) >= FLASH_CHECKPOINT_SEC {
+        // 900s dirty-gated flash checkpoint driven by monotonic clock (immune to NTP jumps).
+        let mono_now = self.mono_secs();
+        self.last_wan_pulse_mono.store(mono_now, Ordering::Release);
+        let prev_flush_mono = self.last_wan_pulse_ckpt_mono.load(Ordering::Acquire);
+        if prev_flush_mono == 0 || mono_now.saturating_sub(prev_flush_mono) >= FLASH_CHECKPOINT_SEC
+        {
             doc.insert("last_flush".to_string(), json!(now));
             doc.insert("dirty".to_string(), json!(false));
-            if write_json_atomic(&persist_path, &Value::Object(doc.clone()), 0o644).is_err() {
+            if write_json_atomic(&persist_path, &Value::Object(doc.clone()), 0o644).is_ok() {
+                self.last_wan_pulse_ckpt_mono
+                    .store(mono_now, Ordering::Release);
+            } else {
                 doc.insert("dirty".to_string(), json!(true));
                 doc.insert("last_flush".to_string(), json!(prev_flush));
             }
@@ -1851,12 +1853,19 @@ impl ZoraDispatcher {
                 mdoc.insert("v".to_string(), json!(1));
                 mdoc.insert("pts".to_string(), Value::Array(pts));
                 mdoc.insert("dirty".to_string(), json!(true));
-                if now.saturating_sub(prev_flush) >= FLASH_CHECKPOINT_SEC {
+                let mono_now = self.mono_secs();
+                let prev_flush_mono = self.last_wan_pulse_mins_ckpt_mono.load(Ordering::Acquire);
+                if prev_flush_mono == 0
+                    || mono_now.saturating_sub(prev_flush_mono) >= FLASH_CHECKPOINT_SEC
+                {
                     mdoc.insert("last_flush".to_string(), json!(now));
                     mdoc.insert("dirty".to_string(), json!(false));
                     if write_json_atomic(&mins_persist, &Value::Object(mdoc.clone()), 0o644)
-                        .is_err()
+                        .is_ok()
                     {
+                        self.last_wan_pulse_mins_ckpt_mono
+                            .store(mono_now, Ordering::Release);
+                    } else {
                         mdoc.insert("dirty".to_string(), json!(true));
                         mdoc.insert("last_flush".to_string(), json!(prev_flush));
                     }
@@ -1937,6 +1946,16 @@ impl ZoraDispatcher {
         deltas: &[(String, u64)],
         force_flush: bool,
     ) {
+        self.update_final_watch_at(now, now, deltas, force_flush);
+    }
+
+    pub(crate) fn update_final_watch_at(
+        &self,
+        now: u64,
+        mono_now: u64,
+        deltas: &[(String, u64)],
+        force_flush: bool,
+    ) {
         if self.cfg.read_only {
             return;
         }
@@ -1967,16 +1986,19 @@ impl ZoraDispatcher {
             }
 
             let hour_rolled = (mem.last_hour > 0 && hr > mem.last_hour) || !prev.is_empty();
-            let due_tmp_flush =
-                !mem.buf.is_empty() && now.saturating_sub(mem.last_flush_ts) >= FINAL_WATCH_FLUSH_SEC;
+            let due_tmp_flush = !mem.buf.is_empty()
+                && (mem.last_flush_ts == 0
+                    || mono_now.saturating_sub(mem.last_flush_ts) >= FINAL_WATCH_FLUSH_SEC);
             let due_ckpt = mem.ckpt_dirty
-                && (force_flush || now.saturating_sub(mem.last_ckpt_ts) >= FLASH_CHECKPOINT_SEC);
+                && (force_flush
+                    || mem.last_ckpt_ts == 0
+                    || mono_now.saturating_sub(mem.last_ckpt_ts) >= FLASH_CHECKPOINT_SEC);
             if !force_flush && !hour_rolled && !due_tmp_flush && !due_ckpt {
                 return;
             }
 
             let cur = if force_flush || hour_rolled || due_tmp_flush {
-                mem.last_flush_ts = now;
+                mem.last_flush_ts = mono_now.max(1);
                 mem.last_hour = hr;
                 std::mem::take(&mut mem.buf)
             } else {
@@ -2075,7 +2097,9 @@ impl ZoraDispatcher {
                 mem.ckpt_dirty = true;
             }
             mem.ckpt_dirty
-                && (force_flush || now.saturating_sub(mem.last_ckpt_ts) >= FLASH_CHECKPOINT_SEC)
+                && (force_flush
+                    || mem.last_ckpt_ts == 0
+                    || mono_now.saturating_sub(mem.last_ckpt_ts) >= FLASH_CHECKPOINT_SEC)
         };
         if do_ckpt && write_json_atomic(&final_ckpt, &Value::Object(fw), 0o644).is_ok() {
             self.cache.invalidate(&final_ckpt);
@@ -2083,7 +2107,7 @@ impl ZoraDispatcher {
                 .final_watch_mem
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            mem.last_ckpt_ts = now;
+            mem.last_ckpt_ts = mono_now.max(1);
             mem.ckpt_dirty = false;
         }
     }

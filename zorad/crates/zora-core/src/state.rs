@@ -15,8 +15,27 @@ use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static MONO_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+/// Process-monotonic milliseconds since first call, strictly `>= 1` so `0` remains
+/// a safe "never recorded" sentinel immune to NTP / RTC wall-clock jumps.
+pub fn monotonic_ms() -> u64 {
+    let origin = MONO_ORIGIN.get_or_init(Instant::now);
+    origin
+        .elapsed()
+        .as_millis()
+        .min((u64::MAX - 1) as u128) as u64
+        + 1
+}
+
+/// Process-monotonic seconds since first call, strictly `>= 1`.
+pub fn monotonic_secs() -> u64 {
+    let origin = MONO_ORIGIN.get_or_init(Instant::now);
+    origin.elapsed().as_secs().saturating_add(1)
+}
 
 /// Maximum JSON file size eligible for in-memory DOM caching (128 KiB to keep VmRSS tiny).
 pub const MAX_CACHE_BYTES: u64 = 128 * 1024;
@@ -867,7 +886,7 @@ impl TrafficLiveSlim {
     /// Validate a disk-seeded live snapshot against the same 120s freshness guard used
     /// on startup and normalize legacy `dt`/`dt_ms` units.
     pub(crate) fn normalize_fresh_seed(mut self, now_sec: u64) -> Option<Self> {
-        if self.ts == 0 || now_sec.saturating_sub(self.ts) > 120 {
+        if self.ts == 0 || now_sec.abs_diff(self.ts) > 120 {
             return None;
         }
         if self.dt_ms == 0 {

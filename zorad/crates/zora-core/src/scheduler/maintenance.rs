@@ -210,35 +210,52 @@ impl ZoraDispatcher {
         }
 
         let now = now_unix_secs();
+        let mono_now = self.mono_secs();
 
         // 4a. Expire timed bans & evaluate active curfew schedules (never runs fw4 reload)
         let exp = self.rpc_expire().await;
         let sc = self.rpc_schedeval().await;
 
-        // 4b. Auto-resume paused domain adblock when paused_until has elapsed (SIGHUP only)
+        // 4b. Auto-resume paused domain adblock when paused_until has elapsed (SIGHUP only).
+        // Respect in-process monotonic pause deadline so a +56y NTP jump after a pre-NTP pause
+        // never prematurely unpauses adblock (re-anchoring `paused_until` on disk instead).
         let feat = self.load_features();
         let mut adblock_resumed = false;
         if self.feature_enabled(&feat, "adblock") {
-            // Read only top-level paused_until via domains.meta.json (or zero-DOM streaming fallback)
-            // so normal 55s ticks never parse a multi-MB domains.json DOM into musl heap.
+            let pause_mono_until = self.adblock_pause_mono_until.load(Ordering::Acquire);
             let (_dom_enabled, pu) = self.read_domain_active_meta();
             if pu > 0 && now >= pu {
-                let dom_path = self.state_path("domains.json");
-                let mut dom = read_json_object_fresh(&dom_path);
-                let live_pu = val_u64(dom.get("paused_until"));
-                if live_pu > 0 && now >= live_pu {
-                    dom.insert("paused_until".to_string(), json!(0));
-                    if write_json_atomic(&dom_path, &Value::Object(dom), 0o644).is_ok() {
-                        self.invalidate_path(&dom_path);
-                        let _ = self.reconcile_dnsmasq_domains().await;
-                        adblock_resumed = true;
+                if pause_mono_until > 0 && mono_now < pause_mono_until {
+                    let rem = pause_mono_until - mono_now;
+                    let dom_path = self.state_path("domains.json");
+                    let mut dom = read_json_object_fresh(&dom_path);
+                    if val_u64(dom.get("paused_until")) > 0 {
+                        dom.insert("paused_until".to_string(), json!(now.saturating_add(rem)));
+                        if write_json_atomic(&dom_path, &Value::Object(dom), 0o644).is_ok() {
+                            self.invalidate_path(&dom_path);
+                        }
+                    }
+                } else {
+                    let dom_path = self.state_path("domains.json");
+                    let mut dom = read_json_object_fresh(&dom_path);
+                    let live_pu = val_u64(dom.get("paused_until"));
+                    if live_pu > 0 && now >= live_pu {
+                        dom.insert("paused_until".to_string(), json!(0));
+                        self.adblock_pause_mono_until.store(0, Ordering::Release);
+                        if write_json_atomic(&dom_path, &Value::Object(dom), 0o644).is_ok() {
+                            self.invalidate_path(&dom_path);
+                            let _ = self.reconcile_dnsmasq_domains().await;
+                            adblock_resumed = true;
+                        }
                     }
                 }
+            } else if pu == 0 && pause_mono_until > 0 {
+                self.adblock_pause_mono_until.store(0, Ordering::Release);
             }
         }
 
-        // 4c. Enforce adaptive memory watermarks & check system alert thresholds
-        let (cred, evicted) = self.enforce_adaptive_memory_watermark(now);
+        // 4c. Enforce adaptive memory watermarks & check system alert thresholds (monotonic cooldowns)
+        let (cred, evicted) = self.enforce_adaptive_memory_watermark(mono_now);
         if evicted {
             append_evlog(
                 &self.cfg.tmp_dir,
@@ -250,7 +267,7 @@ impl ZoraDispatcher {
                 ),
             );
         }
-        let alerts_fired = self.sched_check_alerts(now);
+        let alerts_fired = self.sched_check_alerts(now, mono_now);
 
         // 4d. Refresh due feeds (at most 1 due feed per tick, never fw4 reload / dnsmasq restart)
         let feed_res = self.rpc_feedrefreshdue().await;
@@ -278,6 +295,7 @@ impl ZoraDispatcher {
             "alerts_fired": alerts_fired,
         });
         let _ = write_json_atomic(&self.tmp_path("zora-tickstate.json"), &tickstate, 0o644);
+        self.last_tick_ok_mono.store(mono_now, Ordering::Release);
         if sched_changed || exp_count > 0 || adblock_resumed {
             let _ = write_json_atomic(&self.state_path("tickstate.json"), &tickstate, 0o644);
         }
@@ -404,7 +422,7 @@ impl ZoraDispatcher {
         true
     }
 
-    fn sched_check_alerts(&self, now: u64) -> usize {
+    pub(super) fn sched_check_alerts(&self, wall_now: u64, mono_now: u64) -> usize {
         let cfg: AlertCfg =
             read_json_typed(&self.state_path("alert_cfg.json")).unwrap_or_default();
         if cfg.enabled == Some(false) {
@@ -416,10 +434,15 @@ impl ZoraDispatcher {
         let mut fired = 0usize;
 
         let mut maybe_alert = |key: &str, msg: String| {
-            let last = val_u64(st.get(key));
-            if now.saturating_sub(last) >= cooldown {
+            let mut cool_map = self
+                .alert_cooldown_mono
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let last_mono = cool_map.get(key).copied().unwrap_or(0);
+            if last_mono == 0 || mono_now.saturating_sub(last_mono) >= cooldown {
                 append_evlog(&self.cfg.tmp_dir, "warn", "alert", &msg);
-                st.insert(key.to_string(), json!(now));
+                cool_map.insert(key.to_string(), mono_now.max(1));
+                st.insert(key.to_string(), json!(wall_now));
                 fired += 1;
             }
         };
@@ -476,7 +499,8 @@ impl ZoraDispatcher {
             return;
         }
         let now = now_unix_secs();
-        self.flush_dnshits_tmp_if_due(now, true);
+        let mono_now = self.mono_secs();
+        self.flush_dnshits_tmp_if_due_with_mono(now, mono_now, true);
         let pairs = [
             ("zora-traffic-hist.json", "traffic_history.json"),
             ("zora-traffic-mins.json", "traffic_mins.json"),
@@ -501,8 +525,18 @@ impl ZoraDispatcher {
                 continue;
             }
             let dirty = doc.get("dirty").and_then(|v| v.as_bool()).unwrap_or(false);
-            let last_flush = val_u64(doc.get("last_flush"));
-            if !dirty || (!force && now.saturating_sub(last_flush) < FLASH_CHECKPOINT_SEC) {
+            let last_mono = self
+                .ckpt_flush_mono
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(state_name)
+                .copied()
+                .unwrap_or(0);
+            if !dirty
+                || (!force
+                    && last_mono > 0
+                    && mono_now.saturating_sub(last_mono) < FLASH_CHECKPOINT_SEC)
+            {
                 continue;
             }
             doc.insert("last_flush".to_string(), json!(now));
@@ -511,12 +545,16 @@ impl ZoraDispatcher {
             if write_json_atomic(&state_p, &Value::Object(doc.clone()), 0o644).is_ok() {
                 let _ = write_json_atomic(&tmp_p, &Value::Object(doc), 0o644);
                 self.cache.invalidate(&state_p);
+                self.ckpt_flush_mono
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(state_name.to_string(), mono_now.max(1));
             }
         }
-        self.flush_login_log_if_due(now, force);
-        self.flush_ringlogs_gz_if_due(now, force);
-        self.flush_timeslice_archive_if_due(now, force);
-        self.update_final_watch(now, &[], force);
+        self.flush_login_log_if_due_with_mono(now, mono_now, force);
+        self.flush_ringlogs_gz_if_due(mono_now, force);
+        self.flush_timeslice_archive_if_due_with_mono(now, mono_now, force);
+        self.update_final_watch_at(now, mono_now, &[], force);
         if force {
             let mring = self
                 .minute_slice_ring
@@ -526,8 +564,8 @@ impl ZoraDispatcher {
             drop(mring);
             self.flush_live_traffic_snapshot();
         }
-        self.flush_appstats_and_devapps(now, force);
-        self.flush_history_db_async(now, force).await;
+        self.flush_appstats_and_devapps_with_mono(now, mono_now, force);
+        self.flush_history_db_async(now, mono_now, force).await;
     }
 
     /// Checkpoint `dns_log` and `flow_log` to gzip-compressed `<name>.jsonl.gz` on flash at
@@ -564,7 +602,17 @@ impl ZoraDispatcher {
     /// (leaving [`ARCHIVE_HOT_RAM_FRAMES`] hot in RAM), immediately on safety-valve RAM growth
     /// (`ring.len() > ARCHIVE_HOT_RAM_FRAMES + 60`), or all sealed frames on graceful shutdown
     /// (`force == true`), evicting from RAM only after disk append succeeds.
+    #[cfg(test)]
     pub(super) fn flush_timeslice_archive_if_due(&self, now: u64, force: bool) {
+        self.flush_timeslice_archive_if_due_with_mono(now, now, force);
+    }
+
+    pub(super) fn flush_timeslice_archive_if_due_with_mono(
+        &self,
+        wall_now: u64,
+        mono_now: u64,
+        force: bool,
+    ) {
         if self.cfg.read_only {
             return;
         }
@@ -590,7 +638,7 @@ impl ZoraDispatcher {
         if !force
             && !safety_valve
             && last > 0
-            && now.saturating_sub(last) < TIMESLICE_ARCHIVE_FLUSH_SEC
+            && mono_now.saturating_sub(last) < TIMESLICE_ARCHIVE_FLUSH_SEC
         {
             return;
         }
@@ -636,13 +684,15 @@ impl ZoraDispatcher {
                         frames = frames.len(),
                         "timeslice archive flush failed; keeping frames in hot RAM"
                     );
-                    self.last_timeslice_archive_ts.store(now, Ordering::Relaxed);
+                    self.last_timeslice_archive_ts
+                        .store(mono_now.max(1), Ordering::Relaxed);
                     return;
                 }
             }
         }
-        crate::timeslice::prune_archive_dir(&archive_dir, pol.timeslice_archive_days, now);
-        self.last_timeslice_archive_ts.store(now, Ordering::Relaxed);
+        crate::timeslice::prune_archive_dir(&archive_dir, pol.timeslice_archive_days, wall_now);
+        self.last_timeslice_archive_ts
+            .store(mono_now.max(1), Ordering::Relaxed);
     }
 
 
@@ -660,6 +710,7 @@ impl ZoraDispatcher {
         }
 
         let now = now_unix_secs();
+        let mono_now = self.mono_secs();
         let feeds_doc = read_json_object_fresh(&self.state_path("feeds.json"));
         let feeds = feeds_doc
             .get("feeds")
@@ -674,26 +725,37 @@ impl ZoraDispatcher {
             let interval = val_u64(fd.get("interval"));
             let last = val_u64(fd.get("last"));
             let err_ts = val_u64(fd.get("last_err_ts"));
-            let in_backoff = err_ts > 0 && now.saturating_sub(err_ts) < FEED_ERR_BACKOFF_SEC;
-            if enabled && interval > 0 && !in_backoff && now.saturating_sub(last) >= interval {
-                let fid = fd
-                    .get("id")
-                    .and_then(|v| {
-                        v.as_str()
-                            .map(str::to_string)
-                            .or_else(|| v.as_u64().map(|n| n.to_string()))
-                            .or_else(|| v.as_i64().map(|n| n.to_string()))
-                    })
-                    .unwrap_or_default();
-                if !fid.is_empty() {
-                    due_name = fd
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    due_id = Some(fid);
-                    break;
-                }
+            let fid = fd
+                .get("id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .unwrap_or_default();
+            let err_mono = self
+                .feed_err_backoff_mono
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&fid)
+                .copied()
+                .unwrap_or(0);
+            let in_backoff = if err_mono > 0 {
+                mono_now.saturating_sub(err_mono) < FEED_ERR_BACKOFF_SEC
+            } else {
+                err_ts > 0 && now >= err_ts && now - err_ts < FEED_ERR_BACKOFF_SEC
+            };
+            // On RTC-less 1970 boot with a future 2026 `last`, treat feed as due once backoff allows.
+            let elapsed_due = last == 0 || now < last || now - last >= interval;
+            if enabled && interval > 0 && !in_backoff && elapsed_due && !fid.is_empty() {
+                due_name = fd
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                due_id = Some(fid);
+                break;
             }
         }
 
@@ -864,7 +926,8 @@ impl ZoraDispatcher {
             } else if !is_loopback_ip(&ip)
                 && (allow_private_ban || !is_private_or_special_ip(&ip))
             {
-                let (banned, cnt) = self.sched_track_bruteforce(now, &ip, &kind, &detail);
+                let (banned, cnt) =
+                    self.sched_track_bruteforce_with_mono(now, self.mono_secs(), &ip, &kind, &detail);
                 auto_banned = banned;
                 failure_count = cnt;
             }
@@ -1073,7 +1136,17 @@ impl ZoraDispatcher {
 
     /// Checkpoint hot tmpfs `zora-login.log` to flash `login.log` when dirty and either
     /// `force == true` (shutdown) or `>= FLASH_CHECKPOINT_SEC` (900s) have elapsed.
+    #[cfg(test)]
     pub(crate) fn flush_login_log_if_due(&self, now: u64, force: bool) -> bool {
+        self.flush_login_log_if_due_with_mono(now, now, force)
+    }
+
+    pub(crate) fn flush_login_log_if_due_with_mono(
+        &self,
+        wall_now: u64,
+        mono_now: u64,
+        force: bool,
+    ) -> bool {
         if self.cfg.read_only {
             return false;
         }
@@ -1084,8 +1157,14 @@ impl ZoraDispatcher {
         let ckpt_path = self.tmp_path("zora-login-ckpt.json");
         let mut ckpt = read_json_object_fresh(&ckpt_path);
         let dirty = ckpt.get("dirty").and_then(|v| v.as_bool()).unwrap_or(false);
-        let last_flush = val_u64(ckpt.get("last_flush"));
-        if !dirty || (!force && now.saturating_sub(last_flush) < FLASH_CHECKPOINT_SEC) {
+        let prev_mono = self.last_login_log_ckpt_mono.load(Ordering::Acquire);
+        let due = if prev_mono > 0 {
+            mono_now.saturating_sub(prev_mono) >= FLASH_CHECKPOINT_SEC
+        } else {
+            let last_flush = val_u64(ckpt.get("last_flush"));
+            last_flush == 0 || wall_now.saturating_sub(last_flush) >= FLASH_CHECKPOINT_SEC
+        };
+        if !dirty || (!force && !due) {
             return false;
         }
         let Ok(content) = fs::read_to_string(&tmp_log) else {
@@ -1098,13 +1177,22 @@ impl ZoraDispatcher {
         if write_text_atomic(&flash_log, &content, 0o644).is_err() {
             return false;
         }
+        self.last_login_log_ckpt_mono
+            .store(mono_now.max(1), Ordering::Release);
         ckpt.insert("dirty".to_string(), json!(false));
-        ckpt.insert("last_flush".to_string(), json!(now));
+        ckpt.insert("last_flush".to_string(), json!(wall_now));
         let _ = write_json_atomic(&ckpt_path, &Value::Object(ckpt), 0o644);
         true
     }
 
-    fn sched_track_bruteforce(&self, now: u64, ip: &str, kind: &str, detail: &str) -> (bool, usize) {
+    pub(super) fn sched_track_bruteforce_with_mono(
+        &self,
+        now: u64,
+        mono_now: u64,
+        ip: &str,
+        kind: &str,
+        detail: &str,
+    ) -> (bool, usize) {
         let cfg: AutoBanCfg =
             read_json_typed(&self.state_path("auto.json")).unwrap_or_default();
         if cfg.enabled == Some(false) {
@@ -1123,35 +1211,23 @@ impl ZoraDispatcher {
         let threshold = cfg.threshold.unwrap_or(5).max(1) as usize;
         let window = cfg.window.unwrap_or(600).max(10);
         let ttl = cfg.ttl.unwrap_or(86400);
-        let cutoff = now.saturating_sub(window);
+        let mono_cutoff = mono_now.saturating_sub(window);
 
-        let hit_path = self.tmp_path("zora-hits");
-        let mut kept: Vec<(u64, String)> = Vec::new();
-        if let Some(raw) = read_string_bounded(&hit_path, 256 * 1024) {
-            for line in raw.lines() {
-                let mut parts = line.split_whitespace();
-                if let (Some(ts_s), Some(h_ip)) = (parts.next(), parts.next()) {
-                    if let Ok(ts) = ts_s.parse::<u64>() {
-                        if ts >= cutoff {
-                            kept.push((ts, h_ip.to_string()));
-                        }
-                    }
-                }
+        let count = {
+            let mut hits = self
+                .bruteforce_hits_mono
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while hits.front().is_some_and(|(ts, _)| *ts < mono_cutoff) {
+                hits.pop_front();
             }
-        }
-        kept.push((now, ip.to_string()));
-        if kept.len() > HIT_BUF_MAX_LINES {
-            let drop_n = kept.len() - HIT_BUF_MAX_LINES;
-            kept.drain(0..drop_n);
-        }
-
-        let count = kept.iter().filter(|(_, h_ip)| same_ip(h_ip, ip)).count();
+            hits.push_back((mono_now.max(1), ip.to_string()));
+            while hits.len() > HIT_BUF_MAX_LINES {
+                hits.pop_front();
+            }
+            hits.iter().filter(|(_, h_ip)| same_ip(h_ip, ip)).count()
+        };
         if count < threshold {
-            let body: String = kept
-                .iter()
-                .map(|(t, h)| format!("{t} {h}\n"))
-                .collect();
-            let _ = write_text_atomic(&hit_path, &body, 0o644);
             return (false, count);
         }
 
@@ -1180,6 +1256,10 @@ impl ZoraDispatcher {
             meta.insert("since".to_string(), json!(now));
             if ttl > 0 {
                 meta.insert("expires".to_string(), json!(now.saturating_add(ttl)));
+                self.temp_ban_mono_until
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(format!("ip:{ip}"), mono_now.saturating_add(ttl));
             }
             meta.insert("source".to_string(), json!("auto"));
             meta.insert("reason".to_string(), json!(reason));
@@ -1206,12 +1286,13 @@ impl ZoraDispatcher {
         }
 
         // Clear hits for this IP after auto-ban
-        let remaining: String = kept
-            .into_iter()
-            .filter(|(_, h_ip)| !same_ip(h_ip, ip))
-            .map(|(t, h)| format!("{t} {h}\n"))
-            .collect();
-        let _ = write_text_atomic(&hit_path, &remaining, 0o644);
+        {
+            let mut hits = self
+                .bruteforce_hits_mono
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            hits.retain(|(_, h_ip)| !same_ip(h_ip, ip));
+        }
         (true, count)
     }
 

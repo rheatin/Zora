@@ -180,6 +180,9 @@ pub(crate) struct FinalWatchMem {
 pub(crate) struct ActiveFlowMeta {
     pub start_ts: u64,
     pub last_seen: u64,
+    /// Monotonic seconds of last sighting, used for idle reaping (`FLOW_REAP_IDLE_SEC`)
+    /// so wall-clock NTP jumps never stall or prematurely reap live flows.
+    pub last_seen_mono: u64,
     pub client_ip: String,
     pub client_name: String,
     pub domain: String,
@@ -414,7 +417,8 @@ const FLOW_RATE_TTL: Duration = Duration::from_secs(30);
 pub(super) const FLOW_RATE_2S_FRESH_SEC: u64 = 6;
 
 /// Unified 2s per-flow rate sample written by `scheduler::rpc_honkpoll` using the
-/// exact same `dt` as `trafficlive`, and consumed by `build_liveflows`.
+/// exact same monotonic `dt` as `trafficlive`, and consumed by `build_liveflows`.
+/// `ts` is in dispatcher-monotonic seconds (`>= 1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FlowRate2s {
     pub up_bps: u64,

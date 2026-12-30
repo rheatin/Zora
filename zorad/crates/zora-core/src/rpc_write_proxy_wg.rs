@@ -1636,18 +1636,23 @@ impl ZoraDispatcher {
             Err(e) => return err_running(e),
         };
 
-        let dl_status_path = self.tmp_path("zora-geoip-dl.json");
-        let now = now_unix_secs();
-        let existing_dl = read_json_object_fresh(&dl_status_path);
-        if existing_dl.get("state").and_then(Value::as_str) == Some("downloading") {
-            let ts = existing_dl
-                .get("ts")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if ts > 0 && now.saturating_sub(ts) <= 600 {
-                return err_running("another GeoIP download is already in progress");
+        struct GeoIpDlGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for GeoIpDlGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
             }
         }
+        if self
+            .geoip_dl_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return err_running("another GeoIP download is already in progress");
+        }
+        let _dl_guard = GeoIpDlGuard(std::sync::Arc::clone(&self.geoip_dl_inflight));
+
+        let dl_status_path = self.tmp_path("zora-geoip-dl.json");
+        let now = now_unix_secs();
 
         let expected_fam_str = expected_family.map(family_str).unwrap_or("");
         let _ = write_json_atomic(
@@ -1959,6 +1964,12 @@ impl ZoraDispatcher {
 
         let banned = self.scan_login_failures(&auto_cfg).await;
         let expired = self.expire_auto_bans(&auto_cfg).await;
+        if !banned.is_empty() || expired > 0 {
+            // Reconcile the entire standalone `inet zora_block` table + persisted
+            // `90-zora-block.nft` in a single atomic `nft -f -` transaction instead
+            // of spawning per-IP `nft add/delete element` commands.
+            let _ = self.reconcile_zora_block().await;
+        }
 
         append_evlog(
             &self.cfg.tmp_dir,
@@ -2101,6 +2112,9 @@ impl ZoraDispatcher {
         let mut kept_hits: Map<String, Value> = Map::new();
         if let Some(hits) = sc.get("hits").and_then(Value::as_object) {
             for (ip, h) in hits {
+                if ip.parse::<std::net::IpAddr>().is_err() {
+                    continue;
+                }
                 let first = h.get("first").and_then(Value::as_u64).unwrap_or(0);
                 if now.saturating_sub(first) < cfg.window {
                     kept_hits.insert(ip.clone(), h.clone());
@@ -2212,19 +2226,6 @@ impl ZoraDispatcher {
             self.invalidate_path(&ip_path);
             for ip in &banned {
                 kept_hits.remove(ip);
-                // Live nft element update ONLY — NEVER invoke fw4 reload!
-                let set_name = if ip.contains(':') {
-                    "blocked_ip6"
-                } else {
-                    "blocked_ip4"
-                };
-                let elem = format!("{{ {ip} }}");
-                let _ = run_cmd_bounded(
-                    "nft",
-                    &["add", "element", "inet", "zora_block", set_name, &elem],
-                    2,
-                )
-                .await;
             }
         }
 
@@ -2264,18 +2265,6 @@ impl ZoraDispatcher {
         }
         for ip in &removed {
             ip_state.remove(ip);
-            let set_name = if ip.contains(':') {
-                "blocked_ip6"
-            } else {
-                "blocked_ip4"
-            };
-            let elem = format!("{{ {ip} }}");
-            let _ = run_cmd_bounded(
-                "nft",
-                &["delete", "element", "inet", "zora_block", set_name, &elem],
-                2,
-            )
-            .await;
         }
 
         let _ = write_json_atomic(&ip_path, &Value::Object(ip_state), 0o644);

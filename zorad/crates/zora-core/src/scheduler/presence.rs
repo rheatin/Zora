@@ -237,10 +237,20 @@ impl ZoraDispatcher {
     }
 
     pub(super) fn sched_sample_presence(&self, force_checkpoint: bool) {
-        self.sched_sample_presence_at(now_unix_secs(), force_checkpoint);
+        self.sched_sample_presence_with_mono(now_unix_secs(), self.mono_secs(), force_checkpoint);
     }
 
+    #[cfg(test)]
     pub(crate) fn sched_sample_presence_at(&self, now: u64, force_checkpoint: bool) {
+        self.sched_sample_presence_with_mono(now, now, force_checkpoint);
+    }
+
+    pub(crate) fn sched_sample_presence_with_mono(
+        &self,
+        now: u64,
+        mono_now: u64,
+        force_checkpoint: bool,
+    ) {
         if self.cfg.read_only {
             return;
         }
@@ -269,8 +279,14 @@ impl ZoraDispatcher {
             is_cold_init = true;
         }
 
-        let last_s = val_u64(doc.get("last_sample"));
-        if !force_checkpoint && !is_cold_init && last_s > 0 && now.saturating_sub(last_s) < 10 {
+        let last_s_mono = self
+            .last_presence_sample_mono
+            .load(std::sync::atomic::Ordering::Acquire);
+        if !force_checkpoint
+            && !is_cold_init
+            && last_s_mono > 0
+            && mono_now.saturating_sub(last_s_mono) < 10
+        {
             return;
         }
 
@@ -279,7 +295,8 @@ impl ZoraDispatcher {
         let alias_map = self.load_alias_map();
         let names = self.load_normalized_names();
         let live = self.current_live_traffic();
-        let live_fresh = live.ts > 0 && now.saturating_sub(live.ts) <= 120;
+        let live_fresh =
+            self.is_live_traffic_fresh_at(now, mono_now.saturating_mul(1000), 120);
         let live_dt = if live_fresh {
             live.dt.max(1)
         } else {
@@ -514,10 +531,33 @@ impl ZoraDispatcher {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
+            let seen_mono_age = {
+                let mut map = self
+                    .presence_seen_mono
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if seen_now {
+                    map.insert(mac.clone(), mono_now.max(1));
+                    0
+                } else if let Some(&prev_m) = map.get(&mac) {
+                    mono_now.saturating_sub(prev_m)
+                } else {
+                    // First observation after restart without an in-RAM monotonic anchor:
+                    // fall back to wall-clock age only if both clocks look consistent.
+                    let ls = val_u64(entry.get("last_seen"));
+                    if ls > 0 && now >= ls {
+                        now - ls
+                    } else {
+                        map.insert(mac.clone(), mono_now.max(1));
+                        0
+                    }
+                }
+            };
+
             if !seen_now
                 && was_online
                 && owns_ip
-                && now.saturating_sub(val_u64(entry.get("last_seen"))) >= PRESENCE_OFFLINE_GRACE_SEC
+                && seen_mono_age >= PRESENCE_OFFLINE_GRACE_SEC
                 && is_valid_ipv4_str(&ip)
                 && !cand_seen.contains(&ip)
                 && probe_candidates.len() < PRESENCE_MAX_L2_PROBES
@@ -620,9 +660,24 @@ impl ZoraDispatcher {
                 }
             } else if was_online {
                 let ls = val_u64(entry.get("last_seen"));
-                if now.saturating_sub(ls) >= PRESENCE_OFFLINE_GRACE_SEC {
+                let offline_age = {
+                    let map = self
+                        .presence_seen_mono
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(&prev_m) = map.get(&mac) {
+                        mono_now.saturating_sub(prev_m)
+                    } else {
+                        now.saturating_sub(ls)
+                    }
+                };
+                if offline_age >= PRESENCE_OFFLINE_GRACE_SEC {
                     let can_probe = owns_ip && is_valid_ipv4_str(&ip);
                     if can_probe && l2_alive.contains(&ip) {
+                        self.presence_seen_mono
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(mac.clone(), mono_now.max(1));
                         entry.insert("last_seen".to_string(), json!(now));
                         entry.insert("miss_count".to_string(), json!(0));
                         entry.insert("online".to_string(), json!(true));
@@ -711,16 +766,24 @@ impl ZoraDispatcher {
         doc.insert("events".to_string(), Value::Array(events));
         doc.insert("last_sample".to_string(), json!(now));
         doc.insert("dirty".to_string(), json!(dirty));
+        self.last_presence_sample_mono
+            .store(mono_now.max(1), std::sync::atomic::Ordering::Release);
 
-        // 900s dirty-gated flash checkpoint (or forced on graceful shutdown).
+        // 900s dirty-gated flash checkpoint driven by monotonic clock (or forced on shutdown).
         // In SQLite-only mode presence.json is never rewritten; hot tmpfs + history.db own the data.
-        if !sqlite_only
-            && dirty
-            && (force_checkpoint || now.saturating_sub(last_flush) >= FLASH_CHECKPOINT_SEC)
-        {
+        let prev_ckpt_mono = self
+            .last_presence_ckpt_mono
+            .load(std::sync::atomic::Ordering::Acquire);
+        let ckpt_due = force_checkpoint
+            || prev_ckpt_mono == 0
+            || mono_now.saturating_sub(prev_ckpt_mono) >= FLASH_CHECKPOINT_SEC;
+        if !sqlite_only && dirty && ckpt_due {
             doc.insert("last_flush".to_string(), json!(now));
             doc.insert("dirty".to_string(), json!(false));
-            if write_json_atomic(&persist_path, &Value::Object(doc.clone()), 0o644).is_err() {
+            if write_json_atomic(&persist_path, &Value::Object(doc.clone()), 0o644).is_ok() {
+                self.last_presence_ckpt_mono
+                    .store(mono_now.max(1), std::sync::atomic::Ordering::Release);
+            } else {
                 doc.insert("dirty".to_string(), json!(true));
                 doc.insert("last_flush".to_string(), json!(last_flush));
             }

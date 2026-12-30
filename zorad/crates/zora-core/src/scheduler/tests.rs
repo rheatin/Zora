@@ -4100,3 +4100,154 @@ async fn test_history_db_path_validation_corrupt_self_heal_and_tier_caps() {
     assert_eq!(disp2.history_db_path, alt);
 }
 
+#[tokio::test]
+async fn test_ntp_jump_1970_to_2026_preserves_rates_ttls_throttles_and_bans() {
+    let dir = TestDir::new("ntp_jump_56y");
+    write_json_atomic(
+        &dir.state().join("auto.json"),
+        &json!({
+            "enabled": true,
+            "threshold": 3,
+            "window": 600,
+            "ttl": 3600,
+            "ssh_password": true
+        }),
+        0o644,
+    )
+    .unwrap();
+    write_text_atomic(&dir.tmp().join("nf_conntrack"), "", 0o644).unwrap();
+    write_text_atomic(
+        &dir.tmp().join("arp"),
+        "IP address       HW type     Flags       HW address            Mask     Device\n\
+192.168.1.42     0x1         0x2         aa:bb:cc:dd:ee:42     *        br-lan\n",
+        0o644,
+    )
+    .unwrap();
+
+    let disp = build_test_dispatcher(&dir, false).await;
+
+    // 1. RTC-less OpenWrt boot at 1970-01-01 (wall = 100, mono = 100s).
+    let wall_1970 = 100u64;
+    let wall_2026 = 1_767_000_000u64; // +56 years NTP sync jump
+    let wall_back = 1_766_000_000u64; // -1M seconds backward step
+    let mk_conn = |up: u64, dn: u64| HonkConnection {
+        id: "flow-ntp-1".to_string(),
+        src_ip: "192.168.1.42".to_string(),
+        src_port: 51234,
+        dst_ip: "93.184.216.34".to_string(),
+        dst_port: 443,
+        network: "tcp".to_string(),
+        domain: "example.com".to_string(),
+        outbound: "direct".to_string(),
+        node: String::new(),
+        up,
+        dn,
+        is_direct: true,
+        is_final: false,
+    };
+
+    // Cold baseline poll at 1970-01-01 (mono = 100_000 ms).
+    let r1 = disp.honkpoll_with_conns_at(wall_1970, 100_000, "honk", &[mk_conn(1000, 2000)]);
+    assert_eq!(r1["success"], json!(true));
+
+    // Warm poll 2s later AFTER a +56 year NTP wall-clock jump (wall = 1_767_000_000, mono = 102_000 ms).
+    // Must NOT trigger cold_start, must NOT divide by +56y, must compute exact 2s rates (+2000 up / +6000 dn -> 1000/3000 B/s).
+    let r2 = disp.honkpoll_with_conns_at(wall_2026, 102_000, "honk", &[mk_conn(3000, 8000)]);
+    assert_eq!(r2["success"], json!(true));
+    assert_eq!(r2["bytes"], json!(8000));
+    {
+        let rates = disp.flow_rates_2s.lock().unwrap();
+        let k4 = flow_4tuple_key("192.168.1.42", 51234, "93.184.216.34", 443);
+        assert_eq!(
+            rates.get(&k4),
+            Some(&FlowRate2s {
+                up_bps: 1000,
+                dn_bps: 3000,
+                ts: 102,
+            }),
+            "2s per-flow rate must stay exact across +56y NTP wall-clock jump"
+        );
+    }
+    // Live traffic freshness must remain true across +56y jump (monotonic).
+    assert!(disp.is_live_traffic_fresh_at(wall_2026 + 5000, 104_000, 120));
+    assert!(!disp.is_live_traffic_fresh_at(wall_2026, 300_000, 120));
+
+    // Active flow must NOT be reaped across +56y jump when monotonic dt is only 2s,
+    // and MUST be reaped after >= 4s monotonic idle even when wall clock steps BACKWARD (-1M sec).
+    let _ = disp.honkpoll_with_conns_at(wall_back, 104_000, "honk", &[]);
+    assert_eq!(disp.active_flows_meta.lock().unwrap().len(), 1);
+    let _ = disp.honkpoll_with_conns_at(wall_back - 500, 106_000, "honk", &[]);
+    assert_eq!(
+        disp.active_flows_meta.lock().unwrap().len(),
+        0,
+        "idle flow must reap on monotonic >= 4s even when wall clock steps backward"
+    );
+
+    // 2. Presence sampler: online device seen at 1970 (mono=100) must NOT flap offline
+    // when wall jumps +56y at mono=115 (15s < 90s offline grace).
+    disp.sched_sample_presence_with_mono(wall_1970, 100, false);
+    // Remove ARP entry so device is no longer seen_now.
+    write_text_atomic(
+        &dir.tmp().join("arp"),
+        "IP address       HW type     Flags       HW address            Mask     Device\n",
+        0o644,
+    )
+    .unwrap();
+    // Within 10s monotonic throttle (mono=105) -> skipped even though wall jumped +56y.
+    disp.sched_sample_presence_with_mono(wall_2026, 105, false);
+    let p_throttled = read_json_object_fresh(&dir.tmp().join("zora-presence.json"));
+    assert_eq!(p_throttled["last_sample"], json!(wall_1970));
+    // After 10s monotonic throttle (mono=115), still within 90s monotonic offline grace -> stays online.
+    disp.sched_sample_presence_with_mono(wall_2026, 115, false);
+    let p_after = read_json_object_fresh(&dir.tmp().join("zora-presence.json"));
+    assert_eq!(
+        p_after["devs"]["aa:bb:cc:dd:ee:42"]["online"],
+        json!(true),
+        "presence must not flap offline on +56y NTP jump within 90s monotonic grace"
+    );
+
+    // 3. Memory watermark cooldown: stays throttled for 120s monotonic across +56y wall jump,
+    // and fires cleanly once mono advances >= 120s.
+    assert!(disp.enforce_memory_watermark_for_limits(200_000, 100_000, 250_000, 100));
+    assert!(!disp.enforce_memory_watermark_for_limits(200_000, 100_000, 250_000, 150));
+    assert!(disp.enforce_memory_watermark_for_limits(200_000, 100_000, 250_000, 221));
+
+    // 4. Brute-force sliding window + temporary ban expiry across +56y NTP jump:
+    // Failures 1 & 2 happen pre-NTP (wall=100, mono=100..105); failure 3 happens post-NTP
+    // (wall=1_767_000_000, mono=110). Window is monotonic so count reaches threshold=3 and auto-bans!
+    let attacker = "203.0.113.77";
+    let (b1, c1) = disp.sched_track_bruteforce_with_mono(wall_1970, 100, attacker, "ssh_password", "bad1");
+    let (b2, c2) = disp.sched_track_bruteforce_with_mono(wall_1970 + 5, 105, attacker, "ssh_password", "bad2");
+    assert!(!b1 && c1 == 1 && !b2 && c2 == 2);
+    let (b3, c3) = disp.sched_track_bruteforce_with_mono(wall_2026, 110, attacker, "ssh_password", "bad3");
+    assert!(b3 && c3 == 3, "brute-force sliding window must survive +56y NTP jump");
+
+    // Now test a pre-NTP temporary auto-ban (created at wall=100, mono=200, ttl=3600 -> expires=3700).
+    let attacker2 = "203.0.113.88";
+    let _ = disp.sched_track_bruteforce_with_mono(wall_1970, 200, attacker2, "ssh_password", "a");
+    let _ = disp.sched_track_bruteforce_with_mono(wall_1970 + 1, 201, attacker2, "ssh_password", "b");
+    let (b_pre, _) = disp.sched_track_bruteforce_with_mono(wall_1970 + 2, 202, attacker2, "ssh_password", "c");
+    assert!(b_pre);
+
+    // Wall clock jumps +56 years while only 30s monotonic elapsed (mono=232 < 202+3600):
+    // expire_at_with_mono MUST NOT unban attacker2 prematurely; it re-anchors `expires` instead!
+    let exp_early = disp.expire_at_with_mono(wall_2026, 232).await;
+    assert_eq!(exp_early["expired_ips"], json!([]));
+    let ips_mid = read_json_object_fresh(&dir.state().join("blocked_ips.json"));
+    assert!(
+        ips_mid.contains_key(attacker2),
+        "pre-NTP auto-ban must NOT expire prematurely on +56y NTP jump"
+    );
+    let reanchored_exp = ips_mid[attacker2]["expires"].as_u64().unwrap();
+    assert_eq!(reanchored_exp, wall_2026 + (202 + 3600 - 232));
+
+    // Once monotonic TTL elapses (mono = 202 + 3600 + 1), attacker2 expires cleanly.
+    let exp_done = disp.expire_at_with_mono(reanchored_exp + 1, 202 + 3601).await;
+    assert_eq!(exp_done["expired_ips"], json!([attacker2]));
+
+    // 5. Monotonic process helpers are strictly >= 1 and non-decreasing.
+    let m1 = crate::state::monotonic_ms();
+    let m2 = crate::state::monotonic_ms();
+    let s1 = crate::state::monotonic_secs();
+    assert!(m1 >= 1 && m2 >= m1 && s1 >= 1);
+}
