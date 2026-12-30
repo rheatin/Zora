@@ -1,0 +1,16 @@
+{
+  "id": "zora.ap.ssh",
+  "version": "0.1.0",
+  "kind": "l2",
+  "read_actions": ["ap_list", "ap_health", "ap_radios", "ap_stations"],
+  "write_actions": ["ap_upsert", "ap_remove", "sta_kick", "led_set"],
+  "allowed_paths": ["data"],
+  "ui_entry": "ui/index.html",
+  "sha256": "db74fff2ab382e96660ae0a091ce0ed01abeb4d8e6a12fc7077a464aff32337b",
+  "signature": null,
+  "limits": {
+    "mem_mb": 32,
+    "rpc_timeout_ms": 5000,
+    "job_timeout_ms": 15000
+  }
+}
