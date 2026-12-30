@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zora Module Example UI</title>
+</head>
+<body>
+  <main data-zora-module="zora.example.probe">
+    <h1>Zora Module UI Bridge</h1>
+    <p>This page is hosted by the fixed host CSP bridge. It requests only fixed broker
+      endpoints via <code>ZoraModuleUI.request(id, action, params)</code>; it never
+      receives host proxy secrets or root credentials.</p>
+    <button id="probe" type="button">Probe</button>
+    <pre id="out" aria-live="polite"></pre>
+  </main>
+  <script>
+    document.getElementById('probe').addEventListener('click', async function () {
+      var out = document.getElementById('out');
+      try {
+        var result = await window.parent.ZoraModuleUI.request('zora.example.probe', 'probe', {});
+        out.textContent = JSON.stringify(result, null, 2);
+      } catch (err) {
+        out.textContent = String(err);
+      }
+    });
+  </script>
+</body>
+</html>
