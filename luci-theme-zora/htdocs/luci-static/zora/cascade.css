@@ -5319,7 +5319,6 @@ html[data-zora-mode="dark"] .zora-mod-perm-chip, html[data-darkmode="true"] .zor
 .zora-cat-dot.is-ok { background: var(--ok); opacity: 1; }
 .zora-cat-dot.is-err { background: var(--danger); opacity: 1; }
 .zora-cat-src-panel { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-radius: 14px; background: var(--surface-recessed); border: 1px solid var(--hairline); min-width: 0; }
-.zora-cat-src-panel[hidden] { display: none !important; }
 html[data-zora-mode="dark"] .zora-cat-src-panel, html[data-darkmode="true"] .zora-cat-src-panel { background: rgba(255, 255, 255, 0.028); border-color: rgba(255, 255, 255, 0.08); }
 .zora-cat-src-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .zora-cat-src-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -5363,12 +5362,15 @@ html[data-zora-mode="dark"] .zora-cat-card, html[data-darkmode="true"] .zora-cat
 }
 
 /* === Modules Settings: Compact Top Catalog Strip, Right Config Drawer & Version History Modal === */
-.zora-cat-bar.is-compact { padding: 13px 18px; }
-.zora-cat-bar.is-compact > .zora-cat-head { margin-bottom: 0; align-items: center; }
+.zora-cat-bar { padding: 13px 18px; }
+.zora-cat-bar > .zora-cat-head { margin-bottom: 0; align-items: center; }
 .zora-cat-head-main { min-width: 0; flex: 1; }
 .zora-cat-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .zora-cat-expand { gap: 10px; }
-.zora-cat-expand.is-compact-empty { display: none; }
+.zora-cat-expand > :not(.zora-cat-src-collapse):first-child { margin-top: 10px; }
+.zora-set-stack.zora-cat-expand > .zora-cat-src-collapse:not(.is-open):first-child { margin: 0; }
+.zora-set-stack.zora-cat-expand > .zora-cat-src-collapse:not(.is-open):not(:first-child) { margin-top: -10px; margin-bottom: 0; }
+.zora-set-stack.zora-cat-expand > .zora-cat-src-collapse.is-open:first-child { margin-top: 10px; margin-bottom: 0; }
 .zora-mod-skel { display: flex; flex-direction: column; gap: 11px; padding: 12px 4px; }
 .zora-mod-skel-bar { height: 14px; border-radius: 999px; background: linear-gradient(90deg, var(--surface-recessed) 0%, var(--hairline-strong) 50%, var(--surface-recessed) 100%); background-size: 200% 100%; animation: zoraModShimmer 1.35s ease-in-out infinite; }
 .zora-mod-skel-bar.is-w60 { width: 60%; height: 16px; }
