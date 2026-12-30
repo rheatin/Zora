@@ -7,13 +7,15 @@
 //!
 //! Writes are batched in single transactions (zero per-row fsync, WAL +
 //! `synchronous=NORMAL`), corruption is self-healed via `quick_check(1)` on
-//! writable open, and `read_only` mode never creates/quarantines files.
+//! writable open, and `read_only` mode never quarantines or writes DB content
+//! (SQLite mode=ro may materialize empty WAL/SHM bookkeeping sidecars).
 
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, Transaction};
@@ -76,6 +78,8 @@ CREATE TABLE IF NOT EXISTS timeslice_blobs (
 );
 "#;
 
+static BACKUP_NONCE: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogsTier {
     Tiny,
@@ -131,6 +135,9 @@ pub struct LogsDbConfig {
     /// SQLite `PRAGMA cache_size` value in KiB pages (negative = KiB limit).
     pub cache_size: i64,
     pub read_only: bool,
+    /// Explicit static-snapshot read-only open (uses SQLite `immutable=1`).
+    /// Never enable for a live database with a writer.
+    pub immutable_snapshot: bool,
     pub max_dns_rows: u64,
     pub max_flow_rows: u64,
     pub max_evlog_rows: u64,
@@ -145,6 +152,7 @@ impl Default for LogsDbConfig {
             path: PathBuf::from("/tmp/zora-logs.db"),
             cache_size: CACHE_SIZE_BALANCED,
             read_only: false,
+            immutable_snapshot: false,
             max_dns_rows: DEFAULT_MAX_DNS_ROWS,
             max_flow_rows: DEFAULT_MAX_FLOW_ROWS,
             max_evlog_rows: DEFAULT_MAX_EVLOG_ROWS,
@@ -169,6 +177,11 @@ impl LogsDbConfig {
             cache_size: default_cache_size_for_tier(tier),
             ..Self::default()
         }
+    }
+
+    pub fn immutable_snapshot(mut self, enabled: bool) -> Self {
+        self.immutable_snapshot = enabled;
+        self
     }
 }
 
@@ -296,13 +309,13 @@ impl LogsDb {
             return Self::open_read_only_with_config(config);
         }
         ensure_parent_dir(&config.path)?;
-        let mut quarantined = None;
-        if config.path.exists() && quick_check_existing(&config.path).is_err() {
-            quarantined = Some(quarantine_corrupt_db(&config.path)?);
-        }
+        // Serialize check -> quarantine -> open across cooperating processes.
+        // SQLite itself still handles concurrent readers/writers after open.
+        let _open_lock = OpenLock::acquire(&config.path)?;
+        let quarantined = prepare_writable_db(&config.path)?;
         let conn = open_writable_base(&config.path, config.cache_size)?;
         conn.execute_batch(SCHEMA_SQL)?;
-        chmod_sqlite_files(&config.path);
+        chmod_sqlite_files(&config.path)?;
         Ok(Self {
             conn,
             path: config.path.clone(),
@@ -321,6 +334,13 @@ impl LogsDb {
         Self::open_read_only_with_config(cfg)
     }
 
+    pub fn open_read_only_snapshot(path: impl Into<PathBuf>) -> Result<Self, LogsError> {
+        let mut cfg = LogsDbConfig::new(path);
+        cfg.read_only = true;
+        cfg.immutable_snapshot = true;
+        Self::open_read_only_with_config(cfg)
+    }
+
     fn open_read_only_with_config(config: LogsDbConfig) -> Result<Self, LogsError> {
         let path = config.path.clone();
         if !path.is_file() {
@@ -329,7 +349,7 @@ impl LogsDb {
                 path.display()
             )));
         }
-        let conn = open_read_only_connection(&path)?;
+        let conn = open_read_only_connection(&path, config.cache_size, config.immutable_snapshot)?;
         Ok(Self {
             conn,
             path,
@@ -362,8 +382,8 @@ impl LogsDb {
         }
     }
 
-    fn chmod_files(&self) {
-        chmod_sqlite_files(&self.path);
+    fn chmod_files(&self) -> Result<(), LogsError> {
+        chmod_sqlite_files(&self.path)
     }
 
     /// Batch insert DNS log rows in one transaction. Enforces the configured
@@ -395,7 +415,7 @@ impl LogsDb {
         }
         trim_max_rows_tx(&tx, "dns_log", max_rows)?;
         tx.commit()?;
-        self.chmod_files();
+        self.chmod_files()?;
         Ok(rows.len())
     }
 
@@ -430,7 +450,7 @@ impl LogsDb {
         }
         trim_max_rows_tx(&tx, "flow_log", max_rows)?;
         tx.commit()?;
-        self.chmod_files();
+        self.chmod_files()?;
         Ok(rows.len())
     }
 
@@ -459,7 +479,7 @@ impl LogsDb {
         }
         trim_max_rows_tx(&tx, "evlog", max_rows)?;
         tx.commit()?;
-        self.chmod_files();
+        self.chmod_files()?;
         Ok(rows.len())
     }
 
@@ -630,12 +650,18 @@ impl LogsDb {
             .max(0) as u64)
     }
 
-    /// Enforce TTL and MAX_ROWS atomically for all three ring tables, then run
-    /// `PRAGMA incremental_vacuum` (and truncate the WAL checkpoint).
+    /// Enforce TTL and MAX_ROWS atomically for the three ring tables
+    /// (`dns_log`, `flow_log`, `evlog`). `timeslice_blobs` is intentionally
+    /// excluded here and is pruned separately via `BlobStore::prune_before`.
+    /// Maintenance (incremental vacuum + WAL checkpoint) runs only when rows
+    /// were actually deleted.
     pub fn prune_and_vacuum(&mut self) -> Result<PruneStats, LogsError> {
         self.prune_and_vacuum_at(now_unix_secs())
     }
 
+    /// Enforce TTL/MAX_ROWS for `dns_log`, `flow_log`, and `evlog` only;
+    /// `timeslice_blobs` is intentionally excluded (pruned via
+    /// `BlobStore::prune_before`). Maintenance runs only if rows were deleted.
     pub fn prune_and_vacuum_at(&mut self, now_ts: i64) -> Result<PruneStats, LogsError> {
         self.ensure_writable()?;
         let tx = self.conn.transaction()?;
@@ -661,54 +687,63 @@ impl LogsDb {
             now_ts,
         )?;
         tx.commit()?;
-        self.conn.execute_batch("PRAGMA incremental_vacuum;")?;
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        self.chmod_files();
-        Ok(PruneStats {
+        let stats = PruneStats {
             dns_deleted,
             flow_deleted,
             evlog_deleted,
-        })
+        };
+        if stats.total() > 0 {
+            maintenance_after_delete(&self.conn)?;
+        }
+        self.chmod_files()?;
+        Ok(stats)
     }
 
-    /// Online consistent backup using SQLite `VACUUM INTO` (never raw `cp` on a
-    /// live WAL database). Writes a temp file in the destination parent, chmods
-    /// it `0644`, and atomically renames into place.
+    /// Online consistent backup using parameterized SQLite `VACUUM INTO`
+    /// (never raw `cp` on a live WAL database). Rejects a destination that
+    /// resolves to the live DB; stages inside an exclusive 0700 temp dir,
+    /// fsyncs the temp file and destination parent dir, atomically renames,
+    /// clears stale dest sidecars, and enforces 0644 permissions.
     pub fn backup_into(&self, dest: &Path) -> Result<(), LogsError> {
         self.ensure_writable()?;
-        if let Some(parent) = dest.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let ts = now_unix_secs();
+        ensure_backup_dest_differs(&self.path, dest)?;
+        ensure_parent_dir(dest)?;
+        ensure_backup_dest_differs(&self.path, dest)?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let fname = dest
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("logs-backup.db");
-        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
-        let base_parent = parent.unwrap_or_else(|| Path::new("."));
-        let mut temp = base_parent.join(format!(".{fname}.tmp.{ts}"));
-        let mut n = 1u64;
-        while temp.exists() {
-            temp = base_parent.join(format!(".{fname}.tmp.{ts}.{n}"));
-            n += 1;
+        let (temp_dir, temp_db) = create_backup_temp_dir(parent, fname)?;
+        let result = (|| -> Result<(), LogsError> {
+            let temp_db_str = temp_db.to_string_lossy().into_owned();
+            self.conn.execute("VACUUM INTO ?1", params![temp_db_str])?;
+            fs::set_permissions(&temp_db, fs::Permissions::from_mode(0o644))?;
+            let temp_file = OpenOptions::new().read(true).write(true).open(&temp_db)?;
+            temp_file.sync_all()?;
+            drop(temp_file);
+            fs::rename(&temp_db, dest)?;
+            for suffix in ["-wal", "-shm", "-journal"] {
+                remove_if_exists(&PathBuf::from(format!("{}{}", dest.display(), suffix)))?;
+            }
+            let parent_file = File::open(parent)?;
+            parent_file.sync_all()?;
+            drop(parent_file);
+            chmod_sqlite_files(&self.path)?;
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&temp_dir);
+        match (result, cleanup) {
+            (Err(e), _) => {
+                let _ = cleanup;
+                Err(e)
+            }
+            (Ok(()), Err(e)) => Err(LogsError::Io(e)),
+            (Ok(()), Ok(())) => Ok(()),
         }
-        let escaped = temp.to_string_lossy().replace('\'', "''");
-        if let Err(e) = self
-            .conn
-            .execute_batch(&format!("VACUUM INTO '{}'", escaped))
-        {
-            let _ = fs::remove_file(&temp);
-            return Err(LogsError::Sqlite(e));
-        }
-        let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(0o644));
-        if let Err(e) = fs::rename(&temp, dest) {
-            let _ = fs::remove_file(&temp);
-            return Err(LogsError::Io(e));
-        }
-        chmod_sqlite_files(&self.path);
-        Ok(())
     }
 
     pub fn backup_to(&self, dest: &Path) -> Result<(), LogsError> {
@@ -717,8 +752,8 @@ impl LogsDb {
 
     pub fn checkpoint_truncate(&self) -> Result<(), LogsError> {
         self.ensure_writable()?;
-        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        self.chmod_files();
+        checkpoint_truncate_connection(&self.conn)?;
+        self.chmod_files()?;
         Ok(())
     }
 
@@ -787,12 +822,10 @@ fn prune_table_tx(
         deleted = deleted.saturating_add(tx.execute(&format!("DELETE FROM {table}"), [])? as u64);
     } else {
         let cutoff = now_ts.saturating_sub(ttl_secs.min(i64::MAX as u64) as i64);
-        deleted = deleted.saturating_add(
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE ts < ?1"),
-                params![cutoff],
-            )? as u64,
-        );
+        deleted = deleted.saturating_add(tx.execute(
+            &format!("DELETE FROM {table} WHERE ts < ?1"),
+            params![cutoff],
+        )? as u64);
     }
     deleted = deleted.saturating_add(trim_max_rows_tx(tx, table, max_rows)?);
     Ok(deleted)
@@ -805,74 +838,165 @@ pub(crate) fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn symlink_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Create missing parent directories with mode 0755 and propagate chmod errors.
 pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), LogsError> {
     if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            ensure_dir_0755(parent)?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn chmod_sqlite_files(path: &Path) {
-    for p in sqlite_sidecar_paths(path) {
-        if p.exists() {
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o644));
+fn ensure_dir_0755(dir: &Path) -> Result<(), LogsError> {
+    match fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(LogsError::Io(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("path exists and is not a directory: {}", dir.display()),
+        ))),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                if !parent.as_os_str().is_empty() {
+                    ensure_dir_0755(parent)?;
+                }
+            }
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.is_dir() => return Ok(()),
+                Err(e) => return Err(LogsError::Io(e)),
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+            Ok(())
         }
+        Err(e) => Err(LogsError::Io(e)),
     }
 }
 
-fn sqlite_sidecar_paths(path: &Path) -> [PathBuf; 3] {
+pub(crate) fn chmod_sqlite_files(path: &Path) -> Result<(), LogsError> {
+    for p in sqlite_sidecar_paths(path) {
+        if symlink_exists(&p) {
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644))?;
+        }
+    }
+    Ok(())
+}
+
+fn sqlite_sidecar_paths(path: &Path) -> [PathBuf; 4] {
     [
         path.to_path_buf(),
         PathBuf::from(format!("{}-wal", path.display())),
         PathBuf::from(format!("{}-shm", path.display())),
+        PathBuf::from(format!("{}-journal", path.display())),
     ]
 }
 
-pub(crate) fn open_writable_base(
-    path: &Path,
-    cache_size: i64,
-) -> Result<Connection, LogsError> {
+pub(crate) fn open_writable_base(path: &Path, cache_size: i64) -> Result<Connection, LogsError> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
     )?;
-    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
     // auto_vacuum must be set before WAL/schema creation on a fresh DB.
-    conn.execute_batch(
-        "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
-    )?;
-    conn.execute_batch(&format!("PRAGMA cache_size={};", cache_size))?;
+    conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+    let journal: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    if !journal.eq_ignore_ascii_case("wal") {
+        return Err(LogsError::invalid(format!(
+            "failed to enable WAL journal_mode (got '{journal}')"
+        )));
+    }
+    conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    conn.execute_batch(&format!("PRAGMA cache_size={cache_size};"))?;
     Ok(conn)
 }
 
-pub(crate) fn open_read_only_connection(path: &Path) -> Result<Connection, LogsError> {
+fn sqlite_file_uri(path: &Path, query: &str) -> String {
+    let raw = path.to_string_lossy();
+    let mut escaped = String::with_capacity(raw.len() + 8);
+    // Escape '%' as part of the same single-pass character mapping so it is
+    // never double-escaped and '?'/'#' cannot truncate or inject URI options.
+    for ch in raw.chars() {
+        match ch {
+            '%' => escaped.push_str("%25"),
+            '?' => escaped.push_str("%3F"),
+            '#' => escaped.push_str("%23"),
+            _ => escaped.push(ch),
+        }
+    }
+    format!("file:{escaped}?{query}")
+}
+
+fn parent_not_writable(path: &Path) -> bool {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::metadata(parent)
+        .map(|m| m.permissions().mode() & 0o222 == 0)
+        .unwrap_or(false)
+}
+
+pub(crate) fn open_read_only_connection(
+    path: &Path,
+    cache_size: i64,
+    immutable_snapshot: bool,
+) -> Result<Connection, LogsError> {
     let wal = PathBuf::from(format!("{}-wal", path.display()));
-    let wal_uncheckpointed = fs::metadata(&wal).map(|m| m.len() > 0).unwrap_or(false);
-    let raw = path.to_string_lossy().replace('?', "%3F").replace('#', "%23");
-    let uri = if wal_uncheckpointed {
-        format!("file:{raw}?mode=ro")
+    let wal_exists = symlink_exists(&wal);
+    // Live DBs default to mode=ro even when -wal exists at 0 bytes. Use
+    // immutable=1 only for an explicit static snapshot or a non-writable
+    // directory with no WAL sidecar at all.
+    let use_immutable = immutable_snapshot || (!wal_exists && parent_not_writable(path));
+    let query = if use_immutable {
+        "immutable=1"
     } else {
-        format!("file:{raw}?immutable=1")
+        "mode=ro"
     };
+    let uri = sqlite_file_uri(path, query);
     let conn = Connection::open_with_flags(
         &uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
-    // Read-only mode never quarantines or repairs; report corruption explicitly.
+    )
+    .map_err(|e| classify_sqlite_health_error(e, "open failed"))?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
+    conn.execute_batch(&format!("PRAGMA cache_size={cache_size};"))?;
+    // Read-only mode never quarantines or repairs; report corruption explicitly
+    // but map operational errors (BUSY/IO/PERM) to Sqlite, not Corrupt.
     match conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)) {
         Ok(v) if v.eq_ignore_ascii_case("ok") => Ok(conn),
         Ok(v) => Err(LogsError::Corrupt(format!("quick_check reported: {v}"))),
-        Err(e) => Err(LogsError::Corrupt(format!("quick_check error: {e}"))),
+        Err(e) => Err(classify_sqlite_health_error(e, "quick_check error")),
     }
 }
 
-pub(crate) fn quick_check_existing(path: &Path) -> Result<(), String> {
-    if !path.is_file() {
+fn is_corruption_sqlite_error(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(err, _)
+            if matches!(
+                err.code,
+                rusqlite::ffi::ErrorCode::DatabaseCorrupt
+                    | rusqlite::ffi::ErrorCode::NotADatabase
+            )
+    )
+}
+
+fn classify_sqlite_health_error(e: rusqlite::Error, context: &str) -> LogsError {
+    if is_corruption_sqlite_error(&e) {
+        LogsError::Corrupt(format!("{context}: {e}"))
+    } else {
+        LogsError::Sqlite(e)
+    }
+}
+
+pub(crate) fn quick_check_existing(path: &Path) -> Result<(), LogsError> {
+    if !symlink_exists(path) || !path.is_file() {
         return Ok(());
     }
     if fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
@@ -880,26 +1004,101 @@ pub(crate) fn quick_check_existing(path: &Path) -> Result<(), String> {
         let mut f = OpenOptions::new()
             .read(true)
             .open(path)
-            .map_err(|e| format!("open header failed: {e}"))?;
-        let ok = f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0";
-        if !ok {
-            return Err("invalid SQLite header".to_string());
+            .map_err(LogsError::Io)?;
+        match f.read_exact(&mut header) {
+            Ok(()) => {
+                if &header != b"SQLite format 3\0" {
+                    return Err(LogsError::Corrupt("invalid SQLite header".to_string()));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                return Err(LogsError::Corrupt("truncated SQLite header".to_string()));
+            }
+            Err(e) => return Err(LogsError::Io(e)),
         }
     }
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
     )
-    .map_err(|e| format!("open failed: {e}"))?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+    .map_err(|e| classify_sqlite_health_error(e, "open failed"))?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
     let res = conn
         .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
-        .map_err(|e| format!("quick_check error: {e}"));
+        .map_err(|e| classify_sqlite_health_error(e, "quick_check error"));
     drop(conn);
     match res {
         Ok(v) if v.eq_ignore_ascii_case("ok") => Ok(()),
-        Ok(v) => Err(format!("quick_check reported: {v}")),
+        Ok(v) => Err(LogsError::Corrupt(format!("quick_check reported: {v}"))),
         Err(e) => Err(e),
+    }
+}
+
+/// Serialize writable-open health checks/quarantine/creation. The lock file is
+/// an advisory sibling; SQLite's own locking still governs concurrent use.
+pub(crate) struct OpenLock {
+    file: File,
+}
+
+impl OpenLock {
+    pub(crate) fn acquire(db_path: &Path) -> Result<Self, LogsError> {
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = db_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("logs.db");
+        let lock_path = parent.join(format!(".{name}.open.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        file.lock().map_err(LogsError::Io)?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for OpenLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn cleanup_orphaned_sidecars(path: &Path) -> Result<(), LogsError> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = PathBuf::from(format!("{}{}", path.display(), suffix));
+        remove_if_exists(&sidecar)?;
+    }
+    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), LogsError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::remove_file(path).map_err(LogsError::Io),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(LogsError::Io(e)),
+    }
+}
+
+/// Check an existing DB and quarantine only confirmed corruption. Missing main
+/// DB removes orphaned sidecars before a fresh DB is created.
+pub(crate) fn prepare_writable_db(path: &Path) -> Result<Option<PathBuf>, LogsError> {
+    ensure_parent_dir(path)?;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            cleanup_orphaned_sidecars(path)?;
+            Ok(None)
+        }
+        Err(e) => Err(LogsError::Io(e)),
+        Ok(_) => match quick_check_existing(path) {
+            Ok(()) => Ok(None),
+            Err(LogsError::Corrupt(_)) => Ok(Some(quarantine_corrupt_db(path)?)),
+            Err(e) => Err(e),
+        },
     }
 }
 
@@ -907,16 +1106,16 @@ pub(crate) fn quarantine_corrupt_db(path: &Path) -> Result<PathBuf, LogsError> {
     let ts = now_unix_secs();
     let mut backup = PathBuf::from(format!("{}.corrupt.{}", path.display(), ts));
     let mut n = 1u64;
-    while backup.exists() {
+    while backup_paths_collide(&backup) {
         backup = PathBuf::from(format!("{}.corrupt.{}.{}", path.display(), ts, n));
         n += 1;
     }
-    if path.exists() {
+    if symlink_exists(path) {
         fs::rename(path, &backup)?;
     }
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let src = PathBuf::from(format!("{}{}", path.display(), suffix));
-        if !src.exists() {
+        if !symlink_exists(&src) {
             continue;
         }
         let dst = PathBuf::from(format!("{}{}", backup.display(), suffix));
@@ -931,4 +1130,105 @@ pub(crate) fn quarantine_corrupt_db(path: &Path) -> Result<PathBuf, LogsError> {
         }
     }
     Ok(backup)
+}
+
+fn backup_paths_collide(backup: &Path) -> bool {
+    if symlink_exists(backup) {
+        return true;
+    }
+    ["-wal", "-shm", "-journal"]
+        .iter()
+        .any(|suffix| symlink_exists(&PathBuf::from(format!("{}{}", backup.display(), suffix))))
+}
+
+/// Run incremental vacuum + TRUNCATE checkpoint and inspect the
+/// `(busy, log, checkpointed)` result row; propagate incomplete checkpoints.
+pub(crate) fn maintenance_after_delete(conn: &Connection) -> Result<(), LogsError> {
+    // Reclaim the full freelist (some SQLite builds only step one page when
+    // `incremental_vacuum` is called without a count).
+    loop {
+        let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        if free <= 0 {
+            break;
+        }
+        conn.execute_batch(&format!("PRAGMA incremental_vacuum({free});"))?;
+        let remaining: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        if remaining >= free {
+            break;
+        }
+    }
+    checkpoint_truncate_connection(conn)
+}
+
+pub(crate) fn checkpoint_truncate_connection(conn: &Connection) -> Result<(), LogsError> {
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if busy != 0 || checkpointed < log {
+        return Err(LogsError::Checkpoint(format!(
+            "wal_checkpoint(TRUNCATE) incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_backup_dest_differs(source: &Path, dest: &Path) -> Result<(), LogsError> {
+    let same = if source == dest {
+        true
+    } else if let (Ok(sm), Ok(dm)) = (fs::metadata(source), fs::metadata(dest)) {
+        sm.dev() == dm.dev() && sm.ino() == dm.ino()
+    } else {
+        false
+    };
+    if same {
+        return Err(LogsError::invalid(
+            "backup destination must not resolve to the live logs.db",
+        ));
+    }
+    if let Ok(source_canon) = fs::canonicalize(source) {
+        if let Ok(dest_canon) = fs::canonicalize(dest) {
+            if dest_canon == source_canon {
+                return Err(LogsError::invalid(
+                    "backup destination must not resolve to the live logs.db",
+                ));
+            }
+        }
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let (Ok(parent_canon), Some(name)) = (fs::canonicalize(parent), dest.file_name()) {
+            if parent_canon.join(name) == source_canon {
+                return Err(LogsError::invalid(
+                    "backup destination must not resolve to the live logs.db",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_backup_temp_dir(
+    parent: &Path,
+    dest_fname: &str,
+) -> Result<(PathBuf, PathBuf), LogsError> {
+    let ts = now_unix_secs();
+    let pid = std::process::id();
+    loop {
+        let nonce = BACKUP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!(".{dest_fname}.tmp.{pid}.{ts}.{nonce}"));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                if let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
+                    let _ = fs::remove_dir(&dir);
+                    return Err(LogsError::Io(e));
+                }
+                let db = dir.join("backup.db");
+                return Ok((dir, db));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(LogsError::Io(e)),
+        }
+    }
 }

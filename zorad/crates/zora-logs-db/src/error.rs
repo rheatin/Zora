@@ -10,7 +10,11 @@ pub enum LogsError {
     ReadOnly,
     NotFound(String),
     Corrupt(String),
-    BlobTooLarge { raw_bytes: usize, max_raw_bytes: usize },
+    Checkpoint(String),
+    BlobTooLarge {
+        raw_bytes: usize,
+        max_raw_bytes: usize,
+    },
     UnsupportedCodec(String),
     BlobIntegrity(String),
 }
@@ -27,6 +31,10 @@ impl LogsError {
     pub fn is_blob_too_large(&self) -> bool {
         matches!(self, Self::BlobTooLarge { .. })
     }
+
+    pub fn is_corrupt(&self) -> bool {
+        matches!(self, Self::Corrupt(_))
+    }
 }
 
 impl fmt::Display for LogsError {
@@ -38,6 +46,7 @@ impl fmt::Display for LogsError {
             Self::ReadOnly => write!(f, "database opened read-only"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Corrupt(msg) => write!(f, "corrupt logs database: {msg}"),
+            Self::Checkpoint(msg) => write!(f, "wal checkpoint failed: {msg}"),
             Self::BlobTooLarge {
                 raw_bytes,
                 max_raw_bytes,
