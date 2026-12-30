@@ -45,12 +45,12 @@ Zora (`zora-core` / `zorad` + `luci-theme-zora`) is a decoupled router console f
 
 ## Highlights
 
-- **Zero-build Liquid Glass shell** — Native ucode + Vanilla JS with Dark / Light / Auto themes, optional Flat / Liquid Glass surface mode, solid or wallpaper backgrounds, live ZH/EN sync, and mobile bottom-sheets.
+- **Zero-build Liquid Glass shell** — Native ucode + Vanilla JS with Dark / Light / Auto themes, optional Flat / Liquid Glass surface mode, solid or wallpaper backgrounds, live ZH/EN sync, tuned mobile input proportions, and mobile bottom-sheets.
 - **Pure-Rust + CO-RE eBPF daemon (`zorad`)** — 11-package pure-Rust workspace compiled into a static `musl` binary with zero Lua runtime, zero `jq`, and zero shell `zora-update`/`zora-autodirect` scripts; 0-relocation TCX on Linux `6.6+` coexisting cleanly with `honk`, plus pure-Rust `AF_PACKET` cBPF / `ctnetlink` (with Software Flow Offloading detection & procfs fallback).
-- **4-way telemetry & Time Slice** — Mirrored direct/proxy × up/down waveform, offline world topology, 24h presence timeline, and click-to-inspect device/app/flow/DNS slices.
+- **4-way telemetry & 3-lane non-blocking scheduler** — Mirrored direct/proxy × up/down waveform, offline world topology, 24h presence timeline, and click-to-inspect device/app/flow/DNS slices; **Lane A/B/C scheduling** defers external plugin polls outside the tick to bypass LuCI `rpc.batch()` head-of-line blocking and keep `1s` sampling rock-solid.
 - **Zero-disruption firewall reconciliation** — Standalone `nftables` tables (`inet zora_block` / `zora_limit` / `zora_tag`), atomic `nft -c -f -` validated batches, and `dnsmasq SIGHUP` reloads — never calls `fw4 reload`.
-- **Graceful degradation & theme fallback** — Runs cleanly without proxy engines, `qosmate`, or `tcpdump`; instant `luci-theme-bootstrap` fallback and `zorad doctor` service diagnostics.
-- **External Panel API & Module Broker** — Built-in `:9530` HTTP/WS API (OpenAPI 3.1.0, **9 live routes**, **177 RPCs**: `72` read-only + `95` admin write = `167` external RPCs, `10` internal-only blocked), scoped tokens, `auth_ok` / single-use ticket auth, `1 Hz` RFC 7396 deltas, and CSP-sandboxed module UI hosting.
+- **Two-repo decoupled signed module ecosystem** — Host core **`rheatin/Zora`** and plugin center [**`rheatin/zora-modules`**](https://github.com/rheatin/zora-modules) are 100% physically separated (**zero hardcoded plugin code** in the host UI); L2 packages ship via **Ed25519 + SHA-256 signed `index.json` catalogs** with one-click install/upgrade/rollback/uninstall (preserving `data/` by default) and **same-package signed `luci/*.js` hot-delivery**.
+- **External Panel API & graceful fallback** — Built-in `:9530` HTTP/WS API (OpenAPI 3.1.0, **9 live routes**, **177 RPCs**: `72` read-only + `95` admin write = `167` external RPCs, `10` internal-only blocked), scoped tokens, `auth_ok` / single-use ticket auth, and `1 Hz` RFC 7396 deltas; runs cleanly without proxy engines, `qosmate`, or `tcpdump` with instant `luci-theme-bootstrap` fallback and `zorad doctor`.
 
 ---
 
@@ -171,13 +171,13 @@ opkg install tcpdump wireguard-tools
 </details>
 
 <details>
-<summary><strong>Feature matrix (14 Bento cards · 7 drawers · 9 settings tabs)</strong></summary>
+<summary><strong>Feature matrix (15 Bento cards · 7 drawers · 9 settings tabs)</strong></summary>
 
-**Dashboard cards (13 visible by default; `QoS` is opt-in when `qosmate` is present)**
+**Dashboard cards (13 visible by default; `QoS` and `APs` are opt-in)**
 
 | Card | Summary | Prerequisites / Fallback |
 |---|---|---|
-| `Clients` | 4-way split, stable `device_id`, shared AP MAC & Docker `02:42:*` safe single-IP blocking, Client Inspector with merge/undo | Direct-only without proxy |
+| `Clients` | 4-way split, stable `device_id`, decoupled link-badge registry (`setClientMeta`, Wi-Fi `6G/5G/2.4G` & wired `LAN` pills), safe single-IP blocking & merge/undo | Direct-only without proxy; hides link pills without a provider module |
 | `Gateway` | CPU/RAM/conntrack/disk, GeoIP, STUN NAT, 4 quick actions | Skips GeoIP without `.xdb` |
 | `Real-Time` | Mirrored SVG waveform, `3m–All` + calendar, zoom, Time Slice | Direct-only without proxy |
 | `Topology` | Offline world map, Egress/Ingress/Ledger views, node switcher | Hides proxy arcs without proxy |
@@ -191,8 +191,9 @@ opkg install tcpdump wireguard-tools
 | `Domains` | DNSSEC, passive DNS samples, blocked hits (`1h–All`) | Samples need eBPF / `logqueries` / `tcpdump` |
 | `Curfew` | Groups, 3 isolation scopes, permanent/scheduled blocks | `inet zora_block` OOB |
 | `QoS` *(opt-in)* | 5-tier HFSC/CAKE share, DSCP marked flows, direct rules | Needs `qosmate`; direct flows only |
+| `APs` *(opt-in)* | UniFi-style AP health KPIs, per-radio load share bars, collapsed-by-default station details, `List \| Flow` topology, publishes wireless badges to `Clients` | Install `zora.ap.ssh` from `rheatin/zora-modules` (hot-delivers signed `luci/ap_ssh.js`) |
 
-**7 drawers &amp; global UX**: Client/App/Dev-App Inspector (with device merge/undo & identity mode pinning), Time-Slice (4-tier fallback), Bucket Breakdown, Topology Node Details, Split-Routing IP Check, Group &amp; Port Rules, Classify/Widget/WG-QR/Update modals, `⌘K` Command Palette, and **9-tab Settings Hub** (`Appearance`, `Guard`, `Feeds`, `QoS`, `Tunnel (WG)`, `Notify`, `Modules`, `System`, `Logs`; tab modules lazy-loaded via `L.require('zora.settings.<tab>')`).
+**7 drawers &amp; global UX**: Client/App/Dev-App Inspector (with device merge/undo & identity mode pinning), Time-Slice (4-tier fallback), Bucket Breakdown, Topology Node Details, Split-Routing IP Check, Group &amp; Port Rules, Classify/Widget/WG-QR/Update modals, `⌘K` Command Palette, and **9-tab Settings Hub** (`Appearance`, `Guard`, `Feeds`, `QoS`, `Tunnel (WG)`, `Notify`, `Modules`, `System`, `Logs`; tabs lazy-load via `L.require('zora.settings.<tab>')`, `Modules` provides a two-zone Installed/Catalog manager in signed-only default mode with dynamic `ui_module` config panels).
 
 </details>
 
@@ -201,7 +202,9 @@ opkg install tcpdump wireguard-tools
 
 ```mermaid
 flowchart LR
-    UI["luci-theme-zora<br/>Zero-Build JS / CSS"] <-->|"ubus RPC (permanent) / optional :9530 WS telemetry"| D["zorad (Rust)<br/>177 RPCs · Tokio"]
+    MOD["rheatin/zora-modules<br/>Ed25519 Signed Pkg (bin + luci/*.js)"] -->|"HTTPS index.json · hot-delivery"| D["zorad (Rust)<br/>177 RPCs · Tokio · Module Broker"]
+    MOD -.->|"0644 luci/*.js lazy require"| UI["luci-theme-zora<br/>Plugin-Agnostic Zero-Build UI"]
+    UI <-->|"ubus RPC (permanent) / optional :9530 WS telemetry"| D
     D <--> STORE["/etc/zora/*.json<br/>history.db + logs.db + timeslice-blobs.db + tmpfs"]
     D <--> PROXY["honk / OpenClash / sing-box"]
     D -->|"SIGHUP"| DNS["dnsmasq (2.93+)"]
@@ -262,7 +265,8 @@ node test/pbt_js.mjs
 - [`docs/api.md`](docs/api.md) — Complete 177-RPC reference (`ubus` + `:9530` External Panel API, 9 live routes)
 - [`docs/openapi-v4.yaml`](docs/openapi-v4.yaml) — Canonical OpenAPI 3.1.0 External Panel API contract (9 live routes including module broker & CSP static UI)
 - [`docs/v4-architecture.md`](docs/v4-architecture.md) — v4 Rust + CO-RE eBPF architecture, dual-DB storage &amp; security model
-- [`docs/module-sdk.md`](docs/module-sdk.md) — L1 / L2 module SDK, live fixed broker &amp; `Settings -> Modules` host bridge
+- [`docs/module-sdk.md`](docs/module-sdk.md) — L1 / L2 module SDK, signed catalog (`index.json`), `luci/*.js` hot-delivery &amp; dynamic `ui_module` guide
+- [`rheatin/zora-modules`](https://github.com/rheatin/zora-modules) — Official standalone L2 module catalog (Ed25519-signed releases including `zora.ap.ssh`)
 - [`demo/README.md`](demo/README.md) — Live demo &amp; local static build guide
 - [`AGENTS.md`](AGENTS.md) — Live router constraints &amp; verification recipes
 - [`GLOSSARY.md`](GLOSSARY.md) — Domain terminology
