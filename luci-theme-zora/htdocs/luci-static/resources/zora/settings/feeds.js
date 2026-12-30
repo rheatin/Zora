@@ -191,10 +191,7 @@ return baseclass.extend({
 				var ext = (f.name.match(/\.[A-Za-z0-9]{1,8}$/) || ['.txt'])[0];
 				var stem = f.name.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_-]/g, '_').replace(/^_+/, '').slice(0, 44) || ('feed_' + Date.now());
 				uploadBtn.disabled = true; uploadBtn.textContent = L('上传中…', 'Uploading...');
-				var sid = (window.L && window.L.env && window.L.env.sessionid) ? window.L.env.sessionid : '';
-				var uploadUrl = '/cgi-bin/zora-upload?name=' + encodeURIComponent(stem + ext) + (sid ? ('&token=' + encodeURIComponent(sid)) : '');
-				fetch(uploadUrl, { method: 'POST', body: f, headers: sid ? { 'X-Zora-Token': sid } : {}, credentials: 'same-origin' })
-					.then(function(r) { if (!r.ok) throw new Error(L('文件上传失败 (HTTP ' + r.status + ')', 'Upload failed (HTTP ' + r.status + ')')); return r.json(); })
+				zrpc.uploadFile('feed', stem + ext, f)
 					.then(function(res) { if (!res || !res.path) throw new Error((res && res.error) || L('文件上传失败', 'Upload failed')); return zrpc.callFeedAdd(name, 'file://' + res.path, '', kind, ''); })
 					.then(function(res) { uploadBtn.textContent = L('导入中…', 'Importing...'); return zrpc.callFeedRefresh(String(res.id)); })
 					.then(function(refRes) { fileInp.value = ''; toast(L('本地文件已导入 ' + (refRes.added || 0) + ' 条规则', 'Imported ' + (refRes.added || 0) + ' entries from file'), 'ok'); self.renderFeeds(true); })

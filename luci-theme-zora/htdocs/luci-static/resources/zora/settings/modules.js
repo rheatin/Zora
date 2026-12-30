@@ -40,8 +40,8 @@ function moduleScope(m) {
 function moduleScopeBadge(m) {
 	var sc = moduleScope(m);
 	return sc === 'remote'
-		? '<span class="badge-pill is-accent">' + esc(L('远程', 'Remote')) + '</span>'
-		: '<span class="badge-pill">' + esc(L('本地', 'Local')) + '</span>';
+		? '<span class="zora-mod-tag is-accent">' + esc(L('远程', 'Remote')) + '</span>'
+		: '<span class="zora-mod-tag">' + esc(L('本地', 'Local')) + '</span>';
 }
 function moduleSource(m) {
 	var src = String((m && m.source) || '').trim().toLowerCase();
@@ -109,9 +109,58 @@ function indexCatalogById(catalogState) {
 	});
 	return map;
 }
+function normalizeCatalogSources(catState) {
+	var c = catState || {};
+	if (Array.isArray(c.sources) && c.sources.length) {
+		return c.sources.map(function(s) {
+			var obj = asObject(s);
+			var id = String(obj.id || '').trim();
+			var isOff = obj.official === true || id === 'official';
+			return {
+				id: id || (isOff ? 'official' : 'custom'),
+				name: String(obj.name || (isOff ? L('官方源', 'Official') : (id || L('自定义源', 'Custom')))),
+				url: String(obj.url || ''),
+				enabled: obj.enabled !== false,
+				official: isOff,
+				pubkey_hex: String(obj.pubkey_hex || '').trim()
+			};
+		});
+	}
+	return [{
+		id: 'official',
+		name: L('官方源', 'Official'),
+		url: String(c.url || DEFAULT_CATALOG_URL),
+		enabled: true,
+		official: true,
+		pubkey_hex: ''
+	}];
+}
+function indexSourceResults(raw) {
+	var map = Object.create(null);
+	var pushOne = function(id, obj) {
+		var key = String(id || '').trim();
+		if (!key) return;
+		var ok = (obj.ok === true || obj.success === true) || (!obj.error && obj.ok !== false && obj.success !== false);
+		map[key] = {
+			ok: ok,
+			error: String(obj.error || obj.message || ''),
+			count: (obj.count != null && isFinite(Number(obj.count))) ? Number(obj.count) : null,
+			verified: obj.verified === true
+		};
+	};
+	if (Array.isArray(raw)) {
+		raw.forEach(function(item) {
+			var obj = asObject(item);
+			pushOne(obj.source_id || obj.id, obj);
+		});
+	} else if (raw && typeof raw === 'object') {
+		Object.keys(raw).forEach(function(id) { pushOne(id, asObject(raw[id])); });
+	}
+	return map;
+}
 function renderActionPills(list, emptyText) {
 	if (!list.length) return '<span class="zora-muted-note">' + esc(emptyText) + '</span>';
-	return list.map(function(a) { return '<span class="badge-pill mono" style="font-size:10.5px;">' + esc(a) + '</span>'; }).join(' ');
+	return list.map(function(a) { return '<span class="zora-mod-perm-chip mono">' + esc(a) + '</span>'; }).join('');
 }
 function buildModuleCard(m, idx, catalogById) {
 	var id = moduleIdOf(m);
@@ -125,6 +174,7 @@ function buildModuleCard(m, idx, catalogById) {
 	var unsigned = moduleIsUnsigned(m);
 	var readActs = moduleActions(m, 'read_actions');
 	var writeActs = moduleActions(m, 'write_actions');
+	var permCount = readActs.length + writeActs.length;
 	var limits = moduleLimits(m);
 	var limitBits = [];
 	if (limits.mem_mb != null) limitBits.push(L('内存 ≤ ' + limits.mem_mb + ' MB', 'Memory ≤ ' + limits.mem_mb + ' MB'));
@@ -133,39 +183,47 @@ function buildModuleCard(m, idx, catalogById) {
 	var hasCfg = !!BUILTIN_CONFIG_MODULES[id] || !!validUiModule(m.ui_module || mf.ui_module);
 	var catItem = (catalogById && catalogById[id]) ? catalogById[id] : null;
 	var canUpgrade = !!(catItem && catItem.update_available === true && catItem.arch_supported !== false && catItem.compatible !== false);
+	var catSrcAttr = (catItem && catItem.source_id) ? (' data-cat-source-id="' + esc(String(catItem.source_id)) + '"') : '';
 	var hasPrev = m.has_prev === true;
-	var actionBtns = '';
-	if (enabled !== true) actionBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="enable" data-mod-id="' + esc(id) + '">' + esc(L('启用', 'Enable')) + '</button>';
-	if (enabled !== false) actionBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="disable" data-mod-id="' + esc(id) + '">' + esc(L('禁用', 'Disable')) + '</button>';
-	actionBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="reload" data-mod-id="' + esc(id) + '">' + esc(L('重载', 'Reload')) + '</button>';
-	if (hasCfg) actionBtns += '<button type="button" class="btn-tactile is-sm is-primary" data-mod-config="' + esc(id) + '">' + esc(L('配置', 'Configure')) + '</button>';
-	if (canUpgrade) actionBtns += '<button type="button" class="btn-tactile is-sm is-primary" data-cat-install="upgrade" data-cat-id="' + esc(id) + '">' + esc(L('升级', 'Upgrade')) + (catItem.version ? (' v' + esc(catItem.version)) : '') + '</button>';
-	if (hasPrev) actionBtns += '<button type="button" class="btn-ghost is-sm" data-mod-action="rollback" data-mod-id="' + esc(id) + '">' + esc(L('回滚', 'Rollback')) + '</button>';
-	if (source !== 'builtin') actionBtns += '<button type="button" class="btn-ghost is-sm is-danger-txt" data-mod-action="uninstall" data-mod-id="' + esc(id) + '">' + esc(L('卸载', 'Uninstall')) + '</button>';
+	var primaryBtns = '';
+	if (hasCfg) primaryBtns += '<button type="button" class="btn-tactile is-sm is-primary" data-mod-config="' + esc(id) + '">' + esc(L('配置', 'Configure')) + '</button>';
+	if (canUpgrade) primaryBtns += '<button type="button" class="btn-tactile is-sm is-primary" data-cat-install="upgrade" data-cat-id="' + esc(id) + '"' + catSrcAttr + '>' + esc(L('升级', 'Upgrade')) + (catItem.version ? (' v' + esc(catItem.version)) : '') + '</button>';
+	var secBtns = '';
+	if (enabled !== true) secBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="enable" data-mod-id="' + esc(id) + '">' + esc(L('启用', 'Enable')) + '</button>';
+	if (enabled !== false) secBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="disable" data-mod-id="' + esc(id) + '">' + esc(L('禁用', 'Disable')) + '</button>';
+	secBtns += '<button type="button" class="btn-tactile is-sm" data-mod-action="reload" data-mod-id="' + esc(id) + '">' + esc(L('重载', 'Reload')) + '</button>';
+	if (hasPrev) secBtns += '<button type="button" class="btn-ghost is-sm" data-mod-action="rollback" data-mod-id="' + esc(id) + '">' + esc(L('回滚', 'Rollback')) + '</button>';
+	if (source !== 'builtin') secBtns += '<button type="button" class="btn-ghost is-sm is-danger-txt" data-mod-action="uninstall" data-mod-id="' + esc(id) + '">' + esc(L('卸载', 'Uninstall')) + '</button>';
 	var statusDetail = String(m.status_detail || m.error || m.last_error || '');
-	return '<article class="bento-card zora-set-card" data-module-card="' + esc(id) + '" style="grid-column:1 / -1;">' +
-		'<div class="card-head">' +
-			'<div style="min-width:0;flex:1;">' +
-				'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-					'<h2 class="card-title">' + esc(name) + '</h2>' +
-					(kind ? '<span class="badge-pill mono is-accent">' + esc(kind) + '</span>' : '') +
-					moduleScopeBadge(m) +
-					'<span class="badge-pill">' + esc(source === 'builtin' ? L('内置', 'Built-in') : L('已安装', 'Installed')) + '</span>' +
-					'<span class="badge-pill ' + stMeta.cls + '">' + esc(stMeta.text) + '</span>' +
-					(unsigned ? '<span class="badge-pill is-warn">' + esc(L('未签名', 'Unsigned')) + '</span>' : '<span class="badge-pill is-ok">' + esc(L('已签名', 'Signed')) + '</span>') +
-					(version ? '<span class="badge-pill mono">v' + esc(version) + '</span>' : '') +
-				'</div>' +
-				'<p class="zora-card-desc mono" style="font-size:11.5px;">' + esc(id) + (desc ? (' · ' + esc(desc)) : '') + '</p>' +
+	return '<article class="bento-card zora-set-card zora-mod-card" data-module-card="' + esc(id) + '">' +
+		'<div class="zora-mod-card-head">' +
+			'<div class="zora-mod-title-group">' +
+				'<h2 class="card-title zora-mod-name">' + esc(name) + '</h2>' +
+				'<span class="badge-pill ' + stMeta.cls + '">' + esc(stMeta.text) + '</span>' +
 			'</div>' +
-			'<div class="zora-btn-row">' + actionBtns + '</div>' +
+			(version ? '<span class="badge-pill mono zora-mod-ver">v' + esc(version) + '</span>' : '') +
 		'</div>' +
-		'<div class="zora-set-stack" style="gap:8px;">' +
-			'<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;">' +
-				'<span class="zora-field-label" style="margin:0;">' + esc(L('读取权限', 'Read')) + '</span>' + renderActionPills(readActs, L('无', 'None')) +
-				'<span class="zora-field-label" style="margin:0 0 0 8px;">' + esc(L('写入权限', 'Write')) + '</span>' + renderActionPills(writeActs, L('无', 'None')) +
+		'<div class="zora-mod-meta-tags">' +
+			(kind ? '<span class="zora-mod-tag mono is-accent">' + esc(kind) + '</span>' : '') +
+			moduleScopeBadge(m) +
+			'<span class="zora-mod-tag">' + esc(source === 'builtin' ? L('内置', 'Built-in') : L('已安装', 'Installed')) + '</span>' +
+			(unsigned ? '<span class="zora-mod-tag is-warn">' + esc(L('未签名', 'Unsigned')) + '</span>' : '<span class="zora-mod-tag is-ok">' + esc(L('已签名', 'Signed')) + '</span>') +
+		'</div>' +
+		'<div class="zora-mod-card-body">' +
+			'<p class="zora-mod-desc"><span class="mono zora-mod-id">' + esc(id) + '</span>' + (desc ? (' · ' + esc(desc)) : '') + '</p>' +
+			'<div class="zora-mod-limits mono">' + esc(limitBits.length ? limitBits.join(' · ') : L('未声明资源限制', 'No resource limits declared')) + '</div>' +
+			(statusDetail ? '<div class="zora-mod-err mono">' + esc(statusDetail) + '</div>' : '') +
+		'</div>' +
+		'<details class="zora-mod-perms-fold">' +
+			'<summary class="zora-mod-perms-sum">' + esc(L('权限明细 (' + permCount + ')', 'Permissions (' + permCount + ')')) + '</summary>' +
+			'<div class="zora-mod-perms-body">' +
+				'<div class="zora-mod-perm-row"><span class="zora-mod-perm-lbl">' + esc(L('读取权限', 'Read')) + '</span><div class="zora-mod-perm-pills">' + renderActionPills(readActs, L('无', 'None')) + '</div></div>' +
+				'<div class="zora-mod-perm-row"><span class="zora-mod-perm-lbl">' + esc(L('写入权限', 'Write')) + '</span><div class="zora-mod-perm-pills">' + renderActionPills(writeActs, L('无', 'None')) + '</div></div>' +
 			'</div>' +
-			'<div class="zora-muted-note mono" style="font-size:11.5px;">' + esc(limitBits.length ? limitBits.join(' · ') : L('未声明资源限制', 'No resource limits declared')) + '</div>' +
-			(statusDetail ? '<div class="zora-muted-note mono" style="font-size:11.5px;color:var(--danger);">' + esc(statusDetail) + '</div>' : '') +
+		'</details>' +
+		'<div class="zora-mod-card-foot">' +
+			(primaryBtns ? '<div class="zora-mod-foot-primary">' + primaryBtns + '</div>' : '') +
+			'<div class="zora-mod-foot-sec">' + secBtns + '</div>' +
 		'</div>' +
 	'</article>';
 }
@@ -176,23 +234,29 @@ function buildCatalogCard(m, catalogVerified, busyId) {
 	var desc = String(m.description || '');
 	var version = String(m.version || '');
 	var changelog = String(m.changelog || '').trim();
-	var isVerified = (catalogVerified === true) && (m.verified !== false) && (m.signed !== false);
+	var isVerified = (m.verified === false || m.signed === false)
+		? false
+		: ((m.verified === true || m.signed === true) ? true : (catalogVerified === true));
 	var archOk = m.arch_supported !== false;
 	var compatOk = m.compatible !== false;
 	var isInstalled = !!m.installed_version;
 	var hasUpdate = m.update_available === true;
 	var sizeTxt = (m.size_bytes != null && isFinite(Number(m.size_bytes)) && Number(m.size_bytes) > 0) ? fmtBytes(Number(m.size_bytes)) : '';
+	var srcId = String(m.source_id || '').trim();
+	var srcName = String(m.source_name || '').trim();
+	var srcOfficial = m.source_official === true || srcId === 'official';
+	var srcAttr = srcId ? (' data-cat-source-id="' + esc(srcId) + '"') : '';
 	var isBusy = busyId && busyId === id;
 	var btnHtml = '';
 	if (!archOk || !compatOk) {
 		var reason = !archOk ? L('架构不支持', 'Unsupported arch') : (m.min_zorad_version ? L('需 zorad ≥ ' + m.min_zorad_version, 'Requires zorad ≥ ' + m.min_zorad_version) : L('版本不兼容', 'Incompatible'));
 		btnHtml = '<button type="button" class="btn-ghost is-sm" disabled title="' + esc(reason) + '">' + esc(L('不兼容', 'Incompatible')) + '</button>';
 	} else if (hasUpdate) {
-		btnHtml = '<button type="button" class="btn-tactile is-sm is-primary" data-cat-install="upgrade" data-cat-id="' + esc(id) + '"' + (isBusy ? ' disabled' : '') + '>' + esc(isBusy ? L('升级中…', 'Upgrading…') : L('升级到 v' + version, 'Upgrade to v' + version)) + '</button>';
+		btnHtml = '<button type="button" class="btn-tactile is-sm is-primary" data-cat-install="upgrade" data-cat-id="' + esc(id) + '"' + srcAttr + (isBusy ? ' disabled' : '') + '>' + esc(isBusy ? L('升级中…', 'Upgrading…') : L('升级到 v' + version, 'Upgrade to v' + version)) + '</button>';
 	} else if (isInstalled) {
 		btnHtml = '<button type="button" class="btn-ghost is-sm" disabled>' + esc(L('已安装最新', 'Up to date')) + '</button>';
 	} else {
-		btnHtml = '<button type="button" class="btn-tactile is-sm is-primary" data-cat-install="install" data-cat-id="' + esc(id) + '"' + (isBusy ? ' disabled' : '') + '>' + esc(isBusy ? L('安装中…', 'Installing…') : L('下载安装', 'Install')) + '</button>';
+		btnHtml = '<button type="button" class="btn-tactile is-sm is-primary" data-cat-install="install" data-cat-id="' + esc(id) + '"' + srcAttr + (isBusy ? ' disabled' : '') + '>' + esc(isBusy ? L('安装中…', 'Installing…') : L('下载安装', 'Install')) + '</button>';
 	}
 	var metaBits = [];
 	if (sizeTxt) metaBits.push(sizeTxt);
@@ -201,27 +265,41 @@ function buildCatalogCard(m, catalogVerified, busyId) {
 	if (m.min_zorad_version) metaBits.push(L('要求 zorad ≥ ' + m.min_zorad_version, 'Min zorad ' + m.min_zorad_version));
 	if (!archOk) metaBits.push(L('当前架构无构建产物', 'No build for current arch'));
 	if (!compatOk) metaBits.push(L('与当前 zorad 版本不兼容', 'Incompatible with current zorad'));
-	return '<div class="zora-compact-row" data-catalog-card="' + esc(id) + '" style="align-items:flex-start;gap:12px;">' +
-		'<div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:4px;">' +
-			'<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-				'<strong style="font-size:13.5px;">' + esc(name) + '</strong>' +
-				'<span class="badge-pill mono">' + esc(id) + '</span>' +
-				(version ? '<span class="badge-pill mono">v' + esc(version) + '</span>' : '') +
-				moduleScopeBadge(m) +
-				(isVerified ? '<span class="badge-pill is-ok">' + esc(L('已签名', 'Signed')) + '</span>' : '<span class="badge-pill is-warn">' + esc(L('未签名', 'Unsigned')) + '</span>') +
-				(!archOk || !compatOk ? '<span class="badge-pill is-danger">' + esc(L('不兼容', 'Incompatible')) + '</span>' : '') +
-			'</div>' +
-			(desc ? '<div class="zora-muted-note" style="font-size:12px;">' + esc(desc) + '</div>' : '') +
-			(metaBits.length ? '<div class="zora-muted-note mono" style="font-size:11px;">' + esc(metaBits.join(' · ')) + '</div>' : '') +
-			(changelog ? '<div class="zora-muted-note" style="font-size:11.5px;opacity:0.9;">' + esc(L('更新日志：', 'Changelog: ') + changelog) + '</div>' : '') +
+	var srcTagHtml = (srcName || srcId)
+		? '<span class="zora-mod-tag' + (srcOfficial ? ' is-accent' : '') + '">' + esc(srcName || (srcOfficial ? L('官方源', 'Official') : srcId)) + '</span>'
+		: '';
+	return '<article class="zora-cat-card" data-catalog-card="' + esc(id) + '"' + (srcId ? (' data-catalog-source="' + esc(srcId) + '"') : '') + '>' +
+		'<div class="zora-cat-card-head">' +
+			'<strong class="zora-cat-card-name">' + esc(name) + '</strong>' +
+			(version ? '<span class="badge-pill mono zora-mod-ver">v' + esc(version) + '</span>' : '') +
 		'</div>' +
-		'<div class="zora-btn-row" style="flex-shrink:0;">' + btnHtml + '</div>' +
-	'</div>';
+		'<div class="zora-mod-meta-tags">' +
+			'<span class="zora-mod-tag mono">' + esc(id) + '</span>' +
+			moduleScopeBadge(m) +
+			(isVerified ? '<span class="zora-mod-tag is-ok">' + esc(L('已签名', 'Signed')) + '</span>' : '<span class="zora-mod-tag is-warn">' + esc(L('未签名', 'Unsigned')) + '</span>') +
+			srcTagHtml +
+			(!archOk || !compatOk ? '<span class="zora-mod-tag is-danger">' + esc(L('不兼容', 'Incompatible')) + '</span>' : '') +
+		'</div>' +
+		'<div class="zora-cat-card-body">' +
+			(desc ? '<div class="zora-cat-card-desc">' + esc(desc) + '</div>' : '') +
+			(metaBits.length ? '<div class="zora-mod-limits mono">' + esc(metaBits.join(' · ')) + '</div>' : '') +
+			(changelog ? '<div class="zora-cat-card-log">' + esc(L('更新日志：', 'Changelog: ') + changelog) + '</div>' : '') +
+		'</div>' +
+		'<div class="zora-cat-card-foot">' + btnHtml + '</div>' +
+	'</article>';
 }
 function renderCatalogZoneHtml(catState) {
 	var c = catState || {};
 	var status = c.status || 'idle';
 	var urlVal = String(c.url || DEFAULT_CATALOG_URL);
+	var sources = normalizeCatalogSources(c);
+	var enabledSources = sources.filter(function(s) { return s.enabled; });
+	var srcResults = indexSourceResults(c.source_results);
+	var activeSrc = String(c.activeSource || 'all');
+	if (activeSrc !== 'all' && !enabledSources.some(function(s) { return s.id === activeSrc; })) {
+		activeSrc = 'all';
+	}
+	var sourcesOpen = c.sourcesOpen === true;
 	var headBadges = '';
 	if (status === 'loaded') {
 		headBadges += (c.verified === true)
@@ -230,6 +308,70 @@ function renderCatalogZoneHtml(catState) {
 		if (c.arch) headBadges += '<span class="badge-pill mono">' + esc(c.arch) + '</span>';
 		if (c.zorad_version) headBadges += '<span class="badge-pill mono">zorad v' + esc(c.zorad_version) + '</span>';
 	}
+	var allMods = asArray(c.modules);
+	var filterRowHtml = '';
+	if (enabledSources.length > 1 || (status === 'loaded' && enabledSources.length > 0)) {
+		var pills = '<button type="button" class="zora-toggle-chip zora-cat-filter-pill' + (activeSrc === 'all' ? ' is-active' : '') + '" data-cat-filter-src="all" aria-pressed="' + (activeSrc === 'all' ? 'true' : 'false') + '">' +
+			esc(L('全部', 'All')) + (status === 'loaded' ? (' (' + allMods.length + ')') : '') +
+		'</button>';
+		enabledSources.forEach(function(s) {
+			var sr = srcResults[s.id];
+			var dotCls = sr ? (sr.ok ? ' is-ok' : ' is-err') : '';
+			var titleAttr = (sr && !sr.ok && sr.error) ? (' title="' + esc(sr.error) + '"') : '';
+			var cnt = (sr && sr.count != null) ? sr.count : (status === 'loaded' ? allMods.filter(function(m) { return String(m.source_id || '') === s.id; }).length : null);
+			var isOn = activeSrc === s.id;
+			pills += '<button type="button" class="zora-toggle-chip zora-cat-filter-pill' + (isOn ? ' is-active' : '') + '" data-cat-filter-src="' + esc(s.id) + '" aria-pressed="' + (isOn ? 'true' : 'false') + '"' + titleAttr + '>' +
+				'<span class="zora-cat-dot' + dotCls + '"></span>' +
+				'<span>' + esc(s.name) + (cnt != null ? (' (' + cnt + ')') : '') + '</span>' +
+			'</button>';
+		});
+		filterRowHtml = '<div class="zora-cat-filter-row" role="group" aria-label="' + esc(L('按目录源筛选', 'Filter by source')) + '">' + pills + '</div>';
+	}
+	var srcRowsHtml = sources.map(function(s) {
+		var sr = srcResults[s.id];
+		var dotCls = sr ? (sr.ok ? ' is-ok' : ' is-err') : '';
+		var pkShort = s.pubkey_hex ? (s.pubkey_hex.slice(0, 8) + '…') : '';
+		return '<div class="zora-cat-src-row' + (s.enabled ? '' : ' is-disabled') + '" data-cat-src-id="' + esc(s.id) + '">' +
+			'<div class="zora-cat-src-info">' +
+				'<div class="zora-cat-src-top">' +
+					'<span class="zora-cat-dot' + dotCls + '"></span>' +
+					'<strong class="zora-cat-src-name">' + esc(s.name) + '</strong>' +
+					(s.official ? '<span class="zora-mod-tag is-accent">' + esc(L('内置', 'Built-in')) + '</span>' : '') +
+					(s.pubkey_hex ? '<span class="zora-mod-tag is-ok mono" title="' + esc(s.pubkey_hex) + '">Ed25519 ' + esc(pkShort) + '</span>' : '') +
+					(!s.enabled ? '<span class="zora-mod-tag">' + esc(L('已停用', 'Disabled')) + '</span>' : '') +
+				'</div>' +
+				'<div class="zora-cat-src-url mono" title="' + esc(s.url) + '">' + esc(s.url) + '</div>' +
+				((sr && !sr.ok && sr.error) ? '<div class="zora-mod-err mono">' + esc(sr.error) + '</div>' : '') +
+			'</div>' +
+			'<div class="zora-cat-src-acts">' +
+				'<button type="button" role="switch" aria-checked="' + (s.enabled ? 'true' : 'false') + '" class="zora-cat-switch' + (s.enabled ? ' is-on' : '') + '" data-cat-toggle-src="' + esc(s.id) + '" data-cat-src-enabled="' + (s.enabled ? '1' : '0') + '" title="' + esc(s.enabled ? L('停用此源', 'Disable source') : L('启用此源', 'Enable source')) + '" aria-label="' + esc(s.enabled ? L('停用此源', 'Disable source') : L('启用此源', 'Enable source')) + '"><span class="zora-cat-switch-knob"></span></button>' +
+				(!s.official ? '<button type="button" class="btn-ghost is-xs is-danger-txt" data-cat-remove-src="' + esc(s.id) + '">' + esc(L('删除', 'Remove')) + '</button>' : '') +
+			'</div>' +
+		'</div>';
+	}).join('');
+	var srcDrawerHtml = '<div class="zora-cat-src-panel" id="zora-cat-src-panel"' + (sourcesOpen ? '' : ' hidden') + '>' +
+		'<div class="zora-cat-src-head">' +
+			'<span class="zora-field-label" style="margin:0;">' + esc(L('目录源管理', 'Catalog Sources')) + '</span>' +
+			(c.sourcesLoading ? '<span class="zora-muted-note">' + esc(L('正在同步源列表…', 'Syncing sources…')) + '</span>' : '') +
+		'</div>' +
+		'<div class="zora-cat-src-list">' + srcRowsHtml + '</div>' +
+		'<div class="zora-cat-src-add">' +
+			'<div class="zora-cat-src-add-grid">' +
+				'<input type="text" class="zora-input" id="zora-cat-src-name" placeholder="' + esc(L('源名称（如：社区源）', 'Source name (e.g. Community)')) + '" aria-label="' + esc(L('源名称', 'Source name')) + '">' +
+				'<input type="url" class="zora-input mono" id="zora-cat-src-url" placeholder="https://example.com/index.json" aria-label="' + esc(L('源 HTTPS 地址', 'Source HTTPS URL')) + '">' +
+			'</div>' +
+			'<div class="zora-cat-src-add-row">' +
+				'<input type="text" class="zora-input mono" id="zora-cat-src-pubkey" maxlength="64" placeholder="' + esc(L('可选：64 位 Ed25519 公钥（hex）', 'Optional: 64-char Ed25519 pubkey (hex)')) + '" aria-label="' + esc(L('可选 Ed25519 公钥', 'Optional Ed25519 pubkey')) + '">' +
+				'<button type="button" class="btn-tactile is-sm" data-cat-add-src="1">' + esc(L('添加源', 'Add Source')) + '</button>' +
+			'</div>' +
+		'</div>' +
+		'<div class="zora-cat-legacy-row">' +
+			'<span class="zora-cat-legacy-lbl">' + esc(L('单源快捷地址', 'Primary URL')) + '</span>' +
+			'<input type="url" class="zora-input mono" id="zora-cat-url" value="' + esc(urlVal) + '" placeholder="' + esc(DEFAULT_CATALOG_URL) + '" aria-label="' + esc(L('模块目录 HTTPS 地址', 'Module catalog HTTPS URL')) + '">' +
+			'<button type="button" class="btn-ghost is-sm" data-cat-save-url="1">' + esc(L('保存源', 'Save Source')) + '</button>' +
+		'</div>' +
+		'<div class="zora-cat-sec-note">' + esc(L('安全提示：仅官方 Ed25519 签名源可下发原生 LuCI 卡片；自定义源需配置受信任公钥，或安装时手动确认未签名风险。', 'Security note: only Official Ed25519-signed sources deliver native LuCI cards; custom sources require a trusted pubkey or explicit unsigned confirmation.')) + '</div>' +
+	'</div>';
 	var body = '';
 	if (status === 'loading') {
 		body = '<div class="zora-empty"><div class="spinning">' + esc(L('正在拉取模块目录…', 'Fetching module catalog…')) + '</div></div>';
@@ -239,21 +381,23 @@ function renderCatalogZoneHtml(catState) {
 			'<button type="button" class="btn-tactile is-sm" data-cat-load="1">' + esc(L('重试', 'Retry')) + '</button>' +
 		'</div>';
 	} else if (status === 'loaded') {
-		var list = asArray(c.modules);
+		var list = activeSrc === 'all'
+			? allMods
+			: allMods.filter(function(m) { return String(m.source_id || '') === activeSrc; });
 		if (!list.length) {
-			body = '<div class="zora-muted-note">' + esc(L('目录暂无可用模块。', 'No modules available in catalog.')) + '</div>';
+			body = '<div class="zora-muted-note">' + esc(activeSrc === 'all' ? L('目录暂无可用模块。', 'No modules available in catalog.') : L('该目录源暂无可用模块。', 'No modules available from this source.')) + '</div>';
 		} else {
-			body = '<div class="zora-list-stack">' + list.map(function(m) { return buildCatalogCard(m, c.verified, c.busyId); }).join('') + '</div>';
+			body = '<div class="zora-mod-cat-grid">' + list.map(function(m) { return buildCatalogCard(m, c.verified, c.busyId); }).join('') + '</div>';
 		}
 	} else {
 		body = '<div class="zora-compact-row" style="justify-content:space-between;gap:12px;">' +
-			'<div class="zora-muted-note" style="font-size:12px;">' + esc(L('页面打开时不会自动联网。点击「加载目录」从上方 HTTPS 源获取可下载模块。', 'No automatic network fetch on load. Click "Load Catalog" to fetch downloadable modules from the HTTPS source above.')) + '</div>' +
+			'<div class="zora-muted-note" style="font-size:12px;">' + esc(L('页面打开时不会自动联网。点击「加载目录」从已启用的 HTTPS 源获取可下载模块。', 'No automatic network fetch on load. Click "Load Catalog" to fetch downloadable modules from enabled HTTPS sources.')) + '</div>' +
 			'<button type="button" class="btn-tactile is-sm is-primary" data-cat-load="1">' + esc(L('加载目录', 'Load Catalog')) + '</button>' +
 		'</div>';
 	}
 	var loadLabel = status === 'loaded' ? L('刷新目录', 'Refresh Catalog') : L('加载目录', 'Load Catalog');
 	return '<article class="bento-card zora-set-card" id="zora-mod-catalog-card" style="grid-column:1 / -1;">' +
-		'<div class="card-head">' +
+		'<div class="card-head zora-cat-head">' +
 			'<div style="min-width:0;flex:1;">' +
 				'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
 					'<h2 class="card-title">' + esc(L('模块目录（可下载）', 'Module Catalog')) + '</h2>' +
@@ -262,14 +406,13 @@ function renderCatalogZoneHtml(catState) {
 				'<p class="zora-card-desc">' + esc(L('手动从 HTTPS 源拉取 index.json，安装前校验 SHA-256 与 Ed25519 签名。', 'Manually fetch index.json over HTTPS; packages are verified by SHA-256 and Ed25519 before install.')) + '</p>' +
 			'</div>' +
 			'<div class="zora-btn-row">' +
+				'<button type="button" class="btn-ghost is-sm zora-cat-src-btn' + (sourcesOpen ? ' is-active' : '') + '" data-cat-toggle-sources="1" aria-expanded="' + (sourcesOpen ? 'true' : 'false') + '">' + esc(L('管理源', 'Sources')) + ' (' + sources.length + ')</button>' +
 				'<button type="button" class="btn-tactile is-sm" data-cat-load="1"' + (status === 'loading' ? ' disabled' : '') + '>' + esc(loadLabel) + '</button>' +
 			'</div>' +
 		'</div>' +
 		'<div class="zora-set-stack" style="gap:10px;">' +
-			'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-				'<input type="url" class="zora-input mono" id="zora-mod-catalog-url" style="flex:1;min-width:220px;font-size:12px;" value="' + esc(urlVal) + '" placeholder="' + esc(DEFAULT_CATALOG_URL) + '" aria-label="' + esc(L('模块目录 HTTPS 地址', 'Module catalog HTTPS URL')) + '">' +
-				'<button type="button" class="btn-ghost is-sm" data-cat-save-url="1">' + esc(L('保存源', 'Save Source')) + '</button>' +
-			'</div>' +
+			filterRowHtml +
+			srcDrawerHtml +
 			body +
 		'</div>' +
 	'</article>';
@@ -327,7 +470,7 @@ return baseclass.extend({
 	paintModules: function() {
 		if (this._destroyed || !this.bodyEl) return;
 		var d = this.modulesData || { available: false, modules: [], error: '' };
-		var catState = this.catalogData || { status: 'idle', url: DEFAULT_CATALOG_URL, modules: [], verified: false, error: '' };
+		var catState = this.catalogData || { status: 'idle', url: DEFAULT_CATALOG_URL, modules: [], sources: [], source_results: null, activeSource: 'all', sourcesOpen: false, sourcesLoaded: false, verified: false, error: '' };
 		var catalogById = indexCatalogById(catState);
 		var installedHeadHtml = '<div style="grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 2px 0;">' +
 			'<h3 class="zora-field-label" style="margin:0;font-size:12.5px;">' + esc(L('已安装模块', 'Installed Modules')) + '</h3>' +
@@ -382,12 +525,31 @@ return baseclass.extend({
 			if (retry) { ev.preventDefault(); self.renderModules(false); return; }
 			var catLoad = t.closest('[data-cat-load]');
 			if (catLoad) { ev.preventDefault(); self.loadCatalog(true); return; }
+			var catToggleSources = t.closest('[data-cat-toggle-sources]');
+			if (catToggleSources) { ev.preventDefault(); self.toggleCatalogSources(); return; }
+			var catFilter = t.closest('[data-cat-filter-src]');
+			if (catFilter) { ev.preventDefault(); self.setCatalogSourceFilter(catFilter.getAttribute('data-cat-filter-src')); return; }
+			var catAddSrc = t.closest('[data-cat-add-src]');
+			if (catAddSrc) { ev.preventDefault(); self.addCatalogSource(); return; }
+			var catRmSrc = t.closest('[data-cat-remove-src]');
+			if (catRmSrc) { ev.preventDefault(); self.removeCatalogSource(catRmSrc.getAttribute('data-cat-remove-src')); return; }
+			var catTogSrc = t.closest('[data-cat-toggle-src]');
+			if (catTogSrc) {
+				ev.preventDefault();
+				var curOn = catTogSrc.getAttribute('data-cat-src-enabled') === '1';
+				self.toggleCatalogSource(catTogSrc.getAttribute('data-cat-toggle-src'), !curOn);
+				return;
+			}
 			var catSave = t.closest('[data-cat-save-url]');
 			if (catSave) { ev.preventDefault(); self.saveCatalogUrl(); return; }
 			var catInst = t.closest('[data-cat-install]');
 			if (catInst) {
 				ev.preventDefault();
-				self.handleCatalogInstall(catInst.getAttribute('data-cat-install'), catInst.getAttribute('data-cat-id'));
+				self.handleCatalogInstall(
+					catInst.getAttribute('data-cat-install'),
+					catInst.getAttribute('data-cat-id'),
+					catInst.getAttribute('data-cat-source-id')
+				);
 				return;
 			}
 			var cfgBtn = t.closest('[data-mod-config]');
@@ -417,9 +579,148 @@ return baseclass.extend({
 		});
 	},
 
+	_ensureCatalogState: function() {
+		if (!this.catalogData || typeof this.catalogData !== 'object') {
+			this.catalogData = { status: 'idle', url: DEFAULT_CATALOG_URL, modules: [], sources: [], source_results: null, activeSource: 'all', sourcesOpen: false, sourcesLoaded: false, verified: false, error: '' };
+		}
+		return this.catalogData;
+	},
+
+	toggleCatalogSources: function() {
+		var cat = this._ensureCatalogState();
+		cat.sourcesOpen = !cat.sourcesOpen;
+		this.paintModules();
+		if (cat.sourcesOpen && !cat.sourcesLoaded) {
+			return this.loadCatalogSources();
+		}
+		return Promise.resolve();
+	},
+
+	setCatalogSourceFilter: function(srcId) {
+		var cat = this._ensureCatalogState();
+		cat.activeSource = String(srcId || 'all').trim() || 'all';
+		this.paintModules();
+	},
+
+	loadCatalogSources: function() {
+		var self = this;
+		if (this._destroyed || this.section !== 'modules') return Promise.resolve();
+		if (typeof zrpc.callModuleManage !== 'function') return Promise.resolve();
+		var cat = this._ensureCatalogState();
+		cat.sourcesLoading = true;
+		this.paintModules();
+		return Promise.resolve(zrpc.callModuleManage('catalog_sources', '', '')).then(function(res) {
+			if (self._destroyed || self.section !== 'modules') return;
+			var cur = self._ensureCatalogState();
+			cur.sourcesLoading = false;
+			if (res && res.success !== false && Array.isArray(res.sources)) {
+				cur.sources = res.sources;
+				cur.sourcesLoaded = true;
+				if (res.catalog_url) cur.url = String(res.catalog_url);
+			}
+			self.paintModules();
+		}).catch(function() {
+			if (self._destroyed || self.section !== 'modules') return;
+			var cur = self._ensureCatalogState();
+			cur.sourcesLoading = false;
+			self.paintModules();
+		});
+	},
+
+	addCatalogSource: function() {
+		var self = this;
+		var nameEl = gEl('zora-cat-src-name');
+		var urlEl = gEl('zora-cat-src-url');
+		var pkEl = gEl('zora-cat-src-pubkey');
+		var name = nameEl ? String(nameEl.value || '').trim() : '';
+		var url = urlEl ? String(urlEl.value || '').trim() : '';
+		var pubkey = pkEl ? String(pkEl.value || '').trim().toLowerCase() : '';
+		if (!url || !/^https:\/\//i.test(url)) {
+			toast(L('目录源必须是有效的 https:// 地址', 'Catalog URL must be a valid https:// URL'), 'warn');
+			return Promise.resolve();
+		}
+		if (pubkey && !/^[0-9a-f]{64}$/.test(pubkey)) {
+			toast(L('Ed25519 公钥必须是 64 位十六进制字符', 'Ed25519 pubkey must be 64 hex characters'), 'warn');
+			return Promise.resolve();
+		}
+		if (typeof zrpc.callModuleManage !== 'function') {
+			toast(L('模块管理 RPC 不可用', 'Module manage RPC unavailable'), 'warn');
+			return Promise.resolve();
+		}
+		var payload = { name: name, url: url };
+		if (pubkey) payload.pubkey_hex = pubkey;
+		return Promise.resolve(zrpc.callModuleManage('catalog_add_source', '', JSON.stringify(payload))).then(function(res) {
+			if (res && res.success === false) throw new Error(res.error || res.message || L('添加目录源失败', 'Failed to add catalog source'));
+			if (self._destroyed || self.section !== 'modules') return;
+			var cur = self._ensureCatalogState();
+			if (res && Array.isArray(res.sources)) cur.sources = res.sources;
+			else if (res && res.source) cur.sources = normalizeCatalogSources(cur).concat([res.source]);
+			cur.sourcesLoaded = true;
+			cur.sourcesOpen = true;
+			toast(L('已添加目录源', 'Catalog source added'), 'ok');
+			self.paintModules();
+		}).catch(function(err) {
+			if (self._destroyed || self.section !== 'modules') return;
+			toast(L('添加目录源失败: ', 'Failed to add catalog source: ') + ((err && err.message) || ''), 'danger');
+		});
+	},
+
+	removeCatalogSource: function(srcId) {
+		var self = this;
+		var id = String(srcId || '').trim();
+		if (!id || id === 'official') return Promise.resolve();
+		if (typeof zrpc.callModuleManage !== 'function') {
+			toast(L('模块管理 RPC 不可用', 'Module manage RPC unavailable'), 'warn');
+			return Promise.resolve();
+		}
+		return zConfirm(
+			L('确认删除目录源「' + id + '」？已安装的模块不会被卸载。', 'Remove catalog source "' + id + '"? Installed modules will not be uninstalled.'),
+			{ title: L('删除目录源', 'Remove Catalog Source'), confirmText: L('确认删除', 'Remove'), danger: true }
+		).then(function(ok) {
+			if (!ok || self._destroyed || self.section !== 'modules') return;
+			return Promise.resolve(zrpc.callModuleManage('catalog_remove_source', id, '')).then(function(res) {
+				if (res && res.success === false) throw new Error(res.error || res.message || L('删除目录源失败', 'Failed to remove catalog source'));
+				if (self._destroyed || self.section !== 'modules') return;
+				var cur = self._ensureCatalogState();
+				if (res && Array.isArray(res.sources)) cur.sources = res.sources;
+				else cur.sources = normalizeCatalogSources(cur).filter(function(s) { return s.id !== id; });
+				if (cur.activeSource === id) cur.activeSource = 'all';
+				cur.sourcesLoaded = true;
+				toast(L('目录源已删除', 'Catalog source removed'), 'ok');
+				self.paintModules();
+			}).catch(function(err) {
+				if (self._destroyed || self.section !== 'modules') return;
+				toast(L('删除目录源失败: ', 'Failed to remove catalog source: ') + ((err && err.message) || ''), 'danger');
+			});
+		});
+	},
+
+	toggleCatalogSource: function(srcId, nextEnabled) {
+		var self = this;
+		var id = String(srcId || '').trim();
+		if (!id) return Promise.resolve();
+		if (typeof zrpc.callModuleManage !== 'function') {
+			toast(L('模块管理 RPC 不可用', 'Module manage RPC unavailable'), 'warn');
+			return Promise.resolve();
+		}
+		return Promise.resolve(zrpc.callModuleManage('catalog_toggle_source', id, JSON.stringify({ enabled: !!nextEnabled }))).then(function(res) {
+			if (res && res.success === false) throw new Error(res.error || res.message || L('切换目录源状态失败', 'Failed to toggle catalog source'));
+			if (self._destroyed || self.section !== 'modules') return;
+			var cur = self._ensureCatalogState();
+			if (res && Array.isArray(res.sources)) cur.sources = res.sources;
+			else cur.sources = normalizeCatalogSources(cur).map(function(s) { return s.id === id ? Object.assign({}, s, { enabled: !!nextEnabled }) : s; });
+			if (!nextEnabled && cur.activeSource === id) cur.activeSource = 'all';
+			cur.sourcesLoaded = true;
+			self.paintModules();
+		}).catch(function(err) {
+			if (self._destroyed || self.section !== 'modules') return;
+			toast(L('切换目录源状态失败: ', 'Failed to toggle catalog source: ') + ((err && err.message) || ''), 'danger');
+		});
+	},
+
 	saveCatalogUrl: function() {
 		var self = this;
-		var el = gEl('zora-mod-catalog-url');
+		var el = gEl('zora-cat-url') || gEl('zora-mod-catalog-url');
 		var url = el ? String(el.value || '').trim() : '';
 		if (url && !/^https:\/\//i.test(url)) {
 			toast(L('目录源必须是有效的 https:// 地址', 'Catalog URL must be a valid https:// URL'), 'warn');
@@ -433,7 +734,14 @@ return baseclass.extend({
 			if (res && res.success === false) throw new Error(res.error || res.message || L('保存目录源失败', 'Failed to save catalog URL'));
 			if (self._destroyed || self.section !== 'modules') return;
 			var saved = (res && res.catalog_url) ? String(res.catalog_url) : (url || DEFAULT_CATALOG_URL);
-			self.catalogData = Object.assign({}, self.catalogData || {}, { url: saved, status: 'idle', modules: [], error: '' });
+			var prev = self._ensureCatalogState();
+			self.catalogData = Object.assign({}, prev, {
+				url: saved,
+				status: 'idle',
+				modules: [],
+				sources: (res && Array.isArray(res.sources)) ? res.sources : prev.sources,
+				error: ''
+			});
 			toast(L('目录源已保存', 'Catalog source saved'), 'ok');
 			self.paintModules();
 		}).catch(function(err) {
@@ -446,13 +754,14 @@ return baseclass.extend({
 		var self = this;
 		if (this._destroyed || self.section !== 'modules') return Promise.resolve();
 		if (typeof zrpc.callModuleManage !== 'function') {
-			this.catalogData = Object.assign({}, this.catalogData || {}, { status: 'error', error: L('模块管理 RPC 不可用', 'Module manage RPC unavailable') });
+			this.catalogData = Object.assign({}, this._ensureCatalogState(), { status: 'error', error: L('模块管理 RPC 不可用', 'Module manage RPC unavailable') });
 			this.paintModules();
 			return Promise.resolve();
 		}
-		var urlEl = gEl('zora-mod-catalog-url');
-		var curUrl = (urlEl && String(urlEl.value || '').trim()) || (this.catalogData && this.catalogData.url) || DEFAULT_CATALOG_URL;
-		this.catalogData = Object.assign({}, this.catalogData || {}, { status: 'loading', url: curUrl, error: '' });
+		var urlEl = gEl('zora-cat-url') || gEl('zora-mod-catalog-url');
+		var prev = this._ensureCatalogState();
+		var curUrl = (urlEl && String(urlEl.value || '').trim()) || prev.url || DEFAULT_CATALOG_URL;
+		this.catalogData = Object.assign({}, prev, { status: 'loading', url: curUrl, error: '' });
 		this.paintModules();
 		var reqSeq = (this._catalogSeq || 0) + 1;
 		this._catalogSeq = reqSeq;
@@ -462,21 +771,26 @@ return baseclass.extend({
 			if (!res || res.success === false || !Array.isArray(res.modules)) {
 				throw new Error(responseError(res, L('目录加载失败', 'Catalog load failed')));
 			}
-			self.catalogData = {
+			var cur = self._ensureCatalogState();
+			var hasSources = Array.isArray(res.sources) && res.sources.length > 0;
+			self.catalogData = Object.assign({}, cur, {
 				status: 'loaded',
 				url: String(res.catalog_url || curUrl),
 				modules: res.modules,
+				sources: hasSources ? res.sources : cur.sources,
+				sourcesLoaded: hasSources ? true : cur.sourcesLoaded,
+				source_results: res.source_results || null,
 				verified: res.verified === true,
 				arch: String(res.arch || ''),
 				zorad_version: String(res.zorad_version || ''),
 				generated_at: res.generated_at || 0,
 				busyId: '',
 				error: ''
-			};
+			});
 			self.paintModules();
 		}).catch(function(err) {
 			if (self._destroyed || self.section !== 'modules' || self._catalogSeq !== reqSeq) return;
-			self.catalogData = Object.assign({}, self.catalogData || {}, {
+			self.catalogData = Object.assign({}, self._ensureCatalogState(), {
 				status: 'error',
 				url: curUrl,
 				busyId: '',
@@ -486,23 +800,33 @@ return baseclass.extend({
 		});
 	},
 
-	handleCatalogInstall: function(op, id) {
+	handleCatalogInstall: function(op, id, sourceId) {
 		var self = this;
 		var act = (op === 'upgrade') ? 'upgrade' : 'install';
 		var modId = String(id || '').trim();
 		if (!modId) return Promise.resolve();
+		var reqSrcId = String(sourceId || '').trim();
 		var cat = this.catalogData || {};
 		var entry = null;
-		asArray(cat.modules).forEach(function(item) { if (moduleIdOf(item) === modId) entry = item; });
-		var isUnsigned = !(cat.verified === true && (!entry || (entry.verified !== false && entry.signed !== false)));
+		asArray(cat.modules).forEach(function(item) {
+			if (moduleIdOf(item) !== modId) return;
+			if (!entry || (reqSrcId && String(item.source_id || '') === reqSrcId)) entry = item;
+		});
+		var effectiveSrcId = reqSrcId || String((entry && entry.source_id) || '').trim();
+		var entryVerified = entry
+			? ((entry.verified === false || entry.signed === false) ? false : ((entry.verified === true || entry.signed === true) ? true : (cat.verified === true)))
+			: (cat.verified === true);
+		var isUnsigned = !entryVerified;
 		var execute = function(allowUnsigned) {
 			if (typeof zrpc.callModuleManage !== 'function') {
 				toast(L('模块管理 RPC 不可用', 'Module manage RPC unavailable'), 'warn');
 				return Promise.resolve();
 			}
-			self.catalogData = Object.assign({}, self.catalogData || {}, { busyId: modId });
+			self.catalogData = Object.assign({}, self._ensureCatalogState(), { busyId: modId });
 			self.paintModules();
-			var optsJson = JSON.stringify({ allow_unsigned: !!allowUnsigned });
+			var opts = { allow_unsigned: !!allowUnsigned };
+			if (effectiveSrcId) opts.source_id = effectiveSrcId;
+			var optsJson = JSON.stringify(opts);
 			return Promise.resolve(zrpc.callModuleManage(act, modId, optsJson)).then(function(res) {
 				if (res && res.success === false) throw new Error(res.error || res.message || L('操作失败', 'Operation failed'));
 				if (self._destroyed || self.section !== 'modules') return;

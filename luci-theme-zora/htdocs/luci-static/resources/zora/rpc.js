@@ -94,7 +94,8 @@ function _wsBuildConfig() {
 	if (urlOverride) {
 		if (!/^wss?:\/\//i.test(urlOverride)) return null;
 		if (pageProto === 'https:' && /^ws:\/\//i.test(urlOverride)) return null;
-		if (_wsUrlHost(urlOverride).toLowerCase() !== host.toLowerCase()) return null;
+		var allowCrossOrigin = !!(window.__ZORA_STANDALONE && window.__ZORA_STANDALONE.active === true);
+		if (!allowCrossOrigin && _wsUrlHost(urlOverride).toLowerCase() !== host.toLowerCase()) return null;
 		if (/[?&]token=/i.test(urlOverride)) return null; // zora-api rejects permanent token in query
 		url = urlOverride;
 	} else {
@@ -1086,6 +1087,28 @@ function uploadCustomWallpaper(base64Str) {
 	for (var j = 1; j < parts.length; j++) (function(idx, data) { p = p.then(function() { return rpcApi.callWallpaperUpload('chunk', data, idx); }); })(j, parts[j]);
 	return p.then(function() { return rpcApi.callWallpaperUpload('commit', '', parts.length); });
 }
+function uploadFile(kind, name, file) {
+	if (typeof window !== 'undefined' && window.__ZORA_STANDALONE && typeof window.__ZORA_STANDALONE.upload === 'function') {
+		return window.__ZORA_STANDALONE.upload(kind, name, file);
+	}
+	var sid = (typeof window !== 'undefined' && window.L && window.L.env && window.L.env.sessionid) ? window.L.env.sessionid : '';
+	var upUrl = '/cgi-bin/zora-upload?name=' + encodeURIComponent(name) + (sid ? ('&token=' + encodeURIComponent(sid)) : '');
+	return fetch(upUrl, {
+		method: 'POST',
+		body: file,
+		headers: sid ? { 'X-Zora-Token': sid } : {},
+		credentials: 'same-origin'
+	}).then(function(r) {
+		if (!r.ok) throw new Error(zi18n.isEn() ? ('Upload failed (HTTP ' + r.status + ')') : ('文件上传失败 (HTTP ' + r.status + ')'));
+		return r.json().catch(function() { return { ok: true, path: '/etc/zora/uploads/' + name }; });
+	});
+}
+function downloadBackup(file) {
+	if (typeof window !== 'undefined' && window.__ZORA_STANDALONE && typeof window.__ZORA_STANDALONE.downloadBackup === 'function') {
+		return window.__ZORA_STANDALONE.downloadBackup(file);
+	}
+	return Promise.reject(new Error(zi18n.isEn() ? 'Direct backup download is only available in Standalone mode' : '直接下载快照仅在独立面板模式可用'));
+}
 function _paletteCssProps(keys) {
 	var el = (typeof document !== 'undefined') ? document.documentElement : null;
 	if (!el || !el.style) return;
@@ -1255,6 +1278,7 @@ var extras = {
 	getTelemetrySnapshot: getTelemetrySnapshot,
 	getWsAuthScope: getWsAuthScope,
 	callTrafficLive: callTrafficLive, callDnsLog: callDnsLog, callFlowLog: callFlowLog, uploadCustomWallpaper: uploadCustomWallpaper,
+	uploadFile: uploadFile, downloadBackup: downloadBackup,
 	i18n: zi18n, t: zi18n.t, isEn: zi18n.isEn, getLang: zi18n.getLang, getLangPref: zi18n.getLangPref, syncLuciLang: syncLuciLang,
 	setLang: function(v, skipRemote) {
 		var pref = (typeof zi18n.normalizeLangPref === 'function') ? zi18n.normalizeLangPref(v) : ((v === 'zh' || v === 'en' || v === 'auto') ? v : 'auto');

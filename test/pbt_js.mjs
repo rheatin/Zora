@@ -4896,6 +4896,205 @@ await checkAsync('P6.37h decoupled client link metadata API and plugin-agnostic 
 	assert.ok(cssSrc.includes('.client-link-badge') && cssSrc.includes('.zora-ap-radio-bar'), 'cascade.css must style link badges and radio load bars');
 });
 
+await checkAsync('P6.38 Standalone Web Panel (:9530): zora-panel.html, standalone-shim.js, unified uploadFile & backup download', async () => {
+	const panelHtmlPath = path.join(REPO_ROOT, 'luci-theme-zora/htdocs/zora-panel.html');
+	const shimJsPath = path.join(REPO_ROOT, 'luci-theme-zora/htdocs/luci-static/zora/standalone-shim.js');
+	assert.ok(fs.existsSync(panelHtmlPath), 'zora-panel.html must exist');
+	assert.ok(fs.existsSync(shimJsPath), 'luci-static/zora/standalone-shim.js must exist');
+
+	const panelRaw = fs.readFileSync(panelHtmlPath);
+	const shimRaw = fs.readFileSync(shimJsPath);
+	assert.equal(panelRaw.includes(13), false, 'zora-panel.html must have 0 CR bytes');
+	assert.equal(shimRaw.includes(13), false, 'standalone-shim.js must have 0 CR bytes');
+
+	const panelHtml = panelRaw.toString('utf8');
+	const shimJs = shimRaw.toString('utf8');
+	new vm.Script(shimJs, { filename: 'standalone-shim.js' });
+
+	// Pre-paint hooks before cascade.css in zora-panel.html
+	const headEnd = panelHtml.indexOf('</head>');
+	const cssIdx = panelHtml.indexOf('href="/luci-static/zora/cascade.css"');
+	assert.ok(headEnd > 0 && cssIdx > 0 && cssIdx < headEnd, 'zora-panel.html must load cascade.css in <head>');
+	for (const hook of ['window.__ZORA_CORE = true', 'data-zora-core', 'zora_lang', 'zora_wallpaper', 'zora_surface', 'zora_palette', 'zora_palette_custom', 'zora_theme_pref', 'matchMedia']) {
+		const idx = panelHtml.indexOf(hook);
+		assert.ok(idx > 0 && idx < cssIdx, `zora-panel.html pre-paint hook "${hook}" must run before cascade.css`);
+	}
+	for (const id of ['zora-host-pill', 'zora-top-nav', 'indicators', 'zora-btn-conn', 'zora-btn-update', 'zora-btn-cmd', 'zora-btn-lang-toggle', 'zora-btn-mode-toggle', 'maincontent', 'tabmenu', 'view', 'zora-dock-root', 'zora-overlays-root']) {
+		assert.ok(panelHtml.includes(`id="${id}"`), `zora-panel.html missing shell element #${id}`);
+	}
+	assert.ok(panelHtml.includes('/luci-static/zora/standalone-shim.js'), 'zora-panel.html must load standalone-shim.js');
+	assert.ok(!panelHtml.includes('cbi.js') && !panelHtml.includes('mock-data.js'), 'zora-panel.html must not load LuCI cbi.js or mock data');
+
+	// Standalone shim wires all :9530 endpoints, storage keys, LuCI core modules & command provider
+	for (const ep of ['/api/v1/health', '/api/v1/rpc/', '/api/v1/upload/', '/api/v1/backup/download/', '/api/v1/ws-ticket', '/api/v1/ws']) {
+		assert.ok(shimJs.includes(ep), `standalone-shim.js missing endpoint wiring: ${ep}`);
+	}
+	for (const hook of ['zora_standalone_nodes', 'zora_standalone_active', 'window.__ZORA_STANDALONE', '__ZORA_WS_URL', '__ZORA_WS_TOKEN', '__ZORA_WS_USE_TICKET', '__ZORA_WS_TICKET_ENDPOINT', 'registerCommandProvider', 'Standalone mode']) {
+		assert.ok(shimJs.includes(hook), `standalone-shim.js missing hook: ${hook}`);
+	}
+
+	// Unified zrpc.uploadFile & zrpc.downloadBackup + zero hardcoded /cgi-bin/zora-upload in settings/system.js & feeds.js
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const sysSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/system.js'), 'utf8');
+	const feedsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/feeds.js'), 'utf8');
+	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	assert.ok(rpcSrc.includes('function uploadFile(') && rpcSrc.includes('function downloadBackup('), 'rpc.js must define uploadFile and downloadBackup');
+	assert.equal(typeof zrpc.uploadFile, 'function', 'zrpc.uploadFile must be exported');
+	assert.equal(typeof zrpc.downloadBackup, 'function', 'zrpc.downloadBackup must be exported');
+	assert.ok(!sysSrc.includes('/cgi-bin/zora-upload'), 'settings/system.js must not hardcode /cgi-bin/zora-upload');
+	assert.ok(!feedsSrc.includes('/cgi-bin/zora-upload'), 'settings/feeds.js must not hardcode /cgi-bin/zora-upload');
+	assert.ok(sysSrc.includes("zrpc.uploadFile('backup'") && sysSrc.includes("zrpc.uploadFile('config'") && feedsSrc.includes("zrpc.uploadFile('feed'"), 'all 3 upload call sites must delegate through zrpc.uploadFile');
+	assert.ok(sysSrc.includes('zrpc.downloadBackup(') && sysSrc.includes('zora-db-backup-dl'), 'settings/system.js must offer standalone backup download button');
+	assert.ok(cssSrc.includes('.zora-sa-modal') && cssSrc.includes('.zora-sa-conn-btn') && cssSrc.includes('.zora-sa-node'), 'cascade.css must define .zora-sa-* standalone modal styles');
+
+	// Runtime delegation check for zrpc.uploadFile & zrpc.downloadBackup
+	const sbSa = createLuciSandbox();
+	const upCalls = [];
+	const dlCalls = [];
+	sbSa.ctx.__ZORA_STANDALONE = {
+		active: true,
+		upload: (kind, name, file) => { upCalls.push({ kind, name, file }); return Promise.resolve({ ok: true, path: '/etc/zora/uploads/' + name, bytes: 12 }); },
+		downloadBackup: (file) => { dlCalls.push(file); return Promise.resolve({ ok: true, file }); }
+	};
+	const zrpcSa = sbSa.load('zora.rpc');
+	const upRes = await zrpcSa.uploadFile('feed', 'list.txt', 'data');
+	assert.equal(upRes.path, '/etc/zora/uploads/list.txt');
+	assert.equal(upCalls.length, 1);
+	assert.equal(upCalls[0].kind, 'feed');
+	const dlRes = await zrpcSa.downloadBackup('zora-backup-1.tar.gz');
+	assert.equal(dlRes.ok, true);
+	assert.deepEqual(dlCalls, ['zora-backup-1.tar.gz']);
+});
+
+await checkAsync('P6.39 Modules UI: 2-column compact cards, folded permissions, and multi-source catalog manager', async () => {
+	const modulesSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/modules.js'), 'utf8');
+	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	for (const op of ['catalog_sources', 'catalog_add_source', 'catalog_remove_source', 'catalog_toggle_source']) {
+		assert.ok(modulesSrc.includes("'" + op + "'"), `settings/modules.js must wire multi-source RPC ${op}`);
+	}
+	for (const cls of ['.zora-mod-card', '.zora-mod-perms-fold', '.zora-mod-cat-grid', '.zora-cat-src-panel']) {
+		assert.ok(cssSrc.includes(cls), `cascade.css must style ${cls}`);
+	}
+
+	const sb = createLuciSandbox();
+	const mod = sb.load('zora.settings.modules', ['buildModuleCard', 'buildCatalogCard', 'renderCatalogZoneHtml']);
+	const { buildModuleCard, buildCatalogCard, renderCatalogZoneHtml } = mod.locals;
+
+	const cardHtml = buildModuleCard(
+		{
+			id: 'zora.demo.mod',
+			name: 'Demo Mod',
+			kind: 'l2',
+			scope: 'remote',
+			source: 'installed',
+			enabled: true,
+			verified: true,
+			version: '4.4.0',
+			read_actions: ['list_items'],
+			write_actions: ['save_item'],
+			limits: { mem_mb: 32, rpc_timeout_ms: 2000, job_timeout_ms: 10000 }
+		},
+		0,
+		{}
+	);
+	assert.ok(!cardHtml.includes('grid-column:1 / -1') && !cardHtml.includes('grid-column: 1 / -1'), 'buildModuleCard must NOT hardcode grid-column:1 / -1');
+	assert.ok(cardHtml.includes('zora-mod-card') && cardHtml.includes('zora-mod-card-foot'), 'buildModuleCard must render .zora-mod-card and footer bar');
+	assert.ok(cardHtml.includes('<details class="zora-mod-perms-fold">') && !cardHtml.includes('<details class="zora-mod-perms-fold" open'), 'buildModuleCard must fold permissions inside collapsed <details class="zora-mod-perms-fold">');
+	assert.ok(cardHtml.includes('list_items') && cardHtml.includes('save_item'), 'folded permissions must preserve read/write action pills');
+
+	const multiSources = [
+		{ id: 'official', name: 'Official', url: 'https://official.example/index.json', enabled: true, official: true },
+		{ id: 'src_comm', name: 'Community', url: 'https://community.example/index.json', enabled: true, official: false, pubkey_hex: 'a'.repeat(64) }
+	];
+	const multiMods = [
+		{ id: 'zora.m1', name: 'Mod One', version: '1.0.0', scope: 'local', source_id: 'official', source_name: 'Official', source_official: true, verified: true, arch_supported: true, compatible: true },
+		{ id: 'zora.m2', name: 'Mod Two', version: '2.0.0', scope: 'remote', source_id: 'src_comm', source_name: 'Community', source_official: false, verified: false, arch_supported: true, compatible: true }
+	];
+	const loadedCatHtml = renderCatalogZoneHtml({
+		status: 'loaded',
+		url: 'https://official.example/index.json',
+		verified: true,
+		modules: multiMods,
+		sources: multiSources,
+		source_results: [
+			{ source_id: 'official', ok: true, count: 1 },
+			{ source_id: 'src_comm', ok: false, error: 'timeout', count: 1 }
+		],
+		activeSource: 'all',
+		sourcesOpen: false
+	});
+	assert.ok(loadedCatHtml.includes('class="zora-mod-cat-grid"'), 'loaded catalog must render 2-column .zora-mod-cat-grid');
+	assert.ok(loadedCatHtml.includes('data-cat-toggle-sources="1"') && loadedCatHtml.includes('id="zora-cat-src-panel" hidden'), 'source manager drawer must be collapsed by default with toggle button');
+	assert.ok(loadedCatHtml.includes('data-cat-filter-src="all"') && loadedCatHtml.includes('data-cat-filter-src="official"') && loadedCatHtml.includes('data-cat-filter-src="src_comm"'), 'multi-source catalog must render source filter pills');
+	assert.ok(loadedCatHtml.includes('zora-cat-dot is-ok') && loadedCatHtml.includes('zora-cat-dot is-err'), 'source filter pills must reflect ok/error dots from source_results');
+	assert.ok(loadedCatHtml.includes('id="zora-cat-src-name"') && loadedCatHtml.includes('id="zora-cat-src-url"') && loadedCatHtml.includes('id="zora-cat-src-pubkey"') && loadedCatHtml.includes('data-cat-add-src="1"'), 'source manager must expose add-source inputs and button');
+	assert.ok(loadedCatHtml.includes('data-cat-toggle-src="official"') && loadedCatHtml.includes('data-cat-remove-src="src_comm"') && !loadedCatHtml.includes('data-cat-remove-src="official"'), 'official source must be toggleable without delete button; custom source must expose remove');
+
+	const filteredCatHtml = renderCatalogZoneHtml({
+		status: 'loaded',
+		url: 'https://official.example/index.json',
+		verified: true,
+		modules: multiMods,
+		sources: multiSources,
+		activeSource: 'src_comm',
+		sourcesOpen: true
+	});
+	assert.ok(!filteredCatHtml.includes('data-catalog-card="zora.m1"') && filteredCatHtml.includes('data-catalog-card="zora.m2"'), 'activeSource filter must narrow catalog grid to selected source');
+	assert.ok(filteredCatHtml.includes('id="zora-cat-src-panel">'), 'sourcesOpen=true must reveal #zora-cat-src-panel');
+
+	const catCardWithSrc = buildCatalogCard(multiMods[1], true, '');
+	assert.ok(catCardWithSrc.includes('data-cat-source-id="src_comm"') && catCardWithSrc.includes('Community'), 'catalog card must tag source_id and source_name');
+
+	// Runtime RPC delegation for multi-source CRUD and source_id propagation on install
+	const manageCalls = [];
+	const sbRun = createLuciSandbox({
+		rpcHandlers: {
+			module_list: () => ({ success: true, modules: [] }),
+			module_manage: (op, id, arg) => {
+				manageCalls.push({ op, id, arg });
+				if (op === 'catalog_sources') return { success: true, sources: multiSources };
+				if (op === 'catalog_add_source') return { success: true, sources: multiSources.concat([{ id: 'src_new', name: 'Mirror', url: 'https://mirror.example/index.json', enabled: true, official: false }]) };
+				if (op === 'catalog_toggle_source') return { success: true, sources: multiSources.map((s) => s.id === id ? Object.assign({}, s, { enabled: false }) : s) };
+				if (op === 'catalog_remove_source') return { success: true, sources: [multiSources[0]] };
+				return { success: true, modules: multiMods, sources: multiSources, verified: true };
+			}
+		}
+	});
+	sbRun.ctx.ZoraShell = { confirm: () => Promise.resolve(true), showToast: () => {} };
+	const modRun = sbRun.load('zora.settings.modules');
+	const ctrl = Object.create(modRun);
+	ctrl.section = 'modules';
+	ctrl.bodyEl = makeFakeElement('div');
+	ctrl.modulesData = { available: true, modules: [], error: '' };
+	await ctrl.toggleCatalogSources();
+	assert.equal(manageCalls[0].op, 'catalog_sources', 'opening source manager must fetch catalog_sources');
+
+	const fakeInputs = {
+		'zora-cat-src-name': { value: 'Mirror' },
+		'zora-cat-src-url': { value: 'https://mirror.example/index.json' },
+		'zora-cat-src-pubkey': { value: 'b'.repeat(64) }
+	};
+	sbRun.ctx.document.getElementById = (id) => fakeInputs[id] || null;
+	await ctrl.addCatalogSource();
+	const addCall = manageCalls.find((c) => c.op === 'catalog_add_source');
+	assert.ok(addCall, 'addCatalogSource must invoke catalog_add_source');
+	assert.deepEqual(JSON.parse(addCall.arg), { name: 'Mirror', url: 'https://mirror.example/index.json', pubkey_hex: 'b'.repeat(64) });
+
+	await ctrl.toggleCatalogSource('src_comm', false);
+	const togCall = manageCalls.find((c) => c.op === 'catalog_toggle_source');
+	assert.ok(togCall && togCall.id === 'src_comm' && JSON.parse(togCall.arg).enabled === false, 'toggleCatalogSource must invoke catalog_toggle_source');
+
+	await ctrl.removeCatalogSource('src_comm');
+	const rmCall = manageCalls.find((c) => c.op === 'catalog_remove_source');
+	assert.ok(rmCall && rmCall.id === 'src_comm', 'removeCatalogSource must invoke catalog_remove_source');
+
+	ctrl.catalogData = Object.assign({}, ctrl.catalogData, { status: 'loaded', verified: true, modules: multiMods });
+	await ctrl.handleCatalogInstall('install', 'zora.m1', 'official');
+	const instCall = manageCalls.find((c) => c.op === 'install');
+	assert.ok(instCall && instCall.id === 'zora.m1', 'handleCatalogInstall must invoke install');
+	assert.deepEqual(JSON.parse(instCall.arg), { allow_unsigned: false, source_id: 'official' }, 'install must forward source_id in path JSON');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

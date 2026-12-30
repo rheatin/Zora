@@ -220,16 +220,10 @@ return baseclass.extend({
 			}
 			var kindEl = document.getElementById('zora-db-backup-kind');
 			var kind = kindEl ? String(kindEl.value || 'all') : 'all';
-			var sid = (window.L && window.L.env && window.L.env.sessionid) ? window.L.env.sessionid : '';
-			var upUrl = '/cgi-bin/zora-upload?name=' + encodeURIComponent(uploadName) + (sid ? ('&token=' + encodeURIComponent(sid)) : '');
-			return fetch(upUrl, {
-				method: 'POST',
-				body: f,
-				headers: sid ? { 'X-Zora-Token': sid } : {},
-				credentials: 'same-origin'
-			}).then(function(r) {
-				if (!r.ok) throw new Error(L('快照上传失败', 'Snapshot upload failed'));
-				return zrpc.callBackupRestore(kind, uploadName);
+			return zrpc.uploadFile('backup', uploadName, f).then(function(upRes) {
+				if (upRes && (upRes.ok === false || upRes.success === false))
+					throw new Error(upRes.error || L('快照上传失败', 'Snapshot upload failed'));
+				return zrpc.callBackupRestore(kind, (upRes && upRes.path) || uploadName);
 			}).then(function(res) {
 				if (!res || res.success === false || res.ok === false) throw new Error((res && (res.error || res.message)) || L('快照恢复失败', 'Restore failed'));
 				var detail = [];
@@ -744,6 +738,7 @@ return baseclass.extend({
 								'<option value="logs">logs.db</option>' +
 							'</select>' +
 							'<button type="button" class="btn-tactile" id="zora-db-backup-create">' + esc(L('创建快照', 'Create Snapshot')) + '</button>' +
+							'<span class="zora-db-backup-result" id="zora-db-backup-result" hidden></span>' +
 						'</div>' +
 						'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
 							'<label class="btn-tactile zora-file-label">' +
@@ -2168,15 +2163,9 @@ return baseclass.extend({
 						bkChip.classList.remove('has-file');
 						return;
 					}
-					var sid = (window.L && window.L.env && window.L.env.sessionid) ? window.L.env.sessionid : '';
-					var bkUrl = '/cgi-bin/zora-upload?name=zora-backup.json' + (sid ? ('&token=' + encodeURIComponent(sid)) : '');
-					return fetch(bkUrl, {
-						method: 'POST',
-						body: f,
-						headers: sid ? { 'X-Zora-Token': sid } : {},
-						credentials: 'same-origin'
-					}).then(function(r) {
-						if (!r.ok) throw new Error(L('文件上传失败', 'Upload failed'));
+					return zrpc.uploadFile('config', 'zora-backup.json', f).then(function(upRes) {
+						if (upRes && (upRes.ok === false || upRes.success === false))
+							throw new Error(upRes.error || L('文件上传失败', 'Upload failed'));
 						return zrpc.callImportFile('zora-backup.json');
 					}).then(function(res) {
 						bkFile.value = '';
@@ -2205,8 +2194,26 @@ return baseclass.extend({
 				zrpc.callBackupCreate(kind).then(function(res) {
 					if (!res || res.success === false || res.ok === false) throw new Error((res && (res.error || res.message)) || L('快照创建失败', 'Snapshot failed'));
 					var where = res.path || res.file || res.snapshot;
+					var dlFile = String(res.file || (where ? String(where).replace(/^.*[\\/]/, '') : '')).trim();
 					var size = (res.bytes != null && isFinite(Number(res.bytes)) && Number(res.bytes) > 0) ? (' (' + fmtBytes(Number(res.bytes)) + ')') : '';
 					toast(L('SQLite 快照已创建', 'SQLite snapshot created') + (where ? (' · ' + where) : '') + size, 'ok');
+					var resBox = document.getElementById('zora-db-backup-result');
+					if (resBox && dlFile && window.__ZORA_STANDALONE && typeof window.__ZORA_STANDALONE.downloadBackup === 'function') {
+						resBox.hidden = false;
+						resBox.innerHTML = '<span class="zora-file-chip has-file mono">' + esc(dlFile + size) + '</span>' +
+							'<button type="button" class="btn-tactile is-primary is-xs" id="zora-db-backup-dl">' + esc(L('下载快照', 'Download')) + '</button>';
+						var dlBtn = resBox.querySelector('#zora-db-backup-dl');
+						if (dlBtn) {
+							dlBtn.addEventListener('click', function() {
+								dlBtn.disabled = true;
+								zrpc.downloadBackup(dlFile).then(function() {
+									toast(L('已开始下载 ', 'Downloading ') + dlFile, 'ok');
+								}).catch(function(err) {
+									toast(L('下载失败: ', 'Download failed: ') + ((err && err.message) || L('未知错误', 'Unknown error')), 'danger');
+								}).finally(function() { dlBtn.disabled = false; });
+							});
+						}
+					}
 				}).catch(function(e) {
 					toast(L('快照创建失败: ', 'Snapshot failed: ') + ((e && e.message) || L('未知错误', 'Unknown error')), 'danger');
 				}).finally(function() { dbBackupCreate.disabled = false; });
