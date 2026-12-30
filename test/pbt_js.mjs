@@ -24,6 +24,7 @@ const SETTINGS_BUNDLE_FILES = [
 	'zora/settings/appearance.js',
 	'zora/settings/guard.js',
 	'zora/settings/feeds.js',
+	'zora/settings/modules.js',
 	'zora/settings/qos.js',
 	'zora/settings/wg.js',
 	'zora/settings/notify.js',
@@ -3778,12 +3779,20 @@ check('P6.34 Recalibrated x86_64-musl SQLite + 1s RAM/Flash budget calculator & 
 	assert.ok(yr.genRam > 0 && yr.genRam < 10, `expected bounded steady genRam < 10 MB at year_365d, got ${yr.genRam.toFixed(2)} MB`);
 	assert.ok(Math.abs((yr.genRamPeak - yr.genRam) - 1.48) < 1e-9, `expected TrafficRamState surge delta 1.48 MB, got ${(yr.genRamPeak - yr.genRam).toFixed(4)}`);
 
-	// 6) v3 Lua fallback (!hasSqlite): sqliteFlash === 0 and 7d app_hourly fold
-	const v3d7 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 }, { hasSqlite: false, has1s: false });
-	const v3d6 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 6, pr: 7 }, { hasSqlite: false, has1s: false });
-	const v3d8 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 8, pr: 7 }, { hasSqlite: false, has1s: false });
-	assert.equal(v3d7.sqliteFlash, 0, 'v3 Lua fallback must report 0 sqliteFlash');
-	assert.ok((v3d7.jsonFlash - v3d6.jsonFlash) / (v3d8.jsonFlash - v3d7.jsonFlash) >= 3.5, 'v3 Lua fallback must fold app_hourly at 7d');
+	// 6) Legacy v3 !hasSqlite branch is retired: SQLite model is always used.
+	assert.ok(
+		!/opts\.hasSqlite/.test(fnSrc) && !/if\s*\(\s*hasSqlite\s*\)/.test(fnSrc) && !/hasSqlite\s*\?/.test(fnSrc) && !/appHrV3|appFoldV3/.test(fnSrc),
+		'calcPolicyBudget must not contain the dead !hasSqlite legacy v3 branch'
+	);
+	const legacyOpt = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 }, { hasSqlite: false, has1s: false });
+	const sqliteOpt = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7 }, { hasSqlite: true, has1s: false });
+	assert.equal(legacyOpt.hasSqlite, true, 'calcPolicyBudget always reports SQLite model');
+	assert.ok(legacyOpt.sqliteFlash > 0, 'SQLite flash model must always be used');
+	assert.equal(legacyOpt.sqliteFlash, sqliteOpt.sqliteFlash, 'hasSqlite option must no longer switch to a legacy model');
+	const l89 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 89, pr: 7 }, { hasSqlite: false, has1s: false });
+	const l90 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 90, pr: 7 }, { hasSqlite: false, has1s: false });
+	const l91 = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 91, pr: 7 }, { hasSqlite: false, has1s: false });
+	assert.ok((l90.jsonFlash - l89.jsonFlash) / (l91.jsonFlash - l90.jsonFlash) >= 3.5, 'SQLite model must fold app_hourly at 90d');
 });
 
 check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-chain mixin preservation', () => {
@@ -3808,7 +3817,7 @@ check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-cha
 		`zora/overview/format.js must not require view.zora.overview or zora.overview.*: ${overviewFormatReqs.join(', ')}`
 	);
 
-	const settingsTabs = ['appearance', 'guard', 'feeds', 'qos', 'wg', 'notify', 'system', 'logs'];
+	const settingsTabs = ['appearance', 'guard', 'feeds', 'modules', 'qos', 'wg', 'notify', 'system', 'logs'];
 	for (const tab of settingsTabs) {
 		const reqs = extractRequires(`zora/settings/${tab}.js`);
 		assert.ok(!reqs.includes('zora.settings'), `zora/settings/${tab}.js must not require zora.settings`);
@@ -3852,10 +3861,11 @@ check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-cha
 		'renderAppearance', 'syncAppearanceSegments', 'formatWallpaperMeta',
 		'renderGuard', 'paintGuard', 'bindGuardEvents',
 		'renderFeeds', 'paintFeeds', 'buildGeoipCardInner', 'startGeoipPoll',
+		'renderModules', 'paintModules', 'bindModulesEvents', 'openModuleViewer', 'closeModuleViewer',
 		'renderQos', 'paintQos',
 		'renderWg', 'paintWg', 'showWgModal',
 		'renderNotify', 'paintNotify', 'bindNotifyEvents',
-		'renderSystem', 'paintSystem', 'refreshStorageCard', 'buildStorageParts',
+		'renderSystem', 'paintSystem', 'refreshStorageCard', 'buildDoctorParts', 'buildStorageParts',
 		'renderLogs', 'switchLogsSubtab', 'stopLogsPoll', 'syncLogsPollTimer', 'loadLogs', 'loadDnsLog', 'loadFlowLog'
 	];
 	const expectedOverviewMethods = [
@@ -3883,7 +3893,7 @@ check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-cha
 			assert.equal(typeof settingsProto[fnName], 'function', `[${mode}] settingsProto missing method ${fnName}`);
 		}
 		const ctrl = settingsExports.create({ section: 'appearance' });
-		for (const fnName of ['renderAppearance', 'renderGuard', 'renderFeeds', 'renderQos', 'renderWg', 'renderNotify', 'renderSystem', 'renderLogs']) {
+		for (const fnName of ['renderAppearance', 'renderGuard', 'renderFeeds', 'renderModules', 'renderQos', 'renderWg', 'renderNotify', 'renderSystem', 'renderLogs']) {
 			assert.equal(typeof ctrl[fnName], 'function', `[${mode}] settings controller instance missing ${fnName}`);
 		}
 		for (const k of forbiddenCopiedInternals) {
@@ -4434,6 +4444,280 @@ await checkAsync('P6.36f settings lazy tabs avoid double/async A->B->A renders, 
 	const seqBefore = ctrl3._renderSeq;
 	await ctrl3.renderSection('appearance', true);
 	assert.equal(ctrl3._renderSeq, seqBefore, 'destroyed controller ignores renderSection');
+});
+
+check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup hooks, device identity hooks, logs_db metadata, jq removal and i18n parity', () => {
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	const sharedSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/shared.js'), 'utf8');
+	const modulesSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/modules.js'), 'utf8');
+	const systemSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/system.js'), 'utf8');
+	const inspectorSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/inspector.js'), 'utf8');
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
+
+	// 1) Lazy-loaded Settings -> Modules tab (never eagerly required)
+	assert.ok(settingsSrc.includes("modules: 'renderModules'") && /modules:\s*\[[^\]]*renderModules/.test(settingsSrc), 'settings.js must register modules in SECTION_RENDERERS and TAB_METHODS');
+	assert.ok(sharedSrc.includes("id: 'modules'") && sharedSrc.includes("'modules'"), 'settings/shared.js must expose modules section in SECTION_IDS/getSections');
+	assert.ok(!/^['"]require\s+zora\.settings\.modules['"]/m.test(settingsSrc) && !/^['"]require\s+zora\.settings\.modules['"]/m.test(sharedSrc), 'settings.js/shared.js must lazy-load settings/modules.js');
+	assert.ok(modulesSrc.includes("require zora.settings.shared as S"), 'settings/modules.js must reuse shared helpers');
+
+	// 2) Fixed broker RPCs + sandboxed iframe + unsigned warning + graceful empty/unavailable states
+	for (const method of ['module_list', 'module_status', 'module_read', 'module_write', 'module_manage']) {
+		assert.ok(rpcSrc.includes("['" + method + "'"), `rpc.js missing fixed broker RPC ${method}`);
+	}
+	for (const fn of ['callModuleList', 'callModuleStatus', 'callModuleRead', 'callModuleWrite', 'callModuleManage']) {
+		assert.ok(modulesSrc.includes('zrpc.' + fn), `settings/modules.js must call zrpc.${fn}`);
+	}
+	assert.ok(modulesSrc.includes('sandbox="allow-scripts"') && !modulesSrc.includes('allow-same-origin'), 'module iframe must be sandboxed with allow-scripts only');
+	assert.ok(modulesSrc.includes('ev.source === iframe.contentWindow') && modulesSrc.includes('ev.origin === "null"'), 'module postMessage listener must enforce source and opaque null origin');
+	assert.ok(modulesSrc.includes('utf8ByteLength') && modulesSrc.includes('1024 * 1024') && modulesSrc.includes('isPlainObject'), 'module postMessage params must enforce plain object and 1 MiB byte cap');
+	assert.ok(modulesSrc.includes('未签名') && modulesSrc.includes('Unsigned') && modulesSrc.includes('Enable Unsigned Module?') && modulesSrc.includes('zConfirm'), 'unsigned module enable must require explicit confirmation warning');
+	assert.ok(modulesSrc.includes('模块 broker 暂不可用') && modulesSrc.includes('尚未安装任何 L1 / L2 模块'), 'modules tab must handle broker unavailable and empty states');
+
+	// 3) Doctor panel + safe SQLite VACUUM INTO backup/restore hooks
+	assert.ok(rpcSrc.includes("callDoctor: ['doctor']") && systemSrc.includes('zrpc.callDoctor()'), 'system.js must call doctor RPC');
+	assert.ok(systemSrc.includes('zora-doctor-card') && systemSrc.includes('quick_check') && systemSrc.includes('logs_db') && systemSrc.includes('flow_offloading') && systemSrc.includes('ctnetlink') && systemSrc.includes('ebpf') && systemSrc.includes('proxy_core') && systemSrc.includes('storage_tier'), 'doctor panel must cover WAL/quick_check, logs.db, flow offloading, ctnetlink/eBPF, proxy core and tier');
+	assert.ok(systemSrc.includes('VACUUM INTO') && systemSrc.includes('zrpc.callBackupCreate') && systemSrc.includes('zrpc.callBackupRestore') && systemSrc.includes('zora-db-backup-create'), 'system.js must expose VACUUM INTO backup/restore UI hooks');
+	assert.ok(systemSrc.includes('.tar.gz') && systemSrc.includes('accept=".db,.sqlite,.sqlite3,.tar.gz,application/gzip,application/octet-stream"') && systemSrc.includes('handleDbRestoreFileChange') && systemSrc.includes('self.handleDbRestoreFileChange(dbRestoreFile, dbRestoreChip)'), 'restore UI must accept .db and .tar.gz and handle missing restore RPC cleanly');
+	assert.ok(!systemSrc.includes("raw copy" ) && !/cp history\.db/.test(systemSrc), 'backup UI must not suggest raw cp of WAL databases');
+
+	// 4) logs_db storage metadata + pending T4B PVE calibration + no legacy !hasSqlite branch
+	assert.ok(systemSrc.includes("logs_db: 'logs_db'") && systemSrc.includes("L('SQLite 日志库', 'SQLite Logs DB')") && systemSrc.includes('T4B PVE') && systemSrc.includes('pendingCalibration'), 'system.js must register logs_db with pending T4B PVE calibration marker');
+	const startSig = '\t\t\tvar calcPolicyBudget = function(p) {';
+	const endSig = '\t\t\tvar getRouterRamMb = function() {';
+	const start = systemSrc.indexOf(startSig);
+	const end = systemSrc.indexOf(endSig, start);
+	assert.ok(start > 0 && end > start, 'calcPolicyBudget must remain extractable');
+	const fnSrc = systemSrc.slice(start, end);
+	assert.ok(!/opts\.hasSqlite/.test(fnSrc) && !/if\s*\(\s*hasSqlite\s*\)/.test(fnSrc) && !/hasSqlite\s*\?/.test(fnSrc) && !/appHrV3|appFoldV3/.test(fnSrc), 'calcPolicyBudget must not contain dead !hasSqlite legacy v3 branch');
+	const normBsec = (v) => { const n = (v != null && Number.isFinite(Number(v))) ? Number(v) : 60; return n <= 20 ? 10 : (n <= 45 ? 30 : 60); };
+	const calcPolicyBudget = new Function('normBsec', 'getBudgetCaps', `${fnSrc}\nreturn calcPolicyBudget;`)(normBsec, () => ({ hasSqlite: false, has1s: false }));
+	const budget = calcPolicyBudget({ '1m': 7, '1h': 30, '1d': 90, ld: 35, app: 7, pr: 7, dh: 30, wp: 7, kb: 256, ev: 800, dl: 2000, fl: 2000, ts2s: 5, bsec: 60, tsH: 24, tsF: 50, tsA: 0 }, { hasSqlite: false, has1s: false });
+	assert.equal(budget.hasSqlite, true);
+	assert.ok(budget.sqliteFlash > 0, 'SQLite budget must always be computed');
+
+	// 5) Device identity hooks in inspector + RPC wrappers
+	for (const needle of ['device_id', 'identity_mode', 'devicepinmode', 'devicemerge', 'devicemergeundo']) {
+		assert.ok(inspectorSrc.includes(needle) || rpcSrc.includes(needle), `device identity hook missing: ${needle}`);
+	}
+	assert.ok(rpcSrc.includes("callDevicePinMode: ['devicepinmode'") && rpcSrc.includes("callDeviceMerge: ['devicemerge'") && rpcSrc.includes("callDeviceMergeUndo: ['devicemergeundo'"), 'rpc.js must declare device identity RPCs');
+	assert.ok(inspectorSrc.includes('zrpc.callDevicePinMode') && inspectorSrc.includes('zrpc.callDeviceMerge') && inspectorSrc.includes('zrpc.callDeviceMergeUndo'), 'inspector.js must wire pin/merge/undo RPCs');
+	assert.ok(inspectorSrc.includes('confirmIdentityAction') && inspectorSrc.includes('后端 RPC 不可用'), 'inspector identity actions must confirm and handle absent RPC errors cleanly');
+
+	// 6) Obsolete +jq AutoDirect requirement copy removed
+	assert.ok(!widgetsSrc.includes('apk add jq') && !widgetsSrc.includes('no_jq') && !widgetsSrc.includes('has_jq'), 'widgets.js must not carry obsolete AutoDirect jq requirement');
+	assert.ok(!i18nSrc.includes('dep.autodirect.no_jq') && !i18nSrc.includes('+jq'), 'i18n.js must not carry obsolete AutoDirect jq requirement copy');
+
+	// 7) zh/en key parity remains exact
+	const zhKeys = Object.keys(zi18n.DICT.zh).sort();
+	const enKeys = Object.keys(zi18n.DICT.en).sort();
+	assert.deepEqual(zhKeys, enKeys, 'i18n zh/en keys must stay strictly paired');
+	assert.ok(fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8').includes("id: 'settings:modules'"), 'command palette must include settings:modules');
+});
+
+await checkAsync('P6.37b modules fail-closed unsigned, strict UI URL and postMessage hardening', async () => {
+	const sb = createLuciSandbox();
+	const mod = sb.load('zora.settings.modules', ['moduleIsUnsigned', 'isSafeUiUrl', 'normalizeModuleList']);
+	const { moduleIsUnsigned, isSafeUiUrl, normalizeModuleList } = mod.locals;
+
+	// Fail closed: signature presence alone must NOT mark a module signed.
+	assert.equal(moduleIsUnsigned({ id: 'x', signature: 'deadbeef' }), true, 'signature string presence alone must stay unsigned');
+	assert.equal(moduleIsUnsigned({ id: 'x', manifest: { signature: 'deadbeef', signed: true, verified: true } }), true, 'manifest-level signed/verified/signature alone must stay unsigned');
+	assert.equal(moduleIsUnsigned({ id: 'x', verified: false }), true);
+	assert.equal(moduleIsUnsigned({ id: 'x', signed: false }), true);
+	assert.equal(moduleIsUnsigned({ id: 'x', verified: true }), false);
+	assert.equal(moduleIsUnsigned({ id: 'x', signed: true }), false);
+
+	assert.equal(normalizeModuleList({ ok: false, status: 'broker denied' }).error, 'broker denied', 'empty error must be replaced by non-empty status error');
+	assert.ok(normalizeModuleList({}).error.length > 0, 'empty module_list failure must carry a non-empty error');
+
+	assert.equal(isSafeUiUrl('/api/v1/modules/zora.example.probe/ui/index.html', 'zora.example.probe'), true);
+	for (const bad of [
+		'/cgi-bin/luci',
+		'/api/v1/modules/zora.example.probe/ui/icon.svg',
+		'/api/v1/modules/zora.example.probe/ui/../x.html',
+		'/api/v1/modules/zora.example.probe/ui/./index.html',
+		'/api/v1/modules/zora.example.probe/ui/sub/..%2fsecret',
+		'/api/v1/modules/zora.example.probe/ui/a.svg?x=1',
+		'/api/v1/modules/other/ui/index.html',
+		'//api/v1/modules/zora.example.probe/ui/index.html'
+	]) assert.equal(isSafeUiUrl(bad, 'zora.example.probe'), false, `isSafeUiUrl must reject ${bad}`);
+
+	const readCalls = [], writeCalls = [], replies = [];
+	const confirmDef = deferred();
+	const sb2 = createLuciSandbox({
+		rpcHandlers: {
+			module_read: (...args) => { readCalls.push(args); return { ok: true, data: 'read' }; },
+			module_write: (...args) => { writeCalls.push(args); return { ok: true }; }
+		}
+	});
+	const bus = installTestEventBus(sb2.ctx);
+	const mod2 = sb2.load('zora.settings.modules');
+	const ctrl = Object.create(mod2);
+	ctrl.section = 'modules';
+	ctrl.modulesData = { available: true, error: '', modules: [{ id: 'zora.example.probe', ui_entry: 'ui/index.html', read_actions: ['probe', 'probe:status'], write_actions: ['ping'], manifest: { kind: 'l2' } }] };
+	const elems = {
+		'zora-mod-viewer-card': makeFakeElement('article'),
+		'zora-mod-viewer-host': makeFakeElement('div'),
+		'zora-mod-viewer-title': makeFakeElement('h2'),
+		'zora-mod-iframe': makeFakeElement('iframe')
+	};
+	elems['zora-mod-viewer-card'].hidden = true;
+	const iframeWin = { postMessage: (msg, origin) => { replies.push({ msg, origin }); } };
+	elems['zora-mod-iframe'].contentWindow = iframeWin;
+	sb2.ctx.document.getElementById = (id) => elems[id] || null;
+	sb2.ctx.ZoraShell = { confirm: () => confirmDef.promise, showToast: () => {} };
+
+	ctrl.openModuleViewer('zora.example.probe');
+	assert.equal(elems['zora-mod-iframe'].src, '/api/v1/modules/zora.example.probe/ui/index.html', 'ui_entry ui/index.html must not duplicate /ui/ui/');
+	assert.equal(elems['zora-mod-viewer-card'].hidden, false);
+	assert.equal(bus.count('message'), 1, 'opening viewer must register one message listener');
+
+	const dispatchMsg = (overrides) => sb2.ctx.dispatchEvent(Object.assign({
+		type: 'message', source: iframeWin, origin: 'null',
+		data: { type: 'zora-module-request', requestId: 1, moduleId: 'zora.example.probe', action: 'probe', params: {} }
+	}, overrides || {}));
+	dispatchMsg({ source: null });
+	dispatchMsg({ origin: 'https://evil.example' });
+	dispatchMsg({ data: { type: 'zora-module-request', requestId: 1, moduleId: 'zora.example.probe', action: 'probe', params: [] } });
+	dispatchMsg({ data: { type: 'zora-module-request', requestId: 1, moduleId: 'zora.example.probe', action: 'Probe', params: {} } });
+	dispatchMsg({ data: { type: 'zora-module-request', requestId: null, moduleId: 'zora.example.probe', action: 'probe', params: {} } });
+	const circular = {}; circular.self = circular;
+	dispatchMsg({ data: { type: 'zora-module-request', requestId: 2, moduleId: 'zora.example.probe', action: 'probe', params: circular } });
+	dispatchMsg({ data: { type: 'zora-module-request', requestId: 3, moduleId: 'zora.example.probe', action: 'probe', params: { big: 'x'.repeat(1024 * 1024 + 16) } } });
+	await flushMicrotasks();
+	assert.equal(readCalls.length, 0, 'null source, wrong origin, invalid requestId/action/params must not reach module_read');
+	assert.ok(replies.some((r) => r.msg.ok === false && /params/i.test(r.msg.error)), 'bad params must reply with error');
+	replies.length = 0;
+	dispatchMsg({ data: { type: 'zora-module-request', requestId: 'req-1', moduleId: 'zora.example.probe', action: 'probe:status', params: { a: 1 } } });
+	await flushMicrotasks();
+	assert.equal(readCalls.length, 1, 'valid read action must call module_read');
+	assert.deepEqual(readCalls[0], ['zora.example.probe', 'probe:status', '{"a":1}']);
+	assert.equal(replies[replies.length - 1].msg.requestId, 'req-1');
+	assert.equal(replies[replies.length - 1].msg.ok, true);
+
+	dispatchMsg({ data: { type: 'zora-module-request', requestId: 'w-1', moduleId: 'zora.example.probe', action: 'ping', params: {} } });
+	await flushMicrotasks();
+	assert.equal(writeCalls.length, 0, 'write action must wait for confirmation');
+	ctrl.closeModuleViewer();
+	assert.equal(bus.count('message'), 0, 'closing viewer must remove message listener');
+	confirmDef.resolve(true);
+	await flushMicrotasks();
+	assert.equal(writeCalls.length, 0, 'stale confirmation after viewer close must not call module_write');
+	dispatchMsg({ data: { type: 'zora-module-request', requestId: 4, moduleId: 'zora.example.probe', action: 'probe', params: {} } });
+	await flushMicrotasks();
+	assert.equal(readCalls.length, 1, 'closed viewer must ignore late messages');
+});
+
+await checkAsync('P6.37c inspector identity badges cleared on App switch and close', async () => {
+	const sb = createLuciSandbox();
+	const inspector = sb.load('zora.overview.inspector');
+	const identityEl = makeFakeElement('div');
+	sb.ctx.document.getElementById = (id) => id === 'zora-insp-identity' ? identityEl : null;
+	const ctrl = Object.create(inspector);
+	ctrl.closeIconPicker = () => {};
+	ctrl.syncInspectorBackBtn = () => {};
+	ctrl.renderAppInspector = () => {};
+	ctrl.renderDevAppInspector = () => {};
+	ctrl.renderDeviceInspector = () => {};
+	ctrl._currentInspEntry = () => null;
+	identityEl.hidden = false;
+	identityEl.innerHTML = '<span id="zora-insp-device-id">dev_abc</span>';
+	ctrl.renderInspectorEntry({ kind: 'app', app: 'YouTube' });
+	assert.equal(identityEl.innerHTML, '', 'App view must clear stale device identity badges');
+	assert.equal(identityEl.hidden, true, 'App view must hide identity container');
+	identityEl.hidden = false;
+	identityEl.innerHTML = '<span>dev</span>';
+	ctrl.drawerEl = makeFakeElement('aside');
+	ctrl.drawerEl.classList.add('is-open');
+	ctrl.closeInspector(false);
+	assert.equal(identityEl.innerHTML, '', 'closing inspector must clear identity badges');
+	assert.equal(identityEl.hidden, true, 'closing inspector must hide identity container');
+});
+
+await checkAsync('P6.37d doctor tab-switch guard and missing restore RPC reset without unhandled rejection', async () => {
+	const sb = createLuciSandbox();
+	sb.ctx.ZoraShell = { confirm: () => Promise.resolve(true), showToast: () => {} };
+	const zrpc = sb.load('zora.rpc');
+	zrpc.callBackupRestore = undefined;
+	const systemMod = sb.load('zora.settings.system');
+	const ctrl = Object.create(systemMod);
+	const dbFile = makeFakeElement('input');
+	dbFile.files = [{ name: 'snap.tar.gz', size: 1234 }];
+	dbFile.value = 'snap.tar.gz';
+	const chip = makeFakeElement('span');
+	chip.textContent = 'snap.tar.gz (1.2 KB)';
+	chip.classList.add('has-file');
+	let unhandled = null;
+	const onUnhandled = (err) => { unhandled = err; };
+	process.on('unhandledRejection', onUnhandled);
+	await ctrl.handleDbRestoreFileChange(dbFile, chip);
+	await flushMicrotasks(5);
+	process.off('unhandledRejection', onUnhandled);
+	assert.equal(unhandled, null, 'missing restore RPC must not cause unhandled rejection');
+	assert.equal(dbFile.value, '', 'missing restore RPC must reset file input');
+	assert.equal(chip.classList.contains('has-file'), false, 'missing restore RPC must reset chip state');
+	assert.notEqual(chip.textContent, 'snap.tar.gz (1.2 KB)', 'missing restore RPC must reset chip text');
+
+	const doctorDef = deferred();
+	const sbD = createLuciSandbox({ rpcHandlers: { doctor: () => doctorDef.promise } });
+	const systemD = sbD.load('zora.settings.system');
+	const ctrlD = Object.create(systemD);
+	ctrlD.section = 'appearance';
+	ctrlD._destroyed = false;
+	ctrlD.sysData = { doctor: { keep: true } };
+	let painted = 0, preserved = 0;
+	ctrlD.paintSystem = () => { painted++; };
+	ctrlD.paintPreservingScroll = (silent, fn) => { preserved++; fn(); };
+	const btn = makeFakeElement('button');
+	const p = ctrlD.refreshDoctorStatus(btn);
+	doctorDef.resolve({ ok: true, tier: 'archive' });
+	await p;
+	await flushMicrotasks(3);
+	assert.equal(painted, 0, 'switched-away tab must not paint doctor result');
+	assert.equal(preserved, 0, 'switched-away tab must not preserve-scroll paint');
+	assert.equal(ctrlD.sysData.doctor.keep, true, 'switched-away tab must not overwrite sysData.doctor');
+
+	const sbE = createLuciSandbox();
+	const zrpcE = sbE.load('zora.rpc');
+	const systemE = sbE.load('zora.settings.system');
+	const ctrlE = Object.create(systemE);
+	ctrlE.section = 'modules';
+	ctrlE._destroyed = false;
+	ctrlE.sysData = { doctor: { keep: 1 } };
+	let paintedE = 0, toastE = 0;
+	sbE.ctx.ZoraShell = { showToast: () => { toastE++; } };
+	ctrlE.paintSystem = () => { paintedE++; };
+	ctrlE.paintPreservingScroll = (silent, fn) => { fn(); };
+	zrpcE.callDoctor = () => Promise.reject(new Error('boom'));
+	await ctrlE.refreshDoctorStatus(makeFakeElement('button'));
+	await flushMicrotasks(3);
+	assert.equal(paintedE, 0, 'doctor catch must not paint after tab switch');
+	assert.equal(toastE, 0, 'doctor catch must not toast after tab switch');
+	assert.equal(ctrlE.sysData.doctor.keep, 1, 'doctor catch must not overwrite sysData after tab switch');
+	ctrlE.section = 'system';
+	zrpcE.callDoctor = () => Promise.resolve({ ok: true, tier: 'archive' });
+	await ctrlE.refreshDoctorStatus(makeFakeElement('button'));
+	assert.equal(paintedE, 1, 'active system tab must paint doctor result');
+	assert.equal(ctrlE.sysData.doctor.tier, 'archive');
+});
+
+await checkAsync('P6.37e i18n static keys used by wired frontend exist in PAIRS', async () => {
+	const files = [
+		'menu-zora.js', 'zora/settings/modules.js', 'zora/settings/system.js',
+		'zora/settings.js', 'zora/settings/shared.js', 'zora/overview/inspector.js',
+		'zora/rpc.js', 'zora/widgets.js'
+	];
+	for (const rel of files) {
+		const src = fs.readFileSync(path.join(RESOURCES_DIR, rel), 'utf8');
+		for (const m of src.matchAll(/\b(?:T|zi18n\.t|zrpc\.t)\(\s*'([^']+)'\s*(?=[,)])/g)) {
+			const key = m[1];
+			assert.ok(Object.prototype.hasOwnProperty.call(zi18n.DICT.zh, key), `${rel} uses missing zh i18n key ${key}`);
+			assert.ok(Object.prototype.hasOwnProperty.call(zi18n.DICT.en, key), `${rel} uses missing en i18n key ${key}`);
+		}
+	}
+	assert.ok(Object.prototype.hasOwnProperty.call(zi18n.DICT.zh, 'settings.modules_full') && Object.prototype.hasOwnProperty.call(zi18n.DICT.en, 'settings.modules_full'), 'settings.modules_full must exist in zh/en PAIRS');
 });
 
 // ============================================================================

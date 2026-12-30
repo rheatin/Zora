@@ -88,6 +88,7 @@ var STORAGE_ALIASES = {
 	wan_pulse: 'wan_pulse', wanpulse: 'wan_pulse', latency: 'wan_pulse', latency_pulse: 'wan_pulse',
 	timeslice_archive: 'timeslice_archive', timeslice_1m_archive: 'timeslice_archive', ts_archive: 'timeslice_archive',
 	history_db: 'history_db', historydb: 'history_db', 'history-db': 'history_db', sqlite: 'history_db',
+	logs_db: 'logs_db', logsdb: 'logs_db', 'logs-db': 'logs_db',
 	legacy: 'legacy', obsolete: 'legacy', orphan: 'legacy'
 };
 function getStorageItemMeta(id) {
@@ -107,9 +108,10 @@ function getStorageItemMeta(id) {
 		wan_pulse: [L('延迟监测', 'Latency Pulse'),           L('WAN/DNS/代理延迟与公网 IP 变更历史', 'WAN/DNS/Proxy latency & public IP change history')],
 		timeslice_archive: [L('时刻透视磁盘归档', 'Time-Slice Disk Archive'), L('按天 gzip 压缩的 1 分钟时刻透视历史归档（可安全清理）', 'Daily gzip-compressed 1m Time-Slice historical archive (safe to clear)')],
 		history_db: [L('SQLite 历史库', 'SQLite History DB'), L('长周期流量、应用与在线状态 WAL 数据库（90 天小时级）', 'Long-term traffic, app & presence WAL database (90d hourly)')],
+		logs_db:   [L('SQLite 日志库', 'SQLite Logs DB'), L('独立高周转日志 WAL 库与 gzip 时刻切片归档；容量估算待 T4B PVE 校准', 'Isolated high-churn logs WAL DB & gzip timeslice blob archive; footprint estimate pending T4B PVE calibration'), true],
 		legacy:    [L('历史遗留缓存', 'Obsolete Legacy Files'), L('旧版本残留数据文件，可安全清理', 'Leftover files from earlier versions, safe to clear')]
 	};
-	return defs[c] ? { name: defs[c][0], desc: defs[c][1] } : null;
+	return defs[c] ? { name: defs[c][0], desc: defs[c][1], pendingCalibration: !!defs[c][2] } : null;
 }
 
 function getCheckNames() {
@@ -144,16 +146,18 @@ return baseclass.extend({
 			safeCall(callStorageStatus()),
 			safeCall(zrpc.callFeaturesGet ? zrpc.callFeaturesGet() : Promise.resolve({})),
 			safeCall(zrpc.callCapabilities()),
-			safeCall(typeof zrpc.callSysHealth === 'function' ? zrpc.callSysHealth() : Promise.resolve({}))
+			safeCall(typeof zrpc.callSysHealth === 'function' ? zrpc.callSysHealth() : Promise.resolve({})),
+			safeCall(typeof zrpc.callDoctor === 'function' ? zrpc.callDoctor() : Promise.resolve({}))
 		]).then(function(res) {
-			if (self.section !== 'system') return;
+			if (self._destroyed || self.section !== 'system') return;
 			if (res[3] && typeof res[3] === 'object') self.caps = res[3];
 			self.sysData = {
 				update: (self.sysData && self.sysData.update) || { current: self.currentVersion || '4.4.0' },
 				selfcheck: res[0] || {},
 				storage: res[1] || null,
 				featuresData: res[2] || {},
-				health: res[4] || {}
+				health: res[4] || {},
+				doctor: res[5] || {}
 			};
 			self.paintPreservingScroll(silent, function() { self.paintSystem(); });
 			updPromise.then(function(upd) {
@@ -169,6 +173,182 @@ return baseclass.extend({
 				}
 			});
 		});
+	},
+
+	refreshDoctorStatus: function(btn) {
+		var self = this;
+		if (typeof zrpc.callDoctor !== 'function') {
+			toast(L('doctor RPC 不可用', 'doctor RPC unavailable'), 'warn');
+			return Promise.resolve();
+		}
+		if (btn) btn.disabled = true;
+		return zrpc.callDoctor().then(function(res) {
+			if (self._destroyed || self.section !== 'system') return;
+			if (self.sysData) self.sysData.doctor = res || {};
+			self.paintPreservingScroll(true, function() { self.paintSystem(); });
+		}).catch(function(e) {
+			if (self._destroyed || self.section !== 'system') return;
+			if (self.sysData) self.sysData.doctor = {};
+			self.paintPreservingScroll(true, function() { self.paintSystem(); });
+			toast((e && e.message) || L('doctor 检测失败', 'doctor check failed'), 'warn');
+		});
+	},
+
+	handleDbRestoreFileChange: function(dbRestoreFile, dbRestoreChip) {
+		var self = this;
+		if (!dbRestoreFile || !dbRestoreChip) return Promise.resolve();
+		var f = dbRestoreFile.files && dbRestoreFile.files[0];
+		if (!f) return Promise.resolve();
+		var reset = function() {
+			dbRestoreFile.value = '';
+			dbRestoreChip.textContent = L('未选择快照文件', 'No snapshot selected');
+			dbRestoreChip.classList.remove('has-file');
+		};
+		dbRestoreChip.textContent = f.name + ' (' + fmtBytes(f.size) + ')';
+		dbRestoreChip.classList.add('has-file');
+		var uploadName = /\.tar\.gz$/i.test(String(f.name || '')) ? 'zora-db-restore.tar.gz' : 'zora-db-restore.db';
+		return zConfirm(L('恢复将校验并原子替换目标 SQLite 数据库或完整 .tar.gz 快照（清理陈旧 -wal/-shm），当前数据会被覆盖且可能重载 zorad，确定继续？', 'Restore validates and atomically replaces the target SQLite database or full .tar.gz snapshot (removing stale -wal/-shm). Current data is overwritten and zorad may reload. Continue?'), {
+			title: L('恢复 SQLite 快照', 'Restore SQLite Snapshot'),
+			confirmText: L('覆盖恢复', 'Restore'),
+			danger: true
+		}).then(function(ok) {
+			if (!ok) { reset(); return; }
+			if (typeof zrpc.callBackupRestore !== 'function') {
+				toast(L('SQLite 快照恢复 RPC 不可用', 'SQLite snapshot restore RPC unavailable'), 'warn');
+				reset();
+				return;
+			}
+			var kindEl = document.getElementById('zora-db-backup-kind');
+			var kind = kindEl ? String(kindEl.value || 'all') : 'all';
+			var sid = (window.L && window.L.env && window.L.env.sessionid) ? window.L.env.sessionid : '';
+			var upUrl = '/cgi-bin/zora-upload?name=' + encodeURIComponent(uploadName) + (sid ? ('&token=' + encodeURIComponent(sid)) : '');
+			return fetch(upUrl, {
+				method: 'POST',
+				body: f,
+				headers: sid ? { 'X-Zora-Token': sid } : {},
+				credentials: 'same-origin'
+			}).then(function(r) {
+				if (!r.ok) throw new Error(L('快照上传失败', 'Snapshot upload failed'));
+				return zrpc.callBackupRestore(kind, uploadName);
+			}).then(function(res) {
+				if (res && res.success === false) throw new Error(res.error || res.message || L('快照恢复失败', 'Restore failed'));
+				toast(L('SQLite 快照已恢复', 'SQLite snapshot restored'), 'ok');
+				if (!self._destroyed && self.section === 'system') self.renderSystem(true);
+			}).catch(function(e) {
+				toast(L('快照恢复失败: ', 'Restore failed: ') + ((e && e.message) || ''), 'danger');
+			});
+		}).catch(function(e) {
+			toast(L('快照恢复失败: ', 'Restore failed: ') + ((e && e.message) || ''), 'danger');
+		}).finally(reset);
+	},
+
+	buildDoctorParts: function(doc) {
+		var d = (doc && typeof doc === 'object' && !Array.isArray(doc)) ? doc : {};
+		var hasData = Object.keys(d).length > 0 && d.success !== false;
+		if (d.ok === false) hasData = false;
+		if (!hasData) {
+			var errText = String(d.error || d.message || d.status || '').trim();
+			return {
+				available: false,
+				summary: L('不可用', 'Unavailable'),
+				listHtml: '<div class="zora-muted-note" id="zora-doctor-unavailable">' + esc(errText || L('doctor RPC 暂不可用（后端尚未接入或返回错误）。', 'doctor RPC unavailable (backend not wired yet or returned an error).')) + '</div>'
+			};
+		}
+		var checks = Array.isArray(d.checks) ? d.checks : [];
+		var findCheck = function(keys) {
+			for (var i = 0; i < checks.length; i++) {
+				var c = checks[i];
+				if (!c || typeof c !== 'object') continue;
+				var cid = String(c.id || c.key || c.name || '').toLowerCase();
+				if (keys.indexOf(cid) !== -1) return c;
+			}
+			return null;
+		};
+		var pick = function(keys) {
+			for (var i = 0; i < keys.length; i++) {
+				if (d[keys[i]] != null) return d[keys[i]];
+			}
+			return null;
+		};
+		var pickOrCheck = function(keys, checkKeys) {
+			var v = pick(keys);
+			return v != null ? v : (checkKeys ? findCheck(checkKeys) : null);
+		};
+		var describe = function(v) {
+			if (v == null) return { text: L('未报告', 'Not reported'), ok: null };
+			if (typeof v === 'boolean') return { text: v ? L('正常', 'OK') : L('异常', 'Issue'), ok: v };
+			if (typeof v === 'string') {
+				var s = v.trim();
+				if (!s) return { text: L('未报告', 'Not reported'), ok: null };
+				var low = s.toLowerCase();
+				var ok = /^(ok|pass|passed|healthy|true|running|active|enabled|sqlite|tiny|balanced|archive|incremental|wal)/.test(low) ? true : (/^(fail|failed|error|bad|corrupt|false|disabled|missing|off|none)/.test(low) ? false : null);
+				return { text: s, ok: ok };
+			}
+			if (typeof v === 'number') return { text: String(v), ok: null };
+			if (Array.isArray(v)) {
+				var arrParts = v.map(function(item) {
+					if (item == null) return '';
+					if (typeof item === 'object') {
+						try { return JSON.stringify(item); } catch (e) { return String(item); }
+					}
+					return String(item);
+				}).filter(Boolean);
+				return { text: arrParts.length ? arrParts.join(', ') : L('已报告', 'Reported'), ok: null };
+			}
+			var o = (v && typeof v === 'object') ? v : {};
+			var ok2 = (typeof o.ok === 'boolean') ? o.ok : (typeof o.healthy === 'boolean' ? o.healthy : (typeof o.passed === 'boolean' ? o.passed : null));
+			var st = String(o.status || o.state || '').trim().toLowerCase();
+			if (ok2 == null && st) {
+				if (/^(ok|pass|passed|healthy|running|active|enabled)/.test(st)) ok2 = true;
+				else if (/^(fail|failed|error|bad|corrupt|disabled|stopped|missing)/.test(st)) ok2 = false;
+			}
+			var bits = [];
+			['status', 'state', 'mode', 'result', 'detail', 'message', 'engine', 'active', 'software', 'hardware', 'tier', 'version', 'reason', 'error', 'path', 'db_path', 'size_bytes', 'bytes', 'wal_bytes'].forEach(function(k) {
+				if (o[k] != null && typeof o[k] !== 'object') bits.push((k === 'status' ? '' : k + '=') + String(o[k]));
+			});
+			if (!bits.length) bits.push(L('已报告', 'Reported'));
+			return { text: bits.join(' · '), ok: ok2 };
+		};
+		var joinVals = function(vals) {
+			var out = [], ok = null;
+			vals.forEach(function(v) {
+				if (v == null) return;
+				var r = describe(v);
+				if (r.ok === false) ok = false;
+				else if (r.ok === true && ok !== false) ok = true;
+				if (r.text) out.push(r.text);
+			});
+			return { text: out.length ? out.join(' · ') : L('未报告', 'Not reported'), ok: ok };
+		};
+		var sqliteInfo = pickOrCheck(['sqlite', 'history_db'], ['sqlite', 'history_db']);
+		var walVal = (sqliteInfo && typeof sqliteInfo === 'object') ? (sqliteInfo.wal || sqliteInfo.wal_check || sqliteInfo.wal_ok) : pickOrCheck(['wal', 'wal_check'], ['wal', 'wal_check']);
+		var qcVal = (sqliteInfo && typeof sqliteInfo === 'object') ? (sqliteInfo.quick_check || sqliteInfo.quick_check_ok || sqliteInfo.integrity) : pickOrCheck(['quick_check', 'quick_check_ok'], ['quick_check', 'quick_check_ok']);
+		if (walVal == null) walVal = pickOrCheck(['wal', 'wal_check'], ['wal', 'wal_check']);
+		if (qcVal == null) qcVal = pickOrCheck(['quick_check', 'quick_check_ok'], ['quick_check', 'quick_check_ok']);
+		var rows = [
+			{ id: 'wal_quick_check', label: L('WAL / quick_check', 'WAL / quick_check'), val: joinVals([walVal, qcVal]) },
+			{ id: 'logs_db', label: L('logs.db', 'logs.db'), val: describe(pickOrCheck(['logs_db', 'logsDb'], ['logs_db', 'logsdb', 'logs_quick_check'])) },
+			{ id: 'flow_offloading', label: L('Flow Offloading', 'Flow Offloading'), val: describe(pickOrCheck(['flow_offloading', 'flow_offload', 'offload'], ['flow_offloading', 'flow_offload', 'offload'])) },
+			{ id: 'ctnetlink_ebpf', label: L('ctnetlink / eBPF', 'ctnetlink / eBPF'), val: joinVals([pickOrCheck(['ctnetlink', 'ct_netlink'], ['ctnetlink']), pickOrCheck(['ebpf', 'ebpf_stats', 'ebpf_active'], ['ebpf', 'ebpf_stats'])]) },
+			{ id: 'proxy_core', label: L('Proxy Core', 'Proxy Core'), val: describe(pickOrCheck(['proxy_core', 'proxy', 'proxy_engine', 'proxyengine'], ['proxy_core', 'proxy', 'proxyengine'])) },
+			{ id: 'storage_tier', label: L('Storage Tier', 'Storage Tier'), val: describe(pickOrCheck(['storage_tier', 'tier', 'history_tier'], ['storage_tier', 'tier'])) }
+		];
+		var okCount = 0, badCount = 0, unknownCount = 0;
+		var rowsHtml = rows.map(function(r) {
+			var ok = r.val.ok;
+			if (ok === true) okCount++; else if (ok === false) badCount++; else unknownCount++;
+			var cls = ok === true ? 'is-ok' : (ok === false ? 'is-bad' : 'is-opt');
+			var pill = ok === true ? L('正常', 'OK') : (ok === false ? L('异常', 'Issue') : L('未报告', 'N/A'));
+			var mark = ok === true ? '✓' : (ok === false ? '✗' : '–');
+			return '<div class="zora-check-item ' + cls + '" data-doctor-check="' + esc(r.id) + '" style="padding:8px 11px;">' +
+				'<div class="zora-check-left"><span class="zora-check-mark">' + mark + '</span><div><div class="zora-check-name">' + esc(r.label) + '</div><div class="zora-check-detail mono">' + esc(r.val.text) + '</div></div></div>' +
+				'<span class="badge-pill is-xs ' + (ok === true ? 'is-ok' : (ok === false ? 'is-danger' : 'is-warn')) + '">' + esc(pill) + '</span></div>';
+		}).join('');
+		return {
+			available: true,
+			summary: badCount ? L(badCount + ' 项异常', badCount + ' issue' + (badCount === 1 ? '' : 's')) : (unknownCount ? L(unknownCount + ' 项未报告', unknownCount + ' not reported') : L('全部正常', 'Healthy')),
+			listHtml: '<div class="zora-check-grid">' + rowsHtml + '</div>'
+		};
 	},
 
 	updateSystemUpdateCard: function(upd) {
@@ -282,6 +462,7 @@ return baseclass.extend({
 					'<div class="zora-storage-head">' +
 						'<span class="zora-storage-name">' + esc(name) + '</span>' +
 						'<span class="zora-storage-loc' + (isTmpfs ? ' is-tmpfs' : '') + '">' + esc(locLabel) + '</span>' +
+						(meta && meta.pendingCalibration ? '<span class="badge-pill is-xs is-warn" title="' + esc(L('容量估算待 T4B PVE 校准，当前仅显示实际占用', 'Footprint estimate pending T4B PVE calibration; actual usage is shown')) + '">' + esc(L('待 T4B PVE 校准', 'Pending T4B PVE')) + '</span>' : '') +
 						(metaTag && descSub ? '<span class="zora-muted-note mono" style="font-size:11px;">' + esc(metaTag) + '</span>' : '') +
 					'</div>' +
 					(sub ? '<span class="zora-storage-sub">' + esc(sub) + '</span>' : '') +
@@ -398,6 +579,15 @@ return baseclass.extend({
 			? ('<span class="badge-pill ' + (scCaps.ebpf.active ? 'is-ok' : 'is-warn') + '">' + esc(scCaps.ebpf.active ? L('CO-RE eBPF 已激活', 'CO-RE eBPF Active') : L('eBPF 回退模式', 'eBPF Fallback')) + '</span>')
 			: '';
 		var storageParts = this.buildStorageParts(s.storage || null);
+		var doctorParts = this.buildDoctorParts(s.doctor || {});
+		var doctorCardHtml =
+			'<article class="bento-card zora-set-card" id="zora-doctor-card" style="grid-column:1/-1;">' +
+				'<div class="card-head">' +
+					'<div style="min-width:0;flex:1;"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><h2 class="card-title">' + esc(L('系统诊断 (doctor)', 'System Doctor')) + '</h2><span class="badge-pill ' + (doctorParts.available ? '' : 'is-warn') + '">' + esc(doctorParts.summary) + '</span></div><p class="zora-card-desc">' + esc(L('SQLite WAL/quick_check、logs.db、Flow Offloading、ctnetlink/eBPF、代理内核与存储层级', 'SQLite WAL/quick_check, logs.db, Flow Offloading, ctnetlink/eBPF, proxy core and storage tier')) + '</p></div>' +
+					'<div class="zora-btn-row"><button type="button" class="btn-tactile" id="zora-doctor-refresh">' + esc(L('重新检测', 'Refresh')) + '</button></div>' +
+				'</div>' +
+				doctorParts.listHtml +
+			'</article>';
 
 		var updateCardHtml =
 			'<article class="bento-card zora-set-card">' +
@@ -442,6 +632,26 @@ return baseclass.extend({
 					'</div>' +
 					'<textarea class="zora-textarea mono" id="zora-bk-text" style="margin-top:0;" placeholder="' + esc(L('或在此粘贴备份 JSON 文本后点击「恢复配置」', 'Or paste backup JSON text here and click Restore')) + '"></textarea>' +
 					'<div class="zora-btn-row"><button type="button" class="btn-tactile is-primary" id="zora-bk-import-txt">' + esc(L('恢复配置', 'Restore')) + '</button></div>' +
+					'<div class="zora-drawer-sec is-divided" id="zora-db-backup-box" style="gap:8px;">' +
+						'<div class="zora-field-label" style="margin:0;">' + esc(L('SQLite 在线快照 (VACUUM INTO)', 'SQLite Online Snapshot (VACUUM INTO)')) + '</div>' +
+						'<p class="zora-muted-note" style="margin:0;">' + esc(L('使用 SQLite VACUUM INTO 生成事务一致的快照（绝不直接复制 WAL 数据库文件）；支持单库 .db 或完整 .tar.gz 快照，恢复前校验完整性并清理陈旧 -wal/-shm。', 'Uses SQLite VACUUM INTO for a transactionally consistent snapshot (never raw-copies a WAL database); accepts single-DB .db or full .tar.gz bundles, validates integrity and removes stale -wal/-shm on restore.')) + '</p>' +
+						'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+							'<select class="zora-select" id="zora-db-backup-kind" style="width:auto;min-width:120px;" aria-label="' + esc(L('数据库目标', 'Database Target')) + '">' +
+								'<option value="all">' + esc(L('全部数据库', 'All Databases')) + '</option>' +
+								'<option value="history">history.db</option>' +
+								'<option value="logs">logs.db</option>' +
+							'</select>' +
+							'<button type="button" class="btn-tactile" id="zora-db-backup-create">' + esc(L('创建快照', 'Create Snapshot')) + '</button>' +
+						'</div>' +
+						'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+							'<label class="btn-tactile zora-file-label">' +
+								'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>' +
+								'<span>' + esc(L('选择快照 (.db / .tar.gz)…', 'Choose snapshot (.db / .tar.gz)...')) + '</span>' +
+								'<input type="file" id="zora-db-restore-file" accept=".db,.sqlite,.sqlite3,.tar.gz,application/gzip,application/octet-stream" hidden>' +
+							'</label>' +
+							'<span class="zora-file-chip mono" id="zora-db-restore-chip">' + esc(L('未选择快照文件', 'No snapshot selected')) + '</span>' +
+						'</div>' +
+					'</div>' +
 				'</div>' +
 			'</article>';
 
@@ -482,6 +692,7 @@ return baseclass.extend({
 						}).join('') +
 					'</div>' +
 				'</article>' +
+				doctorCardHtml +
 
 				/* Row 2 Left Column: Plug-and-Play Modules + Probe Targets */
 				'<div class="zora-settings-stack">' +
@@ -618,6 +829,7 @@ return baseclass.extend({
 							'</div>' +
 						'</div>' +
 						'<div id="zora-storage-body">' + storageParts.listHtml + '</div>' +
+						'<div class="zora-muted-note" style="margin:6px 0 0;">' + esc(L('logs.db 独立于 history.db；其容量估算待 T4B PVE 校准，当前仅显示实际占用。', 'logs.db is isolated from history.db; its footprint estimate is pending T4B PVE calibration, so only actual usage is shown.')) + '</div>' +
 						(function() {
 							var pol = (s.storage && s.storage.policy) || {};
 							var p1m = pol.traffic_1m_days || 7;
@@ -871,6 +1083,11 @@ return baseclass.extend({
 					});
 				});
 			});
+		}
+
+		var docRefresh = document.getElementById('zora-doctor-refresh');
+		if (docRefresh) {
+			docRefresh.addEventListener('click', function() { self.refreshDoctorStatus(docRefresh); });
 		}
 
 		var scSync = document.getElementById('zora-sc-sync');
@@ -1393,43 +1610,33 @@ return baseclass.extend({
 				return { hasSqlite: hasSqlite, has1s: has1s, sqliteOnly: sqliteOnly, isTiny: isTiny };
 			};
 			// Empirically calibrated x86_64-musl (mallocng) VmRSS, SQLite WAL & gzip archive model (R^2 >= 0.998)
+			// logs_db is a separate high-churn SQLite WAL DB; its footprint model is pending T4B PVE calibration,
+			// so no fabricated logs_db term is included here (the storage card shows actual usage only).
 			var calcPolicyBudget = function(p) {
 				var opts = arguments[1] || getBudgetCaps();
-				var hasSqlite = opts.hasSqlite !== false;
-				var has1s = opts.has1s !== undefined ? !!opts.has1s : hasSqlite;
+				var has1s = opts.has1s !== undefined ? !!opts.has1s : true;
 				var hasSqliteOnly = opts.sqliteOnly === true || opts.sqlite_only === true
 					|| opts.history_mode === 'sqlite' || opts.historyMode === 'sqlite';
 				var d1m = p['1m'], d1h = p['1h'], d1d = p['1d'], dld = p.ld, dapp = p.app, dpr = p.pr, ddh = p.dh, dwp = p.wp;
 				var kb = p.kb, ev = p.ev, dl = p.dl, fl = p.fl;
 				var m2s = p.ts2s, bsec = normBsec(p.bsec), hours = p.tsH, flows = p.tsF, archiveDays = p.tsA;
 
-				// General RAM: ring logs + TrafficRamState (+live.json) + SQLite VmRSS (cache_size=-2000) / legacy JSON
+				// General RAM: ring logs + TrafficRamState (+live.json) + SQLite VmRSS (cache_size=-2000).
+				// v3 Lua legacy JSON model is retired (SQLite-only v4).
 				var ringLogRam = (dl * 0.000445) + (fl * 0.000470) + (ev * 0.00028) +
 					((dl * 0.000203) + (fl * 0.000275));
-				var histRam = hasSqlite
-					? (3.40 + 0.0018 * dapp + (ddh * 12 + dwp * 40) / 1024)
-					: ((d1m * 60.96 + d1h * 26.16 + Math.min(dapp, 7) * 128.8 + Math.max(0, dapp - 7) * 25.09 + ddh * 12 + dwp * 40) / 1024);
+				var histRam = 3.40 + 0.0018 * dapp + (ddh * 12 + dwp * 40) / 1024;
 				var genRam = ringLogRam + 0.41 + histRam;
 				var genRamPeak = ringLogRam + 1.89 + histRam;
 
-				// General Flash: ring logs gz + misc logs + SQLite (history.db+wal+shm, 90d hourly fold) + coexisting JSON checkpoints
+				// General Flash: ring logs gz + misc logs + SQLite (history.db+wal+shm, 90d hourly fold) + optional coexisting JSON checkpoints
 				var miscFlash = (dl * 0.0000282) + (fl * 0.0000573) +
 					(dld * 8 + ddh * 12 + dwp * 40) / 1024 + (kb * 2) / 1024 + (ev * 0.00022) + 0.30;
-				var sqliteFlash = 0;
-				var jsonFlash = 0;
-				if (hasSqlite) {
-					var appHr = Math.min(dapp, 90);
-					var appFold = Math.max(0, dapp - 90);
-					sqliteFlash = 0.40 + (d1m * 44.44 + d1h * 32.57 + d1d * 1.36 + appHr * 203.48 + appFold * 47.72 + dpr * 8.16) / 1024;
-					// SQLite-only history: legacy full-cycle JSON history files are no longer written.
-					if (!hasSqliteOnly) {
-						jsonFlash = (d1m * 60.96 + d1h * 26.16 + d1d * 1.11 + appHr * 128.8 + appFold * 25.09 + dpr * 6.51) / 1024;
-					}
-				} else {
-					var appHrV3 = Math.min(dapp, 7);
-					var appFoldV3 = Math.max(0, dapp - 7);
-					jsonFlash = (d1m * 60.96 + d1h * 26.16 + d1d * 1.11 + appHrV3 * 128.8 + appFoldV3 * 25.09 + dpr * 6.51) / 1024;
-				}
+				var appHr = Math.min(dapp, 90);
+				var appFold = Math.max(0, dapp - 90);
+				var sqliteFlash = 0.40 + (d1m * 44.44 + d1h * 32.57 + d1d * 1.36 + appHr * 203.48 + appFold * 47.72 + dpr * 8.16) / 1024;
+				// SQLite-only history: legacy full-cycle JSON history files are no longer written.
+				var jsonFlash = hasSqliteOnly ? 0 : (d1m * 60.96 + d1h * 26.16 + d1d * 1.11 + appHr * 128.8 + appFold * 25.09 + dpr * 6.51) / 1024;
 				var genFlash = miscFlash + sqliteFlash + jsonFlash;
 
 				// Time-Slice 2s / 1s ring (typical 2s steady 15c×4a vs saturated 32c×8a; 2× frames when 1s enabled)
@@ -1466,7 +1673,7 @@ return baseclass.extend({
 					diskPerDay: perDayTyp, perDayTyp: perDayTyp, diskPerDayPeak: perDayPeak, perDayPeak: perDayPeak,
 					diskArchive: diskTsTyp, diskTsTyp: diskTsTyp, diskArchivePeak: diskTsPeak, diskTsPeak: diskTsPeak,
 					diskTotal: diskTotal, diskPeak: diskPeak,
-					hasSqlite: hasSqlite, has1s: has1s, sqliteOnly: hasSqliteOnly
+					hasSqlite: true, has1s: has1s, sqliteOnly: hasSqliteOnly
 				};
 			};
 			var getRouterRamMb = function() {
@@ -1873,6 +2080,32 @@ return baseclass.extend({
 					});
 				});
 			});
+		}
+
+		var dbBackupCreate = document.getElementById('zora-db-backup-create');
+		if (dbBackupCreate) {
+			dbBackupCreate.addEventListener('click', function() {
+				var kindEl = document.getElementById('zora-db-backup-kind');
+				var kind = kindEl ? String(kindEl.value || 'all') : 'all';
+				if (typeof zrpc.callBackupCreate !== 'function') {
+					toast(L('SQLite 快照备份 RPC 不可用', 'SQLite snapshot backup RPC unavailable'), 'warn');
+					return;
+				}
+				dbBackupCreate.disabled = true;
+				zrpc.callBackupCreate(kind).then(function(res) {
+					if (res && res.success === false) throw new Error(res.error || res.message || L('快照创建失败', 'Snapshot failed'));
+					var where = res && (res.path || res.snapshot || res.file);
+					toast(L('SQLite 快照已创建', 'SQLite snapshot created') + (where ? (' · ' + where) : ''), 'ok');
+				}).catch(function(e) {
+					toast(L('快照创建失败: ', 'Snapshot failed: ') + ((e && e.message) || ''), 'danger');
+				}).finally(function() { dbBackupCreate.disabled = false; });
+			});
+		}
+
+		var dbRestoreFile = document.getElementById('zora-db-restore-file');
+		var dbRestoreChip = document.getElementById('zora-db-restore-chip');
+		if (dbRestoreFile && dbRestoreChip) {
+			dbRestoreFile.addEventListener('change', function() { self.handleDbRestoreFileChange(dbRestoreFile, dbRestoreChip); });
 		}
 
 		var bkTxtBtn = document.getElementById('zora-bk-import-txt');

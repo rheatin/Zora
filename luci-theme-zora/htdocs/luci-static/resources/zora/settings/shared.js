@@ -179,12 +179,13 @@ function callStorageClean(target) {
 	});
 }
 
-var SECTION_IDS = ['appearance', 'guard', 'feeds', 'qos', 'wg', 'notify', 'system', 'logs'];
+var SECTION_IDS = ['appearance', 'guard', 'feeds', 'qos', 'wg', 'notify', 'modules', 'system', 'logs'];
 function getSections() {
 	return [
 		{ id: 'appearance', label: L('外观', 'Appearance') }, { id: 'guard', label: L('防护', 'Guard') },
 		{ id: 'feeds', label: L('订阅', 'Feeds') }, { id: 'qos', label: L('流控', 'QoS') },
 		{ id: 'wg', label: L('隧道', 'Tunnel') }, { id: 'notify', label: L('通知', 'Alerts') },
+		{ id: 'modules', label: L('模块', 'Modules') },
 		{ id: 'system', label: L('系统', 'System') }, { id: 'logs', label: L('日志', 'Logs') }
 	];
 }

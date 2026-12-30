@@ -14,6 +14,12 @@ var T = F.T, Ltxt = F.Ltxt, hBtn = F.hBtn, makeIconBtn = F.makeIconBtn;
 var formatAppName = F.formatAppName, ingressTagHtml = F.ingressTagHtml;
 var SVG_ARROW_LEFT = F.SVG_ARROW_LEFT, SVG_EDIT_PEN = F.SVG_EDIT_PEN;
 
+function confirmIdentityAction(message, opts) {
+	var o = Object.assign({ message: message }, opts || {});
+	if (typeof window !== 'undefined' && window && window.ZoraShell && typeof window.ZoraShell.confirm === 'function') return window.ZoraShell.confirm(o);
+	return Promise.resolve(typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(message) : false);
+}
+
 return baseclass.extend({
 	mountDeviceDrawer: function() {
 		var old = dom.byId('zora-device-drawer');
@@ -33,7 +39,8 @@ return baseclass.extend({
 								E('span', { 'id': 'zora-insp-ingress' }),
 								E('span', { 'class': 'zora-insp-rate-slot', 'id': 'zora-insp-rate' })
 							]),
-							E('div', { 'class': 'zora-overlay-sub mono', 'id': 'zora-insp-meta' }, '-')
+							E('div', { 'class': 'zora-overlay-sub mono', 'id': 'zora-insp-meta' }, '-'),
+							E('div', { 'class': 'zora-insp-identity', 'id': 'zora-insp-identity', 'hidden': '' })
 						])
 					]),
 					E('button', { 'type': 'button', 'class': 'btn-ghost is-sm', 'id': 'zora-insp-close', 'click': function() { self.closeInspector(true); } }, T('common.close'))
@@ -86,7 +93,10 @@ return baseclass.extend({
 				name: fallbackDev.name || fallbackDev.host || fallbackDev.vendor || fallbackDev.ip || fallbackDev.mac || '', blocked: !!fallbackDev.blocked, is_new: !!fallbackDev.is_new,
 				dn_bps: Number(fallbackDev.dn_bps || 0), up_bps: Number(fallbackDev.up_bps || 0), dn: Number(fallbackDev.dn || ((fallbackDev.direct_dn || 0) + (fallbackDev.proxy_dn || 0))),
 				up: Number(fallbackDev.up || ((fallbackDev.direct_up || 0) + (fallbackDev.proxy_up || 0))), direct: Number(fallbackDev.direct || 0), proxy: Number(fallbackDev.proxy || 0),
-				conns: Number(fallbackDev.conns || 0), rule: fallbackDev.rule || null
+				conns: Number(fallbackDev.conns || 0), rule: fallbackDev.rule || null,
+				device_id: fallbackDev.device_id || fallbackDev.deviceId || '', identity_mode: fallbackDev.identity_mode || fallbackDev.identityMode || '',
+				alias_key: fallbackDev.alias_key || fallbackDev.merge_key || '', merge_key: fallbackDev.merge_key || '',
+				merged: !!fallbackDev.merged, merged_from: fallbackDev.merged_from || null
 			};
 		}
 		if (!raw) {
@@ -94,7 +104,10 @@ return baseclass.extend({
 				ip: inv.ip || targetIp || '', mac: inv.mac || mac || '', rawHost: inv.host || '', host: inv.host || '', vendor: inv.vendor || '', device_type: inv.device_type || '',
 				icon: inv.icon || '', ingress: inv.ingress || (fallbackDev && fallbackDev.ingress) || '', ingress_tag: inv.ingress_tag || (fallbackDev && fallbackDev.ingress_tag) || '',
 				name: inv.host || inv.vendor || inv.ip || inv.mac || '', blocked: !!inv.blocked, is_new: !!inv.is_new,
-				dn_bps: 0, up_bps: 0, dn: 0, up: 0, direct: 0, proxy: 0, conns: 0, rule: null
+				dn_bps: 0, up_bps: 0, dn: 0, up: 0, direct: 0, proxy: 0, conns: 0, rule: null,
+				device_id: inv.device_id || inv.deviceId || '', identity_mode: inv.identity_mode || inv.identityMode || '',
+				alias_key: inv.alias_key || inv.merge_key || inv.merge_alias || '', merge_key: inv.merge_key || '',
+				merged: !!inv.merged, merged_from: inv.merged_from || null
 			};
 		}
 		var rawHost = (inv && inv.host) || '', vendor = (inv && inv.vendor) || '';
@@ -103,7 +116,12 @@ return baseclass.extend({
 			device_type: (inv && inv.device_type) || raw.device_type || '', icon: (inv && inv.icon != null) ? inv.icon : (raw.icon || ''),
 			ingress: raw.ingress || (inv && inv.ingress) || (fallbackDev && fallbackDev.ingress) || '', ingress_tag: raw.ingress_tag || (inv && inv.ingress_tag) || (fallbackDev && fallbackDev.ingress_tag) || '',
 			name: rawHost || vendor || raw.name || '', blocked: !!(raw.blocked || (inv && inv.blocked)), is_new: !!(inv && inv.is_new),
-			dn_bps: raw.dn_bps || 0, up_bps: raw.up_bps || 0, dn: raw.dn || 0, up: raw.up || 0, direct: raw.direct || 0, proxy: raw.proxy || 0, conns: raw.conns || 0, rule: raw.rule || null
+			dn_bps: raw.dn_bps || 0, up_bps: raw.up_bps || 0, dn: raw.dn || 0, up: raw.up || 0, direct: raw.direct || 0, proxy: raw.proxy || 0, conns: raw.conns || 0, rule: raw.rule || null,
+			device_id: raw.device_id || raw.deviceId || (inv && (inv.device_id || inv.deviceId)) || (fallbackDev && (fallbackDev.device_id || fallbackDev.deviceId)) || '',
+			identity_mode: raw.identity_mode || raw.identityMode || (inv && (inv.identity_mode || inv.identityMode)) || (fallbackDev && (fallbackDev.identity_mode || fallbackDev.identityMode)) || '',
+			alias_key: raw.alias_key || raw.merge_key || raw.merge_alias || (inv && (inv.alias_key || inv.merge_key || inv.merge_alias)) || (fallbackDev && (fallbackDev.alias_key || fallbackDev.merge_key || fallbackDev.merge_alias)) || '',
+			merge_key: raw.merge_key || (inv && inv.merge_key) || (fallbackDev && fallbackDev.merge_key) || '',
+			merged: !!(raw.merged || (inv && inv.merged) || (fallbackDev && fallbackDev.merged)), merged_from: raw.merged_from || (inv && inv.merged_from) || (fallbackDev && fallbackDev.merged_from) || null
 		};
 	},
 
@@ -200,6 +218,8 @@ return baseclass.extend({
 		if (rateEl) { rateEl.innerHTML = ''; rateEl._zoraRateHtml = ''; }
 		if (ingEl) ingEl.innerHTML = '';
 		if (metaEl && metaEl.hasAttribute('data-tip')) metaEl.removeAttribute('data-tip');
+		var identityEl = dom.byId('zora-insp-identity');
+		if (identityEl) { identityEl.innerHTML = ''; identityEl.hidden = true; }
 		if (entry.kind === 'app') this.renderAppInspector(entry);
 		else if (entry.kind === 'devapp') this.renderDevAppInspector(entry);
 		else this.renderDeviceInspector(entry);
@@ -220,6 +240,29 @@ return baseclass.extend({
 		var ingSlot = dom.byId('zora-insp-ingress');
 		if (ingSlot) ingSlot.innerHTML = ingressTagHtml(dev);
 		dom.byId('zora-insp-meta').textContent = (dev.ip || Ltxt('无 IP', 'No IP')) + (dev.mac ? (' · ' + dev.mac) : (dev.ingress_tag ? (' · ' + Ltxt('隧道接入', 'Tunnel Ingress')) : ''));
+		var identityEl = dom.byId('zora-insp-identity');
+		var deviceId = String(dev.device_id || dev.deviceId || '').trim();
+		var identityMode = String(dev.identity_mode || dev.identityMode || '').trim().toLowerCase();
+		var modeNorm = identityMode === 'ip' ? 'ip' : (identityMode === 'mac' ? 'mac' : '');
+		var mergeKey = String(dev.alias_key || dev.merge_key || dev.merge_alias || (dev.merge && dev.merge.alias_key) || '').trim();
+		var isMerged = !!(dev.merged || dev.merged_from || mergeKey);
+		var isCurrentIdentityInspector = function() {
+			if (!self.drawerEl || !self.drawerEl.classList || !self.drawerEl.classList.contains('is-open')) return false;
+			var top = (typeof self._currentInspEntry === 'function') ? self._currentInspEntry() : null;
+			if (!top || top.kind !== 'device' || !top.dev) return false;
+			var topId = String(top.dev.device_id || top.dev.deviceId || '').trim();
+			return topId === deviceId;
+		};
+		var renderIdentityBadges = function() {
+			if (!identityEl) return;
+			var modeNow = String(dev.identity_mode || dev.identityMode || '').trim().toLowerCase();
+			var modeVal = modeNow === 'ip' ? 'ip' : (modeNow === 'mac' ? 'mac' : '');
+			if (!deviceId && !modeVal) { identityEl.hidden = true; identityEl.innerHTML = ''; return; }
+			identityEl.hidden = false;
+			identityEl.innerHTML = (deviceId ? '<span class="badge-pill mono" id="zora-insp-device-id" title="' + esc(Ltxt('稳定设备标识', 'Stable device ID')) + '">' + esc(deviceId) + '</span>' : '') +
+				(modeVal ? '<span class="badge-pill ' + (modeVal === 'ip' ? 'is-warn' : 'is-accent') + '" id="zora-insp-identity-mode" title="' + esc(Ltxt('身份模式', 'Identity mode')) + '">' + esc(modeVal) + '</span>' : '');
+		};
+		renderIdentityBadges();
 		this.renderInspectorIconBtn(dev);
 
 		var bwPresets = [{ v: 0, l: Ltxt('不限 0', 'Unlimited') }, { v: 10, l: '10M' }, { v: 50, l: '50M' }, { v: 100, l: '100M' }, { v: 300, l: '300M' }];
@@ -244,6 +287,19 @@ return baseclass.extend({
 				'<section class="zora-dh-wrap" id="zora-insp-history" aria-label="' + esc(Ltxt('流量时光轴', 'Traffic Timeline')) + '"></section>' +
 				(!dev.mac && dev.ingress ? ('<div class="zora-drawer-stat-bar"><div class="switch-info"><span class="switch-title">' + Ltxt('隧道接入终端', 'Tunnel Ingress Peer') + ' ' + ingressTagHtml(dev) + '</span><span class="switch-desc">' + Ltxt('经由 ' + esc(dev.ingress_tag || dev.ingress) + ' 隧道连入 · 方向按家庭宽带出口统计（访问家里内网影音/NAS 计为宽带上传）', 'Connected via ' + esc(dev.ingress_tag || dev.ingress) + ' tunnel · Directions reflect home WAN exit (LAN media/NAS counts as WAN upload)') + '</span></div><button type="button" class="btn-ghost is-xs" id="zora-insp-tunnel-btn">' + Ltxt('隧道设置', 'Tunnel Settings') + '</button></div>') : '') +
 				(dev.mac ? ('<div class="zora-drawer-sec is-divided"><div class="zora-drawer-sec-head"><span>' + Ltxt('设备备注名称', 'Client Alias') + '</span></div><div class="zora-inline-form"><input type="text" class="zora-input" id="zora-insp-rename-inp" value="' + esc(dev.rawHost || '') + '" placeholder="' + esc(dev.vendor ? (Ltxt('输入设备名称 (厂商: ', 'Client name (Vendor: ') + dev.vendor + ')') : Ltxt('输入设备名称，留空清除', 'Enter alias (blank to clear)')) + '"><button type="button" class="btn-tactile" id="zora-insp-rename-btn">' + Ltxt('改名', 'Rename') + '</button></div></div>') : '') +
+				((deviceId || modeNorm || mergeKey || isMerged || dev.mac || dev.ip) ? ('<div class="zora-drawer-sec is-divided" id="zora-insp-identity-box" style="gap:8px;">' +
+					'<div class="zora-drawer-sec-head"><span>' + Ltxt('设备身份与合并', 'Device Identity & Merge') + '</span></div>' +
+					'<div class="zora-muted-note mono" style="font-size:11.5px;">device_id: ' + esc(deviceId || Ltxt('未提供', 'unavailable')) + ' · identity_mode: ' + esc(modeNorm || Ltxt('未提供', 'unavailable')) + '</div>' +
+					'<div class="zora-inline-form">' +
+						'<button type="button" class="btn-tactile is-sm' + (modeNorm === 'mac' ? ' is-primary' : '') + '" id="zora-insp-pin-mac" data-insp-pin="mac">' + Ltxt('固定 MAC', 'Pin MAC') + '</button>' +
+						'<button type="button" class="btn-tactile is-sm' + (modeNorm === 'ip' ? ' is-primary' : '') + '" id="zora-insp-pin-ip" data-insp-pin="ip">' + Ltxt('固定 IP', 'Pin IP') + '</button>' +
+					'</div>' +
+					'<div class="zora-inline-form">' +
+						'<input type="text" class="zora-input mono" id="zora-insp-merge-target" placeholder="' + esc(Ltxt('目标 device_id', 'Target device_id')) + '" aria-label="' + esc(Ltxt('目标 device_id', 'Target device_id')) + '">' +
+						'<button type="button" class="btn-tactile is-sm" id="zora-insp-merge-btn">' + Ltxt('合并设备', 'Merge') + '</button>' +
+						(mergeKey ? '<button type="button" class="btn-ghost is-sm is-danger-txt" id="zora-insp-merge-undo-btn">' + Ltxt('撤销合并', 'Undo Merge') + '</button>' : '') +
+					'</div>' +
+				'</div>') : '') +
 				(dev.ip ? (
 					'<div class="zora-drawer-sec is-divided" id="zora-insp-limit-box" style="gap:12px;">' +
 						zui.buildLogSliderHtml({ inputId: 'zora-rng-dncap', label: Ltxt('下行限速', 'Download Limit'), value: initD, unit: 'Mbps', unitShort: 'M', max: 10000, stops: [0, 5, 10, 25, 50, 100, 300, 1000, 10000], labels: [Ltxt('不限', 'Unl'), '5M', '10M', '25M', '50M', '100M', '300M', '1G', '10G'] }) +
@@ -287,6 +343,91 @@ return baseclass.extend({
 					return self.fetchAllDashboardData(true);
 				}).then(function() { self.updateAllWidgets(true); }).catch(function(err) { toast(Ltxt('改名失败: ', 'Rename failed: ') + (err.message || ''), 'danger'); }).finally(function() { renameBtn.disabled = false; });
 			});
+		}
+
+		var identityBox = dom.byId('zora-insp-identity-box');
+		if (identityBox) {
+			var identityBusy = false;
+			var runIdentity = function(btn, label, callFn, onOk) {
+				if (identityBusy) return Promise.resolve();
+				if (typeof callFn !== 'function') { toast(Ltxt('后端设备身份 RPC 不可用', 'Device identity RPC unavailable'), 'warn'); return Promise.resolve(); }
+				identityBusy = true;
+				if (btn) btn.disabled = true;
+				return Promise.resolve().then(function() { return callFn(); }).then(function(res) {
+					if (res && res.success === false) throw new Error(res.error || res.message || Ltxt('操作失败', 'Operation failed'));
+					if (typeof onOk === 'function') return onOk(res);
+					return null;
+				}).then(function() {
+					toast(label + ' ✓', 'ok');
+				}).catch(function(err) {
+					toast(Ltxt('操作失败: ', 'Operation failed: ') + ((err && err.message) || Ltxt('后端 RPC 不可用', 'backend RPC unavailable')), 'danger');
+				}).finally(function() {
+					identityBusy = false;
+					if (btn) btn.disabled = false;
+				});
+			};
+			identityBox.querySelectorAll('[data-insp-pin]').forEach(function(btn) {
+				btn.addEventListener('click', function() {
+					var mode = btn.getAttribute('data-insp-pin');
+					if (!deviceId) { toast(Ltxt('后端未提供 device_id', 'Backend did not provide device_id'), 'warn'); return; }
+					confirmIdentityAction(Ltxt('确认将设备 ' + dispTitle + ' 的身份模式固定为 ' + String(mode).toUpperCase() + '？', 'Pin identity mode of ' + dispTitle + ' to ' + String(mode).toUpperCase() + '?'), {
+						title: Ltxt('固定身份模式', 'Pin Identity Mode'), confirmText: Ltxt('确认', 'Confirm')
+					}).then(function(ok) {
+						if (!ok || !isCurrentIdentityInspector()) return;
+						return runIdentity(btn, Ltxt('身份模式已更新', 'Identity mode updated'), function() {
+							if (typeof zrpc.callDevicePinMode !== 'function') throw new Error(Ltxt('devicepinmode RPC 不可用', 'devicepinmode RPC unavailable'));
+							return zrpc.callDevicePinMode(deviceId, mode);
+						}, function() {
+							dev.identity_mode = mode;
+							renderIdentityBadges();
+							identityBox.querySelectorAll('[data-insp-pin]').forEach(function(x) { x.classList.toggle('is-primary', x.getAttribute('data-insp-pin') === mode); });
+							if (typeof self.fetchAllDashboardData === 'function') return self.fetchAllDashboardData(true).then(function() { if (typeof self.updateAllWidgets === 'function') self.updateAllWidgets(true); }).catch(function() {});
+							return null;
+						});
+					});
+				});
+			});
+			var mergeBtn = dom.byId('zora-insp-merge-btn'), mergeInp = dom.byId('zora-insp-merge-target');
+			if (mergeBtn && mergeInp) {
+				mergeBtn.addEventListener('click', function() {
+					var targetId = String(mergeInp.value || '').trim();
+					if (!deviceId) { toast(Ltxt('后端未提供 device_id', 'Backend did not provide device_id'), 'warn'); return; }
+					if (!targetId) { toast(Ltxt('请输入目标 device_id', 'Enter a target device_id'), 'warn'); return; }
+					if (targetId === deviceId) { toast(Ltxt('不能合并到自身', 'Cannot merge a device into itself'), 'warn'); return; }
+					confirmIdentityAction(Ltxt('确认将 ' + deviceId + ' 合并到 ' + targetId + '？合并可撤销。', 'Merge ' + deviceId + ' into ' + targetId + '? This can be undone.'), {
+						title: Ltxt('合并设备', 'Merge Devices'), confirmText: Ltxt('合并', 'Merge')
+					}).then(function(ok) {
+						if (!ok || !isCurrentIdentityInspector()) return;
+						return runIdentity(mergeBtn, Ltxt('设备已合并', 'Devices merged'), function() {
+							if (typeof zrpc.callDeviceMerge !== 'function') throw new Error(Ltxt('devicemerge RPC 不可用', 'devicemerge RPC unavailable'));
+							return zrpc.callDeviceMerge(deviceId, targetId);
+						}, function() {
+							if (typeof self.closeInspector === 'function') self.closeInspector(true);
+							if (typeof self.fetchAllDashboardData === 'function') return self.fetchAllDashboardData(true).then(function() { if (typeof self.updateAllWidgets === 'function') self.updateAllWidgets(true); }).catch(function() {});
+							return null;
+						});
+					});
+				});
+			}
+			var undoMergeBtn = dom.byId('zora-insp-merge-undo-btn');
+			if (undoMergeBtn) {
+				undoMergeBtn.addEventListener('click', function() {
+					if (!mergeKey) { toast(Ltxt('没有可撤销的合并记录', 'No merge alias to undo'), 'warn'); return; }
+					confirmIdentityAction(Ltxt('确认撤销合并记录 ' + mergeKey + '？设备将恢复合并前的独立身份。', 'Undo merge record ' + mergeKey + '? Devices return to their pre-merge identities.'), {
+						title: Ltxt('撤销设备合并', 'Undo Device Merge'), confirmText: Ltxt('撤销合并', 'Undo Merge'), danger: true
+					}).then(function(ok) {
+						if (!ok || !isCurrentIdentityInspector()) return;
+						return runIdentity(undoMergeBtn, Ltxt('合并已撤销', 'Merge undone'), function() {
+							if (typeof zrpc.callDeviceMergeUndo !== 'function') throw new Error(Ltxt('devicemergeundo RPC 不可用', 'devicemergeundo RPC unavailable'));
+							return zrpc.callDeviceMergeUndo(mergeKey);
+						}, function() {
+							if (typeof self.closeInspector === 'function') self.closeInspector(true);
+							if (typeof self.fetchAllDashboardData === 'function') return self.fetchAllDashboardData(true).then(function() { if (typeof self.updateAllWidgets === 'function') self.updateAllWidgets(true); }).catch(function() {});
+							return null;
+						});
+					});
+				});
+			}
 		}
 
 		var rngDn = dom.byId('zora-rng-dncap'), rngUp = dom.byId('zora-rng-upcap'), rngCt = dom.byId('zora-rng-ctcap');
@@ -370,6 +511,8 @@ return baseclass.extend({
 		this._inspDevFlowsToken = (this._inspDevFlowsToken || 0) + 1;
 		this._inspDevFlowsRefresh = null; this._inspDevFlowsBusy = false; this._inspDevFlowsExpanded = false; this._inspDevFlowsPaused = false;
 		this._inspStack = []; this._inspDevAppSchedOpen = false; this._inspAppsHour = null; this._inspAppsPinnedHour = null; this._inspAppsDevKey = null; this.activeDrawerIp = null; this.activeDrawerMac = null; this._activeInspDev = null;
+		var identityEl = dom.byId('zora-insp-identity');
+		if (identityEl) { identityEl.innerHTML = ''; identityEl.hidden = true; }
 		this.syncInspectorBackBtn();
 		if (this.drawerEl) this.drawerEl.classList.remove('is-open');
 		if (alsoCloseScrim) { var scrim = dom.byId('zora-scrim'); if (scrim) scrim.classList.remove('is-open'); document.body.classList.remove('zora-overlay-lock'); }
