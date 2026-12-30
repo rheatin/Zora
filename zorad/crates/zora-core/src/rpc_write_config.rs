@@ -104,7 +104,7 @@ const FORBIDDEN_SVG_SUBSTRINGS: [&str; 16] = [
 const VALID_DSCP: [&str; 8] = ["cs5", "ef", "cs4", "af41", "cs0", "af11", "cs2", "cs1"];
 
 /// Safe config keys allowed by `importconfig` mapped to `(filename, file_mode)`.
-const SAFE_IMPORT_FILES: [(&str, &str, u32); 28] = [
+const SAFE_IMPORT_FILES: [(&str, &str, u32); 35] = [
     ("aliases", "aliases.json", 0o644),
     ("known_devices", "known_devices.json", 0o644),
     ("blocked", "blocked.json", 0o644),
@@ -124,10 +124,17 @@ const SAFE_IMPORT_FILES: [(&str, &str, u32); 28] = [
     ("feeds", "feeds.json", 0o644),
     ("qos", "app_qos.json", 0o644),
     ("app_qos", "app_qos.json", 0o644),
+    ("gameqos", "gameqos.json", 0o644),
     ("storage_policy", "storage_policy.json", 0o644),
     ("geoip", "geoip.json", 0o644),
     ("names", "names.json", 0o644),
     ("auto", "auto.json", 0o644),
+    ("autodirect", "autodirect.json", 0o644),
+    ("arp_guard", "arp_guard.json", 0o644),
+    ("inbound", "inbound.json", 0o644),
+    ("manual_routes", "manual_routes.json", 0o644),
+    ("sample", "sample.json", 0o644),
+    ("scan", "scan.json", 0o644),
     ("apps", "apps.json", 0o644),
     ("app_ips", "app_ips.json", 0o644),
     ("domains", "domains.json", 0o644),

@@ -88,21 +88,30 @@ const REPORT_SECTION_KEYS: [&str; 8] = [
     "health",
 ];
 
-const EXPORT_CONFIG_FILES: [(&str, &str); 21] = [
+// User config & rule files included in `exportconfig`.
+// Derived runtime caches (e.g. `app_ips.json`) are intentionally excluded.
+const EXPORT_CONFIG_FILES: [(&str, &str); 33] = [
     ("blocked_ips", "blocked_ips.json"),
     ("blocked", "blocked.json"),
     ("names", "names.json"),
     ("schedule", "schedule.json"),
     ("notify", "notify.json"),
+    ("alert_cfg", "alert_cfg.json"),
     ("groups", "groups.json"),
     ("ports", "ports.json"),
     ("whitelist", "whitelist.json"),
     ("feeds", "feeds.json"),
     ("auto", "auto.json"),
     ("trusted_proxies", "trusted_proxies.json"),
+    ("ui_prefs", "ui_prefs.json"),
+    ("features", "features.json"),
+    ("storage_policy", "storage_policy.json"),
+    ("geoip", "geoip.json"),
+    ("custom_icons", "custom_icons.json"),
+    ("device_icons", "device_icons.json"),
     ("apps", "apps.json"),
-    ("app_ips", "app_ips.json"),
     ("app_qos", "app_qos.json"),
+    ("gameqos", "gameqos.json"),
     ("domains", "domains.json"),
     ("known_devices", "known_devices.json"),
     ("panic", "panic.json"),
@@ -110,6 +119,11 @@ const EXPORT_CONFIG_FILES: [(&str, &str); 21] = [
     ("aliases", "aliases.json"),
     ("fingerprint", "fingerprint.json"),
     ("autodirect", "autodirect.json"),
+    ("arp_guard", "arp_guard.json"),
+    ("inbound", "inbound.json"),
+    ("manual_routes", "manual_routes.json"),
+    ("sample", "sample.json"),
+    ("scan", "scan.json"),
 ];
 
 const STUN_SERVERS: [(&str, u16, &str); 6] = [
@@ -5636,6 +5650,9 @@ mod tests {
         )
         .unwrap();
         fs::write(state_dir.join("names.json"), r#"{"aa:bb:cc:dd:ee:01":"Router"}"#).unwrap();
+        fs::write(state_dir.join("ui_prefs.json"), r#"{"lang":"zh"}"#).unwrap();
+        fs::write(state_dir.join("storage_policy.json"), r#"{"tier":"balanced"}"#).unwrap();
+        fs::write(state_dir.join("app_ips.json"), r#"{"demo":["1.2.3.4"]}"#).unwrap();
         // Oversized domains.json (> 256 KiB) must be omitted without loading DOM!
         let big_domains = format!("{{\"names\":{{\"{}\":1}}}}", "a".repeat(270 * 1024));
         fs::write(state_dir.join("domains.json"), big_domains).unwrap();
@@ -5661,7 +5678,10 @@ mod tests {
         assert_eq!(exp["truncated"], true);
         assert_eq!(exp["omitted_large_keys"], json!(["domains"]));
         assert!(exp["data"].get("domains").is_none());
+        assert!(exp["data"].get("app_ips").is_none(), "runtime app_ips cache must not bloat config backup");
         assert_eq!(exp["data"]["names"]["aa:bb:cc:dd:ee:01"], "Router");
+        assert_eq!(exp["data"]["ui_prefs"]["lang"], "zh");
+        assert_eq!(exp["data"]["storage_policy"]["tier"], "balanced");
         // Verify notify secrets are also redacted inside exportconfig!
         assert_eq!(exp["data"]["notify"]["channels"][0]["token"], "***");
         assert_eq!(

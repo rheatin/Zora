@@ -713,7 +713,7 @@ return baseclass.extend({
 		var backupCardHtml =
 			'<article class="bento-card zora-set-card">' +
 				'<div class="card-head">' +
-					'<div><h2 class="card-title">' + esc(L('配置备份', 'Backup')) + '</h2><p class="zora-card-desc">' + esc(L('导出或恢复 /etc/zora JSON 配置与规则列表', 'Export or restore /etc/zora configuration and rule sets')) + '</p></div>' +
+					'<div><h2 class="card-title">' + esc(L('配置备份', 'Backup')) + '</h2><p class="zora-card-desc">' + esc(L('JSON 仅备份规则、分组、别名、图标、策略与界面偏好（不含历史流量/日志及运行期 IP 缓存）；如需迁移流量历史与应用/连接日志，请配合下方 SQLite 在线快照。', 'JSON backs up rules, groups, aliases, icons, policies, and UI preferences only (no traffic history, logs, or runtime IP cache). Pair with the SQLite snapshot below to migrate history and logs.')) + '</p></div>' +
 					'<button type="button" class="btn-tactile" id="zora-bk-export" style="flex-shrink:0;">' + esc(L('导出 JSON 备份', 'Export JSON Backup')) + '</button>' +
 				'</div>' +
 				'<div class="zora-set-stack">' +
@@ -730,7 +730,7 @@ return baseclass.extend({
 					'<div class="zora-btn-row"><button type="button" class="btn-tactile is-primary" id="zora-bk-import-txt">' + esc(L('恢复配置', 'Restore')) + '</button></div>' +
 					'<div class="zora-drawer-sec is-divided" id="zora-db-backup-box" style="gap:8px;">' +
 						'<div class="zora-field-label" style="margin:0;">' + esc(L('SQLite 在线快照 (VACUUM INTO)', 'SQLite Online Snapshot (VACUUM INTO)')) + '</div>' +
-						'<p class="zora-muted-note" style="margin:0;">' + esc(L('使用 SQLite VACUUM INTO 生成事务一致的快照（绝不直接复制 WAL 数据库文件）；支持单库 .db 或完整 .tar.gz 快照，恢复前校验完整性并清理陈旧 -wal/-shm。', 'Uses SQLite VACUUM INTO for a transactionally consistent snapshot (never raw-copies a WAL database); accepts single-DB .db or full .tar.gz bundles, validates integrity and removes stale -wal/-shm on restore.')) + '</p>' +
+						'<p class="zora-muted-note" style="margin:0;">' + esc(L('SQLite 快照备份的是长期流量历史（history.db）与 DNS/连接/事件日志（logs.db），与上方 JSON 配置备份互补。使用 VACUUM INTO 生成事务一致的快照（绝不直接复制 WAL 文件）；支持单库 .db 或完整 .tar.gz，恢复前校验完整性并清理陈旧 -wal/-shm。', 'SQLite snapshots back up traffic history (history.db) and DNS/flow/event logs (logs.db), complementing the JSON config backup above. Uses VACUUM INTO for a transactionally consistent snapshot (never raw-copies a WAL database); accepts .db or .tar.gz bundles, validates integrity and removes stale -wal/-shm on restore.')) + '</p>' +
 						'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
 							'<select class="zora-select" id="zora-db-backup-kind" style="width:auto;min-width:120px;" aria-label="' + esc(L('数据库目标', 'Database Target')) + '">' +
 								'<option value="all">' + esc(L('全部数据库', 'All Databases')) + '</option>' +
@@ -2127,7 +2127,13 @@ return baseclass.extend({
 					var d = new Date();
 					var p = function(x) { return (x < 10 ? '0' : '') + x; };
 					var name = 'zora-backup-' + d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + '.json';
-					var jsonStr = JSON.stringify({ version: res.version || 1, data: res.data }, null, 2);
+					var omitted = Array.isArray(res.omitted_large_keys) ? res.omitted_large_keys : [];
+					var payloadObj = { version: res.version || 1, data: res.data };
+					if (omitted.length) {
+						payloadObj.truncated = true;
+						payloadObj.omitted_large_keys = omitted;
+					}
+					var jsonStr = JSON.stringify(payloadObj, null, 2);
 					var blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
 					var url = URL.createObjectURL(blob);
 					var a = document.createElement('a');
@@ -2137,7 +2143,12 @@ return baseclass.extend({
 					a.click();
 					document.body.removeChild(a);
 					setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
-					toast(L('已导出备份 ', 'Exported backup ') + name + ' (' + Math.max(1, Math.round(jsonStr.length / 1024)) + ' KB)', 'ok');
+					var kb = Math.max(1, Math.round(jsonStr.length / 1024));
+					if (omitted.length) {
+						toast(L('已导出 ', 'Exported ') + name + ' (' + kb + ' KB)' + L('；已跳过超大文件: ', '; skipped oversized: ') + omitted.join(', '), 'warn');
+					} else {
+						toast(L('已导出配置备份 ', 'Exported config backup ') + name + ' (' + kb + ' KB)', 'ok');
+					}
 				}).catch(function(e) {
 					toast(e.message || L('导出失败', 'Export failed'), 'danger');
 				}).finally(function() { bkExport.disabled = false; });
