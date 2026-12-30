@@ -261,7 +261,8 @@ function session_setup(user, pass, path) {{
         assert!(patched.contains(NEW_IMPORT));
         assert!(patched.contains(SELF_CHECK_NEEDLE));
         assert_eq!(patched.matches(REMOTE_ADDR_CALL).count(), 0);
-        assert_eq!(patched.matches(CLIENT_LOG_CALL).count(), 2);
+        // 1 helper definition (`function client_log_addr()`) + 2 rewritten call sites.
+        assert_eq!(patched.matches(CLIENT_LOG_CALL).count(), 3);
     }
 
     #[test]
