@@ -230,16 +230,28 @@ var viewSpec = {
 		return null;
 	},
 
+	_canRefreshInspDevFlows: function() {
+		return !!(this._inspTab === 'overview' && this._inspDevFlowsExpanded && typeof this._inspDevFlowsRefresh === 'function' && !this._inspDevFlowsPaused && !this._inspDevFlowsBusy && !this.livePaused && !document.hidden && this.drawerEl && this.drawerEl.classList.contains('is-open') && this.activeDrawerIp);
+	},
+
 	fetchFastTraffic: function() {
 		var self = this;
 		if (this._fastPromise) return this._fastPromise;
 		var cs = this.trafficRange === 'custom' ? (this.customStart || '') : '', ce = this.trafficRange === 'custom' ? (this.customEnd || '') : '';
 		var reqSeq = ++this._trafficReqSeq;
+		var wantFlows = this._canRefreshInspDevFlows(), flowsIp = wantFlows ? String(this.activeDrawerIp) : '';
+		var flowsToken = wantFlows ? this._inspDevFlowsToken : 0;
+		var trafficJob = safeCall(zrpc.callTrafficLive(this.trafficRange, '', cs, ce, undefined, undefined, { want_1s: self.wants1sSampling() }));
+		var flowsJob = wantFlows ? safeCall(zrpc.callLiveFlows('20', 'all', flowsIp)) : Promise.resolve(null);
 		this._fastInFlight = true;
-		this._fastPromise = safeCall(zrpc.callTrafficLive(this.trafficRange, '', cs, ce, undefined, undefined, { want_1s: self.wants1sSampling() })).then(function(res) {
+		this._fastPromise = Promise.all([trafficJob, flowsJob]).then(function(pair) {
 			self._fastInFlight = false; self._fastPromise = null;
+			var res = pair[0], flowsRes = pair[1];
 			if (reqSeq === self._trafficReqSeq) {
 				self.trafficClients = res || {}; self.trafficTrend = self.trafficClients;
+				if (wantFlows && flowsRes && flowsRes.success !== false && Array.isArray(flowsRes.flows) && self._inspDevFlowsToken === flowsToken && typeof self._inspDevFlowsApply === 'function') {
+					self._inspDevFlowsPrefetched = { token: flowsToken, res: flowsRes };
+				}
 				if (self.zlivechart && self.trafficRange !== 'yesterday' && self.trafficRange !== 'custom') self.zlivechart.ingestTraffic(self.trafficClients);
 			}
 			return true;

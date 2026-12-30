@@ -185,10 +185,23 @@ return baseclass.extend({
 			listEl.scrollTop = prevScroll;
 		};
 
+		var reqSeq = 0;
+		var applyDevFlows = function(res, silent) {
+			if (self._inspDevFlowsToken !== token || !document.body.contains(box)) return;
+			if (silent && self._inspDevFlowsPaused) return;
+			hasLoaded = true;
+			isErr = false;
+			lastFlows = asArr(res && res.flows);
+			if (!self._inspDevFlowsExpanded) return;
+			syncHeader(lastFlows);
+			renderList(lastFlows, false);
+		};
+
 		var loadDevFlows = function(silent) {
 			if (self._inspDevFlowsToken !== token || !document.body.contains(box) || !self._inspDevFlowsExpanded) return;
 			if (self._inspDevFlowsBusy) return;
 			self._inspDevFlowsBusy = true;
+			var mySeq = ++reqSeq;
 			isLoading = true;
 			if (!hasLoaded) {
 				syncHeader(lastFlows);
@@ -198,19 +211,13 @@ return baseclass.extend({
 				if (self._inspDevFlowsToken !== token) return;
 				self._inspDevFlowsBusy = false;
 				isLoading = false;
-				if (!document.body.contains(box)) return;
-				if (silent && self._inspDevFlowsPaused) return;
-				hasLoaded = true;
-				isErr = false;
-				lastFlows = asArr(res && res.flows);
-				if (!self._inspDevFlowsExpanded) return;
-				syncHeader(lastFlows);
-				renderList(lastFlows, false);
+				if (mySeq !== reqSeq) return;
+				applyDevFlows(res, silent);
 			}).catch(function() {
 				if (self._inspDevFlowsToken !== token) return;
 				self._inspDevFlowsBusy = false;
 				isLoading = false;
-				if (!document.body.contains(box) || !self._inspDevFlowsExpanded) return;
+				if (mySeq !== reqSeq || !document.body.contains(box) || !self._inspDevFlowsExpanded) return;
 				if (!hasLoaded) {
 					isErr = true;
 					syncHeader([]);
@@ -268,6 +275,10 @@ return baseclass.extend({
 			});
 		}
 
+		this._inspDevFlowsApply = function(res, silent) {
+			reqSeq++;
+			applyDevFlows(res, silent);
+		};
 		this._inspDevFlowsRefresh = function() {
 			if (self._inspDevFlowsExpanded) loadDevFlows(true);
 		};

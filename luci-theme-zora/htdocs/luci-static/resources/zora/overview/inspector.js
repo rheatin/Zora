@@ -496,7 +496,15 @@ return baseclass.extend({
 			setTextIf(dom.byId('zora-insp-up-tot'), fmtBytes(dev.up));
 			setTextIf(dom.byId('zora-insp-split'), T('common.direct') + ' ' + fmtBytes(dev.direct) + ' · ' + T('common.proxy') + ' ' + fmtBytes(dev.proxy));
 			setTextIf(dom.byId('zora-insp-conns'), 'CT ' + dev.conns);
-			if (this._inspTab === 'overview' && this._inspDevFlowsExpanded && typeof this._inspDevFlowsRefresh === 'function' && !this._inspDevFlowsPaused && !this._inspDevFlowsBusy && !this.livePaused && !document.hidden && this.drawerEl && this.drawerEl.classList.contains('is-open') && !this.drawerEl.querySelector('.zora-df-list:hover')) {
+			if (this._inspDevFlowsPrefetched) {
+				var pf = this._inspDevFlowsPrefetched;
+				this._inspDevFlowsPrefetched = null;
+				if (pf.token === this._inspDevFlowsToken && this._inspTab === 'overview' && this._inspDevFlowsExpanded && !this._inspDevFlowsPaused && !this.livePaused && !document.hidden && this.drawerEl && this.drawerEl.classList.contains('is-open') && typeof this._inspDevFlowsApply === 'function') {
+					this._inspDevFlowsApply(pf.res, true);
+					return;
+				}
+			}
+			if (this._inspTab === 'overview' && this._inspDevFlowsExpanded && typeof this._inspDevFlowsRefresh === 'function' && !this._inspDevFlowsPaused && !this._inspDevFlowsBusy && !this.livePaused && !document.hidden && this.drawerEl && this.drawerEl.classList.contains('is-open')) {
 				this._inspDevFlowsRefresh();
 			}
 			return;
@@ -514,7 +522,7 @@ return baseclass.extend({
 		this._inspHistToken = (this._inspHistToken || 0) + 1; this._inspAppsToken = (this._inspAppsToken || 0) + 1; this._inspEpToken = (this._inspEpToken || 0) + 1;
 		this._inspEpRefresh = null; this._inspEpBusy = false; this._inspEpExpanded = {};
 		this._inspDevFlowsToken = (this._inspDevFlowsToken || 0) + 1;
-		this._inspDevFlowsRefresh = null; this._inspDevFlowsBusy = false; this._inspDevFlowsExpanded = false; this._inspDevFlowsPaused = false;
+		this._inspDevFlowsRefresh = null; this._inspDevFlowsApply = null; this._inspDevFlowsPrefetched = null; this._inspDevFlowsBusy = false; this._inspDevFlowsExpanded = false; this._inspDevFlowsPaused = false;
 		this._inspStack = []; this._inspDevAppSchedOpen = false; this._inspAppsHour = null; this._inspAppsPinnedHour = null; this._inspAppsDevKey = null; this.activeDrawerIp = null; this.activeDrawerMac = null; this._activeInspDev = null;
 		var identityEl = dom.byId('zora-insp-identity');
 		if (identityEl) { identityEl.innerHTML = ''; identityEl.hidden = true; }
