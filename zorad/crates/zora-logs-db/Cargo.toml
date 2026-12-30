@@ -1,0 +1,12 @@
+[package]
+name = "zora-logs-db"
+version = "4.4.0"
+edition = "2021"
+license = "MIT"
+description = "Dedicated WAL SQLite logs.db and compressed timeslice blob store for Zora v4 high-churn telemetry"
+
+[workspace]
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
