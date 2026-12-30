@@ -542,22 +542,48 @@ return baseclass.extend({
 			return;
 		}
 
-		var shareBase = comp.shareBase, maxDevTotal = comp.maxDevTotal, sortKey = this.trendDrawerSort || 'total';
-		var devs = comp.devs.slice().sort(function(a, b) {
-			return sortKey === 'proxy' ? ((b.proxy - a.proxy) || (b.total - a.total)) : (sortKey === 'direct' ? ((b.direct - a.direct) || (b.total - a.total)) : (b.total - a.total));
+		var sortKey = this.trendDrawerSort || 'total';
+		var isProxyOnly = sortKey === 'proxy' && honkOn;
+		var isDirectOnly = sortKey === 'direct';
+		var devs = comp.devs.filter(function(d) {
+			return isProxyOnly ? d.proxy > 0 : (isDirectOnly ? d.direct > 0 : d.total > 0);
+		}).sort(function(a, b) {
+			return isProxyOnly ? ((b.proxy - a.proxy) || (b.total - a.total)) : (isDirectOnly ? ((b.direct - a.direct) || (b.total - a.total)) : (b.total - a.total));
 		});
+		var metricOf = function(d) { return isProxyOnly ? d.proxy : (isDirectOnly ? d.direct : d.total); };
+		var shareBase = isProxyOnly ? Math.max(1, comp.sumProxy || devs.reduce(function(s, d) { return s + d.proxy; }, 0))
+			: (isDirectOnly ? Math.max(1, comp.sumDirect || devs.reduce(function(s, d) { return s + d.direct; }, 0)) : comp.shareBase);
+		var maxVal = Math.max(1, devs.reduce(function(m, d) { return Math.max(m, metricOf(d)); }, 0));
+		var emptyMsg = isProxyOnly ? Ltxt('该范围暂无代理设备流量', 'No proxy client traffic in this range')
+			: (isDirectOnly ? Ltxt('该范围暂无直连设备流量', 'No direct client traffic in this range') : Ltxt('该时段暂无设备流量记录', 'No client traffic in this bucket'));
 		listEl.innerHTML = devs.length ? devs.map(function(d, i) {
-			var sharePct = Math.round(d.total * 100 / shareBase), fillPct = d.total > 0 ? Math.max(8, Math.min(100, Math.round(Math.pow(d.total / maxDevTotal, 0.45) * 100))) : 0;
-			var segSum = d.direct_dn + d.direct_up + (honkOn ? (d.proxy_dn + d.proxy_up) : 0);
-			var tdTip = T('common.direct') + ' ↓' + fmtBytes(d.direct_dn) + ' ↑' + fmtBytes(d.direct_up) + (honkOn ? (' · ' + T('common.proxy') + ' ↓' + fmtBytes(d.proxy_dn) + ' ↑' + fmtBytes(d.proxy_up)) : '');
+			var mv = metricOf(d), sharePct = Math.round(mv * 100 / shareBase);
+			var fillPct = mv > 0 ? Math.max(8, Math.min(100, Math.round(Math.pow(mv / maxVal, 0.45) * 100))) : 0;
+			var barInner, metaHtml, tdTip, pillCls = isProxyOnly ? 'is-accent' : (isDirectOnly ? 'is-ok' : 'is-accent');
+			if (isProxyOnly) {
+				barInner = mkSeg('seg-pd', d.proxy_dn, d.proxy) + mkSeg('seg-pu', d.proxy_up, d.proxy);
+				tdTip = T('common.proxy') + ' ↓' + fmtBytes(d.proxy_dn) + ' ↑' + fmtBytes(d.proxy_up);
+				metaHtml = '<span class="cbd-item"><span class="cbd-dot is-proxy"></span>' + T('common.proxy') + ' <strong>' + fmtBytes(d.proxy) + '</strong></span>' +
+					'<span class="cbd-io mono">↓ ' + esc(fmtBytesCompact(d.proxy_dn)) + ' · ↑ ' + esc(fmtBytesCompact(d.proxy_up)) + '</span>';
+			} else if (isDirectOnly) {
+				barInner = mkSeg('seg-dd', d.direct_dn, d.direct) + mkSeg('seg-du', d.direct_up, d.direct);
+				tdTip = T('common.direct') + ' ↓' + fmtBytes(d.direct_dn) + ' ↑' + fmtBytes(d.direct_up);
+				metaHtml = '<span class="cbd-item"><span class="cbd-dot is-direct"></span>' + T('common.direct') + ' <strong>' + fmtBytes(d.direct) + '</strong></span>' +
+					'<span class="cbd-io mono">↓ ' + esc(fmtBytesCompact(d.direct_dn)) + ' · ↑ ' + esc(fmtBytesCompact(d.direct_up)) + '</span>';
+			} else {
+				var segSum = d.direct_dn + d.direct_up + (honkOn ? (d.proxy_dn + d.proxy_up) : 0);
+				barInner = mkSeg('seg-dd', d.direct_dn, segSum) + mkSeg('seg-du', d.direct_up, segSum) + (honkOn ? (mkSeg('seg-pd', d.proxy_dn, segSum) + mkSeg('seg-pu', d.proxy_up, segSum)) : '');
+				tdTip = T('common.direct') + ' ↓' + fmtBytes(d.direct_dn) + ' ↑' + fmtBytes(d.direct_up) + (honkOn ? (' · ' + T('common.proxy') + ' ↓' + fmtBytes(d.proxy_dn) + ' ↑' + fmtBytes(d.proxy_up)) : '');
+				metaHtml = '<span class="cbd-item"><span class="cbd-dot is-direct"></span>' + T('common.direct') + ' <strong>' + fmtBytes(d.direct) + '</strong></span>' +
+					(honkOn ? '<span class="cbd-item"><span class="cbd-dot is-proxy"></span>' + T('common.proxy') + ' <strong>' + fmtBytes(d.proxy) + '</strong></span>' : '') +
+					'<span class="cbd-io mono">↓ ' + esc(fmtBytesCompact(d.direct_dn + (honkOn ? d.proxy_dn : 0))) + ' · ↑ ' + esc(fmtBytesCompact(d.direct_up + (honkOn ? d.proxy_up : 0))) + '</span>';
+			}
 			return hRow('ztd-dev-row zora-drawer-card is-interactive', [
-				hRow('ztd-dev-top', [zicons.deviceBadgeHTML(self.devInfoFor(d), 28), '<div class="ztd-dev-id"><div class="ztd-dev-name-row"><span class="ztd-dev-name">' + esc(d.name) + '</span>' + ingressTagHtml(d) + '</div><span class="ztd-dev-ip mono">' + esc(d.ip || d.mac || '—') + '</span></div>', '<span class="badge-pill is-accent tabular">' + sharePct + '%</span>', '<strong class="ztd-dev-total tabular">' + fmtBytes(d.total) + '</strong>']),
-				'<div class="luminous-track is-slim" aria-hidden="true"><div class="luminous-fill" style="width:' + fillPct + '%">' + mkSeg('seg-dd', d.direct_dn, segSum) + mkSeg('seg-du', d.direct_up, segSum) + (honkOn ? (mkSeg('seg-pd', d.proxy_dn, segSum) + mkSeg('seg-pu', d.proxy_up, segSum)) : '') + '</div></div>',
-				'<div class="ztd-dev-meta tabular" title="' + esc(tdTip) + '"><span class="cbd-item"><span class="cbd-dot is-direct"></span>' + T('common.direct') + ' <strong>' + fmtBytes(d.direct) + '</strong></span>' +
-				(honkOn ? '<span class="cbd-item"><span class="cbd-dot is-proxy"></span>' + T('common.proxy') + ' <strong>' + fmtBytes(d.proxy) + '</strong></span>' : '') +
-				'<span class="cbd-io mono">↓ ' + esc(fmtBytesCompact(d.direct_dn + (honkOn ? d.proxy_dn : 0))) + ' · ↑ ' + esc(fmtBytesCompact(d.direct_up + (honkOn ? d.proxy_up : 0))) + '</span></div>'
+				hRow('ztd-dev-top', [zicons.deviceBadgeHTML(self.devInfoFor(d), 28), '<div class="ztd-dev-id"><div class="ztd-dev-name-row"><span class="ztd-dev-name">' + esc(d.name) + '</span>' + ingressTagHtml(d) + '</div><span class="ztd-dev-ip mono">' + esc(d.ip || d.mac || '—') + '</span></div>', '<span class="badge-pill ' + pillCls + ' tabular">' + sharePct + '%</span>', '<strong class="ztd-dev-total tabular">' + fmtBytes(mv) + '</strong>']),
+				'<div class="luminous-track is-slim" aria-hidden="true"><div class="luminous-fill" style="width:' + fillPct + '%">' + barInner + '</div></div>',
+				'<div class="ztd-dev-meta tabular" title="' + esc(tdTip) + '">' + metaHtml + '</div>'
 			], { role: 'button', tabindex: '0', 'data-td-idx': i, 'data-td-ip': d.ip, 'data-td-mac': d.mac });
-		}).join('') : '<div class="clients-empty">' + Ltxt('该时段暂无设备流量记录', 'No client traffic in this bucket') + '</div>';
+		}).join('') : '<div class="clients-empty">' + emptyMsg + '</div>';
 		listEl.style.opacity = '';
 		if (resetScroll) listEl.scrollTop = 0;
 		listEl.querySelectorAll('[data-td-idx]').forEach(function(row) {
