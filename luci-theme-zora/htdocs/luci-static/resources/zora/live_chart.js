@@ -31,28 +31,35 @@ var SPAN_OPTIONS = [
 function normalizeSpan(span) { return SPAN_SECONDS[span] ? span : '3m'; }
 function normalizeMode(mode) { return (mode === '4way' || mode === 'proxy' || mode === 'direct') ? mode : '4way'; }
 
+function isIecUnit() {
+	return typeof zrpc.getByteUnitMode === 'function' && zrpc.getByteUnitMode() === 'iec';
+}
+
 function fmtAxisRate(bytesPerSec) {
 	var v = Number(bytesPerSec) || 0;
 	if (v <= 0) return '0';
-	if (v < 1024) return Math.round(v) + 'B';
-	if (v < 1048576) { var kb = v / 1024; return (kb >= 100 ? Math.round(kb) : kb.toFixed(1).replace(/\.0$/, '')) + 'K'; }
-	if (v < 1073741824) { var mb = v / 1048576; return (mb >= 100 ? Math.round(mb) : mb.toFixed(1)) + 'M'; }
-	return (v / 1073741824).toFixed(1) + 'G';
+	var iec = isIecUnit(), base = iec ? 1024 : 1000, b2 = base * base, b3 = b2 * base;
+	if (v < base) return Math.round(v) + 'B';
+	if (v < b2) { var kb = v / base; return (kb >= 100 ? Math.round(kb) : kb.toFixed(1).replace(/\.0$/, '')) + (iec ? 'Ki' : 'K'); }
+	if (v < b3) { var mb = v / b2; return (mb >= 100 ? Math.round(mb) : mb.toFixed(1)) + (iec ? 'Mi' : 'M'); }
+	return (v / b3).toFixed(1) + (iec ? 'Gi' : 'G');
 }
 
 function fmtRateCompact(bytesPerSec) {
 	var v = Number(bytesPerSec) || 0;
 	if (v <= 0) return '0B';
-	if (v < 1024) return Math.round(v) + 'B';
-	if (v < 1048576) { var kb = v / 1024; return (kb >= 100 ? Math.round(kb) : kb.toFixed(1).replace(/\.0$/, '')) + 'K'; }
-	if (v < 1073741824) { var mb = v / 1048576; return (mb >= 100 ? Math.round(mb) : (mb >= 10 ? mb.toFixed(1) : mb.toFixed(2))) + 'M'; }
-	return (v / 1073741824).toFixed(2) + 'G';
+	var iec = isIecUnit(), base = iec ? 1024 : 1000, b2 = base * base, b3 = b2 * base;
+	if (v < base) return Math.round(v) + 'B';
+	if (v < b2) { var kb = v / base; return (kb >= 100 ? Math.round(kb) : kb.toFixed(1).replace(/\.0$/, '')) + (iec ? 'Ki' : 'K'); }
+	if (v < b3) { var mb = v / b2; return (mb >= 100 ? Math.round(mb) : (mb >= 10 ? mb.toFixed(1) : mb.toFixed(2))) + (iec ? 'Mi' : 'M'); }
+	return (v / b3).toFixed(2) + (iec ? 'Gi' : 'G');
 }
 
 function fmtBytesCompact(bytes) {
 	var v = Number(bytes) || 0;
 	if (!isFinite(v) || v <= 0) return '0B';
-	if (v >= 1099511627776) return (v / 1099511627776).toFixed(1).replace(/\.0$/, '') + 'T';
+	var iec = isIecUnit(), tBase = iec ? 1099511627776 : 1e12;
+	if (v >= tBase) return (v / tBase).toFixed(1).replace(/\.0$/, '') + (iec ? 'Ti' : 'T');
 	return fmtRateCompact(v);
 }
 
@@ -283,6 +290,7 @@ return baseclass.extend({
 		if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
 			window.addEventListener('zora:poll-changed', inst._onPollChanged);
 			window.addEventListener('zora:palette-changed', inst._onPaletteChanged);
+			window.addEventListener('zora:byte-unit-changed', inst._onPaletteChanged);
 		}
 		return inst;
 	},
@@ -340,6 +348,7 @@ return baseclass.extend({
 		}
 		if (this._onPaletteChanged && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
 			window.removeEventListener('zora:palette-changed', this._onPaletteChanged);
+			window.removeEventListener('zora:byte-unit-changed', this._onPaletteChanged);
 			this._onPaletteChanged = null;
 		}
 	},

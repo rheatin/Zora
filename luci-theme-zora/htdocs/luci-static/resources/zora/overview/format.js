@@ -131,8 +131,10 @@ function formatAppName(raw) {
 
 function fmtBytesCompact(n) {
 	n = Number(n) || 0;
-	var u = ['B', 'K', 'M', 'G', 'T'], i = 0;
-	while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+	var iec = (typeof zrpc.getByteUnitMode === 'function' && zrpc.getByteUnitMode() === 'iec');
+	var base = iec ? 1024 : 1000;
+	var u = iec ? ['B', 'Ki', 'Mi', 'Gi', 'Ti'] : ['B', 'K', 'M', 'G', 'T'], i = 0;
+	while (Math.abs(n) >= base && i < u.length - 1) { n /= base; i++; }
 	return (i === 0 ? n.toFixed(0) : n.toFixed(1)) + u[i];
 }
 

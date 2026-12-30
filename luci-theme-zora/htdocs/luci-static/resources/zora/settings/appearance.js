@@ -47,8 +47,10 @@ return baseclass.extend({
 		var curWp = (typeof zrpc.getWallpaperMode === 'function') ? zrpc.getWallpaperMode() : (document.documentElement.getAttribute('data-zora-wallpaper') || 'solid');
 		var curSurface = (typeof zrpc.getSurfaceMode === 'function') ? zrpc.getSurfaceMode() : (document.documentElement.getAttribute('data-zora-surface') || 'flat');
 		if (curSurface !== 'flat' && curSurface !== 'liquid') curSurface = 'flat';
+		var curByteUnit = (typeof zrpc.getByteUnitMode === 'function') ? zrpc.getByteUnitMode() : 'si';
 		this.bodyEl.querySelectorAll('[data-set-pref]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-set-pref') === curPref); });
 		this.bodyEl.querySelectorAll('[data-set-surface]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-set-surface') === curSurface); });
+		this.bodyEl.querySelectorAll('[data-set-byte-unit]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-set-byte-unit') === curByteUnit); });
 		this.bodyEl.querySelectorAll('[data-set-wallpaper]').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-set-wallpaper') === curWp); });
 		var bingRow = this.byId('zora-set-wp-bing-bar'), customPanel = this.byId('zora-set-wp-custom-panel');
 		if (bingRow) bingRow.hidden = (curWp !== 'bing');
@@ -94,6 +96,7 @@ return baseclass.extend({
 			return { v: sec, l: L(sec + ' 秒' + (sec === defVal ? ' (默认)' : ''), sec + 's' + (sec === defVal ? ' (Default)' : '')) };
 		};
 		var curLangPref = (typeof zi18n.getLangPref === 'function') ? zi18n.getLangPref() : zi18n.getLang();
+		var curByteUnit = (typeof zrpc.getByteUnitMode === 'function') ? zrpc.getByteUnitMode() : 'si';
 		var curWp = (typeof zrpc.getWallpaperMode === 'function') ? zrpc.getWallpaperMode() : (document.documentElement.getAttribute('data-zora-wallpaper') || 'solid');
 		var curSurface = (typeof zrpc.getSurfaceMode === 'function') ? zrpc.getSurfaceMode() : (document.documentElement.getAttribute('data-zora-surface') || 'flat');
 		if (curSurface !== 'flat' && curSurface !== 'liquid') curSurface = 'flat';
@@ -200,6 +203,9 @@ return baseclass.extend({
 			'<div><div class="zora-field-label">' + esc(L('界面语言', 'Language')) + '</div><div class="seg-control">' +
 				segBtns([{ v: 'auto', l: L('跟随系统', 'Auto') }, { v: 'zh', l: '中文' }, { v: 'en', l: 'English' }], 'data-set-lang', curLangPref) +
 			'</div><div class="zora-field-hint">' + esc(L('即时切换，无需「保存并应用」，后台自动同步至 OpenWrt。', 'Switches instantly with no Save & Apply needed; syncs to OpenWrt in the background.')) + '</div></div>' +
+			'<div><div class="zora-field-label">' + esc(zi18n.t('unit.label')) + '</div><div class="seg-control">' +
+				segBtns([{ v: 'si', l: zi18n.t('unit.si') }, { v: 'iec', l: zi18n.t('unit.iec') }], 'data-set-byte-unit', curByteUnit) +
+			'</div><div class="zora-field-hint">' + esc(zi18n.t('unit.hint')) + '</div></div>' +
 			'<div><div class="zora-field-label">' + esc(zi18n.t('studio.poll_interval')) + '</div><div class="seg-control">' +
 				segBtns(pollTiers.map(function(sec) { return fmtSecOpt(sec, 2); }), 'data-set-poll', curPoll) +
 			'</div><div class="zora-field-hint">' + esc(zi18n.t('studio.poll_hint')) + '</div></div>' +
@@ -426,6 +432,21 @@ return baseclass.extend({
 				if (typeof zrpc.setLang === 'function') zrpc.setLang(pref);
 				else { zi18n.setLang(pref); if (typeof zrpc.syncRemotePrefs === 'function') zrpc.syncRemotePrefs({ lang: pref }, true); }
 				toast(pref === 'auto' ? L('界面语言已设为跟随系统', 'Language set to Auto (System)') : (pref === 'en' ? 'Language switched to English' : '界面语言已切换为中文'), 'ok');
+			});
+		});
+
+		this.bodyEl.querySelectorAll('[data-set-byte-unit]').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				var mode = btn.getAttribute('data-set-byte-unit') === 'iec' ? 'iec' : 'si';
+				var cur = (typeof zrpc.getByteUnitMode === 'function') ? zrpc.getByteUnitMode() : 'si';
+				if (mode === cur) return;
+				setSegActive(btn);
+				if (typeof zrpc.setByteUnitMode === 'function') zrpc.setByteUnitMode(mode);
+				else {
+					try { localStorage.setItem('zora_byte_unit', mode); } catch (e) {}
+					window.dispatchEvent(new CustomEvent('zora:byte-unit-changed', { detail: { byte_unit: mode } }));
+				}
+				toast(zi18n.t(mode === 'iec' ? 'unit.switched_iec' : 'unit.switched_si'), 'ok');
 			});
 		});
 		this.bodyEl.querySelectorAll('[data-set-poll]').forEach(function(btn) {

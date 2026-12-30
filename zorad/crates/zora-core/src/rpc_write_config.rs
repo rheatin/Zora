@@ -56,7 +56,7 @@ const FEATURE_KEYS: [&str; 8] = [
     "wg",
 ];
 
-const PREF_KEYS: [&str; 19] = [
+const PREF_KEYS: [&str; 20] = [
     "bento",
     "poll_sec",
     "slow_poll_sec",
@@ -69,6 +69,7 @@ const PREF_KEYS: [&str; 19] = [
     "theme_mode",
     "surface",
     "lang",
+    "byte_unit",
     "wallpaper",
     "wallpaper_url",
     "palette",
@@ -1085,6 +1086,15 @@ impl ZoraDispatcher {
                     };
                     if !matches!(s, "auto" | "zh" | "en") {
                         return err_resp("invalid lang");
+                    }
+                    clean.insert(k, Value::String(s.to_string()));
+                }
+                "byte_unit" => {
+                    let Some(s) = v.as_str() else {
+                        return err_resp("invalid byte_unit");
+                    };
+                    if !matches!(s, "si" | "iec") {
+                        return err_resp("invalid byte_unit");
                     }
                     clean.insert(k, Value::String(s.to_string()));
                 }
@@ -3344,6 +3354,26 @@ mod tests {
         let empty = disp.rpc_prefsset(&json!({"payload": {"iface_colors": {}}}));
         assert_eq!(empty["success"], true);
         assert_eq!(empty["prefs"]["iface_colors"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn test_prefsset_byte_unit_validation_and_roundtrip() {
+        let td = TestDir::new("prefs-byte-unit");
+        let disp = build_dispatcher(&td, false).await;
+
+        let si = disp.rpc_prefsset(&json!({"payload": {"byte_unit": "si"}}));
+        assert_eq!(si["success"], true);
+        assert_eq!(si["prefs"]["byte_unit"], "si");
+
+        let iec = disp.rpc_prefsset(&json!({"payload": {"byte_unit": "iec"}}));
+        assert_eq!(iec["success"], true);
+        assert_eq!(iec["prefs"]["byte_unit"], "iec");
+
+        for bad in [json!("1024"), json!("gb"), json!(1000), json!(null)] {
+            let res = disp.rpc_prefsset(&json!({"payload": {"byte_unit": bad}}));
+            assert_eq!(res["success"], false);
+            assert_eq!(res["error"], "invalid byte_unit");
+        }
     }
 
     #[tokio::test]

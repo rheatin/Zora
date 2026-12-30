@@ -2930,7 +2930,7 @@ check('P6.19 Semantic traffic palettes + multi-WAN/LAN/VLAN colors: CSS light/da
 
 	// 6) Rust PREF_KEYS + strict validators + tests.
 	assert.ok(rpcRust.includes('"palette",') && rpcRust.includes('"palette_custom",') && rpcRust.includes('"iface_colors",') && rpcRust.includes('"site_probes",') && rpcRust.includes('"stun_servers",'), 'PREF_KEYS must export palette keys, site_probes, and stun_servers');
-	assert.ok(rpcRust.includes('const PREF_KEYS: [&str; 19]'), 'PREF_KEYS length must be 19');
+	assert.ok(rpcRust.includes('const PREF_KEYS: [&str; 20]'), 'PREF_KEYS length must be 20');
 	assert.ok(rpcRust.includes('fn is_hex_rgb(s: &str) -> bool') && rpcRust.includes('obj.len() > 32') && rpcRust.includes('"invalid palette_custom"') && rpcRust.includes('"invalid iface_colors"'), 'Rust validation for palette_custom/iface_colors missing');
 	assert.ok(rpcRust.includes('test_prefsset_palette_custom_and_iface_colors_validation'), 'Rust palette validation test missing');
 });
@@ -5598,6 +5598,64 @@ check('P6.44 Trend Drawer pure helpers, close/cal/race/filter contracts, and CSS
 		modulesSrc.includes('if (legUrlEl2 && hasLegacyUrl) legUrlEl2.value = draftLegacyUrl;'),
 		'modules.js patchCatalogSourcesPanel must preserve zora-cat-legacy-details open state and #zora-cat-url draft'
 	);
+});
+
+check('P6.45 Smooth details collapse without snap-back and unclipped Device Inspector active-flow app pills', () => {
+	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
+	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+
+	const closeIdx = menuSrc.indexOf('var closeAnim = det.animate(');
+	assert.ok(closeIdx > 0, 'closeAnim missing in menu-zora.js');
+	const closeSlice = menuSrc.slice(closeIdx, closeIdx + 1200);
+	assert.ok(closeSlice.includes("{ duration: 290, easing: EASE, fill: 'forwards' }"), 'closeAnim and closeBodies must use fill: forwards to prevent 1-frame snap-back');
+	const openFalseIdx = closeSlice.indexOf('det.open = false;');
+	const cancelIdx = closeSlice.indexOf('cancelAnims(det);');
+	assert.ok(openFalseIdx > 0 && cancelIdx > openFalseIdx, 'closeAnim.onfinish must call cancelAnims(det) after det.open = false');
+
+	assert.ok(
+		cssSrc.includes('.zora-ts-app[open]:not(.is-closing), .zora-ts-app-dev[open]:not(.is-closing)'),
+		'Time-Slice open styling must exclude .is-closing so collapse transitions cleanly'
+	);
+	assert.ok(
+		!/\.zora-ts-app\[open\]\s*>\s*summary\s*[,{]/.test(cssSrc),
+		'Time-Slice summary padding must stay constant between closed and open to prevent horizontal jump on collapse'
+	);
+
+	const dfAppLine = cssSrc.match(/^\.zora-df-app\s*\{[^\n]+/m);
+	const dfLine2 = cssSrc.match(/^\.zora-df-line2\s*\{[^\n]+/m);
+	assert.ok(dfAppLine && dfAppLine[0].includes('padding: 3px 9px 3px 5px') && !dfAppLine[0].includes('height: 18px'), '.zora-df-app must match .zora-da-live-pill padding without cramped 18px height');
+	assert.ok(dfLine2 && dfLine2[0].includes('overflow: visible'), '.zora-df-line2 must not vertically clip .zora-df-app pill border/shadow');
+});
+
+check('P6.46 Strict SI (1000/GB) vs IEC (1024/GiB) byte-unit preference across formatters and Settings UI', () => {
+	const prevUnit = zrpc.getByteUnitMode();
+	try {
+		zrpc.setByteUnitMode('si', true);
+		assert.equal(zrpc.getByteUnitMode(), 'si');
+		assert.equal(zrpc.fmtBytes(1000), '1.0 KB');
+		assert.equal(zrpc.fmtBytes(13348016226), '13.3 GB');
+		assert.equal(zrpc.fmtRate(1500), '1.5 KB/s');
+		assert.equal(zrpc.fmtRate(2500000), '2.50 MB/s');
+
+		zrpc.setByteUnitMode('iec', true);
+		assert.equal(zrpc.getByteUnitMode(), 'iec');
+		assert.equal(zrpc.fmtBytes(1000), '1000 B');
+		assert.equal(zrpc.fmtBytes(1024), '1.0 KiB');
+		assert.equal(zrpc.fmtBytes(13348016226), '12.4 GiB');
+		assert.equal(zrpc.fmtRate(1024), '1.0 KiB/s');
+		assert.equal(zrpc.fmtRate(1048576), '1.00 MiB/s');
+	} finally {
+		zrpc.setByteUnitMode(prevUnit, true);
+	}
+
+	const appSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/appearance.js'), 'utf8');
+	const fmtSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/format.js'), 'utf8');
+	const lcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/live_chart.js'), 'utf8');
+	const cfgRs = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/rpc_write_config.rs'), 'utf8');
+	assert.ok(appSrc.includes('data-set-byte-unit') && appSrc.includes("zi18n.t('unit.label')"), 'appearance.js must expose SI/IEC byte-unit segmented control');
+	assert.ok(fmtSrc.includes("['B', 'Ki', 'Mi', 'Gi', 'Ti']") && fmtSrc.includes("['B', 'K', 'M', 'G', 'T']"), 'overview/format.js fmtBytesCompact must distinguish SI and IEC suffixes');
+	assert.ok(lcSrc.includes('zora:byte-unit-changed') && lcSrc.includes("iec ? 'Gi' : 'G'"), 'live_chart.js must honor IEC/SI unit switches and repaint live');
+	assert.ok(cfgRs.includes('"byte_unit"') && cfgRs.includes('matches!(s, "si" | "iec")'), 'rpc_write_config.rs must whitelist and validate byte_unit in prefsset');
 });
 
 // ============================================================================

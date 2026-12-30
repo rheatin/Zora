@@ -562,6 +562,7 @@ var POLL_STORAGE_KEY = 'zora_poll_sec', SLOW_POLL_STORAGE_KEY = 'zora_slow_poll_
 	SITE_PROBE_STORAGE_KEY = 'zora_site_probe_sec', SITE_PROBES_STORAGE_KEY = 'zora_site_probes', EVLOG_POLL_STORAGE_KEY = 'zora_evlog_poll_sec',
 	WALLPAPER_STORAGE_KEY = 'zora_wallpaper', WALLPAPER_URL_STORAGE_KEY = 'zora_wallpaper_url',
 	STORAGE_SURFACE = 'zora_surface',
+	BYTE_UNIT_STORAGE_KEY = 'zora_byte_unit',
 	PALETTE_STORAGE_KEY = 'zora_palette', PALETTE_CUSTOM_STORAGE_KEY = 'zora_palette_custom', IFACE_COLORS_STORAGE_KEY = 'zora_iface_colors';
 var STUN_SERVERS_STORAGE_KEY = 'zora_stun_servers';
 var VALID_WIDTHS = [4, 6, 8, 12], VALID_HEIGHTS = [1, 2, 3];
@@ -603,17 +604,58 @@ function getWidgetMeta(id) {
 function getWidgetCatalog() { return WIDGET_DEFS.map(snapshotWidgetMeta); }
 function safeCall(promise) { return promise.catch(function() { return {}; }); }
 
+var _byteUnitMode = null;
+function normalizeByteUnit(v) {
+	return String(v || '').trim().toLowerCase() === 'iec' ? 'iec' : 'si';
+}
+function getByteUnitMode() {
+	if (_byteUnitMode === 'si' || _byteUnitMode === 'iec') return _byteUnitMode;
+	try {
+		var saved = localStorage.getItem(BYTE_UNIT_STORAGE_KEY);
+		if (saved === 'si' || saved === 'iec') { _byteUnitMode = saved; return saved; }
+	} catch (e) {}
+	_byteUnitMode = 'si';
+	return 'si';
+}
+function applyByteUnitMode(mode) {
+	var m = normalizeByteUnit(mode);
+	var changed = (_byteUnitMode !== null && _byteUnitMode !== m);
+	_byteUnitMode = m;
+	try { localStorage.setItem(BYTE_UNIT_STORAGE_KEY, m); } catch (e) {}
+	if (changed && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+		try { window.dispatchEvent(new CustomEvent('zora:byte-unit-changed', { detail: { byte_unit: m } })); } catch (e) {}
+	}
+	return m;
+}
+function setByteUnitMode(mode, skipRemote) {
+	var m = normalizeByteUnit(mode);
+	var prev = getByteUnitMode();
+	_byteUnitMode = m;
+	try { localStorage.setItem(BYTE_UNIT_STORAGE_KEY, m); } catch (e) {}
+	if (prev !== m && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+		try { window.dispatchEvent(new CustomEvent('zora:byte-unit-changed', { detail: { byte_unit: m } })); } catch (e) {}
+	}
+	if (!skipRemote) syncRemotePrefs({ byte_unit: m }, true);
+	return m;
+}
+
 function fmtBytes(n) {
 	n = Number(n) || 0;
-	var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
-	while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+	var iec = getByteUnitMode() === 'iec';
+	var base = iec ? 1024 : 1000;
+	var u = iec ? ['B', 'KiB', 'MiB', 'GiB', 'TiB'] : ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+	while (Math.abs(n) >= base && i < u.length - 1) { n /= base; i++; }
 	return (i === 0 ? n.toFixed(0) : n.toFixed(1)) + ' ' + u[i];
 }
 function fmtRate(bytesPerSec) {
 	var v = Number(bytesPerSec) || 0;
-	if (v < 1024) return v.toFixed(0) + ' B/s';
-	if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB/s';
-	return (v / (1024 * 1024)).toFixed(2) + ' MB/s';
+	var iec = getByteUnitMode() === 'iec';
+	var base = iec ? 1024 : 1000;
+	var kU = iec ? ' KiB/s' : ' KB/s';
+	var mU = iec ? ' MiB/s' : ' MB/s';
+	if (Math.abs(v) < base) return v.toFixed(0) + ' B/s';
+	if (Math.abs(v) < base * base) return (v / base).toFixed(1) + kU;
+	return (v / (base * base)).toFixed(2) + mU;
 }
 function fmtMbps(bytesPerSec) {
 	var mbps = ((Number(bytesPerSec) || 0) * 8) / 1000000;
@@ -859,6 +901,9 @@ function hydrateRemotePrefs() {
 			}
 			if (p.surface === 'flat' || p.surface === 'liquid') {
 				applySurfaceMode(p.surface);
+			}
+			if (p.byte_unit === 'si' || p.byte_unit === 'iec') {
+				applyByteUnitMode(p.byte_unit);
 			}
 			if (p.iface_colors !== undefined && p.iface_colors !== null) {
 				var ic = zpalette.normalizeIfaceColors(p.iface_colors);
@@ -1318,6 +1363,8 @@ var extras = {
 	getWallpaperMode: getWallpaperMode, setWallpaperMode: setWallpaperMode,
 	STORAGE_SURFACE: STORAGE_SURFACE, normalizeSurfaceMode: normalizeSurfaceMode,
 	getSurfaceMode: getSurfaceMode, applySurfaceMode: applySurfaceMode, setSurfaceMode: setSurfaceMode,
+	BYTE_UNIT_STORAGE_KEY: BYTE_UNIT_STORAGE_KEY, normalizeByteUnit: normalizeByteUnit,
+	getByteUnitMode: getByteUnitMode, applyByteUnitMode: applyByteUnitMode, setByteUnitMode: setByteUnitMode,
 	getCustomWallpaperUrl: getCustomWallpaperUrl, setCustomWallpaperUrl: setCustomWallpaperUrl,
 	isSafeWallpaperUrl: isSafeWallpaperUrl,
 	getPalette: getPalette, setPalette: setPalette, getPaletteCustom: getPaletteCustom, setPaletteCustom: setPaletteCustom,

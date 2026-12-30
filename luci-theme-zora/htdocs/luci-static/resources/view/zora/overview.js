@@ -2878,6 +2878,12 @@ var viewSpec = {
 			if (self.surface === 'dashboard') { self.rebuildBentoGrid(); self.updateAllWidgets(true); }
 			else if (self.surface === 'settings' && self.settingsCtrl) self.settingsCtrl.mount(self.settingsWrapEl, self.settingsSection);
 		});
+		window.addEventListener('zora:byte-unit-changed', function() {
+			if (self.surface === 'dashboard') self.updateAllWidgets(true);
+			if (self.timeSliceDrawerEl && self.timeSliceDrawerEl.classList.contains('is-open') && typeof self.renderTimeSliceDrawer === 'function') self.renderTimeSliceDrawer();
+			if (self.trendDrawerEl && self.trendDrawerEl.classList.contains('is-open') && typeof self._renderTrendDrawerList === 'function') self._renderTrendDrawerList(false);
+			if (self.deviceDrawerEl && self.deviceDrawerEl.classList.contains('is-open') && self.inspectedDev && typeof self.renderDeviceInspector === 'function') self.renderDeviceInspector();
+		});
 		this._onVisibilityChange = function() {
 			if (self.rootEl && !document.body.contains(self.rootEl)) { document.removeEventListener('visibilitychange', self._onVisibilityChange); teardown(); return; }
 			if (!document.hidden && self.surface === 'dashboard') {
@@ -2938,6 +2944,9 @@ var viewSpec = {
 					document.documentElement.setAttribute('data-zora-surface', sf);
 					window.dispatchEvent(new CustomEvent('zora:surface-changed', { detail: { surface: sf } }));
 				}
+			} else if (ev.key === 'zora_byte_unit') {
+				if (typeof zrpc.applyByteUnitMode === 'function') zrpc.applyByteUnitMode(ev.newValue || 'si');
+				else window.dispatchEvent(new CustomEvent('zora:byte-unit-changed', { detail: { byte_unit: ev.newValue === 'iec' ? 'iec' : 'si' } }));
 			}
 		});
 		window.addEventListener('resize', function() {

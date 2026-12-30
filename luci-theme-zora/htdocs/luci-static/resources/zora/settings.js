@@ -180,6 +180,7 @@ var settingsProto = {
 			window.addEventListener('zora:wallpaper-changed', syncApp);
 			window.addEventListener('zora:surface-changed', syncApp);
 			window.addEventListener('zora:palette-changed', syncApp);
+			window.addEventListener('zora:byte-unit-changed', syncApp);
 			window.addEventListener('zora:settings-anchor', function(ev) {
 				if (self._destroyed) return;
 				var d = ev && ev.detail;
