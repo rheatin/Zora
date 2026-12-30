@@ -152,15 +152,13 @@ return baseclass.extend({
 						'<div class="zora-df-target-wrap">' +
 							(liveBps > 0 ? '<span class="zora-lf-live-dot" aria-hidden="true"></span>' : '') +
 							'<span class="zora-df-target mono" title="' + esc(targetTip) + '">' + esc(target) + '</span>' +
-						'</div>' +
-						routePillHtml +
-					'</div>' +
-					'<div class="zora-df-line2 tabular">' +
-						'<div class="zora-df-line2-left">' +
-							appPillHtml +
-							'<span class="zora-df-meta">' + line2Meta.join('<span class="zora-df-sep">&middot;</span>') + '</span>' +
+							routePillHtml +
 						'</div>' +
 						'<div class="zora-df-right">' + rightHtml + '</div>' +
+					'</div>' +
+					'<div class="zora-df-line2 tabular">' +
+						appPillHtml +
+						'<span class="zora-df-meta">' + line2Meta.join('<span class="zora-df-sep">&middot;</span>') + '</span>' +
 					'</div>' +
 				'</div>';
 			}).join('');
