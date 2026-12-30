@@ -194,6 +194,19 @@ function check(name, fn) {
 	}
 }
 
+async function checkAsync(name, fn) {
+	try {
+		await fn();
+		totalPass++;
+		console.log(`PASS ${name}`);
+	} catch (err) {
+		totalFail++;
+		const msg = err && err.message ? err.message : String(err);
+		failures.push({ name, msg });
+		console.log(`FAIL ${name}: ${msg}`);
+	}
+}
+
 function forall(name, gen, prop, opts = {}) {
 	const runs = opts.runs || PBT_RUNS;
 	const edgeCases = Array.isArray(opts.edgeCases) ? opts.edgeCases : [];
@@ -283,6 +296,70 @@ function makeFakeElement(tag = 'div') {
 	};
 }
 
+function createFakeTimers() {
+	let now = 0;
+	let seq = 0;
+	const tasks = new Map();
+	function setTimeoutFn(fn, ms) {
+		const id = ++seq;
+		tasks.set(id, { fn, due: now + Math.max(0, Number(ms) || 0) });
+		return id;
+	}
+	function clearTimeoutFn(id) {
+		tasks.delete(id);
+	}
+	function advance(ms) {
+		now += Math.max(0, Number(ms) || 0);
+		while (true) {
+			const due = [...tasks.entries()].filter(([, t]) => t.due <= now).sort((a, b) => a[1].due - b[1].due);
+			if (!due.length) break;
+			const [id, task] = due[0];
+			tasks.delete(id);
+			task.fn();
+		}
+	}
+	return {
+		setTimeout: setTimeoutFn,
+		clearTimeout: clearTimeoutFn,
+		advance,
+		pendingCount: () => tasks.size
+	};
+}
+
+async function flushMicrotasks(rounds = 10) {
+	for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
+function deferred() {
+	let resolve, reject;
+	const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+	return { promise, resolve, reject };
+}
+
+function installTestEventBus(ctx) {
+	const listeners = new Map();
+	ctx.addEventListener = function(type, fn) {
+		if (!listeners.has(type)) listeners.set(type, []);
+		listeners.get(type).push(fn);
+	};
+	ctx.removeEventListener = function(type, fn) {
+		const arr = listeners.get(type);
+		if (!arr) return;
+		const idx = arr.indexOf(fn);
+		if (idx >= 0) arr.splice(idx, 1);
+	};
+	ctx.dispatchEvent = function(ev) {
+		const arr = (listeners.get(ev && ev.type) || []).slice();
+		for (const fn of arr) fn(ev);
+		return true;
+	};
+	return {
+		listeners,
+		fire(type, detail) { return ctx.dispatchEvent({ type, detail }); },
+		count(type) { return (listeners.get(type) || []).length; }
+	};
+}
+
 function createLuciSandbox(opts = {}) {
 	const storageMap = new Map();
 	const docEl = makeFakeElement('html');
@@ -309,6 +386,7 @@ function createLuciSandbox(opts = {}) {
 		removeEventListener() {}
 	};
 
+	const lazyRequires = [];
 	const ctxObj = {
 		console,
 		document,
@@ -334,7 +412,14 @@ function createLuciSandbox(opts = {}) {
 		L: {
 			env: { lang: 'zh_cn' },
 			resource(p) { return '/luci-static/resources/' + p; },
-			url(p) { return '/cgi-bin/luci/' + p; }
+			url(p) { return '/cgi-bin/luci/' + p; },
+			require(modName) {
+				lazyRequires.push(modName);
+				if (typeof opts.requireHandler === 'function') {
+					return Promise.resolve().then(() => opts.requireHandler(modName));
+				}
+				return Promise.resolve().then(() => load(modName));
+			}
 		},
 		matchMedia() { return { matches: false, addEventListener() {}, removeEventListener() {} }; },
 		addEventListener() {},
@@ -355,6 +440,27 @@ function createLuciSandbox(opts = {}) {
 	const vmCtx = vm.createContext(ctxObj);
 
 	function extendClass(proto) {
+		if (opts.protoExtend === 'demo_constructor') {
+			var DemoParent = this && this.prototype ? this : function DemoBase() {};
+			function DemoSub() {
+				if (this && typeof this.__init__ === 'function') return this.__init__.apply(this, arguments);
+			}
+			DemoSub.prototype = Object.create(DemoParent.prototype || Object.prototype);
+			DemoSub.prototype.constructor = DemoSub;
+			DemoSub.extend = extendClass;
+			DemoSub.instantiate = function(args) {
+				var inst = Object.create(DemoSub.prototype);
+				if (typeof inst.__init__ === 'function') inst.__init__.apply(inst, args || []);
+				return inst;
+			};
+			DemoSub.singleton = function(props) {
+				var obj = Object.create(DemoSub.prototype);
+				if (props) Object.assign(obj, props);
+				return obj;
+			};
+			if (proto && typeof proto === 'object') Object.assign(DemoSub.prototype, proto);
+			return DemoSub;
+		}
 		if (opts.protoExtend === 'object_create') {
 			const spec = Object.create(this);
 			if (proto && typeof proto === 'object') {
@@ -490,7 +596,7 @@ function createLuciSandbox(opts = {}) {
 		return result;
 	}
 
-	return { load, ctx: ctxObj, storageMap };
+	return { load, ctx: ctxObj, storageMap, lazyRequires };
 }
 
 // ============================================================================
@@ -1548,10 +1654,11 @@ check('P6.6a Every Zora JS module under resources/ exports baseclass.extend(...)
 			/^['"]require\s+(?:baseclass|view)['"];?\s*$/m,
 			`${rel} must declare 'require baseclass' or 'require view'`
 		);
-		assert.match(
-			src,
-			/\nreturn\s+(?:baseclass|view)\.extend\(/,
-			`${rel} must export return baseclass.extend(...) or return view.extend(...)`
+		const directExport = /\nreturn\s+(?:baseclass|view)\.extend\(/.test(src);
+		const assignedExport = /\nvar\s+([A-Za-z_$][\w$]*)\s*=\s*(?:baseclass|view)\.extend\([\s\S]*?\nreturn\s+\1\s*;/.test(src);
+		assert.ok(
+			directExport || assignedExport,
+			`${rel} must export baseclass.extend(...) or view.extend(...) (returned directly or via assigned module var)`
 		);
 
 		const modName = rel.replace(/\.js$/, '').replace(/\//g, '.');
@@ -3778,6 +3885,539 @@ check('P6.35 Frontend split DAG acyclicity & LuCI baseclass.extend prototype-cha
 			assert.equal(Object.prototype.hasOwnProperty.call(viewSpec, k), false, `[${mode}] viewSpec must not copy LuCI internal key ${k}`);
 		}
 	}
+});
+
+
+// ============================================================================
+// Suite 6.36: Real WS telemetry stream & lazy settings tabs
+// ============================================================================
+
+function makeWsSandbox(locationPatch, opts = {}) {
+	const sb = createLuciSandbox(opts);
+	const timers = createFakeTimers();
+	sb.ctx.setTimeout = timers.setTimeout;
+	sb.ctx.clearTimeout = timers.clearTimeout;
+	const bus = installTestEventBus(sb.ctx);
+	sb.ctx.location = Object.assign({
+		protocol: 'http:',
+		host: 'router.lan',
+		hostname: 'router.lan',
+		port: '',
+		pathname: '/cgi-bin/luci/admin/zora',
+		search: '',
+		hash: ''
+	}, locationPatch || {});
+	return { sb, timers, bus };
+}
+
+function makeRecordingWebSocket() {
+	const instances = [];
+	class RecordingWebSocket {
+		constructor(url) {
+			this.url = url;
+			this.readyState = 0;
+			this.closed = false;
+			this.sent = [];
+			instances.push(this);
+		}
+		close() {
+			this.closed = true;
+			this.readyState = 3;
+		}
+		send(data) {
+			this.sent.push(data);
+		}
+	}
+	return { instances, WebSocketImpl: RecordingWebSocket };
+}
+
+check('P6.36e getBudgetCaps executes with storage_tier tiny gating has1s', () => {
+	const systemSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/system.js'), 'utf8');
+	const startSig = '\t\t\tvar getBudgetCaps = function() {';
+	const endSig = '\t\t\t// Empirically calibrated';
+	const start = systemSrc.indexOf(startSig);
+	const end = systemSrc.indexOf(endSig, start);
+	assert.ok(start > 0 && end > start, 'getBudgetCaps must be extractable from system.js');
+	const fnSrc = systemSrc.slice(start, end);
+	const mockZrpc = {
+		supports1sSampling: () => true,
+		supportsLive1s: () => true
+	};
+	const makeGetBudgetCaps = new Function('self', 'zrpc', `${fnSrc}\nreturn getBudgetCaps;`);
+	function makeSelf(caps, storage) {
+		return { getCaps: () => caps, sysData: { storage }, storageData: null };
+	}
+	function runBudgetCaps(caps, storage) {
+		const fn = makeGetBudgetCaps(makeSelf(caps, storage), mockZrpc);
+		return fn();
+	}
+	const tinyCaps = { storage_tier: 'tiny', supports_1s_sampling: true, sqlite_only: true, history_mode: 'sqlite' };
+	const tinyStorage = { storage_tier: 'tiny', sqlite_only: true, history_mode: 'sqlite', items: [{ id: 'history_db', sqlite_only: true }] };
+	let r = runBudgetCaps(tinyCaps, tinyStorage);
+	assert.equal(r.isTiny, true, 'tiny caps/storage must derive isTiny');
+	assert.equal(r.has1s, false, 'tiny tier must gate has1s off even when supports_1s_sampling is true');
+	assert.equal(r.hasSqlite, true);
+	assert.equal(r.sqliteOnly, true);
+
+	r = runBudgetCaps({ supports_1s_sampling: true }, { storage_tier: 'tiny', items: [{ id: 'history_db' }] });
+	assert.equal(r.isTiny, true, 'storage_tier tiny alone must derive isTiny');
+	assert.equal(r.has1s, false, 'storage_tier tiny alone must gate has1s off');
+
+	const balancedCaps = { storage_tier: 'balanced', supports_1s_sampling: true, sqlite_only: true, history_mode: 'sqlite' };
+	const balancedStorage = { storage_tier: 'balanced', sqlite_only: true, history_mode: 'sqlite', items: [{ id: 'history_db', sqlite_only: true }] };
+	r = runBudgetCaps(balancedCaps, balancedStorage);
+	assert.equal(r.isTiny, false);
+	assert.equal(r.has1s, true, 'balanced tier with 1s support allows has1s');
+
+	// Legacy/no-capability fallback remains honest (unknown non-tiny -> has1s when sqlite available).
+	r = runBudgetCaps({}, null);
+	assert.equal(r.isTiny, false);
+	assert.equal(r.hasSqlite, true);
+	assert.equal(r.has1s, true);
+});
+
+await checkAsync('P6.36a no implicit /zora-ws probe; explicit HTTPS ws:// refused; standalone token/ticket uses real /api/v1/ws', async () => {
+	// Stock LuCI page without explicit opt-in: zero WebSocket attempts.
+	const luci = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsL = makeRecordingWebSocket();
+	luci.sb.ctx.WebSocket = wsL.WebSocketImpl;
+	const zrpcL = luci.sb.load('zora.rpc');
+	assert.equal(wsL.instances.length, 0, 'stock LuCI page must never probe /zora-ws or any implicit WS endpoint');
+	assert.equal(zrpcL.getTransportStatus(), 'ubus');
+	assert.equal(zrpcL.transportStatus, 'ubus');
+
+	// HTTPS page + explicit mixed-content ws:// URL must never construct a socket.
+	const mixed = makeWsSandbox({ protocol: 'https:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsM = makeRecordingWebSocket();
+	mixed.sb.ctx.WebSocket = wsM.WebSocketImpl;
+	mixed.sb.ctx.__ZORA_WS_URL = 'ws://router.lan/api/v1/ws';
+	mixed.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_mixed';
+	const zrpcM = mixed.sb.load('zora.rpc');
+	assert.equal(wsM.instances.length, 0, 'HTTPS mixed-content ws:// must be refused before construction');
+	assert.equal(zrpcM.getTransportStatus(), 'ubus');
+
+	// HTTPS page with explicit same-origin wss:// uses first-frame auth and waits for auth_ok.
+	const sec = makeWsSandbox({ protocol: 'https:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsS = makeRecordingWebSocket();
+	sec.sb.ctx.WebSocket = wsS.WebSocketImpl;
+	sec.sb.ctx.__ZORA_WS_URL = 'wss://router.lan/api/v1/ws';
+	sec.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_secure';
+	const zrpcS = sec.sb.load('zora.rpc');
+	assert.equal(wsS.instances.length, 1);
+	assert.equal(wsS.instances[0].url, 'wss://router.lan/api/v1/ws');
+	assert.equal(zrpcS.getTransportStatus(), 'ubus', 'status must stay ubus until auth_ok');
+	wsS.instances[0].onopen();
+	assert.deepEqual(JSON.parse(wsS.instances[0].sent[0]), { type: 'auth', token: 'zora_tok_secure' });
+	assert.equal(zrpcS.getTransportStatus(), 'ubus', 'onopen alone must never flip status to ws');
+	wsS.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcS.getTransportStatus(), 'ws');
+	assert.equal(zrpcS.transportStatus, 'ws', 'post-extend transportStatus getter must stay live');
+
+	// Standalone page + __ZORA_WS_TOKEN derives /api/v1/ws (no token in query).
+	const standalone = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const wsT = makeRecordingWebSocket();
+	standalone.sb.ctx.WebSocket = wsT.WebSocketImpl;
+	standalone.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_standalone';
+	const zrpcT = standalone.sb.load('zora.rpc');
+	assert.equal(wsT.instances.length, 1);
+	assert.equal(wsT.instances[0].url, 'ws://router.lan/api/v1/ws');
+	assert.ok(!wsT.instances[0].url.includes('zora_tok_standalone'), 'permanent token must never be in query string');
+	wsT.instances[0].onopen();
+	assert.deepEqual(JSON.parse(wsT.instances[0].sent[0]), { type: 'auth', token: 'zora_tok_standalone' });
+	assert.equal(zrpcT.getTransportStatus(), 'ubus');
+	wsT.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'admin' }) });
+	assert.equal(zrpcT.getTransportStatus(), 'ws');
+
+	// Standalone ticket endpoint opt-in fetches /api/v1/ws-ticket and connects with ?ticket=.
+	const ticketEnv = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const wsK = makeRecordingWebSocket();
+	ticketEnv.sb.ctx.WebSocket = wsK.WebSocketImpl;
+	ticketEnv.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_ticket';
+	ticketEnv.sb.ctx.__ZORA_WS_USE_TICKET = true;
+	const fetchCalls = [];
+	ticketEnv.sb.ctx.fetch = (url, init) => {
+		fetchCalls.push({ url, init });
+		return Promise.resolve({
+			ok: true,
+			json: () => Promise.resolve({ ticket: 'tkt+123', expires_in: 30 })
+		});
+	};
+	const zrpcK = ticketEnv.sb.load('zora.rpc');
+	await flushMicrotasks();
+	assert.equal(fetchCalls.length, 1);
+	assert.equal(fetchCalls[0].url, 'http://router.lan/api/v1/ws-ticket');
+	assert.equal(fetchCalls[0].init.method, 'POST');
+	assert.equal(fetchCalls[0].init.headers.Authorization, 'Bearer zora_tok_ticket');
+	assert.equal(wsK.instances.length, 1);
+	assert.equal(wsK.instances[0].url, 'ws://router.lan/api/v1/ws?ticket=tkt%2B123');
+	wsK.instances[0].onopen();
+	assert.equal(wsK.instances[0].sent.length, 0, 'ticket-auth connection must not send first-frame auth');
+	assert.equal(zrpcK.getTransportStatus(), 'ubus');
+	wsK.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcK.getTransportStatus(), 'ws');
+});
+
+await checkAsync('P6.36g demo/luci-shim Object.assign class extend preserves live transportStatus getter', async () => {
+	const sb = createLuciSandbox({ protoExtend: 'demo_constructor' });
+	const timers = createFakeTimers();
+	sb.ctx.setTimeout = timers.setTimeout;
+	sb.ctx.clearTimeout = timers.clearTimeout;
+	installTestEventBus(sb.ctx);
+	sb.ctx.location = { protocol: 'http:', host: 'router.lan', hostname: 'router.lan', port: '', pathname: '/panel' };
+	const ws = makeRecordingWebSocket();
+	sb.ctx.WebSocket = ws.WebSocketImpl;
+	sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_demo_shim';
+	const RpcClass = sb.load('zora.rpc');
+	assert.equal(typeof RpcClass, 'function', 'baseclass.extend returns a constructor under demo shim semantics');
+	const zrpcDemo = new RpcClass();
+	assert.equal(zrpcDemo.getTransportStatus(), 'ubus');
+	assert.equal(zrpcDemo.transportStatus, 'ubus', 'post-extend prototype getter must survive demo Object.assign');
+	ws.instances[0].onopen();
+	ws.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcDemo.getTransportStatus(), 'ws');
+	assert.equal(zrpcDemo.transportStatus, 'ws', 'demo shim getter must remain live after auth_ok');
+});
+
+await checkAsync('P6.36b 1.5s auth timeout and 4001 latch permanent /ubus fallback without reconnect loop', async () => {
+	const unhandled = [];
+	const onUnhandled = (err) => unhandled.push(err);
+	process.on('unhandledRejection', onUnhandled);
+	try {
+		const t = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' }, {
+			rpcHandlers: { selfcheck: () => ({ success: true, transport: 'ubus' }) }
+		});
+		const ws = makeRecordingWebSocket();
+		t.sb.ctx.WebSocket = ws.WebSocketImpl;
+		t.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_timeout';
+		const zrpcWs = t.sb.load('zora.rpc');
+		assert.equal(ws.instances.length, 1);
+		ws.instances[0].onopen();
+		// Pre-auth telemetry must not flip status or populate snapshot.
+		ws.instances[0].onmessage({ data: JSON.stringify({ type: 'telemetry', mode: 'full', seq: 1, data: { secret: 1 } }) });
+		assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+		assert.equal(zrpcWs.getTelemetrySnapshot(), null);
+		t.timers.advance(1499);
+		assert.equal(ws.instances[0].closed, false, 'must wait full 1.5s for auth_ok');
+		t.timers.advance(1);
+		assert.equal(ws.instances[0].closed, true);
+		assert.equal(ws.instances[0].onopen, null, 'onopen cleaned up on close');
+		assert.equal(ws.instances[0].onmessage, null, 'onmessage cleaned up on close');
+		assert.equal(ws.instances[0].onerror, null, 'onerror cleaned up on close');
+		assert.equal(ws.instances[0].onclose, null, 'onclose cleaned up on close');
+		assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+		assert.equal(t.timers.pendingCount(), 0, 'auth timeout must latch permanent fallback, no reconnect timer');
+		t.timers.advance(60000);
+		assert.equal(ws.instances.length, 1, 'no reconnect loop after auth timeout');
+		const res = await zrpcWs.callSelfCheck();
+		assert.equal(res.transport, 'ubus');
+		await flushMicrotasks();
+		assert.equal(unhandled.length, 0, `auth timeout caused unhandled rejection: ${unhandled.map(String).join('; ')}`);
+
+		// Close code 4001 immediately latches permanent fallback (no 1s reconnect DoS).
+		const t2 = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+		const ws2 = makeRecordingWebSocket();
+		t2.sb.ctx.WebSocket = ws2.WebSocketImpl;
+		t2.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_bad';
+		const zrpcB = t2.sb.load('zora.rpc');
+		ws2.instances[0].onopen();
+		ws2.instances[0].onclose({ code: 4001, reason: 'unauthorized' });
+		assert.equal(ws2.instances[0].onclose, null);
+		assert.equal(zrpcB.getTransportStatus(), 'ubus');
+		assert.equal(t2.timers.pendingCount(), 0, '4001 must clear timers and latch permanent fallback');
+		t2.timers.advance(60000);
+		assert.equal(ws2.instances.length, 1, '4001 must never reconnect');
+	} finally {
+		process.off('unhandledRejection', onUnhandled);
+	}
+});
+
+await checkAsync('P6.36c real auth_ok telemetry full/delta/resync/subscribe while all RPCs stay permanently on /ubus', async () => {
+	const ubusCalls = { selfcheck: 0, ipadd: 0 };
+	const t = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' }, {
+		rpcHandlers: {
+			selfcheck: () => { ubusCalls.selfcheck += 1; return { success: true, via: 'ubus' }; },
+			ipadd: () => { ubusCalls.ipadd += 1; return { success: true }; }
+		}
+	});
+	const ws = makeRecordingWebSocket();
+	t.sb.ctx.WebSocket = ws.WebSocketImpl;
+	t.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_real';
+	const zrpcWs = t.sb.load('zora.rpc');
+	const sock = ws.instances[0];
+	assert.equal(sock.url, 'ws://router.lan/api/v1/ws');
+	sock.onopen();
+	assert.deepEqual(JSON.parse(sock.sent[0]), { type: 'auth', token: 'zora_tok_real' });
+	sock.onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcWs.getTransportStatus(), 'ws');
+
+	// Full telemetry frame populates the snapshot.
+	const full1 = { type: 'telemetry', ts: 1, status: { ok: true }, trafficlive: { rx: 10, tx: 2 }, ebpf: { active: false }, obsolete: { drop: true } };
+	sock.onmessage({ data: JSON.stringify({ type: 'telemetry', mode: 'full', seq: 1, data: full1 }) });
+	assert.equal(JSON.stringify(zrpcWs.getTelemetrySnapshot()), JSON.stringify(full1));
+
+	// Delta frame applies RFC 7396 merge patch.
+	sock.onmessage({
+		data: JSON.stringify({
+			type: 'telemetry',
+			mode: 'delta',
+			seq: 2,
+			base_seq: 1,
+			patch: { trafficlive: { rx: 25, tx: 5 }, extra: { a: 1 }, obsolete: null }
+		})
+	});
+	const snap2 = zrpcWs.getTelemetrySnapshot();
+	assert.equal(snap2.trafficlive.rx, 25);
+	assert.equal(snap2.trafficlive.tx, 5);
+	assert.equal(snap2.status.ok, true);
+	assert.equal(snap2.extra.a, 1);
+	assert.equal(Object.prototype.hasOwnProperty.call(snap2, 'obsolete'), false, 'null merge-patch key must be deleted');
+
+	// Gap delta requests resync and clears stale snapshot until full frame arrives.
+	sock.onmessage({
+		data: JSON.stringify({
+			type: 'telemetry',
+			mode: 'delta',
+			seq: 5,
+			base_seq: 4,
+			patch: { trafficlive: { rx: 99 } }
+		})
+	});
+	assert.equal(zrpcWs.getTelemetrySnapshot(), null, 'gap delta must not fabricate state');
+	assert.deepEqual(JSON.parse(sock.sent[sock.sent.length - 1]), { type: 'resync' });
+	assert.equal(zrpcWs.wsSubscribe({ delta: false, want_1s: true }), true);
+	assert.deepEqual(JSON.parse(sock.sent[sock.sent.length - 1]), { type: 'subscribe', delta: false, want_1s: true });
+	assert.equal(zrpcWs.wsResync(), true);
+	assert.deepEqual(JSON.parse(sock.sent[sock.sent.length - 1]), { type: 'resync' });
+
+	// ALL RPCs stay permanently on LuCI /ubus, including reads, and writes execute once.
+	const readRes = await zrpcWs.callSelfCheck();
+	assert.equal(readRes.via, 'ubus');
+	assert.equal(ubusCalls.selfcheck, 1);
+	const writeRes = await zrpcWs.callIpAdd('1.2.3.4', 'note', '', '', '', '');
+	assert.equal(writeRes.success, true);
+	assert.equal(ubusCalls.ipadd, 1, 'write RPC must execute exactly once on ubus');
+	const sentFrames = sock.sent.map((x) => {
+		try { return JSON.parse(x); } catch (_) { return {}; }
+	});
+	assert.ok(!sentFrames.some((f) => f.type === 'rpc'), 'zero invented WS RPC frames');
+	assert.ok(!sentFrames.some((f) => f.method === 'selfcheck' || f.method === 'ipadd'), 'no RPC method over WS');
+	assert.equal(ubusCalls.ipadd, 1, 'no WS write retry/double execution');
+});
+
+await checkAsync('P6.36d working WS drop reconnects with capped exponential backoff; 4001/pagehide stop cleanly', async () => {
+	const t = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const ws = makeRecordingWebSocket();
+	t.sb.ctx.WebSocket = ws.WebSocketImpl;
+	t.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_reconnect';
+	const zrpcWs = t.sb.load('zora.rpc');
+	const first = ws.instances[0];
+	first.onopen();
+	first.onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcWs.getTransportStatus(), 'ws');
+
+	// Authenticated socket drops -> ubus immediately + handlers cleaned + 1s backoff.
+	first.onclose({ code: 1006 });
+	assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+	assert.equal(first.onopen, null);
+	assert.equal(first.onmessage, null);
+	assert.equal(first.onerror, null);
+	assert.equal(first.onclose, null);
+	assert.equal(t.timers.pendingCount(), 1);
+	// Reconnect network failures follow 1s,2s,4s,8s,16s,30s,30s cap.
+	const expectedDelays = [1000, 2000, 4000, 8000, 16000, 30000, 30000];
+	for (const delay of expectedDelays) {
+		const before = ws.instances.length;
+		t.timers.advance(delay - 1);
+		assert.equal(ws.instances.length, before, `reconnect too early before ${delay}ms`);
+		t.timers.advance(1);
+		assert.equal(ws.instances.length, before + 1, `missing reconnect after ${delay}ms`);
+		const attempt = ws.instances[ws.instances.length - 1];
+		attempt.onclose({ code: 1006 });
+	}
+	// Next reconnect after the 30s cap authenticates successfully.
+	const afterCap = ws.instances.length;
+	t.timers.advance(30000);
+	assert.equal(ws.instances.length, afterCap + 1, 'reconnect after capped 30s backoff');
+	const last = ws.instances[ws.instances.length - 1];
+	last.onopen();
+	last.onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcWs.getTransportStatus(), 'ws');
+	// auth_ok resets backoff back to 1s.
+	last.onclose({ code: 1006 });
+	const beforeReset = ws.instances.length;
+	t.timers.advance(999);
+	assert.equal(ws.instances.length, beforeReset);
+	t.timers.advance(1);
+	assert.equal(ws.instances.length, beforeReset + 1, 'auth_ok must reset reconnect backoff to 1s');
+	// Reconnect auth timeout latches permanent fallback (no ongoing 429 DoS).
+	const authAttempt = ws.instances[ws.instances.length - 1];
+	authAttempt.onopen();
+	t.timers.advance(1500);
+	assert.equal(zrpcWs.getTransportStatus(), 'ubus');
+	assert.equal(t.timers.pendingCount(), 0, 'reconnect auth failure must not reschedule');
+	const countAfterLatch = ws.instances.length;
+	t.timers.advance(60000);
+	assert.equal(ws.instances.length, countAfterLatch);
+
+	// 4001 after a working stream also latches permanent fallback.
+	const t2 = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const ws2 = makeRecordingWebSocket();
+	t2.sb.ctx.WebSocket = ws2.WebSocketImpl;
+	t2.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_4001';
+	const zrpc2 = t2.sb.load('zora.rpc');
+	ws2.instances[0].onopen();
+	ws2.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpc2.getTransportStatus(), 'ws');
+	ws2.instances[0].onclose({ code: 4001 });
+	assert.equal(zrpc2.getTransportStatus(), 'ubus');
+	assert.equal(t2.timers.pendingCount(), 0);
+	t2.timers.advance(60000);
+	assert.equal(ws2.instances.length, 1, '4001 after drop must not reconnect');
+	assert.equal(ws2.instances[0].onclose, null);
+
+	// Static single-use ?ticket= connects once and latches on drop (burned ticket must not reconnect).
+	const staticTicket = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const wsST = makeRecordingWebSocket();
+	staticTicket.sb.ctx.WebSocket = wsST.WebSocketImpl;
+	staticTicket.sb.ctx.__ZORA_WS_TICKET = 'single-use-ticket';
+	const zrpcST = staticTicket.sb.load('zora.rpc');
+	assert.equal(wsST.instances.length, 1);
+	assert.equal(wsST.instances[0].url, 'ws://router.lan/api/v1/ws?ticket=single-use-ticket');
+	wsST.instances[0].onopen();
+	wsST.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	assert.equal(zrpcST.getTransportStatus(), 'ws');
+	wsST.instances[0].onclose({ code: 1006 });
+	assert.equal(zrpcST.getTransportStatus(), 'ubus');
+	assert.equal(staticTicket.timers.pendingCount(), 0, 'static single-use ticket must latch with zero reconnect timer');
+	staticTicket.timers.advance(120000);
+	assert.equal(wsST.instances.length, 1, 'burned static ticket must never reconnect');
+	// Explicit URL with existing ?ticket= plus __ZORA_WS_TICKET must not duplicate ticket=.
+	const noDup = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/cgi-bin/luci/admin/zora' });
+	const wsND = makeRecordingWebSocket();
+	noDup.sb.ctx.WebSocket = wsND.WebSocketImpl;
+	noDup.sb.ctx.__ZORA_WS_URL = 'ws://router.lan/api/v1/ws?ticket=already';
+	noDup.sb.ctx.__ZORA_WS_TICKET = 'ignored-dup';
+	noDup.sb.load('zora.rpc');
+	assert.equal(wsND.instances.length, 1);
+	assert.equal(wsND.instances[0].url, 'ws://router.lan/api/v1/ws?ticket=already', 'must not append duplicate ticket=');
+
+	// pagehide clears pending reconnect timers and closes the socket.
+	const t3 = makeWsSandbox({ protocol: 'http:', host: 'router.lan', pathname: '/panel' });
+	const ws3 = makeRecordingWebSocket();
+	t3.sb.ctx.WebSocket = ws3.WebSocketImpl;
+	t3.sb.ctx.__ZORA_WS_TOKEN = 'zora_tok_pagehide';
+	const zrpc3 = t3.sb.load('zora.rpc');
+	ws3.instances[0].onopen();
+	ws3.instances[0].onmessage({ data: JSON.stringify({ type: 'auth_ok', scope: 'readonly' }) });
+	ws3.instances[0].onclose({ code: 1006 });
+	assert.equal(t3.timers.pendingCount(), 1);
+	t3.bus.fire('pagehide');
+	assert.equal(t3.timers.pendingCount(), 0, 'pagehide must clear reconnect timer');
+	assert.equal(zrpc3.getTransportStatus(), 'ubus');
+	const countBeforeAdvance = ws3.instances.length;
+	t3.timers.advance(120000);
+	assert.equal(ws3.instances.length, countBeforeAdvance, 'pagehide must prevent future reconnects');
+});
+
+await checkAsync('P6.36f settings lazy tabs avoid double/async A->B->A renders, poll-changed never loads logs, and revert/destroy are safe', async () => {
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	assert.ok(settingsSrc.includes('return this.renderSection(this.section, true);'), 'revertDirtyChanges must route through renderSection');
+
+	// 1) Double-click while the same tab is loading -> one render only.
+	const required1 = [];
+	const appDef = deferred();
+	const sb1 = createLuciSandbox({
+		requireHandler: (modName) => {
+			required1.push(modName);
+			if (modName === 'zora.settings.appearance') return appDef.promise;
+			return Promise.resolve({});
+		}
+	});
+	const mod1 = sb1.load('zora.settings', ['settingsProto']);
+	const ctrl1 = mod1.exports.create({ section: 'appearance' });
+	ctrl1.hostEl = makeFakeElement('div');
+	ctrl1.bodyEl = makeFakeElement('div');
+	ctrl1.hostEl.querySelector = () => null;
+	ctrl1.bodyEl.querySelector = () => null;
+	const p1 = ctrl1.switchSection('appearance', true);
+	const p2 = ctrl1.switchSection('appearance', true);
+	await flushMicrotasks(3);
+	assert.deepEqual(required1, ['zora.settings.appearance'], 'concurrent opens share one lazy require');
+	appDef.resolve({ renderAppearance: function() { this._appRenders = (this._appRenders || 0) + 1; return 'app'; } });
+	await Promise.all([p1, p2]);
+	assert.equal(ctrl1._appRenders, 1, 'double-click must not render twice');
+
+	// 2) A -> B -> A mid-load: only the final A request renders; stale B/A resolutions ignored.
+	const required2 = [];
+	const appDef2 = deferred();
+	const guardDef2 = deferred();
+	const sb2 = createLuciSandbox({
+		requireHandler: (modName) => {
+			required2.push(modName);
+			if (modName === 'zora.settings.appearance') return appDef2.promise;
+			if (modName === 'zora.settings.guard') return guardDef2.promise;
+			return Promise.resolve({});
+		}
+	});
+	const mod2 = sb2.load('zora.settings', ['settingsProto']);
+	const ctrl2 = mod2.exports.create({ section: 'appearance' });
+	ctrl2.hostEl = makeFakeElement('div');
+	ctrl2.bodyEl = makeFakeElement('div');
+	ctrl2.hostEl.querySelector = () => null;
+	ctrl2.bodyEl.querySelector = () => null;
+	const pa = ctrl2.switchSection('appearance', true);
+	const pb = ctrl2.switchSection('guard', true);
+	const pa2 = ctrl2.switchSection('appearance', true);
+	await flushMicrotasks(3);
+	assert.deepEqual(required2, ['zora.settings.appearance', 'zora.settings.guard']);
+	guardDef2.resolve({ renderGuard: function() { this._guardRenders = (this._guardRenders || 0) + 1; return 'guard'; } });
+	await flushMicrotasks();
+	assert.equal(ctrl2._guardRenders || 0, 0, 'stale guard load must not render after A->B->A');
+	appDef2.resolve({
+		renderAppearance: function() { this._appRenders = (this._appRenders || 0) + 1; return 'app'; },
+		syncAppearanceSegments: function() { this._syncApp = (this._syncApp || 0) + 1; }
+	});
+	await Promise.all([pa, pb, pa2]);
+	assert.equal(ctrl2._appRenders, 1, 'only final A render happens');
+	assert.equal(ctrl2._guardRenders || 0, 0);
+
+	// 3) zora:poll-changed must never defeat lazy loading of logs.
+	const required3 = [];
+	const sb3 = createLuciSandbox({
+		requireHandler: (modName) => {
+			required3.push(modName);
+			return {
+				renderAppearance: function() { this._appRenders3 = (this._appRenders3 || 0) + 1; return 'appearance'; },
+				syncAppearanceSegments: function() { this._syncApp3 = (this._syncApp3 || 0) + 1; }
+			};
+		}
+	});
+	const bus3 = installTestEventBus(sb3.ctx);
+	const mod3 = sb3.load('zora.settings', ['settingsProto']);
+	const ctrl3 = mod3.exports.create({ section: 'appearance' });
+	const host3 = makeFakeElement('div');
+	host3.hidden = false;
+	host3.querySelector = () => null;
+	ctrl3.mount(host3, 'appearance');
+	await flushMicrotasks();
+	assert.deepEqual(required3, ['zora.settings.appearance']);
+	bus3.fire('zora:poll-changed', { detail: { key: 'poll_sec' } });
+	bus3.fire('zora:poll-changed', { detail: { key: 'evlog_poll_sec' } });
+	bus3.fire('zora:theme-changed');
+	await flushMicrotasks();
+	assert.deepEqual(required3, ['zora.settings.appearance'], 'poll-changed/theme-changed must not load lazy logs module');
+	assert.equal(ctrl3._syncApp3, 3, 'appearance sync runs when appearance already loaded');
+	const rendersBeforeRevert = ctrl3._appRenders3 || 0;
+	await ctrl3.revertDirtyChanges();
+	assert.equal(ctrl3._appRenders3, rendersBeforeRevert + 1, 'revertDirtyChanges must re-render via renderSection');
+	assert.equal(bus3.count('zora:open-settings'), 1);
+	ctrl3.destroy();
+	assert.equal(bus3.count('zora:open-settings'), 0, 'destroy must remove _onOpenSettings listener');
+	assert.equal(bus3.count('zora:open-logs'), 0, 'destroy must remove _onOpenLogs listener');
+	// destroyed controller never renders again.
+	const seqBefore = ctrl3._renderSeq;
+	await ctrl3.renderSection('appearance', true);
+	assert.equal(ctrl3._renderSeq, seqBefore, 'destroyed controller ignores renderSection');
 });
 
 // ============================================================================

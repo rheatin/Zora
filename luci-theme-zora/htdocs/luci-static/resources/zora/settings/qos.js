@@ -35,105 +35,15 @@ function getDscpOptions() {
 	];
 }
 
-function normGameMode(m) {
-	if (m === 'both' || m === 'or') return 'or';
-	if (m === 'and' || m === 'small' || m === 'ports') return m;
-	return 'or';
-}
+var normGameMode = S.normGameMode;
+
 function gamePortPlaceholder(mode) {
 	var m = normGameMode(mode);
 	if (m === 'and') return L('!443, !53 或 3074, 27015-27030', '!443, !53 or 3074, 27015-27030');
 	if (m === 'small') return L('仅小包模式无需端口', 'Not used in Small Pkts mode');
 	return '3074, 27015-27030 | !443, !53 | tcp:7000-7100';
 }
-function parseGameExprPreview(mode, maxLen, rawExpr) {
-	var m = normGameMode(mode), mlStr = String(maxLen == null ? '' : maxLen).trim(), ml = 0;
-	if (m !== 'ports') {
-		if (!/^\d+$/.test(mlStr) || Number(mlStr) > 1500)
-			return { ok: false, error: L('小包阈值需为 0-1500 的整数', 'Threshold must be an integer 0-1500') };
-		ml = Number(mlStr);
-	}
-	var fmtBranch = function(b) {
-		var proto = (b.proto || 'udp').toUpperCase(), parts = [];
-		if (b.lenVal != null) parts.push(proto + ' ' + (b.lenOp || '<') + ' ' + b.lenVal + 'B');
-		if (b.posPorts.length) parts.push((parts.length ? '' : (proto + ' ')) + L('端口 ', 'port ') + b.posPorts.join(', '));
-		if (b.negPorts.length) parts.push((parts.length ? '' : (proto + ' ')) + L('端口 ≠ ', 'port ≠ ') + b.negPorts.join(', '));
-		return parts.length ? parts.join(L(' 且 ', ' AND ')) : proto;
-	};
-	if (m === 'small') {
-		if (ml <= 0) return { ok: true, rules: [], text: L('阈值为 0，不会生成游戏优先规则', 'Threshold is 0; no rules generated') };
-		var smRule = { proto: 'udp', lenOp: '<', lenVal: ml, posPorts: [], negPorts: [] };
-		return { ok: true, rules: [smRule], text: L('1 条规则：', '1 rule: ') + fmtBranch(smRule) };
-	}
-	var expr = String(rawExpr == null ? '' : rawExpr).trim(), parsedBranches = [];
-	if (expr) {
-		var rawBranches = expr.replace(/(^|\s)OR(?=\s|$)/gi, '$1|').split('|');
-		for (var bi = 0; bi < rawBranches.length; bi++) {
-			var brStr = rawBranches[bi].trim();
-			if (!brStr) return { ok: false, error: L('OR / | 两侧不能为空', 'Empty branch around | or OR') };
-			var clauses = brStr.replace(/(^|\s)AND(?=\s|$)/gi, '$1&').split('&');
-			var br = { proto: null, lenOp: null, lenVal: null, posPorts: [], negPorts: [] };
-			for (var ci = 0; ci < clauses.length; ci++) {
-				var clStr = clauses[ci].trim();
-				if (!clStr) return { ok: false, error: L('AND / & 两侧不能为空', 'Empty predicate around & or AND') };
-				var toks = clStr.replace(/\blen\s*(<=?)\s*(\d+)\b/gi, 'len$1$2').replace(/\b(tcp|udp):\s+(?=!|\d)/gi, '$1:').split(/[\s,]+/).filter(Boolean);
-				if (!toks.length) return { ok: false, error: L('AND / & 两侧不能为空', 'Empty predicate around & or AND') };
-				for (var ti = 0; ti < toks.length; ti++) {
-					var tok = toks[ti];
-					if (/^len/i.test(tok)) {
-						var lm = tok.match(/^len(<=?)(\d+)$/i);
-						if (!lm) return { ok: false, error: L('包长语法无效，请使用 len<N 或 len<=N (64-1500): ', 'Invalid length predicate, use len<N or len<=N (64-1500): ') + tok };
-						var lv = Number(lm[2]);
-						if (lv < 64 || lv > 1500) return { ok: false, error: L('包长上限需在 64-1500 之间: ', 'Length limit must be 64-1500: ') + tok };
-						br.lenOp = lm[1]; br.lenVal = lv; continue;
-					}
-					var neg = false, body = tok, tokProto = null, leadNeg = body.match(/^(!=?)(.+)$/);
-					if (leadNeg && /^(?:tcp|udp):/i.test(leadNeg[2])) { neg = true; body = leadNeg[2]; }
-					var colonIdx = body.indexOf(':');
-					if (colonIdx !== -1) {
-						var pfx = body.slice(0, colonIdx).toLowerCase();
-						if (pfx !== 'tcp' && pfx !== 'udp') return { ok: false, error: L('仅支持 udp: 或 tcp: 协议前缀: ', 'Only udp: or tcp: prefix supported: ') + tok };
-						tokProto = pfx; body = body.slice(colonIdx + 1);
-					}
-					if (!neg) {
-						if (body.indexOf('!=') === 0) { neg = true; body = body.slice(2); }
-						else if (body.indexOf('!') === 0) { neg = true; body = body.slice(1); }
-					}
-					var pm = body.match(/^(\d{1,5})(?:-(\d{1,5}))?$/);
-					if (!pm) return { ok: false, error: L('端口或表达式无效 (1-65535): ', 'Invalid port or expression (1-65535): ') + tok };
-					var lo = Number(pm[1]), hi = pm[2] ? Number(pm[2]) : lo;
-					if (lo < 1 || hi > 65535 || lo > hi) return { ok: false, error: L('端口范围无效 (1-65535): ', 'Invalid port range (1-65535): ') + tok };
-					var effProto = tokProto || br.proto || 'udp';
-					if (br.proto && br.proto !== effProto) return { ok: false, error: L('同一 AND 分支不能混用 tcp: 和 udp:，请用 | 或 OR 拆开', 'Cannot mix tcp: and udp: in the same AND branch; split with | or OR') };
-					br.proto = effProto;
-					var pText = pm[2] ? (lo + '-' + hi) : String(lo);
-					(neg ? br.negPorts : br.posPorts).push(pText);
-				}
-			}
-			if (!br.proto) br.proto = 'udp';
-			parsedBranches.push(br);
-		}
-	}
-	var rules = [];
-	if (m === 'and') {
-		if (parsedBranches.length) {
-			for (var ai = 0; ai < parsedBranches.length; ai++) {
-				var ab = parsedBranches[ai];
-				if (ab.lenVal == null && ml > 0) { ab.lenOp = '<'; ab.lenVal = ml; }
-				rules.push(ab);
-			}
-		} else if (ml > 0) rules.push({ proto: 'udp', lenOp: '<', lenVal: ml, posPorts: [], negPorts: [] });
-	} else if (m === 'or') {
-		if (ml > 0) rules.push({ proto: 'udp', lenOp: '<', lenVal: ml, posPorts: [], negPorts: [] });
-		for (var oi = 0; oi < parsedBranches.length; oi++) rules.push(parsedBranches[oi]);
-	} else rules = parsedBranches;
-	if (!rules.length) return {
-		ok: true, rules: [],
-		text: m === 'ports' ? L('尚未填写端口表达式（不会为该设备生成规则）', 'No port expression set (no rules for this device)') : L('当前条件为空，不会生成规则', 'Empty conditions; no rules generated')
-	};
-	var head = rules.length === 1 ? L('1 条规则：', '1 rule: ') : L(rules.length + ' 条规则 (OR)：', rules.length + ' rules (OR): ');
-	return { ok: true, rules: rules, text: head + rules.map(fmtBranch).join(L(' ｜ ', ' | ')) };
-}
+var parseGameExprPreview = S.parseGameExprPreview;
 
 function renderGameGuideHtml() {
 	var examples = [

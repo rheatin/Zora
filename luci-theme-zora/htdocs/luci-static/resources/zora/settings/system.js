@@ -1387,9 +1387,10 @@ return baseclass.extend({
 				var sqliteOnly = !!(caps && (caps.sqlite_only === true || caps.history_mode === 'sqlite'))
 					|| !!(st && (st.sqlite_only === true || st.history_mode === 'sqlite'))
 					|| (hasItems && st.items.some(function(i) { return !!(i && i.id === 'history_db' && i.sqlite_only === true); }));
+				var isTiny = !!((caps && caps.storage_tier === 'tiny') || (st && st.storage_tier === 'tiny'));
 				var hasSqlite = hasHistoryDb || supports1s || sqliteOnly || !hasItems;
-				var has1s = supports1s || (!capsLoaded && hasSqlite && !sqliteOnly);
-				return { hasSqlite: hasSqlite, has1s: has1s, sqliteOnly: sqliteOnly };
+				var has1s = !isTiny && (supports1s || (!capsLoaded && hasSqlite && !sqliteOnly));
+				return { hasSqlite: hasSqlite, has1s: has1s, sqliteOnly: sqliteOnly, isTiny: isTiny };
 			};
 			// Empirically calibrated x86_64-musl (mallocng) VmRSS, SQLite WAL & gzip archive model (R^2 >= 0.998)
 			var calcPolicyBudget = function(p) {

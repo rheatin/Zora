@@ -14,60 +14,7 @@ var esc = S.esc, safeCall = S.safeCall, fmtBytes = S.fmtBytes, toast = S.toast, 
    palette.js helpers and the backend iface_colors schema stay ready for that wiring. */
 var ENABLE_IFACE_COLOR_UI = false;
 
-function clampColorNum(v, min, max) {
-	var n = Number(v);
-	if (!isFinite(n)) return min;
-	return n < min ? min : (n > max ? max : n);
-}
-function rgbToHex(r, g, b) {
-	var h2 = function(v) {
-		var n = Math.round(clampColorNum(v, 0, 255));
-		var s = n.toString(16).toUpperCase();
-		return s.length < 2 ? ('0' + s) : s;
-	};
-	return '#' + h2(r) + h2(g) + h2(b);
-}
-function hexToRgb(hex) {
-	var s = String(hex == null ? '' : hex).trim();
-	if (!/^#[0-9a-fA-F]{6}$/.test(s)) return null;
-	var n = parseInt(s.slice(1), 16);
-	return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
-}
-function rgbToHsv(r, g, b) {
-	var rr = clampColorNum(r, 0, 255) / 255, gg = clampColorNum(g, 0, 255) / 255, bb = clampColorNum(b, 0, 255) / 255;
-	var max = Math.max(rr, gg, bb), min = Math.min(rr, gg, bb), d = max - min, h = 0;
-	if (d > 0) {
-		if (max === rr) h = ((gg - bb) / d) % 6;
-		else if (max === gg) h = (bb - rr) / d + 2;
-		else h = (rr - gg) / d + 4;
-		h *= 60;
-		if (h < 0) h += 360;
-	}
-	return { h: clampColorNum(h, 0, 360), s: clampColorNum(max > 0 ? d / max : 0, 0, 1), v: clampColorNum(max, 0, 1) };
-}
-function hsvToRgb(h, s, v) {
-	var hh = clampColorNum(h, 0, 360) % 360;
-	if (hh < 0) hh += 360;
-	var ss = clampColorNum(s, 0, 1), vv = clampColorNum(v, 0, 1);
-	var c = vv * ss, x = c * (1 - Math.abs(((hh / 60) % 2) - 1)), m = vv - c;
-	var r = 0, g = 0, b = 0;
-	if (hh < 60) { r = c; g = x; b = 0; }
-	else if (hh < 120) { r = x; g = c; b = 0; }
-	else if (hh < 180) { r = 0; g = c; b = x; }
-	else if (hh < 240) { r = 0; g = x; b = c; }
-	else if (hh < 300) { r = x; g = 0; b = c; }
-	else { r = c; g = 0; b = x; }
-	return { r: Math.round((r + m) * 255), g: Math.round((g + m) * 255), b: Math.round((b + m) * 255) };
-}
-function hsvToHex(h, s, v) {
-	var c = hsvToRgb(h, s, v);
-	return rgbToHex(c.r, c.g, c.b);
-}
-function hexToHsv(hex) {
-	var c = hexToRgb(hex);
-	if (!c) return { h: 0, s: 0, v: 0 };
-	return rgbToHsv(c.r, c.g, c.b);
-}
+var clampColorNum = S.clampColorNum, rgbToHex = S.rgbToHex, hexToRgb = S.hexToRgb, rgbToHsv = S.rgbToHsv, hsvToRgb = S.hsvToRgb, hsvToHex = S.hsvToHex, hexToHsv = S.hexToHsv;
 
 return baseclass.extend({
 	rgbToHex: rgbToHex,
