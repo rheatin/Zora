@@ -2892,7 +2892,28 @@ fn format_game_expr(parsed: &ParsedGameExpr) -> String {
     bparts.join(" | ")
 }
 
-fn render_game_branch(ip: &str, br: &GameBranch, tag: &str) -> String {
+fn normalize_game_dscp(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ef" => Some("ef"),
+        "cs4" => Some("cs4"),
+        "af41" => Some("af41"),
+        "cs0" => Some("cs0"),
+        "cs1" => Some("cs1"),
+        _ => None,
+    }
+}
+
+fn sanitize_game_note(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect()
+}
+
+fn render_game_branch(ip: &str, dscp: &str, br: &GameBranch, tag: &str) -> String {
     let l4 = if br.proto.is_empty() {
         "udp"
     } else {
@@ -2924,7 +2945,7 @@ fn render_game_branch(ip: &str, br: &GameBranch, tag: &str) -> String {
     if let Some(ne) = set_expr(&br.neg, "!= ") {
         parts.push(ne);
     }
-    parts.push(format!("ip dscp set {GAME_DSCP}"));
+    parts.push(format!("ip dscp set {dscp}"));
     parts.push(format!("counter comment \"{}\"", sanitize_nft_comment(tag)));
     parts.join(" ")
 }
@@ -2938,7 +2959,7 @@ fn parse_game_devices(raw: &Value, default_mode: &str) -> Result<Vec<Value>, Str
     };
 
     let mut clean_devs = Vec::new();
-    let mut seen_ip = HashSet::new();
+    let mut seen_ip_dscp: HashSet<(String, String)> = HashSet::new();
 
     match normalized_val {
         Value::Array(arr) => {
@@ -2952,8 +2973,15 @@ fn parse_game_devices(raw: &Value, default_mode: &str) -> Result<Vec<Value>, Str
                         let Some(nip) = normalize_ipv4(raw_ip) else {
                             return Err(format!("invalid device IP: {raw_ip}"));
                         };
-                        if !seen_ip.insert(nip.clone()) {
-                            return Err(format!("duplicate device IP: {nip}"));
+                        let dscp = match obj.get("dscp") {
+                            None | Some(Value::Null) => GAME_DSCP,
+                            Some(Value::String(s)) if s.trim().is_empty() => GAME_DSCP,
+                            Some(Value::String(s)) => normalize_game_dscp(s)
+                                .ok_or_else(|| format!("invalid dscp: {s}"))?,
+                            Some(other) => return Err(format!("invalid dscp: {other}")),
+                        };
+                        if !seen_ip_dscp.insert((nip.clone(), dscp.to_string())) {
+                            return Err(format!("duplicate device rule: {nip} ({dscp})"));
                         }
                         let mode = match obj.get("mode").and_then(Value::as_str) {
                             Some(m) if !m.trim().is_empty() => normalize_game_mode(m)
@@ -2964,6 +2992,13 @@ fn parse_game_devices(raw: &Value, default_mode: &str) -> Result<Vec<Value>, Str
                         entry.insert("ip".to_string(), Value::String(nip));
                         if let Some(name) = obj.get("name").and_then(Value::as_str) {
                             entry.insert("name".to_string(), Value::String(name.to_string()));
+                        }
+                        entry.insert("dscp".to_string(), Value::String(dscp.to_string()));
+                        if let Some(note_raw) = obj.get("note").and_then(Value::as_str) {
+                            let note = sanitize_game_note(note_raw);
+                            if !note.is_empty() {
+                                entry.insert("note".to_string(), Value::String(note));
+                            }
                         }
                         entry.insert("mode".to_string(), Value::String(mode.to_string()));
                         if let Some(ml_v) = obj.get("max_len").filter(|v| !v.is_null()) {
@@ -2996,11 +3031,12 @@ fn parse_game_devices(raw: &Value, default_mode: &str) -> Result<Vec<Value>, Str
                         let Some(nip) = normalize_ipv4(&s) else {
                             return Err(format!("invalid device IP: {s}"));
                         };
-                        if !seen_ip.insert(nip.clone()) {
-                            return Err(format!("duplicate device IP: {nip}"));
+                        if !seen_ip_dscp.insert((nip.clone(), GAME_DSCP.to_string())) {
+                            return Err(format!("duplicate device rule: {nip} ({GAME_DSCP})"));
                         }
                         clean_devs.push(json!({
                             "ip": nip,
+                            "dscp": GAME_DSCP,
                             "mode": default_mode,
                             "extra_ports": "",
                         }));
@@ -3019,9 +3055,10 @@ fn parse_game_devices(raw: &Value, default_mode: &str) -> Result<Vec<Value>, Str
                 let Some(nip) = normalize_ipv4(ip) else {
                     return Err(format!("invalid device IP: {ip}"));
                 };
-                if seen_ip.insert(nip.clone()) {
+                if seen_ip_dscp.insert((nip.clone(), GAME_DSCP.to_string())) {
                     clean_devs.push(json!({
                         "ip": nip,
+                        "dscp": GAME_DSCP,
                         "mode": default_mode,
                         "extra_ports": "",
                     }));
@@ -3125,6 +3162,7 @@ fn render_game_qos_rules(
         .unwrap_or(512);
 
     if let Some(devs) = cfg.get("devices").and_then(Value::as_array) {
+        let mut seen_rule: HashSet<String> = HashSet::new();
         for dev in devs {
             let Some(ip) = dev
                 .get("ip")
@@ -3132,6 +3170,17 @@ fn render_game_qos_rules(
                 .and_then(normalize_ipv4)
             else {
                 continue;
+            };
+            let dscp = dev
+                .get("dscp")
+                .and_then(Value::as_str)
+                .and_then(normalize_game_dscp)
+                .unwrap_or(GAME_DSCP);
+            let is_ef = dscp == GAME_DSCP;
+            let tag_pfx = if is_ef {
+                "game:".to_string()
+            } else {
+                format!("game:{dscp}:")
             };
             let mode = dev
                 .get("mode")
@@ -3149,13 +3198,12 @@ fn render_game_qos_rules(
                 .map(|p| p.branches)
                 .unwrap_or_default();
 
-            let mut seen_rule: HashSet<String> = HashSet::new();
             let mut emit_branch = |br: &GameBranch, tag: &str| {
                 if !br.len_val.is_some_and(|v| v > 0) && br.pos.is_empty() && br.neg.is_empty() {
                     return;
                 }
                 let key = format!(
-                    "{}|{}|{}|{}|{}",
+                    "{ip}|{dscp}|{}|{}|{}|{}|{}",
                     br.proto,
                     br.len_op.as_deref().unwrap_or(""),
                     br.len_val.map(|v| v.to_string()).unwrap_or_default(),
@@ -3165,7 +3213,7 @@ fn render_game_qos_rules(
                 if !seen_rule.insert(key) {
                     return;
                 }
-                let rule = render_game_branch(&ip, br, tag);
+                let rule = render_game_branch(&ip, dscp, br, tag);
                 lines.push(format!("\t\t{rule}"));
                 game_rules.push(rule);
             };
@@ -3177,15 +3225,15 @@ fn render_game_qos_rules(
                     br.proto.as_str()
                 };
                 if br.len_val.is_some() && (!br.pos.is_empty() || !br.neg.is_empty()) {
-                    format!("game:{l4}-and:{ip}")
+                    format!("{tag_pfx}{l4}-and:{ip}")
                 } else if br.len_val.is_some() {
-                    format!("game:{l4}:{ip}")
+                    format!("{tag_pfx}{l4}:{ip}")
                 } else if !br.neg.is_empty() && br.pos.is_empty() {
-                    format!("game:{l4}-except:{ip}")
+                    format!("{tag_pfx}{l4}-except:{ip}")
                 } else if l4 == "tcp" {
-                    format!("game:tcp:{ip}")
+                    format!("{tag_pfx}tcp:{ip}")
                 } else {
-                    format!("game:udp-ports:{ip}")
+                    format!("{tag_pfx}udp-ports:{ip}")
                 }
             };
 
@@ -3199,14 +3247,16 @@ fn render_game_qos_rules(
                             pos: Vec::new(),
                             neg: Vec::new(),
                         };
-                        emit_branch(&br, &format!("game:udp:{ip}"));
+                        emit_branch(&br, &format!("{tag_pfx}udp:{ip}"));
                     }
                 }
                 "and" => {
-                    let src_branches = if !branches.is_empty() {
+                    let src_branches: &[GameBranch] = if !branches.is_empty() {
                         &branches
-                    } else {
+                    } else if is_ef {
                         &global_extra_branches
+                    } else {
+                        &[]
                     };
                     if !src_branches.is_empty() {
                         for br in src_branches {
@@ -3232,10 +3282,10 @@ fn render_game_qos_rules(
                                 pos: br.pos.clone(),
                                 neg: br.neg.clone(),
                             };
-                            let tag = format!("game:{}-and:{ip}", ebr.proto);
+                            let tag = format!("{tag_pfx}{}-and:{ip}", ebr.proto);
                             emit_branch(&ebr, &tag);
                         }
-                    } else if !app_udp_pos.is_empty() {
+                    } else if is_ef && !app_udp_pos.is_empty() {
                         let br = GameBranch {
                             proto: "udp".to_string(),
                             len_op: (max_len > 0).then(|| "<".to_string()),
@@ -3243,7 +3293,7 @@ fn render_game_qos_rules(
                             pos: app_udp_pos.clone(),
                             neg: Vec::new(),
                         };
-                        emit_branch(&br, &format!("game:udp-and:{ip}"));
+                        emit_branch(&br, &format!("{tag_pfx}udp-and:{ip}"));
                     } else if max_len > 0 {
                         let br = GameBranch {
                             proto: "udp".to_string(),
@@ -3252,13 +3302,18 @@ fn render_game_qos_rules(
                             pos: Vec::new(),
                             neg: Vec::new(),
                         };
-                        emit_branch(&br, &format!("game:udp-and:{ip}"));
+                        emit_branch(&br, &format!("{tag_pfx}udp-and:{ip}"));
                     }
                 }
                 "ports" => {
                     let mut neg_only_udp = false;
                     let mut neg_only_tcp = false;
-                    for list in [&branches, &global_extra_branches] {
+                    let lists: [&[GameBranch]; 2] = if is_ef {
+                        [branches.as_slice(), global_extra_branches.as_slice()]
+                    } else {
+                        [branches.as_slice(), &[]]
+                    };
+                    for list in lists {
                         for br in list {
                             emit_branch(br, &branch_tag(br));
                             if !br.neg.is_empty() && br.pos.is_empty() && br.len_val.is_none() {
@@ -3270,7 +3325,8 @@ fn render_game_qos_rules(
                             }
                         }
                     }
-                    if !app_udp_pos.is_empty() && !neg_only_udp {
+                    // Auto-inject AppID game ports ONLY for EF tier; non-EF (video/bulk) must never tag game ports.
+                    if is_ef && !app_udp_pos.is_empty() && !neg_only_udp {
                         let br = GameBranch {
                             proto: "udp".to_string(),
                             len_op: None,
@@ -3278,9 +3334,9 @@ fn render_game_qos_rules(
                             pos: app_udp_pos.clone(),
                             neg: Vec::new(),
                         };
-                        emit_branch(&br, &format!("game:udp-ports:{ip}"));
+                        emit_branch(&br, &format!("{tag_pfx}udp-ports:{ip}"));
                     }
-                    if !app_tcp_pos.is_empty() && !neg_only_tcp {
+                    if is_ef && !app_tcp_pos.is_empty() && !neg_only_tcp {
                         let br = GameBranch {
                             proto: "tcp".to_string(),
                             len_op: None,
@@ -3288,7 +3344,7 @@ fn render_game_qos_rules(
                             pos: app_tcp_pos.clone(),
                             neg: Vec::new(),
                         };
-                        emit_branch(&br, &format!("game:tcp:{ip}"));
+                        emit_branch(&br, &format!("{tag_pfx}tcp:{ip}"));
                     }
                 }
                 _ => {
@@ -3301,33 +3357,35 @@ fn render_game_qos_rules(
                             pos: Vec::new(),
                             neg: Vec::new(),
                         };
-                        emit_branch(&br, &format!("game:udp:{ip}"));
+                        emit_branch(&br, &format!("{tag_pfx}udp:{ip}"));
                     }
                     for br in &branches {
                         emit_branch(br, &branch_tag(br));
                     }
-                    for br in &global_extra_branches {
-                        emit_branch(br, &branch_tag(br));
-                    }
-                    if !app_udp_pos.is_empty() {
-                        let br = GameBranch {
-                            proto: "udp".to_string(),
-                            len_op: None,
-                            len_val: None,
-                            pos: app_udp_pos.clone(),
-                            neg: Vec::new(),
-                        };
-                        emit_branch(&br, &format!("game:udp-ports:{ip}"));
-                    }
-                    if !app_tcp_pos.is_empty() {
-                        let br = GameBranch {
-                            proto: "tcp".to_string(),
-                            len_op: None,
-                            len_val: None,
-                            pos: app_tcp_pos.clone(),
-                            neg: Vec::new(),
-                        };
-                        emit_branch(&br, &format!("game:tcp:{ip}"));
+                    if is_ef {
+                        for br in &global_extra_branches {
+                            emit_branch(br, &branch_tag(br));
+                        }
+                        if !app_udp_pos.is_empty() {
+                            let br = GameBranch {
+                                proto: "udp".to_string(),
+                                len_op: None,
+                                len_val: None,
+                                pos: app_udp_pos.clone(),
+                                neg: Vec::new(),
+                            };
+                            emit_branch(&br, &format!("{tag_pfx}udp-ports:{ip}"));
+                        }
+                        if !app_tcp_pos.is_empty() {
+                            let br = GameBranch {
+                                proto: "tcp".to_string(),
+                                len_op: None,
+                                len_val: None,
+                                pos: app_tcp_pos.clone(),
+                                neg: Vec::new(),
+                            };
+                            emit_branch(&br, &format!("{tag_pfx}tcp:{ip}"));
+                        }
                     }
                 }
             }
@@ -4144,6 +4202,102 @@ mod tests {
         assert!(nft.contains("ip saddr 192.168.1.70 meta l4proto udp meta length < 512 ip dscp set ef"));
         assert!(nft.contains("ip saddr 192.168.1.70 meta l4proto udp udp dport 3074 ip dscp set ef"));
         assert!(nft.contains("ip saddr 192.168.1.70 meta l4proto tcp tcp dport 8080-8090 ip dscp set ef"));
+    }
+
+    #[tokio::test]
+    async fn test_gameqosset_custom_dscp_tiers_multitier_note_and_non_ef_game_port_guard() {
+        let td = TestDir::new("gameqos_custom_dscp");
+        let d = build_dispatcher(&td, false).await;
+
+        // Seed apps.json with a class="game" entry so we can prove EF injects game ports
+        // while non-EF (cs4/af41/cs0/cs1) NEVER injects Steam/game ports.
+        write_json_atomic(
+            &td.state_dir().join("apps.json"),
+            &json!({
+                "apps": [{
+                    "id": "steam",
+                    "name": "Steam",
+                    "class": "game",
+                    "sigs": [
+                        { "proto": "udp", "dport": "27015-27030" },
+                        { "proto": "tcp", "dport": "27036" }
+                    ]
+                }]
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        // Reject invalid DSCP values cleanly.
+        for bad in [json!("cs5"), json!("bogus"), json!(46)] {
+            let res = d
+                .rpc_gameqosset(&json!({
+                    "enabled": true,
+                    "devices": [{"ip": "192.168.1.80", "dscp": bad, "mode": "ports", "extra_ports": "udp:47984"}]
+                }))
+                .await;
+            assert_eq!(res["success"], false, "must reject invalid dscp {bad}: {res}");
+        }
+
+        // Exact (ip, dscp) duplicate rejected (including case-insensitive match).
+        let dup = d
+            .rpc_gameqosset(&json!({
+                "enabled": true,
+                "devices": [
+                    {"ip": "192.168.1.80", "dscp": "CS4", "mode": "ports", "extra_ports": "udp:47984"},
+                    {"ip": "192.168.1.80", "dscp": "cs4", "mode": "ports", "extra_ports": "udp:47985"}
+                ]
+            }))
+            .await;
+        assert_eq!(dup["success"], false, "duplicate (ip, dscp) must be rejected: {dup}");
+
+        // Multiple DSCP tiers on the SAME IP allowed (cs4 + af41 + cs0 + cs1 + default ef),
+        // with note control-char stripping and 64-char capping.
+        let long_note = format!("  Moonlight\n\t{}", "x".repeat(80));
+        let apply = d
+            .rpc_gameqosset(&json!({
+                "enabled": true,
+                "devices": [
+                    {"ip": "192.168.1.80", "dscp": "CS4", "mode": "ports", "extra_ports": "udp:47984-48010", "note": long_note},
+                    {"ip": "192.168.1.80", "dscp": "af41", "mode": "ports", "extra_ports": "udp:5000"},
+                    {"ip": "192.168.1.80", "dscp": "cs0", "mode": "ports", "extra_ports": "tcp:8443"},
+                    {"ip": "192.168.1.80", "dscp": "cs1", "mode": "ports", "extra_ports": "tcp:51413", "note": "PT"},
+                    {"ip": "192.168.1.81", "mode": "ports", "extra_ports": "udp:3074"}
+                ]
+            }))
+            .await;
+        assert_eq!(apply["success"], true, "multi-tier apply failed: {apply}");
+        let devs = apply["devices"].as_array().unwrap();
+        assert_eq!(devs.len(), 5);
+        assert_eq!(devs[0]["dscp"], "cs4");
+        let saved_note = devs[0]["note"].as_str().unwrap();
+        assert_eq!(saved_note.chars().count(), 64);
+        assert!(!saved_note.chars().any(|c| c.is_control()));
+        assert!(saved_note.starts_with("Moonlight"));
+        assert_eq!(devs[1]["dscp"], "af41");
+        assert_eq!(devs[2]["dscp"], "cs0");
+        assert_eq!(devs[3]["dscp"], "cs1");
+        assert_eq!(devs[3]["note"], "PT");
+        assert_eq!(devs[4]["dscp"], "ef");
+
+        let nft = fs::read_to_string(td.state_dir().join("appqos.nft")).unwrap();
+        assert!(nft.contains("ip saddr 192.168.1.80 meta l4proto udp udp dport 47984-48010 ip dscp set cs4 counter comment \"game:cs4:udp-ports:192.168.1.80\""));
+        assert!(nft.contains("ip saddr 192.168.1.80 meta l4proto udp udp dport 5000 ip dscp set af41 counter comment \"game:af41:udp-ports:192.168.1.80\""));
+        assert!(nft.contains("ip saddr 192.168.1.80 meta l4proto tcp tcp dport 8443 ip dscp set cs0 counter comment \"game:cs0:tcp:192.168.1.80\""));
+        assert!(nft.contains("ip saddr 192.168.1.80 meta l4proto tcp tcp dport 51413 ip dscp set cs1 counter comment \"game:cs1:tcp:192.168.1.80\""));
+
+        // Non-EF device (192.168.1.80) MUST NOT get Steam/game ports (27015-27030 or 27036)!
+        for line in nft.lines() {
+            if line.contains("ip saddr 192.168.1.80") {
+                assert!(
+                    !line.contains("27015-27030") && !line.contains("27036"),
+                    "non-EF device rule must never inject apps.json game ports: {line}"
+                );
+            }
+        }
+        // EF device (192.168.1.81) DOES still receive apps.json game ports with legacy comment prefix!
+        assert!(nft.contains("ip saddr 192.168.1.81 meta l4proto udp udp dport 27015-27030 ip dscp set ef counter comment \"game:udp-ports:192.168.1.81\""));
+        assert!(nft.contains("ip saddr 192.168.1.81 meta l4proto tcp tcp dport 27036 ip dscp set ef counter comment \"game:tcp:192.168.1.81\""));
     }
 
     #[tokio::test]

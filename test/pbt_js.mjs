@@ -5669,14 +5669,14 @@ check('P6.47 QoS card/banner scoping, App Signatures & IP Blocklist Feeds jumps,
 	const guardSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/guard.js'), 'utf8');
 	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 
-	// 1. QoS tab renders App Signatures ABOVE QoSmate dep banner, and QoSmate banner ABOVE Game UDP / DSCP Rules
+	// 1. QoS tab renders App Signatures ABOVE QoSmate dep banner, and QoSmate banner ABOVE merged Custom DSCP Rules
 	const gridIdx = qosSrc.indexOf("this.bodyEl.innerHTML = '<div class=\"zora-settings-grid\">'");
 	assert.ok(gridIdx > 0, 'qos.js settings grid missing');
 	const gridSlice = qosSrc.slice(gridIdx, gridIdx + 1800);
 	const sigIdx = gridSlice.indexOf("id: 'zora-sig-mgr-card'");
 	const depIdx = gridSlice.indexOf('(qosDepHtml ?');
-	const gameIdx = gridSlice.indexOf("L('游戏优先', 'Game UDP')");
-	assert.ok(sigIdx > 0 && depIdx > sigIdx && gameIdx > depIdx, 'QoS layout must place App Signatures above QoSmate dep banner and banner above Game UDP');
+	const gameIdx = gridSlice.indexOf("L('自定义 DSCP 规则', 'Custom DSCP Rules')");
+	assert.ok(sigIdx > 0 && depIdx > sigIdx && gameIdx > depIdx, 'QoS layout must place App Signatures above QoSmate dep banner and banner above Custom DSCP Rules');
 	assert.ok(
 		qosSrc.includes("id: 'zora-sig-goto-feeds'") &&
 		qosSrc.includes("'data-sig-goto-feeds': '1'") &&
@@ -6247,6 +6247,50 @@ check('P6.56 Slim sqlite_only Storage UI collapses secondary items into details 
 	// 3) Legacy non-sqlite_only mode retains flat list without <details>
 	const flat = sysMod.buildStorageParts({ sqlite_only: false, items: sampleItems });
 	assert.ok(!flat.listHtml.includes('<details class="zora-storage-details"'), 'non-sqlite_only mode must keep flat storage list');
+});
+
+check('P6.57 Merged Custom DSCP Rules card: 5-tier selector, (ip,dscp) multi-tier dedup, note field, and preserved IDs', () => {
+	const qosSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/qos.js'), 'utf8');
+	const sysSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/system.js'), 'utf8');
+	const settingsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+
+	// 1) Merged full-width card directly below #zora-q-dep-banner with both subsections and preserved IDs
+	assert.ok(
+		qosSrc.includes("id: 'zora-q-custom-dscp-card'") &&
+		qosSrc.includes("L('自定义 DSCP 规则', 'Custom DSCP Rules')") &&
+		!qosSrc.includes("L('游戏优先', 'Game UDP')") &&
+		!qosSrc.includes("L('DSCP 规则', 'DSCP Rules')"),
+		'qos.js must merge Game UDP and DSCP Rules into one Custom DSCP Rules card'
+	);
+	for (const id of [
+		'zora-q-game-sw', 'zora-q-game-help-btn', 'zora-q-game-guide', 'zora-q-game-devs',
+		'zora-q-game-pick', 'zora-q-game-add', 'zora-q-game-iv', 'zora-q-game-save',
+		'zora-q-game-dry', 'zora-q-game-dry-box', 'zora-q-dev', 'zora-q-app', 'zora-q-dscp', 'zora-q-add'
+	]) {
+		assert.ok(qosSrc.includes(id), `qos.js must preserve element id ${id}`);
+	}
+
+	// 2) 5-tier DSCP selector (ef/cs4/af41/cs0/cs1), note input, and ip|dscp deduplication
+	assert.ok(
+		qosSrc.includes('data-f="dscp"') &&
+		qosSrc.includes('data-f="note"') &&
+		qosSrc.includes("var dedupKey = ip + '|' + dscp;") &&
+		qosSrc.includes("v: 'ef'") && qosSrc.includes("v: 'cs4'") &&
+		qosSrc.includes("v: 'af41'") && qosSrc.includes("v: 'cs0'") && qosSrc.includes("v: 'cs1'"),
+		'qos.js must expose 5-tier DSCP selector, note input, and (ip, dscp) dedup'
+	);
+
+	// 3) system.js feature toggle keeps key game_qos with updated Custom DSCP Rules label; settings.js skips dirty on subsection B selects
+	assert.ok(
+		sysSrc.includes("{ k: 'game_qos',  t: L('自定义 DSCP 规则', 'Custom DSCP Rules')"),
+		'system.js feature toggle must keep key game_qos with Custom DSCP Rules label'
+	);
+	assert.ok(
+		settingsSrc.includes("'zora-q-dev': 1") &&
+		settingsSrc.includes("'zora-q-app': 1") &&
+		settingsSrc.includes("'zora-q-dscp': 1"),
+		'settings.js SKIP_DIRTY must exclude subsection B selectors inside merged Custom DSCP Rules card'
+	);
 });
 
 // ============================================================================

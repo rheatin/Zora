@@ -897,7 +897,7 @@ return baseclass.extend({
 								{ k: 'dns_learn', t: L('被动 DNS 学习', 'DNS Learner'),  d: L('优先使用 CO-RE eBPF 内核零开销解析（无 eBPF 时回退 tcpdump）', 'Zero-overhead CO-RE eBPF kernel capture (falls back to tcpdump when unavailable)') },
 								{ k: 'dns_radar', t: L('DNS 命中雷达', 'DNS Radar'),     d: L('汇总 DNS 拦截查询与客户端统计', 'Blocked DNS hits & client breakdown') },
 								{ k: 'appid',     t: L('应用识别', 'AppID'),             d: L('按域名/IP 归类流量统计（关闭后将同步移除按应用 QoS DSCP/封禁规则与载荷指纹识别）', 'Per-app traffic attribution (disabling also removes per-app QoS DSCP/block rules & payload fingerprinting)') },
-								{ k: 'game_qos',  t: L('游戏 UDP 优先', 'Game QoS'),     d: L('zora_tag DSCP 标记（仅对未走代理的直连游戏 UDP 流量生效）', 'zora_tag DSCP tagging (direct non-proxied game UDP traffic only)') },
+								{ k: 'game_qos',  t: L('自定义 DSCP 规则', 'Custom DSCP Rules'), d: L('zora_tag 5 档自定义 DSCP 标记（仅对未走代理的直连流量生效）', 'zora_tag 5-tier custom DSCP tagging (direct non-proxied traffic only)') },
 								{ k: 'presence',  t: L('上下线时间线', 'Presence'),      d: L('15 秒设备在线状态变化记录', '15s transition-only presence timeline') },
 								{ k: 'wg',        t: L('隧道管理', 'Tunnel Manager'),  d: L('自动发现与观测 WireGuard / Tailscale / ZeroTier / HTTPS 反代 / SOCKS5 入站隧道，支持 WireGuard 端点与对端配置', 'Auto-discover & monitor WireGuard, Tailscale, ZeroTier, HTTPS reverse proxy & SOCKS5 inbound tunnels; manage WireGuard peers') }
 							];

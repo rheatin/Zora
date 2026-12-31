@@ -676,10 +676,20 @@ impl ZoraDispatcher {
                 let max_len = val_u64_opt(obj.get("max_len"))
                     .or(cfg_max_len)
                     .unwrap_or(512);
+                let dscp = obj
+                    .get("dscp")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| matches!(s.as_str(), "ef" | "cs4" | "af41" | "cs0" | "cs1"))
+                    .unwrap_or_else(|| "ef".to_string());
                 let raw_ep = obj
                     .get("extra_ports")
                     .filter(|v| !v.is_null())
-                    .or_else(|| cfg.get("extra_ports").filter(|v| !v.is_null()));
+                    .or_else(|| {
+                        (dscp == "ef")
+                            .then(|| cfg.get("extra_ports").filter(|v| !v.is_null()))
+                            .flatten()
+                    });
                 let ep_str = format_game_extra_ports(raw_ep);
 
                 let mut item = Map::new();
@@ -688,6 +698,15 @@ impl ZoraDispatcher {
                 }
                 if let Some(name) = obj.get("name").filter(|v| !v.is_null()) {
                     item.insert("name".to_string(), name.clone());
+                }
+                item.insert("dscp".to_string(), Value::String(dscp));
+                if let Some(note) = obj
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    item.insert("note".to_string(), Value::String(note.to_string()));
                 }
                 item.insert("mode".to_string(), Value::String(mode.to_string()));
                 item.insert("max_len".to_string(), json!(max_len));
@@ -3697,7 +3716,7 @@ mod tests {
                 "interval": 15,
                 "devices": [
                     { "ip": "192.168.1.50", "name": "PS5", "mode": "both", "max_len": 400 },
-                    { "ip": "192.168.1.51", "name": "PC", "mode": "and", "extra_ports": "udp/3074" }
+                    { "ip": "192.168.1.51", "name": "PC", "dscp": "CS4", "note": "Moonlight", "mode": "and", "extra_ports": "udp/3074" }
                 ]
             })
             .to_string(),
@@ -3714,21 +3733,27 @@ mod tests {
 
         let devs = res["devices"].as_array().unwrap();
         assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0]["dscp"], "ef");
+        assert!(devs[0].get("note").is_none());
         assert_eq!(devs[0]["mode"], "or");
         assert_eq!(devs[0]["max_len"], 400);
         assert_eq!(devs[0]["extra_ports"], "3074, 27015-27030");
+        assert_eq!(devs[1]["dscp"], "cs4");
+        assert_eq!(devs[1]["note"], "Moonlight");
         assert_eq!(devs[1]["mode"], "and");
         assert_eq!(devs[1]["max_len"], 512);
         assert_eq!(devs[1]["extra_ports"], "udp/3074");
 
-        // Verify nft hit parser directly
+        // Verify nft hit parser directly (including multi-tier game:{dscp}:... comments)
         let nft_sample = "\
             \tip saddr 192.168.1.50 udp length <= 400 counter packets 12 bytes 3000 ip dscp set cs5 comment \"game:192.168.1.50\"\n\
             \tip saddr 192.168.1.50 udp dport 3074 counter packets 8 bytes 1600 ip dscp set cs5 comment \"game:192.168.1.50\"\n\
-            \tip saddr 192.168.1.51 counter packets 5 bytes 500 ip dscp set ef comment \"game:pc\"\n";
+            \tip saddr 192.168.1.51 counter packets 5 bytes 500 ip dscp set ef comment \"game:pc\"\n\
+            \tip saddr 192.168.1.51 udp dport 47984-48010 ip dscp set cs4 counter packets 9 bytes 900 comment \"game:cs4:udp-ports:192.168.1.51\"\n";
         let hits = parse_gameqos_nft_hits(nft_sample);
         assert_eq!(hits.get("192.168.1.50"), Some(&20));
         assert_eq!(hits.get("pc"), Some(&5));
+        assert_eq!(hits.get("cs4:udp-ports:192.168.1.51"), Some(&9));
     }
 
     #[tokio::test]
