@@ -1276,6 +1276,7 @@ if (typeof document !== 'undefined' && getPalette() === 'custom') {
 	if (_initPalCustom) applyPalette('custom', _initPalCustom, true);
 }
 var _callUciGet = rpc.declare({ object: 'uci', method: 'get', params: ['config', 'section', 'option'], expect: { value: '' }, reject: true });
+var _callUciGetSection = rpc.declare({ object: 'uci', method: 'get', params: ['config', 'section'], expect: { values: {} }, reject: true });
 var _callUciChanges = rpc.declare({ object: 'uci', method: 'changes', expect: { changes: {} }, reject: true });
 var _callUciSet = rpc.declare({ object: 'uci', method: 'set', params: ['config', 'section', 'values'], reject: true });
 var _callUciApply = rpc.declare({ object: 'uci', method: 'apply', params: ['timeout', 'rollback'], reject: true });
@@ -1324,21 +1325,53 @@ function commitLuciOption(option, value) {
 		});
 	});
 }
+function getInstalledLuciLangs() {
+	return Promise.resolve().then(function() {
+		return _callUciGetSection('luci', 'languages');
+	}).then(function(vals) {
+		var out = {};
+		if (vals && typeof vals === 'object') {
+			Object.keys(vals).forEach(function(k) {
+				if (k && k.charAt(0) !== '.' && vals[k]) out[String(k).toLowerCase()] = String(vals[k]);
+			});
+		}
+		return out;
+	}).catch(function() { return null; });
+}
+function _resolveLuciTargetLang(p, cur, langs) {
+	if (p === 'auto') return 'auto';
+	if (p === 'en') return 'en';
+	// If the router exposes luci.languages, only write zh_cn/zh_tw when a matching pack is installed.
+	if (langs && typeof langs === 'object') {
+		if (cur === 'zh_tw' && langs.zh_tw) return 'zh_tw';
+		if (langs.zh_cn) return 'zh_cn';
+		if (langs.zh_tw) return 'zh_tw';
+		return null;
+	}
+	return (cur === 'zh_tw') ? 'zh_tw' : 'zh_cn';
+}
 function _runLuciLangSync(p) {
-	var record = function(target) {
+	var normPref = function(v) {
+		var s = String(v || '').trim().toLowerCase();
+		if (!s || s === 'auto') return 'auto';
+		return /^zh/i.test(s) ? 'zh' : 'en';
+	};
+	var record = function(luciVal) {
 		try {
 			var map = { zh_cn: 'zh-cn', zh_tw: 'zh-tw', en: 'en' };
-			if (map[target]) localStorage.setItem('zora_last_luci_lang', map[target]);
+			if (map[luciVal]) localStorage.setItem('zora_last_luci_lang', map[luciVal]);
 			else localStorage.removeItem('zora_last_luci_lang');
-			localStorage.setItem('zora_last_luci_pref', (p === 'zh' || p === 'en') ? p : 'auto');
+			localStorage.setItem('zora_last_luci_pref', normPref(luciVal));
 			// Clear in-flight guard immediately so subsequent LuCI-side changes apply without delay.
 			localStorage.removeItem('zora_lang_ts');
 		} catch (e) {}
 	};
-	return _readLuciOption('lang').then(function(cur) {
-		var target = (p === 'auto') ? 'auto' : (p === 'en' ? 'en' : (cur === 'zh_tw' ? 'zh_tw' : 'zh_cn'));
+	return Promise.all([_readLuciOption('lang'), getInstalledLuciLangs()]).then(function(pair) {
+		var cur = pair[0], langs = pair[1];
+		var target = _resolveLuciTargetLang(p, cur, langs);
+		if (!target) { record(cur); return false; }
 		if (cur === target) { record(target); return false; }
-		return commitLuciOption('lang', target).then(function(changed) { record(target); return changed; });
+		return commitLuciOption('lang', target).then(function(changed) { record(changed ? target : cur); return changed; });
 	}).catch(function() {
 		try { localStorage.removeItem('zora_lang_ts'); } catch (e) {}
 		return false;
@@ -1391,7 +1424,7 @@ var extras = {
 	getWsAuthScope: getWsAuthScope,
 	callTrafficLive: callTrafficLive, callDnsLog: callDnsLog, callFlowLog: callFlowLog, uploadCustomWallpaper: uploadCustomWallpaper,
 	uploadFile: uploadFile, downloadBackup: downloadBackup,
-	i18n: zi18n, t: zi18n.t, isEn: zi18n.isEn, getLang: zi18n.getLang, getLangPref: zi18n.getLangPref, syncLuciLang: syncLuciLang, commitLuciOption: commitLuciOption, hasPendingLuciLangSync: hasPendingLuciLangSync, waitLuciLangSync: waitLuciLangSync,
+	i18n: zi18n, t: zi18n.t, isEn: zi18n.isEn, getLang: zi18n.getLang, getLangPref: zi18n.getLangPref, syncLuciLang: syncLuciLang, commitLuciOption: commitLuciOption, hasPendingLuciLangSync: hasPendingLuciLangSync, waitLuciLangSync: waitLuciLangSync, getInstalledLuciLangs: getInstalledLuciLangs,
 	setLang: function(v, skipRemote) {
 		var pref = (typeof zi18n.normalizeLangPref === 'function') ? zi18n.normalizeLangPref(v) : ((v === 'zh' || v === 'en' || v === 'auto') ? v : 'auto');
 		if (!skipRemote) {

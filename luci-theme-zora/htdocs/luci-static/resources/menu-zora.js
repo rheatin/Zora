@@ -1117,6 +1117,7 @@ return baseclass.extend({
 	isHiddenRoute: function(path) { return path === 'admin/dashboard' || path.indexOf('admin/dashboard/') === 0; },
 
 	render: function(tree) {
+		this._menuTree = tree;
 		var node = tree, url = '';
 		this.renderModeMenu(tree);
 		if (L.env.dispatchpath && L.env.dispatchpath.length >= 3) {
@@ -1270,7 +1271,10 @@ return baseclass.extend({
 		if (btnUpd) btnUpd.addEventListener('click', function() { self.openUpdateModal(self.updateInfo); });
 		this.syncThemeButton(); this.syncLangButton();
 		initFrostedWallpaper();
-		window.addEventListener('zora:lang-changed', function() { self.syncShellLocale(); });
+		window.addEventListener('zora:lang-changed', function() {
+			self.syncShellLocale();
+			if (self.isZoraRoute()) self.refreshLuciTranslations();
+		});
 		window.addEventListener('zora:wallpaper-changed', function() { self.syncStudioUI(); });
 		window.addEventListener('zora:surface-changed', function() { self.syncStudioUI(); });
 		window.addEventListener('zora:poll-changed', function() { self.syncStudioUI(); });
@@ -1773,6 +1777,62 @@ return baseclass.extend({
 		};
 		if (ico) ico.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + (paths[p] || paths.auto) + '</svg>';
 		if (lbl) lbl.textContent = p === 'light' ? T('nav.theme_light') : (p === 'dark' ? T('nav.theme_dark') : T('nav.theme_auto'));
+	},
+
+	refreshLuciTranslations: function() {
+		var self = this;
+		if (window.__ZORA_DEMO || !this._menuTree || typeof fetch !== 'function') return;
+		var resolved = (zi18n && typeof zi18n.getLang === 'function') ? zi18n.getLang() : (isEn() ? 'en' : 'zh');
+		var seq = (this._trSwapSeq = (this._trSwapSeq || 0) + 1);
+		var applyDict = function(dict) {
+			if (seq !== self._trSwapSeq || !dict || typeof dict !== 'object') return;
+			window.TR = dict;
+			var tree = self._menuTree;
+			self.routes = [];
+			self.collectRoutes(tree, '', []);
+			self.extractAdminCategories(tree);
+			self.renderTopNav();
+			self.renderMenuDrawerBody();
+			self.syncActiveNav();
+			var cmdPal = byId('zora-cmd-palette'), cmdInput = byId('zora-cmd-input');
+			if (cmdPal && !cmdPal.hidden && cmdPal.classList.contains('is-open')) self.filterCommands(cmdInput ? cmdInput.value : '');
+		};
+		if (resolved === 'en') {
+			applyDict({});
+			return;
+		}
+		var fetchLang = function(langCode) {
+			var url = (typeof L !== 'undefined' && typeof L.url === 'function')
+				? L.url('admin/translations', langCode)
+				: ('/cgi-bin/luci/admin/translations/' + langCode);
+			return fetch(url, { cache: 'no-store', credentials: 'same-origin' }).then(function(res) {
+				if (!res || !res.ok) return null;
+				return res.text();
+			}).then(function(src) {
+				if (!src) return null;
+				var m = src.match(/^\s*window\.TR\s*=\s*(\{[\s\S]*\})\s*;?\s*$/);
+				if (!m) return null;
+				try { return JSON.parse(m[1]); } catch (e) { return null; }
+			}).catch(function() { return null; });
+		};
+		var langsP = (zrpc && typeof zrpc.getInstalledLuciLangs === 'function') ? zrpc.getInstalledLuciLangs() : Promise.resolve(null);
+		langsP.then(function(langs) {
+			if (seq !== self._trSwapSeq) return;
+			var curAttr = String(document.documentElement.getAttribute('data-luci-lang-pref') || '').trim().toLowerCase();
+			var pick = null;
+			if (langs && typeof langs === 'object') {
+				if (curAttr === 'zh_tw' && langs.zh_tw) pick = 'zh-tw';
+				else if (langs.zh_cn) pick = 'zh-cn';
+				else if (langs.zh_tw) pick = 'zh-tw';
+			} else {
+				pick = (curAttr === 'zh_tw') ? 'zh-tw' : 'zh-cn';
+			}
+			// No Chinese LuCI language pack installed: keep native menu in English gracefully.
+			if (!pick) return;
+			fetchLang(pick).then(function(dict) {
+				if (dict) applyDict(dict);
+			});
+		}).catch(function() {});
 	},
 
 	toggleLanguage: function(btnEl) {
