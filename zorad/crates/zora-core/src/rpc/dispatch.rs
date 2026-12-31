@@ -212,6 +212,7 @@ impl ZoraDispatcher {
             "groupdel" => Box::pin(async move { Ok(self.rpc_groupdel(&params).await) }),
             "groupset" => Box::pin(async move { Ok(self.rpc_groupset(&params).await) }),
             "curfew" => Box::pin(async move { Ok(self.rpc_curfew(&params).await) }),
+            "curfewsnooze" => Box::pin(async move { Ok(self.rpc_curfewsnooze(&params).await) }),
             "ipadd" => Box::pin(async move { Ok(self.rpc_ipadd(&params).await) }),
             "ipdel" => Box::pin(async move { Ok(self.rpc_ipdel(&params).await) }),
             "ipflush" => Box::pin(async move { Ok(self.rpc_ipflush(&params).await) }),

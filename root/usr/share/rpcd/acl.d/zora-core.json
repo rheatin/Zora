@@ -111,6 +111,7 @@
 					"groupdel",
 					"groupset",
 					"curfew",
+					"curfewsnooze",
 					"portadd",
 					"portdel",
 					"porttoggle",

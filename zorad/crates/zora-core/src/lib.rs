@@ -183,6 +183,7 @@ pub const KNOWN_WRITE_RPCS: &[&str] = &[
     "groupdel",
     "groupset",
     "curfew",
+    "curfewsnooze",
     "portadd",
     "portdel",
     "porttoggle",
@@ -522,14 +523,22 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("wldel", vec![s("mac")]),
         MethodSpec::new(
             "groupadd",
-            vec![s("name"), s("macs"), s("schedules"), s("policy")],
+            vec![s("name"), s("macs"), s("schedules"), s("policy"), s("extra")],
         ),
         MethodSpec::new("groupdel", vec![s("id")]),
         MethodSpec::new(
             "groupset",
-            vec![s("id"), s("name"), s("macs"), s("schedules"), s("policy")],
+            vec![
+                s("id"),
+                s("name"),
+                s("macs"),
+                s("schedules"),
+                s("policy"),
+                s("extra"),
+            ],
         ),
         MethodSpec::new("curfew", vec![s("id"), s("minutes")]),
+        MethodSpec::new("curfewsnooze", vec![s("id"), s("minutes")]),
         MethodSpec::new(
             "ipadd",
             vec![
@@ -574,7 +583,10 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         ),
         MethodSpec::new("schedtoggle", vec![s("id"), s("enabled")]),
         MethodSpec::new("schedeval", vec![]),
-        MethodSpec::new("portadd", vec![s("mac"), s("proto"), s("port"), s("note")]),
+        MethodSpec::new(
+            "portadd",
+            vec![s("mac"), s("port"), s("proto"), s("note"), s("direction")],
+        ),
         MethodSpec::new("portdel", vec![s("id")]),
         MethodSpec::new("porttoggle", vec![s("id"), s("enabled")]),
         MethodSpec::new("porttemplate", vec![s("macs"), s("preset")]),

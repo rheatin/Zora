@@ -153,6 +153,7 @@
 					"groupdel",
 					"groupset",
 					"curfew",
+					"curfewsnooze",
 					"porttemplate",
 					"portadd",
 					"portdel",
