@@ -161,11 +161,15 @@ impl ZoraDispatcher {
         let mut all_best: HashMap<String, (AllIpOwnerRank, String)> = HashMap::new();
         let mut online_macs: HashSet<String> = HashSet::new();
         let mut resolved_ip_by_mac: HashMap<String, String> = HashMap::new();
+        let forgotten = self.load_forgotten_macs();
         if let Some(dmap) = devs_obj {
             for (raw_mac, d_maybe) in dmap {
                 let Some(nm) = normalize_mac(raw_mac) else {
                     continue;
                 };
+                if forgotten.contains(&nm) && !dev_by_mac.contains_key(&nm) {
+                    continue;
+                }
                 let Some(d) = d_maybe.0.as_ref() else {
                     continue;
                 };
@@ -978,7 +982,7 @@ impl ZoraDispatcher {
         let mut order: Vec<String> = Vec::new();
         let mut by_mac: HashMap<String, DeviceRow> = HashMap::new();
 
-        let mut add = |raw_mac: &str, ip: &str, host: &str, online: bool, prefer_ip: bool| {
+        let mut add = |raw_mac: &str, ip: &str, host: &str, online: bool, prefer_ip: bool, is_arp: bool| {
             let Some(norm) = normalize_mac(raw_mac) else {
                 return;
             };
@@ -986,7 +990,14 @@ impl ZoraDispatcher {
             let eff_online = pres_online.get(&mac).copied().unwrap_or(online);
             let neigh_stale = !arp_live_by_mac.contains(&mac) && arp_stale_by_mac.contains(&mac);
             if let Some(existing) = by_mac.get_mut(&mac) {
-                if !ip.is_empty() && (existing.ip.is_empty() || prefer_ip) {
+                let existing_in_arp = is_arp
+                    && !existing.ip.is_empty()
+                    && raw_v4_neigh
+                        .iter()
+                        .any(|(m, nip)| resolve_alias(m) == mac && nip == &existing.ip);
+                if !ip.is_empty()
+                    && (existing.ip.is_empty() || prefer_ip || (is_arp && !existing_in_arp))
+                {
                     existing.ip = ip.to_string();
                 }
                 if existing.host.is_empty() && !host.is_empty() {
@@ -1066,18 +1077,20 @@ impl ZoraDispatcher {
                 .map(|(_, h)| h.as_str())
                 .filter(|s| !s.is_empty());
             let host = static_host.unwrap_or(l.host.as_str());
-            add(&l.mac, &l.ip, host, is_arp_live(&l.mac), false);
+            add(&l.mac, &l.ip, host, is_arp_live(&l.mac), false, false);
         }
         // 2. UCI static hosts (/etc/config/dhcp)
         for s in &statics {
-            add(&s.mac, &s.ip, &s.host, is_arp_live(&s.mac), false);
+            add(&s.mac, &s.ip, &s.host, is_arp_live(&s.mac), false, false);
         }
-        // 3. Kernel IPv4 neighbors (live -> online=true and beats stale lease/static IP)
+        // 3. Kernel IPv4 neighbors (live beats lease/static; a valid non-FAILED neighbor
+        //    also beats a lease/static IP that has no valid neighbor entry so unrenewed
+        //    static-IP migrations don't revert to a dead IP when ARP turns STALE).
         let mut neigh_macs: Vec<&String> = arp_by_mac.keys().collect();
         neigh_macs.sort();
         for mac in neigh_macs {
             if let Some((ip, live)) = arp_by_mac.get(mac) {
-                add(mac, ip, "", *live || is_arp_live(mac), *live);
+                add(mac, ip, "", *live || is_arp_live(mac), *live, true);
             }
         }
         // 4. Blocked state (/etc/zora/blocked.json)
@@ -1085,13 +1098,15 @@ impl ZoraDispatcher {
             for (mac, st) in m {
                 let ip = st.get("ip").and_then(|v| v.as_str()).unwrap_or("");
                 let host = st.get("host").and_then(|v| v.as_str()).unwrap_or("");
-                add(mac, ip, host, is_arp_live(mac), false);
+                add(mac, ip, host, is_arp_live(mac), false, false);
             }
         }
 
+        let forgotten = self.load_forgotten_macs();
         order
             .into_iter()
             .filter_map(|m| by_mac.remove(&m))
+            .filter(|row| !forgotten.contains(&row.mac) || arp_live_by_mac.contains(&row.mac))
             .collect()
     }
 }

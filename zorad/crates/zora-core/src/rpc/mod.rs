@@ -2216,6 +2216,9 @@ impl ZoraDispatcher {
 
         // 2. Clean flash & tmpfs JSON files (preserving row-level totals & blocked.json).
         let files_removed = self.forget_device_from_files(&ip_set, &mac_set, &dev_keys);
+        // Persist forgotten MACs so stale /tmp/dhcp.leases or /etc/config/dhcp entries
+        // cannot resurrect offline devices before lease expiry; auto-clears if truly live again.
+        self.mark_macs_forgotten(&mac_set);
 
         // 3. Clean history.db & logs.db on the blocking pool.
         let (db_traffic_keys, db_app_rows, db_presence_rows, db_alias_rows) = {
@@ -2266,6 +2269,60 @@ impl ZoraDispatcher {
                 "flow_rows": flow_deleted,
             }
         })
+    }
+
+    pub(crate) fn load_forgotten_macs(&self) -> std::collections::HashSet<String> {
+        let doc = self
+            .cache
+            .load_object_or_empty(&self.state_path("forgotten.json"));
+        let mut out = std::collections::HashSet::new();
+        if let Some(m) = doc.as_object() {
+            for k in m.keys() {
+                if let Some(nm) = crate::state::normalize_mac(k) {
+                    out.insert(nm);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn mark_macs_forgotten(&self, macs: &[String]) {
+        if macs.is_empty() {
+            return;
+        }
+        let path = self.state_path("forgotten.json");
+        let mut obj = crate::write_util::read_json_object_fresh(&path);
+        let now = now_unix_secs();
+        let mut dirty = false;
+        for raw in macs {
+            if let Some(nm) = crate::state::normalize_mac(raw) {
+                obj.insert(nm, json!(now));
+                dirty = true;
+            }
+        }
+        if dirty && write_json_atomic(&path, &Value::Object(obj), 0o600).is_ok() {
+            self.invalidate_path(&path);
+        }
+    }
+
+    pub(crate) fn unforget_macs(&self, macs: &[String]) {
+        if macs.is_empty() {
+            return;
+        }
+        let path = self.state_path("forgotten.json");
+        if !path.is_file() {
+            return;
+        }
+        let mut obj = crate::write_util::read_json_object_fresh(&path);
+        let before = obj.len();
+        for raw in macs {
+            if let Some(nm) = crate::state::normalize_mac(raw) {
+                obj.remove(&nm);
+            }
+        }
+        if obj.len() != before && write_json_atomic(&path, &Value::Object(obj), 0o600).is_ok() {
+            self.invalidate_path(&path);
+        }
     }
 
     fn forget_device_from_files(

@@ -2972,5 +2972,12 @@ async fn test_deviceforget_removes_device_preserves_totals_and_blocks() {
     let blocked: Value = serde_json::from_str(&fs::read_to_string(sd.join("blocked.json")).unwrap()).unwrap();
     assert!(blocked.get(mac).is_some());
 
+    // forgotten.json suppresses stale offline dhcp.leases entries until device comes back live
+    let forgotten: Value = serde_json::from_str(&fs::read_to_string(sd.join("forgotten.json")).unwrap()).unwrap();
+    assert!(forgotten.get(mac).is_some());
+    assert!(disp.collect_devices_readonly().iter().all(|d| d.mac != mac));
+    disp.unforget_macs(&[mac.to_string()]);
+    assert!(!disp.load_forgotten_macs().contains(mac));
+
     let _ = fs::remove_dir_all(&base);
 }
