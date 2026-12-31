@@ -1536,17 +1536,30 @@ return baseclass.extend({
 			return shell(meta.title || zi18n.t('card.aps.title'), [
 				E('span', { 'class': 'badge-pill mono', id: 'zora-aps-pill' }, en ? 'L2' : 'L2')
 			], [apsModeSeg, apsRefBtn, apsSetBtn], 'zora-aps-body');
+		} else if (id === 'game_radar') {
+			var grRefLbl = en ? 'Refresh' : '刷新';
+			var grRefBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-gr-refresh', title: grRefLbl, 'aria-label': grRefLbl, click: function(ev) { self.refreshGameRadar(ev.currentTarget); } });
+			grRefBtn.innerHTML = ACT_ICO_REFRESH;
+			var grSetLbl = en ? 'Module Settings' : '模块设置';
+			var grSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-gr-settings', title: grSetLbl, 'aria-label': grSetLbl, click: function() { var ent = self._extByWidget && self._extByWidget.game_radar; window.__zoraPendingModuleConfig = (ent && ent.id) ? ent.id : ''; self.ov.switchSurface('settings', false, 'modules'); } });
+			grSetBtn.innerHTML = SVG_GEAR;
+			var grShell = shell(meta.title || zi18n.t('card.game_radar.title'), [
+				E('span', { 'class': 'badge-pill', id: 'zora-gr-pill' }, '—')
+			], [grRefBtn, grSetBtn], 'zora-gr-body');
+			var grBody = grShell && grShell.querySelector ? grShell.querySelector('#zora-gr-body') : null;
+			if (grBody && grBody.classList) grBody.classList.add('zora-mod-body');
+			return grShell;
 		}
 		return null;
 	},
 
 	updateAll: function() {
 		var ov = this.ov;
-		['wan_pulse', 'autodirect', 'live_flows', 'dns_radar', 'groups_curfew', 'aps'].forEach(function(id) { if (ov.isWidgetVisible(id)) this.updateWidget(id); }, this);
+		['wan_pulse', 'autodirect', 'live_flows', 'dns_radar', 'groups_curfew', 'aps', 'game_radar'].forEach(function(id) { if (ov.isWidgetVisible(id)) this.updateWidget(id); }, this);
 	},
 
 	updateWidget: function(id) {
-		var map = { wan_pulse: 'updateWanPulse', autodirect: 'updateAutoDirect', live_flows: 'updateLiveFlows', dns_radar: 'updateDnsRadar', groups_curfew: 'updateGroupsCurfew', aps: 'updateAps' };
+		var map = { wan_pulse: 'updateWanPulse', autodirect: 'updateAutoDirect', live_flows: 'updateLiveFlows', dns_radar: 'updateDnsRadar', groups_curfew: 'updateGroupsCurfew', aps: 'updateAps', game_radar: 'updateGameRadar' };
 		if (map[id]) this[map[id]]();
 	},
 
@@ -5551,10 +5564,19 @@ return baseclass.extend({
 				self._extDiscoverTs = Date.now();
 				if (self.ov && typeof self.ov.scheduleExternalModules === 'function' && entries.length) {
 					self.ov.scheduleExternalModules(true);
-				} else if (byWidget.aps && typeof byWidget.aps.mod.renderCard === 'function') {
-					byWidget.aps.mod.renderCard(self);
+					if (!byWidget.aps) self.updateAps();
+					if (!byWidget.game_radar) self.updateGameRadar();
 				} else {
-					self.updateAps();
+					if (byWidget.aps && typeof byWidget.aps.mod.renderCard === 'function') {
+						byWidget.aps.mod.renderCard(self);
+					} else {
+						self.updateAps();
+					}
+					if (byWidget.game_radar && typeof byWidget.game_radar.mod.renderCard === 'function') {
+						byWidget.game_radar.mod.renderCard(self);
+					} else {
+						self.updateGameRadar();
+					}
 				}
 				return entries;
 			});
@@ -5594,6 +5616,31 @@ return baseclass.extend({
 		}
 		if (pill) { pill.className = 'badge-pill'; pill.textContent = en ? 'Offline' : '未启用'; }
 		box.innerHTML = this.renderInactiveCard('aps', en ? 'No AP Module Installed' : '未安装 AP 模块', en ? 'Install an AP module in Settings → Modules' : '请在「设置 → 模块」中安装并启用 AP 模块');
+		this.bindHideButtons(box);
+	},
+
+	refreshGameRadar: function(btn) {
+		var self = this, ent = this._extByWidget && this._extByWidget.game_radar;
+		if (ent && ent.mod && typeof ent.mod.refresh === 'function') return ent.mod.refresh(this, btn);
+		return this.discoverExternalModules(true).then(function() {
+			var e2 = self._extByWidget && self._extByWidget.game_radar;
+			return (e2 && e2.mod && typeof e2.mod.refresh === 'function') ? e2.mod.refresh(self, btn) : false;
+		});
+	},
+
+	updateGameRadar: function() {
+		var ent = this._extByWidget && this._extByWidget.game_radar;
+		if (ent && ent.mod && typeof ent.mod.renderCard === 'function') { ent.mod.renderCard(this); return; }
+		var ov = this.ov, box = ov && ov.byId ? ov.byId('zora-gr-body') : null, pill = ov && ov.byId ? ov.byId('zora-gr-pill') : null;
+		if (!box) return;
+		var en = zi18n.isEn();
+		if (!this._extDiscoverTs) {
+			if (pill) { pill.className = 'badge-pill mono tabular'; pill.textContent = en ? 'Connecting…' : '连接中…'; }
+			box.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(en ? 'Connecting to Gaming module…' : '正在连接游戏模块…') + '</div></div>';
+			return;
+		}
+		if (pill) { pill.className = 'badge-pill'; pill.textContent = en ? 'Offline' : '未启用'; }
+		box.innerHTML = this.renderInactiveCard('game_radar', en ? 'No Gaming Module Installed' : '未安装游戏模块', en ? 'Install a Gaming module in Settings → Modules' : '请在「设置 → 模块」中安装并启用游戏模块');
 		this.bindHideButtons(box);
 	}
 });

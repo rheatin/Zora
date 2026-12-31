@@ -604,7 +604,8 @@ var WIDGET_DEFS = [
 	{ id: 'events', defW: 4, defH: 2, defVisible: true },
 	{ id: 'groups_curfew', defW: 4, defH: 2, defVisible: true },
 	{ id: 'qos', defW: 4, defH: 2, defVisible: false, requiresCap: 'qosmate' },
-	{ id: 'aps', defW: 4, defH: 2, defVisible: false }
+	{ id: 'aps', defW: 4, defH: 2, defVisible: false },
+	{ id: 'game_radar', defW: 4, defH: 2, defVisible: false }
 ];
 
 var WIDGET_CATALOG = WIDGET_DEFS.map(function(w) {
