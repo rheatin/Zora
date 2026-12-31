@@ -177,6 +177,9 @@ pub struct ZoraDispatcher {
     pub(crate) ctnetlink: Mutex<crate::ctnetlink_bridge::CtNetlinkBridge>,
     /// Fixed module broker hosting built-in L1 modules (AutoDirect) and supervised L2 UDS modules.
     pub(crate) module_broker: Arc<crate::module_broker::ModuleBroker>,
+    /// Cached (15s TTL) WireGuard / Tailscale / ZeroTier tunnel ingress snapshot.
+    pub(crate) tunnel_ingress_cache:
+        Mutex<Option<(Instant, crate::tunnel_ingress::TunnelIngressSnapshot)>>,
 }
 
 impl ZoraDispatcher {
@@ -357,6 +360,7 @@ impl ZoraDispatcher {
             device_resolver: Mutex::new(device_resolver),
             ctnetlink: Mutex::new(ctnetlink),
             module_broker,
+            tunnel_ingress_cache: Mutex::new(None),
         };
         if sqlite_only && !disp.cfg.read_only {
             disp.restore_sqlite_only_hot_state(now_sec);
