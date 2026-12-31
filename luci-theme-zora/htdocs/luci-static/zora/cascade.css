@@ -4035,6 +4035,10 @@ html[data-zora-mode="dark"] .zora-nt-channel, html[data-darkmode="true"] .zora-n
 .zora-aq-fill.is-exceeded { background: var(--danger); }
 .zora-aq-fill.is-inactive { background: var(--ink-tertiary); opacity: 0.45; }
 .zora-aq-rule-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.zora-aq-group-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 12px; background: var(--surface-well); border: 1px solid var(--hairline); }
+.zora-aq-picker-pool { display: flex; flex-wrap: wrap; gap: 5px; max-height: 112px; overflow-y: auto; padding: 6px; border-radius: 10px; background: var(--surface-card, transparent); border: 1px solid var(--hairline); }
+.zora-aq-group-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 10px; background: var(--surface-well); border: 1px solid var(--hairline); flex-wrap: wrap; }
+.zora-aq-group-row.is-editing { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 @media (max-width: 640px) {
 	.zora-aq-grid-2, .zora-aq-grid-3 { grid-template-columns: 1fr; }
 }

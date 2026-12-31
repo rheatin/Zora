@@ -125,6 +125,8 @@
 					"schedset",
 					"scheddel",
 					"schedtoggle",
+					"appgroupset",
+					"appgroupdel",
 					"appquotaset",
 					"appquotadel",
 					"appquotabonus",

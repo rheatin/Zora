@@ -1087,21 +1087,26 @@
 		};
 	}
 
-	var APP_QUOTA_CATS = [
-		{ id: 'game', count: 3, apps: ['Steam', '王者荣耀', '和平精英'] },
-		{ id: 'social', count: 3, apps: ['微信', '小红书', 'Discord'] },
-		{ id: 'video', count: 3, apps: ['YouTube', 'Bilibili', 'Netflix'] },
-		{ id: 'ai', count: 2, apps: ['ChatGPT', 'Gemini'] }
+	var APP_QUOTA_CATALOG = [
+		{ name: 'Steam', class: 'game' }, { name: '王者荣耀', class: 'game' }, { name: '和平精英', class: 'game' },
+		{ name: '微信', class: 'social' }, { name: '小红书', class: 'social' }, { name: 'Discord', class: 'social' },
+		{ name: 'YouTube', class: 'video' }, { name: 'Bilibili', class: 'video' }, { name: 'Netflix', class: 'video' },
+		{ name: 'Spotify', class: 'music' }, { name: 'QQ音乐', class: 'music' }, { name: 'ChatGPT', class: 'ai' }
+	];
+	var APP_CUSTOM_GROUPS = [
+		{ id: 'ag_games', name: '游戏组', apps: ['Steam', '王者荣耀', '和平精英'] },
+		{ id: 'ag_social', name: '社交组', apps: ['微信', '小红书'] },
+		{ id: 'ag_kids', name: '儿童防沉迷', apps: ['王者荣耀', '小红书', 'QQ音乐'] }
 	];
 	var APP_QUOTA_RULES = [
 		{
-			id: 'q_games', name: '全游戏限制', enabled: true, target_type: 'device', target: '02:11:22:33:44:05',
-			categories: ['game'], apps: [], daily_limit_min: 60, bonus_min: 0, warn_pct: 80,
+			id: 'q_games', name: '游戏限时', enabled: true, target_type: 'device', target: '02:11:22:33:44:05',
+			app_groups: ['ag_games'], apps: [], daily_limit_min: 60, bonus_min: 0, warn_pct: 80,
 			action: 'app_block', limit_kbps: 128, days: [1, 2, 3, 4, 5, 6, 7], used_min: 52
 		},
 		{
-			id: 'q_mix', name: '王者 + 小红书', enabled: true, target_type: 'group', target: 'g1',
-			categories: [], apps: ['王者荣耀', '小红书'], daily_limit_min: 45, bonus_min: 0, warn_pct: 80,
+			id: 'q_kids', name: '儿童防沉迷', enabled: true, target_type: 'group', target: 'g1',
+			app_groups: ['ag_kids'], apps: ['和平精英'], daily_limit_min: 45, bonus_min: 0, warn_pct: 80,
 			action: 'limit', limit_kbps: 256, days: [1, 2, 3, 4, 5], used_min: 48
 		}
 	];
@@ -1114,32 +1119,57 @@
 	}
 	function buildAppQuotaList() {
 		var today = new Date().toISOString().slice(0, 10);
-		var allApps = [];
-		APP_QUOTA_CATS.forEach(function (c) { c.apps.forEach(function (a) { if (allApps.indexOf(a) === -1) allApps.push(a); }); });
+		var allApps = APP_QUOTA_CATALOG.map(function (x) { return x.name; });
+		var grpById = {};
+		APP_CUSTOM_GROUPS.forEach(function (g) { grpById[g.id] = g; });
+		var appGroupsOut = APP_CUSTOM_GROUPS.map(function (g) {
+			var bound = APP_QUOTA_RULES.filter(function (r) { return (r.app_groups || []).indexOf(g.id) !== -1; }).map(function (r) { return r.name || r.id; });
+			return Object.assign({}, g, { bound_rules: bound });
+		});
 		var rules = APP_QUOTA_RULES.map(function (r) {
 			var eff = Math.max(1, (Number(r.daily_limit_min) || 60) + (Number(r.bonus_min) || 0));
 			var used = Number(r.used_min) || 0;
 			var pct = Math.min(999, Math.floor((used * 100) / eff));
 			var resolved = {};
-			(r.categories || []).forEach(function (cid) {
-				APP_QUOTA_CATS.forEach(function (c) { if (c.id === cid) c.apps.forEach(function (a) { resolved[a] = true; }); });
+			var gNames = [];
+			(r.app_groups || []).forEach(function (gid) {
+				var g = grpById[gid];
+				gNames.push(g ? g.name : gid);
+				if (g) (g.apps || []).forEach(function (a) { resolved[a] = true; });
 			});
 			(r.apps || []).forEach(function (a) { resolved[a] = true; });
 			var status = !r.enabled ? 'inactive' : (used >= eff ? 'exceeded' : (r.warn_pct > 0 && pct >= r.warn_pct ? 'warn' : 'ok'));
 			var tName = r.target;
 			if (r.target_type === 'group') {
-				var g = GROUPS.filter(function (x) { return x.id === r.target; })[0];
-				if (g) tName = g.name;
+				var dg = GROUPS.filter(function (x) { return x.id === r.target; })[0];
+				if (dg) tName = dg.name;
 			} else {
 				var d = DEVICES.filter(function (x) { return String(x.mac).toLowerCase() === String(r.target).toLowerCase(); })[0];
 				if (d) tName = d.name || d.host || d.ip;
 			}
+			var resolvedList = Object.keys(resolved);
 			return Object.assign({}, r, {
-				target_name: tName, resolved_apps_count: Object.keys(resolved).length,
-				effective_limit_min: eff, pct: pct, active_today: !!r.enabled, status: status
+				target_name: tName, app_group_names: gNames, resolved_apps: resolvedList,
+				resolved_apps_count: resolvedList.length, effective_limit_min: eff, pct: pct,
+				active_today: !!r.enabled, status: status
 			});
 		});
-		return { success: true, running: true, day: today, categories: APP_QUOTA_CATS, apps: allApps, rules: rules };
+		return { success: true, running: true, day: today, apps: allApps, app_catalog: APP_QUOTA_CATALOG, app_groups: appGroupsOut, rules: rules };
+	}
+	function mutateAppGroupSet(p) {
+		var id = String(p.id || '').trim() || ('ag_' + (APP_CUSTOM_GROUPS.length + 1));
+		var next = { id: id, name: String(p.name || '').trim() || id, apps: splitMockList(p.apps) };
+		var idx = APP_CUSTOM_GROUPS.findIndex(function (g) { return g.id === id; });
+		if (idx >= 0) APP_CUSTOM_GROUPS[idx] = next; else APP_CUSTOM_GROUPS.push(next);
+		var res = buildAppQuotaList();
+		res.id = id;
+		return res;
+	}
+	function mutateAppGroupDel(p) {
+		var id = String(p.id || '');
+		APP_CUSTOM_GROUPS = APP_CUSTOM_GROUPS.filter(function (g) { return g.id !== id; });
+		APP_QUOTA_RULES.forEach(function (r) { r.app_groups = (r.app_groups || []).filter(function (gid) { return gid !== id; }); });
+		return buildAppQuotaList();
 	}
 	function mutateAppQuotaSet(p) {
 		var id = String(p.id || '').trim() || ('q_' + (APP_QUOTA_RULES.length + 1));
@@ -1149,7 +1179,7 @@
 			enabled: !(p.enabled === false || p.enabled === 'false' || p.enabled === '0'),
 			target_type: p.target_type === 'group' ? 'group' : 'device',
 			target: String(p.target || '').trim(),
-			categories: splitMockList(p.categories), apps: splitMockList(p.apps),
+			app_groups: splitMockList(p.app_groups), apps: splitMockList(p.apps),
 			daily_limit_min: Math.max(5, Math.min(1440, Number(p.daily_limit_min) || 60)),
 			bonus_min: 0, warn_pct: Number(p.warn_pct != null ? p.warn_pct : 80) || 0,
 			action: String(p.action || 'app_block'), limit_kbps: Math.max(16, Number(p.limit_kbps) || 128),
@@ -1318,6 +1348,8 @@
 			case 'grouplist': return { success: true, running: true, groups: GROUPS };
 			case 'schedlist': return { success: true, running: true, schedules: [{ id: 's1', name: 'Weekday Night', days: [1, 2, 3, 4, 5], start: '00:30', stop: '06:30', enabled: true, mode: 'weekly', is_template: true }], rules: [{ id: 's1', name: 'Weekday Night', days: [1, 2, 3, 4, 5], start: '00:30', stop: '06:30', enabled: true, mode: 'weekly', is_template: true }] };
 			case 'appquotalist': return buildAppQuotaList();
+			case 'appgroupset': return mutateAppGroupSet(p);
+			case 'appgroupdel': return mutateAppGroupDel(p);
 			case 'appquotaset': return mutateAppQuotaSet(p);
 			case 'appquotadel': return mutateAppQuotaDel(p);
 			case 'appquotabonus': return mutateAppQuotaBonus(p);
