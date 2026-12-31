@@ -1,7 +1,7 @@
 //! 2-second live traffic / Honk / conntrack poller, 10s QoS refresh,
 //! 15s WAN pulse probe, and AutoDirect final-watch accumulation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -16,8 +16,8 @@ use tokio::time::{timeout, Duration};
 use crate::honk::HonkConnection;
 use crate::ringlog::{DnsLogEntry, FlowLogEntry};
 use crate::rpc::{
-    flow_4tuple_key, is_non_proxy_ob, val_u64, ActiveFlowMeta, FlowRate2s, HonkPendingFlow,
-    ZoraDispatcher,
+    flow_4tuple_key, is_local_redirect_dnat, is_non_proxy_ob, val_u64, ActiveFlowMeta, FlowRate2s,
+    HonkPendingFlow, ProxyFlowDedup, ZoraDispatcher,
 };
 use crate::state::{
     clean_geo_ip, detect_wan_dev, format_local_day, format_local_hour, is_private_or_special_ip,
@@ -437,7 +437,7 @@ impl ZoraDispatcher {
         let mut conns_by_ip: HashMap<String, u64> = HashMap::new();
         let mut direct_conns_by_ip: HashMap<String, u64> = HashMap::new();
         let mut proxy_conns_by_ip: HashMap<String, u64> = HashMap::new();
-        let mut seen_4t: HashSet<String> = HashSet::with_capacity(conns_live.len());
+        let mut seen_dedup = ProxyFlowDedup::with_capacity(conns_live.len());
         let mut flow_deltas_2s: HashMap<String, (u64, u64)> =
             HashMap::with_capacity(conns_live.len());
         let mut flow_sightings: Vec<(String, ActiveFlowMeta)> =
@@ -473,8 +473,8 @@ impl ZoraDispatcher {
                 continue;
             }
             let dst_ip = clean_geo_ip(&c.dst_ip);
-            let k4 = flow_4tuple_key(&src_ip, c.src_port, &dst_ip, c.dst_port);
-            seen_4t.insert(k4.clone());
+            let k4 =
+                seen_dedup.insert_proxy_flow(&c.network, &src_ip, c.src_port, &dst_ip, c.dst_port);
 
             let seen_key = format!("{engine}|{}|{k4}", c.id);
             let old = prev_seen.get(&seen_key);
@@ -511,7 +511,9 @@ impl ZoraDispatcher {
                 } else {
                     String::new()
                 };
-                let is_direct = c.is_direct || is_non_proxy_ob(&c.outbound);
+                let is_direct = c.is_direct
+                    || is_non_proxy_ob(&c.outbound)
+                    || (!c.node.is_empty() && is_non_proxy_ob(&c.node));
                 if is_direct {
                     *direct_conns_by_ip.entry(src_ip.clone()).or_insert(0) += 1;
                 } else {
@@ -577,7 +579,9 @@ impl ZoraDispatcher {
             added_honk_bytes = added_honk_bytes.saturating_add(du).saturating_add(dd);
 
             if !honk_cold && lan.is_lan_client(&src_ip) {
-                let is_proxy = !c.is_direct && !is_non_proxy_ob(&c.outbound);
+                let is_proxy = !c.is_direct
+                    && !is_non_proxy_ob(&c.outbound)
+                    && (c.node.is_empty() || !is_non_proxy_ob(&c.node));
                 let slot = delta_by_ip.entry(src_ip.clone()).or_insert([0; 4]);
                 if is_proxy {
                     slot[2] = slot[2].saturating_add(du);
@@ -608,6 +612,11 @@ impl ZoraDispatcher {
             let (client_ip, rem_ip, dir_in) = if lan.is_lan_client(&e.orig_src)
                 && !is_private_or_special_ip(&e.orig_dst)
             {
+                // Local REDIRECT DNAT (e.g. OpenClash Redirect -> 7892) or hairpin NAT:
+                // reply.src is the router/LAN IP rather than the public remote host.
+                if is_local_redirect_dnat(&e.rep_src) {
+                    continue;
+                }
                 (e.orig_src.clone(), e.orig_dst.clone(), false)
             } else if lan.is_lan_client(&e.rep_src) && !is_private_or_special_ip(&e.orig_src) {
                 (e.rep_src.clone(), e.orig_src.clone(), true)
@@ -639,7 +648,7 @@ impl ZoraDispatcher {
             } else {
                 false
             };
-            if seen_4t.contains(&k4) {
+            if seen_dedup.matches_conntrack(&e.proto, &client_ip, lan_port, &rem_ip, rem_port) {
                 continue;
             }
 
