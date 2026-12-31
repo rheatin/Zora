@@ -63,6 +63,19 @@
 		let max_mt = max_mt_css;
 		if (max_mt_menu > max_mt) max_mt = max_mt_menu;
 		if (max_mt_rpc > max_mt) max_mt = max_mt_rpc;
+		try {
+			const mod_dir = '/www/luci-static/resources/zora/modules';
+			const mod_files = fs.lsdir(mod_dir);
+			if (type(mod_files) == 'array') {
+				for (let f in mod_files) {
+					if (type(f) == 'string' && match(f, /\.js$/)) {
+						const mst = fs.stat(mod_dir + '/' + f);
+						const mmt = mst?.mtime ?? 0;
+						if (mmt > max_mt) max_mt = mmt;
+					}
+				}
+			}
+		} catch (e) {}
 		if (max_mt > 0) zora_build = '4.5.4-' + max_mt;
 	} catch (e) {}
 	try {

@@ -5593,8 +5593,8 @@ check('P6.44 Trend Drawer pure helpers, close/cal/race/filter contracts, and CSS
 	);
 
 	const uiModCalls = modulesSrc.match(/\bmoduleUiModule\([A-Za-z0-9_$]+\)/g) || [];
-	// 1 definition + 5 call sites = 6 matches
-	assert.equal(uiModCalls.length, 6, 'modules.js must define moduleUiModule and use it across all 5 sites');
+	// 1 definition + call sites >= 6 matches
+	assert.ok(uiModCalls.length >= 6, 'modules.js must define moduleUiModule and use it across all call sites');
 	assert.ok(
 		modulesSrc.includes("querySelector('details.zora-cat-legacy-details')") &&
 		modulesSrc.includes("findCatEl(ctrl, 'zora-cat-url')") &&
@@ -6045,6 +6045,100 @@ await checkAsync('P6.52 Declarative ui_schema v1 SDUI renderer, zero-hardcoding 
 	const modTab = sb.load('zora.settings.modules', ['buildModuleCard']);
 	const sduiCardHtml = modTab.locals.buildModuleCard({ id: 'zora.demo.sdui', kind: 'l2', scope: 'local', source: 'installed', enabled: true, verified: false, ui_module: null, read_actions: ['status', 'ui_schema'], write_actions: ['config_set'] }, 0, {});
 	assert.ok(sduiCardHtml.includes('data-mod-config="zora.demo.sdui"'), 'pure ui_schema module without ui_module must show Configure button');
+});
+
+await checkAsync('P6.53 Module update/install refresh awareness: header.ut zora_build modules/*.js, ZoraShell.promptUiRefresh dedup, and SDUI hot-sync', async () => {
+	const headerSrc = fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/ucode/template/themes/zora/header.ut'), 'utf8');
+	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
+
+	// 1) header.ut scans /www/luci-static/resources/zora/modules/*.js into max_mt / zora_build
+	assert.ok(
+		headerSrc.includes("fs.lsdir(mod_dir)") &&
+		headerSrc.includes("'/www/luci-static/resources/zora/modules'") &&
+		headerSrc.includes("match(f, /\\.js$/)") &&
+		headerSrc.includes("if (mmt > max_mt) max_mt = mmt;"),
+		'header.ut must include /www/luci-static/resources/zora/modules/*.js mtime in zora_build max_mt'
+	);
+
+	// 2) menu-zora.js exposes promptUiRefresh, deduplicates sticky ui-reload toast, and watches data-zora-build
+	assert.ok(
+		menuSrc.includes('promptUiRefresh: function(msg, opts)') &&
+		menuSrc.includes('data-toast-tag="ui-reload"') &&
+		menuSrc.includes("getAttribute('data-zora-build')") &&
+		menuSrc.includes('data-zora-build="([^"]+)"'),
+		'menu-zora.js must expose promptUiRefresh with dedup tag and data-zora-build change detection'
+	);
+
+	// 3) Behavioral test on settings/modules.js
+	let modListState = [
+		{ id: 'zora.ui.mod', name: 'UI Mod', kind: 'l2', scope: 'remote', source: 'installed', version: '1.0.0', has_prev: true, enabled: true, verified: true, ui_module: 'zora.modules.demo_ui', read_actions: ['status'] },
+		{ id: 'zora.sdui.mod', name: 'SDUI Mod', kind: 'l2', scope: 'local', source: 'installed', version: '1.0.0', enabled: true, verified: true, ui_module: null, read_actions: ['status', 'ui_schema'] }
+	];
+	let discoverForceCalls = 0;
+	const refreshPrompts = [];
+	const toasts = [];
+	const sb = createLuciSandbox({
+		rpcHandlers: {
+			module_list: () => ({ success: true, modules: modListState.map((m) => Object.assign({}, m)) }),
+			module_status: () => ({ success: true, enabled: true, state: 'running' }),
+			module_manage: () => ({ success: true })
+		}
+	});
+	sb.ctx.window.ZoraShell = {
+		showToast: (msg, tone, opts) => { toasts.push({ msg: String(msg || ''), tone, opts }); },
+		confirm: () => Promise.resolve(true),
+		promptUiRefresh: (msg, opts) => { refreshPrompts.push({ msg: String(msg || ''), opts: opts || {} }); return true; }
+	};
+	const modProto = sb.load('zora.settings.modules');
+	const ctrl = Object.create(modProto);
+	ctrl.section = 'modules';
+	ctrl.bodyEl = makeFakeElement('div');
+	ctrl.ov = { zwidgets: { discoverExternalModules: (force) => { if (force === true) discoverForceCalls++; return Promise.resolve([]); } } };
+
+	// Initial snapshot should NOT trigger newly-added prompts or extra discover calls
+	await ctrl.renderModules(true);
+	assert.equal(discoverForceCalls, 0, 'initial renderModules snapshot must not fire newly-added sync');
+	assert.equal(refreshPrompts.length, 0, 'initial renderModules snapshot must not fire refresh prompt');
+
+	// Upgrade of a ui_module module triggers promptUiRefresh + discoverExternalModules(true)
+	ctrl.catalogData = {
+		status: 'idle',
+		verified: true,
+		modules: [{ id: 'zora.ui.mod', name: 'UI Mod', version: '1.1.0', verified: true, ui_module: 'zora.modules.demo_ui' }]
+	};
+	modListState[0].version = '1.1.0';
+	await ctrl.handleCatalogInstall('upgrade', 'zora.ui.mod');
+	assert.equal(discoverForceCalls, 1, 'upgrade must call discoverExternalModules(true)');
+	assert.equal(refreshPrompts.length, 1, 'upgrade of ui_module must call ZoraShell.promptUiRefresh');
+	assert.ok(refreshPrompts[0].msg.includes('UI Mod') && refreshPrompts[0].opts.uiModule === 'zora.modules.demo_ui', 'promptUiRefresh must carry module name and uiModule');
+
+	// Rollback of a ui_module module triggers promptUiRefresh + discoverExternalModules(true)
+	modListState[0].version = '1.0.0';
+	await ctrl.handleModuleAction('rollback', 'zora.ui.mod');
+	assert.equal(discoverForceCalls, 2, 'rollback must call discoverExternalModules(true)');
+	assert.equal(refreshPrompts.length, 2, 'rollback of ui_module must call ZoraShell.promptUiRefresh');
+
+	// Disable/reload/enable/uninstall on pure ui_schema module triggers discoverExternalModules(true) without refresh nag
+	await ctrl.handleModuleAction('reload', 'zora.sdui.mod');
+	await ctrl.handleModuleAction('disable', 'zora.sdui.mod');
+	await ctrl.handleModuleAction('enable', 'zora.sdui.mod');
+	assert.equal(discoverForceCalls, 5, 'reload/disable/enable must each call discoverExternalModules(true)');
+	assert.equal(refreshPrompts.length, 2, 'reload/disable/enable must not fire sticky refresh prompt');
+
+	// Out-of-band newly added pure ui_schema module detected on refresh -> discoverExternalModules(true) + clean toast (no sticky refresh)
+	const toastBefore = toasts.length;
+	modListState.push({ id: 'zora.ssh.sdui', name: 'SSH SDUI', kind: 'l2', scope: 'local', source: 'installed', version: '0.1.0', enabled: true, verified: true, ui_module: null, read_actions: ['ui_schema'] });
+	await ctrl.renderModules(true);
+	assert.equal(discoverForceCalls, 6, 'newly detected pure ui_schema module must trigger discoverExternalModules(true)');
+	assert.equal(refreshPrompts.length, 2, 'newly detected pure ui_schema module must not trigger sticky refresh prompt');
+	assert.ok(toasts.slice(toastBefore).some((t) => t.msg.includes('SSH SDUI')), 'newly detected pure ui_schema module must show clean hot-mount toast');
+
+	// Out-of-band newly added ui_module detected on refresh -> discoverExternalModules(true) + sticky refresh prompt
+	modListState.push({ id: 'zora.ssh.ui', name: 'SSH UI', kind: 'l2', scope: 'remote', source: 'installed', version: '0.2.0', enabled: true, verified: true, ui_module: 'zora.modules.ssh_ui', read_actions: ['status'] });
+	await ctrl.renderModules(true);
+	assert.equal(discoverForceCalls, 7, 'newly detected ui_module must trigger discoverExternalModules(true)');
+	assert.equal(refreshPrompts.length, 3, 'newly detected ui_module must trigger sticky refresh prompt');
+	assert.ok(refreshPrompts[2].msg.includes('SSH UI'), 'newly detected ui_module refresh prompt must include module name');
 });
 
 // ============================================================================

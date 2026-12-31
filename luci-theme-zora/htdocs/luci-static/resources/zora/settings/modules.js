@@ -67,6 +67,30 @@ function asObject(v) { return (v && typeof v === 'object' && !Array.isArray(v)) 
 function moduleIdOf(m) { return String((m && (m.id || m.module || m.module_id)) || '').trim(); }
 function manifestOf(m) { return asObject((m && (m.manifest || m.manifest_summary || m.meta)) || m); }
 function moduleUiModule(m) { return validUiModule((m && m.ui_module) || manifestOf(m).ui_module); }
+function moduleDisplayName(m, fallbackId) {
+	var mf = manifestOf(m);
+	return String((m && (m.name || m.display_name || m.title)) || mf.name || mf.display_name || mf.title || fallbackId || '');
+}
+function triggerOverviewModuleSync(ctrl) {
+	var zw = (ctrl && ctrl.ov && ctrl.ov.zwidgets)
+		|| (typeof window !== 'undefined' && window.ZoraOverview && window.ZoraOverview.zwidgets)
+		|| null;
+	if (zw && typeof zw.discoverExternalModules === 'function') {
+		try { return Promise.resolve(zw.discoverExternalModules(true)).catch(function() {}); } catch (e) {}
+	}
+	return Promise.resolve();
+}
+function promptModuleUiRefresh(msg, opts) {
+	if (typeof window === 'undefined' || !window.ZoraShell) return false;
+	if (typeof window.ZoraShell.promptUiRefresh === 'function') {
+		return window.ZoraShell.promptUiRefresh(msg, opts || {});
+	}
+	if (typeof window.ZoraShell.promptUiReload === 'function') {
+		window.ZoraShell.promptUiReload('', (opts && opts.key) || 'mod');
+		return true;
+	}
+	return false;
+}
 function moduleKind(m) {
 	var mf = manifestOf(m), k = String((m && (m.kind || m.type)) || mf.kind || '').trim().toLowerCase();
 	return k === 'l2' ? 'L2' : (k === 'l1' ? 'L1' : '');
@@ -751,7 +775,47 @@ return baseclass.extend({
 					return out;
 				});
 				self.modulesData = { available: true, modules: merged, error: '' };
+				var nextKnown = Object.create(null);
+				var hadSnapshot = !!self._knownModuleIds;
+				var localSkip = self._localMutatedModIds || Object.create(null);
+				var newlyAdded = [];
+				merged.forEach(function(m) {
+					var mid = moduleIdOf(m);
+					if (!mid) return;
+					nextKnown[mid] = true;
+					if (hadSnapshot && !self._knownModuleIds[mid] && !localSkip[mid]) {
+						newlyAdded.push(m);
+					}
+				});
+				self._knownModuleIds = nextKnown;
+				self._localMutatedModIds = Object.create(null);
 				self.paintModules();
+				if (newlyAdded.length) {
+					triggerOverviewModuleSync(self);
+					var newWithUi = [], newPureSdui = [];
+					newlyAdded.forEach(function(m) {
+						if (moduleUiModule(m)) newWithUi.push(m);
+						else if (moduleHasUiSchema(m)) newPureSdui.push(m);
+					});
+					if (newWithUi.length) {
+						var uiMods = newWithUi.map(function(m) { return moduleUiModule(m); });
+						var uiMsg = newWithUi.length === 1
+							? (function(m) {
+								var nm = moduleDisplayName(m, moduleIdOf(m));
+								return L('检测到新模块 ' + nm + '，刷新页面以加载新版界面', 'New module ' + nm + ' detected — refresh to load its UI');
+							})(newWithUi[0])
+							: L('检测到 ' + newWithUi.length + ' 个新模块，刷新页面以加载新版界面', newWithUi.length + ' new modules detected — refresh to load their UI');
+						promptModuleUiRefresh(uiMsg, { key: 'newmod:' + newWithUi.map(moduleIdOf).sort().join(','), uiModules: uiMods });
+					} else if (newPureSdui.length) {
+						var sdMsg = newPureSdui.length === 1
+							? (function(m) {
+								var nm = moduleDisplayName(m, moduleIdOf(m));
+								return L('新模块 ' + nm + ' 卡片已自动同步到概览', 'New module ' + nm + ' card hot-mounted on Overview');
+							})(newPureSdui[0])
+							: L('已自动同步 ' + newPureSdui.length + ' 个新模块卡片到概览', newPureSdui.length + ' new module cards hot-mounted on Overview');
+						toast(sdMsg, 'ok');
+					}
+				}
 			});
 		});
 	},
@@ -1220,11 +1284,27 @@ return baseclass.extend({
 			var optsJson = JSON.stringify(opts);
 			return Promise.resolve(zrpc.callModuleManage(act, modId, optsJson)).then(function(res) {
 				if (res && res.success === false) throw new Error(res.error || res.message || L('操作失败', 'Operation failed'));
-				if (self._destroyed || self.section !== 'modules') return;
+				if (self._destroyed) return;
 				toast(L('模块 ' + modId + (reqVer ? (' v' + reqVer) : '') + (act === 'upgrade' ? ' 已升级' : ' 已安装'), 'Module ' + modId + (reqVer ? (' v' + reqVer) : '') + (act === 'upgrade' ? ' upgraded' : ' installed')), 'ok');
 				self.catalogData = Object.assign({}, self.catalogData || {}, { busyId: '' });
-				return self.renderModules(true).then(function() {
-					if (self.catalogData && self.catalogData.status === 'loaded') return self.loadCatalog(false);
+				if (!self._localMutatedModIds) self._localMutatedModIds = Object.create(null);
+				self._localMutatedModIds[modId] = true;
+				var prevMod = findModule(self, modId);
+				var refreshP = (self.section === 'modules') ? self.renderModules(true) : Promise.resolve();
+				return refreshP.then(function() {
+					if (self._destroyed) return;
+					var curMod = findModule(self, modId) || prevMod;
+					var resMod = (res && res.module && typeof res.module === 'object') ? res.module : null;
+					var uiMod = moduleUiModule(curMod) || moduleUiModule(entry) || moduleUiModule(resMod);
+					if (uiMod) {
+						var dispName = moduleDisplayName(curMod || entry || resMod, modId);
+						promptModuleUiRefresh(
+							L('模块 ' + dispName + ' 已更新，刷新页面以加载新版界面', 'Module ' + dispName + ' updated — refresh to load the new UI'),
+							{ key: act + ':' + modId + ':' + String((curMod && curMod.version) || reqVer || Date.now()), uiModule: uiMod }
+						);
+					}
+					triggerOverviewModuleSync(self);
+					if (self.section === 'modules' && self.catalogData && self.catalogData.status === 'loaded') return self.loadCatalog(false);
 				});
 			}).catch(function(err) {
 				if (self._destroyed || self.section !== 'modules') return;
@@ -1302,7 +1382,25 @@ return baseclass.extend({
 				if (res && res.success === false) throw new Error(res.error || res.message || L('模块操作失败', 'Module action failed'));
 				if (self._destroyed) return;
 				toast(L('模块 ' + id + ' 已执行 ' + action, 'Module ' + id + ' ' + action + ' completed'), 'ok');
-				return self.renderModules(true);
+				var prevMod = mod;
+				var refreshP = (self.section === 'modules') ? self.renderModules(true) : Promise.resolve();
+				return refreshP.then(function() {
+					if (self._destroyed) return;
+					if (action === 'rollback') {
+						var curMod = findModule(self, id) || prevMod;
+						var uiMod = moduleUiModule(curMod) || moduleUiModule(prevMod);
+						if (uiMod) {
+							var dispName = moduleDisplayName(curMod || prevMod, id);
+							promptModuleUiRefresh(
+								L('模块 ' + dispName + ' 已更新，刷新页面以加载新版界面', 'Module ' + dispName + ' updated — refresh to load the new UI'),
+								{ key: 'rollback:' + id + ':' + String((curMod && curMod.version) || Date.now()), uiModule: uiMod }
+							);
+						}
+					}
+					if (action === 'rollback' || action === 'enable' || action === 'disable' || action === 'uninstall' || action === 'reload') {
+						triggerOverviewModuleSync(self);
+					}
+				});
 			}).catch(function(err) {
 				if (self._destroyed) return;
 				toast(L('模块操作失败: ', 'Module action failed: ') + ((err && err.message) || ''), 'danger');

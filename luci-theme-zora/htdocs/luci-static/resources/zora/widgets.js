@@ -5569,9 +5569,24 @@ return baseclass.extend({
 		var now = Date.now();
 		if (!force && this._extDiscoverTs && (now - this._extDiscoverTs) < 60000 && this._extDiscovered)
 			return Promise.resolve(this._extDiscovered);
-		if (this._extDiscoverPromise) return this._extDiscoverPromise;
+		if (this._extDiscoverPromise) {
+			if (!force || this._extDiscoverQueued) return this._extDiscoverPromise;
+			this._extDiscoverQueued = true;
+			return this._extDiscoverPromise.then(function() {
+				self._extDiscoverQueued = false;
+				return self.discoverExternalModules(true);
+			}, function() {
+				self._extDiscoverQueued = false;
+				return self.discoverExternalModules(true);
+			});
+		}
 		this._extDiscoverPromise = safeCall(zrpc.callModuleList()).then(function(res) {
 			var list = (res && Array.isArray(res.modules)) ? res.modules : [];
+			var installedIds = Object.create(null);
+			list.forEach(function(m) {
+				var mid = String((m && m.id) || '').trim();
+				if (mid) installedIds[mid] = true;
+			});
 			var byWidget = Object.create(null), entries = [];
 			var discoverSdui = function(m) {
 				var modId = String((m && m.id) || '').trim();
@@ -5655,6 +5670,7 @@ return baseclass.extend({
 				return discoverSdui(m);
 			});
 			return Promise.all(jobs).then(function() {
+				var prevByWidget = self._extByWidget || Object.create(null);
 				self._extByWidget = byWidget;
 				self._extDiscovered = entries;
 				self._extDiscoverTs = Date.now();
@@ -5662,8 +5678,21 @@ return baseclass.extend({
 					self.ov.syncDynamicWidgets();
 				}
 				entries.forEach(function(ent) {
-					if (ent && ent.sdui && ent.widgetId && ent.schema) {
+					if (!ent || !ent.widgetId) return;
+					if (self.ov && self.ov.cardEls && self.ov.cardEls[ent.widgetId] && self.ov.cardEls[ent.widgetId].hidden) {
+						self.ov.cardEls[ent.widgetId].hidden = false;
+					}
+					if (ent.sdui && ent.schema) {
 						self.renderSduiWidget(ent.widgetId, ent.schema);
+					}
+				});
+				Object.keys(prevByWidget).forEach(function(oldWid) {
+					if (byWidget[oldWid] || oldWid === 'aps') return;
+					var prevEnt = prevByWidget[oldWid];
+					var stillInstalled = !!(prevEnt && prevEnt.id && installedIds[prevEnt.id]);
+					self.updateExtWidget(oldWid);
+					if (!stillInstalled && self.ov && self.ov.cardEls && self.ov.cardEls[oldWid]) {
+						self.ov.cardEls[oldWid].hidden = true;
 					}
 				});
 				if (self.ov && typeof self.ov.scheduleExternalModules === 'function' && entries.length) {

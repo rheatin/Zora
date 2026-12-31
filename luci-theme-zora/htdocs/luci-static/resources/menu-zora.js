@@ -1905,6 +1905,26 @@ return baseclass.extend({
 			'/luci-static/resources/zora/rpc.js',
 			'/luci-static/resources/zora/i18n.js'
 		];
+		var seen = Object.create(null);
+		urls.forEach(function(p) { seen[p] = true; });
+		var pushUrl = function(u) {
+			var s = String(u || '').trim();
+			if (!s || seen[s] || urls.length >= 12) return;
+			seen[s] = true;
+			urls.push(s);
+		};
+		if (Array.isArray(this._uiRefreshExtraUrls)) {
+			this._uiRefreshExtraUrls.forEach(pushUrl);
+		}
+		try {
+			if (typeof performance !== 'undefined' && performance && typeof performance.getEntriesByType === 'function') {
+				var entries = performance.getEntriesByType('resource') || [];
+				for (var i = 0; i < entries.length; i++) {
+					var nm = entries[i] && entries[i].name ? String(entries[i].name) : '';
+					if (nm.indexOf('/luci-static/resources/zora/modules/') >= 0) pushUrl(nm);
+				}
+			}
+		} catch (e) {}
 		var navigate = function() {
 			try {
 				var u = new URL(window.location.href);
@@ -1923,22 +1943,54 @@ return baseclass.extend({
 		})).then(function() { clearTimeout(timer); finish(); }).catch(function() { clearTimeout(timer); finish(); });
 	},
 
-	promptUiReload: function(newVer, sig) {
-		var key = String(sig || newVer || 'ui');
-		if (this._uiReloadPromptedKey === key || this._updApplying) return;
-		this._uiReloadPromptedKey = key;
+	promptUiRefresh: function(msg, opts) {
+		opts = opts || {};
+		if (this._updApplying) return false;
+		var key = opts.key ? String(opts.key) : '';
+		if (key && this._uiReloadPromptedKey === key) return false;
+		var addModUrl = function(selfRef, uiMod) {
+			var slug = String(uiMod || '').replace(/^zora\.modules\./, '').trim();
+			if (!/^[a-z0-9_]{1,48}$/.test(slug)) return;
+			if (!Array.isArray(selfRef._uiRefreshExtraUrls)) selfRef._uiRefreshExtraUrls = [];
+			var u = '/luci-static/resources/zora/modules/' + slug + '.js';
+			if (selfRef._uiRefreshExtraUrls.indexOf(u) < 0) selfRef._uiRefreshExtraUrls.push(u);
+		};
+		if (opts.uiModule) addModUrl(this, opts.uiModule);
+		if (Array.isArray(opts.uiModules)) {
+			for (var mi = 0; mi < opts.uiModules.length; mi++) addModUrl(this, opts.uiModules[mi]);
+		}
+		var text = String(msg || '').trim() || Ltxt('界面已更新，点击刷新以清除缓存', 'UI updated — refresh to clear cache');
+		var stack = byId('zora-toast-stack');
+		var existing = (stack && typeof stack.querySelector === 'function')
+			? stack.querySelector('.zora-toast[data-toast-tag="ui-reload"]:not(.is-leaving)')
+			: null;
+		if (existing) {
+			if (key) this._uiReloadPromptedKey = key;
+			var msgEl = existing.querySelector ? existing.querySelector('.zora-toast-msg') : null;
+			if (msgEl && text) msgEl.textContent = text;
+			return true;
+		}
+		if (key) this._uiReloadPromptedKey = key;
 		var self = this;
-		var verTxt = newVer ? (' (v' + String(newVer).replace(/^[vV]/, '') + ')') : '';
-		var msg = Ltxt('界面已更新' + verTxt + '，点击刷新以清除缓存', 'UI updated' + verTxt + ' — refresh to clear cache');
-		var act = Ltxt('立即刷新', 'Refresh Now');
-		this.showToast(msg, 'ok', {
+		var act = String(opts.actionLabel || '').trim() || Ltxt('立即刷新', 'Refresh Now');
+		this.showToast(text, 'ok', {
 			persistent: true,
+			tag: 'ui-reload',
 			actionLabel: act,
 			onAction: function() {
 				self.showToast(Ltxt('正在刷新缓存并重载页面…', 'Refreshing cache & reloading…'), 'info', { duration: 2500 });
 				self.hardReload();
 			}
 		});
+		return true;
+	},
+
+	promptUiReload: function(newVer, sig) {
+		var key = String(sig || newVer || 'ui');
+		if (this._uiReloadPromptedKey === key || this._updApplying) return;
+		var verTxt = newVer ? (' (v' + String(newVer).replace(/^[vV]/, '') + ')') : '';
+		var msg = Ltxt('界面已更新' + verTxt + '，点击刷新以清除缓存', 'UI updated' + verTxt + ' — refresh to clear cache');
+		this.promptUiRefresh(msg, { key: key });
 	},
 
 	initUiUpdateWatcher: function() {
@@ -1954,6 +2006,7 @@ return baseclass.extend({
 		} catch (e) {}
 		if (window.__ZORA_DEMO || typeof fetch !== 'function' || this._uiWatcherBound) return;
 		this._uiWatcherBound = true;
+		var initialBuild = String((document.documentElement && document.documentElement.getAttribute('data-zora-build')) || '').trim();
 		var probeUrls = ['/luci-static/resources/menu-zora.js', '/luci-static/zora/cascade.css'];
 		var fetchSig = function() {
 			return Promise.all(probeUrls.map(function(p) {
@@ -1966,6 +2019,21 @@ return baseclass.extend({
 				return sig.replace(/[|:]/g, '') ? sig : '';
 			});
 		};
+		var fetchBuild = function() {
+			if (!initialBuild) return Promise.resolve('');
+			var pagePath = (window.location && window.location.pathname) ? String(window.location.pathname) : '';
+			if (!pagePath) return Promise.resolve('');
+			return fetch(pagePath, { method: 'GET', cache: 'no-store', credentials: 'same-origin' }).then(function(res) {
+				if (!res || !res.ok) return '';
+				var ct = String(res.headers.get('content-type') || '').toLowerCase();
+				if (ct && ct.indexOf('text/html') < 0) return '';
+				return res.text();
+			}).then(function(html) {
+				if (!html) return '';
+				var m = html.match(/\bdata-zora-build="([^"]+)"/);
+				return m ? String(m[1]).trim() : '';
+			}).catch(function() { return ''; });
+		};
 		var check = function(force) {
 			if (self._updApplying || self._uiProbeInFlight) return;
 			if (!force && document.visibilityState && document.visibilityState !== 'visible') return;
@@ -1973,11 +2041,17 @@ return baseclass.extend({
 			if (!force && self._uiProbeLastAt && (now - self._uiProbeLastAt) < 30000) return;
 			self._uiProbeLastAt = now;
 			self._uiProbeInFlight = true;
-			fetchSig().then(function(sig) {
+			var checkBuild = !!self._uiAssetBaseline;
+			Promise.all([fetchSig(), checkBuild ? fetchBuild() : Promise.resolve('')]).then(function(pair) {
 				self._uiProbeInFlight = false;
-				if (!sig) return;
-				if (!self._uiAssetBaseline) { self._uiAssetBaseline = sig; return; }
-				if (sig !== self._uiAssetBaseline) self.promptUiReload('', sig);
+				var sig = pair[0], nextBuild = pair[1];
+				if (sig) {
+					if (!self._uiAssetBaseline) self._uiAssetBaseline = sig;
+					else if (sig !== self._uiAssetBaseline) { self.promptUiReload('', sig); return; }
+				}
+				if (nextBuild && initialBuild && nextBuild !== initialBuild) {
+					self.promptUiReload('', 'build:' + nextBuild);
+				}
 			}).catch(function() { self._uiProbeInFlight = false; });
 		};
 		setTimeout(function() { check(true); }, 2000);
@@ -2592,6 +2666,7 @@ return baseclass.extend({
 		closeBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
 		children.push(closeBtn);
 		var el = E('div', { 'class': 'zora-toast' + (tone === 'danger' ? ' is-danger' : '') + (isSticky ? ' is-sticky' : ''), 'data-sticky': isSticky ? '1' : '0' }, children);
+		if (opts.tag) el.setAttribute('data-toast-tag', String(opts.tag));
 		var toastSwiped = false;
 		if (tone === 'danger') {
 			el.classList.add('is-copyable');
