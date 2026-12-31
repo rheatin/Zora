@@ -1276,8 +1276,9 @@ if (typeof document !== 'undefined' && getPalette() === 'custom') {
 	if (_initPalCustom) applyPalette('custom', _initPalCustom, true);
 }
 var _callUciGet = rpc.declare({ object: 'uci', method: 'get', params: ['config', 'section', 'option'], expect: { value: '' }, reject: true });
+var _callUciChanges = rpc.declare({ object: 'uci', method: 'changes', expect: { changes: {} }, reject: true });
 var _callUciSet = rpc.declare({ object: 'uci', method: 'set', params: ['config', 'section', 'values'], reject: true });
-var _callUciCommit = rpc.declare({ object: 'uci', method: 'commit', params: ['config'], reject: true });
+var _callUciApply = rpc.declare({ object: 'uci', method: 'apply', params: ['timeout', 'rollback'], reject: true });
 var _luciLangQueue = null, _luciLangPending = null;
 function _readLuciOption(option) {
 	// Bypass uci.load()'s page-lifetime memory cache so cross-tab/LuCI changes are always seen.
@@ -1292,20 +1293,34 @@ function _readLuciOption(option) {
 		}).catch(function() { return ''; });
 	});
 }
+function _hasOtherPendingUciChanges() {
+	return Promise.resolve().then(function() {
+		return _callUciChanges();
+	}).then(function(changes) {
+		if (!changes || typeof changes !== 'object') return false;
+		return Object.keys(changes).some(function(pkg) {
+			return pkg !== 'luci' && Array.isArray(changes[pkg]) && changes[pkg].length > 0;
+		});
+	}).catch(function() { return false; });
+}
 function commitLuciOption(option, value) {
 	var target = String(value == null ? '' : value);
 	return _readLuciOption(option).then(function(cur) {
 		if (cur === target) return false;
-		var vals = {};
-		vals[option] = target;
-		// Direct uci.set + uci.commit avoids uci.apply()'s 10s rollback timer
-		// and prevents immediate reloads from leaving /tmp/.uci/luci uncommitted.
-		return Promise.resolve(_callUciSet('luci', 'main', vals)).then(function() {
-			return _callUciCommit('luci');
-		}).then(function() {
-			if (uci && uci.state && uci.state.values && uci.state.values.luci && uci.state.values.luci.main)
-				uci.state.values.luci.main[option] = target;
-			return true;
+		return _hasOtherPendingUciChanges().then(function(hasOthers) {
+			// Never auto-apply unrelated staged network/firewall edits; avoid leaving luci dirty too.
+			if (hasOthers) return false;
+			var vals = {};
+			vals[option] = target;
+			// luci-base ACL permits uci.apply (not uci.commit). Passing rollback=false commits
+			// immediately with zero 10s rollback timer or confirm() race on page reload.
+			return Promise.resolve(_callUciSet('luci', 'main', vals)).then(function() {
+				return _callUciApply(0, false);
+			}).then(function() {
+				if (uci && uci.state && uci.state.values && uci.state.values.luci && uci.state.values.luci.main)
+					uci.state.values.luci.main[option] = target;
+				return true;
+			});
 		});
 	});
 }
