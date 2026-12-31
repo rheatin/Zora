@@ -220,6 +220,8 @@ impl ZoraDispatcher {
             "schedset" => Box::pin(async move { Ok(self.rpc_schedset(&params).await) }),
             "schedtoggle" => Box::pin(async move { Ok(self.rpc_schedtoggle(&params).await) }),
             "schedeval" => Box::pin(async move { Ok(self.rpc_schedeval().await) }),
+            "appgroupset" => Box::pin(async move { Ok(self.rpc_appgroupset(&params).await) }),
+            "appgroupdel" => Box::pin(async move { Ok(self.rpc_appgroupdel(&params).await) }),
             "appquotaset" => Box::pin(async move { Ok(self.rpc_appquotaset(&params).await) }),
             "appquotadel" => Box::pin(async move { Ok(self.rpc_appquotadel(&params).await) }),
             "appquotabonus" => Box::pin(async move { Ok(self.rpc_appquotabonus(&params).await) }),

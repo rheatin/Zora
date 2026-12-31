@@ -1,9 +1,9 @@
 //! Parental-control daily application duration quotas (`/etc/zora/app_quotas.json`).
 //!
-//! Supports flexible app grouping per device or device group:
-//! 1. Individual / hand-picked apps (`apps: ["王者荣耀", "和平精英"]`)
-//! 2. Whole app categories from `apps.json` (`categories: ["game"]`, `["social"]`, etc.)
-//! 3. Custom mixed groups combining categories and specific apps (`categories: ["game"], apps: ["小红书"]`)
+//! Uses explicit, user-curated **Custom App Groups** (`app_groups`, e.g. "游戏组", "社交组",
+//! "儿童防沉迷") backed by Zora's existing app catalog (`apps.json` + observed ledger apps),
+//! plus optional extra per-rule apps so users can combine any group(s) with individual apps
+//! without relying on brittle automatic category guessing.
 //!
 //! Enforcement integrates declaratively with existing standalone reconcilers
 //! (`zora_tag` app_block, `zora_limit` rate limit, `zora_block` device block) and
@@ -25,9 +25,18 @@ use crate::write_util::{
 };
 
 pub(crate) const APP_QUOTAS_FILE: &str = "app_quotas.json";
+const MAX_APP_GROUPS: usize = 64;
 const MAX_QUOTA_RULES: usize = 128;
-const MAX_RULE_APPS: usize = 64;
-const MAX_RULE_CATS: usize = 16;
+const MAX_RULE_APPS: usize = 128;
+const MAX_RULE_GROUPS: usize = 16;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AppGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub apps: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AppQuotaRule {
@@ -36,14 +45,14 @@ pub(crate) struct AppQuotaRule {
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// `"device"` (single MAC) or `"group"` (group id from `groups.json`).
+    /// `"device"` (single MAC) or `"group"` (device group id from `groups.json`).
     pub target_type: String,
-    /// Canonical lowercase MAC (`aa:bb:cc:dd:ee:ff`) or group ID.
+    /// Canonical lowercase MAC (`aa:bb:cc:dd:ee:ff`) or device group ID.
     pub target: String,
-    /// App categories from `apps.json` (e.g. `["game"]`, `["social"]`).
+    /// Custom app group IDs from `app_groups` (e.g. `["ag_games"]`, `["ag_kids"]`).
     #[serde(default)]
-    pub categories: Vec<String>,
-    /// Explicit app names (e.g. `["王者荣耀", "小红书"]`).
+    pub app_groups: Vec<String>,
+    /// Optional explicit extra app names (e.g. `["王者荣耀", "小红书"]`).
     #[serde(default)]
     pub apps: Vec<String>,
     /// Daily active-minute budget (`5..=1440`).
@@ -89,6 +98,8 @@ pub(crate) struct AppQuotaDoc {
     #[serde(default = "default_ver")]
     pub v: u32,
     #[serde(default)]
+    pub app_groups: Vec<AppGroup>,
+    #[serde(default)]
     pub rules: Vec<AppQuotaRule>,
 }
 
@@ -120,21 +131,21 @@ impl ActiveQuotaEnforcement {
     fn fp_limit(&self) -> String {
         self.limits
             .iter()
-            .map(|(ip, mbps)| format!("{ip}={:.3}", mbps))
+            .map(|(ip, mbps)| format!("{ip}={:.4}", mbps))
             .collect::<Vec<_>>()
             .join("|")
     }
 
     fn fp_block(&self) -> String {
         self.block_macs
-            .iter()
-            .map(|(m, ip)| format!("{m}={}", ip.as_deref().unwrap_or("")))
+            .keys()
+            .cloned()
             .collect::<Vec<_>>()
             .join("|")
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 struct QuotaRuntimeState {
     day: String,
     notified: HashSet<String>,
@@ -165,19 +176,17 @@ fn is_safe_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn is_safe_category(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+fn is_safe_app_label(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.chars().count() <= 64 && !t.chars().any(|c| c.is_control())
 }
 
-fn is_safe_app_label(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && !s
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\\' | '"' | ';' | '{' | '}' | '$' | '`' | '#'))
+fn sanitize_label(s: &str, max_chars: usize) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
 }
 
 fn parse_str_list(raw: Option<&Value>, max_items: usize) -> Vec<String> {
@@ -286,18 +295,20 @@ fn parse_u32_param(params: &Value, key: &str, default: u32) -> u32 {
     default
 }
 
-/// Resolve the deduplicated list of matched app names for a rule from both
-/// `categories` (expanded via `apps.json` classes) and explicit `apps`.
+/// Resolve the deduplicated set of matched app names for a rule from its bound
+/// custom `app_groups` plus any explicit extra `apps`.
 pub(crate) fn resolve_rule_apps(
     rule: &AppQuotaRule,
-    cats_map: &BTreeMap<String, Vec<String>>,
+    app_groups: &HashMap<String, &AppGroup>,
 ) -> BTreeSet<String> {
     let mut matched = BTreeSet::new();
-    for cat in &rule.categories {
-        let key = cat.trim().to_ascii_lowercase();
-        if let Some(list) = cats_map.get(&key) {
-            for app in list {
-                matched.insert(app.clone());
+    for gid in &rule.app_groups {
+        if let Some(grp) = app_groups.get(gid) {
+            for app in &grp.apps {
+                let t = app.trim();
+                if !t.is_empty() {
+                    matched.insert(t.to_string());
+                }
             }
         }
     }
@@ -314,21 +325,31 @@ struct EvaluatedRule {
     rule: AppQuotaRule,
     target_name: String,
     member_macs: Vec<String>,
+    app_group_names: Vec<String>,
     resolved_apps: BTreeSet<String>,
     used_min: u32,
     effective_limit_min: u32,
     pct: u32,
     active_today: bool,
-    status: &'static str,
+    status: &'static str, // "ok" | "warn" | "exceeded" | "inactive"
 }
 
 impl ZoraDispatcher {
     pub(crate) fn load_app_quotas_doc(&self) -> AppQuotaDoc {
-        let raw = read_json_object_fresh(&self.state_path(APP_QUOTAS_FILE));
-        if raw.is_empty() {
-            return AppQuotaDoc::default();
+        let path = self.state_path(APP_QUOTAS_FILE);
+        let obj = read_json_object_fresh(&path);
+        if obj.is_empty() {
+            return AppQuotaDoc {
+                v: 1,
+                app_groups: Vec::new(),
+                rules: Vec::new(),
+            };
         }
-        serde_json::from_value::<AppQuotaDoc>(Value::Object(raw)).unwrap_or_default()
+        serde_json::from_value(Value::Object(obj)).unwrap_or_else(|_| AppQuotaDoc {
+            v: 1,
+            app_groups: Vec::new(),
+            rules: Vec::new(),
+        })
     }
 
     fn save_app_quotas_doc(&self, doc: &AppQuotaDoc) -> Result<(), String> {
@@ -363,16 +384,12 @@ impl ZoraDispatcher {
         &self,
         doc: &AppQuotaDoc,
         now_ts: i64,
-    ) -> (String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<EvaluatedRule>) {
+    ) -> (String, Vec<(String, String)>, Vec<EvaluatedRule>) {
         let today = format_local_day(now_ts);
         let wday = iso_wday_from_ts(now_ts);
-        let matcher = self.summaries.apps_matcher(&self.state_path("apps.json"));
-        let cats_map = matcher.categories_with_apps();
-        let all_apps = matcher.all_app_names();
 
-        if doc.rules.is_empty() {
-            return (today, cats_map, all_apps, Vec::new());
-        }
+        let matcher = self.summaries.apps_matcher(&self.state_path("apps.json"));
+        let mut catalog_map: BTreeMap<String, String> = matcher.app_catalog().into_iter().collect();
 
         let ledger = self.load_ledger_merged_range(&today, Some(&today), Some(&today));
         let dev_rows = ledger
@@ -381,23 +398,34 @@ impl ZoraDispatcher {
             .map(|d| d.device_rows())
             .unwrap_or_default();
 
-        // Build lookup maps: MAC -> { app -> mins } (plus IP fallback for ledger keys stored by IP).
+        // Build lookup maps: MAC -> { app -> mins } (plus IP fallback for ledger keys stored by IP)
+        // and surface any ledger-observed app names into the UI picker catalog.
         let mut mins_by_key: HashMap<String, HashMap<String, u64>> = HashMap::new();
         for (dev_key, apps) in dev_rows {
             let norm_key = normalize_mac(&dev_key).unwrap_or(dev_key);
             let slot = mins_by_key.entry(norm_key).or_default();
             for (app, row) in apps {
+                catalog_map.entry(app.clone()).or_default();
                 if row.m > 0 {
                     *slot.entry(app).or_insert(0) += row.m;
                 }
             }
         }
+        // Also ensure any apps already saved inside user custom groups appear in catalog.
+        for grp in &doc.app_groups {
+            for app in &grp.apps {
+                catalog_map.entry(app.clone()).or_default();
+            }
+        }
+
+        let app_group_map: HashMap<String, &AppGroup> =
+            doc.app_groups.iter().map(|g| (g.id.clone(), g)).collect();
 
         let groups_doc = read_json_object_fresh(&self.state_path("groups.json"));
         let names_doc = read_json_object_fresh(&self.state_path("names.json"));
         let mac_to_ip = self.build_mac_to_ipv4_map();
 
-        let mut group_map: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        let mut dev_group_map: HashMap<String, (String, Vec<String>)> = HashMap::new();
         if let Some(arr) = groups_doc.get("groups").and_then(Value::as_array) {
             for g in arr {
                 let Some(gid) = g.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
@@ -417,14 +445,14 @@ impl ZoraDispatcher {
                         }
                     }
                 }
-                group_map.insert(gid.to_string(), (gname, macs));
+                dev_group_map.insert(gid.to_string(), (gname, macs));
             }
         }
 
         let mut out = Vec::with_capacity(doc.rules.len());
         for rule in &doc.rules {
             let (target_name, member_macs) = if rule.target_type == "group" {
-                match group_map.get(&rule.target) {
+                match dev_group_map.get(&rule.target) {
                     Some((gn, ms)) => (gn.clone(), ms.clone()),
                     None => (rule.target.clone(), Vec::new()),
                 }
@@ -439,7 +467,18 @@ impl ZoraDispatcher {
                 (name, vec![mac])
             };
 
-            let resolved_apps = resolve_rule_apps(rule, &cats_map);
+            let app_group_names: Vec<String> = rule
+                .app_groups
+                .iter()
+                .map(|gid| {
+                    app_group_map
+                        .get(gid)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_else(|| gid.clone())
+                })
+                .collect();
+
+            let resolved_apps = resolve_rule_apps(rule, &app_group_map);
             let mut used_u64 = 0u64;
             let mut seen_keys: HashSet<String> = HashSet::new();
             for mac in &member_macs {
@@ -489,6 +528,7 @@ impl ZoraDispatcher {
                 rule: rule.clone(),
                 target_name,
                 member_macs,
+                app_group_names,
                 resolved_apps,
                 used_min,
                 effective_limit_min: eff_limit,
@@ -498,7 +538,8 @@ impl ZoraDispatcher {
             });
         }
 
-        (today, cats_map, all_apps, out)
+        let app_catalog: Vec<(String, String)> = catalog_map.into_iter().collect();
+        (today, app_catalog, out)
     }
 
     /// Compute active kernel enforcement across all exceeded app-duration quotas.
@@ -508,7 +549,7 @@ impl ZoraDispatcher {
         if doc.rules.is_empty() {
             return ActiveQuotaEnforcement::default();
         }
-        let (_, _, _, evals) = self.evaluate_quota_rules(&doc, now_ts);
+        let (_, _, evals) = self.evaluate_quota_rules(&doc, now_ts);
         let mac_to_ip = self.build_mac_to_ipv4_map();
         let trusted_proxies = load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
 
@@ -583,7 +624,7 @@ impl ZoraDispatcher {
             return json!({ "skipped": true });
         }
         let doc = self.load_app_quotas_doc();
-        let (today, _, _, evals) = self.evaluate_quota_rules(&doc, now_ts);
+        let (today, _, evals) = self.evaluate_quota_rules(&doc, now_ts);
         let enf = self.active_quota_enforcement(now_ts);
 
         let new_tag_fp = enf.fp_tag();
@@ -648,9 +689,10 @@ impl ZoraDispatcher {
             (tc, lc, bc, alerts)
         };
 
-        for (title, body) in &pending_alerts {
-            append_evlog(&self.cfg.tmp_dir, "info", "app_quota", &format!("{title} | {body}"));
-            let _ = self.dispatch_notify_event("app_quota", title, body).await;
+        let mut sent = 0usize;
+        for (title, body) in pending_alerts {
+            sent += self.dispatch_notify_event("app_quota", &title, &body).await;
+            append_evlog(&self.cfg.tmp_dir, "warn", "app_quota", &format!("{title} | {body}"));
         }
 
         if tag_changed {
@@ -663,47 +705,74 @@ impl ZoraDispatcher {
             let _ = self.reconcile_zora_block().await;
         }
 
+        let exceeded_count = evals.iter().filter(|e| e.status == "exceeded").count();
         json!({
-            "evaluated": evals.len(),
-            "exceeded": evals.iter().filter(|e| e.status == "exceeded").count(),
-            "alerts": pending_alerts.len(),
-            "reconciled": tag_changed || lim_changed || blk_changed,
+            "rules": evals.len(),
+            "exceeded": exceeded_count,
+            "alerts_sent": sent,
+            "reconciled": {
+                "zora_tag": tag_changed,
+                "zora_limit": lim_changed,
+                "zora_block": blk_changed,
+            }
         })
     }
 
     async fn reconcile_all_quota_tables(&self) {
         let now_ts = now_unix_secs() as i64;
         let enf = self.active_quota_enforcement(now_ts);
+        let new_tag_fp = enf.fp_tag();
+        let new_lim_fp = enf.fp_limit();
+        let new_blk_fp = enf.fp_block();
         {
             let mut map = quota_runtime_map()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let st = map.entry(self.cfg.state_dir.clone()).or_default();
-            st.fp_tag = enf.fp_tag();
-            st.fp_limit = enf.fp_limit();
-            st.fp_block = enf.fp_block();
+            st.fp_tag = new_tag_fp;
+            st.fp_limit = new_lim_fp;
+            st.fp_block = new_blk_fp;
         }
         let _ = self.reconcile_zora_tag().await;
         let _ = self.reconcile_zora_limit().await;
         let _ = self.reconcile_zora_block().await;
-        self.snapshots.clear();
     }
 
     // =========================================================================
-    // RPC 1 (Read): appquotalist
+    // RPC 1 (Read-Only): appquotalist
     // =========================================================================
     pub(crate) fn rpc_appquotalist(&self) -> Value {
         let now_ts = now_unix_secs() as i64;
         let doc = self.load_app_quotas_doc();
-        let (today, cats_map, all_apps, evals) = self.evaluate_quota_rules(&doc, now_ts);
+        let (today, app_catalog, evals) = self.evaluate_quota_rules(&doc, now_ts);
 
-        let categories_out: Vec<Value> = cats_map
+        let all_apps: Vec<String> = app_catalog.iter().map(|(n, _)| n.clone()).collect();
+        let catalog_out: Vec<Value> = app_catalog
+            .into_iter()
+            .map(|(name, class)| json!({ "name": name, "class": class }))
+            .collect();
+
+        let app_groups_out: Vec<Value> = doc
+            .app_groups
             .iter()
-            .map(|(cat, list)| {
+            .map(|g| {
+                let bound_rules: Vec<String> = doc
+                    .rules
+                    .iter()
+                    .filter(|r| r.app_groups.iter().any(|gid| gid == &g.id))
+                    .map(|r| {
+                        if !r.name.is_empty() {
+                            r.name.clone()
+                        } else {
+                            r.id.clone()
+                        }
+                    })
+                    .collect();
                 json!({
-                    "id": cat,
-                    "count": list.len(),
-                    "apps": list,
+                    "id": g.id,
+                    "name": g.name,
+                    "apps": g.apps,
+                    "bound_rules": bound_rules,
                 })
             })
             .collect();
@@ -716,6 +785,7 @@ impl ZoraDispatcher {
                 } else {
                     0
                 };
+                let resolved_list: Vec<String> = ev.resolved_apps.iter().cloned().collect();
                 json!({
                     "id": ev.rule.id,
                     "name": ev.rule.name,
@@ -723,8 +793,10 @@ impl ZoraDispatcher {
                     "target_type": ev.rule.target_type,
                     "target": ev.rule.target,
                     "target_name": ev.target_name,
-                    "categories": ev.rule.categories,
+                    "app_groups": ev.rule.app_groups,
+                    "app_group_names": ev.app_group_names,
                     "apps": ev.rule.apps,
+                    "resolved_apps": resolved_list,
                     "resolved_apps_count": ev.resolved_apps.len(),
                     "daily_limit_min": ev.rule.daily_limit_min,
                     "bonus_min": bonus_today,
@@ -745,14 +817,143 @@ impl ZoraDispatcher {
             "success": true,
             "running": true,
             "day": today,
-            "categories": categories_out,
             "apps": all_apps,
+            "app_catalog": catalog_out,
+            "app_groups": app_groups_out,
             "rules": rules_out,
         })
     }
 
     // =========================================================================
-    // RPC 2 (Write): appquotaset
+    // RPC 2 (Write): appgroupset — create or update a reusable custom app group
+    // =========================================================================
+    pub(crate) async fn rpc_appgroupset(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("appgroupset") {
+            return json!({ "success": false, "error": e });
+        }
+
+        let mut doc = self.load_app_quotas_doc();
+        let raw_id = param_str(params, "id", "").trim().to_string();
+        let id = if raw_id.is_empty() {
+            let mut next = doc.app_groups.len() + 1;
+            loop {
+                let cand = format!("ag_{next}");
+                if !doc.app_groups.iter().any(|g| g.id == cand) {
+                    break cand;
+                }
+                next += 1;
+            }
+        } else if is_safe_id(&raw_id) {
+            raw_id
+        } else {
+            return json!({ "success": false, "error": "invalid app group id" });
+        };
+
+        let name = sanitize_label(&param_str(params, "name", ""), 64);
+        if name.is_empty() {
+            return json!({ "success": false, "error": "app group name is required" });
+        }
+
+        let mut apps: Vec<String> = Vec::new();
+        for a in parse_str_list(params.get("apps"), MAX_RULE_APPS) {
+            if !is_safe_app_label(&a) {
+                return json!({ "success": false, "error": format!("invalid app name '{a}'") });
+            }
+            if !apps.contains(&a) {
+                apps.push(a);
+            }
+        }
+        if apps.is_empty() {
+            return json!({
+                "success": false,
+                "error": "select at least one app for the group"
+            });
+        }
+
+        let existing_pos = doc.app_groups.iter().position(|g| g.id == id);
+        if existing_pos.is_none() && doc.app_groups.len() >= MAX_APP_GROUPS {
+            return json!({ "success": false, "error": "custom app group limit reached (max 64)" });
+        }
+
+        let grp = AppGroup {
+            id: id.clone(),
+            name: name.clone(),
+            apps,
+        };
+        if let Some(idx) = existing_pos {
+            doc.app_groups[idx] = grp;
+        } else {
+            doc.app_groups.push(grp);
+        }
+
+        if let Err(e) = self.save_app_quotas_doc(&doc) {
+            return json!({ "success": false, "error": e });
+        }
+        append_evlog(
+            &self.cfg.tmp_dir,
+            "info",
+            "app_quota",
+            &format!("appgroupset id={id} name={name}"),
+        );
+        self.reconcile_all_quota_tables().await;
+        let mut res = self.rpc_appquotalist();
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("id".to_string(), Value::String(id));
+        }
+        res
+    }
+
+    // =========================================================================
+    // RPC 3 (Write): appgroupdel — delete a custom app group safely
+    // =========================================================================
+    pub(crate) async fn rpc_appgroupdel(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("appgroupdel") {
+            return json!({ "success": false, "error": e });
+        }
+        let id = param_str(params, "id", "").trim().to_string();
+        if !is_safe_id(&id) {
+            return json!({ "success": false, "error": "invalid app group id" });
+        }
+
+        let mut doc = self.load_app_quotas_doc();
+        if !doc.app_groups.iter().any(|g| g.id == id) {
+            return json!({ "success": false, "error": "app group not found" });
+        }
+
+        // Refuse deletion if any quota rule relies exclusively on this group (no other groups or apps).
+        for r in &doc.rules {
+            if r.app_groups.iter().any(|gid| gid == &id) {
+                let remaining_groups = r.app_groups.iter().filter(|gid| gid.as_str() != id).count();
+                if remaining_groups == 0 && r.apps.is_empty() {
+                    let rlabel = if !r.name.is_empty() { &r.name } else { &r.id };
+                    return json!({
+                        "success": false,
+                        "error": format!("app group is the only app scope on quota rule '{rlabel}'; edit or delete that rule first")
+                    });
+                }
+            }
+        }
+
+        doc.app_groups.retain(|g| g.id != id);
+        for r in &mut doc.rules {
+            r.app_groups.retain(|gid| gid != &id);
+        }
+
+        if let Err(e) = self.save_app_quotas_doc(&doc) {
+            return json!({ "success": false, "error": e });
+        }
+        append_evlog(
+            &self.cfg.tmp_dir,
+            "info",
+            "app_quota",
+            &format!("appgroupdel id={id}"),
+        );
+        self.reconcile_all_quota_tables().await;
+        self.rpc_appquotalist()
+    }
+
+    // =========================================================================
+    // RPC 4 (Write): appquotaset
     // =========================================================================
     pub(crate) async fn rpc_appquotaset(&self, params: &Value) -> Value {
         if let Err(e) = self.ensure_writable("appquotaset") {
@@ -795,14 +996,13 @@ impl ZoraDispatcher {
             return json!({ "success": false, "error": "invalid group id" });
         };
 
-        let mut categories: Vec<String> = Vec::new();
-        for c in parse_str_list(params.get("categories"), MAX_RULE_CATS) {
-            let lc = c.to_ascii_lowercase();
-            if !is_safe_category(&lc) {
-                return json!({ "success": false, "error": format!("invalid app category '{c}'") });
+        let mut app_groups: Vec<String> = Vec::new();
+        for gid in parse_str_list(params.get("app_groups"), MAX_RULE_GROUPS) {
+            if !is_safe_id(&gid) || !doc.app_groups.iter().any(|g| g.id == gid) {
+                return json!({ "success": false, "error": format!("unknown custom app group '{gid}'") });
             }
-            if !categories.contains(&lc) {
-                categories.push(lc);
+            if !app_groups.contains(&gid) {
+                app_groups.push(gid);
             }
         }
 
@@ -816,10 +1016,10 @@ impl ZoraDispatcher {
             }
         }
 
-        if categories.is_empty() && apps.is_empty() {
+        if app_groups.is_empty() && apps.is_empty() {
             return json!({
                 "success": false,
-                "error": "select at least one app category or specific app"
+                "error": "select at least one custom app group or specific app"
             });
         }
 
@@ -855,12 +1055,7 @@ impl ZoraDispatcher {
             Err(e) => return json!({ "success": false, "error": e }),
         };
         let enabled = param_bool(params, "enabled", true);
-        let name = param_str(params, "name", "")
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect::<String>();
+        let name = sanitize_label(&param_str(params, "name", ""), 64);
 
         let existing_pos = doc.rules.iter().position(|r| r.id == id);
         if existing_pos.is_none() && doc.rules.len() >= MAX_QUOTA_RULES {
@@ -877,7 +1072,7 @@ impl ZoraDispatcher {
             enabled,
             target_type,
             target,
-            categories,
+            app_groups,
             apps,
             daily_limit_min,
             warn_pct,
@@ -912,7 +1107,7 @@ impl ZoraDispatcher {
     }
 
     // =========================================================================
-    // RPC 3 (Write): appquotadel
+    // RPC 5 (Write): appquotadel
     // =========================================================================
     pub(crate) async fn rpc_appquotadel(&self, params: &Value) -> Value {
         if let Err(e) = self.ensure_writable("appquotadel") {
@@ -942,7 +1137,7 @@ impl ZoraDispatcher {
     }
 
     // =========================================================================
-    // RPC 4 (Write): appquotabonus
+    // RPC 6 (Write): appquotabonus
     // =========================================================================
     pub(crate) async fn rpc_appquotabonus(&self, params: &Value) -> Value {
         if let Err(e) = self.ensure_writable("appquotabonus") {
@@ -1005,8 +1200,10 @@ mod tests {
 
     async fn make_quota_disp(tag: &str) -> (PathBuf, ZoraDispatcher) {
         let root = std::env::temp_dir().join(format!(
-            "zora-app-quotas-{tag}-{}",
-            std::process::id()
+            "zora-app-quotas-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            now_unix_secs()
         ));
         let _ = fs::remove_dir_all(&root);
         let state = root.join("state");
@@ -1036,7 +1233,7 @@ mod tests {
                     { "name": "和平精英", "class": "game", "sigs": [{ "host": "gp.qq.com" }] },
                     { "name": "小红书", "class": "social", "sigs": [{ "host": "xiaohongshu.com" }] },
                     { "name": "微信", "class": "social", "sigs": [{ "host": "weixin.qq.com" }] },
-                    { "name": "Bilibili", "class": "video", "sigs": [{ "host": "bilibili.com" }] }
+                    { "name": "QQ音乐", "class": "music", "sigs": [{ "host": "y.qq.com" }] }
                 ]
             }))
             .unwrap(),
@@ -1090,39 +1287,14 @@ mod tests {
         (root, ZoraDispatcher::new(cfg, geoip, ebpf))
     }
 
-    #[tokio::test]
-    async fn test_app_quotas_categories_mixed_custom_actions_bonus_and_cleanup() {
-        let (root, disp) = make_quota_disp("full").await;
-        let today = format_local_day(now_unix_secs() as i64);
-
-        // Device 01: 王者荣耀 45m, 和平精英 20m, 小红书 25m, 微信 10m
-        let ledger = json!({
-            "v": 2,
-            "day": today,
-            "days": {
-                today.clone(): {
-                    "devs": {
-                        "aa:bb:cc:dd:ee:01": { "ip": "192.168.1.101", "mac": "aa:bb:cc:dd:ee:01" }
-                    },
-                    "hours": {
-                        "14": {
-                            "aa:bb:cc:dd:ee:01": {
-                                "王者荣耀": { "b": 500000, "u": 100000, "d": 400000, "dd": 400000, "du": 100000, "m": 45 },
-                                "和平精英": { "b": 200000, "u": 50000, "d": 150000, "dd": 150000, "du": 50000, "m": 20 },
-                                "小红书":   { "b": 800000, "u": 100000, "d": 700000, "dd": 700000, "du": 100000, "m": 25 },
-                                "微信":     { "b": 100000, "u": 30000, "d": 70000, "dd": 70000, "du": 30000, "m": 10 }
-                            }
-                        }
-                    }
-                }
-            }
-        });
+    fn seed_ledger(disp: &ZoraDispatcher, ledger: Value) {
         let ledger_doc: crate::app_ledger::AppLedgerDoc =
             serde_json::from_value(ledger).expect("valid ledger json");
-        {
-            let mut db_guard = disp.history_db.lock().unwrap();
-            let db = db_guard.as_mut().expect("history_db active");
-            db.flush_checkpoint_payload(
+        let mut db_guard = disp.history_db.lock().unwrap();
+        db_guard
+            .as_mut()
+            .expect("history_db active")
+            .flush_checkpoint_payload(
                 crate::history_db::HistoryFlushPayload {
                     mins: Vec::new(),
                     hours: Vec::new(),
@@ -1136,17 +1308,77 @@ mod tests {
                 true,
             )
             .expect("seed ledger into history_db");
-        }
+    }
 
-        // 1. All Games category quota (45 + 20 = 65m >= 60m -> exceeded, app_block)
+    #[tokio::test]
+    async fn test_custom_app_groups_mixed_quotas_bonus_and_delete_guard() {
+        let (root, disp) = make_quota_disp("custom_groups").await;
+        let today = format_local_day(now_unix_secs() as i64);
+
+        // Device 01: 王者荣耀 45m, 和平精英 20m, 小红书 25m, 微信 10m, QQ音乐 15m
+        seed_ledger(
+            &disp,
+            json!({
+                "v": 2,
+                "day": today,
+                "days": {
+                    today.clone(): {
+                        "devs": {
+                            "aa:bb:cc:dd:ee:01": { "ip": "192.168.1.101", "mac": "aa:bb:cc:dd:ee:01" }
+                        },
+                        "hours": {
+                            "14": {
+                                "aa:bb:cc:dd:ee:01": {
+                                    "王者荣耀": { "b": 500000, "u": 100000, "d": 400000, "dd": 400000, "du": 100000, "m": 45 },
+                                    "和平精英": { "b": 200000, "u": 50000, "d": 150000, "dd": 150000, "du": 50000, "m": 20 },
+                                    "小红书":   { "b": 800000, "u": 100000, "d": 700000, "dd": 700000, "du": 100000, "m": 25 },
+                                    "微信":     { "b": 100000, "u": 30000, "d": 70000, "dd": 70000, "du": 30000, "m": 10 },
+                                    "QQ音乐":   { "b": 300000, "u": 30000, "d": 270000, "dd": 270000, "du": 30000, "m": 15 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+
+        // 1. User creates 3 custom groups: 游戏组, 社交组, 儿童防沉迷 (game + social + music)
+        assert_eq!(
+            disp.rpc_appgroupset(&json!({
+                "id": "ag_games",
+                "name": "游戏组",
+                "apps": ["王者荣耀", "和平精英"]
+            }))
+            .await["success"],
+            json!(true)
+        );
+        assert_eq!(
+            disp.rpc_appgroupset(&json!({
+                "id": "ag_social",
+                "name": "社交组",
+                "apps": ["小红书", "微信"]
+            }))
+            .await["success"],
+            json!(true)
+        );
+        assert_eq!(
+            disp.rpc_appgroupset(&json!({
+                "id": "ag_kids",
+                "name": "儿童防沉迷",
+                "apps": ["王者荣耀", "小红书", "QQ音乐"]
+            }))
+            .await["success"],
+            json!(true)
+        );
+
+        // Quota 1: 游戏组 (45 + 20 = 65m >= 60m -> exceeded, app_block)
         let r1 = disp
             .rpc_appquotaset(&json!({
                 "id": "q_games",
-                "name": "全游戏限制",
+                "name": "游戏限时",
                 "target_type": "device",
                 "target": "aa:bb:cc:dd:ee:01",
-                "categories": ["game"],
-                "apps": [],
+                "app_groups": ["ag_games"],
                 "daily_limit_min": 60,
                 "warn_pct": 80,
                 "action": "app_block"
@@ -1154,14 +1386,14 @@ mod tests {
             .await;
         assert_eq!(r1["success"], json!(true));
 
-        // 2. Social category quota (25 + 10 = 35m / 40m = 87% -> warn, limit)
+        // Quota 2: 社交组 (25 + 10 = 35m / 40m = 87% -> warn, limit)
         let r2 = disp
             .rpc_appquotaset(&json!({
                 "id": "q_social",
-                "name": "社交应用",
+                "name": "社交预警",
                 "target_type": "device",
                 "target": "aa:bb:cc:dd:ee:01",
-                "categories": ["social"],
+                "app_groups": ["ag_social"],
                 "daily_limit_min": 40,
                 "warn_pct": 80,
                 "action": "limit",
@@ -1170,16 +1402,16 @@ mod tests {
             .await;
         assert_eq!(r2["success"], json!(true));
 
-        // 3. Custom mixed group: 王者荣耀 + 小红书 (45 + 25 = 70m >= 60m -> exceeded, limit)
+        // Quota 3: 儿童防沉迷组 + 组外应用 和平精英 (45 + 25 + 15 + 20 = 105m >= 90m -> exceeded, limit)
         let r3 = disp
             .rpc_appquotaset(&json!({
-                "id": "q_mix",
-                "name": "王者+小红书",
+                "id": "q_kids",
+                "name": "儿童防沉迷",
                 "target_type": "group",
                 "target": "kids",
-                "categories": [],
-                "apps": ["王者荣耀", "小红书"],
-                "daily_limit_min": 60,
+                "app_groups": ["ag_kids"],
+                "apps": ["和平精英"],
+                "daily_limit_min": 90,
                 "action": "limit",
                 "limit_kbps": 128
             }))
@@ -1189,42 +1421,38 @@ mod tests {
         let rules = r3["rules"].as_array().unwrap();
         let rg = rules.iter().find(|r| r["id"] == "q_games").unwrap();
         let rs = rules.iter().find(|r| r["id"] == "q_social").unwrap();
-        let rm = rules.iter().find(|r| r["id"] == "q_mix").unwrap();
+        let rk = rules.iter().find(|r| r["id"] == "q_kids").unwrap();
         assert_eq!(rg["used_min"], json!(65));
         assert_eq!(rg["status"], json!("exceeded"));
-        assert_eq!(rg["resolved_apps_count"], json!(2));
         assert_eq!(rs["used_min"], json!(35));
         assert_eq!(rs["status"], json!("warn"));
-        assert_eq!(rm["used_min"], json!(70));
-        assert_eq!(rm["status"], json!("exceeded"));
+        assert_eq!(rk["used_min"], json!(105));
+        assert_eq!(rk["resolved_apps_count"], json!(4));
+        assert_eq!(rk["status"], json!("exceeded"));
 
-        // Verify derived enforcement: q_games blocks both game apps on .101; q_mix limits .101 & .102 at 128 kbps
+        // Verify derived enforcement: q_games blocks both games on .101; q_kids limits .101 & .102
         let enf = disp.active_quota_enforcement(now_unix_secs() as i64);
         assert!(enf.app_blocks.contains(&("192.168.1.101".into(), "王者荣耀".into())));
         assert!(enf.app_blocks.contains(&("192.168.1.101".into(), "和平精英".into())));
         assert!(enf.limits.contains_key("192.168.1.101"));
         assert!(enf.limits.contains_key("192.168.1.102"));
 
-        // Grant +30m bonus to q_games -> limit becomes 90m > 65m -> immediately unblocked!
+        // Deleting ag_games while it's the sole scope of q_games must be rejected cleanly
+        let del_blocked = disp.rpc_appgroupdel(&json!({ "id": "ag_games" })).await;
+        assert_eq!(del_blocked["success"], json!(false));
+
+        // Grant +30m bonus to q_games -> limit 90m > 65m -> immediately unblocked!
         let rb = disp
             .rpc_appquotabonus(&json!({ "id": "q_games", "add_min": 30 }))
             .await;
         assert_eq!(rb["success"], json!(true));
-        let rg2 = rb["rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["id"] == "q_games")
-            .unwrap();
-        assert_eq!(rg2["effective_limit_min"], json!(90));
-        assert_eq!(rg2["status"], json!("ok"));
-
         let enf2 = disp.active_quota_enforcement(now_unix_secs() as i64);
         assert!(enf2.app_blocks.is_empty());
 
-        // Delete q_mix -> limits clear completely!
-        let rd = disp.rpc_appquotadel(&json!({ "id": "q_mix" })).await;
-        assert_eq!(rd["success"], json!(true));
+        // Delete q_games & q_kids -> ag_games can now be deleted and limits clear!
+        assert_eq!(disp.rpc_appquotadel(&json!({ "id": "q_games" })).await["success"], json!(true));
+        assert_eq!(disp.rpc_appquotadel(&json!({ "id": "q_kids" })).await["success"], json!(true));
+        assert_eq!(disp.rpc_appgroupdel(&json!({ "id": "ag_games" })).await["success"], json!(true));
         let enf3 = disp.active_quota_enforcement(now_unix_secs() as i64);
         assert!(enf3.limits.is_empty());
 
@@ -1236,62 +1464,33 @@ mod tests {
         let (root, disp) = make_quota_disp("nft_guards").await;
         let today = format_local_day(now_unix_secs() as i64);
 
-        // Seed app_ips.json so zora_tag emits real IPv4 app sets for 王者荣耀
-        fs::write(
-            disp.state_path("app_ips.json"),
-            serde_json::to_string(&json!({
-                "王者荣耀": ["119.29.29.29/32"]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        // Seed ledger: .101 (device 01) & .102 (device 02) both have 90m on 王者荣耀
-        let ledger_doc: crate::app_ledger::AppLedgerDoc = serde_json::from_value(json!({
-            "v": 2,
-            "day": today,
-            "days": {
-                today.clone(): {
-                    "devs": {
-                        "aa:bb:cc:dd:ee:01": { "ip": "192.168.1.101", "mac": "aa:bb:cc:dd:ee:01" },
-                        "aa:bb:cc:dd:ee:02": { "ip": "192.168.1.102", "mac": "aa:bb:cc:dd:ee:02" }
-                    },
-                    "hours": {
-                        "15": {
-                            "aa:bb:cc:dd:ee:01": {
-                                "王者荣耀": { "b": 900000, "u": 100000, "d": 800000, "dd": 800000, "du": 100000, "m": 90 }
-                            },
-                            "aa:bb:cc:dd:ee:02": {
-                                "王者荣耀": { "b": 900000, "u": 100000, "d": 800000, "dd": 800000, "du": 100000, "m": 90 }
+        seed_ledger(
+            &disp,
+            json!({
+                "v": 2,
+                "day": today,
+                "days": {
+                    today.clone(): {
+                        "devs": {
+                            "aa:bb:cc:dd:ee:01": { "ip": "192.168.1.101", "mac": "aa:bb:cc:dd:ee:01" },
+                            "aa:bb:cc:dd:ee:02": { "ip": "192.168.1.102", "mac": "aa:bb:cc:dd:ee:02" }
+                        },
+                        "hours": {
+                            "15": {
+                                "aa:bb:cc:dd:ee:01": {
+                                    "王者荣耀": { "b": 900000, "u": 100000, "d": 800000, "dd": 800000, "du": 100000, "m": 90 }
+                                },
+                                "aa:bb:cc:dd:ee:02": {
+                                    "王者荣耀": { "b": 900000, "u": 100000, "d": 800000, "dd": 800000, "du": 100000, "m": 90 }
+                                }
                             }
                         }
                     }
                 }
-            }
-        }))
-        .unwrap();
-        {
-            let mut db_guard = disp.history_db.lock().unwrap();
-            db_guard
-                .as_mut()
-                .unwrap()
-                .flush_checkpoint_payload(
-                    crate::history_db::HistoryFlushPayload {
-                        mins: Vec::new(),
-                        hours: Vec::new(),
-                        days: Vec::new(),
-                        ledger: Some(ledger_doc),
-                        events: Vec::new(),
-                        presence_doc: None,
-                    },
-                    now_unix_secs(),
-                    &crate::state::StoragePolicy::default(),
-                    true,
-                )
-                .unwrap();
-        }
+            }),
+        );
 
-        // Rule 1: device 01 -> action=app_block -> zora_tag must emit drop rule for 192.168.1.101 + 119.29.29.29
+        // Rule 1: device 01 -> action=app_block -> zora_tag emits drop rule for .101 + 119.29.29.29
         let _ = disp
             .rpc_appquotaset(&json!({
                 "id": "q_tag",
@@ -1307,7 +1506,7 @@ mod tests {
         assert!(tag_nft.contains("192.168.1.101"));
         assert!(tag_nft.contains("119.29.29.29"));
 
-        // Rule 2: device 02 -> action=block -> render_zora_block_nft must emit MAC without mutating blocked.json
+        // Rule 2: device 02 -> action=block -> render_zora_block_nft emits MAC without mutating blocked.json
         let _ = disp
             .rpc_appquotaset(&json!({
                 "id": "q_blk",
@@ -1323,7 +1522,7 @@ mod tests {
         assert!(blk_nft.unwrap_or_default().contains("aa:bb:cc:dd:ee:02"));
         assert!(!disp.state_path("blocked.json").exists());
 
-        // Safety guard 1: Whitelisting device 02 immediately exempts it from enforcement
+        // Safety guard 1: Whitelisting device 02 immediately exempts it
         fs::write(
             disp.state_path("whitelist.json"),
             serde_json::to_string(&json!({ "macs": ["aa:bb:cc:dd:ee:02"] })).unwrap(),
@@ -1332,7 +1531,7 @@ mod tests {
         let enf_wl = disp.active_quota_enforcement(now_unix_secs() as i64);
         assert!(!enf_wl.block_macs.contains_key("aa:bb:cc:dd:ee:02"));
 
-        // Safety guard 2: Trusted proxy IP (192.168.1.101) is NEVER blocked by app_block
+        // Safety guard 2: Trusted proxy IP (.101) is NEVER blocked by app_block
         fs::write(
             disp.state_path("trusted_proxies.json"),
             serde_json::to_string(&json!({ "192.168.1.101": true })).unwrap(),

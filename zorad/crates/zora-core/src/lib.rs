@@ -173,6 +173,8 @@ pub const KNOWN_WRITE_RPCS: &[&str] = &[
     "scheddel",
     "schedtoggle",
     "schedeval",
+    "appgroupset",
+    "appgroupdel",
     "appquotaset",
     "appquotadel",
     "appquotabonus",
@@ -579,6 +581,8 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         ),
         MethodSpec::new("schedtoggle", vec![s("id"), s("enabled")]),
         MethodSpec::new("schedeval", vec![]),
+        MethodSpec::new("appgroupset", vec![s("id"), s("name"), s("apps")]),
+        MethodSpec::new("appgroupdel", vec![s("id")]),
         MethodSpec::new(
             "appquotaset",
             vec![
@@ -587,7 +591,7 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
                 s("enabled"),
                 s("target_type"),
                 s("target"),
-                s("categories"),
+                s("app_groups"),
                 s("apps"),
                 s("daily_limit_min"),
                 s("warn_pct"),
