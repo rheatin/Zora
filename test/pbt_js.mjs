@@ -3843,6 +3843,10 @@ check('P6.34 Recalibrated x86_64-musl SQLite + 1s RAM/Flash budget calculator & 
 	const p1sOff = calcPolicyBudget({ ...baseLogs, '1m': 7, '1h': 30, '1d': 90, app: 7, pr: 7, ts2s: 15, tsF: 100 }, { storageTier: 'balanced', has1s: false });
 	assert.ok(Math.abs((p1sOn.ram2sPeak / p1sOff.ram2sPeak) - 2.0) < 1e-9, `expected exact 2.0x ram2sPeak with has1s=true, got ${p1sOn.ram2sPeak / p1sOff.ram2sPeak}`);
 	assert.equal(p1sOn.ram2sTyp, p1sOff.ram2sTyp, 'steady 2s background ram2sTyp must stay identical regardless of 1s peak ceiling');
+	assert.equal(p1sOn.procBaseRam, 8.5, 'procBaseRam must reflect measured zorad idle VmRSS');
+	assert.ok(Math.abs(p1sOn.ram2sLive - (p1sOn.ram2sTyp * 2)) < 1e-9, 'ram2sLive must double for active 1s sampling');
+	assert.equal(p1sOff.ram2sLive, p1sOff.ram2sTyp, 'ram2sLive must equal ram2sTyp when 1s is gated off');
+	assert.ok(Math.abs(p1sOn.ramTotal - (p1sOn.procBaseRam + p1sOn.genRam + p1sOn.ram2sLive + p1sOn.ramAggTyp)) < 1e-9, 'ramTotal must align with VmRSS (proc + gen + active 1s/2s + rollup)');
 
 	// 5) 730d (2-year) long-run monotonicity & bounded RAM sanity
 	const yr365 = calcPolicyBudget(presets[4].p, { storageTier: 'archive', has1s: true });

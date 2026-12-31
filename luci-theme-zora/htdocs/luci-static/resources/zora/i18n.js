@@ -504,7 +504,7 @@ var PAIRS = {
 	'st.ts_archive_off_short': ['关闭 · 零写盘', 'Off · No flash'],
 	'st.ts_calc_ram': ['预计总内存 (RAM)', 'Est. Total RAM'],
 	'st.ts_calc_disk': ['预计总落盘 (Flash)', 'Est. Total Flash'],
-	'st.ts_calc_ram_split': ['常规 {gen} · 1s/2s {m2s} · 聚合 {agg}（满载上限 {peak}）', 'Base {gen} · 1s/2s {m2s} · Rollup {agg} (peak {peak})'],
+	'st.ts_calc_ram_split': ['进程 {proc} · 常规 {gen} · 1s/2s {m2s} · 聚合 {agg}（满载上限 {peak}）', 'Proc {proc} · Base {gen} · 1s/2s {m2s} · Rollup {agg} (peak {peak})'],
 	'st.ts_calc_disk_split': ['常规 {gen} · 归档 {arch}（{day}/天×{days}天 · 满载 {peak}）', 'Base {gen} · Archive {arch} ({day}/d×{days}d · peak {peak})'],
 	'st.ts_calc_disk_off': ['常规历史/日志 {gen} · 归档已关', 'History/Logs {gen} · Archive off'],
 	'st.ts_calc_of': ['占 {tot} 的 {pct}%', '{pct}% of {tot}'],

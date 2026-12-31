@@ -1773,14 +1773,17 @@ return baseclass.extend({
 				var diskTsTyp = archiveDays > 0 ? (perDayTyp * archiveDays) : 0;
 				var diskTsPeak = archiveDays > 0 ? (perDayPeak * archiveDays) : 0;
 
-				var ramTotal = Math.max(0.5, genRam + ram2sTyp + ramAggTyp);
-				var ramPeak = Math.max(0.5, genRamPeak + ram2sPeak + ramAggPeak);
+				var procBaseRam = 8.5; // zorad static musl idle VmRSS (~8.1-8.9 MiB measured on VM 200)
+				var ram2sLive = has1s ? (ram2sTyp * 2) : ram2sTyp;
+				var ramTotal = Math.max(0.5, procBaseRam + genRam + ram2sLive + ramAggTyp);
+				var ramPeak = Math.max(0.5, procBaseRam + genRamPeak + ram2sPeak + ramAggPeak);
 				var diskTotal = Math.max(0, genFlash + diskTsTyp);
 				var diskPeak = Math.max(0, genFlash + (isTiny ? 0 : logsDbWal) + diskTsPeak);
 				return {
+					procBaseRam: procBaseRam,
 					genRam: genRam, genRamPeak: genRamPeak,
 					histRam: histRam, logsRam: logsRam,
-					ram2s: ram2sTyp, ram2sTyp: ram2sTyp, ram2sPeak: ram2sPeak,
+					ram2s: ram2sTyp, ram2sTyp: ram2sTyp, ram2sLive: ram2sLive, ram2sPeak: ram2sPeak,
 					ramAgg: ramAggTyp, ramAggTyp: ramAggTyp, ramAggPeak: ramAggPeak,
 					ramTotal: ramTotal, ramPeak: ramPeak,
 					genDisk: genFlash, genFlash: genFlash,
@@ -1899,7 +1902,7 @@ return baseclass.extend({
 				var ramSubEl = document.getElementById('zora-ts-calc-ram-sub');
 				var ramDeltaEl = document.getElementById('zora-ts-calc-ram-delta');
 				if (ramValEl) ramValEl.textContent = '~' + fmtEstMb(est.ramTotal);
-				if (ramSubEl) ramSubEl.textContent = zi18n.t('st.ts_calc_ram_split', { gen: fmtEstMb(est.genRam), m2s: fmtEstMb(est.ram2s), agg: fmtEstMb(est.ramAgg), peak: fmtEstMb(est.ramPeak) });
+				if (ramSubEl) ramSubEl.textContent = zi18n.t('st.ts_calc_ram_split', { proc: fmtEstMb(est.procBaseRam), gen: fmtEstMb(est.genRam), m2s: fmtEstMb(est.ram2sLive), agg: fmtEstMb(est.ramAgg), peak: fmtEstMb(est.ramPeak) });
 				applyDeltaBadge(ramDeltaEl, est.ramTotal - base.ramTotal);
 				var routerRamMb = getRouterRamMb();
 				if (routerRamMb > 0) {
