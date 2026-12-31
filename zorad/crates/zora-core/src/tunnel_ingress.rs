@@ -140,10 +140,21 @@ fn endpoint_ip(ep: &str) -> &str {
     raw
 }
 
-/// Reject router self, tunnel self, loopback, link-local, multicast, and broadcast peers
-/// while allowing both public destinations and home LAN servers (e.g. NAS / Jellyfin).
-pub(crate) fn valid_ingress_peer(remote_ip: &str, router_ip: &str, self_ip: &str) -> bool {
-    if remote_ip.is_empty() || remote_ip == router_ip || (!self_ip.is_empty() && remote_ip == self_ip)
+/// Reject unspecified, broadcast, loopback, link-local, and multicast peers.
+/// Router-self (`router_ip` / `self_ip`) is controlled by `allow_router_self` so remote
+/// public WG peers (whose outer UDP crosses `pppoe-wan`) can account router panel/SSH traffic
+/// while LAN-resident hairpin peers still skip it.
+pub(crate) fn valid_ingress_peer(
+    remote_ip: &str,
+    router_ip: &str,
+    self_ip: &str,
+    allow_router_self: bool,
+) -> bool {
+    if remote_ip.is_empty() {
+        return false;
+    }
+    if !allow_router_self
+        && (remote_ip == router_ip || (!self_ip.is_empty() && remote_ip == self_ip))
     {
         return false;
     }
@@ -354,7 +365,7 @@ impl TunnelIngressSnapshot {
         router_ip: &str,
     ) -> Option<(String, String, bool, bool, &'static str)> {
         if let Some(ing) = self.match_ip(orig_src) {
-            if valid_ingress_peer(orig_dst, router_ip, &ing.self_ip) {
+            if valid_ingress_peer(orig_dst, router_ip, &ing.self_ip, !ing.is_local_endpoint) {
                 let rem_priv = is_private_or_special_ip(orig_dst);
                 // Hairpin guard (`0b069a0`): LAN-resident WG peer accessing LAN crosses zero WAN bytes.
                 if !(ing.is_local_endpoint && rem_priv) {
@@ -369,7 +380,7 @@ impl TunnelIngressSnapshot {
             }
         }
         if let Some(ing) = self.match_ip(rep_src) {
-            if valid_ingress_peer(orig_src, router_ip, &ing.self_ip) {
+            if valid_ingress_peer(orig_src, router_ip, &ing.self_ip, !ing.is_local_endpoint) {
                 let rem_priv = is_private_or_special_ip(orig_src);
                 if !(ing.is_local_endpoint && rem_priv) {
                     return Some((
@@ -614,12 +625,15 @@ mod tests {
         assert!(!endpoint_is_local("112.81.77.8:53188"));
         assert!(!endpoint_is_local(""));
 
-        assert!(valid_ingress_peer("192.168.1.80", "192.168.1.1", "10.66.0.1"));
-        assert!(valid_ingress_peer("1.1.1.1", "192.168.1.1", "10.66.0.1"));
-        assert!(!valid_ingress_peer("192.168.1.1", "192.168.1.1", "10.66.0.1"));
-        assert!(!valid_ingress_peer("10.66.0.1", "192.168.1.1", "10.66.0.1"));
-        assert!(!valid_ingress_peer("224.0.0.1", "192.168.1.1", "10.66.0.1"));
-        assert!(!valid_ingress_peer("127.0.0.1", "192.168.1.1", "10.66.0.1"));
+        assert!(valid_ingress_peer("192.168.1.80", "192.168.1.1", "10.66.0.1", false));
+        assert!(valid_ingress_peer("1.1.1.1", "192.168.1.1", "10.66.0.1", false));
+        assert!(!valid_ingress_peer("192.168.1.1", "192.168.1.1", "10.66.0.1", false));
+        assert!(!valid_ingress_peer("10.66.0.1", "192.168.1.1", "10.66.0.1", false));
+        // Remote public WG peers (`allow_router_self = true`) count router panel/SSH traffic.
+        assert!(valid_ingress_peer("192.168.1.1", "192.168.1.1", "10.66.0.1", true));
+        assert!(valid_ingress_peer("10.66.0.1", "192.168.1.1", "10.66.0.1", true));
+        assert!(!valid_ingress_peer("224.0.0.1", "192.168.1.1", "10.66.0.1", true));
+        assert!(!valid_ingress_peer("127.0.0.1", "192.168.1.1", "10.66.0.1", true));
     }
 
     #[test]
@@ -694,7 +708,17 @@ mod tests {
         assert!(!p.3);
         assert_eq!(p.4, "direct");
 
-        // LAN-resident WG peer -> home LAN: skipped (0b069a0 hairpin guard).
+        // Remote 5G WG peer -> router self (`192.168.1.1`): Scheme A flips direction & labels "LAN".
+        let rs = snap
+            .classify_conntrack("10.66.0.4", "192.168.1.1", "192.168.1.1", "192.168.1.1")
+            .expect("remote WG->router-self should be counted");
+        assert!(rs.3);
+        assert_eq!(rs.4, "LAN");
+
+        // LAN-resident WG peer -> router self / home LAN: skipped (0b069a0 hairpin guard).
+        assert!(snap
+            .classify_conntrack("10.66.0.2", "192.168.1.1", "192.168.1.1", "192.168.1.1")
+            .is_none());
         assert!(snap
             .classify_conntrack("10.66.0.2", "192.168.1.80", "192.168.1.80", "192.168.1.1")
             .is_none());
