@@ -179,7 +179,8 @@ jobs:
                     "$STAGE/root/etc/zora"/*
           find "$STAGE/luci-theme-zora" -type d -exec chmod 755 {} +
           find "$STAGE/luci-theme-zora" -type f -exec chmod 644 {} +
-          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          chmod 755 "$STAGE/luci-theme-zora/root/etc/uci-defaults/30_luci-theme-zora"
+          tar --format=ustar -czf "${STAGE}.tar.gz" "$STAGE"
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
           ls -lh "${STAGE}".tar.gz* "$STAGE/bin/"
 

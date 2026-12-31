@@ -62,7 +62,7 @@ Zora is split into three clean, independently deployable layers:
 
 ## Highlights
 
-- **Decoupled, standalone OpenWrt theme** — `luci-theme-zora` is completely separated from `zorad` with **zero backend dependencies**; users who only want a modern OpenWrt LuCI UI can install the theme package standalone (`--theme-only` or `luci-theme-zora_*.apk`) without touching router services.
+- **Decoupled, standalone OpenWrt theme** — `luci-theme-zora` is completely separated from `zorad` with **zero backend dependencies**; users who only want a modern OpenWrt LuCI UI can install the theme package standalone (`--theme-only` or `luci-theme-zora-*.apk`) without touching router services.
 - **Zero-build L1 optical glass shell** — Native ucode + Vanilla JS with Dark / Light / Auto themes, optional Flat / Liquid Glass (L1 optical glass rails) surface mode, solid or wallpaper backgrounds, live ZH/EN sync, tuned mobile input proportions, and mobile bottom-sheets.
 - **Pure-Rust + CO-RE eBPF daemon (`zorad`)** — 11-package pure-Rust workspace compiled into a static `musl` binary with zero Lua runtime, zero `jq`, and zero shell `zora-update`/`zora-autodirect` scripts; 0-relocation TCX on Linux `6.6+` coexisting cleanly with `honk`, plus pure-Rust `AF_PACKET` cBPF / `ctnetlink` (with Software Flow Offloading detection & procfs fallback).
 - **4-way telemetry & 3-lane non-blocking scheduler** — Mirrored direct/proxy × up/down waveform, offline world topology, 24h presence timeline, and click-to-inspect device/app/flow/DNS slices; **Lane A/B/C scheduling** defers external plugin polls outside the tick to bypass LuCI `rpc.batch()` head-of-line blocking and keep `1s` sampling rock-solid.
@@ -138,7 +138,7 @@ If you only want the modern OpenWrt LuCI theme without the `zorad` telemetry/con
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora.sh)" -- --theme-only -y
 ```
 
-<sub>Or download just `luci-theme-zora_*.apk` from Releases and run `apk add --allow-untrusted luci-theme-zora_*.apk`. Swap `curl -fsSL` for `wget -qO-` if needed; supports `--mirror https://ghfast.top/` and `--uninstall -y` (restores Bootstrap).</sub>
+<sub>Or download just `luci-theme-zora-*.apk` from Releases and run `apk add --allow-untrusted luci-theme-zora-*.apk`. Swap `curl -fsSL` for `wget -qO-` if needed; supports `--mirror https://ghfast.top/` and `--uninstall -y` (restores Bootstrap).</sub>
 
 <details>
 <summary><strong>Other install methods, upgrade, diagnostics &amp; uninstall</strong></summary>
@@ -147,7 +147,7 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora
 `zora-core` is an arch-specific package (`LUCI_PKGARCH:=$(ARCH_PACKAGES)`) bundling `/usr/sbin/zorad` with zero Lua dependency. Download the matching package (`x86_64` or `aarch64_cortex-a53`) from [GitHub Releases](https://github.com/rheatin/Zora/releases/latest) to `/tmp`:
 
 ```sh
-apk add --allow-untrusted /tmp/zora-core_*.apk /tmp/luci-theme-zora_*.apk
+apk add --allow-untrusted /tmp/zora-core-*.apk /tmp/luci-theme-zora-*.apk
 uci set luci.main.mediaurlbase='/luci-static/zora' && uci commit luci
 /etc/init.d/rpcd restart
 ```
