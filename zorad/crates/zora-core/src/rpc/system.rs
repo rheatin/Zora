@@ -1281,7 +1281,9 @@ impl ZoraDispatcher {
         }
 
         // dep_probes #2: qosmate / SQM CAKE
-        let qos_doc = self.cache.load_object_or_empty(&self.state_path("qos.json"));
+        let qos_doc = self
+            .cache
+            .load_object_or_empty(&self.state_path("app_qos.json"));
         let n_qos = qos_doc
             .get("rules")
             .and_then(Value::as_array)

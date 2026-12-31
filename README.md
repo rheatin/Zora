@@ -217,7 +217,7 @@ opkg install wireguard-tools
 | 代理内核 / 外部组件 | 探测方式 | 实时连接 / 策略组 / 节点切换 | 自动直连（`Auto-Direct`） | 指定域名分流至任意策略组 | 备注与限制 |
 |---|---|---|---|---|---|
 | **`honk`**（推荐，完整口径） | 原生 `:9527` + 可选 Clash `:9090` 四元组拼接 | 完整支持（含节点延迟与叶子节点名） | 原生 API 写入 `# [autodirect]` | 支持（写入 `# [zora-manual-routes]`） | eBPF TPROXY 会终结 TCP 并重建出站 socket，代理 TCP 不生效每应用 DSCP |
-| **`OpenClash` / `Nikki` / `Mihomo`** | Clash 兼容 API（`external-controller`） | 支持（`/connections`、`/proxies`、延迟历史、`PUT /proxies/{group}`） | 支持写入 `rule-providers` YAML（需先在配置中挂载 `zora-autodirect`） | 暂不支持（仅支持分流至 `AutoDirect` / `DIRECT`） | 节点与连接数据取决于 Clash 兼容 API；代理 TCP 同样不生效每应用 DSCP |
+| **`OpenClash` / `Nikki` / `Mihomo`** | Clash 兼容 API（`external-controller`） | 支持（`/connections`、`/proxies`、延迟历史、`PUT /proxies/{group}`） | 支持写入 `rule-providers` YAML（需先在配置中挂载 `zora-autodirect`，OpenClash 需放行 `SAFE_PATHS`） | 暂不支持（仅支持分流至 `AutoDirect` / `DIRECT`） | 代理 TCP 不生效每应用 DSCP；Fake-IP 下绕过代理的纯 IP 直连流无法被动 DNS 反查（VM 200 `Redir-Host / Fake-IP / TUN` 三模式联调分支待合入） |
 | **`sing-box` / `HomeProxy`** | Clash 兼容 API（需开启 `clash_api`） | 支持（依赖 Clash 兼容 API 暴露范围） | 支持写入 `version: 2` JSON rule-set（需先挂载对应 rule-set） | 暂不支持（仅支持分流至 `AutoDirect` / `DIRECT`） | 未开启 `clash_api` 时仅保留直连 `ctnetlink` 遥测 |
 | **无代理（`none`）** | 默认 | 隐藏代理曲线 / 弧线 / 策略组 | 不可用 | 不可用 | 完整保留直连四向遥测、被动 DNS、终端管理与 `nftables` 防护 |
 
@@ -228,7 +228,7 @@ opkg install wireguard-tools
 | **`wireguard-tools`** | 设置 → 隧道（WG）中生成密钥对 | 仍可查看现有 WG 状态，仅禁用 UI 密钥生成 |
 | **`zora.ap.ssh`**（L2 模块） | `APs` 卡片（健康/射频/流向拓扑）及终端无线徽章 | 不加载模块，终端卡片不显示无线频段徽章 |
 
-> **实机口径说明**：以上矩阵严格依据当前 `zorad` 源码实现口径整理；`honk` 与 `qosmate` 为主测试基线，`OpenClash` / `Nikki` / `Mihomo` / `sing-box` 多内核实机联调结果将随测试完成继续同步至此表。
+> **实机口径说明**：`honk` + `qosmate` 与 `SQM (CAKE diffserv4 / diffserv3 / besteffort)` 已在 VM 200 实机验通（`tagview`、`capabilities`、`syshealth` 与规则级命中计数均已对齐）；`OpenClash / Mihomo` 三模式（`Redir-Host / Fake-IP / TUN`）已完成 VM 200 实测，相关对齐修复将在合入 `main` 后进一步同步。
 
 </details>
 

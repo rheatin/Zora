@@ -217,7 +217,7 @@ opkg install wireguard-tools
 | Proxy Engine | Detection | Live Flows / Groups / Node Switch | Auto-Direct (`Auto-Direct`) | Custom Domain → Arbitrary Group | Notes &amp; Limits |
 |---|---|---|---|---|---|
 | **`honk`** (full parity) | Native `:9527` + optional Clash `:9090` 4-tuple join | Full support (incl. latency &amp; leaf node names) | Native API splice (`# [autodirect]`) | Supported (`# [zora-manual-routes]`) | eBPF TPROXY terminates client TCP and opens a new outbound socket; per-app DSCP applies only to direct/bypassed traffic |
-| **`OpenClash` / `Nikki` / `Mihomo`** | Clash-compatible API (`external-controller`) | Supported (`/connections`, `/proxies`, delay history, `PUT /proxies/{group}`) | Writes `rule-providers` YAML (requires mounted `zora-autodirect` provider) | Not supported yet (`AutoDirect` / `DIRECT` only) | Telemetry depends on the Clash-compatible API; per-app DSCP likewise does not apply to proxied TCP |
+| **`OpenClash` / `Nikki` / `Mihomo`** | Clash-compatible API (`external-controller`) | Supported (`/connections`, `/proxies`, delay history, `PUT /proxies/{group}`) | Writes `rule-providers` YAML (requires mounted `zora-autodirect` provider; allow `SAFE_PATHS` on OpenClash) | Not supported yet (`AutoDirect` / `DIRECT` only) | Per-app DSCP does not apply to proxied TCP; bypassed bare-IP direct flows under Fake-IP cannot reverse-lookup via passive DNS (3-mode `Redir-Host / Fake-IP / TUN` fixes pending merge) |
 | **`sing-box` / `HomeProxy`** | Clash-compatible API (requires `clash_api`) | Supported (within Clash API surface) | Writes `version: 2` JSON rule-set (requires mounted rule-set) | Not supported yet (`AutoDirect` / `DIRECT` only) | Falls back to direct `ctnetlink` telemetry when `clash_api` is disabled |
 | **No proxy (`none`)** | Default | Hides proxy curves, arcs &amp; groups | Unavailable | Unavailable | Keeps direct 4-way telemetry, passive DNS, client control &amp; `nftables` blocking |
 
@@ -228,7 +228,7 @@ opkg install wireguard-tools
 | **`wireguard-tools`** | In-UI WG keypair generation | Existing WG state remains readable; keygen disabled |
 | **`zora.ap.ssh`** (L2 module) | `APs` card (health/radios/Flow) &amp; wireless badges on `Clients` | Module omitted; no wireless badges on `Clients` |
 
-> **Verification scope**: This matrix reflects the current `zorad` source implementation. `honk` + `qosmate` are the primary live baseline; multi-engine router verification results (`OpenClash` / `Nikki` / `Mihomo` / `sing-box`) will be synced here as live tests complete.
+> **Verification scope**: `honk` + `qosmate` and `SQM (CAKE diffserv4 / diffserv3 / besteffort)` are verified on live VM 200 (`tagview`, `capabilities`, `syshealth`, and per-rule hit counters aligned). `OpenClash / Mihomo` (`Redir-Host / Fake-IP / TUN`) has been VM-tested with alignment fixes pending merge into `main`.
 
 </details>
 
