@@ -3081,3 +3081,125 @@ async fn test_deviceforget_ip_only_online_refusal_trusted_proxy_and_force_parsin
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn test_cleanup_obsolete_legacy_cache_guards_and_allowlist() {
+    let protected_files = [
+        "dns-log.jsonl.gz",
+        "flow-log.jsonl.gz",
+        "app_ips.json",
+        "apps.json",
+        "wan_pulse.json",
+        "wan_pulse_mins.json",
+        "dnshits.json",
+        "login.log",
+        "block-audit.log",
+        "storage_policy.json",
+        "features.json",
+        "gameqos.json",
+    ];
+    let seed_all = |sd: &Path| {
+        for name in OBSOLETE_LEGACY_CACHE_FILES {
+            fs::write(sd.join(name), format!("{{\"legacy\":\"{name}\"}}")).unwrap();
+        }
+        for name in protected_files {
+            fs::write(sd.join(name), format!("{{\"keep\":\"{name}\"}}")).unwrap();
+        }
+        let arch = sd.join("timeslice_archive");
+        fs::create_dir_all(&arch).unwrap();
+        fs::write(arch.join("2026-01-01.json.gz"), vec![0x1fu8; 16]).unwrap();
+    };
+
+    // 1) Read-only mode MUST NEVER delete any file (even when history.db & logs.db already exist).
+    {
+        let td = TestDir::new("legacy_cleanup_ro");
+        let sd = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        let prime = build_test_dispatcher(&sd, &tmp).await;
+        drop(prime);
+        seed_all(&sd);
+
+        let ro = build_test_dispatcher_with_read_only(&sd, &tmp, true).await;
+        assert!(ro.sqlite_only_history());
+        assert_eq!(ro.cleanup_obsolete_legacy_cache(), (0, 0));
+        for name in OBSOLETE_LEGACY_CACHE_FILES {
+            assert!(sd.join(name).exists(), "read-only must preserve {name}");
+        }
+        for name in protected_files {
+            assert!(sd.join(name).exists(), "read-only must preserve {name}");
+        }
+    }
+
+    // 2) Non-sqlite_only mode MUST NEVER delete any file.
+    {
+        let td = TestDir::new("legacy_cleanup_non_sqlite");
+        let sd = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        seed_all(&sd);
+
+        let disp = build_test_dispatcher(&sd, &tmp).await;
+        disp.sqlite_only_history.store(false, Ordering::Release);
+        assert_eq!(disp.cleanup_obsolete_legacy_cache(), (0, 0));
+        for name in OBSOLETE_LEGACY_CACHE_FILES {
+            assert!(sd.join(name).exists(), "non-sqlite_only must preserve {name}");
+        }
+    }
+
+    // 3) Active sqlite_only + logs_db deletes all 8 obsolete files while preserving protected files,
+    //    and subsequent storagestatus omits the `legacy` item.
+    {
+        let td = TestDir::new("legacy_cleanup_active");
+        let sd = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        seed_all(&sd);
+
+        let disp = build_test_dispatcher(&sd, &tmp).await;
+        assert!(disp.sqlite_only_history());
+        assert!(disp.logs_bridge.is_active());
+        let expected_bytes: u64 = OBSOLETE_LEGACY_CACHE_FILES
+            .iter()
+            .map(|n| fs::metadata(sd.join(n)).unwrap().len())
+            .sum();
+
+        let (removed, freed) = disp.cleanup_obsolete_legacy_cache();
+        assert_eq!(removed, OBSOLETE_LEGACY_CACHE_FILES.len());
+        assert_eq!(freed, expected_bytes);
+        // Second call is idempotent.
+        assert_eq!(disp.cleanup_obsolete_legacy_cache(), (0, 0));
+
+        for name in OBSOLETE_LEGACY_CACHE_FILES {
+            assert!(!sd.join(name).exists(), "obsolete file {name} should be removed");
+        }
+        for name in protected_files {
+            assert!(sd.join(name).exists(), "protected file {name} must remain intact");
+        }
+        assert!(sd.join("timeslice_archive").join("2026-01-01.json.gz").exists());
+
+        let st = disp.rpc_storagestatus();
+        let items = st["items"].as_array().unwrap();
+        assert!(
+            !items.iter().any(|i| i["id"] == "legacy"),
+            "legacy item must be omitted once obsolete files are cleaned"
+        );
+        for id in ["traffic", "proxyledger", "appstats", "presence"] {
+            let files = items
+                .iter()
+                .find(|i| i["id"] == id)
+                .unwrap()["files"]
+                .as_array()
+                .unwrap();
+            for bad in ["traffic_history.json", "traffic_mins.json", "appstats.json", "presence.json"] {
+                assert!(
+                    !files.iter().any(|f| f.as_str().unwrap_or("").ends_with(bad)),
+                    "item {id} must not list obsolete {bad} in sqlite_only mode"
+                );
+            }
+        }
+    }
+}

@@ -6199,6 +6199,56 @@ check('P6.55 App Duration Quotas: custom app groups, exceeded actions, bonus & G
 	assert.ok(rustSrc.includes('evaluate_app_quotas_on_tick') && rustSrc.includes('active_quota_enforcement') && rustSrc.includes('rpc_appgroupset'), 'app_quotas.rs missing core evaluator hooks');
 });
 
+check('P6.56 Slim sqlite_only Storage UI collapses secondary items into details while preserving every storageclean target', () => {
+	const sb = createLuciSandbox();
+	sb.load('zora.i18n').setLang('en', true);
+	const sysMod = sb.load('zora.settings.system');
+	const sampleItems = [
+		{ id: 'traffic', location: 'tmpfs', flash_bytes: 0, tmpfs_bytes: 4096, bytes: 4096, cleanable: true },
+		{ id: 'proxyledger', location: 'flash', flash_bytes: 512, tmpfs_bytes: 0, bytes: 512, cleanable: true },
+		{ id: 'appstats', location: 'flash+tmpfs', flash_bytes: 1024, tmpfs_bytes: 2048, bytes: 3072, cleanable: true },
+		{ id: 'presence', location: 'tmpfs', flash_bytes: 0, tmpfs_bytes: 1024, bytes: 1024, cleanable: true },
+		{ id: 'history_db', location: 'flash', flash_bytes: 3600000, tmpfs_bytes: 0, bytes: 3600000, cleanable: true },
+		{ id: 'loginlog', location: 'flash', flash_bytes: 2048, tmpfs_bytes: 0, bytes: 2048, cleanable: true },
+		{ id: 'evlog', location: 'tmpfs', flash_bytes: 0, tmpfs_bytes: 1024, bytes: 1024, cleanable: true },
+		{ id: 'dnshits', location: 'flash+tmpfs', flash_bytes: 1500, tmpfs_bytes: 500, bytes: 2000, cleanable: true },
+		{ id: 'dns_log', location: 'flash+tmpfs', flash_bytes: 1000, tmpfs_bytes: 1000, bytes: 2000, cleanable: true },
+		{ id: 'flow_log', location: 'flash+tmpfs', flash_bytes: 1000, tmpfs_bytes: 1000, bytes: 2000, cleanable: true },
+		{ id: 'wan_pulse', location: 'flash+tmpfs', flash_bytes: 3000, tmpfs_bytes: 1000, bytes: 4000, cleanable: true },
+		{ id: 'timeslice_archive', location: 'flash', flash_bytes: 0, tmpfs_bytes: 0, bytes: 0, days: 0, cleanable: true },
+		{ id: 'logs_db', location: 'flash', flash_bytes: 800000, tmpfs_bytes: 0, bytes: 800000, cleanable: true }
+	];
+
+	// 1) sqlite_only with timeslice_archive=0/off: only history_db & logs_db at top level, rest inside collapsed <details>
+	const slim = sysMod.buildStorageParts({
+		sqlite_only: true,
+		flash_total_bytes: 4410000,
+		tmpfs_total_bytes: 11000,
+		items: sampleItems
+	});
+	const detailsIdx = slim.listHtml.indexOf('<details class="zora-storage-details"');
+	assert.ok(detailsIdx > 0, 'sqlite_only must render collapsible .zora-storage-details');
+	const topHalf = slim.listHtml.slice(0, detailsIdx);
+	const drawerHalf = slim.listHtml.slice(detailsIdx);
+	assert.ok(topHalf.includes('data-st-clean="history_db"') && topHalf.includes('data-st-clean="logs_db"'), 'top view must show history_db and logs_db');
+	assert.ok(!topHalf.includes('data-st-clean="timeslice_archive"') && !topHalf.includes('data-st-clean="traffic"'), 'off/0B timeslice_archive and tmpfs items must live inside details');
+	for (const id of ['wan_pulse', 'dnshits', 'loginlog', 'traffic', 'proxyledger', 'appstats', 'presence', 'dns_log', 'flow_log', 'evlog', 'timeslice_archive']) {
+		assert.ok(drawerHalf.includes(`data-st-clean="${id}"`), `details drawer must keep ${id} cleanable`);
+	}
+
+	// 2) sqlite_only with timeslice_archive enabled (>0 days): promoted to top level
+	const withArch = sysMod.buildStorageParts({
+		sqlite_only: true,
+		items: sampleItems.map(it => it.id === 'timeslice_archive' ? { ...it, days: 7 } : it)
+	});
+	const archTop = withArch.listHtml.slice(0, withArch.listHtml.indexOf('<details class="zora-storage-details"'));
+	assert.ok(archTop.includes('data-st-clean="timeslice_archive"'), 'enabled timeslice_archive must appear at top level');
+
+	// 3) Legacy non-sqlite_only mode retains flat list without <details>
+	const flat = sysMod.buildStorageParts({ sqlite_only: false, items: sampleItems });
+	assert.ok(!flat.listHtml.includes('<details class="zora-storage-details"'), 'non-sqlite_only mode must keep flat storage list');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

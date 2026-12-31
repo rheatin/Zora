@@ -48,6 +48,22 @@ pub(crate) use helpers::{
 /// How long a 1s sampling demand stays active after the last subscriber request.
 pub(crate) const LIVE_1S_DEMAND_TTL_MS: u64 = 15_000;
 
+/// Verified-obsolete pre-SQLite legacy cache files inside `state_dir`.
+/// Safe to auto-remove on startup once both `history.db` (`sqlite_only`) and `logs.db` are active.
+/// Never includes `dns-log.jsonl.gz` / `flow-log.jsonl.gz` (read by `PersistentRingLog`),
+/// `app_ips.json`, `apps.json`, `wan_pulse*.json`, `dnshits.json`, `login.log`, `block-audit.log`,
+/// `timeslice_archive/*`, or any config/rule JSON.
+pub(crate) const OBSOLETE_LEGACY_CACHE_FILES: [&str; 8] = [
+    "fakeip.json",
+    "ct_seen.json",
+    "honk_pending.json",
+    "honk_seen.json",
+    "traffic_history.json",
+    "traffic_mins.json",
+    "appstats.json",
+    "presence.json",
+];
+
 /// Runtime path configuration for [`ZoraDispatcher`].
 #[derive(Debug, Clone)]
 pub struct ZoraConfig {
@@ -370,6 +386,44 @@ impl ZoraDispatcher {
 
     pub(crate) fn sqlite_only_history(&self) -> bool {
         self.sqlite_only_history.load(Ordering::Acquire)
+    }
+
+    /// Remove verified-obsolete pre-SQLite legacy cache files from `state_dir` once both
+    /// `history.db` (`sqlite_only`) and `logs.db` are active and `--read-only` is off.
+    pub fn cleanup_obsolete_legacy_cache(&self) -> (usize, u64) {
+        if self.cfg.read_only || !self.sqlite_only_history() || !self.logs_bridge.is_active() {
+            return (0, 0);
+        }
+        let mut removed = 0usize;
+        let mut freed_bytes = 0u64;
+        for name in OBSOLETE_LEGACY_CACHE_FILES {
+            let p = self.cfg.state_dir.join(name);
+            let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            match fs::remove_file(&p) {
+                Ok(()) => {
+                    self.invalidate_path(&p);
+                    removed += 1;
+                    freed_bytes = freed_bytes.saturating_add(sz);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    warn!(
+                        path = %p.display(),
+                        error = %e,
+                        "failed to remove obsolete legacy cache file"
+                    );
+                }
+            }
+        }
+        if removed > 0 {
+            info!(
+                removed,
+                freed_bytes,
+                state_dir = %self.cfg.state_dir.display(),
+                "removed obsolete pre-SQLite legacy cache files on startup"
+            );
+        }
+        (removed, freed_bytes)
     }
 
     /// Active history.db path currently opened by this dispatcher.

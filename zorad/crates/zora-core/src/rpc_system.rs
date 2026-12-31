@@ -2572,7 +2572,11 @@ impl ZoraDispatcher {
         let history_db_flash =
             crate::history_db::history_db_paths_at(&active_history_path);
 
-        let traffic_flash = vec![sd.join("traffic_history.json"), sd.join("traffic_mins.json")];
+        let traffic_flash = if sqlite_only {
+            Vec::new()
+        } else {
+            vec![sd.join("traffic_history.json"), sd.join("traffic_mins.json")]
+        };
         let traffic_tmpfs = vec![
             td.join("zora-traffic-live.json"),
             td.join("zora-traffic-hist.json"),
@@ -2584,7 +2588,11 @@ impl ZoraDispatcher {
             td.join("zora-ct-app.json"),
             td.join("zora-traffic-flush.ts"),
         ];
-        let presence_flash = vec![sd.join("presence.json")];
+        let presence_flash = if sqlite_only {
+            Vec::new()
+        } else {
+            vec![sd.join("presence.json")]
+        };
         let presence_tmpfs = vec![td.join("zora-presence.json")];
         let loginlog_flash = vec![sd.join("login.log"), sd.join("block-audit.log")];
         let evlog_tmpfs = vec![td.join("zora-events.log")];
@@ -2619,12 +2627,20 @@ impl ZoraDispatcher {
             td.join("zora-wan-pulse-mins.json"),
             td.join("zora-wan-pulse-mincur.json"),
         ];
-        let legacy_flash = vec![
+        let mut legacy_flash = vec![
             sd.join("fakeip.json"),
             sd.join("ct_seen.json"),
             sd.join("honk_pending.json"),
             sd.join("honk_seen.json"),
         ];
+        if sqlite_only {
+            legacy_flash.extend([
+                sd.join("traffic_history.json"),
+                sd.join("traffic_mins.json"),
+                sd.join("appstats.json"),
+                sd.join("presence.json"),
+            ]);
+        }
 
         let mut seen_flash: HashMap<PathBuf, u64> = HashMap::new();
         let mut seen_tmpfs: HashMap<PathBuf, u64> = HashMap::new();
@@ -2671,8 +2687,8 @@ impl ZoraDispatcher {
         push_item(
             &mut items,
             "traffic",
-            "flash+tmpfs",
-            Some(&traffic_flash),
+            if sqlite_only { "tmpfs" } else { "flash+tmpfs" },
+            if sqlite_only { None } else { Some(&traffic_flash) },
             Some(&traffic_tmpfs),
             format!(
                 "3m(1s) · {}d(1m) · {}d(1h) · {}d(1d)",
@@ -2707,8 +2723,7 @@ impl ZoraDispatcher {
         } else {
             0
         };
-        let appstat_exists = stat_file_size(&appstat).is_some();
-        let pl_files: Vec<String> = if appstat_exists {
+        let pl_files: Vec<String> = if !sqlite_only && stat_file_size(&appstat).is_some() {
             vec![appstat.to_string_lossy().into_owned()]
         } else {
             Vec::new()
@@ -2731,7 +2746,11 @@ impl ZoraDispatcher {
         }));
 
         // 3. appstats
-        let appstats_files = vec![appstat, appips];
+        let appstats_files = if sqlite_only {
+            vec![appips]
+        } else {
+            vec![appstat, appips]
+        };
         let appstats_tmpfs = vec![td.join("zora-appstats.json"), td.join("zora-app-dests.json")];
         push_item(
             &mut items,
@@ -2750,8 +2769,8 @@ impl ZoraDispatcher {
         push_item(
             &mut items,
             "presence",
-            "flash+tmpfs",
-            Some(&presence_flash),
+            if sqlite_only { "tmpfs" } else { "flash+tmpfs" },
+            if sqlite_only { None } else { Some(&presence_flash) },
             Some(&presence_tmpfs),
             format!("25h slots · 300 events · {}d offline", pol.presence_days),
             None,

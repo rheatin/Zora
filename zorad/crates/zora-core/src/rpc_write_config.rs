@@ -1837,12 +1837,23 @@ impl ZoraDispatcher {
                 sd.join("wan_pulse.json"),
                 sd.join("wan_pulse_mins.json"),
             ])),
-            "legacy" => Ok(self.remove_paths_counting(&[
-                sd.join("fakeip.json"),
-                sd.join("ct_seen.json"),
-                sd.join("honk_pending.json"),
-                sd.join("honk_seen.json"),
-            ])),
+            "legacy" => {
+                let mut paths = vec![
+                    sd.join("fakeip.json"),
+                    sd.join("ct_seen.json"),
+                    sd.join("honk_pending.json"),
+                    sd.join("honk_seen.json"),
+                ];
+                if self.sqlite_only_history() {
+                    paths.extend([
+                        sd.join("traffic_history.json"),
+                        sd.join("traffic_mins.json"),
+                        sd.join("appstats.json"),
+                        sd.join("presence.json"),
+                    ]);
+                }
+                Ok(self.remove_paths_counting(&paths))
+            }
             "proxyledger" => {
                 let appstat = sd.join("appstats.json");
                 let appstat_tmp = td.join("zora-appstats.json");

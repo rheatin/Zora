@@ -3926,6 +3926,14 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-storage-sub { font-size: var(--fs-xs); color: var(--ink-muted); line-height: 1.4; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 .zora-storage-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .zora-storage-size { font-family: var(--font-mono); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; color: var(--ink-secondary); min-width: 56px; text-align: right; }
+.zora-storage-details { border-radius: 13px; border: 1px solid var(--hairline); background: var(--surface-recessed); overflow: hidden; }
+.zora-storage-details-sum { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 8px 12px; cursor: pointer; list-style: none; user-select: none; }
+.zora-storage-details-sum::-webkit-details-marker { display: none; }
+.zora-storage-details-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; flex: 1 1 180px; }
+.zora-storage-details-chev { font-size: 11px; color: var(--ink-muted); transition: transform 160ms var(--ease-out); display: inline-block; }
+.zora-storage-details[open] > .zora-storage-details-sum .zora-storage-details-chev { transform: rotate(90deg); }
+.zora-storage-details-title { font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--ink-secondary); }
+.zora-storage-details-body { display: flex; flex-direction: column; gap: 6px; padding: 0 8px 8px; }
 
 /* === COMPLETE REDUCED-MOTION OVERRIDES (SPINNER & OVERLAY TRANSFORMS) === */
 @media (prefers-reduced-motion: reduce) {
