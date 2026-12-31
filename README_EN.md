@@ -258,7 +258,13 @@ flowchart LR
 | `af11` / `cs2` | `1:14` Low | Streaming buffers, cloud sync |
 | `cs1` | `1:15` Bulk | Torrents, backups, mirror sync |
 
-> **Kernel note**: eBPF TPROXY engines like `honk` terminate client TCP and open a fresh outbound socket, so per-app DSCP tagging applies only to direct/bypassed traffic, not proxied TCP.
+> **Proxy Engine Modes & Accounting Boundaries (Honest Scope)**:
+> - **Accurately supported**: Honk, OpenClash (Mihomo), Nikki, and sing-box across **TPROXY, Redirect, TUN (gVisor / System / Mixed), Fake-IP, and Redir-Host** modes attribute domains, apps, and egress nodes via `/connections`. Conntrack skips RFC 2544 Fake-IP (`198.18.0.0/15`) and local `REDIRECT` DNAT entries, and shared proxy-vs-conntrack deduplication keeps `trafficlive`, `appstats`, `timeslice`, and `liveflows` on one consistent, non-double-counted basis (while preserving exact 4-tuple isolation for multiplexed UDP such as BitTorrent/QUIC).
+> - **Explicit kernel & mode limits**:
+>   1. **Per-app QoS / DSCP on proxied TCP**: transparent proxies (Honk / OpenClash / sing-box) terminate client connections and open fresh outbound sockets, so per-app DSCP applies only to direct/bypassed traffic (e.g. game UDP), never proxied TCP.
+>   2. **Passive DNS reverse lookup under Fake-IP**: Zora ignores ephemeral `198.18.0.0/15` DNS answers so they never pollute the passive DNS cache; proxied/core-handled flows still attribute accurately via Clash API `host`/`sniffHost`, while raw-IP direct flows that completely bypass the proxy cannot reverse-lookup Fake-IPs.
+>   3. **Direct-only IPv6**: IPv6 flows reported by the proxy core `/connections` API are counted; direct-only IPv6 flows bypassing the proxy are not yet accounted per-device via `ctnetlink` (`ctnetlink_bridge` currently converts IPv4 conntrack entries only).
+>   4. **Flow Offloading**: when OpenWrt software/hardware flow offloading is enabled, offloaded long-lived direct flows may bypass `conntrack` / TCX counters; Zora surfaces this explicitly in `doctor` and `capabilities`.
 
 </details>
 

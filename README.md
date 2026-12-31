@@ -258,7 +258,13 @@ flowchart LR
 | `af11` / `cs2` | `1:14` 低优 | 流媒体缓冲、网盘同步 |
 | `cs1` | `1:15` 后台 | 下载、备份与镜像同步 |
 
-> **内核限制提示**：`honk` 等 eBPF TPROXY 代理会终结客户端 TCP 并重新发起出站 socket，因此每应用 DSCP 仅作用于直连或绕过代理的流量，不作用于代理 TCP。
+> **代理内核模式与统计边界（精准口径说明）**：
+> - **已精准支持**：Honk / OpenClash (Mihomo) / Nikki / sing-box 的 **TPROXY、Redirect、TUN（gVisor / System / Mixed）、Fake-IP 与 Redir-Host** 模式均通过代理核心 `/connections` 精准识别域名、应用与节点；内核 `conntrack` 侧自动排除 `198.18.0.0/15`（Fake-IP 段）与本地 `REDIRECT` DNAT，并通过四元组 + 端口去重保证 `trafficlive`、`appstats`、`timeslice` 与 `liveflows` 全链路口径一致、不重复计费（同时保留 BitTorrent/QUIC 多路复用 UDP 的独立四元组统计）。
+> - **内核/协议客观边界（做不到的明确说明）**：
+>   1. **代理流量按应用 QoS / DSCP**：透明代理（Honk / OpenClash / sing-box）会终结客户端连接并重开出站 socket，每应用 DSCP 仅对直连或绕过代理的流量（如游戏 UDP）生效，不作用于代理 TCP。
+>   2. **Fake-IP 下的被动 DNS 反查**：Fake-IP 模式下客户端收到的 A 记录为回收复用的 `198.18.0.0/15`，Zora 主动忽略该网段以防污染 DNS 缓存；走代理内核的流量仍通过 API 自带 `host`/`sniffHost` 精准归因，但完全绕过代理的纯裸 IP 直连无法靠 Fake-IP 反查域名。
+>   3. **纯直连 IPv6**：经代理内核 `/connections` 的 IPv6 会纳入统计；未经过代理的纯直连 IPv6 暂未通过 `ctnetlink` 计入单设备直连字节（`ctnetlink_bridge` 当前仅转换 IPv4）。
+>   4. **Flow Offloading**：开启 OpenWrt 软件/硬件流量卸载后，被卸载的长连接可能绕过 `conntrack` / TCX 计数，Zora 会在 `doctor` 与 `capabilities` 中提示。
 
 </details>
 
