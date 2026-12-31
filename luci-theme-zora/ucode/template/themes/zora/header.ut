@@ -7,8 +7,8 @@
 	import { getuid, getspnam } from 'luci.core';
 	import * as fs from 'fs';
 
-	const boardinfo = ubus.call('system', 'board');
-	const req_key = join('-', ctx.dispatch_path ?? ctx.request_path);
+	const boardinfo = ubus.call('system', 'board') ?? {};
+	const req_key = join('-', ctx.dispatch_path ?? ctx.request_path ?? []);
 	let has_zora_core = false;
 	try {
 		has_zora_core = !!fs.access('/usr/sbin/zorad');
@@ -76,7 +76,7 @@
 -%}
 
 <!DOCTYPE html>
-<html lang="{{ dispatcher.lang }}" data-luci-lang="{{ dispatcher.lang }}" data-zora-core="{{ has_zora_core ? '1' : '0' }}" data-zora-build="{{ zora_build }}" data-zora-pref="auto" data-zora-mode="light" data-darkmode="false" data-zora-lang-pref="{{ srv_lang }}" data-zora-lang="zh" data-zora-wallpaper="{{ srv_wp }}" data-zora-surface="{{ srv_surface }}" data-zora-palette="default" data-zora-accent="default"{% if (wp_inline_style): %} style="{{ wp_inline_style }}"{% endif %}>
+<html lang="{{ dispatcher.lang }}" data-luci-lang="{{ dispatcher.lang }}" data-zora-core="{{ has_zora_core ? '1' : '0' }}" data-zora-build="{{ zora_build }}" data-zora-pref="auto" data-zora-mode="light" data-darkmode="false" data-zora-lang-pref="{{ srv_lang }}" data-zora-lang="zh" data-zora-wallpaper="{{ srv_wp }}" data-zora-surface="{{ srv_surface }}" data-zora-palette="default" data-zora-accent="default"{% if (wp_inline_style): %} style="{{ entityencode(wp_inline_style, true) }}"{% endif %}>
 	<head>
 		<meta charset="utf-8">
 		<title>{{ entityencode(striptags(`${boardinfo.hostname ?? '?'}${dispatched?.title ? ` | ${_(dispatched.title)}` : ''}`), true) }}</title>
@@ -85,17 +85,19 @@
 			(function() {
 				try {
 					var r = document.documentElement;
+					var lsGet = function(k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+					var lsSet = function(k, v) { try { localStorage.setItem(k, v); } catch (e) {} };
 					var luciLang = String(r.getAttribute('data-luci-lang') || '').trim();
-					var lastLuciLang = localStorage.getItem('zora_last_luci_lang') || '';
-					var savedLang = localStorage.getItem('zora_lang');
-					var savedLangTs = Number(localStorage.getItem('zora_lang_ts') || '0') || 0;
+					var lastLuciLang = lsGet('zora_last_luci_lang') || '';
+					var savedLang = lsGet('zora_lang');
+					var savedLangTs = Number(lsGet('zora_lang_ts') || '0') || 0;
 					var isFreshZoraChoice = savedLangTs > 0 && (Date.now() - savedLangTs) < 60000;
 					if (luciLang && luciLang.toLowerCase() !== 'auto') {
 						if (!isFreshZoraChoice && savedLang && savedLang !== 'auto' && lastLuciLang && lastLuciLang.toLowerCase() !== luciLang.toLowerCase()) {
 							savedLang = /^zh/i.test(luciLang) ? 'zh' : 'en';
-							localStorage.setItem('zora_lang', savedLang);
+							lsSet('zora_lang', savedLang);
 						}
-						localStorage.setItem('zora_last_luci_lang', luciLang);
+						lsSet('zora_last_luci_lang', luciLang);
 					}
 					var resolveSystemLang = function() {
 						if (luciLang && luciLang.toLowerCase() !== 'auto') {
@@ -114,17 +116,17 @@
 
 					var srvWp = r.getAttribute('data-zora-wallpaper');
 					if (srvWp !== 'solid' && srvWp !== 'bing' && srvWp !== 'custom') srvWp = 'solid';
-					var wp = localStorage.getItem('zora_wallpaper');
+					var wp = lsGet('zora_wallpaper');
 					if (wp !== 'solid' && wp !== 'bing' && wp !== 'custom') wp = srvWp;
 					r.setAttribute('data-zora-wallpaper', wp);
-					var savedWpUrl = localStorage.getItem('zora_wallpaper_url');
+					var savedWpUrl = lsGet('zora_wallpaper_url');
 					if (savedWpUrl && /^(https?:\/\/|\/luci-static\/)[^\s"'()\\<>]+$/.test(savedWpUrl)) {
 						r.style.setProperty('--zora-custom-wallpaper-url', "url('" + savedWpUrl + "')");
 					}
 
 					var srvSurf = r.getAttribute('data-zora-surface');
 					if (srvSurf !== 'flat' && srvSurf !== 'liquid') srvSurf = 'flat';
-					var lsSurf = localStorage.getItem('zora_surface');
+					var lsSurf = lsGet('zora_surface');
 					if (lsSurf === 'flat' || lsSurf === 'liquid') {
 						r.setAttribute('data-zora-surface', lsSurf);
 					} else {
@@ -132,11 +134,11 @@
 					}
 
 					/* Semantic traffic palette: apply stored preset/custom vars before first paint. */
-					var palRaw = localStorage.getItem('zora_palette') || 'default';
+					var palRaw = lsGet('zora_palette') || 'default';
 					if (palRaw !== 'default' && palRaw !== 'contrast' && palRaw !== 'colorblind' && palRaw !== 'soft' && palRaw !== 'custom') palRaw = 'default';
 					var isPalHex = function(v) { return typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v); };
 					var palCustom = null;
-					try { palCustom = JSON.parse(localStorage.getItem('zora_palette_custom') || 'null'); } catch (e2) { palCustom = null; }
+					try { palCustom = JSON.parse(lsGet('zora_palette_custom') || 'null'); } catch (e2) { palCustom = null; }
 					if (palRaw === 'custom') {
 						if (palCustom && isPalHex(palCustom.direct_down) && isPalHex(palCustom.proxy_down) && isPalHex(palCustom.direct_up) && isPalHex(palCustom.proxy_up)) {
 							r.style.setProperty('--direct-down', palCustom.direct_down);
@@ -150,7 +152,7 @@
 					r.setAttribute('data-zora-palette', palRaw);
 					r.setAttribute('data-zora-accent', palRaw);
 
-					var pref = localStorage.getItem('zora_theme_pref') || localStorage.getItem('zora_mode') || 'auto';
+					var pref = lsGet('zora_theme_pref') || lsGet('zora_mode') || 'auto';
 					if (pref !== 'light' && pref !== 'dark' && pref !== 'auto') pref = 'auto';
 					var mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
 					var apply = function(p) {

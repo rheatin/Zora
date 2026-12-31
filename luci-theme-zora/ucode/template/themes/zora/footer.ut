@@ -19,7 +19,7 @@
 
 		<div id="zora-dock-root"></div>
 		<div id="zora-overlays-root"></div>
-		<script>L.require('menu-zora')</script>
+		<script>if (typeof L !== 'undefined' && L.require) L.require('menu-zora');</script>
 		{% endif %}
 	</body>
 </html>

@@ -74,7 +74,7 @@ var viewSpec = {
 			appStats: {}, qosRules: [], logEntries: [], ingressRadar: {}, eventsTab: null, _eventsTabPicked: false,
 			tagData: {}, flowsData: {}, capabilities: {}, appList: [], updateInfo: null, _updateCheckScheduled: false, _wallpaperLoaded: false,
 			lastSlowFetch: 0, dashboardLoaded: false, _needSlowRefetch: false,
-			themeOnly: !hasZoraCore(), _lastInvRes: null
+			themeOnly: !hasZoraCore(), coreUnavailable: false, _lastInvRes: null
 		});
 		if (this.themeOnly) return Promise.resolve([]);
 		if (typeof zrpc.callCustomIconsGet === 'function') {
@@ -95,7 +95,11 @@ var viewSpec = {
 				if (Object.keys(cap).length) self._applyLiveCapabilities(cap);
 				return Promise.all([safeCall(zrpc.hydrateRemotePrefs()), safeCall(zrpc.callList('0'))]).then(function(r) {
 					var inv = r[1] || {};
-					if (!Object.keys(cap).length && !Object.keys(inv).length) { self.themeOnly = true; return []; }
+					if (!Object.keys(cap).length && !Object.keys(inv).length) {
+						if (hasZoraCore()) self.coreUnavailable = true;
+						else self.themeOnly = true;
+						return [];
+					}
 					self.capabilities = cap;
 					self.applyRemotePrefs(r[0]);
 					return [];
@@ -120,7 +124,8 @@ var viewSpec = {
 				var noCaps = !self.capabilities || Object.keys(self.capabilities).length === 0;
 				var noList = !self._lastInvRes || Object.keys(self._lastInvRes).length === 0;
 				if (!hasRp && noCaps && noList) {
-					self.themeOnly = true;
+					if (hasZoraCore()) self.coreUnavailable = true;
+					else self.themeOnly = true;
 					return [];
 				}
 				if (!hasRp) {
@@ -529,34 +534,69 @@ var viewSpec = {
 	renderThemeOnly: function() {
 		var self = this, root = E('div', { 'class': 'zora-overview-root zora-theme-only-wrap' });
 		this.rootEl = root;
+		var isBooting = !!this.coreUnavailable;
 		var draw = function() {
 			root.innerHTML = '';
 			var ico = E('span', { 'class': 'zora-theme-only-ico', 'aria-hidden': 'true' });
 			ico.innerHTML = '<svg width="20" height="20" viewBox="0 0 28 28" fill="none"><rect x="4" y="8" width="4.5" height="14" rx="2.25" fill="currentColor"/><rect x="10.5" y="4" width="4.5" height="20" rx="2.25" fill="currentColor"/><rect x="17" y="10" width="4.5" height="12" rx="2.25" fill="currentColor"/><circle cx="24" cy="7.5" r="2.2" fill="currentColor"/></svg>';
-			var card = E('section', { 'class': 'zora-theme-only-card', 'aria-label': Ltxt('Zora 仅主题模式', 'Zora Theme-Only Mode') }, [
-				E('div', { 'class': 'zora-theme-only-head' }, [
-					ico,
-					E('div', {}, [
-						E('h2', { 'class': 'zora-theme-only-title' }, Ltxt('Zora 仅主题模式', 'Zora Theme-Only Mode')),
-						E('span', { 'class': 'badge-pill' }, Ltxt('纯主题 · 未安装 zora-core', 'Theme-Only · zora-core not installed'))
+			var card = isBooting
+				? E('section', { 'class': 'zora-theme-only-card', 'aria-label': Ltxt('Zora 后端启动中', 'Zora Backend Starting') }, [
+					E('div', { 'class': 'zora-theme-only-head' }, [
+						ico,
+						E('div', {}, [
+							E('h2', { 'class': 'zora-theme-only-title' }, Ltxt('Zora 后端启动中 / 暂不可用', 'Zora Backend Starting / Unavailable')),
+							E('span', { 'class': 'badge-pill' }, Ltxt('正在等待 zora.core 响应', 'Waiting for zora.core'))
+						])
+					]),
+					E('p', { 'class': 'zora-theme-only-desc' }, Ltxt(
+						'已检测到 /usr/sbin/zorad，但后端服务尚未在 ubus 上就绪（常见于路由器刚开机或服务正在重启）。页面将在 3 秒后自动重试连接。',
+						'zora-core (/usr/sbin/zorad) is installed, but the backend has not registered on ubus yet (typical right after boot or a service restart). This page will retry automatically in 3 seconds.'
+					)),
+					E('p', { 'class': 'zora-theme-only-hint' }, Ltxt(
+						'如果持续无法连接，可在 SSH 中执行 /etc/init.d/zorad status_detail 或 /etc/init.d/zorad restart 查看服务状态。',
+						'If it remains unavailable, run /etc/init.d/zorad status_detail or /etc/init.d/zorad restart over SSH to inspect the daemon.'
+					)),
+					E('div', { 'class': 'zora-theme-only-acts' }, [
+						E('button', { 'type': 'button', 'class': 'btn-tactile is-primary', 'click': function() { window.location.reload(); } }, Ltxt('立即重试', 'Retry Now')),
+						E('a', { 'class': 'btn-ghost', 'href': L.url('admin/status/overview') }, Ltxt('前往 LuCI 状态总览', 'Go to LuCI Status Overview'))
 					])
-				]),
-				E('p', { 'class': 'zora-theme-only-desc' }, Ltxt(
-					'luci-theme-zora 正在为原生 LuCI 界面提供视觉主题。未检测到 zora-core 后端服务，因此此处不展示实时遥测与控制台卡片；所有原生 LuCI 页面、浅色/深色外观、语言切换与主题回退均可正常使用。',
-					'luci-theme-zora is active for styling LuCI, and the optional zora-core backend is not installed. Telemetry and console widgets are disabled; all native LuCI pages, Light/Dark mode, language switching, and Theme Fallback work normally.'
-				)),
-				E('p', { 'class': 'zora-theme-only-hint' }, Ltxt(
-					'如需启用 4 维实时流量、设备时间线、被动应用识别与防火墙控制台，请按需安装 zora-core 软件包。',
-					'Install the optional zora-core package if you want 4-way live telemetry, device timeline, passive AppID, and the firewall console.'
-				)),
-				E('div', { 'class': 'zora-theme-only-acts' }, [
-					E('a', { 'class': 'btn-tactile is-primary', 'href': L.url('admin/status/overview') }, Ltxt('前往 LuCI 状态总览', 'Go to LuCI Status Overview')),
-					E('button', { 'type': 'button', 'class': 'btn-ghost', 'click': function() { if (window.ZoraShell && window.ZoraShell.openStudio) window.ZoraShell.openStudio(); } }, Ltxt('外观与主题回退', 'Appearance & Fallback'))
 				])
-			]);
+				: E('section', { 'class': 'zora-theme-only-card', 'aria-label': Ltxt('Zora 仅主题模式', 'Zora Theme-Only Mode') }, [
+					E('div', { 'class': 'zora-theme-only-head' }, [
+						ico,
+						E('div', {}, [
+							E('h2', { 'class': 'zora-theme-only-title' }, Ltxt('Zora 仅主题模式', 'Zora Theme-Only Mode')),
+							E('span', { 'class': 'badge-pill' }, Ltxt('纯主题 · 未安装 zora-core', 'Theme-Only · zora-core not installed'))
+						])
+					]),
+					E('p', { 'class': 'zora-theme-only-desc' }, Ltxt(
+						'luci-theme-zora 正在为原生 LuCI 界面提供视觉主题。未检测到 zora-core 后端服务，因此此处不展示实时遥测与控制台卡片；所有原生 LuCI 页面、浅色/深色外观、语言切换与主题回退均可正常使用。',
+						'luci-theme-zora is active for styling LuCI, and the optional zora-core backend is not installed. Telemetry and console widgets are disabled; all native LuCI pages, Light/Dark mode, language switching, and Theme Fallback work normally.'
+					)),
+					E('p', { 'class': 'zora-theme-only-hint' }, Ltxt(
+						'如需启用 4 维实时流量、设备时间线、被动应用识别与防火墙控制台，请按需安装 zora-core 软件包。',
+						'Install the optional zora-core package if you want 4-way live telemetry, device timeline, passive AppID, and the firewall console.'
+					)),
+					E('div', { 'class': 'zora-theme-only-acts' }, [
+						E('a', { 'class': 'btn-tactile is-primary', 'href': L.url('admin/status/overview') }, Ltxt('前往 LuCI 状态总览', 'Go to LuCI Status Overview')),
+						E('button', { 'type': 'button', 'class': 'btn-ghost', 'click': function() { if (window.ZoraShell && window.ZoraShell.openStudio) window.ZoraShell.openStudio(); } }, Ltxt('外观与主题回退', 'Appearance & Fallback'))
+					])
+				]);
 			root.appendChild(card);
 		};
 		draw();
+		if (isBooting && !this._coreRetryScheduled) {
+			this._coreRetryScheduled = true;
+			setTimeout(function() {
+				if (self.rootEl && document.body.contains(self.rootEl)) {
+					safeCall(zrpc.callCapabilities()).then(function(cap) {
+						if (cap && typeof cap === 'object' && Object.keys(cap).length > 0) {
+							window.location.reload();
+						}
+					});
+				}
+			}, 3000);
+		}
 		if (!this._themeOnlyLangBound) {
 			this._themeOnlyLangBound = true;
 			window.addEventListener('zora:lang-changed', function() {
@@ -567,7 +607,7 @@ var viewSpec = {
 	},
 
 	render: function() {
-		if (this.themeOnly) return this.renderThemeOnly();
+		if (this.themeOnly || this.coreUnavailable) return this.renderThemeOnly();
 		var self = this, root = E('div', { 'class': 'zora-overview-root' });
 		this.rootEl = root;
 		this.dashWrapEl = E('div', { 'id': 'zora-surface-dashboard', 'class': 'dashboard-stack' });

@@ -3076,7 +3076,7 @@ check('P6.26 Optional Liquid Glass surface: SSR seed, pre-paint hydration, Light
 
 	// 2) Pre-paint script hydrates zora_surface from localStorage BEFORE cascade.css loads (zero FOUC).
 	const headEnd = headerSrc.indexOf('</head>');
-	const surfPrepaintIdx = headerSrc.indexOf("localStorage.getItem('zora_surface')");
+	const surfPrepaintIdx = headerSrc.search(/(?:localStorage\.getItem|lsGet)\('zora_surface'\)/);
 	const cssLinkIdx = headerSrc.indexOf('rel="stylesheet" href="{{ media }}/cascade.css');
 	assert.ok(surfPrepaintIdx > 0 && cssLinkIdx > surfPrepaintIdx && surfPrepaintIdx < headEnd, 'zora_surface pre-paint must run inside <head> before cascade.css');
 	assert.ok(/r\.setAttribute\('data-zora-surface',\s*lsSurf\)/.test(headerSrc), 'pre-paint must apply validated localStorage zora_surface');
@@ -4919,7 +4919,7 @@ await checkAsync('P6.38 Standalone Web Panel (:9530): zora-panel.html, standalon
 
 	// Pre-paint hooks before cascade.css in zora-panel.html
 	const headEnd = panelHtml.indexOf('</head>');
-	const cssIdx = panelHtml.indexOf('href="/luci-static/zora/cascade.css"');
+	const cssIdx = panelHtml.search(/href="\/luci-static\/zora\/cascade\.css(?:\?v=[^"]+)?"/);
 	assert.ok(headEnd > 0 && cssIdx > 0 && cssIdx < headEnd, 'zora-panel.html must load cascade.css in <head>');
 	for (const hook of ['window.__ZORA_CORE = true', 'data-zora-core', 'zora_lang', 'zora_wallpaper', 'zora_surface', 'zora_palette', 'zora_palette_custom', 'zora_theme_pref', 'matchMedia']) {
 		const idx = panelHtml.indexOf(hook);
@@ -5698,6 +5698,25 @@ check('P6.47 QoS card/banner scoping, App Signatures & IP Blocklist Feeds jumps,
 		cssSrc.includes(':where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-guide:not(.is-compact).is-readonly'),
 		'Dark/light .is-stopped/.is-readonly warn tint must exclude .is-compact guides'
 	);
+});
+
+check('P6.48 LuCI ucode shell & cold-boot hardening (boardinfo null-guard, L guard, coreUnavailable retry, standalone single auth pre-check)', () => {
+	const headerUt = fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/ucode/template/themes/zora/header.ut'), 'utf8');
+	const footerUt = fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/ucode/template/themes/zora/footer.ut'), 'utf8');
+	const sysauthUt = fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/ucode/template/themes/zora/sysauth.ut'), 'utf8');
+	const ovSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const shimSrc = fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/htdocs/luci-static/zora/standalone-shim.js'), 'utf8');
+	const panelHtml = fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/htdocs/zora-panel.html'), 'utf8');
+
+	assert.ok(headerUt.includes("const boardinfo = ubus.call('system', 'board') ?? {};"), 'header.ut must null-guard ubus system.board');
+	assert.ok(headerUt.includes('ctx.dispatch_path ?? ctx.request_path ?? []'), 'header.ut must null-guard dispatch_path/request_path');
+	assert.ok(headerUt.includes('style="{{ entityencode(wp_inline_style, true) }}"'), 'header.ut must entityencode wp_inline_style');
+	assert.ok(headerUt.includes('var lsGet = function(k)'), 'header.ut must isolate localStorage throws so OS dark mode still applies');
+	assert.ok(footerUt.includes("typeof L !== 'undefined' && L.require"), 'footer.ut must guard L.require on LuCI error pages');
+	assert.ok(sysauthUt.includes("entityencode('' + field.value, true)") && sysauthUt.includes('unlockTimer = setTimeout(unlockBtn, 12000)'), 'sysauth.ut must stringify auth field values and auto-unlock login submit');
+	assert.ok(ovSrc.includes('coreUnavailable: false') && ovSrc.includes('if (hasZoraCore()) self.coreUnavailable = true;') && ovSrc.includes('Zora Backend Starting / Unavailable'), 'overview.js must distinguish cold-boot backend restart from theme-only mode');
+	assert.ok(shimSrc.includes("fetch(node.endpoint + '/api/v1/rpc/capabilities'") && shimSrc.includes('Single pre-boot auth/connectivity check'), 'standalone-shim.js must pre-check auth once before firing parallel dashboard RPCs');
+	assert.ok(panelHtml.includes('var lsGet = function(k)') && /cascade\.css\?v=\d+\.\d+\.\d+/.test(panelHtml) && /standalone-shim\.js\?v=\d+\.\d+\.\d+/.test(panelHtml), 'zora-panel.html must isolate localStorage and cache-bust CSS/JS assets');
 });
 
 // ============================================================================
