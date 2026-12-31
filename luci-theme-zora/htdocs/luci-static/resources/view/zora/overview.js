@@ -2644,7 +2644,7 @@ var viewSpec = {
 				var tip = t.label + ' (' + t.dscp + ' · ' + t.id + ') · ' + fmtBytes(t.bytes) + (t.packets > 0 ? (' · ' + t.packets + ' pkts') : '') + ' (' + shareDisp + ')';
 				return '<span class="zora-qos-leg-item' + (val <= 0 ? ' is-empty' : '') + '" title="' + esc(tip) + '"><span class="zora-qos-tier-dot" style="background:' + t.color + '"></span><span class="zora-qos-leg-lbl">' + esc(t.label) + '</span><span class="zora-qos-leg-val">' + esc(compactVal) + '</span></span>';
 			}))
-		]) : ('<div class="zora-qos-bar-wrap"><div class="zora-qos-sec-head"><span class="zora-qos-sec-title">' + Ltxt('带宽分级', 'Traffic Tiers') + '</span><span class="zora-qos-sec-meta">' + esc(ifaceName) + '</span></div>' + noQosBodyHtml + '</div>');
+		]) : ('<div class="zora-qos-bar-wrap"><div class="zora-qos-sec-head"><span class="zora-qos-sec-title">' + Ltxt('带宽分级', 'Traffic Tiers') + '</span><span class="zora-qos-sec-meta">' + esc(ifaceName + (rules.length ? (' · ' + rules.length + (zi18n.isEn() ? ' tags' : ' 条打标')) : '')) + '</span></div>' + noQosBodyHtml + '</div>');
 
 		var prevFlowsEl = box.querySelector('.zora-qos-flows-wrap'), prevFlowsScroll = prevFlowsEl ? prevFlowsEl.scrollTop : 0;
 		var flowsHtml = hRow('zora-qos-flows-wrap', [

@@ -223,7 +223,7 @@ opkg install wireguard-tools
 
 | Optional Plugin / Module | Feature Enabled | Fallback When Absent |
 |---|---|---|
-| **`qosmate`** | `QoS` card (5-tier HFSC/CAKE queue share &amp; DSCP flows) | Queue stats hidden; **applies to direct/bypassed traffic only** |
+| **`qosmate`** | `QoS` card (5-tier HFSC/CAKE queue share &amp; DSCP flows) | **`inet zora_tag` tagging still works standalone**, but tags alone do not shape queues; a DSCP consumer such as `qosmate` or `SQM (CAKE diffserv)` is required for egress shaping (no 5-tier queue stats without `qosmate`; direct/bypassed traffic only) |
 | **`lucky`** | Reverse-proxy detection &amp; status | Status hidden; run `zorad realip-patch` to restore real client IPs behind a proxy |
 | **`wireguard-tools`** | In-UI WG keypair generation | Existing WG state remains readable; keygen disabled |
 | **`zora.ap.ssh`** (L2 module) | `APs` card (health/radios/Flow) &amp; wireless badges on `Clients` | Module omitted; no wireless badges on `Clients` |
@@ -252,7 +252,7 @@ opkg install wireguard-tools
 | `Security` | Login audit, unknown device inbox, 24h WAN attack GeoIP | Real IP behind proxy needs `zorad realip-patch` |
 | `Domains` | DNSSEC, passive DNS samples, blocked hits (`1h–All`) | Samples need eBPF TCX / `AF_PACKET` cBPF / dnsmasq `logqueries` |
 | `Curfew` | Groups, 3 isolation scopes, permanent/scheduled blocks | `inet zora_block` OOB |
-| `QoS` *(opt-in)* | 5-tier HFSC/CAKE share, DSCP marked flows, direct rules | Needs `qosmate`; direct flows only |
+| `QoS` *(opt-in)* | 5-tier HFSC/CAKE share, DSCP marked flows, direct rules | `inet zora_tag` tags standalone; local shaping &amp; 5-tier stats need `qosmate` (or `SQM CAKE diffserv` as consumer); direct flows only |
 | `APs` *(opt-in)* | UniFi-style AP health KPIs, per-radio load share bars, collapsed-by-default station details, `List \| Flow` topology, publishes wireless badges to `Clients` | Install `zora.ap.ssh` from `rheatin/zora-modules` (hot-delivers signed `luci/ap_ssh.js`) |
 
 **7 drawers &amp; global UX**: Client/App/Dev-App Inspector (with device merge/undo & identity mode pinning), Time-Slice (4-tier fallback), Bucket Breakdown, Topology Node Details, Split-Routing IP Check, Group &amp; Port Rules, Classify/Widget/WG-QR/Update modals, `⌘K` Command Palette, and **9-tab Settings Hub** (`Appearance`, `Guard`, `Feeds`, `QoS`, `Tunnel (WG)`, `Notify`, `Modules`, `System`, `Logs`; tabs lazy-load via `L.require('zora.settings.<tab>')`, `Modules` provides a two-zone Installed/Catalog manager in signed-only default mode with dynamic `ui_module` config panels).

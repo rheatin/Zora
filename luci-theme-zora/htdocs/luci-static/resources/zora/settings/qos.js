@@ -79,17 +79,48 @@ return baseclass.extend({
 			safeCall(zrpc.callQosList()),
 			safeCall(zrpc.callAppList()),
 			safeCall(zrpc.callList('0')),
-			safeCall(zrpc.callCapabilities())
+			safeCall(zrpc.callCapabilities()),
+			safeCall(zrpc.callTagView())
 		]).then(function(res) {
 			if (self.section !== 'qos') return;
 			if (res[4] && typeof res[4] === 'object') self.caps = res[4];
-			self.qosData = { game: res[0] || {}, rules: (res[1] && res[1].rules) || [], apps: (res[2] && res[2].apps) || [], devices: (res[3] && res[3].devices) || [] };
+			self.qosData = {
+				game: res[0] || {},
+				rules: (res[1] && res[1].rules) || [],
+				apps: (res[2] && res[2].apps) || [],
+				devices: (res[3] && res[3].devices) || [],
+				tagRules: (res[5] && Array.isArray(res[5].rules)) ? res[5].rules : []
+			};
 			self.paintPreservingScroll(silent, function() { self.paintQos(); });
 		});
 	},
 
 	paintQos: function() {
-		var self = this, q = this.qosData || {}, g = q.game || {}, rules = q.rules || [], apps = q.apps || [], devs = q.devices || [];
+		var self = this, q = this.qosData || {}, g = q.game || {}, rules = q.rules || [], apps = q.apps || [], devs = q.devices || [], tagRules = q.tagRules || [];
+		var hitByKey = {};
+		tagRules.forEach(function(tr) {
+			if (!tr || !tr.tag) return;
+			var k = String(tr.tag);
+			hitByKey[k] = (hitByKey[k] || 0) + (Number(tr.packets) || 0);
+		});
+		var normTagPart = function(s) {
+			return String(s || '').replace(/[\x00-\x1f\x7f\\";{}$`#]/g, '').trim();
+		};
+		var ruleHitPackets = function(r) {
+			if (!tagRules.length) return null;
+			var prefix = (r.action === 'block') ? 'block:' : 'qos:';
+			var appPart = normTagPart(r.app) || 'device';
+			var ipPart = r.ip ? ('@' + normTagPart(r.ip)) : '';
+			var key = prefix + appPart + ipPart;
+			if (hitByKey[key] != null) return hitByKey[key];
+			// Only prefix-match when a comment may have been truncated near the 128-byte UTF-8 cap.
+			if (key.length >= 100) {
+				for (var k in hitByKey) {
+					if (k.length >= 100 && (k.indexOf(key) === 0 || key.indexOf(k) === 0)) return hitByKey[k];
+				}
+			}
+			return 0;
+		};
 		this.qosApps = apps;
 
 		var renderGamePreviewInner = function(pv) {
@@ -170,10 +201,12 @@ return baseclass.extend({
 				fieldRow(L('DSCP 优先级', 'DSCP Class'), '<select class="zora-select" id="zora-q-dscp">' + dscpOpts.map(function(o) { return '<option value="' + o.v + '">' + esc(o.l) + '</option>'; }).join('') + '</select>', { style: 'flex:1 1 200px;' }) +
 				actBtn('+ ' + L('添加规则', 'Add Rule'), 'btn-tactile is-primary', { id: 'zora-q-add', style: 'flex-shrink:0;' }) +
 			'</div><div class="zora-list-stack">' + (rules.length ? rules.map(function(r) {
+				var pkts = ruleHitPackets(r);
+				var hitBadge = (pkts === null) ? '' : dom.badge(pkts + ' pkts', 'is-xs mono tabular' + (pkts > 0 ? ' is-ok' : ''), { title: 'nft table inet zora_tag' });
 				return '<div class="zora-compact-row"><div class="zora-compact-main"><span class="mono" style="font-weight:600;">' + esc(r.ip || L('全部设备', 'All Devices')) + '</span><span>·</span>' +
 					'<strong>' + esc(r.app ? (zrpc.stripEmoji(r.app) || r.app) : L('全部应用', 'All Apps')) + '</strong>' +
 					dom.badge((r.action === 'block' ? 'BLOCK' : (r.dscp || 'cs0')).toUpperCase(), dscpPillCls(r.action === 'block' ? 'BLOCK' : (r.dscp || 'cs0')) + ' mono') +
-					'<span class="zora-muted-note tabular">' + (r.ips || 0) + ' IPs</span></div>' +
+					'<span class="zora-muted-note tabular">' + (r.ips || 0) + ' IPs</span>' + hitBadge + '</div>' +
 					actBtn(L('删除', 'Delete'), 'btn-ghost is-danger-txt', { 'data-del-qos': r.id }) + '</div>';
 			}).join('') : emptyBox(L('暂无 DSCP 规则', 'No DSCP rules'))) + '</div>';
 
@@ -187,12 +220,12 @@ return baseclass.extend({
 				right: '<div class="zora-btn-row">' + actBtn(L('规则订阅 →', 'Feeds →'), 'btn-ghost', { id: 'zora-sig-goto-feeds' }) + actBtn('+ ' + L('新增特征', 'Add Signature'), 'btn-tactile', { id: 'zora-sig-add-toggle' }) + actBtn(L('同步特征库', 'Sync Presets'), 'btn-tactile is-primary', { id: 'zora-app-seed-btn' }) + '</div>'
 			}) +
 			(qosDepHtml ? ('<div id="zora-q-dep-banner" style="grid-column:1 / -1;">' + qosDepHtml + '</div>') : '') +
-			secCard(L('游戏优先', 'Game UDP'), L('每台设备可独立选择 AND/OR 匹配与端口表达式（支持 | / & / !443 / tcp: / len<N）；命中后标记 EF 进入 QoSmate 1:11', 'Per-device AND/OR matching and port expressions (supports | / & / !443 / tcp: / len<N); hits are tagged EF for QoSmate 1:11'), gameBody, {
+			secCard(L('游戏优先', 'Game UDP'), L('每台设备可独立选择 AND/OR 匹配与端口表达式（支持 | / & / !443 / tcp: / len<N）；命中后写入 inet zora_tag 标记 EF，需 QoSmate（1:11）或 SQM CAKE（diffserv）消费后生效排队', 'Per-device AND/OR matching and port expressions (supports | / & / !443 / tcp: / len<N); hits are tagged EF in inet zora_tag for QoSmate (1:11) or SQM CAKE (diffserv)'), gameBody, {
 				badges: dom.badge(hitTotal + ' packets', 'tabular' + (hitTotal > 0 ? ' is-ok' : ''), { title: 'nft chain inet zora_tag post' }) +
 					actBtn(L('? 语法', '? Syntax'), 'btn-ghost is-xs', { id: 'zora-q-game-help-btn', 'aria-expanded': 'false', 'aria-controls': 'zora-q-game-guide' }),
 				right: switchBtn('zora-q-game-sw', !!g.enabled)
 			}) +
-			secCard(L('DSCP 规则', 'DSCP Rules'), L('DSCP 仅对直连流量有效；Honk TPROXY 代理流量会以新 skb 重建', 'DSCP applies to direct traffic only; Honk TPROXY opens a fresh outbound skb'), dscpBody) +
+			secCard(L('DSCP 规则', 'DSCP Rules'), L('inet zora_tag 独立打标，仅对直连/绕过代理流量有效；需 QoSmate 或 SQM（CAKE diffserv）消费后生效排队整形', 'Standalone inet zora_tag marking for direct/bypassed traffic only; requires QoSmate or SQM (CAKE diffserv) to shape queues'), dscpBody) +
 		'</div>';
 		if (zwidgets && typeof zwidgets.bindDepGuideActions === 'function') zwidgets.bindDepGuideActions(this.bodyEl);
 		var qosReprobeBtn = gEl('zora-q-reprobe-qos');
