@@ -1182,12 +1182,13 @@
 						if (!dv) return;
 						var dd = Math.round(a.dd_bytes * w), du = Math.round(a.du_bytes * w), pd = Math.round(a.pd_bytes * w), pu = Math.round(a.pu_bytes * w);
 						var b = dd + du + pd + pu;
+						var dm = Math.max(b > 0 ? 1 : 0, Math.round((a.mins || 0) * w));
 						if (b <= 0) return;
-						pa.push({ ip: dv.ip, bytes: b });
-						var slot = devBuckets[dv.ip] || (devBuckets[dv.ip] = { ip: dv.ip, mac: dv.mac, name: dv.host, vendor: dv.vendor, bytes: 0, up_bytes: 0, dn_bytes: 0, dd_bytes: 0, du_bytes: 0, pd_bytes: 0, pu_bytes: 0, apps: [] });
-						slot.bytes += b; slot.dd_bytes += dd; slot.du_bytes += du; slot.pd_bytes += pd; slot.pu_bytes += pu;
+						pa.push({ ip: dv.ip, bytes: b, mins: dm });
+						var slot = devBuckets[dv.ip] || (devBuckets[dv.ip] = { ip: dv.ip, mac: dv.mac, name: dv.host, vendor: dv.vendor, bytes: 0, mins: 0, up_bytes: 0, dn_bytes: 0, dd_bytes: 0, du_bytes: 0, pd_bytes: 0, pu_bytes: 0, apps: [] });
+						slot.bytes += b; slot.mins += dm; slot.dd_bytes += dd; slot.du_bytes += du; slot.pd_bytes += pd; slot.pu_bytes += pu;
 						slot.dn_bytes += dd + pd; slot.up_bytes += du + pu;
-						slot.apps.push({ name: a.name, class: a.class || '', bytes: b });
+						slot.apps.push({ name: a.name, class: a.class || '', bytes: b, mins: dm });
 					});
 					pa.sort(function (x, y) { return y.bytes - x.bytes; });
 					perAppMap[a.name] = pa;
@@ -1198,6 +1199,7 @@
 					return s;
 				}).sort(function (x, y) { return y.bytes - x.bytes; });
 				var totalB = scaledApps.reduce(function (s, a) { return s + a.bytes; }, 0);
+				var totalM = scaledApps.reduce(function (s, a) { return s + (a.mins || 0); }, 0);
 				var totalDn = scaledApps.reduce(function (s, a) { return s + a.dn_bytes; }, 0);
 				var totalUp = scaledApps.reduce(function (s, a) { return s + a.up_bytes; }, 0);
 				var proxyTot = scaledApps.reduce(function (s, a) { return s + a.proxy; }, 0);
@@ -1211,7 +1213,7 @@
 					hourly_days: 7, fallback_daily_only: false,
 					apps: scaledApps, dev: devListOut, per_app: perAppMap,
 					proxy: [], proxy_total: proxyTot,
-					total: totalB, total_bytes: totalB, total_dn_bytes: totalDn, total_up_bytes: totalUp,
+					total: totalB, total_bytes: totalB, total_mins: totalM, total_dn_bytes: totalDn, total_up_bytes: totalUp,
 					avail_days: availDays
 				};
 			}

@@ -5886,6 +5886,38 @@ check('P6.50 Honk-vs-OpenClash UI parity: dynamic labels, proxy start commands, 
 	);
 });
 
+check('P6.51 Apps card bytes/mins dual-metric toggle, duration sorting, and backend/demo mins parity', () => {
+	const ovSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
+	const demoSrc = fs.readFileSync(path.join(REPO_ROOT, 'demo/mock-data.js'), 'utf8');
+	const appidRs = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/rpc_appid.rs'), 'utf8');
+
+	assert.ok(
+		i18nSrc.includes("'apps.metric_bytes'") &&
+		i18nSrc.includes("'apps.metric_mins'") &&
+		i18nSrc.includes("'apps.metric_mins_tip'"),
+		'i18n.js must define apps.metric_bytes, apps.metric_mins, and apps.metric_mins_tip'
+	);
+	assert.ok(
+		ovSrc.includes("appsMetric: savedAppsMetric") &&
+		ovSrc.includes("'data-app-metric': o.k") &&
+		ovSrc.includes("localStorage.setItem('zora_apps_metric', o.k)") &&
+		ovSrc.includes("self._inspAppsMetric = self.appsMetric || 'bytes'") &&
+		ovSrc.includes("(Number(b.mins || 0) - Number(a.mins || 0)) || (Number(b.bytes || 0) - Number(a.bytes || 0))"),
+		'overview.js Apps card must persist bytes/mins toggle, sort by mins desc, and sync _inspAppsMetric'
+	);
+	assert.ok(
+		appidRs.includes('out.insert("total_mins".to_string(), Value::from(total_m));') &&
+		appidRs.includes('obj.insert("mins".to_string(), Value::from(r.mins));') &&
+		appidRs.includes('dev_obj.insert("mins".to_string(), Value::from(rm));'),
+		'rpc_appid.rs rpc_appstats must emit conserved total_mins, apps[].mins, and dev[].mins'
+	);
+	assert.ok(
+		demoSrc.includes('total_mins: totalM') && demoSrc.includes('slot.mins += dm'),
+		'demo/mock-data.js appstats must populate total_mins and per-device mins'
+	);
+});
+
 // ============================================================================
 // Summary
 // ============================================================================
