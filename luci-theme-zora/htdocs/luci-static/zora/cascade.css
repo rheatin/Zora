@@ -5240,7 +5240,17 @@ html[data-zora-mode="dark"] .zora-ap-sta-row, html[data-darkmode="true"] .zora-a
 html[data-zora-mode="dark"] .zora-apf-node rect, html[data-darkmode="true"] .zora-apf-node rect { fill: rgba(255, 255, 255, 0.045); stroke: rgba(255, 255, 255, 0.11); }
 .zora-apf-node.is-router rect { stroke: var(--accent); stroke-opacity: 0.55; }
 .zora-apf-node.is-ap rect { stroke: var(--ok); stroke-opacity: 0.45; }
-.zora-apf-node.is-linked:hover rect { stroke: var(--accent); stroke-opacity: 0.9; }
+.zora-apf-node.is-linked:hover rect, .zora-apf-node.is-band:hover rect { stroke: var(--accent); stroke-opacity: 0.9; }
+.zora-apf-node.is-band.is-selected rect { stroke-width: 1.7; fill: var(--accent-soft); }
+.zora-apf-chev { font-size: 11px; font-weight: 700; opacity: 0.85; user-select: none; }
+.zora-apf-detail { margin-top: 4px; border-radius: 11px; background: var(--surface-pure); border: 1px solid var(--hairline); overflow: hidden; }
+html[data-zora-mode="dark"] .zora-apf-detail, html[data-darkmode="true"] .zora-apf-detail { background: rgba(255, 255, 255, 0.03); border-color: rgba(255, 255, 255, 0.09); }
+.zora-apf-detail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--hairline); font-size: 11px; font-weight: 600; color: var(--ink-primary); }
+.zora-apf-detail-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.zora-apf-detail-title i { width: 8px; height: 8px; border-radius: 99px; flex-shrink: 0; }
+.zora-apf-detail-close { border: 0; background: transparent; color: var(--ink-muted); font-size: 15px; line-height: 1; width: 22px; height: 22px; border-radius: 999px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.zora-apf-detail-close:hover { background: var(--surface-recessed-hover); color: var(--ink-primary); }
+.zora-apf-detail-list { max-height: 220px; overflow-y: auto; padding: 4px 6px; }
 .zora-apf-title { fill: var(--ink-primary); font-size: 12px; font-weight: 650; }
 .zora-apf-sta-name { fill: var(--ink-primary); font-size: 11px; font-weight: 600; }
 .zora-apf-sub { fill: var(--ink-muted); font-size: 9.8px; }

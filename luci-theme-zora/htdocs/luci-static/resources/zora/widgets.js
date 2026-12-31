@@ -4993,7 +4993,11 @@ return baseclass.extend({
 		var ov = this.ov, box = ov && ov.byId ? ov.byId('zora-aps-body') : null, pill = ov && ov.byId ? ov.byId('zora-aps-pill') : null;
 		if (!box) return;
 		var en = zi18n.isEn();
-		if (!this._extDiscoverTs) { box.innerHTML = emptyBox(esc(zi18n.t('common.loading'))); return; }
+		if (!this._extDiscoverTs) {
+			if (pill) { pill.className = 'badge-pill mono tabular'; pill.textContent = en ? 'Connecting…' : '连接中…'; }
+			box.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(en ? 'Connecting to AP module…' : '正在连接 AP 模块…') + '</div></div>';
+			return;
+		}
 		if (pill) { pill.className = 'badge-pill'; pill.textContent = en ? 'Offline' : '未启用'; }
 		box.innerHTML = this.renderInactiveCard('aps', en ? 'No AP Module Installed' : '未安装 AP 模块', en ? 'Install an AP module in Settings → Modules' : '请在「设置 → 模块」中安装并启用 AP 模块');
 		this.bindHideButtons(box);
