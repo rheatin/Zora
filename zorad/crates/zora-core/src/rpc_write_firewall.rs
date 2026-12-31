@@ -741,7 +741,7 @@ impl ZoraDispatcher {
         out
     }
 
-    fn whitelist_has_fresh(&self, mac: &str) -> bool {
+    pub(crate) fn whitelist_has_fresh(&self, mac: &str) -> bool {
         let Some(norm) = normalize_mac(mac) else {
             return false;
         };
@@ -963,14 +963,17 @@ impl ZoraDispatcher {
     // Declarative Standalone `table inet zora_block` Renderer & Reconciler
     // =========================================================================
 
-    fn render_zora_block_nft(
+    pub(crate) fn render_zora_block_nft(
         &self,
     ) -> (Option<String>, usize, usize, usize, usize, usize, usize) {
         let blocked = read_json_object_fresh(&self.state_path("blocked.json"));
         let blocked_ips = read_json_object_fresh(&self.state_path("blocked_ips.json"));
         let (_, port_rules) = self.load_seq_doc_fresh("ports.json", "rules");
+        let quota_enf = self.active_quota_enforcement(now_unix_secs() as i64);
         let proxies = self.load_trusted_proxies_fresh();
-        let inventory = if !proxies.is_empty() && (!blocked.is_empty() || !port_rules.is_empty()) {
+        let inventory = if !proxies.is_empty()
+            && (!blocked.is_empty() || !port_rules.is_empty() || !quota_enf.block_macs.is_empty())
+        {
             Some(self.load_mac_ip_inventory(Some(&blocked)))
         } else {
             None
@@ -1005,6 +1008,21 @@ impl ZoraDispatcher {
                 .and_then(non_empty_str)
                 .map(str::to_string);
             mac_entries.insert(mac, (pol, entry_ip));
+        }
+        // Merge exceeded app-duration quota `block` MACs declaratively as wan_only (never
+        // mutates blocked.json and never downgrades an existing manual full_isolate ban).
+        for (raw_mac, resolved_ip) in &quota_enf.block_macs {
+            let Some(mac) = normalize_mac(raw_mac) else {
+                continue;
+            };
+            if let Some(ref inv) = inventory {
+                if inv.is_trusted_proxy_mac(&mac, &[], &proxies) {
+                    continue;
+                }
+            }
+            mac_entries
+                .entry(mac)
+                .or_insert_with(|| (normalize_policy(None, "wan_only"), resolved_ip.clone()));
         }
 
         // Collect & validate active port rules — defense-in-depth skips any trusted proxy MAC.

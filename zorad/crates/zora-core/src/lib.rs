@@ -3,6 +3,7 @@
 //! declarative nftables/dnsmasq reconciliation, and pooled Honk HTTP/1.1 client.
 
 pub mod app_ledger;
+pub mod app_quotas;
 pub(crate) mod autodirect_l1;
 pub(crate) mod ctnetlink_bridge;
 pub(crate) mod device_id_bridge;
@@ -113,9 +114,10 @@ pub const M2_READ_ONLY_RPCS: &[&str] = &[
     "iplist",
     "blockaudit",
     "loglist",
-    // Policy / QoS / Access (13) — rpc_policy.rs
+    // Policy / QoS / Access (14) — rpc_policy.rs / app_quotas.rs
     "grouplist",
     "schedlist",
+    "appquotalist",
     "portlist",
     "portpresets",
     "qoslist",
@@ -171,6 +173,9 @@ pub const KNOWN_WRITE_RPCS: &[&str] = &[
     "scheddel",
     "schedtoggle",
     "schedeval",
+    "appquotaset",
+    "appquotadel",
+    "appquotabonus",
     "notifyadd",
     "notifydel",
     "notifytoggle",
@@ -379,9 +384,10 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("iplist", vec![s("limit"), s("cat")]),
         MethodSpec::new("blockaudit", vec![s("limit")]),
         MethodSpec::new("loglist", vec![s("limit")]),
-        // M2 Policy / QoS / Access (13)
+        // M2 Policy / QoS / Access (14)
         MethodSpec::new("grouplist", vec![]),
         MethodSpec::new("schedlist", vec![]),
+        MethodSpec::new("appquotalist", vec![]),
         MethodSpec::new("portlist", vec![]),
         MethodSpec::new("portpresets", vec![]),
         MethodSpec::new("qoslist", vec![]),
@@ -573,6 +579,25 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         ),
         MethodSpec::new("schedtoggle", vec![s("id"), s("enabled")]),
         MethodSpec::new("schedeval", vec![]),
+        MethodSpec::new(
+            "appquotaset",
+            vec![
+                s("id"),
+                s("name"),
+                s("enabled"),
+                s("target_type"),
+                s("target"),
+                s("categories"),
+                s("apps"),
+                s("daily_limit_min"),
+                s("warn_pct"),
+                s("action"),
+                s("limit_kbps"),
+                s("days"),
+            ],
+        ),
+        MethodSpec::new("appquotadel", vec![s("id")]),
+        MethodSpec::new("appquotabonus", vec![s("id"), s("add_min"), s("reset")]),
         MethodSpec::new("portadd", vec![s("mac"), s("proto"), s("port"), s("note")]),
         MethodSpec::new("portdel", vec![s("id")]),
         MethodSpec::new("porttoggle", vec![s("id"), s("enabled")]),

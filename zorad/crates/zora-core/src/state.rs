@@ -1399,6 +1399,41 @@ impl AppsMatcherSummary {
         }
         ""
     }
+
+    /// Return all known application names grouped by lowercase category (`"game"`, `"social"`, etc.).
+    pub fn categories_with_apps(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut out: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (i, name) in self.app_names.iter().enumerate() {
+            let cls = self
+                .app_classes
+                .get(i)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if cls.is_empty() || name.is_empty() {
+                continue;
+            }
+            out.entry(cls).or_default().push(name.clone());
+        }
+        for list in out.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        out
+    }
+
+    /// Sorted list of all configured application names in `apps.json`.
+    pub fn all_app_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .app_names
+            .iter()
+            .filter(|n| !n.is_empty())
+            .cloned()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 fn lookup_domain_suffix<T: Copy>(table: &HashMap<String, T>, dom: &str) -> Option<T> {

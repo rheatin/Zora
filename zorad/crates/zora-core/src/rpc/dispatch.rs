@@ -67,9 +67,10 @@ impl ZoraDispatcher {
             "iplist" => Ok(self.rpc_iplist(&params)),
             "blockaudit" => Ok(self.rpc_blockaudit(&params)),
             "loglist" => Ok(self.rpc_loglist(&params)),
-            // M2 Policy / QoS / Access (13) — rpc_policy.rs
+            // M2 Policy / QoS / Access (14) — rpc_policy.rs / app_quotas.rs
             "grouplist" => Ok(self.rpc_grouplist()),
             "schedlist" => Ok(self.rpc_schedlist()),
+            "appquotalist" => Ok(self.rpc_appquotalist()),
             "portlist" => Ok(self.rpc_portlist()),
             "portpresets" => Ok(self.rpc_portpresets()),
             "qoslist" => Ok(self.rpc_qoslist()),
@@ -219,6 +220,9 @@ impl ZoraDispatcher {
             "schedset" => Box::pin(async move { Ok(self.rpc_schedset(&params).await) }),
             "schedtoggle" => Box::pin(async move { Ok(self.rpc_schedtoggle(&params).await) }),
             "schedeval" => Box::pin(async move { Ok(self.rpc_schedeval().await) }),
+            "appquotaset" => Box::pin(async move { Ok(self.rpc_appquotaset(&params).await) }),
+            "appquotadel" => Box::pin(async move { Ok(self.rpc_appquotadel(&params).await) }),
+            "appquotabonus" => Box::pin(async move { Ok(self.rpc_appquotabonus(&params).await) }),
             "portadd" => Box::pin(async move { Ok(self.rpc_portadd(&params).await) }),
             "portdel" => Box::pin(async move { Ok(self.rpc_portdel(&params).await) }),
             "porttoggle" => Box::pin(async move { Ok(self.rpc_porttoggle(&params).await) }),

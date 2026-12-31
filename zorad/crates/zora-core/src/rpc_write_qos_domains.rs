@@ -1048,11 +1048,47 @@ impl ZoraDispatcher {
         let now = now_unix_secs() as i64;
         let limits_path = self.state_path("limits.json");
         let cfg = read_json_object_fresh(&limits_path);
-        let rules = cfg
+        let mut rules = cfg
             .get("rules")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+
+        // Merge exceeded app-duration quota rate limits declaratively (never mutates limits.json).
+        let quota_enf = self.active_quota_enforcement(now);
+        for (ip, mbps) in quota_enf.limits {
+            if let Some(existing) = rules
+                .iter_mut()
+                .find(|r| r.get("ip").and_then(Value::as_str) == Some(ip.as_str()))
+            {
+                let sched_active = limit_rule_schedule_active(existing, now);
+                if let Some(obj) = existing.as_object_mut() {
+                    if sched_active {
+                        let cur_up = val_as_f64(obj.get("up_mbps"));
+                        let cur_dn = val_as_f64(obj.get("down_mbps"));
+                        let new_up = if cur_up > 0.0 { cur_up.min(mbps) } else { mbps };
+                        let new_dn = if cur_dn > 0.0 { cur_dn.min(mbps) } else { mbps };
+                        obj.insert("up_mbps".to_string(), json!(new_up));
+                        obj.insert("down_mbps".to_string(), json!(new_dn));
+                    } else {
+                        obj.insert("up_mbps".to_string(), json!(mbps));
+                        obj.insert("down_mbps".to_string(), json!(mbps));
+                        obj.remove("days");
+                        obj.remove("start");
+                        obj.remove("stop");
+                    }
+                    obj.insert("enabled".to_string(), json!(true));
+                }
+            } else {
+                rules.push(json!({
+                    "ip": ip,
+                    "up_mbps": mbps,
+                    "down_mbps": mbps,
+                    "enabled": true,
+                    "note": "app_quota",
+                }));
+            }
+        }
 
         // Load live conns & capped map from RAM and evaluate 85% hysteresis soft conntrack cap.
         let live = self.current_live_traffic();
@@ -1467,7 +1503,7 @@ impl ZoraDispatcher {
         }
     }
 
-    fn build_zora_tag_ruleset(
+    pub(crate) fn build_zora_tag_ruleset(
         &self,
         game_cfg_override: Option<&Map<String, Value>>,
     ) -> (String, Vec<String>, usize, usize) {
@@ -1496,12 +1532,22 @@ impl ZoraDispatcher {
         if app_feat_on {
             let qos_doc = read_json_object_fresh(&self.state_path("app_qos.json"));
             let app_ips_doc = read_json_object_fresh(&self.state_path("app_ips.json"));
-            let rules = qos_doc
+            let mut rules = qos_doc
                 .get("rules")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
             let now = now_unix_secs() as i64;
+
+            // Merge exceeded app-duration quota `app_block` entries declaratively (never mutates app_qos.json).
+            let quota_enf = self.active_quota_enforcement(now);
+            for (ip, app) in quota_enf.app_blocks {
+                rules.push(json!({
+                    "ip": ip,
+                    "app": app,
+                    "action": "block",
+                }));
+            }
 
             let mut used_apps: BTreeSet<String> = BTreeSet::new();
             let mut active_rules: Vec<&Value> = Vec::new();

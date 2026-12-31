@@ -214,15 +214,19 @@ impl ZoraDispatcher {
         let mono_now = self.mono_secs();
         self.refresh_storage_tier_cache(false, None);
 
-        // 4a. Expire timed bans & evaluate active curfew schedules (never runs fw4 reload)
+        // 4a. Expire timed bans, evaluate active curfew schedules, and enforce app duration quotas
+        // (never runs fw4 reload).
         let exp = self.rpc_expire().await;
         let sc = self.rpc_schedeval().await;
+        let app_quotas = self.evaluate_app_quotas_on_tick(now as i64).await;
+        let quota_enf = self.active_quota_enforcement(now as i64);
 
         // 4a-bis. Self-heal standalone `zora_block` / `zora_limit` tables if kernel table is
         // missing or flushed while rules exist (never touches `fw4`).
         if self.cfg.run_nft_selfcheck {
             let has_block_rules = !read_json_object_fresh(&self.state_path("blocked.json")).is_empty()
                 || !read_json_object_fresh(&self.state_path("blocked_ips.json")).is_empty()
+                || !quota_enf.block_macs.is_empty()
                 || read_json_object_fresh(&self.state_path("ports.json"))
                     .get("rules")
                     .and_then(Value::as_array)
@@ -239,10 +243,11 @@ impl ZoraDispatcher {
                     let _ = self.reconcile_zora_block().await;
                 }
             }
-            let has_limits = read_json_object_fresh(&self.state_path("limits.json"))
-                .get("rules")
-                .and_then(Value::as_array)
-                .is_some_and(|r| !r.is_empty());
+            let has_limits = !quota_enf.limits.is_empty()
+                || read_json_object_fresh(&self.state_path("limits.json"))
+                    .get("rules")
+                    .and_then(Value::as_array)
+                    .is_some_and(|r| !r.is_empty());
             if has_limits {
                 let _ = self.reconcile_zora_limit().await;
             }
@@ -338,6 +343,7 @@ impl ZoraDispatcher {
             "expired": exp.get("expired").cloned().unwrap_or_else(|| json!([])),
             "schedule_changed": sched_changed,
             "active": sc.get("active").cloned().unwrap_or_else(|| json!(0)),
+            "app_quotas": app_quotas,
             "adblock_resumed": adblock_resumed,
             "alerts_fired": alerts_fired,
             "feed": feed_res.get("feed").cloned().unwrap_or(Value::Null),
