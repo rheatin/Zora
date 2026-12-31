@@ -943,6 +943,236 @@ fn parse_tc_sent_line(line: &str) -> Option<(u64, u64, u64, u64)> {
     Some((bytes, pkts, drops, overlimits))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CakeTin {
+    /// Unified class ID (`cake:voice`, `cake:video`, `cake:besteffort`, `cake:bulk`, `cake:tinN`).
+    pub(crate) cls: String,
+    /// Short priority name matching `parse_tagview_tc_classes` (`realtime (highest)`, `high`, `default`, `bulk (lowest)`).
+    pub(crate) name: String,
+    /// Display label matching `parse_tc_output` (`Realtime (EF/CS5)`, `Video (AF41/CS4)`, etc.).
+    pub(crate) label: &'static str,
+    pub(crate) bytes: u64,
+    pub(crate) pkts: u64,
+    pub(crate) drops: u64,
+    pub(crate) av_delay: String,
+    pub(crate) pk_delay: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CakeQdiscInfo {
+    /// CAKE diffserv mode (`diffserv4`, `diffserv3`, `diffserv8`, `precedence`, `besteffort`, or `""`).
+    pub(crate) mode: String,
+    /// True only when CAKE actually reads DSCP bits to separate priority tins.
+    pub(crate) dscp_aware: bool,
+    /// Tins sorted highest priority → lowest priority, matching HFSC `1:11`..`1:15`.
+    pub(crate) tins: Vec<CakeTin>,
+}
+
+fn parse_cake_header_tins(line: &str) -> Vec<(String, String, &'static str)> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        match toks[i] {
+            "Best" if i + 1 < toks.len() && toks[i + 1] == "Effort" => {
+                out.push(("cake:besteffort".to_string(), "default".to_string(), "Default (CS0)"));
+                i += 2;
+            }
+            "Bulk" => {
+                out.push(("cake:bulk".to_string(), "bulk (lowest)".to_string(), "Bulk (CS1/LE)"));
+                i += 1;
+            }
+            "Video" => {
+                out.push(("cake:video".to_string(), "high".to_string(), "Video (AF41/CS4)"));
+                i += 1;
+            }
+            "Voice" => {
+                out.push(("cake:voice".to_string(), "realtime (highest)".to_string(), "Voice (EF/CS5)"));
+                i += 1;
+            }
+            "Tin" if i + 1 < toks.len() && toks[i + 1].bytes().all(|b| b.is_ascii_digit()) => {
+                let n = toks[i + 1];
+                out.push((format!("cake:tin{n}"), format!("Tin {n}"), "CAKE Tin"));
+                i += 2;
+            }
+            _ => return Vec::new(),
+        }
+    }
+    out
+}
+
+fn cake_tin_rank(cls: &str) -> (u8, i32) {
+    match cls {
+        "cake:voice" => (0, 0),
+        "cake:video" => (1, 0),
+        "cake:besteffort" => (2, 0),
+        "cake:bulk" => (3, 0),
+        other => {
+            if let Some(n) = other.strip_prefix("cake:tin").and_then(|s| s.parse::<i32>().ok()) {
+                // iproute2 prints diffserv8 tins lowest→highest (Tin 0 .. Tin 7).
+                (4, -n)
+            } else {
+                (5, 0)
+            }
+        }
+    }
+}
+
+fn is_cake_root_header(line: &str) -> bool {
+    let mut toks = line.split_whitespace();
+    if toks.next() != Some("qdisc") || toks.next() != Some("cake") {
+        return false;
+    }
+    let rest: Vec<&str> = toks.collect();
+    // QoSmate attaches child CAKE leaves under HFSC (`parent 1:11`); skip those.
+    !rest.windows(2).any(|w| w[0] == "parent" && w[1].starts_with("1:"))
+        && rest.contains(&"root")
+}
+
+fn extract_cake_mode(line: &str) -> String {
+    for tok in line.split_whitespace() {
+        let low = tok.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "diffserv8" | "diffserv4" | "diffserv3" | "precedence" | "besteffort"
+        ) {
+            return low;
+        }
+    }
+    String::new()
+}
+
+/// Parse a standalone root `qdisc cake` block from `tc -s qdisc show dev <iface>`.
+pub(crate) fn parse_cake_qdisc(qdisc_out: &str) -> Option<CakeQdiscInfo> {
+    let mut in_root_cake = false;
+    let mut mode = String::new();
+    let mut tins: Vec<CakeTin> = Vec::new();
+    let mut found = false;
+
+    for line in qdisc_out.lines() {
+        if line.starts_with("qdisc ") {
+            if found && !tins.is_empty() {
+                break;
+            }
+            if is_cake_root_header(line) {
+                in_root_cake = true;
+                found = true;
+                mode = extract_cake_mode(line);
+                tins.clear();
+            } else {
+                in_root_cake = false;
+            }
+            continue;
+        }
+        if !in_root_cake {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if tins.is_empty() {
+            let hdr = parse_cake_header_tins(trimmed);
+            if !hdr.is_empty() {
+                tins = hdr
+                    .into_iter()
+                    .map(|(cls, name, label)| CakeTin {
+                        cls,
+                        name,
+                        label,
+                        bytes: 0,
+                        pkts: 0,
+                        drops: 0,
+                        av_delay: "-".to_string(),
+                        pk_delay: "-".to_string(),
+                    })
+                    .collect();
+            }
+            continue;
+        }
+        let mut toks = trimmed.split_whitespace();
+        let Some(metric) = toks.next() else {
+            continue;
+        };
+        let vals: Vec<&str> = toks.collect();
+        if vals.len() != tins.len() {
+            continue;
+        }
+        match metric {
+            "pk_delay" => {
+                for (t, v) in tins.iter_mut().zip(vals.iter()) {
+                    t.pk_delay = (*v).to_string();
+                }
+            }
+            "av_delay" => {
+                for (t, v) in tins.iter_mut().zip(vals.iter()) {
+                    t.av_delay = (*v).to_string();
+                }
+            }
+            "pkts" => {
+                for (t, v) in tins.iter_mut().zip(vals.iter()) {
+                    if let Ok(n) = v.parse::<u64>() {
+                        t.pkts = n;
+                    }
+                }
+            }
+            "bytes" => {
+                for (t, v) in tins.iter_mut().zip(vals.iter()) {
+                    if let Ok(n) = v.parse::<u64>() {
+                        t.bytes = n;
+                    }
+                }
+            }
+            "drops" => {
+                for (t, v) in tins.iter_mut().zip(vals.iter()) {
+                    if let Ok(n) = v.parse::<u64>() {
+                        t.drops = n;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !found || tins.is_empty() {
+        return None;
+    }
+    tins.sort_by_key(|t| cake_tin_rank(&t.cls));
+    let dscp_aware = matches!(
+        mode.as_str(),
+        "diffserv8" | "diffserv4" | "diffserv3" | "precedence"
+    );
+    Some(CakeQdiscInfo {
+        mode,
+        dscp_aware,
+        tins,
+    })
+}
+
+fn cake_tins_to_tiers(cake: &CakeQdiscInfo, dir: &str) -> Vec<Value> {
+    cake.tins
+        .iter()
+        .map(|t| {
+            let lbl = if t.cls.starts_with("cake:tin") {
+                t.name.clone()
+            } else {
+                t.label.to_string()
+            };
+            json!({
+                "id": t.cls,
+                "label": lbl,
+                "dir": dir,
+                "bytes": t.bytes,
+                "pkts": t.pkts,
+                "drops": t.drops,
+                "overlimits": 0u64,
+                "av_delay": t.av_delay,
+                "pk_delay": t.pk_delay,
+            })
+        })
+        .collect()
+}
+
 /// Parse `tc -s qdisc show dev <iface>` and `tc -s class show dev <iface>` into QoS tier rows.
 pub(super) fn parse_tc_output(qdisc_out: &str, class_out: &str, dir: &str) -> Vec<Value> {
     let mut qmap: HashMap<String, TcQdiscStats> = HashMap::new();
@@ -1029,6 +1259,12 @@ pub(super) fn parse_tc_output(qdisc_out: &str, class_out: &str, dir: &str) -> Ve
         }
     }
 
+    if rows.is_empty() {
+        if let Some(cake) = parse_cake_qdisc(qdisc_out) {
+            return cake_tins_to_tiers(&cake, dir);
+        }
+    }
+
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     rows.into_iter()
         .map(|r| {
@@ -1057,14 +1293,23 @@ async fn run_tc_show(kind: &str, iface: &str) -> String {
     }
 }
 
-pub(super) async fn parse_tc_dir(iface: &str, dir: &str) -> (bool, Vec<Value>) {
+pub(super) async fn parse_tc_dir_ex(
+    iface: &str,
+    dir: &str,
+) -> (bool, Option<CakeQdiscInfo>, Vec<Value>) {
     if iface.is_empty() {
-        return (false, Vec::new());
+        return (false, None, Vec::new());
     }
-    let (qdisc_out, class_out) = tokio::join!(run_tc_show("qdisc", iface), run_tc_show("class", iface));
+    let (qdisc_out, class_out) =
+        tokio::join!(run_tc_show("qdisc", iface), run_tc_show("class", iface));
     let has_hfsc = qdisc_out.contains("hfsc");
+    let cake = if has_hfsc {
+        None
+    } else {
+        parse_cake_qdisc(&qdisc_out)
+    };
     let tiers = parse_tc_output(&qdisc_out, &class_out, dir);
-    (has_hfsc, tiers)
+    (has_hfsc, cake, tiers)
 }
 
 pub(super) fn parse_proc_stat_cpu(raw: &str) -> Option<(u64, u64)> {

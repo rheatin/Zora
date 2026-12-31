@@ -2605,21 +2605,42 @@ var viewSpec = {
 		var dscpStripText = dscpTiers.map(function(t) { return t.name + ' ' + t.count; }).join(' · ');
 		var blkRules = asArr(this.qosRules).filter(function(r) { return r && r.action === 'block'; });
 		var ifaceName = tv.iface || this.getWanDev();
+		var qdiscKind = String(tv.qdisc || (classes.some(function(c) { return c && String(c.cls || '').indexOf('cake:') === 0; }) ? 'cake' : (classes.length ? 'hfsc' : 'none')));
+		var diffservMode = String(tv.diffserv || '');
+		var isCake = (qdiscKind === 'cake');
+		var dscpAware = isCake ? (tv.dscp_aware === true || /^diffserv|^precedence/i.test(diffservMode)) : true;
 		var clsById = {};
 		classes.forEach(function(c) { if (c && c.cls) clsById[String(c.cls)] = c; });
-		var tiers = [
-			{ id: '1:11', dscp: 'EF/CS5', label: Ltxt('实时', 'Realtime'), color: 'var(--ok)' },
-			{ id: '1:12', dscp: 'CS4/AF41', label: Ltxt('视频', 'Video'), color: 'var(--accent)' },
-			{ id: '1:13', dscp: 'CS0', label: Ltxt('默认', 'Default'), color: 'var(--ink-muted)' },
-			{ id: '1:14', dscp: 'AF11/CS2', label: Ltxt('低优', 'Low'), color: 'var(--warn)' },
-			{ id: '1:15', dscp: 'CS1', label: Ltxt('后台', 'Bulk'), color: 'rgba(148, 163, 184, 0.56)' }
-		].map(function(td) { var raw = clsById[td.id] || {}; return Object.assign({}, td, { name: raw.name || td.dscp, bytes: Number(raw.bytes || 0), packets: Number(raw.packets || 0) }); });
+		var tiers;
+		if (isCake) {
+			var cakeMeta = {
+				'cake:voice': { dscp: 'EF/CS5', label: Ltxt('语音', 'Voice'), color: 'var(--ok)' },
+				'cake:video': { dscp: 'AF41/CS4', label: Ltxt('视频', 'Video'), color: 'var(--accent)' },
+				'cake:besteffort': { dscp: 'CS0', label: Ltxt('默认', 'Best Effort'), color: 'var(--ink-muted)' },
+				'cake:bulk': { dscp: 'CS1/LE', label: Ltxt('后台', 'Bulk'), color: 'rgba(148, 163, 184, 0.56)' }
+			};
+			var dynColors = ['var(--ok)', 'var(--accent)', 'var(--warn)', 'var(--ink-muted)', 'rgba(148, 163, 184, 0.56)'];
+			tiers = classes.map(function(raw, idx) {
+				var cid = String(raw.cls || '');
+				var meta = cakeMeta[cid] || { dscp: raw.name || cid, label: String(raw.name || cid), color: dynColors[idx % dynColors.length] };
+				return Object.assign({ id: cid }, meta, { name: raw.name || meta.dscp, bytes: Number(raw.bytes || 0), packets: Number(raw.packets || 0) });
+			});
+		} else {
+			tiers = [
+				{ id: '1:11', dscp: 'EF/CS5', label: Ltxt('实时', 'Realtime'), color: 'var(--ok)' },
+				{ id: '1:12', dscp: 'CS4/AF41', label: Ltxt('视频', 'Video'), color: 'var(--accent)' },
+				{ id: '1:13', dscp: 'CS0', label: Ltxt('默认', 'Default'), color: 'var(--ink-muted)' },
+				{ id: '1:14', dscp: 'AF11/CS2', label: Ltxt('低优', 'Low'), color: 'var(--warn)' },
+				{ id: '1:15', dscp: 'CS1', label: Ltxt('后台', 'Bulk'), color: 'rgba(148, 163, 184, 0.56)' }
+			].map(function(td) { var raw = clsById[td.id] || {}; return Object.assign({}, td, { name: raw.name || td.dscp, bytes: Number(raw.bytes || 0), packets: Number(raw.packets || 0) }); });
+		}
 		var totalBytes = tiers.reduce(function(a, t) { return a + t.bytes; }, 0), totalPkts = tiers.reduce(function(a, t) { return a + t.packets; }, 0);
 		var usePkts = (totalBytes <= 0 && totalPkts > 0), totalMetric = usePkts ? totalPkts : totalBytes;
 
 		var caps = this.capabilities || this.caps || {}, depApi = getDepApi(this);
 		var qosDepObj = (caps.deps && caps.deps.qosmate) ? caps.deps.qosmate : null;
-		var qosCapSig = (caps.qosmate ? '1' : '0') + ':' + (qosDepObj ? String(qosDepObj.status || ((qosDepObj.installed ? 'i' : '') + (qosDepObj.running ? 'r' : ''))) : '');
+		var qosActiveCap = !!(caps.qos_active || caps.qosmate || caps.sqm);
+		var qosCapSig = (qosActiveCap ? '1' : '0') + ':' + qdiscKind + ':' + diffservMode + ':' + (qosDepObj ? String(qosDepObj.status || ((qosDepObj.installed ? 'i' : '') + (qosDepObj.running ? 'r' : ''))) : '');
 		var qosSig = [
 			zi18n.getLang(), qosCapSig, ifaceName, markedFlows.length, markedTotal, dscpStripText,
 			classes.map(function(c) { return [c.cls || '', c.name || '', Number(c.bytes || 0), Number(c.packets || 0)].join('\x1f'); }).join('\x1e'),
@@ -2629,12 +2650,19 @@ var viewSpec = {
 		].join('\x1d');
 		if (box._lastQosSig === qosSig && box.firstElementChild) return;
 
-		var noQosBodyHtml = (!caps.qosmate && depApi && typeof depApi.renderDepGuideHtml === 'function')
+		var noQosBodyHtml = (!qosActiveCap && depApi && typeof depApi.renderDepGuideHtml === 'function')
 			? (depApi.renderDepGuideHtml('qosmate', caps, { compact: true }) || ('<div class="zora-muted-note">' + Ltxt('未检测到带宽队列', 'No traffic queues detected') + '</div>'))
 			: ('<div class="zora-muted-note">' + Ltxt('未检测到带宽队列', 'No traffic queues detected') + '</div>');
+		var queueMeta = ifaceName + (isCake ? (' · CAKE ' + (diffservMode || 'diffserv')) : '') + (totalBytes > 0 ? (' · ' + fmtBytesCompact(totalBytes)) : '');
+		var cakeWarnHtml = (isCake && !dscpAware)
+			? ('<div class="zora-muted-note" style="margin-top:6px;">' + Ltxt('当前 CAKE 为 besteffort 模式，会忽略 DSCP 标签；切换为 layer_cake.qos（diffserv）后生效。', 'CAKE is in besteffort mode and ignores DSCP tags; switch to layer_cake.qos (diffserv).') + '</div>')
+			: '';
+		var barAria = isCake
+			? ('CAKE ' + (diffservMode || 'diffserv') + ' traffic share')
+			: Ltxt('HFSC 五级队列流量占比', 'HFSC 5-tier traffic share');
 		var barSectionHtml = classes.length ? hRow('zora-qos-bar-wrap', [
-			'<div class="zora-qos-sec-head"><span class="zora-qos-sec-title">' + Ltxt('带宽分级', 'Traffic Tiers') + '</span><span class="zora-qos-sec-meta">' + esc(ifaceName + (totalBytes > 0 ? (' · ' + fmtBytesCompact(totalBytes)) : '')) + '</span></div>',
-			'<div class="zora-qos-stack-bar" role="img" aria-label="' + esc(Ltxt('HFSC 五级队列流量占比', 'HFSC 5-tier traffic share')) + '">' + (totalMetric > 0 ? tiers.filter(function(t) { return (usePkts ? t.packets : t.bytes) > 0; }).map(function(t) {
+			'<div class="zora-qos-sec-head"><span class="zora-qos-sec-title">' + Ltxt('带宽分级', 'Traffic Tiers') + '</span><span class="zora-qos-sec-meta">' + esc(queueMeta) + '</span></div>',
+			'<div class="zora-qos-stack-bar" role="img" aria-label="' + esc(barAria) + '">' + (totalMetric > 0 ? tiers.filter(function(t) { return (usePkts ? t.packets : t.bytes) > 0; }).map(function(t) {
 				var val = usePkts ? t.packets : t.bytes, share = (val * 100) / totalMetric, shareDisp = share < 1 ? '<1%' : (Math.round(share) + '%');
 				return '<div class="zora-qos-stack-seg" style="flex:' + share.toFixed(3) + ' 0 auto;background:' + t.color + ';" title="' + esc(t.label + ' (' + t.dscp + ' · ' + t.id + ') · ' + fmtBytes(t.bytes) + (t.packets > 0 ? (' · ' + t.packets + ' pkts') : '') + ' (' + shareDisp + ')') + '"></div>';
 			}).join('') : '') + '</div>',
@@ -2643,7 +2671,8 @@ var viewSpec = {
 				var compactVal = t.bytes > 0 ? (fmtBytesCompact(t.bytes) + (share >= 1 ? (' ' + Math.round(share) + '%') : '')) : (t.packets > 0 ? (t.packets + 'p') : '0B');
 				var tip = t.label + ' (' + t.dscp + ' · ' + t.id + ') · ' + fmtBytes(t.bytes) + (t.packets > 0 ? (' · ' + t.packets + ' pkts') : '') + ' (' + shareDisp + ')';
 				return '<span class="zora-qos-leg-item' + (val <= 0 ? ' is-empty' : '') + '" title="' + esc(tip) + '"><span class="zora-qos-tier-dot" style="background:' + t.color + '"></span><span class="zora-qos-leg-lbl">' + esc(t.label) + '</span><span class="zora-qos-leg-val">' + esc(compactVal) + '</span></span>';
-			}))
+			})),
+			cakeWarnHtml
 		]) : ('<div class="zora-qos-bar-wrap"><div class="zora-qos-sec-head"><span class="zora-qos-sec-title">' + Ltxt('带宽分级', 'Traffic Tiers') + '</span><span class="zora-qos-sec-meta">' + esc(ifaceName + (rules.length ? (' · ' + rules.length + (zi18n.isEn() ? ' tags' : ' 条打标')) : '')) + '</span></div>' + noQosBodyHtml + '</div>');
 
 		var prevFlowsEl = box.querySelector('.zora-qos-flows-wrap'), prevFlowsScroll = prevFlowsEl ? prevFlowsEl.scrollTop : 0;

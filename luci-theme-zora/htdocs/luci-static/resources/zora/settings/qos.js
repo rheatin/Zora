@@ -84,12 +84,16 @@ return baseclass.extend({
 		]).then(function(res) {
 			if (self.section !== 'qos') return;
 			if (res[4] && typeof res[4] === 'object') self.caps = res[4];
+			var tvRaw = res[5] || {};
 			self.qosData = {
 				game: res[0] || {},
 				rules: (res[1] && res[1].rules) || [],
 				apps: (res[2] && res[2].apps) || [],
 				devices: (res[3] && res[3].devices) || [],
-				tagRules: (res[5] && Array.isArray(res[5].rules)) ? res[5].rules : []
+				tagRules: Array.isArray(tvRaw.rules) ? tvRaw.rules : [],
+				qdisc: String(tvRaw.qdisc || ''),
+				diffserv: String(tvRaw.diffserv || ''),
+				dscpAware: tvRaw.dscp_aware === true
 			};
 			self.paintPreservingScroll(silent, function() { self.paintQos(); });
 		});
@@ -210,9 +214,21 @@ return baseclass.extend({
 					actBtn(L('删除', 'Delete'), 'btn-ghost is-danger-txt', { 'data-del-qos': r.id }) + '</div>';
 			}).join('') : emptyBox(L('暂无 DSCP 规则', 'No DSCP rules'))) + '</div>';
 
-		var qosDepHtml = (zwidgets && typeof zwidgets.renderDepGuideHtml === 'function')
-			? zwidgets.renderDepGuideHtml('qosmate', this.getCaps(), { hideWhenRunning: true, reprobeId: 'zora-q-reprobe-qos' })
-			: '';
+		var capsNow = this.getCaps() || {};
+		var sqmActive = (q.qdisc === 'cake') || !!capsNow.sqm;
+		var sqmMode = q.diffserv || '';
+		var qosDepHtml = '';
+		if (q.qdisc === 'cake' && q.dscpAware) {
+			qosDepHtml = '<div class="zora-dep-banner" style="display:flex;align-items:center;gap:10px;padding:10px 14px;">' +
+				dom.badge('SQM · CAKE ' + (sqmMode || 'diffserv'), 'is-ok mono') +
+				'<span class="zora-muted-note">' + esc(L('已检测到 SQM CAKE（' + (sqmMode || 'diffserv') + '），正在消费 inet zora_tag 的 DSCP 标签执行出口优先级排队。', 'SQM CAKE (' + (sqmMode || 'diffserv') + ') detected and consuming inet zora_tag DSCP marks for egress shaping.')) + '</span></div>';
+		} else if (q.qdisc === 'cake' && !q.dscpAware) {
+			qosDepHtml = '<div class="zora-dep-banner" style="display:flex;align-items:center;gap:10px;padding:10px 14px;">' +
+				dom.badge('SQM · ' + (sqmMode || 'besteffort'), 'is-warn mono') +
+				'<span class="zora-muted-note">' + esc(L('检测到 SQM CAKE 但当前为 ' + (sqmMode || 'besteffort') + ' 模式，会忽略 DSCP 标签；请将 SQM 脚本切换为 layer_cake.qos（diffserv）。', 'SQM CAKE is running in ' + (sqmMode || 'besteffort') + ' mode and ignores DSCP tags; switch SQM script to layer_cake.qos (diffserv).')) + '</span></div>';
+		} else if (!sqmActive && zwidgets && typeof zwidgets.renderDepGuideHtml === 'function') {
+			qosDepHtml = zwidgets.renderDepGuideHtml('qosmate', capsNow, { hideWhenRunning: true, reprobeId: 'zora-q-reprobe-qos' });
+		}
 		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' +
 			secCard(L('应用特征库', 'App Signatures'), L('管理内置与自定义应用识别特征（域名、IP/CIDR、端口），实时连接页「归类」的规则也会汇总在此', 'Manage built-in & custom AppID signatures (domain, IP/CIDR, port); rules classified from Live Flows appear here'), sigBody, {
 				id: 'zora-sig-mgr-card', style: 'grid-column:1 / -1;', noStack: true,

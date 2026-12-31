@@ -1489,6 +1489,56 @@ class hfsc 1:11 parent 1:1 leaf 8001: sc m1 0bit d 0us m2 50Mbit
     assert_eq!(tiers[4]["overlimits"], 5);
 }
 
+#[test]
+fn test_parse_cake_qdisc_diffserv4_besteffort_and_skip_hfsc_leaves() {
+    let diffserv4 = "\
+qdisc cake 8001: root refcnt 2 bandwidth 50Mbit diffserv4 dual-srchost nat nowash ack-filter
+ Sent 53964000 bytes 50290 pkt (dropped 12, overlimits 0 requeues 0)
+                  Bulk  Best Effort        Video        Voice
+  thresh       3125Kbit       50Mbit       25Mbit    12500Kbit
+  pk_delay          2ms         15ms          4ms        350us
+  av_delay        400us          3ms        800us         90us
+  pkts             1200        45000         3200          890
+  bytes         1500000     50000000      2400000        64000
+  drops               0           12            0            0
+";
+    let tiers = parse_tc_output(diffserv4, "", "up");
+    let ids: Vec<&str> = tiers.iter().filter_map(|t| t["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["cake:voice", "cake:video", "cake:besteffort", "cake:bulk"]
+    );
+    assert_eq!(tiers[0]["bytes"], 64000);
+    assert_eq!(tiers[0]["pkts"], 890);
+    assert_eq!(tiers[0]["av_delay"], "90us");
+    assert_eq!(tiers[2]["drops"], 12);
+
+    // QoSmate child CAKE leaves (`parent 1:11`) must not be treated as standalone SQM root CAKE.
+    let child_only = "\
+qdisc cake 8001: parent 1:11 bandwidth 50Mbit diffserv4 nat
+ Sent 100 bytes 1 pkt (dropped 0, overlimits 0 requeues 0)
+                  Bulk  Best Effort        Video        Voice
+  pkts                0            1            0            0
+  bytes               0          100            0            0
+";
+    assert!(parse_cake_qdisc(child_only).is_none());
+
+    let besteffort = "\
+qdisc cake 8002: root refcnt 2 bandwidth 100Mbit besteffort triple-isolate nat
+ Sent 1024 bytes 10 pkt (dropped 0, overlimits 0 requeues 0)
+                  Tin 0
+  pk_delay         1ms
+  av_delay       200us
+  pkts              10
+  bytes           1024
+  drops              0
+";
+    let info = parse_cake_qdisc(besteffort).expect("root besteffort parsed");
+    assert_eq!(info.mode, "besteffort");
+    assert!(!info.dscp_aware);
+    assert_eq!(info.tins.len(), 1);
+}
+
 #[tokio::test]
 async fn test_liveflows_sorts_by_live_bps_then_bytes() {
     let state_td = TestDir::new("lf-sort-state");

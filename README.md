@@ -223,7 +223,7 @@ opkg install wireguard-tools
 
 | 可选外部插件 / 模块 | 对应功能 | 未安装时的降级行为 |
 |---|---|---|
-| **`qosmate`** | `QoS` 卡片（5 级 HFSC/CAKE 队列占比、DSCP 标记流） | **Zora 的 `inet zora_tag` 打标仍独立工作**，但打标本身不排队限速；需 `qosmate` 或 `SQM (CAKE diffserv)` 等队列消费才生效整形（无 `qosmate` 时无 5 级队列统计；仅对直连或绕过代理流量生效） |
+| **`qosmate`** / **`SQM (CAKE)`** | `QoS` 卡片（队列占比、DSCP 标记流） | **Zora 的 `inet zora_tag` 打标仍独立工作**；排队消费原生支持 `qosmate`（HFSC 5 级）与 `SQM`（根 `CAKE diffserv*` tin 统计；`besteffort` 会提示忽略 DSCP）。无两者时无本机队列统计；仅对直连或绕过代理流量生效 |
 | **`lucky`** | 反向代理探测与状态展示 | 仅隐藏 `lucky` 状态；经反代访问时需执行 `zorad realip-patch` 以还原真实客户端 IP |
 | **`wireguard-tools`** | 设置 → 隧道（WG）中生成密钥对 | 仍可查看现有 WG 状态，仅禁用 UI 密钥生成 |
 | **`zora.ap.ssh`**（L2 模块） | `APs` 卡片（健康/射频/流向拓扑）及终端无线徽章 | 不加载模块，终端卡片不显示无线频段徽章 |
@@ -252,7 +252,7 @@ opkg install wireguard-tools
 | 安全 `Security` | 登录审计、待审新设备、24h 攻击源 GeoIP、规则对账 | 反代真实 IP 需 `zorad realip-patch` |
 | 域名 `Domains` | DNSSEC、被动学习样本、拦截排行（`1h–All`）与放行 | 样本需 eBPF TCX / `AF_PACKET` cBPF / dnsmasq `logqueries` |
 | 宵禁 `Curfew` | 设备分组、三档隔离范围、永久/定时断网、端口模板 | `inet zora_block` 开箱即用 |
-| 队列 `QoS` *(opt-in)* | 5 级 HFSC/CAKE 队列占比、DSCP 标记流与直连规则 | `inet zora_tag` 可独立打标；本地排队与 5 级统计需 `qosmate`（或由 `SQM CAKE diffserv` 消费）；仅对直连流量生效 |
+| 队列 `QoS` *(opt-in)* | HFSC 5 级 / `SQM CAKE` diffserv 队列占比、DSCP 标记流与直连规则 | `inet zora_tag` 可独立打标；本地排队与统计原生支持 `qosmate` 或 `SQM (CAKE diffserv*)`；仅对直连流量生效 |
 | 无线 `APs` *(opt-in)* | UniFi 风格 AP 健康 KPI、射频负载占比条、默认收起的终端明细、`列表 \| 流向` 拓扑，并向「终端」卡片发布无线频段标识 | 需从 `rheatin/zora-modules` 安装 `zora.ap.ssh`（同包签名热下发 `luci/ap_ssh.js`） |
 
 **7 个右侧抽屉与全局能力**：终端/应用/终端-应用透视器（含设备合并/撤销与身份模式锁定）、时刻透视（4 级回溯）、时段终端明细、拓扑节点与代理账本、分流 IP 自检、分组与端口规则、流归类/组件库/WG 二维码/热更新弹窗；全局支持 `⌘K` 命令面板、**9 栏设置中心**（外观 `Appearance`、防护 `Guard`、订阅 `Feeds`、流控 `QoS`、隧道 `Tunnel (WG)`、通知 `Notify`、模块 `Modules`、系统 `System`、日志 `Logs`；标签页按需懒加载，`模块` 采用「已安装模块 / 模块目录」双区管理，严格仅签名默认模式，原生配置面板通过 `ui_module` 动态懒加载）。
