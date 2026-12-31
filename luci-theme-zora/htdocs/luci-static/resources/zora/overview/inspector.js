@@ -244,6 +244,7 @@ return baseclass.extend({
 		dom.byId('zora-insp-meta').textContent = (dev.ip || Ltxt('无 IP', 'No IP')) + (dev.mac ? (' · ' + dev.mac) : (dev.ingress_tag ? (' · ' + Ltxt('隧道接入', 'Tunnel Ingress')) : ''));
 		var identityEl = dom.byId('zora-insp-identity');
 		var deviceId = String(dev.device_id || dev.deviceId || '').trim();
+		var isTunnelPeer = (!dev.mac && !!dev.ingress) || deviceId.indexOf('ing_') === 0;
 		var identityMode = String(dev.identity_mode || dev.identityMode || '').trim().toLowerCase();
 		var modeNorm = identityMode === 'ip' ? 'ip' : (identityMode === 'mac' ? 'mac' : '');
 		var mergeKey = String(dev.alias_key || dev.merge_key || dev.merge_alias || (dev.merge && dev.merge.alias_key) || (Array.isArray(dev.alias_keys) && dev.alias_keys[0]) || '').trim();
@@ -286,12 +287,12 @@ return baseclass.extend({
 				'<section class="zora-dh-wrap" id="zora-insp-history" aria-label="' + esc(Ltxt('流量时光轴', 'Traffic Timeline')) + '"></section>' +
 				(!dev.mac && dev.ingress ? ('<div class="zora-drawer-stat-bar"><div class="switch-info"><span class="switch-title">' + Ltxt('隧道接入终端', 'Tunnel Ingress Peer') + ' ' + ingressTagHtml(dev) + '</span><span class="switch-desc">' + Ltxt('经由 ' + esc(dev.ingress_tag || dev.ingress) + ' 隧道连入 · 方向按家庭宽带出口统计（访问家里内网影音/NAS 计为宽带上传）', 'Connected via ' + esc(dev.ingress_tag || dev.ingress) + ' tunnel · Directions reflect home WAN exit (LAN media/NAS counts as WAN upload)') + '</span></div><button type="button" class="btn-ghost is-xs" id="zora-insp-tunnel-btn">' + Ltxt('隧道设置', 'Tunnel Settings') + '</button></div>') : '') +
 				(dev.mac ? ('<div class="zora-drawer-sec is-divided"><div class="zora-drawer-sec-head"><span>' + Ltxt('设备备注名称', 'Client Alias') + '</span></div><div class="zora-inline-form"><input type="text" class="zora-input" id="zora-insp-rename-inp" value="' + esc(dev.rawHost || '') + '" placeholder="' + esc(dev.vendor ? (Ltxt('输入设备名称 (厂商: ', 'Client name (Vendor: ') + dev.vendor + ')') : Ltxt('输入设备名称，留空清除', 'Enter alias (blank to clear)')) + '"><button type="button" class="btn-tactile" id="zora-insp-rename-btn">' + Ltxt('改名', 'Rename') + '</button></div></div>') : '') +
-				((deviceId || modeNorm || mergeKey || isMerged || dev.mac || dev.ip) ? (function() {
+				((!isTunnelPeer && (deviceId || modeNorm || mergeKey || isMerged || dev.mac || dev.ip)) ? (function() {
 					var seenIds = {}, mergeOpts = ['<option value="">' + esc(Ltxt('选择要合并的目标设备…', 'Select target device…')) + '</option>'];
 					var addMergeCandidate = function(cand) {
-						if (!cand) return;
+						if (!cand || (!cand.mac && cand.ingress)) return;
 						var cid = String(cand.device_id || cand.deviceId || '').trim();
-						if (!cid || cid === deviceId || seenIds[cid]) return;
+						if (!cid || cid === deviceId || cid.indexOf('ing_') === 0 || seenIds[cid]) return;
 						seenIds[cid] = 1;
 						var cname = zrpc.stripEmoji(cand.host || cand.name || cand.vendor || '') || cand.ip || cand.mac || cid;
 						var cmeta = [cand.ip || '', cand.mac || ''].filter(Boolean).join(' · ');
