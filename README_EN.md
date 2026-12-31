@@ -117,6 +117,15 @@ One-line installer (auto-detects `apk` / `opkg` and verifies SHA-256):
 
 #### Full install (`zorad` backend + `luci-theme-zora` theme)
 
+> **Required dependencies (`zora-core` / `zorad`)**: `luci-base`, `rpcd`, `nftables`, `firewall4`, `curl` (plus recommended `ca-bundle` for HTTPS TLS verification and `uhttpd-mod-ubus` for LuCI `/ubus` calls). `.apk` installs resolve these automatically; for `.tar.gz` / `install.sh`, make sure they are present first:
+>
+> ```sh
+> # OpenWrt 25.12+ (apk)
+> apk add luci-base rpcd nftables firewall4 curl ca-bundle
+> # OpenWrt 23.05 / 24.10 (opkg)
+> opkg update && opkg install luci-base rpcd nftables firewall4 curl ca-bundle
+> ```
+
 ```sh
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora.sh)"
 ```
@@ -178,7 +187,7 @@ apk del luci-theme-zora zora-core   # or run sh uninstall.sh in the tarball dire
 ## Architecture &amp; Details
 
 <details>
-<summary><strong>Requirements &amp; optional packages (apk / opkg)</strong></summary>
+<summary><strong>Requirements &amp; dependencies (apk / opkg)</strong></summary>
 
 | Area | Requirement | Fallback |
 |---|---|---|
@@ -186,14 +195,16 @@ apk del luci-theme-zora zora-core   # or run sh uninstall.sh in the tarball dire
 | **OpenWrt** | `25.12+` (`apk`) primary, `23.05 / 24.10` (`opkg`) supported | Auto-detected by installer |
 | **Kernel / eBPF** | Linux `6.6+` enables `zora_tcx.bpf.o` (0 CO-RE relocations) | `< 6.6` / `--no-ebpf` falls back to pure-Rust `AF_PACKET` cBPF + `conntrack` / dnsmasq |
 | **Memory / storage** | Adaptive `tiny / balanced / archive` tiers, domain cap &amp; RSS watermarks | Tunable in Settings → System |
-| **Base** | `nftables`, `dnsmasq`, `rpcd`, `uhttpd-mod-ubus`, `curl`, `ca-bundle` | Theme-only needs just `luci-base` |
+| **Required (`zora-core`)** | `luci-base`, `rpcd`, `nftables`, `firewall4`, `curl` (recommended: `ca-bundle`, `uhttpd-mod-ubus`, `dnsmasq`) | Matches `Makefile` `LUCI_DEPENDS`; `install.sh` enforces `nft` |
+| **Theme-only (`luci-theme-zora`)** | `luci-base` only | Zero backend, `nftables`, or `curl` dependencies |
+| **Optional** | `wireguard-tools` (WG keypair generation in UI), `arping` (active ARP probing) | Gracefully degraded when absent; passive DNS uses pure-Rust `AF_PACKET` cBPF (**no `tcpdump` needed**) |
 
 ```sh
 # OpenWrt 25.12+ (apk) — optional extras
-apk add tcpdump wireguard-tools
+apk add wireguard-tools
 
 # OpenWrt 23.05 / 24.10 (opkg) — optional extras
-opkg install tcpdump wireguard-tools
+opkg install wireguard-tools
 ```
 
 </details>

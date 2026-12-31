@@ -117,6 +117,15 @@ Zora 由三个边界清晰、可按需组合的组件构成，互不绑死：
 
 #### 完整安装（`zorad` 后端 + `luci-theme-zora` 主题）
 
+> **强制依赖（`zora-core` / `zorad`）**：`luci-base`、`rpcd`、`nftables`、`firewall4`、`curl`（另推荐 `ca-bundle` 供 HTTPS 证书校验、`uhttpd-mod-ubus` 供 LuCI `/ubus` 通信）。`.apk` 安装会自动解析，使用 `.tar.gz` / `install.sh` 前请先确认已安装：
+>
+> ```sh
+> # OpenWrt 25.12+ (apk)
+> apk add luci-base rpcd nftables firewall4 curl ca-bundle
+> # OpenWrt 23.05 / 24.10 (opkg)
+> opkg update && opkg install luci-base rpcd nftables firewall4 curl ca-bundle
+> ```
+
 ```sh
 sh -c "$(curl -fsSL https://raw.githubusercontent.com/rheatin/Zora/main/get-zora.sh)"
 ```
@@ -178,7 +187,7 @@ apk del luci-theme-zora zora-core   # 或在 tarball 目录执行 sh uninstall.s
 ## 架构与详情
 
 <details>
-<summary><strong>系统环境与可选依赖（apk / opkg）</strong></summary>
+<summary><strong>系统环境与依赖清单（apk / opkg）</strong></summary>
 
 | 维度 | 说明 | 降级行为 |
 |---|---|---|
@@ -186,14 +195,16 @@ apk del luci-theme-zora zora-core   # 或在 tarball 目录执行 sh uninstall.s
 | **OpenWrt** | 首选 `25.12+`（`apk`），兼容 `23.05 / 24.10`（`opkg`） | 安装脚本自动识别包管理器 |
 | **内核 / eBPF** | Linux `6.6+` 启用 `zora_tcx.bpf.o`（0 条 CO-RE 重定位） | `< 6.6` / `--no-ebpf` 自动回退纯 Rust `AF_PACKET` cBPF + `conntrack` / dnsmasq |
 | **内存自适应** | 存储分层 `tiny / balanced / archive`、域名上限与 RSS 水位线自适应 | 按 RAM / 可用闪存自动缩放，可在设置微调 |
-| **核心组件** | `nftables`、`dnsmasq`、`rpcd`、`uhttpd-mod-ubus`、`curl`、`ca-bundle` | 仅主题模式只需 `luci-base` |
+| **强制依赖（`zora-core`）** | `luci-base`、`rpcd`、`nftables`、`firewall4`、`curl`（推荐搭配 `ca-bundle`、`uhttpd-mod-ubus`、`dnsmasq`） | 对齐 `Makefile` `LUCI_DEPENDS`；`install.sh` 会硬校验 `nft` |
+| **仅主题依赖（`luci-theme-zora`）** | 仅 `luci-base` | 零后端、零 `nftables` / `curl` 依赖 |
+| **可选依赖** | `wireguard-tools`（UI 生成 WG 密钥对）、`arping`（主动 ARP 探活） | 未安装时对应功能自动降级；被动 DNS 已用纯 Rust `AF_PACKET` cBPF，**不再需要 `tcpdump`** |
 
 ```sh
 # OpenWrt 25.12+ (apk) — 按需可选依赖
-apk add tcpdump wireguard-tools
+apk add wireguard-tools
 
 # OpenWrt 23.05 / 24.10 (opkg) — 按需可选依赖
-opkg install tcpdump wireguard-tools
+opkg install wireguard-tools
 ```
 
 </details>
