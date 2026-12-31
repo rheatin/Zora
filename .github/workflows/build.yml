@@ -311,17 +311,21 @@ jobs:
           NAME="openwrt-sdk-${REL}-${SDKA}_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
           MIRRORS=(
             "https://downloads.openwrt.org/releases/${REL}/targets/${TARGET}"
+            "https://mirror.fcix.net/openwrt/releases/${REL}/targets/${TARGET}"
             "https://mirrors.tuna.tsinghua.edu.cn/openwrt/releases/${REL}/targets/${TARGET}"
+            "https://mirrors.ustc.edu.cn/openwrt/releases/${REL}/targets/${TARGET}"
             "https://archive.openwrt.org/releases/${REL}/targets/${TARGET}"
           )
 
           fetch_sdk() {
             local url="$1"
             echo "Trying SDK: $url"
+            # Bail quickly (<250 KB/s for 20s) so a throttled mirror fails over instead of hitting job timeout.
             if curl --http1.1 -fSL \
-              --retry 5 --retry-delay 5 --retry-all-errors \
-              --connect-timeout 30 --max-time 600 \
-              -C - "$url" -o sdk.tar.zst.part; then
+              --retry 1 --retry-delay 3 \
+              --connect-timeout 15 --max-time 180 \
+              --speed-limit 250000 --speed-time 20 \
+              "$url" -o sdk.tar.zst.part; then
               if zstd -t sdk.tar.zst.part >/dev/null 2>&1; then
                 mv -f sdk.tar.zst.part sdk.tar.zst
                 return 0
