@@ -167,13 +167,21 @@ pub fn is_forbidden_interface(iface: &str) -> bool {
     if name.is_empty() || name.contains('/') || name.contains("..") {
         return true;
     }
-    name == "lo"
-        || name == "pppoe-wan"
-        || name.starts_with("pppoe-")
-        || name.starts_with("ifb-")
-        || name.starts_with("dae")
-        || name.starts_with("sit")
-        || name.starts_with("teql")
+    let lower = name.to_ascii_lowercase();
+    lower == "lo"
+        || lower == "pppoe-wan"
+        || lower.starts_with("pppoe-")
+        || lower.starts_with("ifb-")
+        || lower.starts_with("dae")
+        || lower.starts_with("sit")
+        || lower.starts_with("teql")
+        || lower.starts_with("utun")
+        || lower.starts_with("meta")
+        || lower.starts_with("mihomo")
+        || lower.starts_with("clash")
+        || lower.starts_with("tun")
+        || lower.starts_with("singtun")
+        || lower.starts_with("openclash")
 }
 
 /// Inspect `<sys_net_dir>/<iface>` to enforce the hard safety filter, bridge-slave
@@ -1147,7 +1155,29 @@ mod tests {
         assert!(is_forbidden_interface(""));
         assert!(is_forbidden_interface("../etc"));
 
+        // Proxy TUN devices must never receive TCX attachments (case-insensitive).
+        for iface in [
+            "utun",
+            "utun0",
+            "Meta",
+            "meta",
+            "meta0",
+            "mihomo",
+            "mihomo0",
+            "clash0",
+            "tun0",
+            "singtun0",
+            "openclash",
+            "openclash0",
+        ] {
+            assert!(
+                is_forbidden_interface(iface),
+                "expected proxy TUN interface '{iface}' to be forbidden"
+            );
+        }
+
         assert!(!is_forbidden_interface("br-lan"));
+        assert!(!is_forbidden_interface("br-lan.1"));
         assert!(!is_forbidden_interface("wg0"));
         assert!(!is_forbidden_interface("wg-home"));
         assert!(!is_forbidden_interface("eth0"));

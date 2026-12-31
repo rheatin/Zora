@@ -517,13 +517,13 @@ impl ProxyFlowDedup {
                 {
                     return true;
                 }
-            } else if proto.eq_ignore_ascii_case("udp") && !self.udp_no_dst.is_empty() {
-                if self
+            } else if proto.eq_ignore_ascii_case("udp")
+                && !self.udp_no_dst.is_empty()
+                && self
                     .udp_no_dst
                     .contains(&(client_ip.to_string(), lan_port, rem_port))
-                {
-                    return true;
-                }
+            {
+                return true;
             }
         }
         false

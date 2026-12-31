@@ -458,7 +458,15 @@ impl ZoraDispatcher {
                 Err(_) => {}
             }
         }
-        let honk_cold = cold_start || prev_seen.is_empty();
+        let proxy_active = !engine.is_empty() && !engine.eq_ignore_ascii_case("none");
+        let engine_primed = proxy_active
+            && self
+                .honk_primed_engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                == Some(engine);
+        let honk_cold = cold_start || !engine_primed;
         let mut pending_updates: Vec<(String, u64, u64)> = Vec::new();
         let mut cur_seen: HashMap<String, SeenFlowBytes> =
             HashMap::with_capacity(conns_live.len().min(HONK_SEEN_MAX));
@@ -887,6 +895,11 @@ impl ZoraDispatcher {
                 ram.live = new_live;
                 ram.generation = ram.generation.wrapping_add(1);
                 ram.last_sample_ms = Some(now_ms.max(1));
+                *self
+                    .honk_primed_engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    proxy_active.then(|| engine.to_string());
                 let should_write_snapshot = !self.cfg.read_only
                     && (ram.last_live_snapshot_write_ms == 0
                         || now_ms.saturating_sub(ram.last_live_snapshot_write_ms) >= 2000
@@ -1943,7 +1956,7 @@ impl ZoraDispatcher {
                 out.push((dom.to_string(), delta));
             } else {
                 let dip = clean_geo_ip(&c.dst_ip);
-                if is_valid_ipv4_str(&dip) {
+                if is_valid_ipv4_str(&dip) && !is_private_or_special_ip(&dip) {
                     out.push((dip, delta));
                 }
             }

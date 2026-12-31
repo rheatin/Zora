@@ -144,6 +144,9 @@ pub struct ZoraDispatcher {
     pub(crate) honk_pending_legacy_cleaned: AtomicBool,
     /// Pure-RAM honkpoll state: seen/ct/wan baselines + live rates/ring.
     pub(crate) traffic_ram: Mutex<TrafficRamState>,
+    /// Active proxy engine name whose initial connection baseline has been primed.
+    /// Prevents empty `prev_seen` after idle periods from re-triggering cold-start byte drops.
+    pub(crate) honk_primed_engine: Mutex<Option<String>>,
     /// Long-term SQLite WAL history engine (None in --read-only when no DB exists).
     pub(crate) history_db: Arc<Mutex<Option<crate::history_db::HistoryDb>>>,
     /// Monotonic epoch seconds of the last history.db batched checkpoint.
@@ -338,6 +341,7 @@ impl ZoraDispatcher {
             adblock_pause_mono_until: AtomicU64::new(0),
             honk_pending_legacy_cleaned: AtomicBool::new(false),
             traffic_ram: Mutex::new(traffic_ram),
+            honk_primed_engine: Mutex::new(None),
             history_db: Arc::new(Mutex::new(history_db)),
             last_history_db_flush_ts: AtomicU64::new(1),
             history_db_path: std::sync::RwLock::new(history_path),
@@ -653,6 +657,10 @@ impl ZoraDispatcher {
         ram.last_live_snapshot_write_ms = 0;
         ram.generation = ram.generation.wrapping_add(1);
         ram.reset_epoch = ram.reset_epoch.wrapping_add(1);
+        *self
+            .honk_primed_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         drop(ram);
         self.flow_rates_2s
             .lock()
