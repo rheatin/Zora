@@ -1291,6 +1291,22 @@ return baseclass.extend({
 		document.querySelectorAll('[data-zora-nav]').forEach(function(link) {
 			link.addEventListener('click', function(ev) { if (self.isZoraRoute()) { ev.preventDefault(); self.navigateZoraSubView(link.getAttribute('data-zora-nav')); } });
 		});
+		// Ensure an in-flight Zora -> LuCI language commit lands before navigating to a native LuCI page.
+		document.addEventListener('click', function(ev) {
+			if (!zrpc || typeof zrpc.hasPendingLuciLangSync !== 'function' || !zrpc.hasPendingLuciLangSync()) return;
+			if (!ev || ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+			var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+			if (!a || a.target === '_blank' || a.hasAttribute('download') || a.hasAttribute('data-zora-nav')) return;
+			var raw = a.getAttribute('href') || '';
+			if (!raw || raw.charAt(0) === '#' || /^javascript:/i.test(raw)) return;
+			try {
+				var targetUrl = new URL(a.href, window.location.href);
+				if (targetUrl.origin !== window.location.origin || targetUrl.pathname.indexOf('/cgi-bin/luci') !== 0) return;
+				if (/\/admin\/zora(?:\/|$)/.test(targetUrl.pathname)) return;
+				ev.preventDefault();
+				zrpc.waitLuciLangSync(1500).then(function() { window.location.assign(targetUrl.toString()); });
+			} catch (e) {}
+		});
 		document.addEventListener('click', function(ev) { if (self.openCatEl && !self.openCatEl.contains(ev.target)) self.closeCatDropdown(self.openCatEl); });
 		window.addEventListener('hashchange', function() { self.syncActiveNav(); });
 		this.initUiUpdateWatcher();
@@ -1766,12 +1782,12 @@ return baseclass.extend({
 		var next = (curPref === 'zh') ? 'en' : (curPref === 'en' ? 'auto' : 'zh');
 		if (zrpc && typeof zrpc.setLang === 'function') zrpc.setLang(next);
 		else if (zi18n && typeof zi18n.setLang === 'function') zi18n.setLang(next);
+		var resolved = (zi18n && typeof zi18n.getLang === 'function') ? zi18n.getLang() : (isEn() ? 'en' : 'zh');
 		var msg = (next === 'auto')
-			? Ltxt('语言已设为跟随系统', 'Language set to Auto (System)')
+			? Ltxt('语言已设为跟随系统（当前：' + (resolved === 'en' ? 'EN' : '中文') + '）', 'Language set to Auto (' + (resolved === 'en' ? 'EN' : '中文') + ')')
 			: (next === 'en' ? 'Language switched to English' : '界面语言已切换为中文');
 		if (!isZora) {
 			var luciAttr = String(document.documentElement.getAttribute('data-luci-lang') || '').trim().toLowerCase();
-			var resolved = (zi18n && typeof zi18n.getLang === 'function') ? zi18n.getLang() : (isEn() ? 'en' : 'zh');
 			var pageIsEn = !!(luciAttr && luciAttr !== 'auto' && !/^zh/i.test(luciAttr));
 			var needsReload = (next === 'auto') || ((resolved === 'en') !== pageIsEn);
 			if (needsReload && zrpc && typeof zrpc.syncLuciLang === 'function') {

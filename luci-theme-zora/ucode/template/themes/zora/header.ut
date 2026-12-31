@@ -21,6 +21,12 @@
 	let srv_bing_url = '';
 	let srv_lang = 'auto';
 	let srv_surface = 'flat';
+	let luci_lang_pref = 'auto';
+	try {
+		const ul = ubus.call('uci', 'get', { config: 'luci', section: 'main', option: 'lang' });
+		if (type(ul?.value) == 'string' && length(trim(ul.value)) > 0)
+			luci_lang_pref = trim(ul.value);
+	} catch (e) {}
 	try {
 		const pr = fs.readfile('/etc/zora/ui_prefs.json');
 		if (pr) {
@@ -76,7 +82,7 @@
 -%}
 
 <!DOCTYPE html>
-<html lang="{{ dispatcher.lang }}" data-luci-lang="{{ dispatcher.lang }}" data-zora-core="{{ has_zora_core ? '1' : '0' }}" data-zora-build="{{ zora_build }}" data-zora-pref="auto" data-zora-mode="light" data-darkmode="false" data-zora-lang-pref="{{ srv_lang }}" data-zora-lang="zh" data-zora-wallpaper="{{ srv_wp }}" data-zora-surface="{{ srv_surface }}" data-zora-palette="default" data-zora-accent="default"{% if (wp_inline_style): %} style="{{ entityencode(wp_inline_style, true) }}"{% endif %}>
+<html lang="{{ dispatcher.lang }}" data-luci-lang="{{ dispatcher.lang }}" data-luci-lang-pref="{{ luci_lang_pref }}" data-zora-core="{{ has_zora_core ? '1' : '0' }}" data-zora-build="{{ zora_build }}" data-zora-pref="auto" data-zora-mode="light" data-darkmode="false" data-zora-lang-pref="{{ srv_lang }}" data-zora-lang="zh" data-zora-wallpaper="{{ srv_wp }}" data-zora-surface="{{ srv_surface }}" data-zora-palette="default" data-zora-accent="default"{% if (wp_inline_style): %} style="{{ entityencode(wp_inline_style, true) }}"{% endif %}>
 	<head>
 		<meta charset="utf-8">
 		<title>{{ entityencode(striptags(`${boardinfo.hostname ?? '?'}${dispatched?.title ? ` | ${_(dispatched.title)}` : ''}`), true) }}</title>
@@ -88,15 +94,22 @@
 					var lsGet = function(k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
 					var lsSet = function(k, v) { try { localStorage.setItem(k, v); } catch (e) {} };
 					var luciLang = String(r.getAttribute('data-luci-lang') || '').trim();
-					var lastLuciLang = lsGet('zora_last_luci_lang') || '';
+					var luciPrefRaw = String(r.getAttribute('data-luci-lang-pref') || '').trim().toLowerCase();
+					var luciPrefNorm = (luciPrefRaw && luciPrefRaw !== 'auto') ? (/^zh/i.test(luciPrefRaw) ? 'zh' : 'en') : 'auto';
+					var lastLuciPref = lsGet('zora_last_luci_pref') || '';
 					var savedLang = lsGet('zora_lang');
 					var savedLangTs = Number(lsGet('zora_lang_ts') || '0') || 0;
-					var isFreshZoraChoice = savedLangTs > 0 && (Date.now() - savedLangTs) < 60000;
+					// Only guard briefly while an in-flight Zora -> uci.commit write completes.
+					var isFreshZoraChoice = savedLangTs > 0 && (Date.now() - savedLangTs) < 5000;
+					if (!isFreshZoraChoice && lastLuciPref && lastLuciPref !== luciPrefNorm) {
+						savedLang = luciPrefNorm;
+						lsSet('zora_lang', savedLang);
+					} else if (!savedLang && !lastLuciPref && luciPrefNorm !== 'auto') {
+						savedLang = luciPrefNorm;
+						lsSet('zora_lang', savedLang);
+					}
+					lsSet('zora_last_luci_pref', luciPrefNorm);
 					if (luciLang && luciLang.toLowerCase() !== 'auto') {
-						if (!isFreshZoraChoice && savedLang && savedLang !== 'auto' && lastLuciLang && lastLuciLang.toLowerCase() !== luciLang.toLowerCase()) {
-							savedLang = /^zh/i.test(luciLang) ? 'zh' : 'en';
-							lsSet('zora_lang', savedLang);
-						}
 						lsSet('zora_last_luci_lang', luciLang);
 					}
 					var resolveSystemLang = function() {

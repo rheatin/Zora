@@ -1275,16 +1275,26 @@ if (typeof document !== 'undefined' && getPalette() === 'custom') {
 	var _initPalCustom = getPaletteCustom();
 	if (_initPalCustom) applyPalette('custom', _initPalCustom, true);
 }
+var _callUciGet = rpc.declare({ object: 'uci', method: 'get', params: ['config', 'section', 'option'], expect: { value: '' }, reject: true });
 var _callUciSet = rpc.declare({ object: 'uci', method: 'set', params: ['config', 'section', 'values'], reject: true });
 var _callUciCommit = rpc.declare({ object: 'uci', method: 'commit', params: ['config'], reject: true });
 var _luciLangQueue = null, _luciLangPending = null;
-function commitLuciOption(option, value) {
-	if (!uci || typeof uci.load !== 'function') return Promise.resolve(false);
-	var target = String(value == null ? '' : value);
+function _readLuciOption(option) {
+	// Bypass uci.load()'s page-lifetime memory cache so cross-tab/LuCI changes are always seen.
 	return Promise.resolve().then(function() {
-		return uci.load('luci');
-	}).then(function() {
-		var cur = String(uci.get('luci', 'main', option) || '').trim();
+		return _callUciGet('luci', 'main', option);
+	}).then(function(val) {
+		return String(val == null ? '' : val).trim();
+	}).catch(function() {
+		if (!uci || typeof uci.load !== 'function') return '';
+		return Promise.resolve(uci.load('luci')).then(function() {
+			return String(uci.get('luci', 'main', option) || '').trim();
+		}).catch(function() { return ''; });
+	});
+}
+function commitLuciOption(option, value) {
+	var target = String(value == null ? '' : value);
+	return _readLuciOption(option).then(function(cur) {
 		if (cur === target) return false;
 		var vals = {};
 		vals[option] = target;
@@ -1293,7 +1303,7 @@ function commitLuciOption(option, value) {
 		return Promise.resolve(_callUciSet('luci', 'main', vals)).then(function() {
 			return _callUciCommit('luci');
 		}).then(function() {
-			if (uci.state && uci.state.values && uci.state.values.luci && uci.state.values.luci.main)
+			if (uci && uci.state && uci.state.values && uci.state.values.luci && uci.state.values.luci.main)
 				uci.state.values.luci.main[option] = target;
 			return true;
 		});
@@ -1305,17 +1315,30 @@ function _runLuciLangSync(p) {
 			var map = { zh_cn: 'zh-cn', zh_tw: 'zh-tw', en: 'en' };
 			if (map[target]) localStorage.setItem('zora_last_luci_lang', map[target]);
 			else localStorage.removeItem('zora_last_luci_lang');
+			localStorage.setItem('zora_last_luci_pref', (p === 'zh' || p === 'en') ? p : 'auto');
+			// Clear in-flight guard immediately so subsequent LuCI-side changes apply without delay.
+			localStorage.removeItem('zora_lang_ts');
 		} catch (e) {}
 	};
-	if (!uci || typeof uci.load !== 'function') return Promise.resolve(false);
-	return Promise.resolve().then(function() {
-		return uci.load('luci');
-	}).then(function() {
-		var cur = String(uci.get('luci', 'main', 'lang') || '').trim();
+	return _readLuciOption('lang').then(function(cur) {
 		var target = (p === 'auto') ? 'auto' : (p === 'en' ? 'en' : (cur === 'zh_tw' ? 'zh_tw' : 'zh_cn'));
 		if (cur === target) { record(target); return false; }
 		return commitLuciOption('lang', target).then(function(changed) { record(target); return changed; });
-	}).catch(function() { return false; });
+	}).catch(function() {
+		try { localStorage.removeItem('zora_lang_ts'); } catch (e) {}
+		return false;
+	});
+}
+function hasPendingLuciLangSync() { return !!_luciLangQueue; }
+function waitLuciLangSync(timeoutMs) {
+	if (!_luciLangQueue) return Promise.resolve(false);
+	var ms = Math.max(200, Number(timeoutMs) || 1500);
+	return new Promise(function(resolve) {
+		var done = false;
+		var finish = function(v) { if (!done) { done = true; resolve(!!v); } };
+		var t = setTimeout(function() { finish(false); }, ms);
+		_luciLangQueue.then(function(v) { clearTimeout(t); finish(v); }, function() { clearTimeout(t); finish(false); });
+	});
 }
 function syncLuciLang(pref) {
 	var p = (pref === 'zh' || pref === 'en' || pref === 'auto') ? pref : 'auto';
@@ -1353,7 +1376,7 @@ var extras = {
 	getWsAuthScope: getWsAuthScope,
 	callTrafficLive: callTrafficLive, callDnsLog: callDnsLog, callFlowLog: callFlowLog, uploadCustomWallpaper: uploadCustomWallpaper,
 	uploadFile: uploadFile, downloadBackup: downloadBackup,
-	i18n: zi18n, t: zi18n.t, isEn: zi18n.isEn, getLang: zi18n.getLang, getLangPref: zi18n.getLangPref, syncLuciLang: syncLuciLang, commitLuciOption: commitLuciOption,
+	i18n: zi18n, t: zi18n.t, isEn: zi18n.isEn, getLang: zi18n.getLang, getLangPref: zi18n.getLangPref, syncLuciLang: syncLuciLang, commitLuciOption: commitLuciOption, hasPendingLuciLangSync: hasPendingLuciLangSync, waitLuciLangSync: waitLuciLangSync,
 	setLang: function(v, skipRemote) {
 		var pref = (typeof zi18n.normalizeLangPref === 'function') ? zi18n.normalizeLangPref(v) : ((v === 'zh' || v === 'en' || v === 'auto') ? v : 'auto');
 		if (!skipRemote) {
