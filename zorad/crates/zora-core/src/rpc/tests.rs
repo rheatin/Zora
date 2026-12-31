@@ -190,7 +190,7 @@ fn test_external_allowlist_and_internal_blocklist() {
     }
 
     assert!(!is_allowed_external("unknown_method"));
-    assert_eq!(KNOWN_WRITE_RPCS.len(), 95);
+    assert_eq!(KNOWN_WRITE_RPCS.len(), 96);
     assert!(is_allowed_external("block"));
     assert!(is_allowed_external("ipadd"));
     for &w in KNOWN_WRITE_RPCS {
@@ -203,7 +203,7 @@ fn test_external_allowlist_and_internal_blocklist() {
             "M3 write RPC '{w}' must be classified as write"
         );
     }
-    assert_eq!(ubus_method_specs().len(), 177);
+    assert_eq!(ubus_method_specs().len(), 178);
 }
 
 #[test]
@@ -1131,11 +1131,11 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
     }
     assert_eq!(unique_ro.len(), 72);
 
-    // 2. ubus_method_specs() covers all 177 RPCs; rpc_schema_json() exposes 167 external RPCs.
+    // 2. ubus_method_specs() covers all 178 RPCs; rpc_schema_json() exposes 168 external RPCs.
     let specs = ubus_method_specs();
-    assert_eq!(specs.len(), 177);
+    assert_eq!(specs.len(), 178);
     let spec_names: HashSet<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(spec_names.len(), 177);
+    assert_eq!(spec_names.len(), 178);
     for &m in &unique_ro {
         assert!(spec_names.contains(m), "ubus_method_specs missing '{m}'");
     }
@@ -1146,10 +1146,10 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
     assert_eq!(schema["milestone"], "M3");
     assert_eq!(schema["read_only"], false);
     assert_eq!(schema["read_only_count"], 72);
-    assert_eq!(schema["write_count"], 95);
+    assert_eq!(schema["write_count"], 96);
     assert_eq!(schema["internal_count"], 10);
     let methods = schema["methods"].as_object().unwrap();
-    assert_eq!(methods.len(), 167);
+    assert_eq!(methods.len(), 168);
     for &m in &unique_ro {
         let meta = methods
             .get(m)
@@ -1172,8 +1172,8 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
         assert!(spec_names.contains(internal));
     }
 
-    // 4. All 95 KNOWN_WRITE_RPCS exposed externally with write classification (Admin RBAC).
-    assert_eq!(KNOWN_WRITE_RPCS.len(), 95);
+    // 4. All 96 KNOWN_WRITE_RPCS exposed externally with write classification (Admin RBAC).
+    assert_eq!(KNOWN_WRITE_RPCS.len(), 96);
     for &w in KNOWN_WRITE_RPCS {
         assert!(
             is_allowed_external(w),
