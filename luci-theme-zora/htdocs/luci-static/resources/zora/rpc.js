@@ -643,7 +643,7 @@ function fmtBytes(n) {
 	n = Number(n) || 0;
 	var iec = getByteUnitMode() === 'iec';
 	var base = iec ? 1024 : 1000;
-	var u = iec ? ['B', 'KiB', 'MiB', 'GiB', 'TiB'] : ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+	var u = iec ? ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'] : ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'], i = 0;
 	while (Math.abs(n) >= base && i < u.length - 1) { n /= base; i++; }
 	return (i === 0 ? n.toFixed(0) : n.toFixed(1)) + ' ' + u[i];
 }
@@ -651,11 +651,10 @@ function fmtRate(bytesPerSec) {
 	var v = Number(bytesPerSec) || 0;
 	var iec = getByteUnitMode() === 'iec';
 	var base = iec ? 1024 : 1000;
-	var kU = iec ? ' KiB/s' : ' KB/s';
-	var mU = iec ? ' MiB/s' : ' MB/s';
-	if (Math.abs(v) < base) return v.toFixed(0) + ' B/s';
-	if (Math.abs(v) < base * base) return (v / base).toFixed(1) + kU;
-	return (v / (base * base)).toFixed(2) + mU;
+	var u = iec ? ['B/s', 'KiB/s', 'MiB/s', 'GiB/s', 'TiB/s', 'PiB/s', 'EiB/s'] : ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s', 'PB/s', 'EB/s'], i = 0;
+	while (Math.abs(v) >= base && i < u.length - 1) { v /= base; i++; }
+	var dec = i === 0 ? 0 : (i === 1 ? 1 : 2);
+	return v.toFixed(dec) + ' ' + u[i];
 }
 function fmtMbps(bytesPerSec) {
 	var mbps = ((Number(bytesPerSec) || 0) * 8) / 1000000;

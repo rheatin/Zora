@@ -1584,8 +1584,8 @@ forall(
 				`${fnName}(${v}) emitted invalid output: "${str}"`
 			);
 		}
-		assert.match(outputs.fmtBytes, /^-?\d+(?:\.\d+)? (?:B|KB|MB|GB|TB)$/);
-		assert.match(outputs.fmtRate, /^-?\d+(?:\.\d+)? (?:B|KB|MB)\/s$/);
+		assert.match(outputs.fmtBytes, /^-?\d+(?:\.\d+)? (?:B|KB|MB|GB|TB|PB|EB)$/);
+		assert.match(outputs.fmtRate, /^-?\d+(?:\.\d+)? (?:B|KB|MB|GB|TB|PB|EB)\/s$/);
 		if (typeof v !== 'number' || !Number.isFinite(v) || v >= 0) {
 			assert.match(outputs.fmtUptime, /^(?:\d+d \d+h|\d+h \d+m|\d+m)$/);
 		}
@@ -1594,7 +1594,7 @@ forall(
 		seedOffset: 53,
 		edgeCases: [
 			0, 0.001, 0.99, 1, 59, 60, 3599, 3600, 86399, 86400,
-			1023, 1024, 1024 ** 2, 1024 ** 3, 1024 ** 4, 1e15,
+			1023, 1024, 1024 ** 2, 1024 ** 3, 1024 ** 4, 1024 ** 5, 1e15, 1e18,
 			null, undefined, NaN, ''
 		]
 	}
@@ -5634,16 +5634,22 @@ check('P6.46 Strict SI (1000/GB) vs IEC (1024/GiB) byte-unit preference across f
 		assert.equal(zrpc.getByteUnitMode(), 'si');
 		assert.equal(zrpc.fmtBytes(1000), '1.0 KB');
 		assert.equal(zrpc.fmtBytes(13348016226), '13.3 GB');
+		assert.equal(zrpc.fmtBytes(1e15), '1.0 PB');
+		assert.equal(zrpc.fmtBytes(1e18), '1.0 EB');
 		assert.equal(zrpc.fmtRate(1500), '1.5 KB/s');
 		assert.equal(zrpc.fmtRate(2500000), '2.50 MB/s');
+		assert.equal(zrpc.fmtRate(1.5e9), '1.50 GB/s');
 
 		zrpc.setByteUnitMode('iec', true);
 		assert.equal(zrpc.getByteUnitMode(), 'iec');
 		assert.equal(zrpc.fmtBytes(1000), '1000 B');
 		assert.equal(zrpc.fmtBytes(1024), '1.0 KiB');
 		assert.equal(zrpc.fmtBytes(13348016226), '12.4 GiB');
+		assert.equal(zrpc.fmtBytes(1024 ** 5), '1.0 PiB');
+		assert.equal(zrpc.fmtBytes(1024 ** 6), '1.0 EiB');
 		assert.equal(zrpc.fmtRate(1024), '1.0 KiB/s');
 		assert.equal(zrpc.fmtRate(1048576), '1.00 MiB/s');
+		assert.equal(zrpc.fmtRate(1024 ** 3), '1.00 GiB/s');
 	} finally {
 		zrpc.setByteUnitMode(prevUnit, true);
 	}
@@ -5653,7 +5659,7 @@ check('P6.46 Strict SI (1000/GB) vs IEC (1024/GiB) byte-unit preference across f
 	const lcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/live_chart.js'), 'utf8');
 	const cfgRs = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/rpc_write_config.rs'), 'utf8');
 	assert.ok(appSrc.includes('data-set-byte-unit') && appSrc.includes("zi18n.t('unit.label')"), 'appearance.js must expose SI/IEC byte-unit segmented control');
-	assert.ok(fmtSrc.includes("['B', 'Ki', 'Mi', 'Gi', 'Ti']") && fmtSrc.includes("['B', 'K', 'M', 'G', 'T']"), 'overview/format.js fmtBytesCompact must distinguish SI and IEC suffixes');
+	assert.ok(fmtSrc.includes("['B', 'Ki', 'Mi', 'Gi', 'Ti', 'Pi', 'Ei']") && fmtSrc.includes("['B', 'K', 'M', 'G', 'T', 'P', 'E']"), 'overview/format.js fmtBytesCompact must distinguish SI and IEC suffixes up to EB/EiB');
 	assert.ok(lcSrc.includes('zora:byte-unit-changed') && lcSrc.includes("iec ? 'Gi' : 'G'"), 'live_chart.js must honor IEC/SI unit switches and repaint live');
 	assert.ok(cfgRs.includes('"byte_unit"') && cfgRs.includes('matches!(s, "si" | "iec")'), 'rpc_write_config.rs must whitelist and validate byte_unit in prefsset');
 });
