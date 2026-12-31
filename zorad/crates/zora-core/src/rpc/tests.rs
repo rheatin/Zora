@@ -2767,3 +2767,43 @@ async fn test_trafficlive_ip_mode_merge_conserves_exact_byte_sum_and_undo() {
         .iter()
         .all(|d| d.get("merged").and_then(Value::as_bool) != Some(true)));
 }
+
+#[tokio::test]
+async fn test_liveflows_skips_fakeip_and_local_redirect_dnat_conntrack() {
+    let base = std::env::temp_dir().join(format!(
+        "zora-liveflows-openclash-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let sd = base.join("state");
+    let td = base.join("tmp");
+    fs::create_dir_all(&sd).unwrap();
+    fs::create_dir_all(&td).unwrap();
+
+    fs::write(
+        td.join("zora-lan.json"),
+        r#"{"primary_dev":"br-lan","primary_ip":"192.168.1.5","devs":["br-lan"],"subnets":[{"ip":"192.168.1.5","plen":24,"cidr":"192.168.1.0/24"}]}"#,
+    )
+    .unwrap();
+
+    // 1 Fake-IP conntrack row (198.18.0.12), 1 local REDIRECT DNAT row (reply src=192.168.1.5),
+    // and 1 genuine direct WAN row (1.1.1.1) -> liveflows MUST return only the genuine direct row.
+    fs::write(
+        td.join("nf_conntrack"),
+        concat!(
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=198.18.0.12 sport=52001 dport=443 packets=10 bytes=5000 src=198.18.0.12 dst=192.168.1.20 sport=443 dport=52001 packets=10 bytes=9000 [ASSURED]\n",
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=142.250.1.1 sport=52002 dport=443 packets=10 bytes=4000 src=192.168.1.5 dst=192.168.1.20 sport=7892 dport=52002 packets=10 bytes=8000 [ASSURED]\n",
+            "ipv4 2 tcp 6 300 ESTABLISHED src=192.168.1.20 dst=1.1.1.1 sport=52003 dport=443 packets=10 bytes=1000 src=1.1.1.1 dst=192.168.1.20 sport=443 dport=52003 packets=10 bytes=2000 [ASSURED]\n",
+        ),
+    )
+    .unwrap();
+
+    let disp = build_test_dispatcher(&sd, &td).await;
+    let none_eng = ProxyEngineInfo::default();
+    let res = Box::pin(disp.build_liveflows(&none_eng, &json!({ "limit": 20, "mode": "all" }))).await;
+    assert_eq!(res["total_active"], 1);
+    let flows = res["flows"].as_array().unwrap();
+    assert_eq!(flows.len(), 1);
+    assert_eq!(flows[0]["dst_ip"], "1.1.1.1");
+    let _ = fs::remove_dir_all(&base);
+}
