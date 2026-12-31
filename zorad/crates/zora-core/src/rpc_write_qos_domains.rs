@@ -1174,20 +1174,27 @@ impl ZoraDispatcher {
         let Some(groups) = groups_doc.get("groups").and_then(Value::as_array) else {
             return explicit_rules.to_vec();
         };
-        let any_candidate = groups.iter().any(|g| {
-            let sl = crate::rpc_write_firewall::parse_group_soft_limit_lenient(g.get("soft_limit"));
-            sl.mode != "off" && sl.has_any_limit()
-        });
-        if !any_candidate {
-            return explicit_rules.to_vec();
-        }
-
         let sched_doc = read_json_object_fresh(&self.state_path("schedule.json"));
         let sched_rules = sched_doc
             .get("rules")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let pol_map = self.load_curfew_policies_map();
+        let any_pol_limit = pol_map.values().any(|p| p.has_limit());
+        let any_sched_limit = sched_rules
+            .iter()
+            .any(|r| crate::schedule::parse_schedule_actions_lenient(r.get("actions")).has_limit());
+        let any_candidate = any_pol_limit
+            || any_sched_limit
+            || groups.iter().any(|g| {
+                let sl =
+                    crate::rpc_write_firewall::parse_group_soft_limit_lenient(g.get("soft_limit"));
+                sl.mode != "off" && sl.has_any_limit()
+            });
+        if !any_candidate {
+            return explicit_rules.to_vec();
+        }
         let resolver = self.build_group_ip_resolver();
 
         let tighter_f64 = |a: f64, b: f64| -> f64 {
@@ -1211,10 +1218,10 @@ impl ZoraDispatcher {
 
         let mut grp_by_ip: BTreeMap<String, (f64, f64, u64)> = BTreeMap::new();
         for grp in groups {
-            if !self.group_soft_limit_active(grp, &sched_rules, now) {
+            let Some((up, down, ct)) = self.group_effective_soft_limit(grp, &sched_rules, now)
+            else {
                 continue;
-            }
-            let sl = crate::rpc_write_firewall::parse_group_soft_limit_lenient(grp.get("soft_limit"));
+            };
             let Some(macs) = grp.get("macs").and_then(Value::as_array) else {
                 continue;
             };
@@ -1228,11 +1235,11 @@ impl ZoraDispatcher {
                 grp_by_ip
                     .entry(ip)
                     .and_modify(|cur| {
-                        cur.0 = tighter_f64(cur.0, sl.up_mbps);
-                        cur.1 = tighter_f64(cur.1, sl.down_mbps);
-                        cur.2 = tighter_u64(cur.2, u64::from(sl.ct_limit));
+                        cur.0 = tighter_f64(cur.0, up);
+                        cur.1 = tighter_f64(cur.1, down);
+                        cur.2 = tighter_u64(cur.2, u64::from(ct));
                     })
-                    .or_insert((sl.up_mbps, sl.down_mbps, u64::from(sl.ct_limit)));
+                    .or_insert((up, down, u64::from(ct)));
             }
         }
 
@@ -1662,31 +1669,39 @@ impl ZoraDispatcher {
             let mut grp_app_blocks: BTreeSet<(String, String)> = BTreeSet::new();
             let groups_doc = read_json_object_fresh(&self.state_path("groups.json"));
             if let Some(groups) = groups_doc.get("groups").and_then(Value::as_array) {
-                let any_app_grp = groups.iter().any(|g| {
-                    let mode =
-                        crate::rpc_write_firewall::parse_group_app_block_mode_lenient(g.get("app_block_mode"));
-                    mode != "off"
-                        && !crate::rpc_write_firewall::parse_group_blocked_apps_lenient(
-                            g.get("blocked_apps"),
-                        )
+                let sched_doc = read_json_object_fresh(&self.state_path("schedule.json"));
+                let sched_rules = sched_doc
+                    .get("rules")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let pol_map = self.load_curfew_policies_map();
+                let any_pol_app = pol_map.values().any(|p| !p.blocked_apps.is_empty());
+                let any_sched_app = sched_rules.iter().any(|r| {
+                    !crate::schedule::parse_schedule_actions_lenient(r.get("actions"))
+                        .blocked_apps
                         .is_empty()
                 });
+                let any_app_grp = any_pol_app
+                    || any_sched_app
+                    || groups.iter().any(|g| {
+                        let mode = crate::rpc_write_firewall::parse_group_app_block_mode_lenient(
+                            g.get("app_block_mode"),
+                        );
+                        mode != "off"
+                            && !crate::rpc_write_firewall::parse_group_blocked_apps_lenient(
+                                g.get("blocked_apps"),
+                            )
+                            .is_empty()
+                    });
                 if any_app_grp {
-                    let sched_doc = read_json_object_fresh(&self.state_path("schedule.json"));
-                    let sched_rules = sched_doc
-                        .get("rules")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
                     let lan = self.read_lan_info();
                     let resolver = self.build_group_ip_resolver();
                     for grp in groups {
-                        if !self.group_app_block_active(grp, &sched_rules, now) {
+                        let apps = self.group_effective_blocked_apps(grp, &sched_rules, now);
+                        if apps.is_empty() {
                             continue;
                         }
-                        let apps = crate::rpc_write_firewall::parse_group_blocked_apps_lenient(
-                            grp.get("blocked_apps"),
-                        );
                         let Some(macs) = grp.get("macs").and_then(Value::as_array) else {
                             continue;
                         };
