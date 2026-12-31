@@ -143,6 +143,10 @@ impl ZoraDispatcher {
                     crate::rpc_write_firewall::parse_group_app_block_mode_lenient(
                         obj.get("app_block_mode"),
                     );
+                let lan_isolate_mode =
+                    crate::rpc_write_firewall::parse_group_lan_isolate_mode_lenient(
+                        obj.get("lan_isolate_mode"),
+                    );
                 let auto_enroll_unknown = obj
                     .get("auto_enroll_unknown")
                     .and_then(Value::as_bool)
@@ -171,6 +175,7 @@ impl ZoraDispatcher {
                 let schedule_active = self.group_schedule_active_now(grp, &sched_rules, now_ts);
                 let soft_limit_active = self.group_soft_limit_active(grp, &sched_rules, now_ts);
                 let app_block_active = self.group_app_block_active(grp, &sched_rules, now_ts);
+                let lan_isolate_active = self.group_lan_isolate_active(grp, &sched_rules, now_ts);
 
                 let mut item = Map::new();
                 if let Some(id) = obj.get("id").filter(|v| !v.is_null()) {
@@ -192,6 +197,10 @@ impl ZoraDispatcher {
                 item.insert(
                     "app_block_mode".to_string(),
                     Value::String(app_block_mode.to_string()),
+                );
+                item.insert(
+                    "lan_isolate_mode".to_string(),
+                    Value::String(lan_isolate_mode.to_string()),
                 );
                 item.insert(
                     "auto_enroll_unknown".to_string(),
@@ -218,6 +227,10 @@ impl ZoraDispatcher {
                 item.insert(
                     "app_block_active".to_string(),
                     Value::Bool(app_block_active),
+                );
+                item.insert(
+                    "lan_isolate_active".to_string(),
+                    Value::Bool(lan_isolate_active),
                 );
                 out.push(Value::Object(item));
             }

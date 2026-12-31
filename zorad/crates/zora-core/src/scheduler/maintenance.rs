@@ -223,18 +223,18 @@ impl ZoraDispatcher {
         // 4a-bis. Refresh scheduled group soft_limit / app_block policies on schedule transitions
         // and self-heal standalone `zora_block` / `zora_limit` tables if kernel table is missing
         // or flushed while rules exist (never touches `fw4`).
-        let (has_sched_grp_limit, has_any_grp_limit, has_sched_grp_app, _) =
-            self.groups_policy_flags();
-        if has_sched_grp_limit {
+        let grp_flags = self.groups_policy_flags();
+        if grp_flags.has_sched_limit {
             let _ = self.reconcile_zora_limit().await;
         }
-        if has_sched_grp_app {
+        if grp_flags.has_sched_app {
             let _ = self.reconcile_zora_tag().await;
         }
 
         if self.cfg.run_nft_selfcheck {
             let has_block_rules = !read_json_object_fresh(&self.state_path("blocked.json")).is_empty()
                 || !read_json_object_fresh(&self.state_path("blocked_ips.json")).is_empty()
+                || (grp_flags.has_any_lan_isolate && self.has_active_lan_isolate_at(now as i64))
                 || read_json_object_fresh(&self.state_path("ports.json"))
                     .get("rules")
                     .and_then(Value::as_array)
@@ -251,8 +251,8 @@ impl ZoraDispatcher {
                     let _ = self.reconcile_zora_block().await;
                 }
             }
-            if !has_sched_grp_limit {
-                let has_limits = has_any_grp_limit
+            if !grp_flags.has_sched_limit {
+                let has_limits = grp_flags.has_any_limit
                     || read_json_object_fresh(&self.state_path("limits.json"))
                         .get("rules")
                         .and_then(Value::as_array)

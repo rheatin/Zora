@@ -521,7 +521,14 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("wldel", vec![s("mac")]),
         MethodSpec::new(
             "groupadd",
-            vec![s("name"), s("macs"), s("schedules"), s("policy"), s("extra")],
+            vec![
+                s("name"),
+                s("macs"),
+                s("schedules"),
+                s("policy"),
+                s("extra"),
+                s("lan_isolate_mode"),
+            ],
         ),
         MethodSpec::new("groupdel", vec![s("id")]),
         MethodSpec::new(
@@ -533,6 +540,7 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
                 s("schedules"),
                 s("policy"),
                 s("extra"),
+                s("lan_isolate_mode"),
             ],
         ),
         MethodSpec::new("curfew", vec![s("id"), s("minutes")]),

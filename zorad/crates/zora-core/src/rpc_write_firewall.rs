@@ -608,6 +608,30 @@ pub(crate) fn parse_group_app_block_mode_lenient(raw: Option<&Value>) -> &'stati
     parse_mode_strict(raw, "app_block_mode").unwrap_or("off")
 }
 
+pub(crate) fn parse_group_lan_isolate_mode_lenient(raw: Option<&Value>) -> &'static str {
+    parse_mode_strict(raw, "lan_isolate_mode").unwrap_or("off")
+}
+
+/// Defense-in-depth check: returns true if an `ip saddr` / `ip6 saddr` match expression
+/// (single IP or set `{ a, b }`) overlaps any CIDR in `trusted_proxies.json`.
+fn match_expr_hits_trusted_proxy(mexpr: &str, proxies: &[ParsedCidr]) -> bool {
+    if proxies.is_empty() {
+        return false;
+    }
+    let Some(rest) = mexpr
+        .strip_prefix("ip saddr ")
+        .or_else(|| mexpr.strip_prefix("ip6 saddr "))
+    else {
+        return false;
+    };
+    let inner = rest.trim().trim_start_matches('{').trim_end_matches('}');
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|ip| is_trusted_proxy_target(ip, proxies))
+}
+
 fn parse_f64_value(raw: &Value) -> Option<f64> {
     match raw {
         Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
@@ -833,7 +857,35 @@ struct GroupExtraPatch {
     soft_limit: Option<GroupSoftLimit>,
     blocked_apps: Option<Vec<String>>,
     app_block_mode: Option<&'static str>,
+    lan_isolate_mode: Option<&'static str>,
     auto_enroll_unknown: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct GroupPolicyFlags {
+    pub has_sched_limit: bool,
+    pub has_any_limit: bool,
+    pub has_sched_app: bool,
+    pub has_any_app: bool,
+    pub has_any_lan_isolate: bool,
+}
+
+struct LanIsoMember {
+    mac: String,
+    matches: Vec<String>,
+    allow_v4: Vec<String>,
+    allow_v6: Vec<String>,
+}
+
+struct ZoraBlockRender {
+    script: Option<String>,
+    mac_count: usize,
+    raw_ip4_count: usize,
+    ip4_count: usize,
+    raw_ip6_count: usize,
+    ip6_count: usize,
+    port_count: usize,
+    lan_isolate_count: usize,
 }
 
 fn parse_group_extra(raw: Option<&Value>) -> Result<GroupExtraPatch, String> {
@@ -877,10 +929,23 @@ fn parse_group_extra(raw: Option<&Value>) -> Result<GroupExtraPatch, String> {
     if let Some(v) = map.get("app_block_mode") {
         patch.app_block_mode = Some(parse_mode_strict(Some(v), "app_block_mode")?);
     }
+    if let Some(v) = map.get("lan_isolate_mode") {
+        patch.lan_isolate_mode = Some(parse_mode_strict(Some(v), "lan_isolate_mode")?);
+    }
     if let Some(v) = map.get("auto_enroll_unknown") {
         let b = val_bool_opt(Some(v))
             .ok_or_else(|| "auto_enroll_unknown must be a boolean".to_string())?;
         patch.auto_enroll_unknown = Some(b);
+    }
+    Ok(patch)
+}
+
+fn parse_group_extra_with_params(params: &Value) -> Result<GroupExtraPatch, String> {
+    let mut patch = parse_group_extra(params.get("extra"))?;
+    if patch.lan_isolate_mode.is_none() {
+        if let Some(v) = params.get("lan_isolate_mode").filter(|v| !v.is_null()) {
+            patch.lan_isolate_mode = Some(parse_mode_strict(Some(v), "lan_isolate_mode")?);
+        }
     }
     Ok(patch)
 }
@@ -901,6 +966,12 @@ fn apply_group_extra_patch(grp: &mut Map<String, Value>, patch: &GroupExtraPatch
     if let Some(mode) = patch.app_block_mode {
         grp.insert(
             "app_block_mode".to_string(),
+            Value::String(mode.to_string()),
+        );
+    }
+    if let Some(mode) = patch.lan_isolate_mode {
+        grp.insert(
+            "lan_isolate_mode".to_string(),
             Value::String(mode.to_string()),
         );
     }
@@ -1534,6 +1605,35 @@ impl ZoraDispatcher {
         }
     }
 
+    pub(crate) fn group_lan_isolate_active(
+        &self,
+        grp: &Value,
+        schedules: &[Value],
+        now: i64,
+    ) -> bool {
+        match parse_group_lan_isolate_mode_lenient(grp.get("lan_isolate_mode")) {
+            "always" => true,
+            "scheduled" => self.group_schedule_active_now(grp, schedules, now),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn has_active_lan_isolate_at(&self, now_ts: i64) -> bool {
+        let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let any_sched = groups
+            .iter()
+            .any(|g| parse_group_lan_isolate_mode_lenient(g.get("lan_isolate_mode")) == "scheduled");
+        let sched_rules = if any_sched {
+            self.load_seq_doc_fresh("schedule.json", "rules").1
+        } else {
+            Vec::new()
+        };
+        groups.iter().any(|g| {
+            self.group_lan_isolate_active(g, &sched_rules, now_ts)
+                && !split_macs_value(g.get("macs")).is_empty()
+        })
+    }
+
     pub(crate) fn build_group_ip_resolver(&self) -> GroupIpResolver {
         let inv = self.load_mac_ip_inventory(None);
         let whitelist: HashSet<String> = self.load_whitelist_macs_fresh().into_iter().collect();
@@ -1728,51 +1828,60 @@ impl ZoraDispatcher {
         enrolled_total
     }
 
-    /// Inspect `groups.json` for scheduled/always soft_limit or app_block policies so `rpc_tick`
-    /// and `rpc_sync` refresh `zora_limit` / `zora_tag` on transitions without unnecessary work.
-    pub(crate) fn groups_policy_flags(&self) -> (bool, bool, bool, bool) {
+    /// Inspect `groups.json` for scheduled/always soft_limit, app_block, or lan_isolate policies so
+    /// `rpc_tick` and `rpc_sync` refresh `zora_block` / `zora_limit` / `zora_tag` without unnecessary work.
+    pub(crate) fn groups_policy_flags(&self) -> GroupPolicyFlags {
         let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
-        let mut has_sched_limit = false;
-        let mut has_any_limit = false;
-        let mut has_sched_app = false;
-        let mut has_any_app = false;
+        let mut flags = GroupPolicyFlags::default();
         for grp in &groups {
             let sl = parse_group_soft_limit_lenient(grp.get("soft_limit"));
             if sl.has_any_limit() {
                 if sl.mode == "scheduled" {
-                    has_sched_limit = true;
-                    has_any_limit = true;
+                    flags.has_sched_limit = true;
+                    flags.has_any_limit = true;
                 } else if sl.mode == "always" {
-                    has_any_limit = true;
+                    flags.has_any_limit = true;
                 }
             }
             let apps = parse_group_blocked_apps_lenient(grp.get("blocked_apps"));
             if !apps.is_empty() {
                 let am = parse_group_app_block_mode_lenient(grp.get("app_block_mode"));
                 if am == "scheduled" {
-                    has_sched_app = true;
-                    has_any_app = true;
+                    flags.has_sched_app = true;
+                    flags.has_any_app = true;
                 } else if am == "always" {
-                    has_any_app = true;
+                    flags.has_any_app = true;
                 }
             }
+            let lm = parse_group_lan_isolate_mode_lenient(grp.get("lan_isolate_mode"));
+            if lm != "off" && !split_macs_value(grp.get("macs")).is_empty() {
+                flags.has_any_lan_isolate = true;
+            }
         }
-        (has_sched_limit, has_any_limit, has_sched_app, has_any_app)
+        flags
     }
 
     // =========================================================================
     // Declarative Standalone `table inet zora_block` Renderer & Reconciler
     // =========================================================================
 
-    fn render_zora_block_nft(
-        &self,
-    ) -> (Option<String>, usize, usize, usize, usize, usize, usize) {
+    #[allow(dead_code)]
+    fn render_zora_block_nft(&self) -> ZoraBlockRender {
+        self.render_zora_block_nft_at(now_unix_secs() as i64)
+    }
+
+    fn render_zora_block_nft_at(&self, now_ts: i64) -> ZoraBlockRender {
         let blocked = read_json_object_fresh(&self.state_path("blocked.json"));
         let blocked_ips = read_json_object_fresh(&self.state_path("blocked_ips.json"));
         let (_, port_rules) = self.load_seq_doc_fresh("ports.json", "rules");
         let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
         let proxies = self.load_trusted_proxies_fresh();
-        let inventory = if !proxies.is_empty() && (!blocked.is_empty() || !port_rules.is_empty()) {
+        let any_lan_iso_group = groups
+            .iter()
+            .any(|g| parse_group_lan_isolate_mode_lenient(g.get("lan_isolate_mode")) != "off");
+        let inventory = if any_lan_iso_group
+            || (!proxies.is_empty() && (!blocked.is_empty() || !port_rules.is_empty()))
+        {
             Some(self.load_mac_ip_inventory(Some(&blocked)))
         } else {
             None
@@ -1849,6 +1958,106 @@ impl ZoraDispatcher {
             mac_entries.insert(mac, (pol, entry_ip));
         }
 
+        // Resolve per-device nftables match expressions via zora-device-id::emit_nft_match
+        // so IdentityMode::Ip (Docker 02:42:*, shared AP MAC, IP-pinned) ALWAYS emits
+        // per-family `ip saddr` / `ip6 saddr` (scoped to `specific_ip` when present) and
+        // NEVER falls back to `ether saddr`.
+        let resolve_matches = |mac: &str, specific_ip: Option<&str>| -> Vec<String> {
+            let resolver = self
+                .device_resolver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::device_id_bridge::resolve_nft_matches_for_device(&resolver, mac, specific_ip)
+                .unwrap_or_default()
+        };
+
+        // Collect active `lan_isolate` group members ("Allow Internet / Block LAN & Router").
+        // Exemptions:
+        // - `whitelist.json` MACs
+        // - `trusted_proxies.json` IPs/MACs (non-negotiable redline)
+        // - MACs already present in `blocked.json` (`user_pre_*` takes unambiguous precedence)
+        let mut lan_iso_resolved: Vec<LanIsoMember> = Vec::new();
+        if any_lan_iso_group {
+            let any_sched_lan_iso = groups.iter().any(|g| {
+                parse_group_lan_isolate_mode_lenient(g.get("lan_isolate_mode")) == "scheduled"
+            });
+            let sched_rules = if any_sched_lan_iso {
+                self.load_seq_doc_fresh("schedule.json", "rules").1
+            } else {
+                Vec::new()
+            };
+            let whitelist: HashSet<String> = self.load_whitelist_macs_fresh().into_iter().collect();
+            let mut lan_iso_candidates: BTreeMap<String, AllowDestRanges> = BTreeMap::new();
+            for grp in &groups {
+                if !self.group_lan_isolate_active(grp, &sched_rules, now_ts) {
+                    continue;
+                }
+                let gmacs = split_macs_value(grp.get("macs"));
+                if gmacs.is_empty() {
+                    continue;
+                }
+                let mut gv4 = Vec::new();
+                let mut gv6 = Vec::new();
+                for d in parse_group_allow_dests_lenient(grp.get("allow_dests")) {
+                    if let Some((norm, is_v6)) = normalize_ip_or_cidr_family(&d) {
+                        if is_v6 {
+                            if let Some(r) = parse_v6_cidr_range(&norm) {
+                                gv6.push(r);
+                            }
+                        } else if let Some(r) = parse_v4_cidr_range(&norm) {
+                            gv4.push(r);
+                        }
+                    }
+                }
+                for mac in gmacs {
+                    if whitelist.contains(&mac) || mac_entries.contains_key(&mac) {
+                        continue;
+                    }
+                    let entry = lan_iso_candidates.entry(mac).or_default();
+                    entry.0.extend_from_slice(&gv4);
+                    entry.1.extend_from_slice(&gv6);
+                }
+            }
+
+            for (mac, (v4r, v6r)) in lan_iso_candidates {
+                if let Some(ref inv) = inventory {
+                    if inv.is_trusted_proxy_mac(&mac, &[], &proxies) {
+                        continue;
+                    }
+                }
+                let mut matches = resolve_matches(&mac, None);
+                if matches.is_empty() {
+                    // Fallback for unobserved IP-mode / Docker MACs present in leases/statics/ARP
+                    if let Some(ref inv) = inventory {
+                        let fallback_ip = inv
+                            .leases
+                            .get(&mac)
+                            .and_then(|(ip, _)| non_empty_str(ip))
+                            .or_else(|| inv.statics.get(&mac).and_then(|(ip, _)| non_empty_str(ip)))
+                            .or_else(|| {
+                                inv.dev_by_mac.get(&mac).and_then(|d| non_empty_str(&d.ip))
+                            })
+                            .or_else(|| inv.arp.get(&mac).and_then(|ip| non_empty_str(ip)));
+                        if let Some(ip) = fallback_ip {
+                            if !is_trusted_proxy_target(ip, &proxies) {
+                                matches = resolve_matches(&mac, Some(ip));
+                            }
+                        }
+                    }
+                }
+                matches.retain(|mexpr| !match_expr_hits_trusted_proxy(mexpr, &proxies));
+                if matches.is_empty() {
+                    continue;
+                }
+                lan_iso_resolved.push(LanIsoMember {
+                    mac,
+                    matches,
+                    allow_v4: coalesce_v4_ranges(v4r),
+                    allow_v6: coalesce_v6_ranges(v6r),
+                });
+            }
+        }
+
         // Collect & validate active port rules — defense-in-depth skips any trusted proxy MAC.
         let mut active_ports: Vec<(u64, String, &'static str, PortSpec, &'static str)> = Vec::new();
         for r in &port_rules {
@@ -1906,12 +2115,28 @@ impl ZoraDispatcher {
         let port_count = active_ports.len();
         let ip4_count = v4_set.len();
         let ip6_count = v6_set.len();
+        let lan_isolate_count = lan_iso_resolved.len();
 
-        if mac_count == 0 && port_count == 0 && ip4_count == 0 && ip6_count == 0 {
-            return (None, 0, 0, 0, 0, 0, 0);
+        if mac_count == 0
+            && port_count == 0
+            && ip4_count == 0
+            && ip6_count == 0
+            && lan_isolate_count == 0
+        {
+            return ZoraBlockRender {
+                script: None,
+                mac_count: 0,
+                raw_ip4_count: 0,
+                ip4_count: 0,
+                raw_ip6_count: 0,
+                ip6_count: 0,
+                port_count: 0,
+                lan_isolate_count: 0,
+            };
         }
 
         // Sanitize LAN devices for `oifname != ...` curfew/schedule LAN management preservation
+        // and `lan_isolate` routed LAN/VLAN rejection.
         let lan_info = self.read_lan_info();
         let mut lan_devs: Vec<String> = Vec::new();
         let mut seen_dev = HashSet::new();
@@ -1942,19 +2167,6 @@ impl ZoraDispatcher {
         lines.push(String::new());
         lines.push("table inet zora_block {".to_string());
         lines.push(String::new());
-
-        // Resolve per-device nftables match expressions via zora-device-id::emit_nft_match
-        // so IdentityMode::Ip (Docker 02:42:*, shared AP MAC, IP-pinned) ALWAYS emits
-        // per-family `ip saddr` / `ip6 saddr` (scoped to `specific_ip` when present) and
-        // NEVER falls back to `ether saddr`.
-        let resolve_matches = |mac: &str, specific_ip: Option<&str>| -> Vec<String> {
-            let resolver = self
-                .device_resolver
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            crate::device_id_bridge::resolve_nft_matches_for_device(&resolver, mac, specific_ip)
-                .unwrap_or_default()
-        };
 
         // Chain: user_pre_input
         lines.push("chain user_pre_input {".to_string());
@@ -2121,6 +2333,81 @@ impl ZoraDispatcher {
         }
         lines.push("}".to_string());
 
+        // Chains: lan_isolate ("Allow Internet / Block LAN & Router Local Access").
+        // Uses shared base-less helper chains so rules stay O(N) compact.
+        // CRITICAL for honk eBPF TPROXY coexistence: `lan_iso_input_filter` returns
+        // immediately for `fib daddr type != local`, so external unicast TPROXY flows
+        // entering the `input` hook are NEVER disrupted.
+        if !lan_iso_resolved.is_empty() {
+            lines.push(String::new());
+            lines.push("chain lan_iso_input_filter {".to_string());
+            lines.push("\tfib daddr type != local return".to_string());
+            lines.push("\tct state established,related accept".to_string());
+            lines.push("\tudp dport { 67, 68, 546, 547 } accept".to_string());
+            lines.push(
+                "\ticmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept"
+                    .to_string(),
+            );
+            lines.push("\tmeta l4proto { tcp, udp } th dport 53 accept".to_string());
+            lines.push("\tcounter reject".to_string());
+            lines.push("}".to_string());
+
+            lines.push(String::new());
+            lines.push("chain user_lan_iso_input {".to_string());
+            lines.push("\ttype filter hook input priority -1; policy accept;".to_string());
+            for m in &lan_iso_resolved {
+                for mexpr in &m.matches {
+                    lines.push(format!(
+                        "\t{mexpr} jump lan_iso_input_filter comment \"zora-lan-iso:{}\"",
+                        m.mac
+                    ));
+                }
+            }
+            lines.push("}".to_string());
+
+            lines.push(String::new());
+            lines.push("chain lan_iso_fwd_filter {".to_string());
+            lines.push("\tct state established,related accept".to_string());
+            lines.push(
+                "\tip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } counter reject"
+                    .to_string(),
+            );
+            lines.push("\tip6 daddr { fc00::/7, fe80::/10 } counter reject".to_string());
+            lines.push(format!("\toifname {oif_expr} counter reject"));
+            lines.push("}".to_string());
+
+            lines.push(String::new());
+            lines.push("chain user_lan_iso_forward {".to_string());
+            lines.push("\ttype filter hook forward priority -1; policy accept;".to_string());
+            for m in &lan_iso_resolved {
+                for mexpr in &m.matches {
+                    let is_v4_only = mexpr.starts_with("ip saddr ");
+                    let is_v6_only = mexpr.starts_with("ip6 saddr ");
+                    if !m.allow_v4.is_empty() && !is_v6_only {
+                        let list: Vec<&str> = m.allow_v4.iter().map(String::as_str).collect();
+                        lines.push(format!(
+                            "\t{mexpr} ip daddr {{ {} }} accept comment \"zora-lan-iso-allow:{}\"",
+                            list.join(", "),
+                            m.mac
+                        ));
+                    }
+                    if !m.allow_v6.is_empty() && !is_v4_only {
+                        let list: Vec<&str> = m.allow_v6.iter().map(String::as_str).collect();
+                        lines.push(format!(
+                            "\t{mexpr} ip6 daddr {{ {} }} accept comment \"zora-lan-iso-allow:{}\"",
+                            list.join(", "),
+                            m.mac
+                        ));
+                    }
+                    lines.push(format!(
+                        "\t{mexpr} jump lan_iso_fwd_filter comment \"zora-lan-iso:{}\"",
+                        m.mac
+                    ));
+                }
+            }
+            lines.push("}".to_string());
+        }
+
         // Sets & chains for blocked IPv4 / IPv6
         if !v4_set.is_empty() || !v6_set.is_empty() {
             lines.push(String::new());
@@ -2172,26 +2459,30 @@ impl ZoraDispatcher {
         lines.push("}".to_string());
         lines.push(String::new());
 
-        (
-            Some(lines.join("\n")),
+        ZoraBlockRender {
+            script: Some(lines.join("\n")),
             mac_count,
             raw_ip4_count,
             ip4_count,
             raw_ip6_count,
             ip6_count,
             port_count,
-        )
+            lan_isolate_count,
+        }
     }
 
     /// Recompute standalone `table inet zora_block` declaratively from current JSON state,
     /// persist `self.cfg.rule_file` (`0o644`, LF), and atomically apply via `nft -f -`
     /// WITHOUT EVER invoking `fw4 reload` or touching `table inet fw4`.
     pub(crate) async fn reconcile_zora_block(&self) -> Result<Value, String> {
-        let (maybe_nft, mac_count, raw_ip4_count, ip4_count, raw_ip6_count, ip6_count, port_count) =
-            self.render_zora_block_nft();
+        self.reconcile_zora_block_at(now_unix_secs() as i64).await
+    }
+
+    pub(crate) async fn reconcile_zora_block_at(&self, now_ts: i64) -> Result<Value, String> {
+        let rendered = self.render_zora_block_nft_at(now_ts);
         let rule_file_str = self.cfg.rule_file.to_string_lossy().into_owned();
 
-        match maybe_nft {
+        match rendered.script {
             None => {
                 let applied = unload_nft_table(
                     NftFamily::Inet,
@@ -2211,6 +2502,7 @@ impl ZoraDispatcher {
                     "raw_ip6_count": 0,
                     "ip6_count": 0,
                     "port_count": 0,
+                    "lan_isolate_count": 0,
                     "rule_file": rule_file_str,
                 }))
             }
@@ -2223,25 +2515,32 @@ impl ZoraDispatcher {
                 )
                 .await?;
                 self.snapshots.clear();
-                if raw_ip4_count != ip4_count || raw_ip6_count != ip6_count {
+                if rendered.raw_ip4_count != rendered.ip4_count
+                    || rendered.raw_ip6_count != rendered.ip6_count
+                {
                     append_evlog(
                         &self.cfg.tmp_dir,
                         "info",
                         "firewall",
                         &format!(
-                            "zora_block coalesced: v4={ip4_count}(raw={raw_ip4_count}) v6={ip6_count}(raw={raw_ip6_count})"
+                            "zora_block coalesced: v4={}(raw={}) v6={}(raw={})",
+                            rendered.ip4_count,
+                            rendered.raw_ip4_count,
+                            rendered.ip6_count,
+                            rendered.raw_ip6_count
                         ),
                     );
                 }
                 Ok(json!({
                     "active": true,
                     "applied": applied,
-                    "mac_count": mac_count,
-                    "raw_ip4_count": raw_ip4_count,
-                    "ip4_count": ip4_count,
-                    "raw_ip6_count": raw_ip6_count,
-                    "ip6_count": ip6_count,
-                    "port_count": port_count,
+                    "mac_count": rendered.mac_count,
+                    "raw_ip4_count": rendered.raw_ip4_count,
+                    "ip4_count": rendered.ip4_count,
+                    "raw_ip6_count": rendered.raw_ip6_count,
+                    "ip6_count": rendered.ip6_count,
+                    "port_count": rendered.port_count,
+                    "lan_isolate_count": rendered.lan_isolate_count,
                     "rule_file": rule_file_str,
                 }))
             }
@@ -2831,6 +3130,7 @@ impl ZoraDispatcher {
         // Clear any active block for this newly whitelisted MAC (matches v3 IDX.clear_device_block).
         let blocked_path = self.state_path("blocked.json");
         let mut state = read_json_object_fresh(&blocked_path);
+        let mut block_reconciled = false;
         if let Some(prev) = state.remove(&mac) {
             let prev_ip = prev.get("ip").and_then(Value::as_str).map(str::to_string);
             let prev_src = prev
@@ -2850,13 +3150,15 @@ impl ZoraDispatcher {
             if let Err(e) = self.reconcile_zora_block().await {
                 return err_msg(&format!("cannot reconcile rules: {e}"));
             }
+            block_reconciled = true;
         }
 
         // Prune newly whitelisted MAC from any group's `auto_enrolled_macs` and check if
-        // group soft_limit/app_block reconciliation is needed.
+        // group soft_limit/app_block/lan_isolate reconciliation is needed.
         let (gseq, mut groups) = self.load_seq_doc_fresh("groups.json", "groups");
         let mut g_changed = false;
         let mut in_group_policy = false;
+        let mut in_lan_isolate = false;
         for grp in &mut groups {
             let Some(obj) = grp.as_object_mut() else {
                 continue;
@@ -2865,11 +3167,15 @@ impl ZoraDispatcher {
             if gmacs.iter().any(|m| m == &mac) {
                 let sl = parse_group_soft_limit_lenient(obj.get("soft_limit"));
                 let am = parse_group_app_block_mode_lenient(obj.get("app_block_mode"));
+                let lm = parse_group_lan_isolate_mode_lenient(obj.get("lan_isolate_mode"));
                 if (sl.mode != "off" && sl.has_any_limit())
                     || (am != "off"
                         && !parse_group_blocked_apps_lenient(obj.get("blocked_apps")).is_empty())
                 {
                     in_group_policy = true;
+                }
+                if lm != "off" {
+                    in_lan_isolate = true;
                 }
             }
             let old_auto = split_macs_value(obj.get("auto_enrolled_macs"));
@@ -2881,6 +3187,9 @@ impl ZoraDispatcher {
         }
         if g_changed {
             let _ = self.save_seq_doc("groups.json", "groups", gseq, groups);
+        }
+        if in_lan_isolate && !block_reconciled {
+            let _ = self.reconcile_zora_block().await;
         }
         if in_group_policy {
             let _ = self.reconcile_zora_limit().await;
@@ -2923,6 +3232,15 @@ impl ZoraDispatcher {
         }
         self.invalidate_path(&wl_path);
 
+        let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let in_lan_isolate = groups.iter().any(|g| {
+            parse_group_lan_isolate_mode_lenient(g.get("lan_isolate_mode")) != "off"
+                && split_macs_value(g.get("macs")).iter().any(|m| m == &mac)
+        });
+        if in_lan_isolate {
+            let _ = self.reconcile_zora_block().await;
+        }
+
         append_evlog(
             &self.cfg.tmp_dir,
             "info",
@@ -2947,7 +3265,7 @@ impl ZoraDispatcher {
             return err_msg("name required");
         }
 
-        let extra_patch = match parse_group_extra(params.get("extra")) {
+        let extra_patch = match parse_group_extra_with_params(params) {
             Ok(p) => p,
             Err(e) => return err_msg(&e),
         };
@@ -2963,6 +3281,7 @@ impl ZoraDispatcher {
         let soft_limit = extra_patch.soft_limit.clone().unwrap_or_default();
         let blocked_apps = extra_patch.blocked_apps.clone().unwrap_or_default();
         let app_block_mode = extra_patch.app_block_mode.unwrap_or("off");
+        let lan_isolate_mode = extra_patch.lan_isolate_mode.unwrap_or("off");
         let auto_enroll_unknown = extra_patch.auto_enroll_unknown.unwrap_or(false);
 
         let mut grp_obj = Map::new();
@@ -2978,6 +3297,10 @@ impl ZoraDispatcher {
         grp_obj.insert(
             "app_block_mode".to_string(),
             Value::String(app_block_mode.to_string()),
+        );
+        grp_obj.insert(
+            "lan_isolate_mode".to_string(),
+            Value::String(lan_isolate_mode.to_string()),
         );
         grp_obj.insert(
             "auto_enroll_unknown".to_string(),
@@ -3020,6 +3343,10 @@ impl ZoraDispatcher {
         resp.insert(
             "app_block_mode".to_string(),
             Value::String(app_block_mode.to_string()),
+        );
+        resp.insert(
+            "lan_isolate_mode".to_string(),
+            Value::String(lan_isolate_mode.to_string()),
         );
         resp.insert(
             "auto_enroll_unknown".to_string(),
@@ -3078,7 +3405,7 @@ impl ZoraDispatcher {
             return err_msg("no such group");
         };
 
-        let extra_patch = match parse_group_extra(params.get("extra")) {
+        let extra_patch = match parse_group_extra_with_params(params) {
             Ok(p) => p,
             Err(e) => return err_msg(&e),
         };
@@ -3455,6 +3782,9 @@ impl ZoraDispatcher {
                 return err_msg(&format!("cannot write groups: {e}"));
             }
             let _ = self.schedeval_at(now as i64).await;
+            if let Err(e) = self.reconcile_zora_block_at(now as i64).await {
+                return err_msg(&format!("cannot reconcile rules: {e}"));
+            }
             let _ = self.reconcile_zora_limit_at(now as i64).await;
             let _ = self.reconcile_zora_tag_at(now as i64).await;
             append_evlog(
@@ -3537,7 +3867,7 @@ impl ZoraDispatcher {
             self.invalidate_path(&blocked_path);
         }
 
-        if let Err(e) = self.reconcile_zora_block().await {
+        if let Err(e) = self.reconcile_zora_block_at(now as i64).await {
             return err_msg(&format!("cannot reconcile rules: {e}"));
         }
         let _ = self.reconcile_zora_limit_at(now as i64).await;
@@ -4033,12 +4363,16 @@ impl ZoraDispatcher {
         let mut want: BTreeMap<String, String> = BTreeMap::new();
         let mut want_pol: HashMap<String, BlockPolicy> = HashMap::new();
         let mut groups_dirty = false;
+        let mut has_sched_lan_iso = false;
 
         // 1) Active group-bound schedules (honoring & auto-clearing curfew_snooze_until)
         for grp in &mut groups {
             let Some(obj) = grp.as_object_mut() else {
                 continue;
             };
+            if parse_group_lan_isolate_mode_lenient(obj.get("lan_isolate_mode")) == "scheduled" {
+                has_sched_lan_iso = true;
+            }
             let snooze_until = val_u64_opt(obj.get("curfew_snooze_until")).unwrap_or(0);
             if snooze_until > 0 {
                 if now_ts >= 0 && (now_ts as u64) < snooze_until {
@@ -4205,7 +4539,9 @@ impl ZoraDispatcher {
                 return err_msg(&format!("cannot write state: {e}"));
             }
             self.invalidate_path(&blocked_path);
-            if let Err(e) = self.reconcile_zora_block().await {
+        }
+        if changed || has_sched_lan_iso || groups_dirty {
+            if let Err(e) = self.reconcile_zora_block_at(now_ts).await {
                 return err_msg(&format!("cannot reconcile rules: {e}"));
             }
         }
@@ -4456,8 +4792,8 @@ impl ZoraDispatcher {
             Ok(v) => v,
             Err(e) => return err_msg(&format!("sync failed: {e}")),
         };
-        let (_, has_grp_limit, _, has_grp_app) = self.groups_policy_flags();
-        let has_limits = has_grp_limit
+        let grp_flags = self.groups_policy_flags();
+        let has_limits = grp_flags.has_any_limit
             || read_json_object_fresh(&self.state_path("limits.json"))
                 .get("rules")
                 .and_then(Value::as_array)
@@ -4467,7 +4803,7 @@ impl ZoraDispatcher {
         } else {
             None
         };
-        if has_grp_app {
+        if grp_flags.has_any_app {
             let _ = self.reconcile_zora_tag().await;
         }
 
@@ -6356,5 +6692,441 @@ mod tests {
             .unwrap();
         assert_eq!(guest2["auto_enrolled_count"], 0);
         assert_eq!(guest2["auto_enrolled_macs"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn test_lan_isolate_mode_parsing_persistence_and_grouplist_active() {
+        // Lenient parser: valid values + unknown/null -> "off"
+        assert_eq!(parse_group_lan_isolate_mode_lenient(None), "off");
+        assert_eq!(parse_group_lan_isolate_mode_lenient(Some(&json!(null))), "off");
+        assert_eq!(parse_group_lan_isolate_mode_lenient(Some(&json!(""))), "off");
+        assert_eq!(parse_group_lan_isolate_mode_lenient(Some(&json!("off"))), "off");
+        assert_eq!(
+            parse_group_lan_isolate_mode_lenient(Some(&json!("ALWAYS"))),
+            "always"
+        );
+        assert_eq!(
+            parse_group_lan_isolate_mode_lenient(Some(&json!("scheduled"))),
+            "scheduled"
+        );
+        assert_eq!(
+            parse_group_lan_isolate_mode_lenient(Some(&json!("bogus"))),
+            "off"
+        );
+        assert_eq!(parse_group_lan_isolate_mode_lenient(Some(&json!(123))), "off");
+
+        let td = TestDir::new("lan-iso-mode");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        // Strict RPC rejects invalid lan_isolate_mode
+        let bad = disp
+            .rpc_groupadd(&json!({
+                "name": "BadIso",
+                "extra": r#"{"lan_isolate_mode":"never"}"#
+            }))
+            .await;
+        assert_eq!(bad["success"], false);
+        assert!(bad["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lan_isolate_mode"));
+
+        // Schedule: Monday 20:00..23:00 (2026-12-28 is Monday)
+        let sched = disp
+            .rpc_schedadd(&json!({
+                "name": "EveningIso",
+                "days": [1],
+                "start": "20:00",
+                "stop": "23:00"
+            }))
+            .await;
+        let sid = sched["id"].as_u64().unwrap();
+
+        // Group 1: default ("off")
+        let g_off = disp
+            .rpc_groupadd(&json!({
+                "name": "DefaultOff",
+                "macs": "aa:bb:cc:dd:ee:80"
+            }))
+            .await;
+        assert_eq!(g_off["success"], true);
+        assert_eq!(g_off["lan_isolate_mode"], "off");
+
+        // Group 2: "always"
+        let g_always = disp
+            .rpc_groupadd(&json!({
+                "name": "GuestAlways",
+                "macs": "aa:bb:cc:dd:ee:81",
+                "extra": r#"{"preset":"guest","lan_isolate_mode":"always"}"#
+            }))
+            .await;
+        assert_eq!(g_always["success"], true);
+        assert_eq!(g_always["lan_isolate_mode"], "always");
+        let gid_always = g_always["id"].as_u64().unwrap();
+
+        // groupset without extra preserves lan_isolate_mode
+        let gset = disp
+            .rpc_groupset(&json!({
+                "id": gid_always,
+                "name": "GuestAlwaysRenamed"
+            }))
+            .await;
+        assert_eq!(gset["success"], true);
+
+        // Group 3: "scheduled"
+        let g_sched = disp
+            .rpc_groupadd(&json!({
+                "name": "IoTSched",
+                "macs": "aa:bb:cc:dd:ee:82",
+                "schedules": [sid],
+                "extra": r#"{"preset":"iot","lan_isolate_mode":"scheduled"}"#
+            }))
+            .await;
+        assert_eq!(g_sched["success"], true);
+        assert_eq!(g_sched["lan_isolate_mode"], "scheduled");
+        let gid_sched = g_sched["id"].as_u64().unwrap();
+
+        let mon_1900 = make_local_ts(2026, 12, 28, 19, 0);
+        let mon_2100 = make_local_ts(2026, 12, 28, 21, 0);
+
+        // Outside schedule (19:00): off=false, always=true, scheduled=false
+        let gl_out = disp.build_grouplist_at(mon_1900);
+        assert_eq!(gl_out["groups"][0]["lan_isolate_mode"], "off");
+        assert_eq!(gl_out["groups"][0]["lan_isolate_active"], false);
+        assert_eq!(gl_out["groups"][1]["name"], "GuestAlwaysRenamed");
+        assert_eq!(gl_out["groups"][1]["lan_isolate_mode"], "always");
+        assert_eq!(gl_out["groups"][1]["lan_isolate_active"], true);
+        assert_eq!(gl_out["groups"][2]["lan_isolate_mode"], "scheduled");
+        assert_eq!(gl_out["groups"][2]["lan_isolate_active"], false);
+
+        // Inside schedule (21:00): off=false, always=true, scheduled=true
+        let gl_in = disp.build_grouplist_at(mon_2100);
+        assert_eq!(gl_in["groups"][0]["lan_isolate_active"], false);
+        assert_eq!(gl_in["groups"][1]["lan_isolate_active"], true);
+        assert_eq!(gl_in["groups"][2]["lan_isolate_active"], true);
+
+        // Snooze scheduled group at 21:00 for 30m -> scheduled becomes false during snooze
+        let snz = disp
+            .curfewsnooze_at(&json!({"id": gid_sched, "minutes": 30}), mon_2100 as u64)
+            .await;
+        assert_eq!(snz["success"], true);
+        let gl_snz = disp.build_grouplist_at(mon_2100 + 10 * 60);
+        assert_eq!(gl_snz["groups"][1]["lan_isolate_active"], true);
+        assert_eq!(gl_snz["groups"][2]["lan_isolate_active"], false);
+
+        // After snooze expires (21:30): scheduled becomes true again
+        let gl_exp = disp.build_grouplist_at(mon_2100 + 30 * 60);
+        assert_eq!(gl_exp["groups"][2]["lan_isolate_active"], true);
+
+        // Cancel snooze explicitly via minutes=0 -> immediate true
+        let _ = disp
+            .curfewsnooze_at(&json!({"id": gid_sched, "minutes": 60}), mon_2100 as u64)
+            .await;
+        assert_eq!(
+            disp.build_grouplist_at(mon_2100 + 60)["groups"][2]["lan_isolate_active"],
+            false
+        );
+        let cancel = disp
+            .curfewsnooze_at(&json!({"id": gid_sched, "minutes": 0}), (mon_2100 + 120) as u64)
+            .await;
+        assert_eq!(cancel["success"], true);
+        assert_eq!(
+            disp.build_grouplist_at(mon_2100 + 120)["groups"][2]["lan_isolate_active"],
+            true
+        );
+
+        // Top-level lan_isolate_mode fallback works for both groupadd and groupset
+        let g_top = disp
+            .rpc_groupadd(&json!({
+                "name": "TopLevelIso",
+                "macs": "aa:bb:cc:dd:ee:83",
+                "lan_isolate_mode": "always"
+            }))
+            .await;
+        assert_eq!(g_top["success"], true);
+        assert_eq!(g_top["lan_isolate_mode"], "always");
+        let gid_top = g_top["id"].as_u64().unwrap();
+
+        let g_top_set = disp
+            .rpc_groupset(&json!({
+                "id": gid_top,
+                "lan_isolate_mode": "off"
+            }))
+            .await;
+        assert_eq!(g_top_set["success"], true);
+        assert_eq!(
+            disp.build_grouplist_at(mon_2100)["groups"][3]["lan_isolate_mode"],
+            "off"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lan_isolate_nft_rendering_tproxy_safe_allow_dests_and_exemptions() {
+        let td = TestDir::new("lan-iso-nft");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        fs::write(
+            state.join("trusted_proxies.json"),
+            json!({ "192.168.1.2": true }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.join("whitelist.json"),
+            json!({ "macs": ["aa:bb:cc:dd:ee:93"] }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("dhcp.leases"),
+            "1900000000 aa:bb:cc:dd:ee:91 192.168.1.91 guest-phone *\n\
+             1900000000 aa:bb:cc:dd:ee:92 192.168.1.2 lucky-proxy *\n\
+             1900000000 aa:bb:cc:dd:ee:93 192.168.1.93 admin-mac *\n\
+             1900000000 aa:bb:cc:dd:ee:94 192.168.1.94 iot-cam *\n\
+             1900000000 02:42:ac:11:00:95 192.168.1.95 docker-guest *\n",
+        )
+        .unwrap();
+
+        // Feed Docker LAA MACs into DeviceResolver (including one pointing to trusted proxy)
+        {
+            let mut resolver = disp.device_resolver.lock().unwrap();
+            let now_inst = std::time::Instant::now();
+            crate::device_id_bridge::observe_device_ip(
+                &mut resolver,
+                "02:42:ac:11:00:95",
+                "192.168.1.95",
+                now_inst,
+            );
+            crate::device_id_bridge::observe_device_ip(
+                &mut resolver,
+                "02:42:ac:11:00:96",
+                "192.168.1.2",
+                now_inst,
+            );
+        }
+
+        // blocked.json, blocked_ips.json, ports.json are ALL empty!
+        let g = disp
+            .rpc_groupadd(&json!({
+                "name": "GuestLANIso",
+                "macs": "aa:bb:cc:dd:ee:91, aa:bb:cc:dd:ee:92, aa:bb:cc:dd:ee:93, aa:bb:cc:dd:ee:94, 02:42:ac:11:00:95, 02:42:ac:11:00:96",
+                "extra": json!({
+                    "preset": "guest",
+                    "lan_isolate_mode": "always",
+                    "allow_dests": ["192.168.1.50", "fd00::50"]
+                }).to_string()
+            }))
+            .await;
+        assert_eq!(g["success"], true, "groupadd failed: {g}");
+        let gid = g["id"].as_u64().unwrap();
+
+        let rec = disp.reconcile_zora_block().await.unwrap();
+        assert_eq!(rec["active"], true);
+        assert_eq!(rec["mac_count"], 0);
+        assert_eq!(rec["lan_isolate_count"], 3); // ee:91, ee:94, 02:42:...:95
+
+        let rule_file = tmp.join("90-zora-block.nft");
+        assert!(rule_file.exists(), "zora_block must be active for lan_isolate alone");
+        let nft = fs::read_to_string(&rule_file).unwrap();
+        assert!(!nft.contains('\r'), "nft ruleset must be LF-only");
+        assert!(nft.contains("table inet zora_block {"));
+
+        // Verify lan_iso_input_filter is honk TPROXY-safe (ONLY fib daddr type local)
+        let iso_in_filter = nft
+            .split("chain lan_iso_input_filter {")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .expect("lan_iso_input_filter missing");
+        assert!(iso_in_filter.contains("fib daddr type != local return"));
+        assert!(!iso_in_filter.contains("unicast"));
+        assert!(iso_in_filter.contains("ct state established,related accept"));
+        assert!(iso_in_filter.contains("udp dport { 67, 68, 546, 547 } accept"));
+        assert!(iso_in_filter.contains(
+            "icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept"
+        ));
+        assert!(iso_in_filter.contains("meta l4proto { tcp, udp } th dport 53 accept"));
+        assert!(iso_in_filter.contains("\tcounter reject"));
+
+        // Verify user_lan_iso_input members, Docker IP-mode safety, proxy & whitelist exemptions
+        let iso_in = nft
+            .split("chain user_lan_iso_input {")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .expect("user_lan_iso_input missing");
+        assert!(iso_in.contains("type filter hook input priority -1; policy accept;"));
+        assert!(iso_in.contains("ether saddr aa:bb:cc:dd:ee:91 jump lan_iso_input_filter"));
+        assert!(iso_in.contains("ether saddr aa:bb:cc:dd:ee:94 jump lan_iso_input_filter"));
+        assert!(
+            iso_in.contains("ip saddr 192.168.1.95 jump lan_iso_input_filter"),
+            "Docker LAA MAC must use safe single-IP match:\n{iso_in}"
+        );
+        assert!(
+            !iso_in.contains("ether saddr 02:42:ac:11:00:95"),
+            "Docker LAA MAC must never use ether saddr"
+        );
+        assert!(
+            !iso_in.contains("aa:bb:cc:dd:ee:92")
+                && !iso_in.contains("192.168.1.2")
+                && !iso_in.contains("02:42:ac:11:00:96"),
+            "trusted proxy must NEVER be isolated:\n{iso_in}"
+        );
+        assert!(
+            !iso_in.contains("aa:bb:cc:dd:ee:93"),
+            "whitelisted MAC must be skipped:\n{iso_in}"
+        );
+
+        // Verify lan_iso_fwd_filter
+        let iso_fwd_filter = nft
+            .split("chain lan_iso_fwd_filter {")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .expect("lan_iso_fwd_filter missing");
+        assert!(iso_fwd_filter.contains("ct state established,related accept"));
+        assert!(iso_fwd_filter.contains(
+            "ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } counter reject"
+        ));
+        assert!(iso_fwd_filter.contains("ip6 daddr { fc00::/7, fe80::/10 } counter reject"));
+        assert!(iso_fwd_filter.contains("oifname \"br-lan\" counter reject"));
+
+        // Verify user_lan_iso_forward: allow_dests precede jump, IPv4-only mexpr never mixes ip6 daddr
+        let iso_fwd = nft
+            .split("chain user_lan_iso_forward {")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .expect("user_lan_iso_forward missing");
+        assert!(iso_fwd.contains("type filter hook forward priority -1; policy accept;"));
+        let pos_v4_allow = iso_fwd
+            .find("ether saddr aa:bb:cc:dd:ee:91 ip daddr { 192.168.1.50 } accept")
+            .expect("v4 allow_dests missing in user_lan_iso_forward");
+        let pos_v6_allow = iso_fwd
+            .find("ether saddr aa:bb:cc:dd:ee:91 ip6 daddr { fd00::50 } accept")
+            .expect("v6 allow_dests missing in user_lan_iso_forward");
+        let pos_jump = iso_fwd
+            .find("ether saddr aa:bb:cc:dd:ee:91 jump lan_iso_fwd_filter")
+            .expect("lan_iso_fwd_filter jump missing");
+        assert!(pos_v4_allow < pos_jump, "v4 allow_dests must precede jump");
+        assert!(pos_v6_allow < pos_jump, "v6 allow_dests must precede jump");
+        assert!(iso_fwd.contains("ip saddr 192.168.1.95 ip daddr { 192.168.1.50 } accept"));
+        assert!(
+            !iso_fwd.contains("ip saddr 192.168.1.95 ip6 daddr"),
+            "must never mix ip saddr and ip6 daddr in one nft rule"
+        );
+
+        // Blocking ee:94 in blocked.json skips it from user_lan_iso_* so blocked.json takes precedence
+        assert_eq!(
+            disp.rpc_block(&json!({"mac": "aa:bb:cc:dd:ee:94"})).await["success"],
+            true
+        );
+        let nft_blk = fs::read_to_string(&rule_file).unwrap();
+        let pre_in = nft_blk
+            .split("chain user_pre_input {")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .unwrap();
+        let iso_in2 = nft_blk
+            .split("chain user_lan_iso_input {")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .unwrap();
+        let iso_fwd2 = nft_blk
+            .split("chain user_lan_iso_forward {")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .unwrap();
+        assert!(pre_in.contains("aa:bb:cc:dd:ee:94"));
+        assert!(
+            !iso_in2.contains("aa:bb:cc:dd:ee:94") && !iso_fwd2.contains("aa:bb:cc:dd:ee:94"),
+            "device in blocked.json must be skipped in user_lan_iso_*"
+        );
+        assert!(iso_in2.contains("aa:bb:cc:dd:ee:91"));
+
+        // Turning off lan_isolate_mode and unblocking ee:94 unloads table inet zora_block cleanly
+        assert_eq!(
+            disp.rpc_groupset(&json!({
+                "id": gid,
+                "extra": r#"{"lan_isolate_mode":"off"}"#
+            }))
+            .await["success"],
+            true
+        );
+        assert_eq!(
+            disp.rpc_unblock(&json!({"mac": "aa:bb:cc:dd:ee:94"})).await["success"],
+            true
+        );
+        assert!(
+            !rule_file.exists(),
+            "zora_block rule file must be removed when no rules remain"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lan_isolate_scheduled_transitions_and_snooze_reconcile() {
+        let td = TestDir::new("lan-iso-sched");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        let sched = disp
+            .rpc_schedadd(&json!({
+                "name": "NightGuest",
+                "days": [1],
+                "start": "20:00",
+                "stop": "23:00"
+            }))
+            .await;
+        let sid = sched["id"].as_u64().unwrap();
+
+        let g = disp
+            .rpc_groupadd(&json!({
+                "name": "SchedIsoGroup",
+                "macs": "aa:bb:cc:dd:ee:97",
+                "schedules": [sid],
+                "extra": r#"{"lan_isolate_mode":"scheduled"}"#
+            }))
+            .await;
+        assert_eq!(g["success"], true);
+        let gid = g["id"].as_u64().unwrap();
+
+        // Keep blocked.json empty regardless of wall-clock day/time when tests run.
+        let _ = fs::remove_file(state.join("blocked.json"));
+        let _ = fs::remove_file(tmp.join("90-zora-block.nft"));
+
+        let mon_1900 = make_local_ts(2026, 12, 28, 19, 0);
+        let mon_2100 = make_local_ts(2026, 12, 28, 21, 0);
+        let rule_file = tmp.join("90-zora-block.nft");
+
+        // Outside schedule window -> inactive, no table emitted
+        let r_off = disp.reconcile_zora_block_at(mon_1900).await.unwrap();
+        assert_eq!(r_off["active"], false);
+        assert_eq!(r_off["lan_isolate_count"], 0);
+        assert!(!rule_file.exists());
+
+        // Inside schedule window -> active, user_lan_iso_* emitted
+        let r_on = disp.reconcile_zora_block_at(mon_2100).await.unwrap();
+        assert_eq!(r_on["active"], true);
+        assert_eq!(r_on["lan_isolate_count"], 1);
+        let nft_on = fs::read_to_string(&rule_file).unwrap();
+        assert!(nft_on.contains("chain user_lan_iso_input {"));
+        assert!(nft_on.contains("ether saddr aa:bb:cc:dd:ee:97 jump lan_iso_input_filter"));
+        assert!(nft_on.contains("chain user_lan_iso_forward {"));
+
+        // Snooze at 21:00 -> immediately removes scheduled lan_isolate rules
+        let snz = disp
+            .curfewsnooze_at(&json!({"id": gid, "minutes": 30}), mon_2100 as u64)
+            .await;
+        assert_eq!(snz["success"], true);
+        assert!(
+            !rule_file.exists(),
+            "snoozing scheduled lan_isolate group must unload zora_block when no other rules exist"
+        );
+
+        // Delete group -> stays cleanly unloaded
+        assert_eq!(
+            disp.rpc_groupdel(&json!({"id": gid})).await["success"],
+            true
+        );
+        assert!(!rule_file.exists());
     }
 }
