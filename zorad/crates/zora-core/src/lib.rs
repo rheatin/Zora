@@ -248,6 +248,7 @@ pub const KNOWN_WRITE_RPCS: &[&str] = &[
     "devicemerge",
     "devicemergeundo",
     "devicepinmode",
+    "deviceforget",
     "backupcreate",
     "backuprestore",
 ];
@@ -625,6 +626,10 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("devicemerge", vec![s("src_id"), s("dst_id")]),
         MethodSpec::new("devicemergeundo", vec![s("alias_key"), s("src_id")]),
         MethodSpec::new("devicepinmode", vec![s("id"), s("mode")]),
+        MethodSpec::new(
+            "deviceforget",
+            vec![s("ip"), s("mac"), s("id"), s("device_id"), s("force")],
+        ),
         MethodSpec::new("backupcreate", vec![s("kind")]),
         MethodSpec::new("backuprestore", vec![s("kind"), s("source")]),
         // Internal-Only Local ubus Methods (10 — NEVER exposed externally on :9530)

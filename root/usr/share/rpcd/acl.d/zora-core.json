@@ -175,6 +175,7 @@
 					"devicemerge",
 					"devicemergeundo",
 					"devicepinmode",
+					"deviceforget",
 					"backupcreate",
 					"backuprestore"
 				]

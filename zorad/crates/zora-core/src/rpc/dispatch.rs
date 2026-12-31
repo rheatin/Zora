@@ -181,6 +181,7 @@ impl ZoraDispatcher {
             "storagepolicyset" => Box::pin(async move { Ok(self.rpc_storagepolicyset(&params).await) }),
             "backupcreate" => Box::pin(async move { Ok(self.rpc_backupcreate(&params).await) }),
             "backuprestore" => Box::pin(async move { Ok(self.rpc_backuprestore(&params).await) }),
+            "deviceforget" => Box::pin(async move { Ok(self.rpc_deviceforget(&params).await) }),
             "trafficreset" => Box::pin(async move { Ok(self.rpc_trafficreset().await) }),
             "wallpaperrefresh" => Box::pin(async move { Ok(self.rpc_wallpaperrefresh(&params).await) }),
             "updateapply" => Box::pin(async move { Ok(self.rpc_updateapply(&params).await) }),
