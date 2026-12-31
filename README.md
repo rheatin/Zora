@@ -68,7 +68,7 @@ Zora 由三个边界清晰、可按需组合的组件构成，互不绑死：
 - **四向实时遥测与 3 通道非阻塞调度** — 直连/代理 × 上/下行实时波形、离线世界拓扑、24 小时设备上下线动态，任意时间点一键下钻设备、应用、连接与 DNS；**Lane A/B/C 三通道调度器**（跨 tick 绕开 LuCI `rpc.batch()` 队头阻塞）将慢插件彻底隔离于 `1s` 实时采样之外。
 - **精准规则与零中断防护** — 独立 `nftables` 表（`inet zora_block` / `zora_limit` / `zora_tag`）与 `dnsmasq SIGHUP` 热加载，原子批处理 `nft -c -f -` 校验，绝不触发 `fw4 reload`。
 - **双仓库完全解耦的签名模块生态** — 核心宿主仓库 **`rheatin/Zora`** 与外部插件仓库 [**`rheatin/zora-modules`**](https://github.com/rheatin/zora-modules) 100% 物理分离（宿主核心与 UI **零硬编码插件代码**）；支持**多源目录（`index.json`）**、版本历史定向安装/回滚（`prev_version`）、卸载默认保留 `data/`，以及**仅限官方签名包的 `luci/*.js` 同包热下发**。
-- **开放外部面板 API 与独立 `:9530` 面板壳** — 内置 `:9530` HTTP/WebSocket API（OpenAPI 3.1.0，**11 条实时 `/api/v1/*` 路由** + 可选 `/` 零冗余独立面板壳，含原生文件上传/备份下载、**177 个 RPC**：`72` 读 + `95` 写 = `167` 外部 RPC，`10` 内部方法严禁外部调用；Token 权限隔离、`1 Hz` RFC 7396 增量推送与 `auth_ok`/一次性票据鉴权）；无代理、无 `qosmate`、无 `tcpdump` 均可优雅降级，支持 `luci-theme-bootstrap` 一键回退与 `zorad doctor` 服务诊断。
+- **开放外部面板 API 与独立 `:9530` 面板壳** — 内置 `:9530` HTTP/WebSocket API（OpenAPI 3.1.0，**11 条实时 `/api/v1/*` 路由** + 可选 `/` 零冗余独立面板壳，含原生文件上传/备份下载、**177 个 RPC**：`72` 读 + `95` 写 = `167` 外部 RPC，`10` 内部方法严禁外部调用；Token 权限隔离、`1 Hz` RFC 7396 增量推送与 `auth_ok`/一次性票据鉴权）；无代理或无 `qosmate` 均可优雅降级，支持 `luci-theme-bootstrap` 一键回退与 `zorad doctor` 服务诊断。
 
 ---
 
@@ -210,6 +210,29 @@ opkg install wireguard-tools
 </details>
 
 <details>
+<summary><strong>代理内核与可选插件能力矩阵（不同引擎口径）</strong></summary>
+
+`zorad` 自动探测当前代理内核并按能力降级；无代理或其他可选插件时均不影响基础运行：
+
+| 代理内核 / 外部组件 | 探测方式 | 实时连接 / 策略组 / 节点切换 | 自动直连（`Auto-Direct`） | 指定域名分流至任意策略组 | 备注与限制 |
+|---|---|---|---|---|---|
+| **`honk`**（推荐，完整口径） | 原生 `:9527` + 可选 Clash `:9090` 四元组拼接 | 完整支持（含节点延迟与叶子节点名） | 原生 API 写入 `# [autodirect]` | 支持（写入 `# [zora-manual-routes]`） | eBPF TPROXY 会终结 TCP 并重建出站 socket，代理 TCP 不生效每应用 DSCP |
+| **`OpenClash` / `Nikki` / `Mihomo`** | Clash 兼容 API（`external-controller`） | 支持（`/connections`、`/proxies`、延迟历史、`PUT /proxies/{group}`） | 支持写入 `rule-providers` YAML（需先在配置中挂载 `zora-autodirect`） | 暂不支持（仅支持分流至 `AutoDirect` / `DIRECT`） | 节点与连接数据取决于 Clash 兼容 API；代理 TCP 同样不生效每应用 DSCP |
+| **`sing-box` / `HomeProxy`** | Clash 兼容 API（需开启 `clash_api`） | 支持（依赖 Clash 兼容 API 暴露范围） | 支持写入 `version: 2` JSON rule-set（需先挂载对应 rule-set） | 暂不支持（仅支持分流至 `AutoDirect` / `DIRECT`） | 未开启 `clash_api` 时仅保留直连 `ctnetlink` 遥测 |
+| **无代理（`none`）** | 默认 | 隐藏代理曲线 / 弧线 / 策略组 | 不可用 | 不可用 | 完整保留直连四向遥测、被动 DNS、终端管理与 `nftables` 防护 |
+
+| 可选外部插件 / 模块 | 对应功能 | 未安装时的降级行为 |
+|---|---|---|
+| **`qosmate`** | `QoS` 卡片（5 级 HFSC/CAKE 队列占比、DSCP 标记流） | 自动隐藏/跳过队列统计；**仅对直连或绕过代理流量生效** |
+| **`lucky`** | 反向代理探测与状态展示 | 仅隐藏 `lucky` 状态；经反代访问时需执行 `zorad realip-patch` 以还原真实客户端 IP |
+| **`wireguard-tools`** | 设置 → 隧道（WG）中生成密钥对 | 仍可查看现有 WG 状态，仅禁用 UI 密钥生成 |
+| **`zora.ap.ssh`**（L2 模块） | `APs` 卡片（健康/射频/流向拓扑）及终端无线徽章 | 不加载模块，终端卡片不显示无线频段徽章 |
+
+> **实机口径说明**：以上矩阵严格依据当前 `zorad` 源码实现口径整理；`honk` 与 `qosmate` 为主测试基线，`OpenClash` / `Nikki` / `Mihomo` / `sing-box` 多内核实机联调结果将随测试完成继续同步至此表。
+
+</details>
+
+<details>
 <summary><strong>功能全景（15 张 Bento 卡片 · 7 个抽屉 · 9 栏设置）</strong></summary>
 
 **仪表盘卡片（默认显示 13 张；`QoS` 与 `无线 APs` 为按需启用）**
@@ -227,7 +250,7 @@ opkg install wireguard-tools
 | 连接 `Flows` | 实时四元组流、协议筛选（`TCP / UDP / QUIC / ICMP`）与 `QUIC` 徽章、冻结、行内归类、一键封禁域名/IP | 无代理仅直连 conntrack |
 | 自动直连 `Auto-Direct` | 内置 L1 模块（`zora.autodirect`）巡检兜底域名、直连测速、加入直连或指定策略组 | 写入需 `honk` 或兼容规则集；其他代理只读 |
 | 安全 `Security` | 登录审计、待审新设备、24h 攻击源 GeoIP、规则对账 | 反代真实 IP 需 `zorad realip-patch` |
-| 域名 `Domains` | DNSSEC、被动学习样本、拦截排行（`1h–All`）与放行 | 样本需 eBPF / `logqueries` / `tcpdump` |
+| 域名 `Domains` | DNSSEC、被动学习样本、拦截排行（`1h–All`）与放行 | 样本需 eBPF TCX / `AF_PACKET` cBPF / dnsmasq `logqueries` |
 | 宵禁 `Curfew` | 设备分组、三档隔离范围、永久/定时断网、端口模板 | `inet zora_block` 开箱即用 |
 | 队列 `QoS` *(opt-in)* | 5 级 HFSC/CAKE 队列占比、DSCP 标记流与直连规则 | 需 `qosmate`；仅对直连流量生效 |
 | 无线 `APs` *(opt-in)* | UniFi 风格 AP 健康 KPI、射频负载占比条、默认收起的终端明细、`列表 \| 流向` 拓扑，并向「终端」卡片发布无线频段标识 | 需从 `rheatin/zora-modules` 安装 `zora.ap.ssh`（同包签名热下发 `luci/ap_ssh.js`） |

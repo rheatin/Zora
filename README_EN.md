@@ -68,7 +68,7 @@ Zora is split into three clean, independently deployable layers:
 - **4-way telemetry & 3-lane non-blocking scheduler** — Mirrored direct/proxy × up/down waveform, offline world topology, 24h presence timeline, and click-to-inspect device/app/flow/DNS slices; **Lane A/B/C scheduling** defers external plugin polls outside the tick to bypass LuCI `rpc.batch()` head-of-line blocking and keep `1s` sampling rock-solid.
 - **Zero-disruption firewall reconciliation** — Standalone `nftables` tables (`inet zora_block` / `zora_limit` / `zora_tag`), atomic `nft -c -f -` validated batches, and `dnsmasq SIGHUP` reloads — never calls `fw4 reload`.
 - **Two-repo decoupled signed module ecosystem** — Host core **`rheatin/Zora`** and plugin center [**`rheatin/zora-modules`**](https://github.com/rheatin/zora-modules) are 100% physically separated (**zero hardcoded plugin code** in the host UI); supports **multi-source `index.json` catalogs**, targeted version-history install/rollback (`prev_version`), uninstall preserving `data/` by default, and **official-signature-only `luci/*.js` same-package hot-delivery**.
-- **External Panel API & standalone `:9530` shell** — Built-in `:9530` HTTP/WS API (OpenAPI 3.1.0, **11 live `/api/v1/*` routes** plus optional `/` zero-duplication standalone panel shell with native upload/backup download, **177 RPCs**: `72` read-only + `95` admin write = `167` external RPCs, `10` internal-only blocked), scoped tokens, `auth_ok` / single-use ticket auth, and `1 Hz` RFC 7396 deltas; runs cleanly without proxy engines, `qosmate`, or `tcpdump` with instant `luci-theme-bootstrap` fallback and `zorad doctor`.
+- **External Panel API & standalone `:9530` shell** — Built-in `:9530` HTTP/WS API (OpenAPI 3.1.0, **11 live `/api/v1/*` routes** plus optional `/` zero-duplication standalone panel shell with native upload/backup download, **177 RPCs**: `72` read-only + `95` admin write = `167` external RPCs, `10` internal-only blocked), scoped tokens, `auth_ok` / single-use ticket auth, and `1 Hz` RFC 7396 deltas; runs cleanly without proxy engines or `qosmate` with instant `luci-theme-bootstrap` fallback and `zorad doctor`.
 
 ---
 
@@ -210,6 +210,29 @@ opkg install wireguard-tools
 </details>
 
 <details>
+<summary><strong>Proxy engines &amp; optional plugin capability matrix</strong></summary>
+
+`zorad` auto-detects the active proxy core and degrades cleanly when proxy engines or optional plugins are absent:
+
+| Proxy Engine | Detection | Live Flows / Groups / Node Switch | Auto-Direct (`Auto-Direct`) | Custom Domain → Arbitrary Group | Notes &amp; Limits |
+|---|---|---|---|---|---|
+| **`honk`** (full parity) | Native `:9527` + optional Clash `:9090` 4-tuple join | Full support (incl. latency &amp; leaf node names) | Native API splice (`# [autodirect]`) | Supported (`# [zora-manual-routes]`) | eBPF TPROXY terminates client TCP and opens a new outbound socket; per-app DSCP applies only to direct/bypassed traffic |
+| **`OpenClash` / `Nikki` / `Mihomo`** | Clash-compatible API (`external-controller`) | Supported (`/connections`, `/proxies`, delay history, `PUT /proxies/{group}`) | Writes `rule-providers` YAML (requires mounted `zora-autodirect` provider) | Not supported yet (`AutoDirect` / `DIRECT` only) | Telemetry depends on the Clash-compatible API; per-app DSCP likewise does not apply to proxied TCP |
+| **`sing-box` / `HomeProxy`** | Clash-compatible API (requires `clash_api`) | Supported (within Clash API surface) | Writes `version: 2` JSON rule-set (requires mounted rule-set) | Not supported yet (`AutoDirect` / `DIRECT` only) | Falls back to direct `ctnetlink` telemetry when `clash_api` is disabled |
+| **No proxy (`none`)** | Default | Hides proxy curves, arcs &amp; groups | Unavailable | Unavailable | Keeps direct 4-way telemetry, passive DNS, client control &amp; `nftables` blocking |
+
+| Optional Plugin / Module | Feature Enabled | Fallback When Absent |
+|---|---|---|
+| **`qosmate`** | `QoS` card (5-tier HFSC/CAKE queue share &amp; DSCP flows) | Queue stats hidden; **applies to direct/bypassed traffic only** |
+| **`lucky`** | Reverse-proxy detection &amp; status | Status hidden; run `zorad realip-patch` to restore real client IPs behind a proxy |
+| **`wireguard-tools`** | In-UI WG keypair generation | Existing WG state remains readable; keygen disabled |
+| **`zora.ap.ssh`** (L2 module) | `APs` card (health/radios/Flow) &amp; wireless badges on `Clients` | Module omitted; no wireless badges on `Clients` |
+
+> **Verification scope**: This matrix reflects the current `zorad` source implementation. `honk` + `qosmate` are the primary live baseline; multi-engine router verification results (`OpenClash` / `Nikki` / `Mihomo` / `sing-box`) will be synced here as live tests complete.
+
+</details>
+
+<details>
 <summary><strong>Feature matrix (15 Bento cards · 7 drawers · 9 settings tabs)</strong></summary>
 
 **Dashboard cards (13 visible by default; `QoS` and `APs` are opt-in)**
@@ -227,7 +250,7 @@ opkg install wireguard-tools
 | `Flows` | Live 4-tuple flows, protocol filter (`TCP / UDP / QUIC / ICMP`) &amp; `QUIC` badge, freeze, inline classify, Block Host/IP | Conntrack-only without proxy |
 | `Auto-Direct` | Built-in L1 module (`zora.autodirect`) fallback discovery, direct probing, group routing | Writes need `honk` or compatible rule sets; read-only otherwise |
 | `Security` | Login audit, unknown device inbox, 24h WAN attack GeoIP | Real IP behind proxy needs `zorad realip-patch` |
-| `Domains` | DNSSEC, passive DNS samples, blocked hits (`1h–All`) | Samples need eBPF / `logqueries` / `tcpdump` |
+| `Domains` | DNSSEC, passive DNS samples, blocked hits (`1h–All`) | Samples need eBPF TCX / `AF_PACKET` cBPF / dnsmasq `logqueries` |
 | `Curfew` | Groups, 3 isolation scopes, permanent/scheduled blocks | `inet zora_block` OOB |
 | `QoS` *(opt-in)* | 5-tier HFSC/CAKE share, DSCP marked flows, direct rules | Needs `qosmate`; direct flows only |
 | `APs` *(opt-in)* | UniFi-style AP health KPIs, per-radio load share bars, collapsed-by-default station details, `List \| Flow` topology, publishes wireless badges to `Clients` | Install `zora.ap.ssh` from `rheatin/zora-modules` (hot-delivers signed `luci/ap_ssh.js`) |
