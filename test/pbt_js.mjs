@@ -5886,6 +5886,39 @@ check('P6.50 Honk-vs-OpenClash UI parity: dynamic labels, proxy start commands, 
 	);
 });
 
+check('P6.52 App Duration Quotas: categories, custom app mix, exceeded actions, bonus & Guard UI', () => {
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const guardSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/guard.js'), 'utf8');
+	const notifySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/notify.js'), 'utf8');
+	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const mockSrc = fs.readFileSync(path.join(REPO_ROOT, 'demo/mock-data.js'), 'utf8');
+	const coreAcl = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'root/usr/share/rpcd/acl.d/zora-core.json'), 'utf8'));
+	const themeAcl = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/root/usr/share/rpcd/acl.d/luci-theme-zora.json'), 'utf8'));
+	const rustSrc = fs.readFileSync(path.join(REPO_ROOT, 'zorad/crates/zora-core/src/app_quotas.rs'), 'utf8');
+
+	for (const m of ['callAppQuotaList', 'callAppQuotaSet', 'callAppQuotaDel', 'callAppQuotaBonus']) {
+		assert.ok(rpcSrc.includes(m), `rpc.js missing ${m}`);
+		assert.equal(typeof zrpc[m], 'function', `zrpc.${m} must be exported`);
+	}
+	for (const acl of [coreAcl['zora-core'], themeAcl['luci-theme-zora']]) {
+		assert.ok(acl.read.ubus['zora.core'].includes('appquotalist'), 'ACL read missing appquotalist');
+		for (const w of ['appquotaset', 'appquotadel', 'appquotabonus']) {
+			assert.ok(acl.write.ubus['zora.core'].includes(w), `ACL write missing ${w}`);
+		}
+	}
+	for (const token of [
+		'zora-guard-quota-card', 'zora-g-aq-cats', 'zora-g-aq-app-in', 'zora-g-aq-action',
+		'data-aq-bonus', 'data-aq-bonus-reset', 'data-aq-toggle', 'callAppQuotaList',
+		'callAppQuotaSet', 'callAppQuotaDel', 'callAppQuotaBonus', '≥ 6 KB/min'
+	]) {
+		assert.ok(guardSrc.includes(token), `guard.js missing quota UI token: ${token}`);
+	}
+	assert.ok(notifySrc.includes('app_quota:'), 'notify.js must expose app_quota notification event');
+	assert.ok(cssSrc.includes('.zora-aq-rule') && cssSrc.includes('.zora-aq-fill.is-exceeded'), 'cascade.css missing .zora-aq-* styles');
+	assert.ok(mockSrc.includes("case 'appquotalist':") && mockSrc.includes("case 'appquotabonus':"), 'demo/mock-data.js missing app quota mocks');
+	assert.ok(rustSrc.includes('evaluate_app_quotas_on_tick') && rustSrc.includes('active_quota_enforcement') && rustSrc.includes('resolve_rule_apps'), 'app_quotas.rs missing core evaluator hooks');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

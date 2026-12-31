@@ -1087,6 +1087,94 @@
 		};
 	}
 
+	var APP_QUOTA_CATS = [
+		{ id: 'game', count: 3, apps: ['Steam', '王者荣耀', '和平精英'] },
+		{ id: 'social', count: 3, apps: ['微信', '小红书', 'Discord'] },
+		{ id: 'video', count: 3, apps: ['YouTube', 'Bilibili', 'Netflix'] },
+		{ id: 'ai', count: 2, apps: ['ChatGPT', 'Gemini'] }
+	];
+	var APP_QUOTA_RULES = [
+		{
+			id: 'q_games', name: '全游戏限制', enabled: true, target_type: 'device', target: '02:11:22:33:44:05',
+			categories: ['game'], apps: [], daily_limit_min: 60, bonus_min: 0, warn_pct: 80,
+			action: 'app_block', limit_kbps: 128, days: [1, 2, 3, 4, 5, 6, 7], used_min: 52
+		},
+		{
+			id: 'q_mix', name: '王者 + 小红书', enabled: true, target_type: 'group', target: 'g1',
+			categories: [], apps: ['王者荣耀', '小红书'], daily_limit_min: 45, bonus_min: 0, warn_pct: 80,
+			action: 'limit', limit_kbps: 256, days: [1, 2, 3, 4, 5], used_min: 48
+		}
+	];
+	function splitMockList(v) {
+		if (Array.isArray(v)) return v.map(function (x) { return String(x || '').trim(); }).filter(Boolean);
+		var s = String(v || '').trim();
+		if (!s) return [];
+		if (s.charAt(0) === '[') { try { var a = JSON.parse(s); if (Array.isArray(a)) return a.map(String).filter(Boolean); } catch (_e) {} }
+		return s.split(/[,\n]/).map(function (x) { return x.trim(); }).filter(Boolean);
+	}
+	function buildAppQuotaList() {
+		var today = new Date().toISOString().slice(0, 10);
+		var allApps = [];
+		APP_QUOTA_CATS.forEach(function (c) { c.apps.forEach(function (a) { if (allApps.indexOf(a) === -1) allApps.push(a); }); });
+		var rules = APP_QUOTA_RULES.map(function (r) {
+			var eff = Math.max(1, (Number(r.daily_limit_min) || 60) + (Number(r.bonus_min) || 0));
+			var used = Number(r.used_min) || 0;
+			var pct = Math.min(999, Math.floor((used * 100) / eff));
+			var resolved = {};
+			(r.categories || []).forEach(function (cid) {
+				APP_QUOTA_CATS.forEach(function (c) { if (c.id === cid) c.apps.forEach(function (a) { resolved[a] = true; }); });
+			});
+			(r.apps || []).forEach(function (a) { resolved[a] = true; });
+			var status = !r.enabled ? 'inactive' : (used >= eff ? 'exceeded' : (r.warn_pct > 0 && pct >= r.warn_pct ? 'warn' : 'ok'));
+			var tName = r.target;
+			if (r.target_type === 'group') {
+				var g = GROUPS.filter(function (x) { return x.id === r.target; })[0];
+				if (g) tName = g.name;
+			} else {
+				var d = DEVICES.filter(function (x) { return String(x.mac).toLowerCase() === String(r.target).toLowerCase(); })[0];
+				if (d) tName = d.name || d.host || d.ip;
+			}
+			return Object.assign({}, r, {
+				target_name: tName, resolved_apps_count: Object.keys(resolved).length,
+				effective_limit_min: eff, pct: pct, active_today: !!r.enabled, status: status
+			});
+		});
+		return { success: true, running: true, day: today, categories: APP_QUOTA_CATS, apps: allApps, rules: rules };
+	}
+	function mutateAppQuotaSet(p) {
+		var id = String(p.id || '').trim() || ('q_' + (APP_QUOTA_RULES.length + 1));
+		var days = splitMockList(p.days).map(Number).filter(function (n) { return n >= 1 && n <= 7; });
+		var next = {
+			id: id, name: String(p.name || '').trim(),
+			enabled: !(p.enabled === false || p.enabled === 'false' || p.enabled === '0'),
+			target_type: p.target_type === 'group' ? 'group' : 'device',
+			target: String(p.target || '').trim(),
+			categories: splitMockList(p.categories), apps: splitMockList(p.apps),
+			daily_limit_min: Math.max(5, Math.min(1440, Number(p.daily_limit_min) || 60)),
+			bonus_min: 0, warn_pct: Number(p.warn_pct != null ? p.warn_pct : 80) || 0,
+			action: String(p.action || 'app_block'), limit_kbps: Math.max(16, Number(p.limit_kbps) || 128),
+			days: days, used_min: 0
+		};
+		var idx = APP_QUOTA_RULES.findIndex(function (r) { return r.id === id; });
+		if (idx >= 0) { next.bonus_min = APP_QUOTA_RULES[idx].bonus_min; next.used_min = APP_QUOTA_RULES[idx].used_min; APP_QUOTA_RULES[idx] = next; }
+		else APP_QUOTA_RULES.push(next);
+		var res = buildAppQuotaList();
+		res.id = id;
+		return res;
+	}
+	function mutateAppQuotaDel(p) {
+		APP_QUOTA_RULES = APP_QUOTA_RULES.filter(function (r) { return r.id !== String(p.id || ''); });
+		return buildAppQuotaList();
+	}
+	function mutateAppQuotaBonus(p) {
+		var r = APP_QUOTA_RULES.filter(function (x) { return x.id === String(p.id || ''); })[0];
+		if (r) {
+			if (p.reset === true || p.reset === 'true' || p.reset === '1') r.bonus_min = 0;
+			else r.bonus_min = Math.min(720, (Number(r.bonus_min) || 0) + (Number(p.add_min) || 30));
+		}
+		return buildAppQuotaList();
+	}
+
 	window.__ZORA_DEMO_RPC__ = function (method, params) {
 		var p = params || {};
 		switch (method) {
@@ -1229,6 +1317,10 @@
 			case 'adguardstatus': return { success: true, running: true, enabled: true, feature_enabled: true, count: 113068, max_domains: 150000, paused: false, paused_until: 0, topology: { mode: 'honk_behind_dnsmasq', rule_mode: 'suffix' } };
 			case 'grouplist': return { success: true, running: true, groups: GROUPS };
 			case 'schedlist': return { success: true, running: true, schedules: [{ id: 's1', name: 'Weekday Night', days: [1, 2, 3, 4, 5], start: '00:30', stop: '06:30', enabled: true, mode: 'weekly', is_template: true }], rules: [{ id: 's1', name: 'Weekday Night', days: [1, 2, 3, 4, 5], start: '00:30', stop: '06:30', enabled: true, mode: 'weekly', is_template: true }] };
+			case 'appquotalist': return buildAppQuotaList();
+			case 'appquotaset': return mutateAppQuotaSet(p);
+			case 'appquotadel': return mutateAppQuotaDel(p);
+			case 'appquotabonus': return mutateAppQuotaBonus(p);
 			case 'portlist': return { success: true, running: true, rules: [{ id: 'p1', mac: '02:11:22:33:44:08', proto: 'udp', port: '123', note: 'NTP allow', enabled: true }, { id: 'p2', mac: '02:11:22:33:44:05', proto: 'udp', port: '3074', note: 'PSN voice', enabled: true }] };
 			case 'portpresets': return { success: true, running: true, presets: [] };
 			case 'qoslist': return { success: true, running: true, rules: QOS_RULES, levels: { ef: '1:11', cs5: '1:11', cs4: '1:12', af41: '1:12', cs0: '1:13', af11: '1:14', cs2: '1:14', cs1: '1:15' } };
