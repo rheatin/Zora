@@ -217,7 +217,7 @@ opkg install wireguard-tools
 | Proxy Engine | Detection | Live Flows / Groups / Node Switch | Auto-Direct (`Auto-Direct`) | Custom Domain → Arbitrary Group | Notes &amp; Limits |
 |---|---|---|---|---|---|
 | **`honk`** (full parity) | Native `:9527` + optional Clash `:9090` 4-tuple join | Full support (incl. latency &amp; leaf node names) | Native API splice (`# [autodirect]`) | Supported (`# [zora-manual-routes]`) | eBPF TPROXY terminates client TCP and opens a new outbound socket; per-app DSCP applies only to direct/bypassed traffic |
-| **`OpenClash` / `Nikki` / `Mihomo`** | Clash-compatible API (`external-controller`) | Supported (`/connections`, `/proxies`, delay history, `PUT /proxies/{group}`) | Writes `rule-providers` YAML (requires mounted `zora-autodirect` provider; allow `SAFE_PATHS` on OpenClash) | Not supported yet (`AutoDirect` / `DIRECT` only) | Per-app DSCP does not apply to proxied TCP; bypassed bare-IP direct flows under Fake-IP cannot reverse-lookup via passive DNS (3-mode `Redir-Host / Fake-IP / TUN` fixes pending merge) |
+| **`OpenClash` / `Nikki` / `Mihomo`** | Clash-compatible API (`external-controller`) | Supported (`/connections`, `/proxies`, delay history, `PUT /proxies/{group}`) | Writes `rule-providers` YAML (requires mounted `zora-autodirect` provider; allow `SAFE_PATHS` on OpenClash) | Not supported yet (`AutoDirect` / `DIRECT` only) | Accurately supports `Redir-Host / Fake-IP / TUN+Fake-IP` (with Fake-IP filtering &amp; eBPF TUN exclusion); per-app DSCP does not apply to proxied TCP, and bypassed bare-IP direct flows under Fake-IP cannot reverse-lookup via passive DNS |
 | **`sing-box` / `HomeProxy`** | Clash-compatible API (requires `clash_api`) | Supported (within Clash API surface) | Writes `version: 2` JSON rule-set (requires mounted rule-set) | Not supported yet (`AutoDirect` / `DIRECT` only) | Falls back to direct `ctnetlink` telemetry when `clash_api` is disabled |
 | **No proxy (`none`)** | Default | Hides proxy curves, arcs &amp; groups | Unavailable | Unavailable | Keeps direct 4-way telemetry, passive DNS, client control &amp; `nftables` blocking |
 
@@ -228,7 +228,7 @@ opkg install wireguard-tools
 | **`wireguard-tools`** | In-UI WG keypair generation | Existing WG state remains readable; keygen disabled |
 | **`zora.ap.ssh`** (L2 module) | `APs` card (health/radios/Flow) &amp; wireless badges on `Clients` | Module omitted; no wireless badges on `Clients` |
 
-> **Verification scope**: `honk` + `qosmate` and `SQM (CAKE diffserv4 / diffserv3 / besteffort)` are verified on live VM 200 (`tagview`, `capabilities`, `syshealth`, and per-rule hit counters aligned). `OpenClash / Mihomo` (`Redir-Host / Fake-IP / TUN`) has been VM-tested with alignment fixes pending merge into `main`.
+> **Verification scope**: `honk` + `qosmate`, `SQM (CAKE diffserv4 / diffserv3 / besteffort)`, and `OpenClash / Mihomo` across all three modes (`Redir-Host / Fake-IP / TUN+Fake-IP`, including Fake-IP filtering and eBPF TUN exclusion) are verified on live VM 200 and live on `main` (`trafficlive`, `liveflows`, `tagview`, `capabilities`, `syshealth`, and per-rule hit counters aligned).
 
 </details>
 
@@ -282,7 +282,7 @@ flowchart LR
 | `cs1` | `1:15` Bulk | Torrents, backups, mirror sync |
 
 > **Proxy Engine Modes & Accounting Boundaries (Honest Scope)**:
-> - **Accurately supported**: Honk, OpenClash (Mihomo), Nikki, and sing-box across **TPROXY, Redirect, TUN (gVisor / System / Mixed), Fake-IP, and Redir-Host** modes attribute domains, apps, and egress nodes via `/connections`. Conntrack skips RFC 2544 Fake-IP (`198.18.0.0/15`) and local `REDIRECT` DNAT entries, and shared proxy-vs-conntrack deduplication keeps `trafficlive`, `appstats`, `timeslice`, and `liveflows` on one consistent, non-double-counted basis (while preserving exact 4-tuple isolation for multiplexed UDP such as BitTorrent/QUIC).
+> - **Accurately supported**: Honk, OpenClash (Mihomo), Nikki, and sing-box across **TPROXY, Redirect, TUN (gVisor / System / Mixed), Fake-IP, and Redir-Host (including TUN+Fake-IP)** modes attribute domains, apps, and egress nodes via `/connections`. On the kernel side, eBPF TCX automatically excludes proxy TUN virtual interfaces, while conntrack and passive DNS filter RFC 2544 Fake-IP (`198.18.0.0/15`) and local `REDIRECT` DNAT entries; shared proxy-vs-conntrack deduplication keeps `trafficlive`, `appstats`, `timeslice`, and `liveflows` on one consistent, non-double-counted basis (while preserving exact 4-tuple isolation for multiplexed UDP such as BitTorrent/QUIC).
 > - **Explicit kernel & mode limits**:
 >   1. **Per-app QoS / DSCP on proxied TCP**: transparent proxies (Honk / OpenClash / sing-box) terminate client connections and open fresh outbound sockets, so per-app DSCP applies only to direct/bypassed traffic (e.g. game UDP), never proxied TCP.
 >   2. **Passive DNS reverse lookup under Fake-IP**: Zora ignores ephemeral `198.18.0.0/15` DNS answers so they never pollute the passive DNS cache; proxied/core-handled flows still attribute accurately via Clash API `host`/`sniffHost`, while raw-IP direct flows that completely bypass the proxy cannot reverse-lookup Fake-IPs.

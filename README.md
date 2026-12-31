@@ -217,7 +217,7 @@ opkg install wireguard-tools
 | 代理内核 / 外部组件 | 探测方式 | 实时连接 / 策略组 / 节点切换 | 自动直连（`Auto-Direct`） | 指定域名分流至任意策略组 | 备注与限制 |
 |---|---|---|---|---|---|
 | **`honk`**（推荐，完整口径） | 原生 `:9527` + 可选 Clash `:9090` 四元组拼接 | 完整支持（含节点延迟与叶子节点名） | 原生 API 写入 `# [autodirect]` | 支持（写入 `# [zora-manual-routes]`） | eBPF TPROXY 会终结 TCP 并重建出站 socket，代理 TCP 不生效每应用 DSCP |
-| **`OpenClash` / `Nikki` / `Mihomo`** | Clash 兼容 API（`external-controller`） | 支持（`/connections`、`/proxies`、延迟历史、`PUT /proxies/{group}`） | 支持写入 `rule-providers` YAML（需先在配置中挂载 `zora-autodirect`，OpenClash 需放行 `SAFE_PATHS`） | 暂不支持（仅支持分流至 `AutoDirect` / `DIRECT`） | 代理 TCP 不生效每应用 DSCP；Fake-IP 下绕过代理的纯 IP 直连流无法被动 DNS 反查（VM 200 `Redir-Host / Fake-IP / TUN` 三模式联调分支待合入） |
+| **`OpenClash` / `Nikki` / `Mihomo`** | Clash 兼容 API（`external-controller`） | 支持（`/connections`、`/proxies`、延迟历史、`PUT /proxies/{group}`） | 支持写入 `rule-providers` YAML（需先在配置中挂载 `zora-autodirect`，OpenClash 需放行 `SAFE_PATHS`） | 暂不支持（仅支持分流至 `AutoDirect` / `DIRECT`） | 精准支持 `Redir-Host / Fake-IP / TUN+Fake-IP`（含 Fake-IP 过滤与 eBPF TUN 排除）；代理 TCP 不生效每应用 DSCP，Fake-IP 下完全绕过代理的纯 IP 直连无法被动 DNS 反查 |
 | **`sing-box` / `HomeProxy`** | Clash 兼容 API（需开启 `clash_api`） | 支持（依赖 Clash 兼容 API 暴露范围） | 支持写入 `version: 2` JSON rule-set（需先挂载对应 rule-set） | 暂不支持（仅支持分流至 `AutoDirect` / `DIRECT`） | 未开启 `clash_api` 时仅保留直连 `ctnetlink` 遥测 |
 | **无代理（`none`）** | 默认 | 隐藏代理曲线 / 弧线 / 策略组 | 不可用 | 不可用 | 完整保留直连四向遥测、被动 DNS、终端管理与 `nftables` 防护 |
 
@@ -228,7 +228,7 @@ opkg install wireguard-tools
 | **`wireguard-tools`** | 设置 → 隧道（WG）中生成密钥对 | 仍可查看现有 WG 状态，仅禁用 UI 密钥生成 |
 | **`zora.ap.ssh`**（L2 模块） | `APs` 卡片（健康/射频/流向拓扑）及终端无线徽章 | 不加载模块，终端卡片不显示无线频段徽章 |
 
-> **实机口径说明**：`honk` + `qosmate` 与 `SQM (CAKE diffserv4 / diffserv3 / besteffort)` 已在 VM 200 实机验通（`tagview`、`capabilities`、`syshealth` 与规则级命中计数均已对齐）；`OpenClash / Mihomo` 三模式（`Redir-Host / Fake-IP / TUN`）已完成 VM 200 实测，相关对齐修复将在合入 `main` 后进一步同步。
+> **实机口径说明**：`honk` + `qosmate`、`SQM (CAKE diffserv4 / diffserv3 / besteffort)` 与 `OpenClash / Mihomo` 三模式（`Redir-Host / Fake-IP / TUN+Fake-IP`，含 Fake-IP 过滤与 eBPF TUN 排除）均已在 VM 200 实机验通并合入 `main`（`trafficlive`、`liveflows`、`tagview`、`capabilities`、`syshealth` 与规则级命中计数均已对齐）。
 
 </details>
 
@@ -282,7 +282,7 @@ flowchart LR
 | `cs1` | `1:15` 后台 | 下载、备份与镜像同步 |
 
 > **代理内核模式与统计边界（精准口径说明）**：
-> - **已精准支持**：Honk / OpenClash (Mihomo) / Nikki / sing-box 的 **TPROXY、Redirect、TUN（gVisor / System / Mixed）、Fake-IP 与 Redir-Host** 模式均通过代理核心 `/connections` 精准识别域名、应用与节点；内核 `conntrack` 侧自动排除 `198.18.0.0/15`（Fake-IP 段）与本地 `REDIRECT` DNAT，并通过四元组 + 端口去重保证 `trafficlive`、`appstats`、`timeslice` 与 `liveflows` 全链路口径一致、不重复计费（同时保留 BitTorrent/QUIC 多路复用 UDP 的独立四元组统计）。
+> - **已精准支持**：Honk / OpenClash (Mihomo) / Nikki / sing-box 的 **TPROXY、Redirect、TUN（gVisor / System / Mixed）、Fake-IP 与 Redir-Host（含 TUN+Fake-IP）** 模式均通过代理核心 `/connections` 精准识别域名、应用与节点；内核侧由 eBPF TCX 自动排除代理 TUN 虚拟网卡，同时 `conntrack` 与被动 DNS 自动过滤 `198.18.0.0/15`（Fake-IP 段）及本地 `REDIRECT` DNAT，并通过共享四元组 + 端口去重保证 `trafficlive`、`appstats`、`timeslice` 与 `liveflows` 全链路口径一致、不重复计费（同时保留 BitTorrent/QUIC 多路复用 UDP 的独立四元组统计）。
 > - **内核/协议客观边界（做不到的明确说明）**：
 >   1. **代理流量按应用 QoS / DSCP**：透明代理（Honk / OpenClash / sing-box）会终结客户端连接并重开出站 socket，每应用 DSCP 仅对直连或绕过代理的流量（如游戏 UDP）生效，不作用于代理 TCP。
 >   2. **Fake-IP 下的被动 DNS 反查**：Fake-IP 模式下客户端收到的 A 记录为回收复用的 `198.18.0.0/15`，Zora 主动忽略该网段以防污染 DNS 缓存；走代理内核的流量仍通过 API 自带 `host`/`sniffHost` 精准归因，但完全绕过代理的纯裸 IP 直连无法靠 Fake-IP 反查域名。
