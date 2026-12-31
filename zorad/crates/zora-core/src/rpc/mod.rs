@@ -38,11 +38,11 @@ use crate::wal::{
 use crate::write_util::{append_evlog, write_json_atomic};
 
 pub(crate) use helpers::{
-    build_ip_to_mac, check_dnssec_proxy, flow_4tuple_key, is_non_proxy_ob, is_yyyy_mm_dd,
-    json_id_opt, parse_cake_qdisc, resolve_alias_mac, top_hosts_json, val_u64, ActiveFlowMeta,
-    BlockedDomainsCache, BlockedDomainsSnapshot, CompactDomainSet, DeviceRow, DnsHitsMem,
-    FinalWatchMem, FlowRate2s, FlowRateTracker, HonkPendingFlow, LanInfo, PendingDnsHit,
-    TrafficHistHoursSlim,
+    build_ip_to_mac, check_dnssec_proxy, flow_4tuple_key, is_local_redirect_dnat, is_non_proxy_ob,
+    is_yyyy_mm_dd, json_id_opt, parse_cake_qdisc, resolve_alias_mac, top_hosts_json, val_u64,
+    ActiveFlowMeta, BlockedDomainsCache, BlockedDomainsSnapshot, CompactDomainSet, DeviceRow,
+    DnsHitsMem, FinalWatchMem, FlowRate2s, FlowRateTracker, HonkPendingFlow, LanInfo,
+    PendingDnsHit, ProxyFlowDedup, TrafficHistHoursSlim,
 };
 
 /// How long a 1s sampling demand stays active after the last subscriber request.

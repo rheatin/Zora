@@ -437,6 +437,116 @@ pub(crate) fn flow_4tuple_key(
     format!("{src_ip}:{src_port}|{dst_ip}:{dst_port}")
 }
 
+/// Returns true when an outbound LAN -> public conntrack entry was locally DNAT'd
+/// (e.g. OpenClash `REDIRECT --to-ports 7892` or LAN hairpin NAT), evidenced by
+/// `reply.src` being a private/router/special IP rather than a public remote peer.
+pub(crate) fn is_local_redirect_dnat(rep_src: &str) -> bool {
+    !rep_src.is_empty() && crate::state::is_private_or_special_ip(rep_src)
+}
+
+/// Shared proxy-core vs conntrack flow deduplicator used by both `rpc_honkpoll`
+/// and `build_liveflows` so 4-way traffic totals and Live Flows never diverge
+/// across OpenClash/Mihomo/sing-box Fake-IP, Redirect, TUN (gVisor/system/mixed),
+/// and TPROXY modes.
+#[derive(Default)]
+pub(crate) struct ProxyFlowDedup {
+    exact_4t: std::collections::HashSet<String>,
+    /// TCP `(src_ip, src_port, dst_port)` fallback when Clash/Mihomo omits or
+    /// rewrites `destinationIP` (domain-only remote dial, Fake-IP, sniffer override).
+    tcp_ports: std::collections::HashSet<(String, u16, u16)>,
+    /// UDP `(src_ip, src_port, dst_port)` fallback recorded ONLY when the proxy API
+    /// reported an empty or Fake-IP `dst_ip`, keeping multiplexed UDP sockets
+    /// (BitTorrent/QUIC) with real `dst_ip` isolated by exact 4-tuple.
+    udp_no_dst: std::collections::HashSet<(String, u16, u16)>,
+}
+
+impl ProxyFlowDedup {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            exact_4t: std::collections::HashSet::with_capacity(cap),
+            tcp_ports: std::collections::HashSet::new(),
+            udp_no_dst: std::collections::HashSet::new(),
+        }
+    }
+
+    pub(crate) fn insert_proxy_flow(
+        &mut self,
+        proto: &str,
+        src_ip: &str,
+        src_port: u16,
+        dst_ip: &str,
+        dst_port: u16,
+    ) -> String {
+        let k4 = flow_4tuple_key(src_ip, src_port, dst_ip, dst_port);
+        self.exact_4t.insert(k4.clone());
+        if src_port > 0 && dst_port > 0 {
+            let p = proto.to_ascii_lowercase();
+            if p.is_empty() || p == "tcp" {
+                self.tcp_ports.insert((src_ip.to_string(), src_port, dst_port));
+            } else if p == "udp"
+                && (dst_ip.is_empty()
+                    || dst_ip
+                        .parse::<std::net::Ipv4Addr>()
+                        .is_ok_and(|v4| crate::state::is_fake_ip_v4(&v4)))
+            {
+                self.udp_no_dst.insert((src_ip.to_string(), src_port, dst_port));
+            }
+        }
+        k4
+    }
+
+    /// Returns true if a conntrack entry matches an already-seen proxy-core flow
+    /// (or was already inserted from an earlier conntrack entry).
+    pub(crate) fn matches_conntrack(
+        &self,
+        proto: &str,
+        client_ip: &str,
+        lan_port: u16,
+        rem_ip: &str,
+        rem_port: u16,
+    ) -> bool {
+        let k4 = flow_4tuple_key(client_ip, lan_port, rem_ip, rem_port);
+        if self.exact_4t.contains(&k4) {
+            return true;
+        }
+        if lan_port > 0 && rem_port > 0 {
+            if proto.eq_ignore_ascii_case("tcp") && !self.tcp_ports.is_empty() {
+                if self
+                    .tcp_ports
+                    .contains(&(client_ip.to_string(), lan_port, rem_port))
+                {
+                    return true;
+                }
+            } else if proto.eq_ignore_ascii_case("udp") && !self.udp_no_dst.is_empty() {
+                if self
+                    .udp_no_dst
+                    .contains(&(client_ip.to_string(), lan_port, rem_port))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Insert a conntrack 4-tuple for `liveflows` cross-entry dedup, returning false
+    /// if it already matched a proxy-core flow or earlier conntrack entry.
+    pub(crate) fn insert_conntrack_if_new(
+        &mut self,
+        proto: &str,
+        client_ip: &str,
+        lan_port: u16,
+        rem_ip: &str,
+        rem_port: u16,
+    ) -> bool {
+        if self.matches_conntrack(proto, client_ip, lan_port, rem_ip, rem_port) {
+            return false;
+        }
+        self.exact_4t
+            .insert(flow_4tuple_key(client_ip, lan_port, rem_ip, rem_port))
+    }
+}
+
 /// Bounded active-flow byte-rate tracker computing `up_bps` / `dn_bps` from consecutive
 /// `liveflows` sightings. Prunes entries older than 30s and caps capacity at 512 flows.
 #[derive(Default)]
@@ -1404,7 +1514,16 @@ pub(super) fn count_ipv4_tokens(s: &str) -> usize {
 pub(crate) fn is_non_proxy_ob(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "" | "direct" | "d1rect" | "autodirect" | "block" | "reject" | "dns" | "pass"
+        "" | "direct"
+            | "d1rect"
+            | "autodirect"
+            | "block"
+            | "reject"
+            | "reject-drop"
+            | "dns"
+            | "dns-out"
+            | "pass"
+            | "compatible"
     )
 }
 
