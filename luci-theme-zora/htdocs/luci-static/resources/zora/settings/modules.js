@@ -32,6 +32,28 @@ function loadLazyConfigModule(ctrl, modId, uiModule) {
 	ctrl._lazyModPromises[reqPath] = p;
 	return p;
 }
+function loadSduiConfigModule(ctrl) {
+	var reqPath = 'zora.module_sdui';
+	if (!ctrl._lazyModCache) ctrl._lazyModCache = Object.create(null);
+	if (!ctrl._lazyModPromises) ctrl._lazyModPromises = Object.create(null);
+	if (ctrl._lazyModCache[reqPath]) return Promise.resolve(ctrl._lazyModCache[reqPath]);
+	if (ctrl._lazyModPromises[reqPath]) return ctrl._lazyModPromises[reqPath];
+	var Lref = (typeof window !== 'undefined' && window.L) || (typeof L !== 'undefined' ? L : null);
+	if (!Lref || typeof Lref.require !== 'function') return Promise.reject(new Error('L.require unavailable'));
+	var p = Promise.resolve(Lref.require(reqPath)).then(function(mod) {
+		ctrl._lazyModCache[reqPath] = mod;
+		delete ctrl._lazyModPromises[reqPath];
+		return mod;
+	}, function(err) {
+		delete ctrl._lazyModPromises[reqPath];
+		throw err;
+	});
+	ctrl._lazyModPromises[reqPath] = p;
+	return p;
+}
+function moduleHasUiSchema(m) {
+	return moduleActions(m, 'read_actions').indexOf('ui_schema') >= 0;
+}
 function renderModSkelHtml() {
 	return '<div class="zora-mod-skel" aria-busy="true" aria-label="' + esc(L('正在加载配置…', 'Loading config…')) + '">' +
 		'<div class="zora-mod-skel-bar is-w60"></div>' +
@@ -196,7 +218,7 @@ function buildModuleCard(m, idx, catalogById) {
 	if (limits.mem_mb != null) limitBits.push(L('内存 ≤ ' + limits.mem_mb + ' MB', 'Memory ≤ ' + limits.mem_mb + ' MB'));
 	if (limits.rpc_timeout_ms != null) limitBits.push('RPC ' + limits.rpc_timeout_ms + ' ms');
 	if (limits.job_timeout_ms != null) limitBits.push(L('任务 ' + limits.job_timeout_ms + ' ms', 'Job ' + limits.job_timeout_ms + ' ms'));
-	var hasCfg = !!BUILTIN_CONFIG_MODULES[id] || !!moduleUiModule(m);
+	var hasCfg = !!BUILTIN_CONFIG_MODULES[id] || !!moduleUiModule(m) || moduleHasUiSchema(m);
 	var catItem = (catalogById && catalogById[id]) ? catalogById[id] : null;
 	var canUpgrade = !!(catItem && catItem.update_available === true && catItem.arch_supported !== false && catItem.compatible !== false);
 	var catSrcAttr = (catItem && catItem.source_id) ? (' data-cat-source-id="' + esc(String(catItem.source_id)) + '"') : '';
@@ -361,7 +383,7 @@ function renderCatalogSourcesInnerHtml(catState) {
 		'</div>';
 	}).join('');
 	return '<div class="zora-cat-src-head">' +
-		'<span class="zora-field-label" style="margin:0;">' + esc(L('目录源管理', 'Catalog Sources')) + '</span>' +
+		'<span class="zora-field-label" style="margin:0;">' + esc(L('软件源管理', 'Manage Sources')) + '</span>' +
 		(c.sourcesLoading ? '<span class="zora-muted-note">' + esc(L('正在同步源列表…', 'Syncing sources…')) + '</span>' : '') +
 	'</div>' +
 	'<div class="zora-cat-src-list">' + srcRowsHtml + '</div>' +
@@ -378,7 +400,7 @@ function renderCatalogSourcesInnerHtml(catState) {
 	'<details class="zora-cat-legacy-details">' +
 		'<summary class="zora-cat-legacy-summary">' + esc(L('高级：单源快捷地址', 'Advanced: Primary URL')) + '</summary>' +
 		'<div class="zora-cat-legacy-row">' +
-			'<input type="url" class="zora-input mono" id="zora-cat-url" value="' + esc(urlVal) + '" placeholder="' + esc(DEFAULT_CATALOG_URL) + '" aria-label="' + esc(L('模块目录 HTTPS 地址', 'Module catalog HTTPS URL')) + '">' +
+			'<input type="url" class="zora-input mono" id="zora-cat-url" value="' + esc(urlVal) + '" placeholder="' + esc(DEFAULT_CATALOG_URL) + '" aria-label="' + esc(L('软件源 HTTPS 地址', 'Store source HTTPS URL')) + '">' +
 			'<button type="button" class="btn-ghost is-sm" data-cat-save-url="1">' + esc(L('保存源', 'Save Source')) + '</button>' +
 		'</div>' +
 	'</details>' +
@@ -407,7 +429,7 @@ function syncCatalogSourcesUi(ctrl) {
 	if (btn) {
 		if (btn.classList) btn.classList.toggle('is-active', open);
 		if (btn.setAttribute) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-		btn.textContent = L('管理源', 'Sources') + ' (' + sources.length + ')';
+		btn.textContent = L('软件源', 'Sources') + ' (' + sources.length + ')';
 	}
 	var cardEl = findCatEl(ctrl, 'zora-mod-catalog-card');
 	if (cardEl && cardEl.classList) cardEl.classList.toggle('is-compact', isCompact);
@@ -488,7 +510,7 @@ function renderCatalogZoneHtml(catState) {
 	var allMods = asArray(c.modules);
 	var filterPillsHtml = renderCatalogFilterPillsHtml(c);
 	var filterRowHtml = filterPillsHtml
-		? ('<div class="zora-cat-filter-row" id="zora-cat-filter-row" role="group" aria-label="' + esc(L('按目录源筛选', 'Filter by source')) + '">' + filterPillsHtml + '</div>')
+		? ('<div class="zora-cat-filter-row" id="zora-cat-filter-row" role="group" aria-label="' + esc(L('按软件源筛选', 'Filter by source')) + '">' + filterPillsHtml + '</div>')
 		: '';
 	var srcDrawerHtml = '<div class="zora-collapse zora-cat-src-collapse' + (sourcesOpen ? ' is-open' : '') + '" id="zora-cat-src-collapse" aria-hidden="' + (sourcesOpen ? 'false' : 'true') + '"' + (sourcesOpen ? '' : ' inert') + '>' +
 		'<div class="zora-collapse-inner">' +
@@ -500,7 +522,7 @@ function renderCatalogZoneHtml(catState) {
 		body = renderModSkelHtml();
 	} else if (status === 'error') {
 		body = '<div class="zora-compact-row" style="justify-content:space-between;gap:12px;">' +
-			'<div class="zora-muted-note mono" style="font-size:12px;color:var(--danger);">' + esc(c.error || L('目录暂不可用（离线或校验失败）', 'Catalog unavailable (offline or verification failed)')) + '</div>' +
+			'<div class="zora-muted-note mono" style="font-size:12px;color:var(--danger);">' + esc(c.error || L('商店暂不可用（离线或校验失败）', 'Store unavailable (offline or verification failed)')) + '</div>' +
 			'<button type="button" class="btn-tactile is-sm" data-cat-load="1">' + esc(L('重试', 'Retry')) + '</button>' +
 		'</div>';
 	} else if (status === 'loaded') {
@@ -508,24 +530,24 @@ function renderCatalogZoneHtml(catState) {
 			? allMods
 			: allMods.filter(function(m) { return String(m.source_id || '') === activeSrc; });
 		if (!list.length) {
-			body = '<div class="zora-muted-note">' + esc(activeSrc === 'all' ? L('目录暂无可用模块。', 'No modules available in catalog.') : L('该目录源暂无可用模块。', 'No modules available from this source.')) + '</div>';
+			body = '<div class="zora-muted-note">' + esc(activeSrc === 'all' ? L('商店暂无可用模块。', 'No modules available in store.') : L('该软件源暂无可用模块。', 'No modules available from this source.')) + '</div>';
 		} else {
 			body = '<div class="zora-mod-cat-grid">' + list.map(function(m) { return buildCatalogCard(m, c.verified, c.busyId); }).join('') + '</div>';
 		}
 	}
-	var loadLabel = status === 'loaded' ? L('刷新目录', 'Refresh Catalog') : (status === 'loading' ? L('加载中…', 'Loading…') : L('浏览目录', 'Browse Catalog'));
+	var loadLabel = status === 'loaded' ? L('刷新商店', 'Refresh Store') : (status === 'loading' ? L('加载中…', 'Loading…') : L('获取商店', 'Load Store'));
 	var loadCls = status === 'idle' ? 'btn-tactile is-sm is-primary' : 'btn-tactile is-sm';
 	return '<article class="bento-card zora-set-card zora-cat-bar' + (isCompact ? ' is-compact' : '') + '" id="zora-mod-catalog-card" style="grid-column:1 / -1;">' +
 		'<div class="card-head zora-cat-head">' +
 			'<div class="zora-cat-head-main">' +
 				'<div class="zora-cat-title-row">' +
-					'<h2 class="card-title">' + esc(L('模块目录（可下载）', 'Module Catalog')) + '</h2>' +
+					'<h2 class="card-title">' + esc(L('模块商店', 'Module Store')) + '</h2>' +
 					headBadges +
 				'</div>' +
 				(status !== 'idle' ? '<p class="zora-card-desc">' + esc(L('手动从 HTTPS 源拉取 index.json，安装前校验 SHA-256 与 Ed25519 签名。', 'Manually fetch index.json over HTTPS; packages are verified by SHA-256 and Ed25519 before install.')) + '</p>' : '') +
 			'</div>' +
 			'<div class="zora-btn-row">' +
-				'<button type="button" class="btn-ghost is-sm zora-cat-src-btn' + (sourcesOpen ? ' is-active' : '') + '" data-cat-toggle-sources="1" aria-expanded="' + (sourcesOpen ? 'true' : 'false') + '">' + esc(L('管理源', 'Sources')) + ' (' + sources.length + ')</button>' +
+				'<button type="button" class="btn-ghost is-sm zora-cat-src-btn' + (sourcesOpen ? ' is-active' : '') + '" data-cat-toggle-sources="1" aria-expanded="' + (sourcesOpen ? 'true' : 'false') + '">' + esc(L('软件源', 'Sources')) + ' (' + sources.length + ')</button>' +
 				'<button type="button" class="' + loadCls + '" data-cat-load="1"' + (status === 'loading' ? ' disabled' : '') + '>' + esc(loadLabel) + '</button>' +
 			'</div>' +
 		'</div>' +
@@ -570,16 +592,16 @@ function buildVersionModalHtml(mod, catItem, catState) {
 		catBodyHtml = renderModSkelHtml();
 	} else if (catStatus === 'error') {
 		catBodyHtml = '<div class="zora-mod-ver-empty">' +
-			'<span class="mono" style="color:var(--danger);">' + esc(c.error || L('目录加载失败', 'Catalog load failed')) + '</span>' +
+			'<span class="mono" style="color:var(--danger);">' + esc(c.error || L('商店加载失败', 'Store load failed')) + '</span>' +
 			'<button type="button" class="btn-tactile is-sm" data-mod-ver-load-cat="1">' + esc(L('重试加载', 'Retry')) + '</button>' +
 		'</div>';
 	} else if (catStatus !== 'loaded') {
 		catBodyHtml = '<div class="zora-mod-ver-empty">' +
-			'<span>' + esc(L('尚未加载远程目录，点击加载查看可安装的历史或最新版本。', 'Catalog not loaded yet. Load catalog to browse available or historical releases.')) + '</span>' +
-			'<button type="button" class="btn-tactile is-sm is-primary" data-mod-ver-load-cat="1">' + esc(L('加载目录历史版本', 'Load Catalog Versions')) + '</button>' +
+			'<span>' + esc(L('尚未加载模块商店，点击获取查看可安装的历史或最新版本。', 'Store not loaded yet. Load store to browse available or historical releases.')) + '</span>' +
+			'<button type="button" class="btn-tactile is-sm is-primary" data-mod-ver-load-cat="1">' + esc(L('获取商店历史版本', 'Load Store Versions')) + '</button>' +
 		'</div>';
 	} else if (!catItem) {
-		catBodyHtml = '<div class="zora-mod-ver-empty"><span>' + esc(L('当前已启用的目录源中未找到该模块。', 'Module not found in enabled catalog sources.')) + '</span></div>';
+		catBodyHtml = '<div class="zora-mod-ver-empty"><span>' + esc(L('当前已启用的软件源中未找到该模块。', 'Module not found in enabled store sources.')) + '</span></div>';
 	} else {
 		var entries = [];
 		var seen = Object.create(null);
@@ -621,7 +643,7 @@ function buildVersionModalHtml(mod, catItem, catState) {
 			});
 		});
 		if (!entries.length) {
-			catBodyHtml = '<div class="zora-mod-ver-empty"><span>' + esc(curVer ? L('当前已安装目录最新版本 v' + curVer + '，暂无其他历史版本。', 'Installed version v' + curVer + ' is the latest in catalog; no other historical versions listed.') : L('目录暂无可安装版本。', 'No installable versions in catalog.')) + '</span></div>';
+			catBodyHtml = '<div class="zora-mod-ver-empty"><span>' + esc(curVer ? L('当前已安装商店最新版本 v' + curVer + '，暂无其他历史版本。', 'Installed version v' + curVer + ' is the latest in store; no other historical versions listed.') : L('商店暂无可安装版本。', 'No installable versions in store.')) + '</span></div>';
 		} else {
 			catBodyHtml = '<div class="zora-mod-ver-list">' + entries.map(function(ent) {
 				var isCur = !!(curVer && ent.version === curVer);
@@ -679,7 +701,7 @@ function buildVersionModalHtml(mod, catItem, catState) {
 		'</div>' +
 		prevHtml +
 		'<div class="zora-mod-ver-sec">' +
-			'<div class="zora-mod-ver-sec-lbl">' + esc(L('目录可用 / 历史版本', 'Catalog Available & Historical Versions')) + '</div>' +
+			'<div class="zora-mod-ver-sec-lbl">' + esc(L('商店可用 / 历史版本', 'Store Available & Historical Versions')) + '</div>' +
 			catBodyHtml +
 		'</div>' +
 	'</div>';
@@ -740,7 +762,7 @@ return baseclass.extend({
 		var catState = this.catalogData || { status: 'idle', url: DEFAULT_CATALOG_URL, modules: [], sources: [], source_results: null, activeSource: 'all', sourcesOpen: false, sourcesLoaded: false, verified: false, error: '' };
 		var catalogById = indexCatalogById(catState);
 		var installedHeadHtml = '<div style="grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 2px 0;">' +
-			'<h3 class="zora-field-label" style="margin:0;font-size:12.5px;">' + esc(L('已安装模块', 'Installed Modules')) + '</h3>' +
+			'<h3 class="zora-field-label" style="margin:0;font-size:12.5px;">' + esc(L('已安装', 'Installed')) + '</h3>' +
 			'<button type="button" class="btn-ghost is-sm" data-mod-retry="1">' + esc(L('刷新列表', 'Refresh')) + '</button>' +
 		'</div>';
 		var bodyHtml = '';
@@ -788,14 +810,16 @@ return baseclass.extend({
 			if (pendingCfg === 'zora.autodirect' && pMod) this._openAutoDirectConfig();
 			else {
 				var pUiMod = pMod ? moduleUiModule(pMod) : '';
-				if (pUiMod) this._openApConfig(pendingCfg, pUiMod);
+				if (pUiMod) this._openApConfig(pendingCfg, pUiMod, pMod);
+				else if (pMod && moduleHasUiSchema(pMod)) this._openApConfig(pendingCfg, '', pMod);
 			}
 		} else if (this._activeModuleConfig === 'zora.autodirect' && d.available && findModule(this, 'zora.autodirect')) {
 			this._openAutoDirectConfig();
 		} else if (this._activeModuleConfig && d.available) {
 			var aMod = findModule(this, this._activeModuleConfig);
 			var aUiMod = aMod ? moduleUiModule(aMod) : '';
-			if (aUiMod) this._openApConfig(this._activeModuleConfig, aUiMod);
+			if (aUiMod) this._openApConfig(this._activeModuleConfig, aUiMod, aMod);
+			else if (aMod && moduleHasUiSchema(aMod)) this._openApConfig(this._activeModuleConfig, '', aMod);
 		}
 		if (this._activeVersionModId && d.available) {
 			if (findModule(this, this._activeVersionModId)) this._paintModuleVersionsModal(this._activeVersionModId);
@@ -818,6 +842,7 @@ return baseclass.extend({
 			var targetMod = findModule(self, cfgId);
 			var uiMod = targetMod && moduleUiModule(targetMod);
 			if (uiMod) loadLazyConfigModule(self, cfgId, uiMod).catch(function() {});
+			else if (targetMod && moduleHasUiSchema(targetMod)) loadSduiConfigModule(self).catch(function() {});
 		}, true);
 		this.bodyEl.addEventListener('click', function(ev) {
 			if (self.section !== 'modules') return;
@@ -894,7 +919,8 @@ return baseclass.extend({
 					var targetMod = findModule(self, cfgId);
 					var uiMod = targetMod && moduleUiModule(targetMod);
 					if (self._activeModuleConfig === cfgId) self._closeApConfig();
-					else if (uiMod) self._openApConfig(cfgId, uiMod);
+					else if (uiMod) self._openApConfig(cfgId, uiMod, targetMod);
+					else if (targetMod && moduleHasUiSchema(targetMod)) self._openApConfig(cfgId, '', targetMod);
 				}
 				return;
 			}
@@ -981,7 +1007,7 @@ return baseclass.extend({
 		var url = urlEl ? String(urlEl.value || '').trim() : '';
 		var pubkey = pkEl ? String(pkEl.value || '').trim().toLowerCase() : '';
 		if (!url || !/^https:\/\//i.test(url)) {
-			toast(L('目录源必须是有效的 https:// 地址', 'Catalog URL must be a valid https:// URL'), 'warn');
+			toast(L('软件源必须是有效的 https:// 地址', 'Source URL must be a valid https:// URL'), 'warn');
 			return Promise.resolve();
 		}
 		if (pubkey && !/^[0-9a-f]{64}$/.test(pubkey)) {
@@ -995,21 +1021,21 @@ return baseclass.extend({
 		var payload = { name: name, url: url };
 		if (pubkey) payload.pubkey_hex = pubkey;
 		return Promise.resolve(zrpc.callModuleManage('catalog_add_source', '', JSON.stringify(payload))).then(function(res) {
-			if (res && res.success === false) throw new Error(res.error || res.message || L('添加目录源失败', 'Failed to add catalog source'));
+			if (res && res.success === false) throw new Error(res.error || res.message || L('添加软件源失败', 'Failed to add source'));
 			if (self._destroyed || self.section !== 'modules') return;
 			var cur = self._ensureCatalogState();
 			if (res && Array.isArray(res.sources)) cur.sources = res.sources;
 			else if (res && res.source) cur.sources = normalizeCatalogSources(cur).concat([res.source]);
 			cur.sourcesLoaded = true;
 			cur.sourcesOpen = true;
-			toast(L('已添加目录源', 'Catalog source added'), 'ok');
+			toast(L('已添加软件源', 'Source added'), 'ok');
 			var colEl = findCatEl(self, 'zora-cat-src-collapse');
 			if (colEl) S.setCollapseOpen(colEl, true);
 			var needsFilterMount = cur.status === 'loaded' && !findCatEl(self, 'zora-cat-filter-row') && normalizeCatalogSources(cur).some(function(s) { return s.enabled; });
 			if (needsFilterMount || !patchCatalogSourcesPanel(self)) self.paintModules();
 		}).catch(function(err) {
 			if (self._destroyed || self.section !== 'modules') return;
-			toast(L('添加目录源失败: ', 'Failed to add catalog source: ') + ((err && err.message) || ''), 'danger');
+			toast(L('添加软件源失败: ', 'Failed to add source: ') + ((err && err.message) || ''), 'danger');
 		});
 	},
 
@@ -1022,12 +1048,12 @@ return baseclass.extend({
 			return Promise.resolve();
 		}
 		return zConfirm(
-			L('确认删除目录源「' + id + '」？已安装的模块不会被卸载。', 'Remove catalog source "' + id + '"? Installed modules will not be uninstalled.'),
-			{ title: L('删除目录源', 'Remove Catalog Source'), confirmText: L('确认删除', 'Remove'), danger: true }
+			L('确认删除软件源「' + id + '」？已安装的模块不会被卸载。', 'Remove source "' + id + '"? Installed modules will not be uninstalled.'),
+			{ title: L('删除软件源', 'Remove Source'), confirmText: L('确认删除', 'Remove'), danger: true }
 		).then(function(ok) {
 			if (!ok || self._destroyed || self.section !== 'modules') return;
 			return Promise.resolve(zrpc.callModuleManage('catalog_remove_source', id, '')).then(function(res) {
-				if (res && res.success === false) throw new Error(res.error || res.message || L('删除目录源失败', 'Failed to remove catalog source'));
+				if (res && res.success === false) throw new Error(res.error || res.message || L('删除软件源失败', 'Failed to remove source'));
 				if (self._destroyed || self.section !== 'modules') return;
 				var cur = self._ensureCatalogState();
 				var prevActive = cur.activeSource;
@@ -1035,12 +1061,12 @@ return baseclass.extend({
 				else cur.sources = normalizeCatalogSources(cur).filter(function(s) { return s.id !== id; });
 				if (cur.activeSource === id) cur.activeSource = 'all';
 				cur.sourcesLoaded = true;
-				toast(L('目录源已删除', 'Catalog source removed'), 'ok');
+				toast(L('软件源已删除', 'Source removed'), 'ok');
 				var activeChanged = (cur.status === 'loaded' && prevActive !== cur.activeSource);
 				if (activeChanged || !patchCatalogSourcesPanel(self, { preserveDraft: true })) self.paintModules();
 			}).catch(function(err) {
 				if (self._destroyed || self.section !== 'modules') return;
-				toast(L('删除目录源失败: ', 'Failed to remove catalog source: ') + ((err && err.message) || ''), 'danger');
+				toast(L('删除软件源失败: ', 'Failed to remove source: ') + ((err && err.message) || ''), 'danger');
 			});
 		});
 	},
@@ -1054,7 +1080,7 @@ return baseclass.extend({
 			return Promise.resolve();
 		}
 		return Promise.resolve(zrpc.callModuleManage('catalog_toggle_source', id, JSON.stringify({ enabled: !!nextEnabled }))).then(function(res) {
-			if (res && res.success === false) throw new Error(res.error || res.message || L('切换目录源状态失败', 'Failed to toggle catalog source'));
+			if (res && res.success === false) throw new Error(res.error || res.message || L('切换软件源状态失败', 'Failed to toggle source'));
 			if (self._destroyed || self.section !== 'modules') return;
 			var cur = self._ensureCatalogState();
 			var prevActive = cur.activeSource;
@@ -1067,7 +1093,7 @@ return baseclass.extend({
 			if (activeChanged || needsFilterMount || !patchCatalogSourcesPanel(self, { preserveDraft: true })) self.paintModules();
 		}).catch(function(err) {
 			if (self._destroyed || self.section !== 'modules') return;
-			toast(L('切换目录源状态失败: ', 'Failed to toggle catalog source: ') + ((err && err.message) || ''), 'danger');
+			toast(L('切换软件源状态失败: ', 'Failed to toggle source: ') + ((err && err.message) || ''), 'danger');
 		});
 	},
 
@@ -1076,7 +1102,7 @@ return baseclass.extend({
 		var el = gEl('zora-cat-url') || gEl('zora-mod-catalog-url');
 		var url = el ? String(el.value || '').trim() : '';
 		if (url && !/^https:\/\//i.test(url)) {
-			toast(L('目录源必须是有效的 https:// 地址', 'Catalog URL must be a valid https:// URL'), 'warn');
+			toast(L('软件源必须是有效的 https:// 地址', 'Source URL must be a valid https:// URL'), 'warn');
 			return Promise.resolve();
 		}
 		if (typeof zrpc.callModuleManage !== 'function') {
@@ -1084,7 +1110,7 @@ return baseclass.extend({
 			return Promise.resolve();
 		}
 		return Promise.resolve(zrpc.callModuleManage('set_catalog_url', '', JSON.stringify({ url: url }))).then(function(res) {
-			if (res && res.success === false) throw new Error(res.error || res.message || L('保存目录源失败', 'Failed to save catalog URL'));
+			if (res && res.success === false) throw new Error(res.error || res.message || L('保存软件源失败', 'Failed to save source URL'));
 			if (self._destroyed || self.section !== 'modules') return;
 			var saved = (res && res.catalog_url) ? String(res.catalog_url) : (url || DEFAULT_CATALOG_URL);
 			var prev = self._ensureCatalogState();
@@ -1095,11 +1121,11 @@ return baseclass.extend({
 				sources: (res && Array.isArray(res.sources)) ? res.sources : prev.sources,
 				error: ''
 			});
-			toast(L('目录源已保存', 'Catalog source saved'), 'ok');
+			toast(L('软件源已保存', 'Source saved'), 'ok');
 			self.paintModules();
 		}).catch(function(err) {
 			if (self._destroyed || self.section !== 'modules') return;
-			toast(L('保存目录源失败: ', 'Failed to save catalog URL: ') + ((err && err.message) || ''), 'danger');
+			toast(L('保存软件源失败: ', 'Failed to save source URL: ') + ((err && err.message) || ''), 'danger');
 		});
 	},
 
@@ -1122,7 +1148,7 @@ return baseclass.extend({
 		return Promise.resolve(zrpc.callModuleManage('catalog', '', payload)).then(function(res) {
 			if (self._destroyed || self.section !== 'modules' || self._catalogSeq !== reqSeq) return;
 			if (!res || res.success === false || !Array.isArray(res.modules)) {
-				throw new Error(responseError(res, L('目录加载失败', 'Catalog load failed')));
+				throw new Error(responseError(res, L('商店加载失败', 'Store load failed')));
 			}
 			var cur = self._ensureCatalogState();
 			var hasSources = Array.isArray(res.sources) && res.sources.length > 0;
@@ -1147,7 +1173,7 @@ return baseclass.extend({
 				status: 'error',
 				url: curUrl,
 				busyId: '',
-				error: (err && err.message) || L('无法连接模块目录（离线或签名校验失败）', 'Unable to reach module catalog (offline or signature verification failed)')
+				error: (err && err.message) || L('无法连接模块商店（离线或签名校验失败）', 'Unable to reach module store (offline or signature verification failed)')
 			});
 			self.paintModules();
 		});
@@ -1209,7 +1235,7 @@ return baseclass.extend({
 		};
 		if (isUnsigned) {
 			return zConfirm(
-				L('警告：模块目录或模块 ' + modId + ' 未通过 Ed25519 签名校验。安装未签名模块可能存在安全风险，请确认来源可信。', 'Warning: catalog or module ' + modId + ' has no valid Ed25519 signature. Installing unsigned code carries security risks. Only proceed if you trust the source.'),
+				L('警告：模块商店或模块 ' + modId + ' 未通过 Ed25519 签名校验。安装未签名模块可能存在安全风险，请确认来源可信。', 'Warning: store or module ' + modId + ' has no valid Ed25519 signature. Installing unsigned code carries security risks. Only proceed if you trust the source.'),
 				{ title: L('安装未签名模块？', 'Install Unsigned Module?'), confirmText: L('我已了解风险，仍然继续', 'Proceed Anyway'), danger: true }
 			).then(function(ok) { if (!ok || self._destroyed || self.section !== 'modules') return; return execute(true); });
 		}
@@ -1432,24 +1458,27 @@ return baseclass.extend({
 		if (!(opts && opts.keepDrawer) && !this._activeModuleConfig) this._closeConfigDrawer();
 	},
 
-	_openApConfig: function(modId, uiModule) {
+	_openApConfig: function(modId, uiModule, modMeta) {
 		var self = this, card = gEl('zora-ext-mod-set-card');
 		var targetId = String(modId || '');
-		var reqPath = validUiModule(uiModule);
+		var targetMod = modMeta || findModule(this, targetId);
+		var validPath = validUiModule(uiModule);
+		var useSdui = !validPath && !!(targetMod && moduleHasUiSchema(targetMod));
+		var reqPath = validPath || (useSdui ? 'zora.module_sdui' : '');
 		if (!card || !targetId || !reqPath) return Promise.resolve();
 		this._closeAutoDirectConfig({ keepDrawer: true });
 		this._activeModuleConfig = targetId;
 		this._activeUiModule = reqPath;
-		var targetMod = findModule(this, targetId);
 		var targetName = String((targetMod && (targetMod.name || targetMod.display_name || targetMod.title)) || targetId);
 		card.hidden = false;
 		card.innerHTML = renderModSkelHtml();
 		this._openConfigDrawer(targetId, targetName, targetId);
-		return loadLazyConfigModule(self, targetId, reqPath).then(function(mod) {
+		var loader = useSdui ? loadSduiConfigModule(self) : loadLazyConfigModule(self, targetId, reqPath);
+		return loader.then(function(mod) {
 			if (self._destroyed || self.section !== 'modules' || self._activeModuleConfig !== targetId) return;
 			if (!mod || typeof mod.openConfig !== 'function')
 				throw new Error('Module UI missing openConfig: ' + reqPath);
-			return mod.openConfig(self, card);
+			return useSdui ? mod.openConfig(self, card, targetMod) : mod.openConfig(self, card);
 		}).catch(function(err) {
 			if (self._destroyed || self.section !== 'modules') return;
 			card.innerHTML = '<div class="zora-empty">' + esc(L('加载模块配置失败: ', 'Failed to load module config: ') + ((err && err.message) || '')) + '</div>';

@@ -604,25 +604,100 @@ var WIDGET_DEFS = [
 	{ id: 'events', defW: 4, defH: 2, defVisible: true },
 	{ id: 'groups_curfew', defW: 4, defH: 2, defVisible: true },
 	{ id: 'qos', defW: 4, defH: 2, defVisible: false, requiresCap: 'qosmate' },
-	{ id: 'aps', defW: 4, defH: 2, defVisible: false },
-	{ id: 'game_radar', defW: 4, defH: 2, defVisible: false }
+	{ id: 'aps', defW: 4, defH: 2, defVisible: false }
 ];
 
-var WIDGET_CATALOG = WIDGET_DEFS.map(function(w) {
+var _dynamicWidgets = Object.create(null);
+
+function resolveWidgetText(val, fallback) {
+	if (val && typeof val === 'object') {
+		var lang = (typeof zi18n.getLang === 'function') ? zi18n.getLang() : (zi18n.isEn() ? 'en' : 'zh');
+		if (val[lang] != null && val[lang] !== '') return String(val[lang]);
+		if (val.en != null && val.en !== '') return String(val.en);
+		if (val.zh != null && val.zh !== '') return String(val.zh);
+		return fallback || '';
+	}
+	if (val != null && String(val) !== '') return String(val);
+	return fallback || '';
+}
+
+function makeWidgetCatalogItem(w) {
 	var item = { id: w.id, defW: w.defW, defH: w.defH, defVisible: w.defVisible };
 	if (w.requiresCap) item.requiresCap = w.requiresCap;
+	if (w.extModId) item.extModId = w.extModId;
+	if (w.dynamic) item.dynamic = true;
 	Object.defineProperties(item, {
-		title: { enumerable: true, get: function() { return zi18n.t('card.' + w.id + '.title'); } },
-		badge: { enumerable: true, get: function() { return zi18n.t('card.' + w.id + '.badge'); } },
-		desc:  { enumerable: true, get: function() { return zi18n.t('card.' + w.id + '.desc'); } }
+		title: { enumerable: true, get: function() { return w.dynamic ? resolveWidgetText(w.title, w.id) : zi18n.t('card.' + w.id + '.title'); } },
+		badge: { enumerable: true, get: function() { return w.dynamic ? resolveWidgetText(w.badge, 'L2') : zi18n.t('card.' + w.id + '.badge'); } },
+		desc:  { enumerable: true, get: function() { return w.dynamic ? resolveWidgetText(w.desc, '') : zi18n.t('card.' + w.id + '.desc'); } }
 	});
 	return item;
-});
+}
+
+var WIDGET_CATALOG = WIDGET_DEFS.map(makeWidgetCatalogItem);
 
 function snapshotWidgetMeta(w) {
-	var out = { id: w.id, title: zi18n.t('card.' + w.id + '.title'), badge: zi18n.t('card.' + w.id + '.badge'), desc: zi18n.t('card.' + w.id + '.desc'), defW: w.defW, defH: w.defH, defVisible: w.defVisible };
+	var out = {
+		id: w.id,
+		title: w.dynamic ? resolveWidgetText(w.title, w.id) : zi18n.t('card.' + w.id + '.title'),
+		badge: w.dynamic ? resolveWidgetText(w.badge, 'L2') : zi18n.t('card.' + w.id + '.badge'),
+		desc: w.dynamic ? resolveWidgetText(w.desc, '') : zi18n.t('card.' + w.id + '.desc'),
+		defW: w.defW,
+		defH: w.defH,
+		defVisible: w.defVisible
+	};
 	if (w.requiresCap) out.requiresCap = w.requiresCap;
+	if (w.extModId) out.extModId = w.extModId;
+	if (w.dynamic) out.dynamic = true;
 	return out;
+}
+function registerDynamicWidget(def) {
+	if (!def || typeof def !== 'object') return null;
+	var id = String(def.id || '').trim();
+	if (!/^[a-z0-9_]{1,40}$/.test(id) || isRetiredId(id)) return null;
+	var defW = normalizeWidth(def.defW, 4);
+	var defH = normalizeHeight(def.defH, 2);
+	var defVisible = def.defVisible !== false;
+	var extModId = String(def.extModId || '').trim();
+	for (var i = 0; i < WIDGET_DEFS.length; i++) {
+		if (WIDGET_DEFS[i].id === id) {
+			if (!WIDGET_DEFS[i].dynamic) return snapshotWidgetMeta(WIDGET_DEFS[i]);
+			var existing = WIDGET_DEFS[i];
+			existing.title = def.title != null ? def.title : existing.title;
+			existing.badge = def.badge != null ? def.badge : existing.badge;
+			existing.desc = def.desc != null ? def.desc : existing.desc;
+			existing.defW = defW;
+			existing.defH = defH;
+			existing.defVisible = defVisible;
+			if (extModId) existing.extModId = extModId;
+			_dynamicWidgets[id] = existing;
+			for (var c = 0; c < WIDGET_CATALOG.length; c++) {
+				if (WIDGET_CATALOG[c].id === id) {
+					WIDGET_CATALOG[c].defW = defW;
+					WIDGET_CATALOG[c].defH = defH;
+					WIDGET_CATALOG[c].defVisible = defVisible;
+					if (extModId) WIDGET_CATALOG[c].extModId = extModId;
+					break;
+				}
+			}
+			return snapshotWidgetMeta(existing);
+		}
+	}
+	var entry = {
+		id: id,
+		title: def.title != null ? def.title : id,
+		badge: def.badge != null ? def.badge : 'L2',
+		desc: def.desc != null ? def.desc : '',
+		defW: defW,
+		defH: defH,
+		defVisible: defVisible,
+		extModId: extModId,
+		dynamic: true
+	};
+	WIDGET_DEFS.push(entry);
+	WIDGET_CATALOG.push(makeWidgetCatalogItem(entry));
+	_dynamicWidgets[id] = entry;
+	return snapshotWidgetMeta(entry);
 }
 function getWidgetMeta(id) {
 	for (var i = 0; i < WIDGET_DEFS.length; i++) if (WIDGET_DEFS[i].id === id) return snapshotWidgetMeta(WIDGET_DEFS[i]);
@@ -950,9 +1025,41 @@ function hydrateRemotePrefs() {
 	});
 }
 
+function getSavedWidgetPref(id) {
+	var target = String(id || '').trim();
+	if (!target) return null;
+	var meta = getWidgetMeta(target);
+	var scan = function(arr) {
+		if (!Array.isArray(arr)) return null;
+		for (var i = 0; i < arr.length; i++) {
+			var it = arr[i];
+			if (it && it.id === target) {
+				return {
+					id: target,
+					w: normalizeWidth(it.w, meta ? meta.defW : 4),
+					h: normalizeHeight(it.h, meta ? meta.defH : 2),
+					visible: it.visible !== false
+				};
+			}
+		}
+		return null;
+	};
+	try {
+		var raw = localStorage.getItem(BENTO_STORAGE_KEY);
+		if (raw) {
+			var found = scan(JSON.parse(raw));
+			if (found) return found;
+		}
+	} catch (e) {}
+	if (_remotePrefsCache && Array.isArray(_remotePrefsCache.bento)) {
+		var remFound = scan(_remotePrefsCache.bento);
+		if (remFound) return remFound;
+	}
+	return null;
+}
+
 function isPreV5Bento(parsed) {
 	if (!Array.isArray(parsed) || !parsed.length) return false;
-	if (parsed.length > WIDGET_CATALOG.length) return true;
 	for (var i = 0; i < parsed.length; i++) if (parsed[i] && isRetiredId(parsed[i].id)) return true;
 	return false;
 }
@@ -1462,6 +1569,7 @@ var extras = {
 	},
 	BENTO_STORAGE_KEY: BENTO_STORAGE_KEY, RETIRED_WIDGET_IDS: RETIRED_WIDGET_IDS,
 	WIDGET_CATALOG: WIDGET_CATALOG, getWidgetMeta: getWidgetMeta, getWidgetCatalog: getWidgetCatalog,
+	registerDynamicWidget: registerDynamicWidget, getSavedWidgetPref: getSavedWidgetPref,
 	VALID_WIDTHS: VALID_WIDTHS, VALID_HEIGHTS: VALID_HEIGHTS, AVATAR_PALETTE: AVATAR_PALETTE,
 	buildWgTemplate: buildWgTemplate, safeCall: safeCall,
 	fmtBytes: fmtBytes, fmtRate: fmtRate, fmtMbps: fmtMbps, fmtUptime: fmtUptime, fmtTime: fmtTime,

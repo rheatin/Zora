@@ -1536,31 +1536,43 @@ return baseclass.extend({
 			return shell(meta.title || zi18n.t('card.aps.title'), [
 				E('span', { 'class': 'badge-pill mono', id: 'zora-aps-pill' }, en ? 'L2' : 'L2')
 			], [apsModeSeg, apsRefBtn, apsSetBtn], 'zora-aps-body');
-		} else if (id === 'game_radar') {
-			var grRefLbl = en ? 'Refresh' : '刷新';
-			var grRefBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-gr-refresh', title: grRefLbl, 'aria-label': grRefLbl, click: function(ev) { self.refreshGameRadar(ev.currentTarget); } });
-			grRefBtn.innerHTML = ACT_ICO_REFRESH;
-			var grSetLbl = en ? 'Module Settings' : '模块设置';
-			var grSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-gr-settings', title: grSetLbl, 'aria-label': grSetLbl, click: function() { var ent = self._extByWidget && self._extByWidget.game_radar; window.__zoraPendingModuleConfig = (ent && ent.id) ? ent.id : ''; self.ov.switchSurface('settings', false, 'modules'); } });
-			grSetBtn.innerHTML = SVG_GEAR;
-			var grShell = shell(meta.title || zi18n.t('card.game_radar.title'), [
-				E('span', { 'class': 'badge-pill', id: 'zora-gr-pill' }, '—')
-			], [grRefBtn, grSetBtn], 'zora-gr-body');
-			var grBody = grShell && grShell.querySelector ? grShell.querySelector('#zora-gr-body') : null;
-			if (grBody && grBody.classList) grBody.classList.add('zora-mod-body');
-			return grShell;
+		}
+		var extEnt = this._extByWidget && this._extByWidget[id];
+		var extModId = (meta && meta.extModId) || (extEnt && extEnt.id) || '';
+		if (extModId || (meta && meta.dynamic)) {
+			var extRefLbl = en ? 'Refresh' : '刷新';
+			var extRefBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ext-' + id + '-refresh', title: extRefLbl, 'aria-label': extRefLbl, click: function(ev) { self.refreshExtWidget(id, ev.currentTarget); } });
+			extRefBtn.innerHTML = ACT_ICO_REFRESH;
+			var extSetLbl = en ? 'Module Settings' : '模块设置';
+			var extSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ext-' + id + '-settings', title: extSetLbl, 'aria-label': extSetLbl, click: function() { var ent = self._extByWidget && self._extByWidget[id]; var mid = (ent && ent.id) || extModId; if (mid) window.__zoraPendingModuleConfig = mid; self.ov.switchSurface('settings', false, 'modules'); } });
+			extSetBtn.innerHTML = SVG_GEAR;
+			var extShell = shell((meta && meta.title) || id, [
+				E('span', { 'class': 'badge-pill', id: 'zora-ext-' + id + '-pill' }, '—')
+			], [extRefBtn, extSetBtn], 'zora-ext-' + id + '-body');
+			var extBody = extShell && extShell.querySelector ? extShell.querySelector('#zora-ext-' + id + '-body') : null;
+			if (extBody && extBody.classList) extBody.classList.add('zora-mod-body');
+			return extShell;
 		}
 		return null;
 	},
 
 	updateAll: function() {
 		var ov = this.ov;
-		['wan_pulse', 'autodirect', 'live_flows', 'dns_radar', 'groups_curfew', 'aps', 'game_radar'].forEach(function(id) { if (ov.isWidgetVisible(id)) this.updateWidget(id); }, this);
+		['wan_pulse', 'autodirect', 'live_flows', 'dns_radar', 'groups_curfew', 'aps'].forEach(function(id) { if (ov.isWidgetVisible(id)) this.updateWidget(id); }, this);
+		if (this._extByWidget) {
+			Object.keys(this._extByWidget).forEach(function(wid) {
+				if (wid && wid !== 'aps' && ov.isWidgetVisible(wid)) this.updateExtWidget(wid);
+			}, this);
+		}
 	},
 
 	updateWidget: function(id) {
-		var map = { wan_pulse: 'updateWanPulse', autodirect: 'updateAutoDirect', live_flows: 'updateLiveFlows', dns_radar: 'updateDnsRadar', groups_curfew: 'updateGroupsCurfew', aps: 'updateAps', game_radar: 'updateGameRadar' };
-		if (map[id]) this[map[id]]();
+		var map = { wan_pulse: 'updateWanPulse', autodirect: 'updateAutoDirect', live_flows: 'updateLiveFlows', dns_radar: 'updateDnsRadar', groups_curfew: 'updateGroupsCurfew', aps: 'updateAps' };
+		if (map[id]) { this[map[id]](); return; }
+		var meta = (typeof zrpc.getWidgetMeta === 'function') ? zrpc.getWidgetMeta(id) : null;
+		if ((this._extByWidget && this._extByWidget[id]) || (meta && (meta.dynamic || meta.extModId))) {
+			this.updateExtWidget(id);
+		}
 	},
 
 	renderInactiveCard: function(widgetId, title, reason) {
@@ -5507,7 +5519,7 @@ return baseclass.extend({
 	},
 
 	/* ======================================================================
-	   6. EXTERNAL MODULE BENTO CARDS (100% dynamic via module_list ui_module)
+	   6. EXTERNAL MODULE BENTO CARDS (100% dynamic via ui_module & ui_schema)
 	   ====================================================================== */
 	_loadExtModule: function(requirePath) {
 		if (!/^zora\.modules\.[a-z0-9_]{1,48}$/.test(String(requirePath || '')))
@@ -5529,6 +5541,28 @@ return baseclass.extend({
 		return this._extModPromises[requirePath];
 	},
 
+	_loadSduiModule: function() {
+		if (this._sduiMod) return Promise.resolve(this._sduiMod);
+		if (this._sduiModPromise) return this._sduiModPromise;
+		var self = this;
+		var Lref = (typeof window !== 'undefined' && window.L) || (typeof L !== 'undefined' ? L : null);
+		if (!Lref || typeof Lref.require !== 'function') return Promise.reject(new Error('L.require unavailable'));
+		this._sduiModPromise = Promise.resolve(Lref.require('zora.module_sdui')).then(function(mod) {
+			self._sduiMod = mod;
+			return mod;
+		}).catch(function(err) {
+			self._sduiModPromise = null;
+			throw err;
+		});
+		return this._sduiModPromise;
+	},
+
+	_moduleHasReadAction: function(m, act) {
+		if (!m || typeof m !== 'object') return false;
+		var list = Array.isArray(m.read_actions) ? m.read_actions : (m.manifest && Array.isArray(m.manifest.read_actions) ? m.manifest.read_actions : []);
+		return list.indexOf(act) >= 0;
+	},
+
 	discoverExternalModules: function(force) {
 		var self = this;
 		if (typeof zrpc.callModuleList !== 'function') return Promise.resolve([]);
@@ -5539,43 +5573,107 @@ return baseclass.extend({
 		this._extDiscoverPromise = safeCall(zrpc.callModuleList()).then(function(res) {
 			var list = (res && Array.isArray(res.modules)) ? res.modules : [];
 			var byWidget = Object.create(null), entries = [];
-			var jobs = list.filter(function(m) {
-				return m && m.enabled !== false && /^zora\.modules\.[a-z0-9_]{1,48}$/.test(String(m.ui_module || ''));
-			}).map(function(m) {
-				var uiMod = String(m.ui_module);
-				return self._loadExtModule(uiMod).then(function(mod) {
-					if (!mod) return;
-					var wid = String(mod.widgetId || '');
+			var discoverSdui = function(m) {
+				var modId = String((m && m.id) || '').trim();
+				if (!modId || typeof zrpc.callModuleRead !== 'function') return Promise.resolve();
+				return safeCall(zrpc.callModuleRead(modId, 'ui_schema', '{}')).then(function(sRes) {
+					if (!sRes || sRes.success === false || sRes.ok === false) return;
+					var schema = (sRes.data && typeof sRes.data === 'object' && !Array.isArray(sRes.data)) ? sRes.data : sRes;
+					if (!schema || Number(schema.schema_version) !== 1 || !schema.card || typeof schema.card !== 'object') return;
+					var rawWid = String(schema.card.widget_id || '').trim();
+					var wid = /^[a-z0-9_]{1,40}$/.test(rawWid) ? rawWid : modId.replace(/[^a-z0-9_]/gi, '_').toLowerCase().slice(0, 40);
+					if (!wid) return;
+					if (typeof zrpc.registerDynamicWidget === 'function') {
+						zrpc.registerDynamicWidget({
+							id: wid,
+							title: schema.card.title || m.name || modId,
+							badge: schema.card.badge || 'L2',
+							desc: schema.card.desc || m.description || '',
+							defW: schema.card.default_w || 4,
+							defH: schema.card.default_h || 2,
+							defVisible: true,
+							extModId: modId
+						});
+					}
 					var ent = {
-						id: String(m.id || mod.id || ''),
+						id: modId,
 						widgetId: wid,
-						defaultScope: String(m.scope || mod.defaultScope || 'remote'),
-						uiModule: uiMod,
-						mod: mod,
-						run: function() { return (typeof mod.refresh === 'function') ? mod.refresh(self, null) : false; }
+						defaultScope: String(m.scope || 'local'),
+						sdui: true,
+						schema: schema,
+						_lastFetchTs: Date.now(),
+						run: function() {
+							if (ent.schema && (Date.now() - (ent._lastFetchTs || 0)) < 2500) {
+								self.renderSduiWidget(wid, ent.schema);
+								return Promise.resolve(true);
+							}
+							return self.refreshSduiWidget(wid, null);
+						}
 					};
 					entries.push(ent);
-					if (wid) byWidget[wid] = ent;
+					byWidget[wid] = ent;
 				}).catch(function() {});
+			};
+			var jobs = list.filter(function(m) {
+				if (!m || m.enabled === false) return false;
+				var hasUiMod = /^zora\.modules\.[a-z0-9_]{1,48}$/.test(String(m.ui_module || ''));
+				var hasSdui = self._moduleHasReadAction(m, 'ui_schema');
+				return hasUiMod || hasSdui;
+			}).map(function(m) {
+				var uiMod = /^zora\.modules\.[a-z0-9_]{1,48}$/.test(String(m.ui_module || '')) ? String(m.ui_module) : '';
+				var hasSdui = self._moduleHasReadAction(m, 'ui_schema');
+				if (uiMod) {
+					return self._loadExtModule(uiMod).then(function(mod) {
+						if (!mod) return hasSdui ? discoverSdui(m) : null;
+						var wid = String(mod.widgetId || '');
+						if (wid && typeof zrpc.registerDynamicWidget === 'function' && (!zrpc.getWidgetMeta || !zrpc.getWidgetMeta(wid))) {
+							zrpc.registerDynamicWidget({
+								id: wid,
+								title: mod.title || m.name || wid,
+								badge: mod.badge || 'L2',
+								desc: mod.desc || m.description || '',
+								defW: mod.defW || 4,
+								defH: mod.defH || 2,
+								defVisible: true,
+								extModId: String(m.id || mod.id || '')
+							});
+						}
+						var ent = {
+							id: String(m.id || mod.id || ''),
+							widgetId: wid,
+							defaultScope: String(m.scope || mod.defaultScope || 'remote'),
+							uiModule: uiMod,
+							mod: mod,
+							run: function() { return (typeof mod.refresh === 'function') ? mod.refresh(self, null) : false; }
+						};
+						entries.push(ent);
+						if (wid) byWidget[wid] = ent;
+					}).catch(function() {
+						if (hasSdui) return discoverSdui(m);
+					});
+				}
+				return discoverSdui(m);
 			});
 			return Promise.all(jobs).then(function() {
 				self._extByWidget = byWidget;
 				self._extDiscovered = entries;
 				self._extDiscoverTs = Date.now();
+				if (self.ov && typeof self.ov.syncDynamicWidgets === 'function') {
+					self.ov.syncDynamicWidgets();
+				}
+				entries.forEach(function(ent) {
+					if (ent && ent.sdui && ent.widgetId && ent.schema) {
+						self.renderSduiWidget(ent.widgetId, ent.schema);
+					}
+				});
 				if (self.ov && typeof self.ov.scheduleExternalModules === 'function' && entries.length) {
 					self.ov.scheduleExternalModules(true);
 					if (!byWidget.aps) self.updateAps();
-					if (!byWidget.game_radar) self.updateGameRadar();
 				} else {
-					if (byWidget.aps && typeof byWidget.aps.mod.renderCard === 'function') {
+					if (byWidget.aps && byWidget.aps.mod && typeof byWidget.aps.mod.renderCard === 'function') {
 						byWidget.aps.mod.renderCard(self);
 					} else {
 						self.updateAps();
-					}
-					if (byWidget.game_radar && typeof byWidget.game_radar.mod.renderCard === 'function') {
-						byWidget.game_radar.mod.renderCard(self);
-					} else {
-						self.updateGameRadar();
 					}
 				}
 				return entries;
@@ -5587,6 +5685,86 @@ return baseclass.extend({
 	getExternalModules: function() {
 		if (this._extDiscovered && this._extDiscovered.length) return this._extDiscovered;
 		return [];
+	},
+
+	renderSduiWidget: function(wid, schema) {
+		var ov = this.ov;
+		var box = ov && ov.byId ? ov.byId('zora-ext-' + wid + '-body') : null;
+		var pill = ov && ov.byId ? ov.byId('zora-ext-' + wid + '-pill') : null;
+		if (!box) return Promise.resolve(false);
+		return this._loadSduiModule().then(function(sdui) {
+			if (!sdui || typeof sdui.renderCard !== 'function') return false;
+			sdui.renderCard(schema, box, pill, {
+				openInspector: function(ip, mac, focusLim) {
+					if (ov && typeof ov.openInspector === 'function') ov.openInspector(ip, mac, focusLim);
+				}
+			});
+			return true;
+		}).catch(function() { return false; });
+	},
+
+	refreshSduiWidget: function(wid, btn) {
+		var self = this, startTs = Date.now();
+		var ent = this._extByWidget && this._extByWidget[wid];
+		if (!ent || !ent.id || typeof zrpc.callModuleRead !== 'function') return Promise.resolve(false);
+		if (btn) { btn.disabled = true; btn.classList.add('is-spinning'); }
+		return Promise.resolve(zrpc.callModuleRead(ent.id, 'ui_schema', '{}')).then(function(res) {
+			if (!res || res.success === false || res.ok === false) throw new Error((res && res.error) || 'ui_schema failed');
+			var schema = (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) ? res.data : res;
+			if (!schema || Number(schema.schema_version) !== 1 || !schema.card) throw new Error('invalid ui_schema');
+			ent.schema = schema;
+			ent._lastFetchTs = Date.now();
+			return self.renderSduiWidget(wid, schema).then(function() { return true; });
+		}).catch(function() {
+			if (!ent.schema) {
+				var ov = self.ov, box = ov && ov.byId ? ov.byId('zora-ext-' + wid + '-body') : null, pill = ov && ov.byId ? ov.byId('zora-ext-' + wid + '-pill') : null;
+				var en = zi18n.isEn();
+				if (pill) { pill.className = 'badge-pill is-warn'; pill.textContent = en ? 'Offline' : '离线'; }
+				if (box) box.innerHTML = '<div class="zora-empty">' + esc(en ? 'Module temporarily unavailable' : '模块暂不可用') + '</div>';
+			}
+			return false;
+		}).finally(function() {
+			if (btn) finishSpin(btn, startTs);
+		});
+	},
+
+	refreshSduiByModId: function(modId) {
+		var target = String(modId || '').trim();
+		if (!target || !this._extByWidget) return Promise.resolve(false);
+		var keys = Object.keys(this._extByWidget);
+		for (var i = 0; i < keys.length; i++) {
+			var ent = this._extByWidget[keys[i]];
+			if (ent && ent.sdui && ent.id === target) return this.refreshSduiWidget(keys[i], null);
+		}
+		return Promise.resolve(false);
+	},
+
+	refreshExtWidget: function(wid, btn) {
+		var self = this, ent = this._extByWidget && this._extByWidget[wid];
+		if (ent && ent.sdui) return this.refreshSduiWidget(wid, btn);
+		if (ent && ent.mod && typeof ent.mod.refresh === 'function') return ent.mod.refresh(this, btn);
+		return this.discoverExternalModules(true).then(function() {
+			var e2 = self._extByWidget && self._extByWidget[wid];
+			if (e2 && e2.sdui) return self.refreshSduiWidget(wid, btn);
+			return (e2 && e2.mod && typeof e2.mod.refresh === 'function') ? e2.mod.refresh(self, btn) : false;
+		});
+	},
+
+	updateExtWidget: function(wid) {
+		var ent = this._extByWidget && this._extByWidget[wid];
+		if (ent && ent.sdui && ent.schema) { this.renderSduiWidget(wid, ent.schema); return; }
+		if (ent && ent.mod && typeof ent.mod.renderCard === 'function') { ent.mod.renderCard(this); return; }
+		var ov = this.ov, box = ov && ov.byId ? ov.byId('zora-ext-' + wid + '-body') : null, pill = ov && ov.byId ? ov.byId('zora-ext-' + wid + '-pill') : null;
+		if (!box) return;
+		var en = zi18n.isEn();
+		if (!this._extDiscoverTs) {
+			if (pill) { pill.className = 'badge-pill mono tabular'; pill.textContent = en ? 'Connecting…' : '连接中…'; }
+			box.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(en ? 'Connecting to module…' : '正在连接模块…') + '</div></div>';
+			return;
+		}
+		if (pill) { pill.className = 'badge-pill'; pill.textContent = en ? 'Offline' : '未启用'; }
+		box.innerHTML = this.renderInactiveCard(wid, en ? 'Module Inactive' : '模块未启用', en ? 'Enable this module in Settings → Modules' : '请在「设置 → 模块」中启用此模块');
+		this.bindHideButtons(box);
 	},
 
 	ingestAps: function(arr) {
@@ -5616,31 +5794,6 @@ return baseclass.extend({
 		}
 		if (pill) { pill.className = 'badge-pill'; pill.textContent = en ? 'Offline' : '未启用'; }
 		box.innerHTML = this.renderInactiveCard('aps', en ? 'No AP Module Installed' : '未安装 AP 模块', en ? 'Install an AP module in Settings → Modules' : '请在「设置 → 模块」中安装并启用 AP 模块');
-		this.bindHideButtons(box);
-	},
-
-	refreshGameRadar: function(btn) {
-		var self = this, ent = this._extByWidget && this._extByWidget.game_radar;
-		if (ent && ent.mod && typeof ent.mod.refresh === 'function') return ent.mod.refresh(this, btn);
-		return this.discoverExternalModules(true).then(function() {
-			var e2 = self._extByWidget && self._extByWidget.game_radar;
-			return (e2 && e2.mod && typeof e2.mod.refresh === 'function') ? e2.mod.refresh(self, btn) : false;
-		});
-	},
-
-	updateGameRadar: function() {
-		var ent = this._extByWidget && this._extByWidget.game_radar;
-		if (ent && ent.mod && typeof ent.mod.renderCard === 'function') { ent.mod.renderCard(this); return; }
-		var ov = this.ov, box = ov && ov.byId ? ov.byId('zora-gr-body') : null, pill = ov && ov.byId ? ov.byId('zora-gr-pill') : null;
-		if (!box) return;
-		var en = zi18n.isEn();
-		if (!this._extDiscoverTs) {
-			if (pill) { pill.className = 'badge-pill mono tabular'; pill.textContent = en ? 'Connecting…' : '连接中…'; }
-			box.innerHTML = '<div class="zora-empty"><div class="spinning">' + esc(en ? 'Connecting to Gaming module…' : '正在连接游戏模块…') + '</div></div>';
-			return;
-		}
-		if (pill) { pill.className = 'badge-pill'; pill.textContent = en ? 'Offline' : '未启用'; }
-		box.innerHTML = this.renderInactiveCard('game_radar', en ? 'No Gaming Module Installed' : '未安装游戏模块', en ? 'Install a Gaming module in Settings → Modules' : '请在「设置 → 模块」中安装并启用游戏模块');
 		this.bindHideButtons(box);
 	}
 });

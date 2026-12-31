@@ -4560,7 +4560,7 @@ check('P6.37 Frontend v4 wiring: lazy modules broker UI, doctor/VACUUM backup ho
 		assert.ok(modulesSrc.includes('zrpc.' + fn), `settings/modules.js must call zrpc.${fn}`);
 	}
 	assert.ok(!modulesSrc.includes('data-mod-ui') && !modulesSrc.includes('打开界面') && !modulesSrc.includes('<iframe'), 'settings/modules.js must only expose configuration panels, not an Open UI iframe viewer');
-	for (const needle of ['已安装模块', 'Installed Modules', '模块目录（可下载）', 'Module Catalog', '本地', '远程', 'catalog', 'set_catalog_url', 'upgrade', 'rollback', 'uninstall', 'purge_data']) {
+	for (const needle of ['已安装', 'Installed', '模块商店', 'Module Store', '本地', '远程', 'catalog', 'set_catalog_url', 'upgrade', 'rollback', 'uninstall', 'purge_data']) {
 		assert.ok(modulesSrc.includes(needle), `settings/modules.js missing two-zone module manager hook: ${needle}`);
 	}
 	assert.ok(modulesSrc.includes('zora-ad-set-card') && modulesSrc.includes('zora-ext-mod-set-card') && modulesSrc.includes('BUILTIN_CONFIG_MODULES') && modulesSrc.includes('validUiModule'), 'AutoDirect builtin and dynamic ui_module loader must be wired');
@@ -5124,7 +5124,7 @@ await checkAsync('P6.39 Modules UI: top compact catalog strip, right config draw
 	ctrl.paintModules();
 	const paintedHtml = ctrl.bodyEl.innerHTML;
 	const catIdx = paintedHtml.indexOf('id="zora-mod-catalog-card"');
-	const instHeadIdx = Math.max(paintedHtml.indexOf('已安装模块'), paintedHtml.indexOf('Installed Modules'));
+	const instHeadIdx = Math.max(paintedHtml.indexOf('已安装'), paintedHtml.indexOf('Installed'));
 	const drawerIdx = paintedHtml.indexOf('id="zora-mod-cfg-drawer"');
 	const adSlotIdx = paintedHtml.indexOf('id="zora-ad-set-card"');
 	const extSlotIdx = paintedHtml.indexOf('id="zora-ext-mod-set-card"');
@@ -5962,6 +5962,89 @@ check('P6.51 Curfew v2 fine-grained controls: RPC declarations, Guard settings g
 	const themeWrites = (((themeAcl || {})['luci-theme-zora'] || {}).write || {}).ubus?.['zora.core'] || [];
 	assert.ok(coreWrites.includes('curfewsnooze'), 'zora-core.json write ubus zora.core ACL must include curfewsnooze');
 	assert.ok(themeWrites.includes('curfewsnooze'), 'luci-theme-zora.json write ubus zora.core ACL must include curfewsnooze');
+});
+
+await checkAsync('P6.52 Declarative ui_schema v1 SDUI renderer, zero-hardcoding dynamic Bento widgets, and Module Store polish', async () => {
+	const sduiPath = path.join(RESOURCES_DIR, 'zora/module_sdui.js');
+	assert.ok(fs.existsSync(sduiPath), 'zora/module_sdui.js must exist');
+	const sduiSrc = fs.readFileSync(sduiPath, 'utf8');
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
+	const bentoSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/bento.js'), 'utf8');
+	const modulesSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/modules.js'), 'utf8');
+
+	// 1) Zero hardcoded game_radar across host UI
+	assert.ok(!rpcSrc.includes('game_radar'), 'rpc.js must not hardcode game_radar');
+	assert.ok(!widgetsSrc.includes('game_radar') && !widgetsSrc.includes('zora.game.radar'), 'widgets.js must not hardcode game_radar');
+	assert.ok(!i18nSrc.includes('card.game_radar'), 'i18n.js must not hardcode card.game_radar');
+	assert.ok(!modulesSrc.includes('game_radar') && !modulesSrc.includes('zora.game.radar'), 'settings/modules.js must not hardcode game_radar');
+	assert.ok(bentoSrc.includes('syncDynamicWidgets: function('), 'overview/bento.js must implement syncDynamicWidgets');
+	assert.ok(modulesSrc.includes('模块商店') && modulesSrc.includes('Module Store') && modulesSrc.includes('软件源管理') && modulesSrc.includes('Manage Sources'), 'settings/modules.js must use Module Store / Sources naming');
+	assert.ok(!modulesSrc.includes('模块目录') && !modulesSrc.includes('浏览目录') && !modulesSrc.includes('刷新目录') && !modulesSrc.includes('目录源管理'), 'settings/modules.js must not keep awkward 目录 store copy');
+
+	// 2) SDUI pure-JSON renderer XSS safety + all block types + status_pill + pickText
+	const sb = createLuciSandbox();
+	const sdui = sb.load('zora.module_sdui');
+	const rpcMod = sb.load('zora.rpc');
+	assert.equal(sdui.pickText('Plain'), 'Plain');
+	assert.equal(sdui.pickText({ zh: '游戏', en: 'Gaming' }), '游戏');
+
+	const sampleSchema = {
+		schema_version: 1,
+		module_id: 'zora.demo.sdui',
+		poll_sec: 5,
+		card: {
+			widget_id: 'demo_sdui',
+			title: { zh: '示例卡片', en: 'Demo Card' },
+			badge: 'L2 · SDUI',
+			desc: { zh: '纯 JSON 卡片', en: 'Pure JSON card' },
+			default_w: 4,
+			default_h: 2,
+			status_pill: { text: '<script>alert(1)</script>', tone: 'ok' },
+			blocks: [
+				{ type: 'kpi', items: [{ value: '3', label: { zh: '活跃', en: 'Active' }, sub: 'UDP', tone: 'accent' }] },
+				{ type: 'kv', rows: [{ key: 'Engine', value: '<b>v1</b>', mono: true }] },
+				{ type: 'list', title: 'Matches', empty: 'None', items: [{ title: '192.168.1.99', meta: '10ms', inspect_ip: '192.168.1.99', badges: [{ text: 'EF', tone: 'ok' }] }] },
+				{ type: 'badge', items: [{ text: 'Safe', tone: 'warn' }] },
+				{ type: 'empty', text: 'Idle' }
+			]
+		},
+		config: {
+			write_action: 'config_set',
+			fields: [
+				{ key: 'enabled', type: 'bool', label: 'Enable', value: true },
+				{ key: 'mode', type: 'select', label: 'Mode', value: 'auto', options: [{ value: 'auto', label: 'Auto' }] },
+				{ key: 'limit', type: 'number', label: 'Limit', value: 10, min: 1, max: 100 },
+				{ key: 'allow_ips', type: 'list_ip', label: 'IPs', value: ['192.168.1.10'] }
+			],
+			sections: [
+				{ title: 'Learned', empty: 'Empty', header_action: { label: 'Clear', action: 'clear_all', confirm: true, tone: 'danger' }, items: [{ title: '1.2.3.4', meta: '5 hits', actions: [{ label: 'Del', action: 'del_one', params: { ip: '1.2.3.4' }, tone: 'danger' }] }] }
+			]
+		}
+	};
+	const bodyEl = makeFakeElement('div'), pillEl = makeFakeElement('span');
+	sdui.renderCard(sampleSchema, bodyEl, pillEl, { openInspector: () => {} });
+	assert.equal(pillEl.className, 'badge-pill is-ok');
+	assert.equal(pillEl.textContent, '<script>alert(1)</script>');
+	assert.ok(!bodyEl.innerHTML.includes('<b>v1</b>') && bodyEl.innerHTML.includes('&lt;b&gt;v1&lt;/b&gt;'), 'SDUI renderer must strictly escape all HTML from JSON');
+	assert.ok(bodyEl.innerHTML.includes('data-sdui-inspect-ip="192.168.1.99"'), 'SDUI list block must expose clickable inspect_ip');
+
+	// 3) Dynamic widget registration in rpc.js is idempotent and preserves layout invariants
+	const baseLen = rpcMod.getWidgetCatalog().length;
+	const reg1 = rpcMod.registerDynamicWidget({ id: 'demo_sdui', title: { zh: '示例', en: 'Demo' }, badge: 'L2', desc: { zh: '说明', en: 'Desc' }, defW: 4, defH: 2, defVisible: true, extModId: 'zora.demo.sdui' });
+	assert.equal(reg1.id, 'demo_sdui');
+	assert.equal(reg1.title, '示例');
+	assert.equal(rpcMod.getWidgetCatalog().length, baseLen + 1);
+	rpcMod.registerDynamicWidget({ id: 'demo_sdui', title: { zh: '示例2', en: 'Demo2' }, badge: 'L2', desc: 'Updated', defW: 6, defH: 2, defVisible: true, extModId: 'zora.demo.sdui' });
+	assert.equal(rpcMod.getWidgetCatalog().length, baseLen + 1, 'registerDynamicWidget must be idempotent by id');
+	assert.equal(rpcMod.getWidgetMeta('demo_sdui').title, '示例2');
+	assert.equal(rpcMod.getWidgetMeta('demo_sdui').defW, 6);
+
+	// 4) settings/modules.js exposes Configure for pure ui_schema modules even when ui_module is null
+	const modTab = sb.load('zora.settings.modules', ['buildModuleCard']);
+	const sduiCardHtml = modTab.locals.buildModuleCard({ id: 'zora.demo.sdui', kind: 'l2', scope: 'local', source: 'installed', enabled: true, verified: false, ui_module: null, read_actions: ['status', 'ui_schema'], write_actions: ['config_set'] }, 0, {});
+	assert.ok(sduiCardHtml.includes('data-mod-config="zora.demo.sdui"'), 'pure ui_schema module without ui_module must show Configure button');
 });
 
 // ============================================================================

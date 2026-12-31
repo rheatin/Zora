@@ -21,7 +21,6 @@ var PAIRS = {
 	'card.groups_curfew.title': ['宵禁', 'Curfew'],
 	'card.qos.title': ['队列', 'QoS'],
 	'card.aps.title': ['无线', 'APs'],
-	'card.game_radar.title': ['游戏', 'Gaming'],
 
 	// 14 Card Badges
 	'card.clients.badge': ['分流 / 终端管控', 'Split / Control'],
@@ -39,7 +38,6 @@ var PAIRS = {
 	'card.groups_curfew.badge': ['分组 / 宵禁', 'Groups / Curfew'],
 	'card.qos.badge': ['HFSC / CAKE', 'HFSC / CAKE'],
 	'card.aps.badge': ['L2 · AP SSH', 'L2 · AP SSH'],
-	'card.game_radar.badge': ['L2 · Game Radar', 'L2 · Game Radar'],
 
 	// 14 Card Descriptions
 	'card.clients.desc': ['全局直连与代理分流比例，以及 LAN 终端实时速率、限速与阻断控制', 'Global direct/proxy split and per-client live rates, throttling, and blocking'],
@@ -58,7 +56,6 @@ var PAIRS = {
 	'card.groups_curfew.desc': ['按设备分组执行宵禁管控，支持永久断网、定时断网策略与端口模板', 'Enforce per-group curfews with permanent block, scheduled cutoff profiles, and port rules'],
 	'card.qos.desc': ['5 级 HFSC/CAKE 队列统计、活跃流 DSCP 分布与直连标记命中明细', '5-tier HFSC/CAKE queue stats, active DSCP distribution, and direct marking hits'],
 	'card.aps.desc': ['无线接入点健康、射频、MLO 与在线终端状态（需启用 zora.ap.ssh 模块）', 'Access point health, radios, MLO, and connected Wi-Fi clients (requires zora.ap.ssh module)'],
-	'card.game_radar.desc': ['手游直连对局自动识别、服务器学习与精准 EF 加标（需启用 zora.game.radar 模块）', 'Auto-detect mobile game UDP match flows, server learning, and surgical EF tagging (requires zora.game.radar module)'],
 
 	// Navigation, Dock & Command Palette
 	'nav.dashboard': ['总览', 'Overview'],
