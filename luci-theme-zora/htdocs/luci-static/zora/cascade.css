@@ -655,7 +655,7 @@ html[data-zora-mode="dark"] .flow-status-pill.is-limit-glass, html[data-darkmode
 .client-rate .is-offline { opacity: 0.85; }
 .client-rate .is-blocked { display: inline-flex; align-items: center; gap: 5px; color: var(--danger); font-weight: 600; }
 .client-state-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
-.client-state-dot.is-active { background: var(--ok); }
+.client-state-dot.is-active { display: none; }
 .client-state-dot.is-idle { background: var(--ok); opacity: 0.45; }
 .client-state-dot.is-offline { background: var(--ink-muted); opacity: 0.55; }
 .client-state-dot.is-blocked { background: var(--danger); }
