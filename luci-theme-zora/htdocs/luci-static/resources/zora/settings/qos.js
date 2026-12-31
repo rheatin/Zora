@@ -241,7 +241,7 @@ return baseclass.extend({
 					actBtn(L('? 语法', '? Syntax'), 'btn-ghost is-xs', { id: 'zora-q-game-help-btn', 'aria-expanded': 'false', 'aria-controls': 'zora-q-game-guide' }),
 				right: switchBtn('zora-q-game-sw', !!g.enabled)
 			}) +
-			secCard(L('DSCP 规则', 'DSCP Rules'), L('inet zora_tag 独立打标，仅对直连/绕过代理流量有效；需 QoSmate 或 SQM（CAKE diffserv）消费后生效排队整形', 'Standalone inet zora_tag marking for direct/bypassed traffic only; requires QoSmate or SQM (CAKE diffserv) to shape queues'), dscpBody) +
+			secCard(L('DSCP 规则', 'DSCP Rules'), L('inet zora_tag 独立打标，DSCP 仅对直连流量有效；代理流量（Honk / OpenClash / Mihomo / sing-box）会在出站侧以新 skb 重建；需 QoSmate 或 SQM（CAKE diffserv）消费后生效排队整形', 'Standalone inet zora_tag marking — DSCP applies to direct traffic only; proxied traffic (Honk / OpenClash / Mihomo / sing-box) opens a fresh outbound skb; requires QoSmate or SQM (CAKE diffserv) to shape queues'), dscpBody) +
 		'</div>';
 		if (zwidgets && typeof zwidgets.bindDepGuideActions === 'function') zwidgets.bindDepGuideActions(this.bodyEl);
 		var qosReprobeBtn = gEl('zora-q-reprobe-qos');

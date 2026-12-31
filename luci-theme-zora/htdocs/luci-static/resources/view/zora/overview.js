@@ -1743,7 +1743,8 @@ var viewSpec = {
 
 			var svcMap = {}, svcInstalled = 0, svcRunning = 0, svcDownNames = [];
 			svcs.forEach(function(sv) { if (sv && sv.id) svcMap[sv.id] = sv; });
-			var svcDefs = [{ id: 'honk', lbl: 'Honk', opt: true }, { id: 'qosmate', lbl: 'QoS', opt: true }, { id: 'wghome', lbl: 'WG', opt: true }, { id: 'lucky', lbl: 'Lucky', opt: true }, { id: 'dnsmasq', lbl: 'DNS', opt: false }];
+			var proxySvcLbl = String((svcMap.honk && svcMap.honk.label) || (this.capabilities && this.capabilities.proxy_label) || '').trim() || Ltxt('代理', 'Proxy');
+			var svcDefs = [{ id: 'honk', lbl: proxySvcLbl, opt: true }, { id: 'qosmate', lbl: 'QoS', opt: true }, { id: 'wghome', lbl: 'WG', opt: true }, { id: 'lucky', lbl: 'Lucky', opt: true }, { id: 'dnsmasq', lbl: 'DNS', opt: false }];
 			var svcTipLines = [];
 			svcDefs.forEach(function(def) {
 				var item = svcMap[def.id], ok = !!item && !!item.ok;

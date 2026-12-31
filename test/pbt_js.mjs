@@ -2139,7 +2139,7 @@ check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions'
 	for (const label of ['新发现', '待测速', '已直连', '上次检查', '直连测试', '加入直连', '保持代理', '模拟检测结果', '待测速名单', '上次无新发现域名，规则未变动', '暂无待检测的兜底域名']) {
 		assert.ok(widgetsSrc.includes(label), `AutoDirect copy missing: ${label}`);
 	}
-	for (const tip of ['最近掉入兜底代理、尚未处理的域名', '下次巡检优先检测直连可达性', '已同步到 Honk 直连分组的域名', '立即临时直连测试该域名，不修改当前规则', '保持代理，自动移出队列并加入排除名单', '仅预览检测结果，不修改规则']) {
+	for (const tip of ['最近掉入兜底代理、尚未处理的域名', '下次巡检优先检测直连可达性', "('已同步到 ' + adEngTxt + ' 直连分组的域名')", '立即临时直连测试该域名，不修改当前规则', '保持代理，自动移出队列并加入排除名单', '仅预览检测结果，不修改规则']) {
 		assert.ok(widgetsSrc.includes(tip), `AutoDirect tooltip missing: ${tip}`);
 	}
 	assert.ok(widgetsSrc.includes('Preview Result') && widgetsSrc.includes('Direct Test') && widgetsSrc.includes('Add Direct') && widgetsSrc.includes('Keep Proxy') && widgetsSrc.includes('Testing…') && widgetsSrc.includes('runs in a row'), 'AutoDirect English labels missing');
@@ -5823,6 +5823,66 @@ check('P6.49 Capability re-probe on focus/visibility & Re-detect actions in depe
 		sysSrc.includes('ov.capabilities = cap;') &&
 		sysSrc.includes("typeof ov._applyLiveCapabilities === 'function'"),
 		'system.js refreshDoctorStatus must refresh capabilities alongside doctor'
+	);
+});
+
+check('P6.50 Honk-vs-OpenClash UI parity: dynamic labels, proxy start commands, non-Honk route menu, no stale tcpdump hints, QoS DSCP disclaimer', () => {
+	const ovSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const pmSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
+	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const i18nSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/i18n.js'), 'utf8');
+	const qosSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/qos.js'), 'utf8');
+
+	// 1) overview.js Gateway svcDefs derives proxySvcLbl dynamically (no hardcoded lbl: 'Honk')
+	assert.ok(
+		ovSrc.includes("var proxySvcLbl = String((svcMap.honk && svcMap.honk.label) || (this.capabilities && this.capabilities.proxy_label) || '').trim() || Ltxt('代理', 'Proxy');") &&
+		ovSrc.includes("{ id: 'honk', lbl: proxySvcLbl, opt: true }") &&
+		!ovSrc.includes("lbl: 'Honk'"),
+		'overview.js Gateway svcDefs must derive proxySvcLbl dynamically without hardcoded lbl: Honk'
+	);
+
+	// 2) proxy_map.js & widgets.js avoid hardcoded 'Honk' fallback badge labels
+	assert.ok(
+		pmSrc.includes("var initEngLbl = caps.proxy_label || (en ? 'Proxy' : '代理');") &&
+		pmSrc.includes("id: 'zora-pm-engine-badge' }, initEngLbl") &&
+		!/zora-pm-engine-badge[^\n]*'Honk'/.test(pmSrc),
+		'proxy_map.js must initialize #zora-pm-engine-badge from caps.proxy_label / Proxy instead of hardcoded Honk'
+	);
+	assert.ok(
+		widgetsSrc.includes("(d.engine_label || caps.proxy_label || (en ? 'Proxy' : '代理'))") &&
+		!widgetsSrc.includes("d.engine_label || caps.proxy_label || 'Honk'") &&
+		widgetsSrc.includes("var adEngTxt = d.engine_label || caps.proxy_label || (engLabel !== 'Proxy' ? engLabel : (en ? 'Proxy' : '代理'));"),
+		'widgets.js must avoid hardcoded Honk fallback badge/tooltip labels'
+	);
+
+	// 3) widgets.js proxyStartCmd maps openclash/nikki/mihomo/singbox/honk cleanly & _openAdRouteMenu skips non-writable rawGroups when isNonHonk
+	const sb = createLuciSandbox();
+	sb.load('zora.i18n').setLang('en', true);
+	const wMod = sb.load('zora.widgets', ['proxyStartCmd']);
+	const proxyStartCmd = wMod.locals.proxyStartCmd;
+	assert.equal(typeof proxyStartCmd, 'function', 'widgets.js must define proxyStartCmd');
+	assert.equal(proxyStartCmd({ proxy_engine: 'openclash' }), '/etc/init.d/openclash start');
+	assert.equal(proxyStartCmd({ proxy_engine: 'nikki' }), '/etc/init.d/nikki start');
+	assert.equal(proxyStartCmd({ proxy_engine: 'mihomo' }), '/etc/init.d/mihomo start');
+	assert.equal(proxyStartCmd({ proxy_engine: 'singbox' }), '/etc/init.d/sing-box start');
+	assert.equal(proxyStartCmd({ proxy_engine: 'sing-box' }), '/etc/init.d/sing-box start');
+	assert.equal(proxyStartCmd({ proxy_engine: 'homeproxy' }), '/etc/init.d/sing-box start');
+	assert.equal(proxyStartCmd({ proxy_engine: 'honk' }), '/etc/init.d/honk start');
+	assert.equal(proxyStartCmd({ proxy_engine: 'none' }), '');
+	const ocStoppedHtml = wMod.exports.renderDepGuideHtml('proxy', { proxy_active: false, proxy_installed: true, proxy_engine: 'openclash', deps: { proxy: { status: 'stopped', proxy_engine: 'openclash' } } });
+	assert.ok(ocStoppedHtml.includes('/etc/init.d/openclash start'), 'stopped OpenClash dep guide must emit openclash start command');
+	assert.ok(
+		widgetsSrc.includes("var effEngine = String(d.engine || caps.proxy_engine || '').trim().toLowerCase();") &&
+		widgetsSrc.includes("var isNonHonk = !!(effEngine && effEngine !== 'honk');") &&
+		/if\s*\(!isNonHonk\)\s*\{\s*pushGrp\('direct'\);\s*rawGroups\.forEach\(pushGrp\);\s*\}/.test(widgetsSrc),
+		'widgets.js _openAdRouteMenu must skip non-writable rawGroups when isNonHonk is true'
+	);
+
+	// 4) Zero stale apk add tcpdump hints in widgets.js & i18n.js; QoS DSCP disclaimer lists Honk / OpenClash / Mihomo / sing-box
+	assert.ok(!widgetsSrc.includes('apk add tcpdump') && !/tcpdump/i.test(i18nSrc), 'widgets.js and i18n.js must have zero stale tcpdump hints');
+	assert.ok(
+		qosSrc.includes('Honk / OpenClash / Mihomo / sing-box'),
+		'settings/qos.js DSCP disclaimer must list Honk / OpenClash / Mihomo / sing-box'
 	);
 });
 
