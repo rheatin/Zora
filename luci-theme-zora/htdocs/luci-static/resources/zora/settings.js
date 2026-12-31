@@ -80,13 +80,13 @@ function lazySettingsMethod(tabKey, methodName) {
 
 function renderSettingsTabLoading(ctrl, sec) {
 	if (!ctrl.bodyEl) return;
-	ctrl.bodyEl.innerHTML = '<div class="zora-settings-grid"><article class="bento-card zora-set-card" data-zora-tab-loading="' + esc(sec) + '"><div class="zora-empty"><div class="spinning">' + esc(L('正在加载设置…', 'Loading settings…')) + '</div></div></article></div>';
+	ctrl.bodyEl.innerHTML = '<div class="zora-settings-grid"><article class="bento-card zora-set-card" style="grid-column:1 / -1;" data-zora-tab-loading="' + esc(sec) + '"><div class="zora-empty"><div class="spinning">' + esc(L('正在加载设置…', 'Loading settings…')) + '</div></div></article></div>';
 }
 
 function renderSettingsTabError(ctrl, sec, err) {
 	if (!ctrl.bodyEl) return;
 	var msg = (err && err.message) ? String(err.message) : L('未知错误', 'Unknown error');
-	ctrl.bodyEl.innerHTML = '<div class="zora-settings-grid"><article class="bento-card zora-set-card" data-zora-tab-error="' + esc(sec) + '"><div class="zora-empty">' + esc(L('设置页加载失败：', 'Failed to load settings: ')) + esc(msg) + '<div style="margin-top:12px;"><button type="button" class="btn-tactile" id="zora-settings-tab-retry" data-zora-tab-retry="' + esc(sec) + '">' + esc(L('重试', 'Retry')) + '</button></div></div></article></div>';
+	ctrl.bodyEl.innerHTML = '<div class="zora-settings-grid"><article class="bento-card zora-set-card" style="grid-column:1 / -1;" data-zora-tab-error="' + esc(sec) + '"><div class="zora-empty">' + esc(L('设置页加载失败：', 'Failed to load settings: ')) + esc(msg) + '<div style="margin-top:12px;"><button type="button" class="btn-tactile" id="zora-settings-tab-retry" data-zora-tab-retry="' + esc(sec) + '">' + esc(L('重试', 'Retry')) + '</button></div></div></article></div>';
 	var retry = ctrl.byId ? ctrl.byId('zora-settings-tab-retry') : null;
 	if (retry && typeof retry.addEventListener === 'function') {
 		retry.addEventListener('click', function() { ctrl.switchSection(sec, false, true); });

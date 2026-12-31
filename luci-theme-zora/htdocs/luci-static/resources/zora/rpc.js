@@ -511,6 +511,26 @@ function declareMap(defs) {
 }
 
 var rpcApi = declareMap(RPC_DEFS);
+var _callGroupAddBase = rpcApi.callGroupAdd;
+var _callGroupSetBase = rpcApi.callGroupSet;
+var _callGroupAddWithLanIso = unwrapWrite(rpc.declare({
+	object: 'zora.core',
+	method: 'groupadd',
+	params: ['name', 'macs', 'schedules', 'policy', 'extra', 'lan_isolate_mode']
+}));
+var _callGroupSetWithLanIso = unwrapWrite(rpc.declare({
+	object: 'zora.core',
+	method: 'groupset',
+	params: ['id', 'name', 'macs', 'schedules', 'policy', 'extra', 'lan_isolate_mode']
+}));
+function callGroupAdd(name, macs, schedules, policy, extra, lanIsolateMode) {
+	if (lanIsolateMode !== undefined) return _callGroupAddWithLanIso(name, macs, schedules, policy, extra, lanIsolateMode);
+	return _callGroupAddBase.apply(null, arguments);
+}
+function callGroupSet(id, name, macs, schedules, policy, extra, lanIsolateMode) {
+	if (lanIsolateMode !== undefined) return _callGroupSetWithLanIso(id, name, macs, schedules, policy, extra, lanIsolateMode);
+	return _callGroupSetBase.apply(null, arguments);
+}
 var _callTrafficLive = rpc.declare({ object: 'zora.core', method: 'trafficlive', params: ['range', 'day', 'start_at', 'end_at', 'start_ts', 'end_ts'] });
 var _callTrafficLiveV4 = rpc.declare({ object: 'zora.core', method: 'trafficlive', params: ['range', 'day', 'start_at', 'end_at', 'start_ts', 'end_ts', 'want_1s'] });
 function callTrafficLive() {
@@ -1423,6 +1443,7 @@ var extras = {
 	wsSubscribe: wsSubscribe,
 	getTelemetrySnapshot: getTelemetrySnapshot,
 	getWsAuthScope: getWsAuthScope,
+	callGroupAdd: callGroupAdd, callGroupSet: callGroupSet,
 	callTrafficLive: callTrafficLive, callDnsLog: callDnsLog, callFlowLog: callFlowLog, uploadCustomWallpaper: uploadCustomWallpaper,
 	uploadFile: uploadFile, downloadBackup: downloadBackup,
 	i18n: zi18n, t: zi18n.t, isEn: zi18n.isEn, getLang: zi18n.getLang, getLangPref: zi18n.getLangPref, syncLuciLang: syncLuciLang, commitLuciOption: commitLuciOption, hasPendingLuciLangSync: hasPendingLuciLangSync, waitLuciLangSync: waitLuciLangSync, getInstalledLuciLangs: getInstalledLuciLangs,

@@ -219,11 +219,11 @@ return baseclass.extend({
 		var sqmMode = q.diffserv || '';
 		var qosDepHtml = '';
 		if (q.qdisc === 'cake' && q.dscpAware) {
-			qosDepHtml = '<div class="zora-dep-banner" style="display:flex;align-items:center;gap:10px;padding:10px 14px;">' +
+			qosDepHtml = '<div class="zora-dep-banner" style="display:flex;align-items:center;gap:10px;padding:10px 14px;flex-wrap:wrap;min-width:0;">' +
 				dom.badge('SQM · CAKE ' + (sqmMode || 'diffserv'), 'is-ok mono') +
 				'<span class="zora-muted-note">' + esc(L('已检测到 SQM CAKE（' + (sqmMode || 'diffserv') + '），正在消费 inet zora_tag 的 DSCP 标签执行出口优先级排队。', 'SQM CAKE (' + (sqmMode || 'diffserv') + ') detected and consuming inet zora_tag DSCP marks for egress shaping.')) + '</span></div>';
 		} else if (q.qdisc === 'cake' && !q.dscpAware) {
-			qosDepHtml = '<div class="zora-dep-banner" style="display:flex;align-items:center;gap:10px;padding:10px 14px;">' +
+			qosDepHtml = '<div class="zora-dep-banner" style="display:flex;align-items:center;gap:10px;padding:10px 14px;flex-wrap:wrap;min-width:0;">' +
 				dom.badge('SQM · ' + (sqmMode || 'besteffort'), 'is-warn mono') +
 				'<span class="zora-muted-note">' + esc(L('检测到 SQM CAKE 但当前为 ' + (sqmMode || 'besteffort') + ' 模式，会忽略 DSCP 标签；请将 SQM 脚本切换为 layer_cake.qos（diffserv）。', 'SQM CAKE is running in ' + (sqmMode || 'besteffort') + ' mode and ignores DSCP tags; switch SQM script to layer_cake.qos (diffserv).')) + '</span></div>';
 		} else if (!sqmActive && zwidgets && typeof zwidgets.renderDepGuideHtml === 'function') {
