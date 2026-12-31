@@ -4122,6 +4122,30 @@ html[data-zora-mode="dark"] .zora-nt-channel, html[data-darkmode="true"] .zora-n
 
 /* 2. 24h Interactive Drag Time-Range Track & Block Schedule Form */
 .zora-sch-form { display: flex; flex-direction: column; gap: 12px; width: 100%; }
+.zora-aq-form { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+.zora-aq-form [hidden] { display: none !important; }
+.zora-aq-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.zora-aq-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.zora-aq-rule { display: flex; flex-direction: column; gap: 8px; padding: 11px 12px; border-radius: 12px; background: var(--surface-well); border: 1px solid var(--hairline); }
+.zora-aq-rule.is-editing { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.zora-aq-rule-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.zora-aq-rule-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; font-weight: 600; font-size: 13px; color: var(--ink-primary); }
+.zora-aq-rule-scope { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.zora-aq-prog { display: flex; flex-direction: column; gap: 4px; }
+.zora-aq-prog-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); color: var(--ink-secondary); flex-wrap: wrap; }
+.zora-aq-bar { position: relative; height: 6px; width: 100%; border-radius: 999px; background: var(--hairline); overflow: hidden; }
+.zora-aq-fill { height: 100%; border-radius: 999px; background: var(--accent); transition: width 220ms ease; }
+.zora-aq-fill.is-warn { background: var(--warn); }
+.zora-aq-fill.is-exceeded { background: var(--danger); }
+.zora-aq-fill.is-inactive { background: var(--ink-tertiary); opacity: 0.45; }
+.zora-aq-rule-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.zora-aq-group-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 12px; background: var(--surface-well); border: 1px solid var(--hairline); }
+.zora-aq-picker-pool { display: flex; flex-wrap: wrap; gap: 5px; max-height: 112px; overflow-y: auto; padding: 6px; border-radius: 10px; background: var(--surface-card, transparent); border: 1px solid var(--hairline); }
+.zora-aq-group-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 10px; background: var(--surface-well); border: 1px solid var(--hairline); flex-wrap: wrap; }
+.zora-aq-group-row.is-editing { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+@media (max-width: 640px) {
+	.zora-aq-grid-2, .zora-aq-grid-3 { grid-template-columns: 1fr; }
+}
 .zora-sch-form [hidden] { display: none !important; }
 .zora-sch-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .zora-sch-actions { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }

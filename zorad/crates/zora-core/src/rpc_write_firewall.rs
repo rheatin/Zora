@@ -878,15 +878,15 @@ struct LanIsoMember {
     allow_v6: Vec<String>,
 }
 
-struct ZoraBlockRender {
-    script: Option<String>,
-    mac_count: usize,
-    raw_ip4_count: usize,
-    ip4_count: usize,
-    raw_ip6_count: usize,
-    ip6_count: usize,
-    port_count: usize,
-    lan_isolate_count: usize,
+pub(crate) struct ZoraBlockRender {
+    pub(crate) script: Option<String>,
+    pub(crate) mac_count: usize,
+    pub(crate) raw_ip4_count: usize,
+    pub(crate) ip4_count: usize,
+    pub(crate) raw_ip6_count: usize,
+    pub(crate) ip6_count: usize,
+    pub(crate) port_count: usize,
+    pub(crate) lan_isolate_count: usize,
 }
 
 fn parse_group_extra(raw: Option<&Value>) -> Result<GroupExtraPatch, String> {
@@ -1332,7 +1332,7 @@ impl ZoraDispatcher {
         out
     }
 
-    fn whitelist_has_fresh(&self, mac: &str) -> bool {
+    pub(crate) fn whitelist_has_fresh(&self, mac: &str) -> bool {
         let Some(norm) = normalize_mac(mac) else {
             return false;
         };
@@ -1873,7 +1873,7 @@ impl ZoraDispatcher {
     // =========================================================================
 
     #[allow(dead_code)]
-    fn render_zora_block_nft(&self) -> ZoraBlockRender {
+    pub(crate) fn render_zora_block_nft(&self) -> ZoraBlockRender {
         self.render_zora_block_nft_at(now_unix_secs() as i64)
     }
 
@@ -1882,12 +1882,16 @@ impl ZoraDispatcher {
         let blocked_ips = read_json_object_fresh(&self.state_path("blocked_ips.json"));
         let (_, port_rules) = self.load_seq_doc_fresh("ports.json", "rules");
         let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let quota_enf = self.active_quota_enforcement(now_ts);
         let proxies = self.load_trusted_proxies_fresh();
         let any_lan_iso_group = groups
             .iter()
             .any(|g| parse_group_lan_isolate_mode_lenient(g.get("lan_isolate_mode")) != "off");
         let inventory = if any_lan_iso_group
-            || (!proxies.is_empty() && (!blocked.is_empty() || !port_rules.is_empty()))
+            || (!proxies.is_empty()
+                && (!blocked.is_empty()
+                    || !port_rules.is_empty()
+                    || !quota_enf.block_macs.is_empty()))
         {
             Some(self.load_mac_ip_inventory(Some(&blocked)))
         } else {
@@ -1963,6 +1967,21 @@ impl ZoraDispatcher {
                 .and_then(non_empty_str)
                 .map(str::to_string);
             mac_entries.insert(mac, (pol, entry_ip));
+        }
+        // Merge exceeded app-duration quota `block` MACs declaratively as wan_only (never
+        // mutates blocked.json and never downgrades an existing manual full_isolate ban).
+        for (raw_mac, resolved_ip) in &quota_enf.block_macs {
+            let Some(mac) = normalize_mac(raw_mac) else {
+                continue;
+            };
+            if let Some(ref inv) = inventory {
+                if inv.is_trusted_proxy_mac(&mac, &[], &proxies) {
+                    continue;
+                }
+            }
+            mac_entries
+                .entry(mac)
+                .or_insert_with(|| (normalize_policy(None, "wan_only"), resolved_ip.clone()));
         }
 
         // Resolve per-device nftables match expressions via zora-device-id::emit_nft_match
