@@ -177,7 +177,7 @@ impl ZoraDispatcher {
                 let schedule_block_active =
                     self.group_schedule_block_active_now(grp, &sched_rules, now_ts);
                 let policy_block_active =
-                    self.group_policy_block_active_now(grp, &pol_map, now_ts);
+                    self.group_policy_block_active_now(grp, &pol_map, &sched_rules, now_ts);
                 let eff_scope = self.group_effective_block_scope(grp, &sched_rules, now_ts);
                 let eff_soft_limit = self.group_effective_soft_limit(grp, &sched_rules, now_ts);
                 let eff_blocked_apps = self.group_effective_blocked_apps(grp, &sched_rules, now_ts);

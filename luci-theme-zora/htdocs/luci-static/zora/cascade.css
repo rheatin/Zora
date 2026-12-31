@@ -3877,6 +3877,13 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 @media (min-width: 761px) and (max-width: 1380px) {
 	.bento-widget-clients.bento-w-8 .zora-wan-if, .bento-widget-clients.bento-w-8 .zora-wan-mode-sep { display: none; }
 }
+@media (min-width: 761px) and (max-width: 1440px) {
+	/* Prevent Apps 4-col header clipping (App|Device + Data|Time + Range + Settings) at 1024-1280px */
+	.bento-widget-apps.bento-w-4 .card-head { flex-wrap: wrap; row-gap: 6px; }
+	.bento-widget-apps.bento-w-4 .card-head-right { flex-shrink: 1; flex-wrap: wrap; justify-content: flex-end; gap: 4px; max-width: 100%; }
+	.bento-widget-apps.bento-w-4 .zora-mini-seg .seg-btn { padding: 0 6px; }
+	.bento-widget-apps.bento-w-4 .micro-pill.zora-range-trigger { padding: 0 7px; }
+}
 
 /* === RETINA 2X+ TRUE 0.5PX (1 PHYSICAL PX) INNER HAIRLINES === */
 @media not (prefers-contrast: more) {

@@ -66,7 +66,7 @@ const FEATURE_KEYS: [&str; 8] = [
     "wg",
 ];
 
-const NOTIFY_EVENT_NAMES: [&str; 11] = [
+const NOTIFY_EVENT_NAMES: [&str; 12] = [
     "auto_block",
     "new_device",
     "expire",
@@ -78,6 +78,7 @@ const NOTIFY_EVENT_NAMES: [&str; 11] = [
     "qos_alert",
     "autodirect_change",
     "autodirect_patrol",
+    "app_quota",
 ];
 
 const REPORT_SECTION_KEYS: [&str; 8] = [
@@ -93,7 +94,7 @@ const REPORT_SECTION_KEYS: [&str; 8] = [
 
 // User config & rule files included in `exportconfig`.
 // Derived runtime caches (e.g. `app_ips.json`) are intentionally excluded.
-const EXPORT_CONFIG_FILES: [(&str, &str); 33] = [
+const EXPORT_CONFIG_FILES: [(&str, &str); 34] = [
     ("blocked_ips", "blocked_ips.json"),
     ("blocked", "blocked.json"),
     ("names", "names.json"),
@@ -114,6 +115,7 @@ const EXPORT_CONFIG_FILES: [(&str, &str); 33] = [
     ("device_icons", "device_icons.json"),
     ("apps", "apps.json"),
     ("app_qos", "app_qos.json"),
+    ("app_quotas", "app_quotas.json"),
     ("gameqos", "gameqos.json"),
     ("domains", "domains.json"),
     ("known_devices", "known_devices.json"),
@@ -2189,6 +2191,7 @@ fn default_notify_events_map() -> Map<String, Value> {
     m.insert("qos_alert".to_string(), Value::Bool(true));
     m.insert("autodirect_change".to_string(), Value::Bool(true));
     m.insert("autodirect_patrol".to_string(), Value::Bool(false));
+    m.insert("app_quota".to_string(), Value::Bool(true));
     m
 }
 
@@ -5823,6 +5826,7 @@ mod tests {
         fs::write(state_dir.join("names.json"), r#"{"aa:bb:cc:dd:ee:01":"Router"}"#).unwrap();
         fs::write(state_dir.join("ui_prefs.json"), r#"{"lang":"zh"}"#).unwrap();
         fs::write(state_dir.join("storage_policy.json"), r#"{"tier":"balanced"}"#).unwrap();
+        fs::write(state_dir.join("app_quotas.json"), r#"{"seq":1,"app_groups":[],"rules":[]}"#).unwrap();
         fs::write(state_dir.join("app_ips.json"), r#"{"demo":["1.2.3.4"]}"#).unwrap();
         // Oversized domains.json (> 256 KiB) must be omitted without loading DOM!
         let big_domains = format!("{{\"names\":{{\"{}\":1}}}}", "a".repeat(270 * 1024));
@@ -5832,7 +5836,10 @@ mod tests {
 
         let ntf = d.rpc_notifyget();
         assert_eq!(ntf["success"], true);
-        assert_eq!(ntf["event_names"].as_array().unwrap().len(), 11);
+        let ev_names = ntf["event_names"].as_array().unwrap();
+        assert_eq!(ev_names.len(), 12);
+        assert!(ev_names.iter().any(|v| v == "app_quota"), "notifyget must expose app_quota");
+        assert!(ntf["events"].get("app_quota").is_some());
         assert_eq!(ntf["events"]["expire"], true);
         assert_eq!(ntf["events"]["auto_block"], true);
         assert_eq!(ntf["channels"][0]["token"], "***");
@@ -5850,6 +5857,7 @@ mod tests {
         assert_eq!(exp["omitted_large_keys"], json!(["domains"]));
         assert!(exp["data"].get("domains").is_none());
         assert!(exp["data"].get("app_ips").is_none(), "runtime app_ips cache must not bloat config backup");
+        assert_eq!(exp["data"]["app_quotas"]["seq"], 1);
         assert_eq!(exp["data"]["names"]["aa:bb:cc:dd:ee:01"], "Router");
         assert_eq!(exp["data"]["ui_prefs"]["lang"], "zh");
         assert_eq!(exp["data"]["storage_policy"]["tier"], "balanced");

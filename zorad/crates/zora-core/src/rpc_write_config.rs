@@ -105,7 +105,7 @@ const FORBIDDEN_SVG_SUBSTRINGS: [&str; 16] = [
 const VALID_DSCP: [&str; 8] = ["cs5", "ef", "cs4", "af41", "cs0", "af11", "cs2", "cs1"];
 
 /// Safe config keys allowed by `importconfig` mapped to `(filename, file_mode)`.
-const SAFE_IMPORT_FILES: [(&str, &str, u32); 35] = [
+const SAFE_IMPORT_FILES: [(&str, &str, u32); 36] = [
     ("aliases", "aliases.json", 0o644),
     ("known_devices", "known_devices.json", 0o644),
     ("blocked", "blocked.json", 0o644),
@@ -125,6 +125,7 @@ const SAFE_IMPORT_FILES: [(&str, &str, u32); 35] = [
     ("feeds", "feeds.json", 0o644),
     ("qos", "app_qos.json", 0o644),
     ("app_qos", "app_qos.json", 0o644),
+    ("app_quotas", "app_quotas.json", 0o644),
     ("gameqos", "gameqos.json", 0o644),
     ("storage_policy", "storage_policy.json", 0o644),
     ("geoip", "geoip.json", 0o644),

@@ -3,6 +3,7 @@
 'require zora.dom as dom';
 'require zora.i18n as zi18n';
 'require zora.rpc as zrpc';
+'require zora.widgets as zwidgets';
 
 var esc = dom.esc;
 var toast = zrpc.toast;
@@ -72,6 +73,19 @@ function sduiConfirm(message, opts) {
 	return Promise.resolve(true);
 }
 
+function renderGeoBadgeInner(txt, geoCc) {
+	var cc = String(geoCc || '').trim().toUpperCase();
+	if (/^[A-Z]{2}$/.test(cc) && zwidgets && typeof zwidgets.formatCountryHtml === 'function') {
+		var svg = (typeof zwidgets.flagSvgHtml === 'function') ? zwidgets.flagSvgHtml(cc) : '';
+		if (svg) {
+			return '<span class="zora-geo-wrap">' + svg + (txt ? ('<span class="zora-geo-txt">' + esc(txt) + '</span>') : '') + '</span>';
+		}
+		if (!txt) return zwidgets.formatCountryHtml(cc);
+		return zwidgets.formatCountryHtml(cc) + ' ' + esc(txt);
+	}
+	return esc(txt);
+}
+
 function renderBadgesHtml(badges) {
 	var arr = asArr(badges);
 	if (!arr.length) return '';
@@ -79,10 +93,12 @@ function renderBadgesHtml(badges) {
 	for (var i = 0; i < arr.length; i++) {
 		var item = arr[i];
 		if (item == null) continue;
-		var txt = (typeof item === 'object' && !Array.isArray(item) && item.text !== undefined) ? pickText(item.text) : pickText(item);
-		if (!txt) continue;
-		var tc = (typeof item === 'object' && item.tone) ? toneClass(item.tone) : '';
-		out.push('<span class="zora-mod-tag' + (tc ? (' ' + tc) : '') + '">' + esc(txt) + '</span>');
+		var isObj = (typeof item === 'object' && !Array.isArray(item));
+		var txt = (isObj && item.text !== undefined) ? pickText(item.text) : pickText(item);
+		var geoCc = (isObj && item.geo_cc != null) ? String(item.geo_cc).trim() : '';
+		if (!txt && !/^[A-Za-z]{2}$/.test(geoCc)) continue;
+		var tc = (isObj && item.tone) ? toneClass(item.tone) : '';
+		out.push('<span class="zora-mod-tag' + (tc ? (' ' + tc) : '') + '">' + renderGeoBadgeInner(txt, geoCc) + '</span>');
 	}
 	return out.join('');
 }
@@ -143,7 +159,12 @@ function renderBlocksHtml(blocks, opts) {
 					var io = asObj(it);
 					var title = pickText(io.title);
 					var meta = pickText(io.meta);
-					var badgesHtml = renderBadgesHtml(io.badges);
+					var itemBadges = asArr(io.badges);
+					var itemGeoCc = (io.geo_cc != null && /^[A-Za-z]{2}$/.test(String(io.geo_cc).trim())) ? String(io.geo_cc).trim().toUpperCase() : '';
+					if (itemGeoCc && !itemBadges.some(function(bg) { return bg && typeof bg === 'object' && bg.geo_cc; })) {
+						itemBadges = [{ text: pickText(io.geo_label || io.geo_text || ''), geo_cc: itemGeoCc }].concat(itemBadges);
+					}
+					var badgesHtml = renderBadgesHtml(itemBadges);
 					var ip = (canInspect && isSafeInspectIp(io.inspect_ip)) ? String(io.inspect_ip).trim() : '';
 					var attrs = ip ? (' data-sdui-inspect-ip="' + esc(ip) + '" role="button" tabindex="0" style="cursor:pointer;padding:8px 10px;"') : ' style="padding:8px 10px;"';
 					return '<div class="zora-mod-ver-row"' + attrs + '>' +

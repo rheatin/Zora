@@ -1116,9 +1116,9 @@ async fn test_enforce_memory_watermark_adaptive_limits_cooldown_and_evlog_gating
 
 #[tokio::test]
 async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
-    // 1. Exact counts and uniqueness: 18 M1 + 55 M2 = 73 unique read-only RPCs.
+    // 1. Exact counts and uniqueness: 18 M1 + 56 M2 = 74 unique read-only RPCs.
     assert_eq!(M1_READ_ONLY_RPCS.len(), 18);
-    assert_eq!(M2_READ_ONLY_RPCS.len(), 55);
+    assert_eq!(M2_READ_ONLY_RPCS.len(), 56);
     let mut unique_ro: HashSet<&str> = HashSet::new();
     for &m in M1_READ_ONLY_RPCS.iter().chain(M2_READ_ONLY_RPCS.iter()) {
         assert!(
@@ -2978,6 +2978,106 @@ async fn test_deviceforget_removes_device_preserves_totals_and_blocks() {
     assert!(disp.collect_devices_readonly().iter().all(|d| d.mac != mac));
     disp.unforget_macs(&[mac.to_string()]);
     assert!(!disp.load_forgotten_macs().contains(mac));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn test_deviceforget_ip_only_online_refusal_trusted_proxy_and_force_parsing() {
+    let base = std::env::temp_dir().join(format!(
+        "zora-deviceforget-ip-only-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let sd = base.join("state");
+    let td = base.join("tmp");
+    fs::create_dir_all(&sd).unwrap();
+    fs::create_dir_all(&td).unwrap();
+
+    let online_mac = "aa:bb:cc:dd:ee:41";
+    let online_ip = "192.168.1.41";
+    let offline_mac = "aa:bb:cc:dd:ee:42";
+    let offline_ip = "192.168.1.42";
+    let proxy_mac = "aa:bb:cc:dd:ee:02";
+    let proxy_ip = "192.168.1.2";
+
+    fs::write(
+        sd.join("trusted_proxies.json"),
+        json!({ proxy_ip: true }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        td.join("zora-presence.json"),
+        json!({
+            "devs": {
+                online_mac: { "mac": online_mac, "ip": online_ip, "online": true },
+                offline_mac: { "mac": offline_mac, "ip": offline_ip, "online": false },
+                proxy_mac: { "mac": proxy_mac, "ip": proxy_ip, "online": false }
+            },
+            "events": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sd.join("groups.json"),
+        json!({
+            "groups": [{
+                "id": 1,
+                "name": "Guests",
+                "macs": [offline_mac, online_mac],
+                "auto_enrolled_macs": [offline_mac]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let disp = build_test_dispatcher(&sd, &td).await;
+    {
+        let mut resolver = disp.device_resolver.lock().unwrap();
+        let now_inst = std::time::Instant::now();
+        crate::device_id_bridge::observe_device_ip(&mut resolver, offline_mac, offline_ip, now_inst);
+    }
+
+    // 1. IP-only call on online device (0 active conns) MUST resolve MAC & refuse without force
+    let refused = disp.rpc_deviceforget(&json!({ "ip": online_ip })).await;
+    assert_eq!(refused["success"], false, "online IP-only forget must be refused: {refused}");
+    assert_eq!(refused["online"], true);
+
+    // 2. Non-1 numbers / negative numbers / floats must NEVER act as force=true
+    for bad_force in [json!(-1), json!(0), json!(2), json!(1.5), json!("false")] {
+        let r = disp
+            .rpc_deviceforget(&json!({ "ip": online_ip, "force": bad_force }))
+            .await;
+        assert_eq!(r["success"], false, "bad force {bad_force} must not bypass online guard: {r}");
+        assert_eq!(r["online"], true);
+    }
+
+    // 3. Trusted proxy IP or MAC MUST always be refused even with force=true
+    let p_ip_res = disp
+        .rpc_deviceforget(&json!({ "ip": proxy_ip, "force": true }))
+        .await;
+    assert_eq!(p_ip_res["success"], false, "trusted proxy IP must be refused: {p_ip_res}");
+    let p_mac_res = disp
+        .rpc_deviceforget(&json!({ "mac": proxy_mac, "force": true }))
+        .await;
+    assert_eq!(p_mac_res["success"], false, "trusted proxy MAC must be refused: {p_mac_res}");
+
+    // 4. Offline IP-only forget resolves MAC, writes forgotten.json, prunes auto_enrolled_macs, and cleans device_resolver
+    let ok = disp.rpc_deviceforget(&json!({ "ip": offline_ip })).await;
+    assert_eq!(ok["success"], true, "offline IP-only forget failed: {ok}");
+    assert_eq!(ok["macs"], json!([offline_mac]));
+    assert!(disp.load_forgotten_macs().contains(offline_mac));
+    let groups: Value =
+        serde_json::from_str(&fs::read_to_string(sd.join("groups.json")).unwrap()).unwrap();
+    assert_eq!(groups["groups"][0]["macs"], json!([online_mac]));
+    assert_eq!(groups["groups"][0]["auto_enrolled_macs"], json!([]));
+    {
+        let resolver = disp.device_resolver.lock().unwrap();
+        let parsed_mac = zora_device_id::MacAddr::parse(offline_mac).unwrap();
+        assert!(resolver.records_for_mac(&parsed_mac).is_empty());
+    }
 
     let _ = fs::remove_dir_all(&base);
 }

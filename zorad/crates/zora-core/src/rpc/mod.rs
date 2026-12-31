@@ -2129,15 +2129,143 @@ impl ZoraDispatcher {
             return json!({ "success": false, "error": "ip, mac, or id is required" });
         }
 
-        let force = matches!(
-            params.get("force"),
-            Some(Value::Bool(true)) | Some(Value::Number(_))
-        ) && params.get("force").and_then(Value::as_u64).unwrap_or(1) != 0
-            || params
-                .get("force")
-                .and_then(Value::as_str)
-                .map(|s| matches!(s.trim(), "1" | "true" | "yes"))
-                .unwrap_or(false);
+        let dev_rows = self.collect_devices_readonly();
+        let pres_lite = self.load_presence_lite();
+
+        // When invoked by IP-only, resolve matching MAC(s) BEFORE checking online status,
+        // trusted proxies, and persisting `forgotten.json`.
+        if mac_set.is_empty() && !ip_set.is_empty() {
+            for row in &dev_rows {
+                let ip_hit = (!row.ip.is_empty() && ip_set.iter().any(|ip| ip == &row.ip))
+                    || row.ipv6.iter().any(|v6| ip_set.iter().any(|ip| ip == v6));
+                if ip_hit {
+                    if let Some(nm) = crate::state::normalize_mac(&row.mac) {
+                        push_unique(&mut mac_set, nm);
+                    }
+                }
+            }
+            if let Some(devs) = pres_lite.as_ref().and_then(|p| p.devs.as_ref()) {
+                for (k, entry) in devs {
+                    if entry
+                        .0
+                        .as_ref()
+                        .is_some_and(|d| !d.ip.is_empty() && ip_set.iter().any(|ip| ip == &d.ip))
+                    {
+                        if let Some(nm) = crate::state::normalize_mac(k) {
+                            push_unique(&mut mac_set, nm);
+                        }
+                    }
+                }
+            }
+            let resolver = self.device_resolver.lock().unwrap_or_else(|e| e.into_inner());
+            for ip_s in &ip_set {
+                let rec_opt = ip_s
+                    .parse::<std::net::Ipv4Addr>()
+                    .ok()
+                    .and_then(|v4| resolver.record_by_ipv4(v4))
+                    .or_else(|| {
+                        ip_s.parse::<std::net::Ipv6Addr>()
+                            .ok()
+                            .and_then(|v6| resolver.record_by_ipv6(v6))
+                    });
+                if let Some(rec) = rec_opt {
+                    push_unique(&mut mac_set, rec.primary_mac.to_string().to_ascii_lowercase());
+                    for am in &rec.alias_macs {
+                        push_unique(&mut mac_set, am.to_string().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+
+        // Refuse removing any IP or MAC belonging to `trusted_proxies.json`.
+        let trusted_proxies =
+            crate::write_util::load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
+        if !trusted_proxies.is_empty() {
+            let mut proxy_hit = ip_set
+                .iter()
+                .any(|ip| crate::write_util::is_trusted_proxy_target(ip, &trusted_proxies));
+            if !proxy_hit && !mac_set.is_empty() {
+                for row in &dev_rows {
+                    if let Some(nm) = crate::state::normalize_mac(&row.mac) {
+                        if mac_set.iter().any(|m| m == &nm)
+                            && ((!row.ip.is_empty()
+                                && crate::write_util::is_trusted_proxy_target(
+                                    &row.ip,
+                                    &trusted_proxies,
+                                ))
+                                || row.ipv6.iter().any(|v6| {
+                                    crate::write_util::is_trusted_proxy_target(v6, &trusted_proxies)
+                                }))
+                        {
+                            proxy_hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !proxy_hit && !mac_set.is_empty() {
+                if let Some(devs) = pres_lite.as_ref().and_then(|p| p.devs.as_ref()) {
+                    for (k, entry) in devs {
+                        if let Some(nm) = crate::state::normalize_mac(k) {
+                            if mac_set.iter().any(|m| m == &nm)
+                                && entry.0.as_ref().is_some_and(|d| {
+                                    !d.ip.is_empty()
+                                        && crate::write_util::is_trusted_proxy_target(
+                                            &d.ip,
+                                            &trusted_proxies,
+                                        )
+                                })
+                            {
+                                proxy_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !proxy_hit && !mac_set.is_empty() {
+                let resolver = self.device_resolver.lock().unwrap_or_else(|e| e.into_inner());
+                for mac_s in &mac_set {
+                    if let Ok(mac) = zora_device_id::MacAddr::parse(mac_s) {
+                        for rec in resolver.records_for_mac(&mac) {
+                            if rec.ipv4s.iter().any(|ip| {
+                                crate::write_util::is_trusted_proxy_target(
+                                    &ip.to_string(),
+                                    &trusted_proxies,
+                                )
+                            }) || rec.ipv6s.iter().any(|ip| {
+                                crate::write_util::is_trusted_proxy_target(
+                                    &ip.to_string(),
+                                    &trusted_proxies,
+                                )
+                            }) {
+                                proxy_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if proxy_hit {
+                        break;
+                    }
+                }
+            }
+            if proxy_hit {
+                return json!({
+                    "success": false,
+                    "error": "cannot remove a trusted proxy device",
+                });
+            }
+        }
+
+        let force = match params.get("force") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_u64() == Some(1),
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+            }
+            _ => false,
+        };
 
         let is_online = {
             let ram = self.traffic_ram.lock().unwrap_or_else(|e| e.into_inner());
@@ -2152,22 +2280,29 @@ impl ZoraDispatcher {
                         .unwrap_or(false)
             });
             drop(ram);
-            let pres_online = (!mac_set.is_empty())
-                && self
-                    .load_presence_lite()
-                    .and_then(|p| p.devs)
-                    .map(|devs| {
-                        devs.iter().any(|(m, entry)| {
-                            mac_set.iter().any(|tm| tm.eq_ignore_ascii_case(m))
-                                && entry
-                                    .0
-                                    .as_ref()
-                                    .and_then(|d| d.online)
-                                    .unwrap_or(false)
-                        })
+            let pres_online = pres_lite
+                .as_ref()
+                .and_then(|p| p.devs.as_ref())
+                .map(|devs| {
+                    devs.iter().any(|(m, entry)| {
+                        let Some(d) = entry.0.as_ref() else {
+                            return false;
+                        };
+                        if !d.online.unwrap_or(false) {
+                            return false;
+                        }
+                        mac_set.iter().any(|tm| tm.eq_ignore_ascii_case(m))
+                            || (!d.ip.is_empty() && ip_set.iter().any(|ip| ip == &d.ip))
                     })
-                    .unwrap_or(false);
-            active_live || pres_online
+                })
+                .unwrap_or(false);
+            let dev_online = dev_rows.iter().any(|row| {
+                row.online
+                    && (mac_set.iter().any(|tm| tm.eq_ignore_ascii_case(&row.mac))
+                        || (!row.ip.is_empty() && ip_set.iter().any(|ip| ip == &row.ip))
+                        || row.ipv6.iter().any(|v6| ip_set.iter().any(|ip| ip == v6)))
+            });
+            active_live || pres_online || dev_online
         };
         if is_online && !force {
             return json!({
@@ -2210,6 +2345,7 @@ impl ZoraDispatcher {
                             let _ = resolver.remove_ipv4(mac, ip);
                         }
                     }
+                    let _ = resolver.forget_mac(mac);
                 }
             }
         }
@@ -2425,18 +2561,20 @@ impl ZoraDispatcher {
             });
         }
 
-        // Device groups membership.
+        // Device groups membership (including auto_enrolled_macs).
         mutate_json(self.state_path("groups.json"), 0o644, &|val| {
             let mut n = 0u64;
             if let Some(groups) = val.get_mut("groups").and_then(Value::as_array_mut) {
                 for g in groups {
-                    if let Some(arr) = g.get_mut("macs").and_then(Value::as_array_mut) {
-                        let before = arr.len();
-                        arr.retain(|v| {
-                            let s = v.as_str().unwrap_or("").to_ascii_lowercase();
-                            !mac_set.contains(&s)
-                        });
-                        n += before.saturating_sub(arr.len()) as u64;
+                    for field in ["macs", "auto_enrolled_macs"] {
+                        if let Some(arr) = g.get_mut(field).and_then(Value::as_array_mut) {
+                            let before = arr.len();
+                            arr.retain(|v| {
+                                let s = v.as_str().unwrap_or("").to_ascii_lowercase();
+                                !mac_set.contains(&s)
+                            });
+                            n += before.saturating_sub(arr.len()) as u64;
+                        }
                     }
                 }
             }

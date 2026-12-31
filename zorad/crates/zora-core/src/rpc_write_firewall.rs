@@ -1690,16 +1690,19 @@ impl ZoraDispatcher {
         if group_is_snoozed(grp, now) {
             return false;
         }
-        let Some(sids) = grp.get("schedules").and_then(Value::as_array) else {
-            return false;
-        };
-        if sids.is_empty() {
-            return false;
+        let mut bound: HashSet<String> = HashSet::new();
+        if let Some(sids) = grp.get("schedules").and_then(Value::as_array) {
+            for sid in sids {
+                if let Some(k) = id_key_from_value(Some(sid)) {
+                    bound.insert(k);
+                }
+            }
         }
-        let bound: HashSet<String> = sids
-            .iter()
-            .filter_map(|sid| id_key_from_value(Some(sid)))
-            .collect();
+        for rule in parse_group_rules_lenient(grp.get("rules")) {
+            if rule.when == "schedule" && rule.schedule_id > 0 {
+                bound.insert(rule.schedule_id.to_string());
+            }
+        }
         if bound.is_empty() {
             return false;
         }
@@ -1825,15 +1828,15 @@ impl ZoraDispatcher {
         &self,
         grp: &Value,
         pol_map: &HashMap<u64, CurfewPolicy>,
+        sched_rules: &[Value],
         now: i64,
     ) -> bool {
         if group_is_snoozed(grp, now) {
             return false;
         }
-        let (_, sched_rules) = self.load_seq_doc_fresh("schedule.json", "rules");
         if parse_group_rules_lenient(grp.get("rules"))
             .iter()
-            .any(|r| r.is_active_at(&sched_rules, now) && pol_map.get(&r.policy_id).is_some_and(|p| p.block))
+            .any(|r| r.is_active_at(sched_rules, now) && pol_map.get(&r.policy_id).is_some_and(|p| p.block))
         {
             return true;
         }
@@ -1975,11 +1978,7 @@ impl ZoraDispatcher {
         schedules: &[Value],
         now: i64,
     ) -> bool {
-        let mode = grp
-            .get("lan_isolate_mode")
-            .and_then(Value::as_str)
-            .unwrap_or("off");
-        let base_on = match mode {
+        let base_on = match parse_group_lan_isolate_mode_lenient(grp.get("lan_isolate_mode")) {
             "always" => true,
             "scheduled" => self.group_schedule_active_now(grp, schedules, now),
             _ => false,
@@ -1992,32 +1991,15 @@ impl ZoraDispatcher {
             .any(|a| a.lan_isolate)
     }
 
-    pub(crate) fn group_lan_isolate_active(
-        &self,
-        grp: &Value,
-        schedules: &[Value],
-        now: i64,
-    ) -> bool {
-        match parse_group_lan_isolate_mode_lenient(grp.get("lan_isolate_mode")) {
-            "always" => true,
-            "scheduled" => self.group_schedule_active_now(grp, schedules, now),
-            _ => false,
-        }
-    }
-
     pub(crate) fn has_active_lan_isolate_at(&self, now_ts: i64) -> bool {
         let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
-        let any_sched = groups
-            .iter()
-            .any(|g| parse_group_lan_isolate_mode_lenient(g.get("lan_isolate_mode")) == "scheduled");
-        let sched_rules = if any_sched {
-            self.load_seq_doc_fresh("schedule.json", "rules").1
-        } else {
-            Vec::new()
-        };
+        if groups.is_empty() {
+            return false;
+        }
+        let (_, sched_rules) = self.load_seq_doc_fresh("schedule.json", "rules");
         groups.iter().any(|g| {
-            self.group_lan_isolate_active(g, &sched_rules, now_ts)
-                && !split_macs_value(g.get("macs")).is_empty()
+            !split_macs_value(g.get("macs")).is_empty()
+                && self.group_effective_lan_isolate(g, &sched_rules, now_ts)
         })
     }
 
@@ -2291,34 +2273,38 @@ impl ZoraDispatcher {
         let blocked_ips = read_json_object_fresh(&self.state_path("blocked_ips.json"));
         let (_, port_rules) = self.load_seq_doc_fresh("ports.json", "rules");
         let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let (_, sched_rules) = self.load_seq_doc_fresh("schedule.json", "rules");
+        let pol_map = self.load_curfew_policies_map();
         let quota_enf = self.active_quota_enforcement(now_ts);
         let proxies = self.load_trusted_proxies_fresh();
-        let any_lan_iso_group = groups
-            .iter()
-            .any(|g| parse_group_lan_isolate_mode_lenient(g.get("lan_isolate_mode")) != "off");
+        let any_lan_iso_group = groups.iter().any(|g| {
+            !split_macs_value(g.get("macs")).is_empty()
+                && self.group_effective_lan_isolate(g, &sched_rules, now_ts)
+        });
         let inventory = if any_lan_iso_group
             || (!proxies.is_empty()
                 && (!blocked.is_empty()
                     || !port_rules.is_empty()
-                    || !quota_enf.block_macs.is_empty()))
+                    || !quota_enf.block_macs.is_empty()
+                    || !pol_map.is_empty()))
         {
             Some(self.load_mac_ip_inventory(Some(&blocked)))
         } else {
             None
         };
 
-        // Collect per-MAC `allow_dests` (coalesced IPv4/IPv6 sets) from groups.json so
-        // wan_only / infra_only curfew blocks allow whitelisted WAN/local destinations.
+        // Helper: gather combined IPv4/IPv6 allow_dests ranges from group baseline + active CurfewPolicies.
         type AllowDestRanges = (Vec<(u32, u32)>, Vec<(u128, u128)>);
-        let mut raw_allow_dests: HashMap<String, AllowDestRanges> = HashMap::new();
-        for grp in &groups {
-            let dests = parse_group_allow_dests_lenient(grp.get("allow_dests"));
-            if dests.is_empty() {
-                continue;
-            }
-            let gmacs = split_macs_value(grp.get("macs"));
-            if gmacs.is_empty() {
-                continue;
+        let collect_group_allow_dest_ranges = |grp: &Value| -> AllowDestRanges {
+            let mut dests = parse_group_allow_dests_lenient(grp.get("allow_dests"));
+            let (active_pols, _) =
+                self.group_active_policies_and_actions(grp, &sched_rules, &pol_map, now_ts);
+            for p in &active_pols {
+                for d in &p.allow_dests {
+                    if !dests.iter().any(|x| x == d) {
+                        dests.push(d.clone());
+                    }
+                }
             }
             let mut gv4 = Vec::new();
             let mut gv6 = Vec::new();
@@ -2333,6 +2319,18 @@ impl ZoraDispatcher {
                     }
                 }
             }
+            (gv4, gv6)
+        };
+
+        // Collect per-MAC `allow_dests` (coalesced IPv4/IPv6 sets) from groups.json + active policies so
+        // wan_only / infra_only curfew blocks allow whitelisted WAN/local destinations.
+        let mut raw_allow_dests: HashMap<String, AllowDestRanges> = HashMap::new();
+        for grp in &groups {
+            let gmacs = split_macs_value(grp.get("macs"));
+            if gmacs.is_empty() {
+                continue;
+            }
+            let (gv4, gv6) = collect_group_allow_dest_ranges(grp);
             if gv4.is_empty() && gv6.is_empty() {
                 continue;
             }
@@ -2413,37 +2411,17 @@ impl ZoraDispatcher {
         // - MACs already present in `blocked.json` (`user_pre_*` takes unambiguous precedence)
         let mut lan_iso_resolved: Vec<LanIsoMember> = Vec::new();
         if any_lan_iso_group {
-            let any_sched_lan_iso = groups.iter().any(|g| {
-                parse_group_lan_isolate_mode_lenient(g.get("lan_isolate_mode")) == "scheduled"
-            });
-            let sched_rules = if any_sched_lan_iso {
-                self.load_seq_doc_fresh("schedule.json", "rules").1
-            } else {
-                Vec::new()
-            };
             let whitelist: HashSet<String> = self.load_whitelist_macs_fresh().into_iter().collect();
             let mut lan_iso_candidates: BTreeMap<String, AllowDestRanges> = BTreeMap::new();
             for grp in &groups {
-                if !self.group_lan_isolate_active(grp, &sched_rules, now_ts) {
+                if !self.group_effective_lan_isolate(grp, &sched_rules, now_ts) {
                     continue;
                 }
                 let gmacs = split_macs_value(grp.get("macs"));
                 if gmacs.is_empty() {
                     continue;
                 }
-                let mut gv4 = Vec::new();
-                let mut gv6 = Vec::new();
-                for d in parse_group_allow_dests_lenient(grp.get("allow_dests")) {
-                    if let Some((norm, is_v6)) = normalize_ip_or_cidr_family(&d) {
-                        if is_v6 {
-                            if let Some(r) = parse_v6_cidr_range(&norm) {
-                                gv6.push(r);
-                            }
-                        } else if let Some(r) = parse_v4_cidr_range(&norm) {
-                            gv4.push(r);
-                        }
-                    }
-                }
+                let (gv4, gv6) = collect_group_allow_dest_ranges(grp);
                 for mac in gmacs {
                     if whitelist.contains(&mac) || mac_entries.contains_key(&mac) {
                         continue;
@@ -2522,12 +2500,8 @@ impl ZoraDispatcher {
         }
 
         // Also compile port rules attached to active group/schedule curfew policies (`curfew_policies.json`).
-        let pol_map = self.load_curfew_policies_map();
         if !pol_map.is_empty() {
-            let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
-            let (_, sched_rules) = self.load_seq_doc_fresh("schedule.json", "rules");
             let pol_wl: HashSet<String> = self.load_whitelist_macs_fresh().into_iter().collect();
-            let now_ts = now_unix_secs() as i64;
             let mut seen_pol_port: HashSet<(String, &'static str, &'static str, String)> =
                 HashSet::new();
             for grp in &groups {
@@ -4072,6 +4046,7 @@ impl ZoraDispatcher {
             .to_ascii_lowercase();
         let now_u64 = now_unix_secs();
         let (when, schedule_id, until) = match when_raw.as_str() {
+            "" | "always" => ("always", 0u64, 0u64),
             "schedule" => {
                 let Some(sid) = val_u64_opt(params.get("schedule_id")).filter(|&v| v > 0) else {
                     return err_msg("schedule_id required for scheduled rule");
@@ -4095,7 +4070,13 @@ impl ZoraDispatcher {
                 };
                 ("timed", 0u64, until_ts)
             }
-            _ => ("always", 0u64, 0u64),
+            "1h" => ("timed", 0u64, now_u64.saturating_add(3600)),
+            "until_8" | "until" => ("timed", 0u64, next_local_morning_ts(now_u64 as i64) as u64),
+            other => {
+                return err_msg(&format!(
+                    "invalid when '{other}' (expected always, timed, schedule, 1h, or until_8)"
+                ));
+            }
         };
 
         let (gseq, mut groups) = self.load_seq_doc_fresh("groups.json", "groups");
@@ -5706,7 +5687,9 @@ impl ZoraDispatcher {
             Err(e) => return err_msg(&format!("sync failed: {e}")),
         };
         let grp_flags = self.groups_policy_flags();
+        let quota_enf = self.active_quota_enforcement(now_unix_secs() as i64);
         let has_limits = grp_flags.has_any_limit
+            || !quota_enf.limits.is_empty()
             || read_json_object_fresh(&self.state_path("limits.json"))
                 .get("rules")
                 .and_then(Value::as_array)
@@ -5716,7 +5699,7 @@ impl ZoraDispatcher {
         } else {
             None
         };
-        if grp_flags.has_any_app {
+        if grp_flags.has_any_app || !quota_enf.app_blocks.is_empty() {
             let _ = self.reconcile_zora_tag().await;
         }
 
@@ -8355,5 +8338,93 @@ mod tests {
         assert_eq!(pdel["success"], true);
         let gl_after_pdel = disp.rpc_grouplist();
         assert_eq!(gl_after_pdel["groups"][0]["rules"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn test_curfew_policy_lan_isolate_and_allow_dests_nft_emission() {
+        let td = TestDir::new("curfew-policy-lan-iso-nft");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        // 1. Policy with lan_isolate + allow_dests (no WAN block)
+        let p_iso = disp
+            .rpc_policyadd(&json!({
+                "policy": {
+                    "name": "Guest Policy Iso",
+                    "block": false,
+                    "lan_isolate": true,
+                    "allow_dests": ["192.168.99.50"]
+                }
+            }))
+            .await;
+        assert_eq!(p_iso["success"], true, "policyadd failed: {p_iso}");
+        let pid_iso = p_iso["id"].as_u64().unwrap();
+
+        let g = disp
+            .rpc_groupadd(&json!({
+                "name": "PolicyGuests",
+                "macs": "aa:bb:cc:dd:ee:66"
+            }))
+            .await;
+        assert_eq!(g["success"], true, "groupadd failed: {g}");
+        let gid = g["id"].as_u64().unwrap();
+
+        // Unrecognized `when` must be rejected instead of silently defaulting to "always"
+        let bad_when = disp
+            .rpc_groupruleadd(&json!({
+                "group_id": gid,
+                "policy_id": pid_iso,
+                "when": "bogus_when"
+            }))
+            .await;
+        assert_eq!(bad_when["success"], false, "unrecognized when must fail: {bad_when}");
+
+        // Bind via Policy × Time rule (when: "always")
+        let r_add = disp
+            .rpc_groupruleadd(&json!({
+                "group_id": gid,
+                "policy_id": pid_iso,
+                "when": "always"
+            }))
+            .await;
+        assert_eq!(r_add["success"], true, "groupruleadd failed: {r_add}");
+
+        // Flags, grouplist, and active check all see CurfewPolicy.lan_isolate
+        let flags = disp.groups_policy_flags();
+        assert!(flags.has_any_lan_isolate);
+        assert!(disp.has_active_lan_isolate_at(now_unix_secs() as i64));
+        let gl = disp.rpc_grouplist();
+        assert_eq!(gl["groups"][0]["effective_lan_isolate"], true);
+        assert_eq!(gl["groups"][0]["lan_isolate_active"], true);
+
+        // Rendered nftables ruleset MUST emit user_lan_iso_input + user_lan_iso_forward + policy allow_dests
+        let rule_file = tmp.join("90-zora-block.nft");
+        let nft = fs::read_to_string(&rule_file).expect("90-zora-block.nft must be emitted");
+        assert!(nft.contains("chain user_lan_iso_input {"));
+        assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:66 jump lan_iso_input_filter"));
+        assert!(nft.contains("chain user_lan_iso_forward {"));
+        assert!(
+            nft.contains("ether saddr aa:bb:cc:dd:ee:66 ip daddr { 192.168.99.50 } accept"),
+            "policy allow_dests missing in user_lan_iso_forward:\n{nft}"
+        );
+
+        // 2. Also verify policy allow_dests appears in user_pre_forward when device is WAN-blocked
+        let _ = disp
+            .rpc_block(&json!({
+                "mac": "aa:bb:cc:dd:ee:66",
+                "policy": { "scope": "wan_only", "action": "reject" }
+            }))
+            .await;
+        let nft_blk = fs::read_to_string(&rule_file).unwrap();
+        let pre_fwd = nft_blk
+            .split("chain user_pre_forward {")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .expect("user_pre_forward missing");
+        assert!(
+            pre_fwd.contains("ether saddr aa:bb:cc:dd:ee:66 ip daddr { 192.168.99.50 } accept"),
+            "policy allow_dests missing in user_pre_forward:\n{pre_fwd}"
+        );
     }
 }

@@ -1767,10 +1767,38 @@ impl ZoraDispatcher {
                 }
             }
 
+            // Also gather static IPv4/CIDR signatures from `apps.json` (`sigs[].ip`) so apps
+            // configured with static IP signatures work in `zora_tag` even before `app_ips.json` learns them.
+            let mut app_sig_ips: HashMap<String, Vec<String>> = HashMap::new();
+            if let Some(apps_arr) = apps_doc.get("apps").and_then(Value::as_array) {
+                for app_obj in apps_arr {
+                    let Some(name) = app_obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if let Some(sigs) = app_obj.get("sigs").and_then(Value::as_array) {
+                        let entry = app_sig_ips.entry(name.to_ascii_lowercase()).or_default();
+                        for sig in sigs {
+                            if let Some(raw_ip) = sig.get("ip").and_then(Value::as_str) {
+                                if let Some(norm) = normalize_ip_or_cidr(raw_ip) {
+                                    if !norm.contains(':') && !norm.ends_with("/0") {
+                                        entry.push(norm);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut app_set_names: HashMap<String, String> = HashMap::new();
             let mut used_set_names: HashSet<String> = HashSet::new();
             for app in &used_apps {
-                let raw_ips: Vec<String> = app_ips_doc
+                let mut raw_ips: Vec<String> = app_ips_doc
                     .get(app)
                     .and_then(Value::as_array)
                     .map(|arr| {
@@ -1781,6 +1809,9 @@ impl ZoraDispatcher {
                             .collect()
                     })
                     .unwrap_or_default();
+                if let Some(sig_v4s) = app_sig_ips.get(&app.to_ascii_lowercase()) {
+                    raw_ips.extend(sig_v4s.iter().cloned());
+                }
                 let ips = validate_nft_v4_elements(&raw_ips).unwrap_or_default();
                 if !ips.is_empty() {
                     let base = set_name_for(app, &app_ids);

@@ -5995,8 +5995,8 @@ await checkAsync('P6.52 Declarative ui_schema v1 SDUI renderer, zero-hardcoding 
 			blocks: [
 				{ type: 'kpi', items: [{ value: '3', label: { zh: '活跃', en: 'Active' }, sub: 'UDP', tone: 'accent' }] },
 				{ type: 'kv', rows: [{ key: 'Engine', value: '<b>v1</b>', mono: true }] },
-				{ type: 'list', title: 'Matches', empty: 'None', items: [{ title: '192.168.1.99', meta: '10ms', inspect_ip: '192.168.1.99', badges: [{ text: 'EF', tone: 'ok' }] }] },
-				{ type: 'badge', items: [{ text: 'Safe', tone: 'warn' }] },
+				{ type: 'list', title: 'Matches', empty: 'None', items: [{ title: '192.168.1.99', meta: '10ms', inspect_ip: '192.168.1.99', badges: [{ text: 'EF', tone: 'ok' }, { text: 'Tokyo <img onerror=1>', geo_cc: 'JP', tone: 'accent' }] }, { title: '192.168.1.100', meta: '12ms', geo_cc: 'SG', geo_label: 'Singapore' }] },
+				{ type: 'badge', items: [{ text: 'Safe', tone: 'warn', geo_cc: '<script>' }] },
 				{ type: 'empty', text: 'Idle' }
 			]
 		},
@@ -6019,6 +6019,8 @@ await checkAsync('P6.52 Declarative ui_schema v1 SDUI renderer, zero-hardcoding 
 	assert.equal(pillEl.textContent, '<script>alert(1)</script>');
 	assert.ok(!bodyEl.innerHTML.includes('<b>v1</b>') && bodyEl.innerHTML.includes('&lt;b&gt;v1&lt;/b&gt;'), 'SDUI renderer must strictly escape all HTML from JSON');
 	assert.ok(bodyEl.innerHTML.includes('data-sdui-inspect-ip="192.168.1.99"'), 'SDUI list block must expose clickable inspect_ip');
+	assert.ok(bodyEl.innerHTML.includes('zora-flag-svg') && bodyEl.innerHTML.includes('Tokyo &lt;img onerror=1&gt;') && !bodyEl.innerHTML.includes('<img onerror=1>'), 'SDUI geo_cc badge must render inline SVG flag and escape region text');
+	assert.ok(bodyEl.innerHTML.includes('Singapore') && !bodyEl.innerHTML.includes('<script>'), 'SDUI item.geo_cc must render flag safely and reject non-ISO geo_cc');
 
 	// 3) Dynamic widget registration in rpc.js is idempotent and preserves layout invariants
 	const baseLen = rpcMod.getWidgetCatalog().length;

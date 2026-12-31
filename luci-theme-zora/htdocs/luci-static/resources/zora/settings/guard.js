@@ -1360,6 +1360,7 @@ return baseclass.extend({
 		});
 		if (agCancel) agCancel.addEventListener('click', function() { setAgEditMode(null); });
 		if (agSave) agSave.addEventListener('click', function() {
+			addAgAppFromSearch();
 			var nm = String((agName && agName.value) || '').trim();
 			if (!nm) { toast(L('请填写自定义应用组名称', 'Enter a custom app group name'), 'warn'); return; }
 			if (!agPickedApps.length) { toast(L('请至少勾选或添加一个应用到该组', 'Add at least one app to the group'), 'warn'); return; }
