@@ -25,8 +25,10 @@ use crate::nft_batch::{
 use crate::params::{param_bool, param_i64, param_str};
 use crate::rpc::{DeviceRow, LanInfo, ZoraDispatcher};
 use crate::schedule::{
-    apply_schedule_fields, default_schedule_name, insert_sched_mode_fields, parse_schedule_params,
-    rule_days, rule_mode, sched_rule_active,
+    apply_schedule_fields, default_schedule_name, insert_sched_mode_fields,
+    parse_curfew_policy_lenient, parse_curfew_policy_params, parse_group_rules_lenient,
+    parse_id_list_opt, parse_schedule_actions_lenient, parse_schedule_actions_opt,
+    parse_schedule_params, rule_days, rule_mode, sched_rule_active, CurfewPolicy, GroupRule,
 };
 use crate::state::{
     normalize_mac, now_unix_secs, read_arp_entries, read_dhcp_leases, read_string_bounded,
@@ -612,6 +614,10 @@ pub(crate) fn parse_group_lan_isolate_mode_lenient(raw: Option<&Value>) -> &'sta
     parse_mode_strict(raw, "lan_isolate_mode").unwrap_or("off")
 }
 
+pub(crate) fn parse_group_block_mode_lenient(raw: Option<&Value>) -> &'static str {
+    parse_mode_strict(raw, "block_mode").unwrap_or("off")
+}
+
 /// Defense-in-depth check: returns true if an `ip saddr` / `ip6 saddr` match expression
 /// (single IP or set `{ a, b }`) overlaps any CIDR in `trusted_proxies.json`.
 fn match_expr_hits_trusted_proxy(mexpr: &str, proxies: &[ParsedCidr]) -> bool {
@@ -860,6 +866,7 @@ struct GroupExtraPatch {
     app_block_mode: Option<&'static str>,
     lan_isolate_mode: Option<&'static str>,
     auto_enroll_unknown: Option<bool>,
+    policy_ids: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -941,6 +948,9 @@ fn parse_group_extra(raw: Option<&Value>) -> Result<GroupExtraPatch, String> {
             .ok_or_else(|| "auto_enroll_unknown must be a boolean".to_string())?;
         patch.auto_enroll_unknown = Some(b);
     }
+    if let Some(v) = map.get("policy_ids") {
+        patch.policy_ids = parse_id_list_opt(Some(v));
+    }
     Ok(patch)
 }
 
@@ -984,6 +994,9 @@ fn apply_group_extra_patch(grp: &mut Map<String, Value>, patch: &GroupExtraPatch
     }
     if let Some(auto) = patch.auto_enroll_unknown {
         grp.insert("auto_enroll_unknown".to_string(), Value::Bool(auto));
+    }
+    if let Some(ref pids) = patch.policy_ids {
+        grp.insert("policy_ids".to_string(), json!(pids));
     }
 }
 
@@ -1188,6 +1201,35 @@ fn local_ymd_hms_wday(ts: i64) -> (i32, u32, u32, u32, u32, u32, u32) {
         out.tm_sec.clamp(0, 59) as u32,
         out.tm_wday.clamp(0, 6) as u32,
     )
+}
+
+/// Next local `08:00:00` Unix timestamp strictly after `now_ts`.
+#[allow(deprecated)]
+fn next_local_morning_ts(now_ts: i64) -> i64 {
+    let t = now_ts as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
+    if ptr.is_null() {
+        return now_ts + 8 * 3600;
+    }
+    tm.tm_hour = 8;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    let mut candidate = unsafe { libc::mktime(&mut tm) } as i64;
+    if candidate <= now_ts {
+        tm.tm_mday += 1;
+        tm.tm_hour = 8;
+        tm.tm_min = 0;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        candidate = unsafe { libc::mktime(&mut tm) } as i64;
+    }
+    if candidate > now_ts {
+        candidate
+    } else {
+        now_ts + 8 * 3600
+    }
 }
 
 fn ok_obj(mut map: Map<String, Value>) -> Value {
@@ -1478,8 +1520,78 @@ impl ZoraDispatcher {
         );
     }
 
+    pub(crate) fn load_curfew_policies_map(&self) -> HashMap<u64, CurfewPolicy> {
+        let doc = read_json_object_fresh(&self.state_path("curfew_policies.json"));
+        let mut map = HashMap::new();
+        if let Some(arr) = doc.get("policies").and_then(Value::as_array) {
+            for item in arr {
+                let Some(id) = val_u64_opt(item.get("id")) else {
+                    continue;
+                };
+                if id > 0 {
+                    map.insert(id, parse_curfew_policy_lenient(item));
+                }
+            }
+        }
+        map
+    }
+
+    pub(crate) fn build_curfew_public_policies(&self, policies: &[Value]) -> Vec<Value> {
+        let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let (_, scheds) = self.load_seq_doc_fresh("schedule.json", "rules");
+        let mut bound_groups_by_pid: HashMap<u64, Vec<String>> = HashMap::new();
+        for g in &groups {
+            let gname = g.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            if gname.is_empty() {
+                continue;
+            }
+            for rule in parse_group_rules_lenient(g.get("rules")) {
+                let entry = bound_groups_by_pid.entry(rule.policy_id).or_default();
+                if !entry.contains(&gname) {
+                    entry.push(gname.clone());
+                }
+            }
+            for pid in parse_id_list_opt(g.get("policy_ids")).unwrap_or_default() {
+                let entry = bound_groups_by_pid.entry(pid).or_default();
+                if !entry.contains(&gname) {
+                    entry.push(gname.clone());
+                }
+            }
+        }
+        let mut bound_scheds_by_pid: HashMap<u64, Vec<String>> = HashMap::new();
+        for r in &scheds {
+            let sname = r.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            if sname.is_empty() {
+                continue;
+            }
+            for pid in parse_id_list_opt(r.get("policy_ids")).unwrap_or_default() {
+                bound_scheds_by_pid.entry(pid).or_default().push(sname.clone());
+            }
+        }
+        policies
+            .iter()
+            .filter_map(|raw| {
+                let id = val_u64_opt(raw.get("id"))?;
+                let mut obj = parse_curfew_policy_lenient(raw).to_json();
+                if let Some(m) = obj.as_object_mut() {
+                    m.insert("id".to_string(), json!(id));
+                    m.insert(
+                        "bound_groups".to_string(),
+                        json!(bound_groups_by_pid.get(&id).cloned().unwrap_or_default()),
+                    );
+                    m.insert(
+                        "bound_schedules".to_string(),
+                        json!(bound_scheds_by_pid.get(&id).cloned().unwrap_or_default()),
+                    );
+                }
+                Some(obj)
+            })
+            .collect()
+    }
+
     pub(crate) fn build_sched_public_rules(&self, rules: &[Value], now_ts: i64) -> Vec<Value> {
         let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let pol_map = self.load_curfew_policies_map();
         let mut bound_by_sid: HashMap<String, Vec<String>> = HashMap::new();
         for grp in &groups {
             let Some(obj) = grp.as_object() else {
@@ -1491,6 +1603,14 @@ impl ZoraDispatcher {
                 .unwrap_or("")
                 .to_string();
             let mut seen_s = HashSet::new();
+            for rule in parse_group_rules_lenient(grp.get("rules")) {
+                if rule.when == "schedule" && rule.schedule_id > 0 {
+                    let k = rule.schedule_id.to_string();
+                    if seen_s.insert(k.clone()) && !gname.is_empty() {
+                        bound_by_sid.entry(k).or_default().push(gname.clone());
+                    }
+                }
+            }
             if let Some(sids) = obj.get("schedules").and_then(Value::as_array) {
                 for sid in sids {
                     let Some(k) = id_key_from_value(Some(sid)) else {
@@ -1544,6 +1664,17 @@ impl ZoraDispatcher {
             item.insert("active".to_string(), Value::Bool(active));
             item.insert("is_template".to_string(), Value::Bool(is_template));
             item.insert("bound_groups".to_string(), json!(bound_groups));
+            let pids = parse_id_list_opt(rule.get("policy_ids")).unwrap_or_default();
+            let pnames: Vec<String> = pids
+                .iter()
+                .filter_map(|pid| pol_map.get(pid).map(|p| p.name.clone()))
+                .collect();
+            item.insert("policy_ids".to_string(), json!(pids));
+            item.insert("policy_names".to_string(), json!(pnames));
+            item.insert(
+                "actions".to_string(),
+                parse_schedule_actions_lenient(rule.get("actions")).to_json(),
+            );
             insert_sched_mode_fields(&mut item, rule, now_ts);
             out.push(Value::Object(item));
         }
@@ -1578,38 +1709,287 @@ impl ZoraDispatcher {
         })
     }
 
-    pub(crate) fn group_soft_limit_active(
+    pub(crate) fn group_active_policies_and_actions(
+        &self,
+        grp: &Value,
+        schedules: &[Value],
+        pol_map: &HashMap<u64, CurfewPolicy>,
+        now: i64,
+    ) -> (Vec<CurfewPolicy>, Vec<crate::schedule::ScheduleActions>) {
+        if group_is_snoozed(grp, now) {
+            return (Vec::new(), Vec::new());
+        }
+        let mut pols = Vec::new();
+        let mut seen_pids = HashSet::new();
+        // Unified Policy × Time rules (`grp.rules`)
+        for rule in parse_group_rules_lenient(grp.get("rules")) {
+            if !rule.is_active_at(schedules, now) {
+                continue;
+            }
+            if seen_pids.insert(rule.policy_id) {
+                if let Some(p) = pol_map.get(&rule.policy_id) {
+                    pols.push(p.clone());
+                }
+            }
+        }
+        for pid in parse_id_list_opt(grp.get("policy_ids")).unwrap_or_default() {
+            if seen_pids.insert(pid) {
+                if let Some(p) = pol_map.get(&pid) {
+                    pols.push(p.clone());
+                }
+            }
+        }
+        let mut actions = Vec::new();
+        if let Some(sids) = grp.get("schedules").and_then(Value::as_array) {
+            let bound: HashSet<String> = sids
+                .iter()
+                .filter_map(|sid| id_key_from_value(Some(sid)))
+                .collect();
+            if !bound.is_empty() {
+                for r in schedules {
+                    if !id_key_from_value(r.get("id")).is_some_and(|k| bound.contains(&k)) {
+                        continue;
+                    }
+                    if !sched_rule_active(r, now) {
+                        continue;
+                    }
+                    let rpids = parse_id_list_opt(r.get("policy_ids")).unwrap_or_default();
+                    if !rpids.is_empty() {
+                        for pid in rpids {
+                            if seen_pids.insert(pid) {
+                                if let Some(p) = pol_map.get(&pid) {
+                                    pols.push(p.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        actions.push(parse_schedule_actions_lenient(r.get("actions")));
+                    }
+                }
+            }
+        }
+        (pols, actions)
+    }
+
+    pub(crate) fn group_active_schedule_actions(
+        &self,
+        grp: &Value,
+        schedules: &[Value],
+        now: i64,
+    ) -> Vec<crate::schedule::ScheduleActions> {
+        let pol_map = self.load_curfew_policies_map();
+        let (pols, mut acts) = self.group_active_policies_and_actions(grp, schedules, &pol_map, now);
+        // Only schedule-origin actions or policy-origin actions count as active actions
+        for p in pols {
+            acts.push(p.to_schedule_actions());
+        }
+        acts
+    }
+
+    pub(crate) fn group_schedule_block_active_now(
         &self,
         grp: &Value,
         schedules: &[Value],
         now: i64,
     ) -> bool {
-        let sl = parse_group_soft_limit_lenient(grp.get("soft_limit"));
-        if !sl.has_any_limit() {
+        if group_is_snoozed(grp, now) {
             return false;
         }
-        match sl.mode {
-            "always" => true,
-            "scheduled" => self.group_schedule_active_now(grp, schedules, now),
-            _ => false,
+        let pol_map = self.load_curfew_policies_map();
+        let Some(sids) = grp.get("schedules").and_then(Value::as_array) else {
+            return false;
+        };
+        let bound: HashSet<String> = sids
+            .iter()
+            .filter_map(|sid| id_key_from_value(Some(sid)))
+            .collect();
+        if bound.is_empty() {
+            return false;
+        }
+        schedules.iter().any(|r| {
+            if !id_key_from_value(r.get("id")).is_some_and(|k| bound.contains(&k))
+                || !sched_rule_active(r, now)
+            {
+                return false;
+            }
+            let rpids = parse_id_list_opt(r.get("policy_ids")).unwrap_or_default();
+            if !rpids.is_empty() {
+                rpids.iter().any(|pid| pol_map.get(pid).is_some_and(|p| p.block))
+            } else {
+                parse_schedule_actions_lenient(r.get("actions")).block
+            }
+        })
+    }
+
+    pub(crate) fn group_policy_block_active_now(
+        &self,
+        grp: &Value,
+        pol_map: &HashMap<u64, CurfewPolicy>,
+        now: i64,
+    ) -> bool {
+        if group_is_snoozed(grp, now) {
+            return false;
+        }
+        let (_, sched_rules) = self.load_seq_doc_fresh("schedule.json", "rules");
+        if parse_group_rules_lenient(grp.get("rules"))
+            .iter()
+            .any(|r| r.is_active_at(&sched_rules, now) && pol_map.get(&r.policy_id).is_some_and(|p| p.block))
+        {
+            return true;
+        }
+        parse_id_list_opt(grp.get("policy_ids"))
+            .unwrap_or_default()
+            .iter()
+            .any(|pid| pol_map.get(pid).is_some_and(|p| p.block))
+    }
+
+    pub(crate) fn group_effective_block_scope(
+        &self,
+        grp: &Value,
+        schedules: &[Value],
+        now: i64,
+    ) -> &'static str {
+        let base = normalize_policy(grp.get("policy"), "wan_only").scope;
+        let rank = |s: &str| match s {
+            "full_isolate" => 3u8,
+            "infra_only" => 2u8,
+            _ => 1u8,
+        };
+        let mut best: &'static str = match base {
+            "full_isolate" => "full_isolate",
+            "infra_only" => "infra_only",
+            _ => "wan_only",
+        };
+        for act in self.group_active_schedule_actions(grp, schedules, now) {
+            if act.block {
+                if let Some(ov) = act.block_scope {
+                    if rank(ov) > rank(best) {
+                        best = ov;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    pub(crate) fn group_effective_soft_limit(
+        &self,
+        grp: &Value,
+        schedules: &[Value],
+        now: i64,
+    ) -> Option<(f64, f64, u32)> {
+        let tighter_f64 = |a: f64, b: f64| -> f64 {
+            if a > 0.0 && b > 0.0 {
+                a.min(b)
+            } else if a > 0.0 {
+                a
+            } else {
+                b
+            }
+        };
+        let tighter_u32 = |a: u32, b: u32| -> u32 {
+            if a > 0 && b > 0 {
+                a.min(b)
+            } else if a > 0 {
+                a
+            } else {
+                b
+            }
+        };
+
+        let mut up = 0.0f64;
+        let mut down = 0.0f64;
+        let mut ct = 0u32;
+
+        let sl = parse_group_soft_limit_lenient(grp.get("soft_limit"));
+        if sl.has_any_limit() {
+            let base_on = match sl.mode {
+                "always" => true,
+                // Legacy fallback: honor old `scheduled` only while a bound schedule is active
+                "scheduled" => self.group_schedule_active_now(grp, schedules, now),
+                _ => false,
+            };
+            if base_on {
+                up = tighter_f64(up, sl.up_mbps);
+                down = tighter_f64(down, sl.down_mbps);
+                ct = tighter_u32(ct, sl.ct_limit);
+            }
+        }
+
+        for act in self.group_active_schedule_actions(grp, schedules, now) {
+            if act.has_limit() {
+                up = tighter_f64(up, act.soft_limit_up);
+                down = tighter_f64(down, act.soft_limit_down);
+                ct = tighter_u32(ct, act.soft_limit_ct);
+            }
+        }
+
+        if up > 0.0 || down > 0.0 || ct > 0 {
+            Some((up, down, ct))
+        } else {
+            None
         }
     }
 
-    pub(crate) fn group_app_block_active(
+    pub(crate) fn group_effective_blocked_apps(
+        &self,
+        grp: &Value,
+        schedules: &[Value],
+        now: i64,
+    ) -> Vec<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |app: &str| {
+            let t = app.trim();
+            if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+                out.push(t.to_string());
+            }
+        };
+
+        let base_apps = parse_group_blocked_apps_lenient(grp.get("blocked_apps"));
+        if !base_apps.is_empty() {
+            let base_on = match parse_group_app_block_mode_lenient(grp.get("app_block_mode")) {
+                "always" => true,
+                // Legacy fallback: honor old `scheduled` only while a bound schedule is active
+                "scheduled" => self.group_schedule_active_now(grp, schedules, now),
+                _ => false,
+            };
+            if base_on {
+                for a in &base_apps {
+                    push(a);
+                }
+            }
+        }
+
+        for act in self.group_active_schedule_actions(grp, schedules, now) {
+            for a in &act.blocked_apps {
+                push(a);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn group_effective_lan_isolate(
         &self,
         grp: &Value,
         schedules: &[Value],
         now: i64,
     ) -> bool {
-        let apps = parse_group_blocked_apps_lenient(grp.get("blocked_apps"));
-        if apps.is_empty() {
-            return false;
-        }
-        match parse_group_app_block_mode_lenient(grp.get("app_block_mode")) {
+        let mode = grp
+            .get("lan_isolate_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("off");
+        let base_on = match mode {
             "always" => true,
             "scheduled" => self.group_schedule_active_now(grp, schedules, now),
             _ => false,
+        };
+        if base_on {
+            return true;
         }
+        self.group_active_schedule_actions(grp, schedules, now)
+            .iter()
+            .any(|a| a.lan_isolate)
     }
 
     pub(crate) fn group_lan_isolate_active(
@@ -1839,7 +2219,36 @@ impl ZoraDispatcher {
     /// `rpc_tick` and `rpc_sync` refresh `zora_block` / `zora_limit` / `zora_tag` without unnecessary work.
     pub(crate) fn groups_policy_flags(&self) -> GroupPolicyFlags {
         let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let (_, schedules) = self.load_seq_doc_fresh("schedule.json", "rules");
+        let pol_map = self.load_curfew_policies_map();
         let mut flags = GroupPolicyFlags::default();
+        for p in pol_map.values() {
+            if p.has_limit() {
+                flags.has_sched_limit = true;
+                flags.has_any_limit = true;
+            }
+            if !p.blocked_apps.is_empty() {
+                flags.has_sched_app = true;
+                flags.has_any_app = true;
+            }
+            if p.lan_isolate {
+                flags.has_any_lan_isolate = true;
+            }
+        }
+        for r in &schedules {
+            let acts = parse_schedule_actions_lenient(r.get("actions"));
+            if acts.has_limit() {
+                flags.has_sched_limit = true;
+                flags.has_any_limit = true;
+            }
+            if !acts.blocked_apps.is_empty() {
+                flags.has_sched_app = true;
+                flags.has_any_app = true;
+            }
+            if acts.lan_isolate {
+                flags.has_any_lan_isolate = true;
+            }
+        }
         for grp in &groups {
             let sl = parse_group_soft_limit_lenient(grp.get("soft_limit"));
             if sl.has_any_limit() {
@@ -2110,6 +2519,53 @@ impl ZoraDispatcher {
             let direction = parse_strict_direction(obj.get("direction")).unwrap_or("forward");
             let id = val_u64_opt(obj.get("id")).unwrap_or(0);
             active_ports.push((id, mac, proto, port, direction));
+        }
+
+        // Also compile port rules attached to active group/schedule curfew policies (`curfew_policies.json`).
+        let pol_map = self.load_curfew_policies_map();
+        if !pol_map.is_empty() {
+            let (_, groups) = self.load_seq_doc_fresh("groups.json", "groups");
+            let (_, sched_rules) = self.load_seq_doc_fresh("schedule.json", "rules");
+            let pol_wl: HashSet<String> = self.load_whitelist_macs_fresh().into_iter().collect();
+            let now_ts = now_unix_secs() as i64;
+            let mut seen_pol_port: HashSet<(String, &'static str, &'static str, String)> =
+                HashSet::new();
+            for grp in &groups {
+                let (eff_pols, _) =
+                    self.group_active_policies_and_actions(grp, &sched_rules, &pol_map, now_ts);
+                let gmacs = split_macs_value(grp.get("macs"));
+                for pol in eff_pols {
+                    if pol.ports.is_empty() {
+                        continue;
+                    }
+                    for pe in &pol.ports {
+                        let Some(proto) = parse_strict_proto(Some(&Value::String(pe.proto.to_string()))) else {
+                            continue;
+                        };
+                        let Some(pspec) = parse_strict_port_spec(Some(&Value::String(pe.port.clone()))) else {
+                            continue;
+                        };
+                        let dir = parse_strict_direction(Some(&Value::String(pe.direction.to_string())))
+                            .unwrap_or("forward");
+                        for raw_m in &gmacs {
+                            let Some(mac) = normalize_mac(raw_m) else {
+                                continue;
+                            };
+                            if pol_wl.contains(&mac) {
+                                continue;
+                            }
+                            if let Some(ref inv) = inventory {
+                                if inv.is_trusted_proxy_mac(&mac, &[], &proxies) {
+                                    continue;
+                                }
+                            }
+                            if seen_pol_port.insert((mac.clone(), proto, dir, pe.port.clone())) {
+                                active_ports.push((0, mac, proto, pspec.clone(), dir));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Collect & validate IPv4/IPv6 entries — defense-in-depth skips any trusted proxy!
@@ -3332,10 +3788,12 @@ impl ZoraDispatcher {
             "auto_enroll_unknown".to_string(),
             Value::Bool(auto_enroll_unknown),
         );
+        let policy_ids = extra_patch.policy_ids.clone().unwrap_or_default();
+        grp_obj.insert("policy_ids".to_string(), json!(policy_ids));
         grp_obj.insert("auto_enrolled_macs".to_string(), json!([]));
         grp_obj.insert("curfew_snooze_until".to_string(), json!(0));
 
-        let has_sched_and_macs = !schedules.is_empty() && !macs.is_empty();
+        let has_sched_and_macs = (!schedules.is_empty() || !policy_ids.is_empty()) && !macs.is_empty();
         groups.push(Value::Object(grp_obj));
 
         // Baseline safeguard: when creating a group with auto_enroll_unknown enabled,
@@ -3574,7 +4032,7 @@ impl ZoraDispatcher {
             }
         }
 
-        if sched_changed || ((macs_changed || pol_changed) && !final_sched.is_empty()) {
+        if sched_changed || extra_patch.policy_ids.is_some() || ((macs_changed || pol_changed) && !final_sched.is_empty()) {
             let _ = self.schedeval_at(now_unix_secs() as i64).await;
         }
         if let Err(e) = self.reconcile_zora_block().await {
@@ -3590,6 +4048,139 @@ impl ZoraDispatcher {
         resp.insert("schedules".to_string(), json!(final_sched));
         resp.insert("policy".to_string(), final_pol_json);
         ok_obj(resp)
+    }
+
+    // =========================================================================
+    // 10b. groupruleadd / groupruledel (unified Policy × Time rules on groups)
+    // =========================================================================
+    pub(crate) async fn rpc_groupruleadd(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("groupruleadd") {
+            return json!({ "success": false, "error": e });
+        }
+        let Some(gid) = val_u64_opt(params.get("group_id")) else {
+            return err_msg("group_id required");
+        };
+        let Some(policy_id) = val_u64_opt(params.get("policy_id")) else {
+            return err_msg("policy_id required");
+        };
+        let pol_map = self.load_curfew_policies_map();
+        if !pol_map.contains_key(&policy_id) {
+            return err_msg("no such policy");
+        }
+        let when_raw = param_str(params, "when", "always")
+            .trim()
+            .to_ascii_lowercase();
+        let now_u64 = now_unix_secs();
+        let (when, schedule_id, until) = match when_raw.as_str() {
+            "schedule" => {
+                let Some(sid) = val_u64_opt(params.get("schedule_id")).filter(|&v| v > 0) else {
+                    return err_msg("schedule_id required for scheduled rule");
+                };
+                let (_, scheds) = self.load_seq_doc_fresh("schedule.json", "rules");
+                if !scheds.iter().any(|r| val_u64_opt(r.get("id")) == Some(sid)) {
+                    return err_msg("no such schedule");
+                }
+                ("schedule", sid, 0u64)
+            }
+            "timed" => {
+                let mins_raw = param_str(params, "minutes", "");
+                let until_ts = if let Ok(m) = mins_raw.trim().parse::<u64>() {
+                    if m > 0 {
+                        now_u64.saturating_add(m.min(10_080).saturating_mul(60))
+                    } else {
+                        next_local_morning_ts(now_u64 as i64) as u64
+                    }
+                } else {
+                    next_local_morning_ts(now_u64 as i64) as u64
+                };
+                ("timed", 0u64, until_ts)
+            }
+            _ => ("always", 0u64, 0u64),
+        };
+
+        let (gseq, mut groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let Some(pos) = groups
+            .iter()
+            .position(|g| val_u64_opt(g.get("id")) == Some(gid))
+        else {
+            return err_msg("no such group");
+        };
+        let mut rules = parse_group_rules_lenient(groups[pos].get("rules"));
+        // Drop expired timed rules on write
+        rules.retain(|r| !r.is_expired_at(now_u64 as i64));
+        let new_id = rules.iter().map(|r| r.id).max().unwrap_or(0).saturating_add(1);
+        if let Some(existing) = rules
+            .iter_mut()
+            .find(|r| r.policy_id == policy_id && r.when == when && r.schedule_id == schedule_id)
+        {
+            existing.until = until;
+        } else {
+            rules.push(GroupRule {
+                id: new_id,
+                policy_id,
+                when,
+                schedule_id,
+                until,
+            });
+        }
+        let rules_json: Vec<Value> = rules.iter().map(GroupRule::to_json).collect();
+        if let Some(m) = groups[pos].as_object_mut() {
+            m.insert("rules".to_string(), Value::Array(rules_json.clone()));
+        }
+        if let Err(e) = self.save_seq_doc("groups.json", "groups", gseq, groups) {
+            return err_msg(&format!("cannot write groups: {e}"));
+        }
+        let _ = self.schedeval_at(now_u64 as i64).await;
+        let _ = self.reconcile_zora_block().await;
+        let _ = self.reconcile_zora_limit().await;
+        let _ = self.reconcile_zora_tag().await;
+        json!({
+            "success": true,
+            "group_id": gid,
+            "rules": rules_json,
+        })
+    }
+
+    pub(crate) async fn rpc_groupruledel(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("groupruledel") {
+            return json!({ "success": false, "error": e });
+        }
+        let Some(gid) = val_u64_opt(params.get("group_id")) else {
+            return err_msg("group_id required");
+        };
+        let Some(rid) = val_u64_opt(params.get("rule_id")) else {
+            return err_msg("rule_id required");
+        };
+        let (gseq, mut groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let Some(pos) = groups
+            .iter()
+            .position(|g| val_u64_opt(g.get("id")) == Some(gid))
+        else {
+            return err_msg("no such group");
+        };
+        let mut rules = parse_group_rules_lenient(groups[pos].get("rules"));
+        let before = rules.len();
+        rules.retain(|r| r.id != rid);
+        if rules.len() == before {
+            return err_msg("no such rule");
+        }
+        let rules_json: Vec<Value> = rules.iter().map(GroupRule::to_json).collect();
+        if let Some(m) = groups[pos].as_object_mut() {
+            m.insert("rules".to_string(), Value::Array(rules_json.clone()));
+        }
+        if let Err(e) = self.save_seq_doc("groups.json", "groups", gseq, groups) {
+            return err_msg(&format!("cannot write groups: {e}"));
+        }
+        let _ = self.schedeval_at(now_unix_secs() as i64).await;
+        let _ = self.reconcile_zora_block().await;
+        let _ = self.reconcile_zora_limit().await;
+        let _ = self.reconcile_zora_tag().await;
+        json!({
+            "success": true,
+            "group_id": gid,
+            "rule_id": rid,
+            "rules": rules_json,
+        })
     }
 
     // =========================================================================
@@ -4137,6 +4728,157 @@ impl ZoraDispatcher {
     }
 
     // =========================================================================
+    // 14b. policyadd / policyset / policydel (reusable curfew_policies.json CRUD)
+    // =========================================================================
+    pub(crate) async fn rpc_policyadd(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("policyadd") {
+            return json!({ "success": false, "error": e });
+        }
+        let parsed = match parse_curfew_policy_params(params) {
+            Ok(p) => p,
+            Err(e) => return err_msg(&e),
+        };
+        let (mut seq, mut policies) = self.load_seq_doc_fresh("curfew_policies.json", "policies");
+        seq += 1;
+        let mut obj = parsed.to_json();
+        if let Some(m) = obj.as_object_mut() {
+            m.insert("id".to_string(), json!(seq));
+        }
+        policies.push(obj);
+        if let Err(e) =
+            self.save_seq_doc("curfew_policies.json", "policies", seq, policies.clone())
+        {
+            return err_msg(&format!("cannot write curfew_policies: {e}"));
+        }
+        let pub_policies = self.build_curfew_public_policies(&policies);
+        let pub_policy = pub_policies.last().cloned().unwrap_or(Value::Null);
+        let mut resp = Map::new();
+        resp.insert("id".to_string(), json!(seq));
+        resp.insert("policy".to_string(), pub_policy);
+        resp.insert("policies".to_string(), Value::Array(pub_policies));
+        ok_obj(resp)
+    }
+
+    pub(crate) async fn rpc_policyset(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("policyset") {
+            return json!({ "success": false, "error": e });
+        }
+        let Some(target_id) = val_u64_opt(params.get("id")) else {
+            return err_msg("no such policy");
+        };
+        let parsed = match parse_curfew_policy_params(params) {
+            Ok(p) => p,
+            Err(e) => return err_msg(&e),
+        };
+        let (seq, mut policies) = self.load_seq_doc_fresh("curfew_policies.json", "policies");
+        let Some(pos) = policies
+            .iter()
+            .position(|p| val_u64_opt(p.get("id")) == Some(target_id))
+        else {
+            return err_msg("no such policy");
+        };
+        let mut obj = parsed.to_json();
+        if let Some(m) = obj.as_object_mut() {
+            m.insert("id".to_string(), json!(target_id));
+        }
+        policies[pos] = obj;
+        if let Err(e) =
+            self.save_seq_doc("curfew_policies.json", "policies", seq, policies.clone())
+        {
+            return err_msg(&format!("cannot write curfew_policies: {e}"));
+        }
+        let _ = self.schedeval_at(now_unix_secs() as i64).await;
+        let _ = self.reconcile_zora_block().await;
+        let _ = self.reconcile_zora_limit().await;
+        let _ = self.reconcile_zora_tag().await;
+        let pub_policies = self.build_curfew_public_policies(&policies);
+        let pub_policy = pub_policies
+            .iter()
+            .find(|p| val_u64_opt(p.get("id")) == Some(target_id))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut resp = Map::new();
+        resp.insert("id".to_string(), json!(target_id));
+        resp.insert("policy".to_string(), pub_policy);
+        resp.insert("policies".to_string(), Value::Array(pub_policies));
+        ok_obj(resp)
+    }
+
+    pub(crate) async fn rpc_policydel(&self, params: &Value) -> Value {
+        if let Err(e) = self.ensure_writable("policydel") {
+            return json!({ "success": false, "error": e });
+        }
+        let Some(target_id) = val_u64_opt(params.get("id")) else {
+            return err_msg("no such policy");
+        };
+        let (seq, mut policies) = self.load_seq_doc_fresh("curfew_policies.json", "policies");
+        let before = policies.len();
+        policies.retain(|p| val_u64_opt(p.get("id")) != Some(target_id));
+        if policies.len() == before {
+            return err_msg("no such policy");
+        }
+        if let Err(e) =
+            self.save_seq_doc("curfew_policies.json", "policies", seq, policies.clone())
+        {
+            return err_msg(&format!("cannot write curfew_policies: {e}"));
+        }
+        // Cascade-remove deleted policy ID from groups.json (`rules` + `policy_ids`) and schedule.json
+        let (gseq, mut groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let mut g_dirty = false;
+        for g in &mut groups {
+            if let Some(m) = g.as_object_mut() {
+                let mut grules = parse_group_rules_lenient(m.get("rules"));
+                let rbefore = grules.len();
+                grules.retain(|r| r.policy_id != target_id);
+                if grules.len() != rbefore {
+                    m.insert(
+                        "rules".to_string(),
+                        Value::Array(grules.iter().map(GroupRule::to_json).collect()),
+                    );
+                    g_dirty = true;
+                }
+                if let Some(pids) = parse_id_list_opt(m.get("policy_ids")) {
+                    let filtered: Vec<u64> = pids.into_iter().filter(|&id| id != target_id).collect();
+                    if filtered.len() != parse_id_list_opt(m.get("policy_ids")).unwrap_or_default().len() {
+                        m.insert("policy_ids".to_string(), json!(filtered));
+                        g_dirty = true;
+                    }
+                }
+            }
+        }
+        if g_dirty {
+            let _ = self.save_seq_doc("groups.json", "groups", gseq, groups);
+        }
+        let (sseq, mut scheds) = self.load_seq_doc_fresh("schedule.json", "rules");
+        let mut s_dirty = false;
+        for r in &mut scheds {
+            if let Some(m) = r.as_object_mut() {
+                if let Some(pids) = parse_id_list_opt(m.get("policy_ids")) {
+                    let filtered: Vec<u64> = pids.into_iter().filter(|&id| id != target_id).collect();
+                    if filtered.len() != parse_id_list_opt(m.get("policy_ids")).unwrap_or_default().len() {
+                        m.insert("policy_ids".to_string(), json!(filtered));
+                        s_dirty = true;
+                    }
+                }
+            }
+        }
+        if s_dirty {
+            let _ = self.save_seq_doc("schedule.json", "rules", sseq, scheds);
+        }
+        let _ = self.schedeval_at(now_unix_secs() as i64).await;
+        let _ = self.reconcile_zora_block().await;
+        let _ = self.reconcile_zora_limit().await;
+        let _ = self.reconcile_zora_tag().await;
+        let mut resp = Map::new();
+        resp.insert("id".to_string(), json!(target_id));
+        resp.insert(
+            "policies".to_string(),
+            Value::Array(self.build_curfew_public_policies(&policies)),
+        );
+        ok_obj(resp)
+    }
+
+    // =========================================================================
     // 15. schedadd
     // =========================================================================
     pub(crate) async fn rpc_schedadd(&self, params: &Value) -> Value {
@@ -4160,6 +4902,11 @@ impl ZoraDispatcher {
             Ok(p) => p,
             Err(e) => return err_msg(&e),
         };
+        let parsed_actions = match parse_schedule_actions_opt(params.get("actions")) {
+            Ok(a) => a,
+            Err(e) => return err_msg(&e),
+        };
+        let parsed_pids = parse_id_list_opt(params.get("policy_ids"));
 
         let (mut seq, mut rules) = self.load_seq_doc_fresh("schedule.json", "rules");
         seq += 1;
@@ -4187,6 +4934,13 @@ impl ZoraDispatcher {
             rule.insert("name".to_string(), Value::String(h));
         }
         rule.insert("enabled".to_string(), Value::Bool(true));
+        if let Some(pids) = parsed_pids {
+            rule.insert("policy_ids".to_string(), json!(pids));
+        }
+        rule.insert(
+            "actions".to_string(),
+            parsed_actions.unwrap_or_default().to_json(),
+        );
         apply_schedule_fields(&mut rule, &parsed);
 
         rules.push(Value::Object(rule));
@@ -4231,10 +4985,22 @@ impl ZoraDispatcher {
             return err_msg(&format!("cannot write schedule: {e}"));
         }
 
-        // Remove dangling schedule references from groups.json (1:1 v3 parity).
+        // Remove dangling schedule references from groups.json (`rules` + `schedules`).
         let (gseq, mut groups) = self.load_seq_doc_fresh("groups.json", "groups");
         let mut g_changed = false;
         for grp in &mut groups {
+            if let Some(m) = grp.as_object_mut() {
+                let mut grules = parse_group_rules_lenient(m.get("rules"));
+                let rbefore = grules.len();
+                grules.retain(|r| !(r.when == "schedule" && r.schedule_id.to_string() == del_id));
+                if grules.len() != rbefore {
+                    m.insert(
+                        "rules".to_string(),
+                        Value::Array(grules.iter().map(GroupRule::to_json).collect()),
+                    );
+                    g_changed = true;
+                }
+            }
             if let Some(sids) = grp.get_mut("schedules").and_then(Value::as_array_mut) {
                 let before = sids.len();
                 sids.retain(|sid| id_key_from_value(Some(sid)).as_deref() != Some(del_id.as_str()));
@@ -4279,6 +5045,11 @@ impl ZoraDispatcher {
             Ok(p) => p,
             Err(e) => return err_msg(&e),
         };
+        let parsed_actions = match parse_schedule_actions_opt(params.get("actions")) {
+            Ok(a) => a,
+            Err(e) => return err_msg(&e),
+        };
+        let parsed_pids = parse_id_list_opt(params.get("policy_ids"));
 
         let Some(r) = rules[pos].as_object_mut() else {
             return err_msg("no such rule");
@@ -4298,6 +5069,12 @@ impl ZoraDispatcher {
             );
         }
         apply_schedule_fields(r, &parsed);
+        if let Some(pids) = parsed_pids {
+            r.insert("policy_ids".to_string(), json!(pids));
+        }
+        if let Some(acts) = parsed_actions {
+            r.insert("actions".to_string(), acts.to_json());
+        }
         r.insert("enabled".to_string(), Value::Bool(true));
 
         let r_id = r.get("id").cloned().unwrap_or_else(|| json!(target_id));
@@ -4373,15 +5150,50 @@ impl ZoraDispatcher {
     async fn schedeval_at(&self, now_ts: i64) -> Value {
         let (_, rules) = self.load_seq_doc_fresh("schedule.json", "rules");
         let (gseq, mut groups) = self.load_seq_doc_fresh("groups.json", "groups");
+        let pol_map = self.load_curfew_policies_map();
 
-        let mut active_by_id: HashSet<String> = HashSet::new();
+        let mut active_actions_by_id: HashMap<String, crate::schedule::ScheduleActions> =
+            HashMap::new();
         for r in &rules {
             let Some(obj) = r.as_object() else {
                 continue;
             };
             if sched_rule_active(r, now_ts) {
                 if let Some(id_k) = id_key_from_value(obj.get("id")) {
-                    active_by_id.insert(id_k);
+                    let rpids = parse_id_list_opt(r.get("policy_ids")).unwrap_or_default();
+                    let act = if !rpids.is_empty() {
+                        let mut merged = crate::schedule::ScheduleActions {
+                            block: false,
+                            block_scope: None,
+                            soft_limit_down: 0.0,
+                            soft_limit_up: 0.0,
+                            soft_limit_ct: 0,
+                            blocked_apps: Vec::new(),
+                            lan_isolate: false,
+                        };
+                        let rank = |s: &str| match s {
+                            "full_isolate" => 3u8,
+                            "infra_only" => 2u8,
+                            _ => 1u8,
+                        };
+                        for pid in rpids {
+                            if let Some(p) = pol_map.get(&pid) {
+                                if p.block {
+                                    merged.block = true;
+                                    if merged
+                                        .block_scope
+                                        .is_none_or(|cur| rank(p.block_scope) > rank(cur))
+                                    {
+                                        merged.block_scope = Some(p.block_scope);
+                                    }
+                                }
+                            }
+                        }
+                        merged
+                    } else {
+                        parse_schedule_actions_lenient(r.get("actions"))
+                    };
+                    active_actions_by_id.insert(id_k, act);
                 }
             }
         }
@@ -4391,7 +5203,8 @@ impl ZoraDispatcher {
         let mut groups_dirty = false;
         let mut has_sched_lan_iso = false;
 
-        // 1) Active group-bound schedules (honoring & auto-clearing curfew_snooze_until)
+        // 1) Group baseline policies (`policy_ids`) + active group-bound schedules with `block == true`
+        //    (honoring & auto-clearing curfew_snooze_until)
         for grp in &mut groups {
             let Some(obj) = grp.as_object_mut() else {
                 continue;
@@ -4407,25 +5220,93 @@ impl ZoraDispatcher {
                 obj.insert("curfew_snooze_until".to_string(), json!(0));
                 groups_dirty = true;
             }
-            let grp_active = obj
-                .get("schedules")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter().any(|sid| {
-                        id_key_from_value(Some(sid))
-                            .is_some_and(|k| active_by_id.contains(&k))
-                    })
-                })
-                .unwrap_or(false);
-            if !grp_active {
-                continue;
+            let base_pol = normalize_policy(obj.get("policy"), "wan_only");
+            let mut grp_block_pol: Option<BlockPolicy> = None;
+            // Prune expired timed rules and evaluate unified Policy × Time `rules[]`
+            let mut grules = parse_group_rules_lenient(obj.get("rules"));
+            let rbefore = grules.len();
+            grules.retain(|r| !r.is_expired_at(now_ts));
+            if grules.len() != rbefore {
+                obj.insert(
+                    "rules".to_string(),
+                    Value::Array(grules.iter().map(GroupRule::to_json).collect()),
+                );
+                groups_dirty = true;
             }
+            for rule in &grules {
+                if !rule.is_active_at(&rules, now_ts) {
+                    continue;
+                }
+                let Some(pol) = pol_map.get(&rule.policy_id) else {
+                    continue;
+                };
+                if !pol.block {
+                    continue;
+                }
+                let p = BlockPolicy {
+                    scope: pol.block_scope,
+                    action: pol.block_action,
+                    allow_dhcp: pol.allow_dhcp,
+                    allow_dns: pol.allow_dns,
+                    allow_ping: pol.allow_ping,
+                    allow_lan_fwd: pol.allow_lan_fwd,
+                    allow_local_ports: pol.allow_local_ports.clone(),
+                };
+                grp_block_pol = Some(match grp_block_pol {
+                    Some(cur) => merge_policy(&cur, &p),
+                    None => p,
+                });
+            }
+            for pid in parse_id_list_opt(obj.get("policy_ids")).unwrap_or_default() {
+                let Some(pol) = pol_map.get(&pid) else {
+                    continue;
+                };
+                if !pol.block {
+                    continue;
+                }
+                let p = BlockPolicy {
+                    scope: pol.block_scope,
+                    action: pol.block_action,
+                    allow_dhcp: pol.allow_dhcp,
+                    allow_dns: pol.allow_dns,
+                    allow_ping: pol.allow_ping,
+                    allow_lan_fwd: pol.allow_lan_fwd,
+                    allow_local_ports: pol.allow_local_ports.clone(),
+                };
+                grp_block_pol = Some(match grp_block_pol {
+                    Some(cur) => merge_policy(&cur, &p),
+                    None => p,
+                });
+            }
+            if let Some(arr) = obj.get("schedules").and_then(Value::as_array) {
+                for sid in arr {
+                    let Some(k) = id_key_from_value(Some(sid)) else {
+                        continue;
+                    };
+                    let Some(act) = active_actions_by_id.get(&k) else {
+                        continue;
+                    };
+                    if !act.block {
+                        continue;
+                    }
+                    let mut p = base_pol.clone();
+                    if let Some(ov) = act.block_scope {
+                        p.scope = ov;
+                    }
+                    grp_block_pol = Some(match grp_block_pol {
+                        Some(cur) => merge_policy(&cur, &p),
+                        None => p,
+                    });
+                }
+            }
+            let Some(gpol) = grp_block_pol else {
+                continue;
+            };
             let glabel = obj
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let gpol = normalize_policy(obj.get("policy"), "wan_only");
             for mac in split_macs_value(obj.get("macs")) {
                 want.entry(mac.clone()).or_insert_with(|| glabel.clone());
                 want_pol
@@ -4446,7 +5327,10 @@ impl ZoraDispatcher {
             let Some(id_k) = id_key_from_value(obj.get("id")) else {
                 continue;
             };
-            if !active_by_id.contains(&id_k) {
+            let Some(act) = active_actions_by_id.get(&id_k) else {
+                continue;
+            };
+            if !act.block {
                 continue;
             }
             let Some(mac) = obj.get("mac").and_then(Value::as_str).and_then(normalize_mac) else {
@@ -4457,7 +5341,10 @@ impl ZoraDispatcher {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let rpol = normalize_policy(obj.get("policy"), "wan_only");
+            let mut rpol = normalize_policy(obj.get("policy"), "wan_only");
+            if let Some(ov) = act.block_scope {
+                rpol.scope = ov;
+            }
             want.entry(mac.clone()).or_insert(rlabel);
             want_pol
                 .entry(mac)
@@ -7154,5 +8041,319 @@ mod tests {
             true
         );
         assert!(!rule_file.exists());
+    }
+
+    #[tokio::test]
+    async fn test_decoupled_schedule_actions_independent_of_group_mode() {
+        let td = TestDir::new("sched-decoupled");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        // 1) Schedule with rate limit + app block + lan_isolate ONLY (no WAN block)
+        let s1 = disp
+            .rpc_schedadd(&json!({
+                "name": "Day Cap",
+                "mode": "weekly",
+                "days": "0,1,2,3,4,5,6",
+                "start": "00:00",
+                "stop": "23:59",
+                "actions": {
+                    "block": false,
+                    "soft_limit": { "down_mbps": 8, "up_mbps": 4, "ct_limit": 0 },
+                    "blocked_apps": ["Douyin", "Bilibili"],
+                    "lan_isolate": true
+                }
+            }))
+            .await;
+        assert_eq!(s1["success"], true, "schedadd failed: {s1}");
+        let sid = s1["id"].as_u64().unwrap();
+        assert_eq!(s1["rule"]["actions"]["block"], false);
+        assert_eq!(s1["rule"]["actions"]["soft_limit"]["down_mbps"], 8.0);
+        assert_eq!(s1["rule"]["actions"]["lan_isolate"], true);
+
+        // schedlist must also expose actions (not only schedadd/schedset responses)
+        let sl_resp = disp.rpc_schedlist();
+        assert_eq!(sl_resp["rules"][0]["actions"]["block"], false);
+        assert_eq!(sl_resp["rules"][0]["actions"]["soft_limit"]["down_mbps"], 8.0);
+        assert_eq!(sl_resp["rules"][0]["actions"]["lan_isolate"], true);
+
+        // 2) Reject empty actions payload
+        let bad = disp
+            .rpc_schedadd(&json!({
+                "name": "Empty",
+                "mode": "weekly",
+                "days": "1",
+                "start": "01:00",
+                "stop": "02:00",
+                "actions": { "block": false, "blocked_apps": [], "lan_isolate": false }
+            }))
+            .await;
+        assert_eq!(bad["success"], false);
+
+        // 3) Group with ALL baseline toggles OFF still picks up active schedule actions!
+        let g = disp
+            .rpc_groupadd(&json!({
+                "name": "Kids",
+                "macs": "aa:bb:cc:dd:ee:99",
+                "schedules": [sid],
+                "policy": { "scope": "wan_only", "action": "reject" },
+                "extra": {
+                    "block_mode": "off",
+                    "soft_limit": { "mode": "off", "down_mbps": 0, "up_mbps": 0, "ct_limit": 0 },
+                    "app_block_mode": "off",
+                    "blocked_apps": []
+                }
+            }))
+            .await;
+        assert_eq!(g["success"], true, "groupadd failed: {g}");
+
+        // Must NOT WAN-block the device!
+        let _ = disp.rpc_schedeval().await;
+        let blocked = read_json_object_fresh(&state.join("blocked.json"));
+        assert!(
+            !blocked.contains_key("aa:bb:cc:dd:ee:99"),
+            "non-blocking schedule must not WAN-block: {blocked:?}"
+        );
+
+        let gl = disp.rpc_grouplist();
+        let grp = &gl["groups"][0];
+        assert_eq!(grp["schedule_active"], true);
+        assert_eq!(grp["schedule_block_active"], false);
+        assert_eq!(grp["soft_limit_active"], true);
+        assert_eq!(grp["effective_soft_limit"]["down_mbps"], 8.0);
+        assert_eq!(grp["app_block_active"], true);
+        assert_eq!(grp["effective_blocked_apps"], json!(["Douyin", "Bilibili"]));
+        assert_eq!(grp["effective_lan_isolate"], true);
+
+        // 4) Legacy schedule rule without `actions` defaults to `{ block: true }`
+        let def_acts = parse_schedule_actions_lenient(None);
+        assert!(def_acts.block);
+        assert!(!def_acts.has_limit());
+        assert!(def_acts.blocked_apps.is_empty());
+        assert!(!def_acts.lan_isolate);
+
+        // 5) Updating schedule to block with scope override activates schedule_block_active + effective_block_scope
+        let s2 = disp
+            .rpc_schedset(&json!({
+                "id": sid,
+                "name": "Night Isolate",
+                "mode": "weekly",
+                "days": "0,1,2,3,4,5,6",
+                "start": "00:00",
+                "stop": "23:59",
+                "actions": { "block": true, "block_scope": "infra_only" }
+            }))
+            .await;
+        assert_eq!(s2["success"], true, "schedset failed: {s2}");
+        let gl2 = disp.rpc_grouplist();
+        let grp2 = &gl2["groups"][0];
+        assert_eq!(grp2["schedule_block_active"], true);
+        assert_eq!(grp2["effective_block_scope"], "infra_only");
+        assert_eq!(grp2["soft_limit_active"], false);
+        assert_eq!(grp2["app_block_active"], false);
+        assert_eq!(grp2["effective_lan_isolate"], false);
+    }
+
+    #[tokio::test]
+    async fn test_curfew_policies_reusable_and_schedule_binding() {
+        let td = TestDir::new("curfew-policies");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        // 1) Create reusable Guest policy (lan_isolate + 20M cap + port block 445)
+        let p1 = disp
+            .rpc_policyadd(&json!({
+                "policy": {
+                    "name": "Guest Isolation",
+                    "preset": "guest",
+                    "block": false,
+                    "lan_isolate": true,
+                    "soft_limit": { "down_mbps": 20, "up_mbps": 10, "ct_limit": 0 },
+                    "blocked_apps": ["BitTorrent"],
+                    "ports": [{ "port": "445", "proto": "tcp", "direction": "forward", "note": "SMB" }]
+                }
+            }))
+            .await;
+        assert_eq!(p1["success"], true, "policyadd failed: {p1}");
+        let pid = p1["id"].as_u64().unwrap();
+
+        // 2) Create schedule referencing policy_ids
+        let s = disp
+            .rpc_schedadd(&json!({
+                "name": "Day Guest",
+                "mode": "weekly",
+                "days": "0,1,2,3,4,5,6",
+                "start": "00:00",
+                "stop": "23:59",
+                "policy_ids": [pid]
+            }))
+            .await;
+        assert_eq!(s["success"], true, "schedadd failed: {s}");
+        assert_eq!(s["rule"]["policy_ids"], json!([pid]));
+        assert_eq!(s["rule"]["policy_names"], json!(["Guest Isolation"]));
+        let sid = s["id"].as_u64().unwrap();
+
+        // 3) Create slim group binding that schedule
+        let g = disp
+            .rpc_groupadd(&json!({
+                "name": "Guests",
+                "macs": "aa:bb:cc:dd:ee:77",
+                "schedules": [sid],
+                "extra": { "policy_ids": [pid] }
+            }))
+            .await;
+        assert_eq!(g["success"], true, "groupadd failed: {g}");
+
+        let gl = disp.rpc_grouplist();
+        let grp = &gl["groups"][0];
+        assert_eq!(grp["policy_ids"], json!([pid]));
+        assert_eq!(grp["bound_policies"][0]["name"], "Guest Isolation");
+        assert_eq!(grp["effective_lan_isolate"], true);
+        assert_eq!(grp["soft_limit_active"], true);
+        assert_eq!(grp["effective_soft_limit"]["down_mbps"], 20.0);
+        assert_eq!(grp["effective_blocked_apps"], json!(["BitTorrent"]));
+
+        // 4) Policy port rule must be rendered into inet zora_block user_port_forward
+        let nft = fs::read_to_string(tmp.join("90-zora-block.nft")).unwrap();
+        assert!(
+            nft.contains("ether saddr aa:bb:cc:dd:ee:77 tcp dport 445 counter drop"),
+            "policy port rule missing in nft:\n{nft}"
+        );
+
+        // 5) Deleting policy cascades out of groups.json & schedule.json
+        let del = disp.rpc_policydel(&json!({ "id": pid })).await;
+        assert_eq!(del["success"], true);
+        let gl2 = disp.rpc_grouplist();
+        assert_eq!(gl2["groups"][0]["policy_ids"], json!([]));
+        assert_eq!(gl2["groups"][0]["effective_lan_isolate"], false);
+        let sl2 = disp.rpc_schedlist();
+        assert_eq!(sl2["rules"][0]["policy_ids"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn test_group_rules_policy_x_time() {
+        let td = TestDir::new("group-rules-pxt");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        let p = disp
+            .rpc_policyadd(&json!({
+                "policy": {
+                    "name": "Block WAN",
+                    "block": true,
+                    "block_scope": "wan_only",
+                    "block_action": "reject"
+                }
+            }))
+            .await;
+        assert_eq!(p["success"], true, "policyadd failed: {p}");
+        let pid = p["id"].as_u64().unwrap();
+
+        let s = disp
+            .rpc_schedadd(&json!({
+                "name": "Workday",
+                "mode": "weekly",
+                "days": "0,1,2,3,4,5,6",
+                "start": "00:00",
+                "stop": "23:59"
+            }))
+            .await;
+        assert_eq!(s["success"], true, "schedadd failed: {s}");
+        let sid = s["id"].as_u64().unwrap();
+
+        let g = disp
+            .rpc_groupadd(&json!({
+                "name": "Kids",
+                "macs": "aa:bb:cc:dd:ee:88"
+            }))
+            .await;
+        assert_eq!(g["success"], true, "groupadd failed: {g}");
+        let gid = g["id"].as_u64().unwrap();
+
+        // Add always rule
+        let r_always = disp
+            .rpc_groupruleadd(&json!({
+                "group_id": gid,
+                "policy_id": pid,
+                "when": "always"
+            }))
+            .await;
+        assert_eq!(r_always["success"], true, "always ruleadd failed: {r_always}");
+        let rid_always = r_always["rules"][0]["id"].as_u64().unwrap();
+
+        // Add schedule rule
+        let r_sched = disp
+            .rpc_groupruleadd(&json!({
+                "group_id": gid,
+                "policy_id": pid,
+                "when": "schedule",
+                "schedule_id": sid
+            }))
+            .await;
+        assert_eq!(r_sched["success"], true, "sched ruleadd failed: {r_sched}");
+        assert_eq!(r_sched["rules"].as_array().unwrap().len(), 2);
+
+        // Add timed rule (1h)
+        let r_timed = disp
+            .rpc_groupruleadd(&json!({
+                "group_id": gid,
+                "policy_id": pid,
+                "when": "timed",
+                "minutes": "60"
+            }))
+            .await;
+        assert_eq!(r_timed["success"], true, "timed ruleadd failed: {r_timed}");
+        let rules_arr = r_timed["rules"].as_array().unwrap();
+        assert_eq!(rules_arr.len(), 3);
+        let until_ts = rules_arr
+            .iter()
+            .find(|x| x["when"] == "timed")
+            .unwrap()["until"]
+            .as_i64()
+            .unwrap();
+
+        // grouplist emits enriched rules[] and schedlist reports bound_groups from rules[]
+        let gl = disp.rpc_grouplist();
+        let g_rules = gl["groups"][0]["rules"].as_array().unwrap();
+        assert_eq!(g_rules.len(), 3);
+        assert_eq!(g_rules[0]["policy_name"], "Block WAN");
+        let sl = disp.rpc_schedlist();
+        assert_eq!(sl["rules"][0]["bound_groups"], json!(["Kids"]));
+
+        // Remove always rule
+        let del_r = disp
+            .rpc_groupruledel(&json!({ "group_id": gid, "rule_id": rid_always }))
+            .await;
+        assert_eq!(del_r["success"], true, "groupruledel failed: {del_r}");
+        assert_eq!(del_r["rules"].as_array().unwrap().len(), 2);
+
+        // Expired timed rule is pruned by schedeval_at
+        let _ = disp.schedeval_at(until_ts + 5).await;
+        let gl_after_exp = disp.rpc_grouplist();
+        let rem = gl_after_exp["groups"][0]["rules"].as_array().unwrap();
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0]["when"], "schedule");
+
+        // Deleting schedule cascades out of group rules[]
+        let sdel = disp.rpc_scheddel(&json!({ "id": sid })).await;
+        assert_eq!(sdel["success"], true);
+        let gl_after_sdel = disp.rpc_grouplist();
+        assert_eq!(gl_after_sdel["groups"][0]["rules"], json!([]));
+
+        // Re-add always rule, then delete policy -> cascades out of group rules[]
+        let _ = disp
+            .rpc_groupruleadd(&json!({
+                "group_id": gid,
+                "policy_id": pid,
+                "when": "always"
+            }))
+            .await;
+        let pdel = disp.rpc_policydel(&json!({ "id": pid })).await;
+        assert_eq!(pdel["success"], true);
+        let gl_after_pdel = disp.rpc_grouplist();
+        assert_eq!(gl_after_pdel["groups"][0]["rules"], json!([]));
     }
 }

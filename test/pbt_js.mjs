@@ -2205,34 +2205,33 @@ check('P6.14 Curfew UI polish: fixed-height schedule button, locked popover edge
 	assert.ok(!widgetsSrc.includes('schedTagsHtml'), 'dynamic schedule tags markup must be removed');
 	assert.ok(!css.includes('.zora-gc-sched-tags') && !css.includes('.zora-gc-sched-tag '), 'unused schedule-tags CSS must be removed');
 	assert.ok(/var schedCount = gs\.boundProfiles\.length;/.test(widgetsSrc), 'schedule trigger count must use boundProfiles.length');
-	assert.ok(widgetsSrc.includes("esc(L('断网 ▾', 'Block ▾'))"), 'schedule trigger label must be compact Block ▾');
-	assert.ok(widgetsSrc.includes("L('已绑定定时策略: ', 'Bound schedules: ')") && widgetsSrc.includes('r.active ? L(') && widgetsSrc.includes("'（生效中）'") && widgetsSrc.includes("'（未生效）'"), 'button tooltip must list full bound schedule names with active state');
+	assert.ok(widgetsSrc.includes("esc(zi18n.t('gc.sched_btn'))"), 'schedule trigger label must use gc.sched_btn (Schedule ▾)');
+	assert.ok(widgetsSrc.includes("L('已绑定定时规则: ', 'Bound schedules: ')") && widgetsSrc.includes('r.active ? L(') && widgetsSrc.includes("'（生效中）'") && widgetsSrc.includes("'（未生效）'"), 'button tooltip must list full bound schedule names with active state');
 	assert.ok(widgetsSrc.includes("esc(boundScheduleTip)"), 'bound schedule tooltip must be escaped into the trigger title');
-	assert.ok(widgetsSrc.includes('var optName = stripEmoji(r.name) || metaTxt;') && widgetsSrc.includes("var optTip = optName + ' · ' + stateTxt"), 'popover items must expose full name + active state in title');
+	assert.ok(widgetsSrc.includes('id="zora-gc-add-pol"') && widgetsSrc.includes('id="zora-gc-add-when"') && widgetsSrc.includes('id="zora-gc-add-rule-btn"') && widgetsSrc.includes('data-gc-del-rule=') && widgetsSrc.includes('callGroupRuleAdd') && widgetsSrc.includes('callGroupRuleDel'), 'unified Policy × Time popover controls missing');
 	// 2) Popover placement locked to initial edge, re-synced after updates, scroll/resize rAF-coalesced and cleaned up.
 	assert.ok(widgetsSrc.includes('var placement = null;'), 'popover placement lock variable missing');
 	assert.ok(widgetsSrc.includes("placement = (!fitsBelow && fitsAbove) ? 'top' : 'bottom';"), 'initial popover edge must be decided once from fit');
 	assert.ok(widgetsSrc.includes("var openAbove = placement === 'top';"), 'repositioning must reuse the locked edge, not flip across the button');
 	assert.ok(!/flipped\s*=/.test(widgetsSrc), 'old per-call flip logic must be removed');
-	assert.ok(/self\.updateGroupsCurfew\(\);[\s\S]{0,180}?positionMenu\(\)/.test(widgetsSrc), 'checkbox handler must re-sync positionMenu after updateGroupsCurfew');
-	assert.ok(/renderMenu\(false\); self\.updateGroupsCurfew\(\);[\s\S]{0,220}?positionMenu\(\);/.test(widgetsSrc), 'async schedule render must re-sync positionMenu after updateGroupsCurfew');
+	assert.ok(/renderMenu\(\); positionMenu\(\);/.test(widgetsSrc), 'popover must render and sync positionMenu immediately');
+	assert.ok(/renderMenu\(\); self\.updateGroupsCurfew\(\);[\s\S]{0,220}?positionMenu\(\);/.test(widgetsSrc), 'async schedule/policy render must re-sync positionMenu after updateGroupsCurfew');
 	assert.ok(widgetsSrc.includes("window.addEventListener('scroll', onScroll, { capture: true, passive: true });"), 'scroll capture listener must be passive');
 	assert.ok(widgetsSrc.includes("window.addEventListener('resize', onResize, { passive: true });"), 'resize listener must be passive');
 	assert.ok(widgetsSrc.includes('requestAnimationFrame(function()') && widgetsSrc.includes('cancelAnimationFrame(rafId)'), 'scroll/resize repositioning must coalesce with rAF and cancel on cleanup');
 	assert.ok(/window\.removeEventListener\('scroll', onScroll, true\);\s*window\.removeEventListener\('resize', onResize\);/.test(widgetsSrc), '_schedMenuCleanup must remove scroll and resize listeners');
 	assert.ok(widgetsSrc.includes('var schedulePosition = function()') && widgetsSrc.includes('schedulePosition();'), 'scroll/resize handlers must schedule repositioning');
-	// 3) Permanent block lives inside popover; release is standard btn-ghost row button with semantic tints.
-	assert.ok(widgetsSrc.includes('zora-gc-sched-perm zora-gc-perm-btn is-danger-txt') && widgetsSrc.includes('data-gc-mins="0"') && widgetsSrc.includes('data-gc-perm-forever="1"'), 'Forever item must live inside schedule popover with danger tint');
-	assert.ok(widgetsSrc.includes('class="btn-ghost is-xs zora-gc-rel-btn is-ok-txt"'), 'Release button must use standard btn-ghost row button with ok tint');
+	// 3) Unified Policy × Time popover removes legacy permanent/row-release actions; rule removal lives per row.
+	assert.ok(!widgetsSrc.includes('data-gc-perm-forever="1"'), 'Permanent-block item must be removed from decoupled Schedule popover');
+	assert.ok(!widgetsSrc.includes('data-gc-pop-release="1"'), 'Legacy on-demand Unblock action must be removed in favor of per-rule removal');
+	assert.ok(widgetsSrc.includes('data-gc-del-rule='), 'Per-rule removal button must live inside Control ▾ popover');
+	assert.ok(!widgetsSrc.includes('class="btn-ghost is-xs zora-gc-rel-btn is-ok-txt"'), 'Standalone row-level Release button must be removed');
 	assert.ok(!widgetsSrc.includes('class="btn-ghost is-xs zora-gc-perm-btn is-danger-txt"'), 'Standalone row-level Forever button must be removed');
 	assert.ok(!widgetsSrc.includes('class="micro-pill is-xs zora-gc-perm-btn"') && !widgetsSrc.includes('class="micro-pill is-xs zora-gc-rel-btn"'), 'Curfew perm/release must not use flashy custom micro-pill styling');
-	assert.ok(/\.zora-gc-sched-perm\s*\{[^}]*color:\s*var\(--danger\)/.test(css), 'perm item CSS must use danger text tint');
 	assert.ok(/\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn\.is-ok-txt\s*\{[^}]*color:\s*var\(--ok\)/.test(css), 'release button CSS must use ok text tint');
-	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-gc-sched-perm\s*\{[^}]*color:\s*#FCA5A5/.test(css), 'perm item needs dark-theme token override');
 	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn\.is-ok-txt/.test(css), 'release button needs dark-theme token override');
-	assert.ok(/\.zora-gc-sched-perm:hover:not\(\[disabled\]\)\s*\{[^}]*var\(--danger-soft\)/.test(css), 'perm item hover state missing');
 	assert.ok(/\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn\.is-ok-txt:hover:not\(\[disabled\]\)\s*\{[^}]*var\(--ok-soft\)/.test(css), 'release button hover state missing');
-	assert.ok(/\.zora-gc-sched-perm:focus-visible/.test(css) && /\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn:focus-visible/.test(css), 'perm/release focus-visible states missing');
+	assert.ok(/\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn:focus-visible/.test(css), 'release focus-visible state missing');
 });
 
 check('P6.15 Three-mode Block Schedules: weekly/monthly/once backend UI, formatting, expired state', () => {
@@ -2241,8 +2240,8 @@ check('P6.15 Three-mode Block Schedules: weekly/monthly/once backend UI, formatt
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const css = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	// rpc.js trailing optional args preserve existing callers while exposing new params.
-	assert.ok(rpcSrc.includes("callSchedAdd: ['schedadd', 'mac,days,start,stop,name,mode,month_days,start_at,end_at', 1]"), 'callSchedAdd signature must include mode/month_days/start_at/end_at');
-	assert.ok(rpcSrc.includes("callSchedSet: ['schedset', 'id,days,start,stop,name,mode,month_days,start_at,end_at', 1]"), 'callSchedSet signature must include mode/month_days/start_at/end_at');
+	assert.ok(rpcSrc.includes("callSchedAdd: ['schedadd', 'mac,days,start,stop,name,mode,month_days,start_at,end_at,actions,policy_ids', 1]"), 'callSchedAdd signature must include mode/month_days/start_at/end_at/actions/policy_ids');
+	assert.ok(rpcSrc.includes("callSchedSet: ['schedset', 'id,days,start,stop,name,mode,month_days,start_at,end_at,actions,policy_ids', 1]"), 'callSchedSet signature must include mode/month_days/start_at/end_at/actions/policy_ids');
 	// Settings 3-mode segmented control + panels.
 	assert.ok(settingsSrc.includes('zora-sch-mode-seg') && settingsSrc.includes('data-sch-mode="weekly"') && settingsSrc.includes('data-sch-mode="monthly"') && settingsSrc.includes('data-sch-mode="once"'), '3-mode segmented toggle missing');
 	for (const label of ["L('每周循环', 'Weekly')", "L('每月固定日', 'Monthly')", "L('指定时间段', 'One-time')"]) {
@@ -2253,13 +2252,13 @@ check('P6.15 Three-mode Block Schedules: weekly/monthly/once backend UI, formatt
 	assert.ok(settingsSrc.includes('type="datetime-local"') && settingsSrc.includes('id="zora-g-sch-start-at"') && settingsSrc.includes('id="zora-g-sch-end-at"'), 'one-time datetime-local inputs missing');
 	assert.ok(settingsSrc.includes('nowMs + 10 * 60 * 1000') && settingsSrc.includes('nowMs + 2 * 60 * 60 * 1000'), 'one-time defaults must be now+10m / now+2h');
 	assert.ok(settingsSrc.includes('writeMonthDays') && settingsSrc.includes('applySchedMode') && settingsSrc.includes('schStartAt') && settingsSrc.includes('schEndAt'), 'edit form must populate monthly/month/once fields');
-	assert.ok(settingsSrc.includes('zrpc.callSchedSet(editId, daysStr, st, sp, name, mode, monthStr, startAt, endAt)'), 'schedset must send mode/month_days/start_at/end_at');
-	assert.ok(settingsSrc.includes("zrpc.callSchedAdd('', daysStr, st, sp, name, mode, monthStr, startAt, endAt)"), 'schedadd must send mode/month_days/start_at/end_at');
+	assert.ok(settingsSrc.includes("zrpc.callSchedSet(editId, daysStr, st, sp, name, mode, monthStr, startAt, endAt, '', '')"), 'schedset must send mode/month_days/start_at/end_at with pure time window');
+	assert.ok(settingsSrc.includes("zrpc.callSchedAdd('', daysStr, st, sp, name, mode, monthStr, startAt, endAt, '', '')"), 'schedadd must send mode/month_days/start_at/end_at with pure time window');
 	assert.ok(settingsSrc.includes('zwidgets.formatSchedSummary(r, zi18n.isEn())') && settingsSrc.includes('r.expired === true') && settingsSrc.includes("L('已结束', 'Expired')"), 'settings list must use summary labels and expired pill');
-	// Widgets formatting helpers + popover/tooltip monthly/once labels and expired badge.
+	// Widgets formatting helpers + tooltip monthly/once labels and expired state.
 	assert.ok(widgetsSrc.includes('function formatSchedSummary(rule, en)') && widgetsSrc.includes('function formatSchedMonthLabel(') && widgetsSrc.includes('function formatSchedWeekLabel('), 'schedule formatting helpers missing');
 	assert.ok(widgetsSrc.includes('formatSchedSummary(r, en)') && widgetsSrc.includes('formatSchedStateLabel(r, en)'), 'popover/tooltip must use shared schedule formatter/state');
-	assert.ok(widgetsSrc.includes('r.expired === true') && widgetsSrc.includes("L('已结束', 'Expired')") && widgetsSrc.includes('zora-sched-expired'), 'popover must show expired badge');
+	assert.ok(settingsSrc.includes('zora-sched-expired'), 'settings schedule list must show expired badge');
 	assert.ok(widgetsSrc.includes("r.expired === true ? L('（已结束）', ' (expired)')"), 'tooltip must indicate expired state');
 	// Actual summary formatter outputs match examples.
 	const wmod = createLuciSandbox().load('zora.widgets', ['formatSchedSummary', 'formatSchedStateLabel']);
@@ -2366,18 +2365,16 @@ check('P6.18 Overview row-level icon buttons: shared .zora-act-ico, flows/domain
 	assert.ok(overviewSrc.includes("actIcoBtn(ACT_ICO_BAN, 'is-danger-txt', Ltxt('封禁终端', 'Block device'), { 'data-ev-ban': idx })"), 'Pending block ban icon missing');
 	assert.ok(overviewSrc.includes("actIcoBtn(ACT_ICO_UNLOCK, 'is-ok-txt', Ltxt('解禁 IP ', 'Unblock IP ') + ipStr, { 'data-ev-unblock-ip': ipStr })"), 'Attack unblock unlock icon missing');
 	assert.ok(overviewSrc.includes("var a = Object.assign({ 'type': 'button', 'class': 'btn-ghost is-xs is-bare is-ico zora-act-ico'") && overviewSrc.includes("'title': label, 'aria-label': label"), 'overview icon helper must set title + aria-label');
-	// 4) Groups port delete trash icon (toggle pill preserved).
-	assert.ok(widgetsSrc.includes('var ACT_ICO_TRASH =') && widgetsSrc.includes('data-gd-pdel=') && widgetsSrc.includes("title=\"' + esc(zi18n.t('common.delete')) + '\" aria-label=\"' + esc(zi18n.t('common.delete')) + '\">' + ACT_ICO_TRASH"), 'Groups port delete trash icon missing title/aria');
-	assert.ok(widgetsSrc.includes("data-gd-ptoggle=\"' + esc(String(r.id)) + '\"") && widgetsSrc.includes("micro-pill is-xs' + (r.enabled ? ' is-live' : '')"), 'Groups port enable/disable toggle pill must stay intact');
-	assert.ok(widgetsSrc.includes('ACT_ICO_TRASH +') && widgetsSrc.includes('data-gd-pdel='), 'Groups port delete icon must replace text button');
+	// 4) Policy port rule chip removal moved into Settings -> Guard -> Curfew Rules -> Policies.
+	assert.ok(widgetsSrc.includes('zora-gd-mem-search') && widgetsSrc.includes('zora-gd-open-rules'), 'Slim member drawer must provide search and jump to Curfew Rules');
 	// 5) AutoDirect dry-run toolbar refresh/chevron icons + preserved handlers.
 	assert.ok(widgetsSrc.includes('var ACT_ICO_REFRESH =') && widgetsSrc.includes('var ACT_ICO_CHEV_UP =') && widgetsSrc.includes('var ACT_ICO_CHEV_DOWN ='), 'AutoDirect dry-run icons missing');
 	assert.ok(widgetsSrc.includes("data-ad-dry-refresh=\"1\" title=\"' + esc(en ? 'Refresh preview result' : '刷新模拟检测结果') + '\" aria-label=\"' + esc(en ? 'Refresh preview result' : '刷新模拟检测结果') + '\">' + ACT_ICO_REFRESH"), 'AutoDirect refresh icon/title/aria missing');
 	assert.ok(widgetsSrc.includes("data-ad-dry-close=\"1\" title=\"' + esc(en ? 'Hide preview result' : '收起模拟检测结果') + '\" aria-label=\"' + esc(en ? 'Hide preview result' : '收起模拟检测结果') + '\">' + ACT_ICO_CHEV_UP"), 'AutoDirect hide chevron-up icon missing');
 	assert.ok(widgetsSrc.includes("data-ad-dry-open=\"1\" title=\"' + esc(en ? 'Show preview result' : '展开模拟检测结果') + '\" aria-label=\"' + esc(en ? 'Show preview result' : '展开模拟检测结果') + '\">' + ACT_ICO_CHEV_DOWN"), 'AutoDirect show chevron-down icon missing');
 	assert.ok(widgetsSrc.includes("box.querySelector('[data-ad-dry-open]')") && widgetsSrc.includes("box.querySelector('[data-ad-dry-close]')") && widgetsSrc.includes("box.querySelector('[data-ad-dry-refresh]')"), 'AutoDirect dry-run callbacks must remain');
-	// Preserve Curfew text buttons and AutoDirect row text actions (not part of icon conversion).
-	assert.ok(widgetsSrc.includes('zora-gc-perm-btn') && widgetsSrc.includes('zora-gc-rel-btn') && widgetsSrc.includes('zora-gc-sched-btn'), 'Curfew row text buttons must remain');
+	// Preserve Curfew text button and AutoDirect row text actions (not part of icon conversion).
+	assert.ok(widgetsSrc.includes('zora-gc-sched-btn'), 'Curfew row Control ▾ button must remain');
 	assert.ok(widgetsSrc.includes("(en ? 'Direct Test' : '直连测试')") && widgetsSrc.includes("(en ? 'Add Direct' : '加入直连')") && widgetsSrc.includes("(en ? 'Keep Proxy' : '保持代理')"), 'AutoDirect row text buttons must remain');
 });
 
@@ -2420,9 +2417,8 @@ check('P6.21 Batch 1 UX acceptance: mobile icon targets, confirms, Topology sect
 
 	// #1/#2 Lightweight confirm guards (Zora confirm helper if present, else window.confirm).
 	assert.ok(widgetsSrc.includes('function confirmDestructive(opts)') && widgetsSrc.includes('window.ZoraShell.confirm') && widgetsSrc.includes('window.confirm'), 'confirm helper must use ZoraShell.confirm with window.confirm fallback');
-	assert.ok((widgetsSrc.match(/confirmDestructive\(\{/g) || []).length >= 3, 'Block IP, Port Delete and Curfew Forever must each use confirm guard');
+	assert.ok((widgetsSrc.match(/confirmDestructive\(\{/g) || []).length >= 2, 'Block IP and Curfew Forever must each use confirm guard');
 	assert.ok(widgetsSrc.includes("L('确认封禁目标 IP', 'Confirm IP Block')") && widgetsSrc.includes('Block destination IP ') && widgetsSrc.includes("L('封禁 IP', 'Block IP')"), 'Flows Block IP confirm copy missing');
-	assert.ok(widgetsSrc.includes("L('确认删除端口规则', 'Confirm Delete Port Rule')") && widgetsSrc.includes("L('删除规则', 'Delete Rule')"), 'Groups port-rule delete confirm copy missing');
 	assert.ok(widgetsSrc.includes("L('确认永久断网', 'Confirm Permanent Block')") && widgetsSrc.includes('需要手动解除才会恢复') && widgetsSrc.includes('You must release manually to restore') && widgetsSrc.includes("if (String(minsStr) === '0')"), 'Curfew Forever confirm copy/guard missing');
 	assert.ok(widgetsSrc.includes('runCurfew') && widgetsSrc.includes('if (ok) runCurfew();'), 'Curfew must only invoke callCurfew after confirmation');
 
@@ -5914,54 +5910,48 @@ check('P6.51 Curfew v2 fine-grained controls: RPC declarations, Guard settings g
 	assert.ok(schedMenuStart > 0 && schedMenuEnd > schedMenuStart, 'widgets.js must define openGroupSchedMenu before openGroupDrawer');
 	const schedMenuSrc = widgetsSrc.slice(schedMenuStart, schedMenuEnd);
 	assert.ok(
-		schedMenuSrc.includes("zi18n.t('gc.pop_1h')") &&
-		schedMenuSrc.includes("zi18n.t('gc.pop_until_8')") &&
+		schedMenuSrc.includes("zi18n.t('gc.rule_add_hdr')") &&
+		schedMenuSrc.includes("zi18n.t('gc.rule_when_always')") &&
+		schedMenuSrc.includes("zi18n.t('gc.rule_when_1h')") &&
+		schedMenuSrc.includes("zi18n.t('gc.rule_when_8am')") &&
 		schedMenuSrc.includes("zi18n.t('gc.pop_snooze_30')") &&
 		schedMenuSrc.includes("zi18n.t('gc.pop_resume_now')") &&
+		schedMenuSrc.includes('zrpc.callGroupRuleAdd') &&
+		schedMenuSrc.includes('zrpc.callGroupRuleDel') &&
 		!widgetsSrc.includes('gc.pop_30m') &&
 		!widgetsSrc.includes('gc.pop_2h') &&
 		!widgetsSrc.includes('gc.pop_snooze_60'),
-		'openGroupSchedMenu must offer gc.pop_1h, gc.pop_until_8, gc.pop_snooze_30, gc.pop_resume_now and exclude removed pop_30m/pop_2h/pop_snooze_60'
+		'openGroupSchedMenu must offer unified Policy × Time builder, always/1h/8am, snooze/resume, and exclude removed pop_30m/pop_2h/pop_snooze_60'
 	);
 
 	// 4) #zora-group-drawer renders 4 presets, honest .zora-gd-boundary box, allow_dests, soft_limit, blocked_apps, auto_enroll_unknown, custom port range/direction form, and router_admin preset
 	const drawerStart = widgetsSrc.indexOf("id: 'zora-group-drawer'");
 	assert.ok(drawerStart > 0, 'widgets.js must render #zora-group-drawer');
 	const drawerSrc = widgetsSrc.slice(drawerStart);
+	// Slim member drawer: name + auto-enroll + searchable members + bound rules summary
+	for (const tok of ['id="zora-gd-name"', 'id="zora-gd-auto-enroll"', 'auto_enroll_unknown:', 'id="zora-gd-mem-search"', 'id="zora-gd-open-rules"']) {
+		assert.ok(drawerSrc.includes(tok), `#zora-group-drawer missing expected slim control/wiring: ${tok}`);
+	}
+	// Policies & 4 presets now live in Settings -> Guard -> Curfew Rules -> Policies
+	const guardSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/guard.js'), 'utf8');
 	for (const preset of ['kids', 'iot', 'guest', 'isolate']) {
-		assert.ok(drawerSrc.includes(`data-gd-scenario="${preset}"`), `#zora-group-drawer missing scenario preset: ${preset}`);
+		assert.ok(guardSrc.includes(`data-pol-preset="${preset}"`), `guard.js missing policy preset: ${preset}`);
 	}
-	assert.ok(
-		drawerSrc.includes('class="zora-gd-boundary"') &&
-		drawerSrc.includes("zi18n.t('gc.boundary_title')") &&
-		drawerSrc.includes("zi18n.t('gc.boundary_ok')") &&
-		drawerSrc.includes("zi18n.t('gc.boundary_limit')"),
-		'#zora-group-drawer must render .zora-gd-boundary honest flat-LAN boundary box'
-	);
-	for (const tok of [
-		'id="zora-gd-allow-dests"',
-		'allow_dests:',
-		'id="zora-gd-limit-mode"',
-		'soft_limit:',
-		'id="zora-gd-app-mode"',
-		'blocked_apps:',
-		'id="zora-gd-auto-enroll"',
-		'auto_enroll_unknown:',
-		'id="zora-gd-port-form"',
-		'id="zora-gd-p-port"',
-		'id="zora-gd-p-dir"',
-		'id="zora-gd-p-add"',
-		"name: 'router_admin'",
-		'data-gd-preset="router_admin"'
-	]) {
-		assert.ok(drawerSrc.includes(tok), `#zora-group-drawer missing expected control/wiring: ${tok}`);
+	for (const tok of ['id="zora-g-cr-tabs"', 'id="zora-g-pol-save"', 'id="zora-g-pol-ports"', 'callPolicyAdd', 'callPolicySet', 'callPolicyDel']) {
+		assert.ok(guardSrc.includes(tok), `guard.js missing Curfew Rules control/wiring: ${tok}`);
 	}
+	assert.ok(rpcSrc.includes("callGroupRuleAdd: ['groupruleadd', 'group_id,policy_id,when,schedule_id,minutes', 1]") && rpcSrc.includes("callGroupRuleDel: ['groupruledel', 'group_id,rule_id', 1]"), 'rpc.js must expose callGroupRuleAdd/callGroupRuleDel');
 
-	// 5) ACLs in zora-core.json and luci-theme-zora.json both grant write access to curfewsnooze
+	// 5) ACLs in zora-core.json and luci-theme-zora.json grant curfewsnooze + curfew policy CRUD
+	const coreReads = (((coreAcl || {})['zora-core'] || {}).read || {}).ubus?.['zora.core'] || [];
+	const themeReads = (((themeAcl || {})['luci-theme-zora'] || {}).read || {}).ubus?.['zora.core'] || [];
 	const coreWrites = (((coreAcl || {})['zora-core'] || {}).write || {}).ubus?.['zora.core'] || [];
 	const themeWrites = (((themeAcl || {})['luci-theme-zora'] || {}).write || {}).ubus?.['zora.core'] || [];
-	assert.ok(coreWrites.includes('curfewsnooze'), 'zora-core.json write ubus zora.core ACL must include curfewsnooze');
-	assert.ok(themeWrites.includes('curfewsnooze'), 'luci-theme-zora.json write ubus zora.core ACL must include curfewsnooze');
+	assert.ok(coreReads.includes('policylist') && themeReads.includes('policylist'), 'ACLs must include policylist read');
+	for (const m of ['curfewsnooze', 'policyadd', 'policyset', 'policydel']) {
+		assert.ok(coreWrites.includes(m), `zora-core.json write ACL must include ${m}`);
+		assert.ok(themeWrites.includes(m), `luci-theme-zora.json write ACL must include ${m}`);
+	}
 });
 
 await checkAsync('P6.52 Declarative ui_schema v1 SDUI renderer, zero-hardcoding dynamic Bento widgets, and Module Store polish', async () => {

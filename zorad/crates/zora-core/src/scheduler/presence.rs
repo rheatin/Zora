@@ -26,10 +26,25 @@ use super::{is_valid_ipv4_str, FLASH_CHECKPOINT_SEC, PRESENCE_MAX_EVENTS};
 
 const PRESENCE_SLOT_SEC: u64 = 900;
 const PRESENCE_PRUNE_SLOT_AGE: u64 = 900 * 100;
-const PRESENCE_OFFLINE_GRACE_SEC: u64 = 90;
+const PRESENCE_OFFLINE_GRACE_SEC: u64 = 60;
 const TUNNEL_OFFLINE_GRACE_SEC: u64 = 30;
 const PRESENCE_OFFLINE_MISS_LIMIT: u64 = 2;
 const PRESENCE_MAX_L2_PROBES: usize = 12;
+const PRESENCE_MAX_DURATION_SEC: u64 = 365 * 86400;
+const PRESENCE_MIN_VALID_WALL_TS: u64 = 946_684_800; // 2000-01-01T00:00:00Z
+
+/// Compute a persisted wall-clock duration without truncating across daemon restarts
+/// (where `mono_now` resets to 0), while guarding against pre-NTP 1970->2026 jumps.
+fn safe_wall_duration(now_ts: u64, since_ts: u64) -> u64 {
+    if since_ts == 0 || now_ts <= since_ts {
+        return 0;
+    }
+    if since_ts < PRESENCE_MIN_VALID_WALL_TS && now_ts >= PRESENCE_MIN_VALID_WALL_TS {
+        return 0;
+    }
+    let diff = now_ts - since_ts;
+    if diff > PRESENCE_MAX_DURATION_SEC { 0 } else { diff }
+}
 
 fn merge_presence_dev_entry(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     let dst_fs = val_u64(dst.get("first_seen"));
@@ -517,6 +532,8 @@ impl ZoraDispatcher {
         let mut probe_candidates: Vec<String> = Vec::new();
         let mut cand_seen: HashSet<String> = HashSet::new();
 
+        let forgotten = self.load_forgotten_macs();
+        let mut revived: Vec<String> = Vec::new();
         for key in key_list {
             let is_tunnel = is_tunnel_presence_key(&key);
             let dv = if is_tunnel { None } else { dev_by_mac.get(&key) };
@@ -526,6 +543,16 @@ impl ZoraDispatcher {
             } else {
                 None
             };
+            if !is_tunnel && forgotten.contains(&key) {
+                if dv.map(|x| x.online).unwrap_or(false) {
+                    revived.push(key.clone());
+                } else {
+                    if devs_map.remove(&key).is_some() {
+                        changed = true;
+                    }
+                    continue;
+                }
+            }
             let mut entry = devs_map
                 .remove(&key)
                 .and_then(|v| v.as_object().cloned())
@@ -766,6 +793,9 @@ impl ZoraDispatcher {
                 entry,
             });
         }
+        if !revived.is_empty() {
+            self.unforget_macs(&revived);
+        }
 
         let l2_alive = if !probe_candidates.is_empty() {
             self.probe_l2_batch(&probe_candidates)
@@ -812,14 +842,7 @@ impl ZoraDispatcher {
                 entry.insert("miss_count".to_string(), json!(0));
                 if !was_online {
                     let off_ts = val_u64(entry.get("offline_since"));
-                    let mut off_dur = if off_ts > 0 && now > off_ts {
-                        now - off_ts
-                    } else {
-                        0
-                    };
-                    if mono_now > 0 && off_dur > mono_now {
-                        off_dur = mono_now;
-                    }
+                    let off_dur = safe_wall_duration(now, off_ts);
                     entry.insert("online".to_string(), json!(true));
                     entry.insert("online_since".to_string(), json!(now));
                     entry.insert("offline_since".to_string(), json!(0));
@@ -903,14 +926,7 @@ impl ZoraDispatcher {
                         if misses >= PRESENCE_OFFLINE_MISS_LIMIT {
                             let ev_ts = if ls > 0 { ls } else { now };
                             let os_ts = val_u64(entry.get("online_since"));
-                            let mut dur = if os_ts > 0 && ev_ts > os_ts {
-                                ev_ts - os_ts
-                            } else {
-                                0
-                            };
-                            if mono_now > 0 && dur > mono_now {
-                                dur = mono_now;
-                            }
+                            let dur = safe_wall_duration(ev_ts, os_ts);
                             entry.insert("online".to_string(), json!(false));
                             entry.insert("online_since".to_string(), json!(0));
                             entry.insert("offline_since".to_string(), json!(ev_ts));

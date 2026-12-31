@@ -177,7 +177,7 @@ fn test_external_allowlist_and_internal_blocklist() {
     }
 
     assert_eq!(M1_READ_ONLY_RPCS.len(), 18);
-    assert_eq!(M2_READ_ONLY_RPCS.len(), 55);
+    assert_eq!(M2_READ_ONLY_RPCS.len(), 56);
     for &ro in M1_READ_ONLY_RPCS.iter().chain(M2_READ_ONLY_RPCS.iter()) {
         assert!(
             is_allowed_external(ro),
@@ -190,7 +190,7 @@ fn test_external_allowlist_and_internal_blocklist() {
     }
 
     assert!(!is_allowed_external("unknown_method"));
-    assert_eq!(KNOWN_WRITE_RPCS.len(), 102);
+    assert_eq!(KNOWN_WRITE_RPCS.len(), 107);
     assert!(is_allowed_external("block"));
     assert!(is_allowed_external("ipadd"));
     for &w in KNOWN_WRITE_RPCS {
@@ -203,7 +203,7 @@ fn test_external_allowlist_and_internal_blocklist() {
             "M3 write RPC '{w}' must be classified as write"
         );
     }
-    assert_eq!(ubus_method_specs().len(), 185);
+    assert_eq!(ubus_method_specs().len(), 191);
 }
 
 #[test]
@@ -1129,13 +1129,13 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
         assert!(is_allowed_external(m));
         assert!(!is_write_method(m));
     }
-    assert_eq!(unique_ro.len(), 73);
+    assert_eq!(unique_ro.len(), 74);
 
-    // 2. ubus_method_specs() covers all 185 RPCs; rpc_schema_json() exposes 175 external RPCs.
+    // 2. ubus_method_specs() covers all 191 RPCs; rpc_schema_json() exposes 181 external RPCs.
     let specs = ubus_method_specs();
-    assert_eq!(specs.len(), 185);
+    assert_eq!(specs.len(), 191);
     let spec_names: HashSet<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(spec_names.len(), 185);
+    assert_eq!(spec_names.len(), 191);
     for &m in &unique_ro {
         assert!(spec_names.contains(m), "ubus_method_specs missing '{m}'");
     }
@@ -1145,11 +1145,11 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
     assert_eq!(schema["engine"], "zorad-v4");
     assert_eq!(schema["milestone"], "M3");
     assert_eq!(schema["read_only"], false);
-    assert_eq!(schema["read_only_count"], 73);
-    assert_eq!(schema["write_count"], 102);
+    assert_eq!(schema["read_only_count"], 74);
+    assert_eq!(schema["write_count"], 107);
     assert_eq!(schema["internal_count"], 10);
     let methods = schema["methods"].as_object().unwrap();
-    assert_eq!(methods.len(), 175);
+    assert_eq!(methods.len(), 181);
     for &m in &unique_ro {
         let meta = methods
             .get(m)
@@ -1172,8 +1172,8 @@ async fn test_m2_64_rpc_completeness_schema_and_readonly_invariants() {
         assert!(spec_names.contains(internal));
     }
 
-    // 4. All 102 KNOWN_WRITE_RPCS exposed externally with write classification (Admin RBAC).
-    assert_eq!(KNOWN_WRITE_RPCS.len(), 102);
+    // 4. All 107 KNOWN_WRITE_RPCS exposed externally with write classification (Admin RBAC).
+    assert_eq!(KNOWN_WRITE_RPCS.len(), 107);
     for &w in KNOWN_WRITE_RPCS {
         assert!(
             is_allowed_external(w),
@@ -2971,6 +2971,13 @@ async fn test_deviceforget_removes_device_preserves_totals_and_blocks() {
     // blocked.json MUST remain untouched
     let blocked: Value = serde_json::from_str(&fs::read_to_string(sd.join("blocked.json")).unwrap()).unwrap();
     assert!(blocked.get(mac).is_some());
+
+    // forgotten.json suppresses stale offline dhcp.leases entries until device comes back live
+    let forgotten: Value = serde_json::from_str(&fs::read_to_string(sd.join("forgotten.json")).unwrap()).unwrap();
+    assert!(forgotten.get(mac).is_some());
+    assert!(disp.collect_devices_readonly().iter().all(|d| d.mac != mac));
+    disp.unforget_macs(&[mac.to_string()]);
+    assert!(!disp.load_forgotten_macs().contains(mac));
 
     let _ = fs::remove_dir_all(&base);
 }

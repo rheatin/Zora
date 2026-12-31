@@ -1901,17 +1901,25 @@ impl ZoraDispatcher {
         let g = self.cache.load_object_or_empty(&self.state_path("groups.json"));
         let p = self.cache.load_object_or_empty(&self.state_path("ports.json"));
         let s = read_json_object_fresh(&self.state_path("schedule.json"));
+        let pol_doc = read_json_object_fresh(&self.state_path("curfew_policies.json"));
         let rules = s
             .get("rules")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let pols = pol_doc
+            .get("policies")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let schedules = self.build_sched_public_rules(&rules, now_unix_secs() as i64);
+        let policies = self.build_curfew_public_policies(&pols);
         json!({
             "groups": g.get("groups").cloned().unwrap_or_else(|| json!([])),
             "ports": p.get("rules").cloned().unwrap_or_else(|| json!([])),
             "presets": [],
             "schedules": schedules,
+            "policies": policies,
         })
     }
 }

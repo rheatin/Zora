@@ -114,8 +114,9 @@ pub const M2_READ_ONLY_RPCS: &[&str] = &[
     "iplist",
     "blockaudit",
     "loglist",
-    // Policy / QoS / Access (14) — rpc_policy.rs / app_quotas.rs
+    // Policy / QoS / Access (15) — rpc_policy.rs / app_quotas.rs
     "grouplist",
+    "policylist",
     "schedlist",
     "appquotalist",
     "portlist",
@@ -178,6 +179,9 @@ pub const KNOWN_WRITE_RPCS: &[&str] = &[
     "appquotaset",
     "appquotadel",
     "appquotabonus",
+    "policyadd",
+    "policyset",
+    "policydel",
     "notifyadd",
     "notifydel",
     "notifytoggle",
@@ -189,6 +193,8 @@ pub const KNOWN_WRITE_RPCS: &[&str] = &[
     "groupadd",
     "groupdel",
     "groupset",
+    "groupruleadd",
+    "groupruledel",
     "curfew",
     "curfewsnooze",
     "portadd",
@@ -390,6 +396,7 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("loglist", vec![s("limit")]),
         // M2 Policy / QoS / Access (14)
         MethodSpec::new("grouplist", vec![]),
+        MethodSpec::new("policylist", vec![]),
         MethodSpec::new("schedlist", vec![]),
         MethodSpec::new("appquotalist", vec![]),
         MethodSpec::new("portlist", vec![]),
@@ -542,6 +549,17 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         ),
         MethodSpec::new("groupdel", vec![s("id")]),
         MethodSpec::new(
+            "groupruleadd",
+            vec![
+                s("group_id"),
+                s("policy_id"),
+                s("when"),
+                s("schedule_id"),
+                s("minutes"),
+            ],
+        ),
+        MethodSpec::new("groupruledel", vec![s("group_id"), s("rule_id")]),
+        MethodSpec::new(
             "groupset",
             vec![
                 s("id"),
@@ -569,6 +587,15 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("ipdel", vec![s("ip")]),
         MethodSpec::new("ipflush", vec![s("confirm")]),
         MethodSpec::new(
+            "policyadd",
+            vec![s("policy"), s("name")],
+        ),
+        MethodSpec::new(
+            "policyset",
+            vec![s("id"), s("policy"), s("name")],
+        ),
+        MethodSpec::new("policydel", vec![s("id")]),
+        MethodSpec::new(
             "schedadd",
             vec![
                 s("mac"),
@@ -580,6 +607,8 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
                 s("month_days"),
                 s("start_at"),
                 s("end_at"),
+                s("actions"),
+                s("policy_ids"),
             ],
         ),
         MethodSpec::new("scheddel", vec![s("id")]),
@@ -595,6 +624,8 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
                 s("month_days"),
                 s("start_at"),
                 s("end_at"),
+                s("actions"),
+                s("policy_ids"),
             ],
         ),
         MethodSpec::new("schedtoggle", vec![s("id"), s("enabled")]),
