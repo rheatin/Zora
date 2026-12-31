@@ -495,7 +495,7 @@ var RPC_DEFS = {
 	callModuleRead: ['module_read', 'id,action,params'], callModuleWrite: ['module_write', 'id,action,params', 1],
 	callModuleManage: ['module_manage', 'op,id,path', 1],
 	callDevicePinMode: ['devicepinmode', 'id,mode', 1], callDeviceMerge: ['devicemerge', 'src_id,dst_id', 1],
-	callDeviceMergeUndo: ['devicemergeundo', 'alias_key', 1],
+	callDeviceMergeUndo: ['devicemergeundo', 'alias_key', 1], callDeviceForget: ['deviceforget', 'ip,mac,id,force', 1],
 	callDoctor: ['doctor'], callBackupCreate: ['backupcreate', 'kind', 1], callBackupRestore: ['backuprestore', 'kind,source', 1]
 };
 

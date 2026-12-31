@@ -4616,6 +4616,12 @@ return baseclass.extend({
 		};
 
 		var activePreset = (isEdit && typeof grp.preset === 'string') ? grp.preset : '';
+		var initBlockMode = 'off';
+		if (isEdit && (grp.block_mode === 'off' || grp.block_mode === 'always' || grp.block_mode === 'scheduled')) {
+			initBlockMode = grp.block_mode;
+		} else if (isEdit && Array.isArray(grp.schedules) && grp.schedules.length > 0) {
+			initBlockMode = 'scheduled';
+		}
 		var initAllowDests = '';
 		if (isEdit && grp.allow_dests) {
 			initAllowDests = Array.isArray(grp.allow_dests) ? grp.allow_dests.filter(Boolean).join(', ') : String(grp.allow_dests).trim();
@@ -4689,17 +4695,26 @@ return baseclass.extend({
 				return '<label class="zora-gd-dev-item"><input type="checkbox" class="zora-gd-chk" value="' + esc(d.mac) + '"' + (selectedMap[d.mac] ? ' checked' : '') + '>' + zicons.deviceBadgeHTML(d, 18, 'is-micro') + '<span class="zora-gd-dev-name">' + esc(d.name) + '</span><span class="mono zora-muted-note">' + esc(d.ip || d.mac) + '</span></label>';
 			}).join('') : '<div class="zora-muted-note">' + esc(en ? 'No clients available' : '暂无可用终端记录') + '</div>') + '</div></div>';
 
-		// Section 3: Controls (Block Scope -> Allowlist & Advanced -> Rate Limit -> App Blocking)
+		// Section 3: Controls (WAN Block -> Block Scope -> Allowlist & Advanced -> Rate Limit -> App Blocking -> LAN Isolation)
+		var initAdvHidden = (initBlockMode === 'off' && initLanIsoMode === 'off');
 		var controlsHtml =
 			'<div style="display:flex;flex-direction:column;gap:8px;">' +
-				'<span class="zora-field-label" style="margin:0;">' + esc(zi18n.t('gc.scope_lbl')) + '</span>' +
-				'<div class="seg-control" id="zora-gd-scope" style="width:100%;justify-content:space-between;">' +
-					'<button type="button" class="seg-btn' + (curPol.scope === 'wan_only' ? ' is-active' : '') + '" data-gd-scope="wan_only" style="flex:1;">' + esc(zi18n.t('gc.scope_wan')) + '</button>' +
-					'<button type="button" class="seg-btn' + (curPol.scope === 'infra_only' ? ' is-active' : '') + '" data-gd-scope="infra_only" style="flex:1;">' + esc(zi18n.t('gc.scope_infra')) + '</button>' +
-					'<button type="button" class="seg-btn' + (curPol.scope === 'full_isolate' ? ' is-active' : '') + '" data-gd-scope="full_isolate" style="flex:1;">' + esc(zi18n.t('gc.scope_full')) + '</button>' +
+				'<span class="zora-field-label" style="margin:0;">' + esc(zi18n.t('gc.block_sec')) + '</span>' +
+				'<div class="seg-control" id="zora-gd-block-mode" style="width:100%;justify-content:space-between;">' +
+					'<button type="button" class="seg-btn' + (initBlockMode === 'off' ? ' is-active' : '') + '" data-gd-bmode="off" style="flex:1;">' + esc(zi18n.t('gc.mode_off')) + '</button>' +
+					'<button type="button" class="seg-btn' + (initBlockMode === 'always' ? ' is-active' : '') + '" data-gd-bmode="always" style="flex:1;">' + esc(zi18n.t('gc.block_always')) + '</button>' +
+					'<button type="button" class="seg-btn' + (initBlockMode === 'scheduled' ? ' is-active' : '') + '" data-gd-bmode="scheduled" style="flex:1;">' + esc(zi18n.t('gc.block_sched')) + '</button>' +
 				'</div>' +
-				'<div class="zora-muted-note" id="zora-gd-scope-desc">' + esc(scopeDesc(curPol.scope)) + '</div>' +
-				'<details class="zora-ep-ref" id="zora-gd-adv">' +
+				'<div id="zora-gd-block-details" style="display:flex;flex-direction:column;gap:8px;"' + (initBlockMode === 'off' ? ' hidden' : '') + '>' +
+					'<span class="zora-field-label" style="margin:0;">' + esc(zi18n.t('gc.block_level_lbl')) + '</span>' +
+					'<div class="seg-control" id="zora-gd-scope" style="width:100%;justify-content:space-between;">' +
+						'<button type="button" class="seg-btn' + (curPol.scope === 'wan_only' ? ' is-active' : '') + '" data-gd-scope="wan_only" style="flex:1;">' + esc(zi18n.t('gc.scope_wan')) + '</button>' +
+						'<button type="button" class="seg-btn' + (curPol.scope === 'infra_only' ? ' is-active' : '') + '" data-gd-scope="infra_only" style="flex:1;">' + esc(zi18n.t('gc.scope_infra')) + '</button>' +
+						'<button type="button" class="seg-btn' + (curPol.scope === 'full_isolate' ? ' is-active' : '') + '" data-gd-scope="full_isolate" style="flex:1;">' + esc(zi18n.t('gc.scope_full')) + '</button>' +
+					'</div>' +
+					'<div class="zora-muted-note" id="zora-gd-scope-desc">' + esc(scopeDesc(curPol.scope)) + '</div>' +
+				'</div>' +
+				'<details class="zora-ep-ref" id="zora-gd-adv"' + (initAdvHidden ? ' hidden' : '') + '>' +
 					'<summary class="zora-ep-ref-sum">' +
 						'<span>' + esc(zi18n.t('gc.adv_summary')) + '</span>' +
 						'<span id="zora-gd-adv-badges"></span>' +
@@ -4896,22 +4911,49 @@ return baseclass.extend({
 			cb.addEventListener('change', syncMemberCount);
 		});
 
+		var syncSegs = function() {
+			if (window.ZoraShell && typeof window.ZoraShell.syncSegControls === 'function') {
+				window.ZoraShell.syncSegControls(true);
+			}
+		};
+		var syncAdvVisibility = function() {
+			var bBtn = body.querySelector('#zora-gd-block-mode .seg-btn.is-active');
+			var liBtn = body.querySelector('#zora-gd-lan-iso-mode .seg-btn.is-active');
+			var bMode = bBtn ? bBtn.getAttribute('data-gd-bmode') : 'off';
+			var liMode = liBtn ? liBtn.getAttribute('data-gd-limode') : 'off';
+			var adv = document.getElementById('zora-gd-adv');
+			if (adv) adv.hidden = (bMode === 'off' && liMode === 'off');
+		};
+		var setBlockMode = function(mode) {
+			var m = (mode === 'always' || mode === 'scheduled') ? mode : 'off';
+			body.querySelectorAll('#zora-gd-block-mode .seg-btn').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-gd-bmode') === m); });
+			var det = document.getElementById('zora-gd-block-details');
+			if (det) det.hidden = (m === 'off');
+			syncAdvVisibility();
+			syncSegs();
+		};
 		var setLimitMode = function(mode) {
 			body.querySelectorAll('#zora-gd-limit-mode .seg-btn').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-gd-lmode') === mode); });
 			var fields = document.getElementById('zora-gd-limit-fields');
 			if (fields) fields.hidden = (mode === 'off');
+			syncSegs();
 		};
 		var setAppMode = function(mode) {
 			body.querySelectorAll('#zora-gd-app-mode .seg-btn').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-gd-amode') === mode); });
 			var fields = document.getElementById('zora-gd-app-fields');
 			if (fields) fields.hidden = (mode === 'off');
+			syncSegs();
 		};
 		var setLanIsoMode = function(mode) {
 			var m = (mode === 'always' || mode === 'scheduled') ? mode : 'off';
 			body.querySelectorAll('#zora-gd-lan-iso-mode .seg-btn').forEach(function(b) { b.classList.toggle('is-active', b.getAttribute('data-gd-limode') === m); });
 			var note = document.getElementById('zora-gd-lan-iso-note');
 			if (note) note.hidden = (m === 'off');
+			syncAdvVisibility();
+			syncSegs();
 		};
+		var advEl = document.getElementById('zora-gd-adv');
+		if (advEl) advEl.addEventListener('toggle', syncSegs);
 		var parseAppsInput = function() {
 			var inp = document.getElementById('zora-gd-apps-inp');
 			if (!inp) return [];
@@ -5022,6 +5064,7 @@ return baseclass.extend({
 			};
 
 			if (key === 'kids') {
+				setBlockMode('scheduled');
 				setScopeAndAction('wan_only', 'reject');
 				setFlag('zora-gd-dhcp', true); setFlag('zora-gd-dns', true);
 				setLimitMode('scheduled');
@@ -5030,6 +5073,7 @@ return baseclass.extend({
 				if (autoBtn) autoBtn.setAttribute('aria-checked', 'false');
 				toast(zi18n.t('gc.preset_applied', { name: zi18n.t('gc.preset_kids') }), 'ok');
 			} else if (key === 'iot') {
+				setBlockMode('always');
 				setScopeAndAction('infra_only', 'drop');
 				setFlag('zora-gd-dhcp', true); setFlag('zora-gd-dns', true); setFlag('zora-gd-ping', true); setFlag('zora-gd-lanfwd', true);
 				var pEl = document.getElementById('zora-gd-ports');
@@ -5041,6 +5085,7 @@ return baseclass.extend({
 				hintRouterAdmin();
 				toast(zi18n.t('gc.preset_applied', { name: zi18n.t('gc.preset_iot') }), 'ok');
 			} else if (key === 'guest') {
+				setBlockMode('off');
 				setScopeAndAction('wan_only', 'reject');
 				setLimitMode('always');
 				setVal('zora-gd-limit-down', '20'); setVal('zora-gd-limit-up', '10');
@@ -5048,6 +5093,7 @@ return baseclass.extend({
 				if (autoWrap) autoWrap.classList.add('is-hinted');
 				toast(zi18n.t('gc.preset_applied', { name: zi18n.t('gc.preset_guest') }), 'ok');
 			} else if (key === 'isolate') {
+				setBlockMode('always');
 				setScopeAndAction('full_isolate', 'drop');
 				setLimitMode('off');
 				setAppMode('off');
@@ -5056,9 +5102,14 @@ return baseclass.extend({
 				toast(zi18n.t('gc.preset_applied', { name: zi18n.t('gc.preset_isolate') }), 'ok');
 			}
 			syncAdvSummary();
+			syncSegs();
 		};
 		body.querySelectorAll('#zora-gd-scenarios [data-gd-scenario]').forEach(function(btn) {
 			btn.addEventListener('click', function() { applyScenarioPreset(btn.getAttribute('data-gd-scenario')); });
+		});
+
+		body.querySelectorAll('#zora-gd-block-mode [data-gd-bmode]').forEach(function(btn) {
+			btn.addEventListener('click', function() { setBlockMode(btn.getAttribute('data-gd-bmode')); });
 		});
 
 		body.querySelectorAll('#zora-gd-scope [data-gd-scope]').forEach(function(btn) {
@@ -5118,9 +5169,12 @@ return baseclass.extend({
 			var blockedApps = (aMode !== 'off') ? parseAppsInput() : [];
 			var liBtn = body.querySelector('#zora-gd-lan-iso-mode .seg-btn.is-active');
 			var liMode = liBtn ? liBtn.getAttribute('data-gd-limode') : 'off';
+			var bBtn = body.querySelector('#zora-gd-block-mode .seg-btn.is-active');
+			var bMode = bBtn ? bBtn.getAttribute('data-gd-bmode') : 'off';
 			var autoOn = !!(autoBtn && autoBtn.getAttribute('aria-checked') === 'true');
 			return {
 				preset: activePreset || '',
+				block_mode: bMode,
 				allow_dests: allowDests,
 				soft_limit: {
 					mode: lMode,

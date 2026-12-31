@@ -853,6 +853,7 @@ pub(crate) fn group_is_snoozed(grp: &Value, now: i64) -> bool {
 #[derive(Debug, Default)]
 struct GroupExtraPatch {
     preset: Option<&'static str>,
+    block_mode: Option<&'static str>,
     allow_dests: Option<Vec<String>>,
     soft_limit: Option<GroupSoftLimit>,
     blocked_apps: Option<Vec<String>>,
@@ -917,6 +918,9 @@ fn parse_group_extra(raw: Option<&Value>) -> Result<GroupExtraPatch, String> {
     if let Some(v) = map.get("preset") {
         patch.preset = Some(sanitize_group_preset(Some(v)));
     }
+    if let Some(v) = map.get("block_mode") {
+        patch.block_mode = Some(parse_mode_strict(Some(v), "block_mode")?);
+    }
     if let Some(v) = map.get("allow_dests") {
         patch.allow_dests = Some(parse_group_allow_dests_strict(v)?);
     }
@@ -953,6 +957,9 @@ fn parse_group_extra_with_params(params: &Value) -> Result<GroupExtraPatch, Stri
 fn apply_group_extra_patch(grp: &mut Map<String, Value>, patch: &GroupExtraPatch) {
     if let Some(preset) = patch.preset {
         grp.insert("preset".to_string(), Value::String(preset.to_string()));
+    }
+    if let Some(mode) = patch.block_mode {
+        grp.insert("block_mode".to_string(), Value::String(mode.to_string()));
     }
     if let Some(ref dests) = patch.allow_dests {
         grp.insert("allow_dests".to_string(), json!(dests));

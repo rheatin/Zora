@@ -2857,3 +2857,120 @@ async fn test_liveflows_skips_fakeip_and_local_redirect_dnat_conntrack() {
     assert_eq!(flows[0]["dst_ip"], "1.1.1.1");
     let _ = fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn test_deviceforget_removes_device_preserves_totals_and_blocks() {
+    let base = std::env::temp_dir().join(format!(
+        "zora-deviceforget-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let sd = base.join("state");
+    let td = base.join("tmp");
+    fs::create_dir_all(&sd).unwrap();
+    fs::create_dir_all(&td).unwrap();
+
+    let ip = "192.168.1.199";
+    let mac = "aa:bb:cc:dd:ee:99";
+    let other_ip = "192.168.1.100";
+
+    fs::write(
+        td.join("zora-traffic-hist.json"),
+        json!({
+            "days": {
+                "2026-12-30": {
+                    "dd": 1000, "du": 500, "pd": 200, "pu": 100, "wrx": 1200, "wtx": 600,
+                    "dev": {
+                        ip: [300, 100, 50, 20],
+                        other_ip: [700, 400, 150, 80]
+                    }
+                }
+            },
+            "hours": {
+                "2026-12-30 10": {
+                    "dd": 1000, "du": 500, "pd": 200, "pu": 100, "wrx": 1200, "wtx": 600,
+                    "dev": { ip: [300, 100, 50, 20], other_ip: [700, 400, 150, 80] }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sd.join("names.json"),
+        json!({ mac: "OldPhone", "aa:bb:cc:dd:ee:01": "KeepMe" }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sd.join("device_icons.json"),
+        json!({ mac: "phone", "aa:bb:cc:dd:ee:01": "laptop" }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sd.join("known_devices.json"),
+        json!({ mac: { "first": 1 }, "aa:bb:cc:dd:ee:01": { "first": 2 } }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sd.join("groups.json"),
+        json!({ "groups": [{ "id": 1, "macs": [mac, "aa:bb:cc:dd:ee:01"] }] }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sd.join("blocked.json"),
+        json!({ mac: { "host": "OldPhone", "ip": ip } }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        td.join("zora-presence.json"),
+        json!({
+            "devs": { mac: { "ip": ip, "online": true }, "aa:bb:cc:dd:ee:01": { "ip": other_ip, "online": false } },
+            "events": [{ "ts": 10, "mac": mac, "ip": ip }, { "ts": 11, "mac": "aa:bb:cc:dd:ee:01", "ip": other_ip }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let disp = build_test_dispatcher(&sd, &td).await;
+
+    // Online device refused without force=1
+    let denied = disp.rpc_deviceforget(&json!({ "ip": ip, "mac": mac })).await;
+    assert_eq!(denied["success"], false);
+    assert_eq!(denied["online"], true);
+
+    // Force remove succeeds
+    let res = disp
+        .rpc_deviceforget(&json!({ "ip": ip, "mac": mac, "force": "1" }))
+        .await;
+    assert_eq!(res["success"], true, "deviceforget failed: {res}");
+
+    // Scheme C: historical traffic remains completely untouched and conserved
+    let hist: Value = serde_json::from_str(&fs::read_to_string(td.join("zora-traffic-hist.json")).unwrap()).unwrap();
+    let day = &hist["days"]["2026-12-30"];
+    assert_eq!(day["dd"], 1000);
+    assert_eq!(day["du"], 500);
+    assert_eq!(day["dev"][ip], json!([300, 100, 50, 20]));
+    assert!(day["dev"].get(other_ip).is_some());
+
+    // Presence removed for forgotten device, other device kept
+    let pres: Value = serde_json::from_str(&fs::read_to_string(td.join("zora-presence.json")).unwrap()).unwrap();
+    assert!(pres["devs"].get(mac).is_none());
+    assert!(pres["devs"].get("aa:bb:cc:dd:ee:01").is_some());
+
+    // Alias, icon, known_devices, group membership removed; other entries kept
+    let names: Value = serde_json::from_str(&fs::read_to_string(sd.join("names.json")).unwrap()).unwrap();
+    assert!(names.get(mac).is_none());
+    assert_eq!(names["aa:bb:cc:dd:ee:01"], "KeepMe");
+    let icons: Value = serde_json::from_str(&fs::read_to_string(sd.join("device_icons.json")).unwrap()).unwrap();
+    assert!(icons.get(mac).is_none());
+    let known: Value = serde_json::from_str(&fs::read_to_string(sd.join("known_devices.json")).unwrap()).unwrap();
+    assert!(known.get(mac).is_none());
+    let groups: Value = serde_json::from_str(&fs::read_to_string(sd.join("groups.json")).unwrap()).unwrap();
+    assert_eq!(groups["groups"][0]["macs"], json!(["aa:bb:cc:dd:ee:01"]));
+
+    // blocked.json MUST remain untouched
+    let blocked: Value = serde_json::from_str(&fs::read_to_string(sd.join("blocked.json")).unwrap()).unwrap();
+    assert!(blocked.get(mac).is_some());
+
+    let _ = fs::remove_dir_all(&base);
+}
