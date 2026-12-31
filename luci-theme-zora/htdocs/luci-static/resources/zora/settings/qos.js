@@ -181,12 +181,12 @@ return baseclass.extend({
 			? zwidgets.renderDepGuideHtml('qosmate', this.getCaps(), { hideWhenRunning: true })
 			: '';
 		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' +
-			(qosDepHtml ? ('<div style="grid-column:1 / -1;">' + qosDepHtml + '</div>') : '') +
 			secCard(L('应用特征库', 'App Signatures'), L('管理内置与自定义应用识别特征（域名、IP/CIDR、端口），实时连接页「归类」的规则也会汇总在此', 'Manage built-in & custom AppID signatures (domain, IP/CIDR, port); rules classified from Live Flows appear here'), sigBody, {
 				id: 'zora-sig-mgr-card', style: 'grid-column:1 / -1;', noStack: true,
 				badges: dom.badge(L('已加载 ' + apps.length + ' 个应用', apps.length + ' apps'), 'is-accent tabular', { id: 'zora-app-seed-count' }) + dom.badge('', 'tabular', { id: 'zora-app-custom-count' }),
-				right: '<div class="zora-btn-row">' + actBtn('+ ' + L('新增特征', 'Add Signature'), 'btn-tactile', { id: 'zora-sig-add-toggle' }) + actBtn(L('同步特征库', 'Sync Presets'), 'btn-tactile is-primary', { id: 'zora-app-seed-btn' }) + '</div>'
+				right: '<div class="zora-btn-row">' + actBtn(L('规则订阅 →', 'Feeds →'), 'btn-ghost', { id: 'zora-sig-goto-feeds' }) + actBtn('+ ' + L('新增特征', 'Add Signature'), 'btn-tactile', { id: 'zora-sig-add-toggle' }) + actBtn(L('同步特征库', 'Sync Presets'), 'btn-tactile is-primary', { id: 'zora-app-seed-btn' }) + '</div>'
 			}) +
+			(qosDepHtml ? ('<div style="grid-column:1 / -1;">' + qosDepHtml + '</div>') : '') +
 			secCard(L('游戏优先', 'Game UDP'), L('每台设备可独立选择 AND/OR 匹配与端口表达式（支持 | / & / !443 / tcp: / len<N）；命中后标记 EF 进入 QoSmate 1:11', 'Per-device AND/OR matching and port expressions (supports | / & / !443 / tcp: / len<N); hits are tagged EF for QoSmate 1:11'), gameBody, {
 				badges: dom.badge(hitTotal + ' packets', 'tabular' + (hitTotal > 0 ? ' is-ok' : ''), { title: 'nft chain inet zora_tag post' }) +
 					actBtn(L('? 语法', '? Syntax'), 'btn-ghost is-xs', { id: 'zora-q-game-help-btn', 'aria-expanded': 'false', 'aria-controls': 'zora-q-game-guide' }),
@@ -195,6 +195,7 @@ return baseclass.extend({
 			secCard(L('DSCP 规则', 'DSCP Rules'), L('DSCP 仅对直连流量有效；Honk TPROXY 代理流量会以新 skb 重建', 'DSCP applies to direct traffic only; Honk TPROXY opens a fresh outbound skb'), dscpBody) +
 		'</div>';
 		if (zwidgets && typeof zwidgets.bindDepGuideActions === 'function') zwidgets.bindDepGuideActions(this.bodyEl);
+		onClick('zora-sig-goto-feeds', function() { self.switchSection('feeds'); });
 
 		/* ---- Custom Signature Library Manager ---- */
 		var sigCustomCnt = function(list) { return (list || []).filter(function(a) { return a.custom || (Number(a.manual) || 0) > 0; }).length; };
@@ -476,10 +477,13 @@ return baseclass.extend({
 				clearSigLoadTimer();
 				sigDetailPaneEl.removeAttribute('data-sig-pane-app');
 				sigDetailPaneEl.removeAttribute('data-sig-pane-meta');
+				var totalAppsCount = (self.qosApps || []).length;
 				sigDetailPaneEl.innerHTML = '<div class="zora-sig-pane-empty">' + emptyBox(
 					(list && list.length)
 						? L('在左侧选择一个应用以查看和管理其识别规则', 'Select an app on the left to inspect and manage its rules')
-						: (sigState.filter === 'custom' ? L('暂无自定义应用特征', 'No custom app signatures yet') : L('无匹配的应用特征', 'No matching applications'))
+						: (totalAppsCount === 0
+							? L('订阅应用特征源或新增自定义特征后，可在此查看与管理每个应用的域名 / IP / 端口规则', 'Subscribe to an AppID feed or add a custom signature to inspect and manage per-app rules here')
+							: (sigState.filter === 'custom' ? L('暂无自定义应用特征', 'No custom app signatures yet') : L('无匹配的应用特征', 'No matching applications')))
 				) + '</div>';
 				return;
 			}
@@ -551,9 +555,20 @@ return baseclass.extend({
 				return xc !== yc ? (yc - xc) : ((Number(y.bytes) || 0) - (Number(x.bytes) || 0));
 			});
 			if (!list.length) {
-				sigListEl.innerHTML = emptyBox(sigState.filter === 'custom'
-					? L('尚未添加自定义特征，点击右上角「+ 新增特征」或在首页「实时连接」点击「归类」即可创建', 'No custom signatures yet — click "+ Add Signature" or classify a flow on Overview')
-					: L('无匹配的应用特征', 'No matching applications'));
+				var allEmpty = !(self.qosApps && self.qosApps.length);
+				if (allEmpty && !qStr && sigState.filter !== 'custom') {
+					sigListEl.innerHTML = '<div class="zora-empty" style="display:flex;flex-direction:column;align-items:center;gap:8px;">' +
+						'<span>' + esc(L('尚未加载应用特征库，可前往「订阅」启用应用特征源，或点击右上角「同步特征库」', 'No app signatures loaded yet — enable an AppID source in Feeds or click "Sync Presets"')) + '</span>' +
+						actBtn(L('前往订阅 →', 'Open Feeds →'), 'btn-tactile is-xs', { 'data-sig-goto-feeds': '1' }) +
+					'</div>';
+					sigListEl.querySelectorAll('[data-sig-goto-feeds]').forEach(function(b) {
+						b.addEventListener('click', function() { self.switchSection('feeds'); });
+					});
+				} else {
+					sigListEl.innerHTML = emptyBox(sigState.filter === 'custom'
+						? L('尚未添加自定义特征，点击右上角「+ 新增特征」或在首页「实时连接」点击「归类」即可创建', 'No custom signatures yet — click "+ Add Signature" or classify a flow on Overview')
+						: L('无匹配的应用特征', 'No matching applications'));
+				}
 				renderSigDetailPane([]);
 				return;
 			}

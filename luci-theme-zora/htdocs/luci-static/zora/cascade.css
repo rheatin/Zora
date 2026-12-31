@@ -4585,7 +4585,7 @@ html[data-zora-mode="dark"] .zora-ts-dev-card, html[data-darkmode="true"] .zora-
 
 /* === External Dependency Guide (.zora-dep-guide) & Widget Library Collapsible Guide === */
 .zora-dep-guide { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--surface-recessed); border: 1px solid var(--hairline); min-width: 0; }
-.zora-dep-guide.is-stopped, .zora-dep-guide.is-readonly { background: color-mix(in srgb, var(--warn) 5%, var(--surface-recessed)); border-color: color-mix(in srgb, var(--warn) 20%, var(--hairline)); }
+.zora-dep-guide:not(.is-compact).is-stopped, .zora-dep-guide:not(.is-compact).is-readonly { background: color-mix(in srgb, var(--warn) 5%, var(--surface-recessed)); border-color: color-mix(in srgb, var(--warn) 20%, var(--hairline)); }
 .zora-dep-guide.is-compact { background: transparent; border: 0; padding: 14px 12px; gap: 6px; align-items: center; text-align: center; }
 .zora-dep-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .zora-dep-status { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-xs); font-weight: 500; color: var(--ink-muted); white-space: nowrap; flex-shrink: 0; }
@@ -4610,8 +4610,8 @@ html[data-zora-mode="dark"] .zora-ts-dev-card, html[data-darkmode="true"] .zora-
 }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-guide:not(.is-compact) { background: rgba(255, 255, 255, 0.036); border-color: rgba(255, 255, 255, 0.075); }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-guide.is-compact { background: transparent; border: 0; }
-:where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-guide.is-stopped,
-:where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-guide.is-readonly { background: rgba(240, 180, 76, 0.065); border-color: rgba(240, 180, 76, 0.18); }
+:where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-guide:not(.is-compact).is-stopped,
+:where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-guide:not(.is-compact).is-readonly { background: rgba(240, 180, 76, 0.065); border-color: rgba(240, 180, 76, 0.18); }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-cmd { background: rgba(255, 255, 255, 0.045); border-color: rgba(255, 255, 255, 0.08); }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-copy-btn { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.14); }
 .zora-wdg-dep-det { margin-top: 6px; min-width: 0; }

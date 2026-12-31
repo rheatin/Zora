@@ -5664,6 +5664,42 @@ check('P6.46 Strict SI (1000/GB) vs IEC (1024/GiB) byte-unit preference across f
 	assert.ok(cfgRs.includes('"byte_unit"') && cfgRs.includes('matches!(s, "si" | "iec")'), 'rpc_write_config.rs must whitelist and validate byte_unit in prefsset');
 });
 
+check('P6.47 QoS card/banner scoping, App Signatures & IP Blocklist Feeds jumps, and transparent compact dep guides', () => {
+	const qosSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/qos.js'), 'utf8');
+	const guardSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/guard.js'), 'utf8');
+	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+
+	// 1. QoS tab renders App Signatures ABOVE QoSmate dep banner, and QoSmate banner ABOVE Game UDP / DSCP Rules
+	const gridIdx = qosSrc.indexOf("this.bodyEl.innerHTML = '<div class=\"zora-settings-grid\">'");
+	assert.ok(gridIdx > 0, 'qos.js settings grid missing');
+	const gridSlice = qosSrc.slice(gridIdx, gridIdx + 1800);
+	const sigIdx = gridSlice.indexOf("id: 'zora-sig-mgr-card'");
+	const depIdx = gridSlice.indexOf('(qosDepHtml ?');
+	const gameIdx = gridSlice.indexOf("L('游戏优先', 'Game UDP')");
+	assert.ok(sigIdx > 0 && depIdx > sigIdx && gameIdx > depIdx, 'QoS layout must place App Signatures above QoSmate dep banner and banner above Game UDP');
+	assert.ok(
+		qosSrc.includes("id: 'zora-sig-goto-feeds'") &&
+		qosSrc.includes("'data-sig-goto-feeds': '1'") &&
+		qosSrc.includes("onClick('zora-sig-goto-feeds', function() { self.switchSection('feeds'); })"),
+		'App Signatures must expose Feeds jump in header and empty state'
+	);
+
+	// 2. Guard IP Blocklist also links to Feeds like DNS Protection
+	assert.ok(
+		guardSrc.includes("id: 'zora-g-ip-goto-feeds'") &&
+		guardSrc.includes("onClick('zora-g-ip-goto-feeds', function() { self.switchSection('feeds'); })"),
+		'Guard IP Blocklist must expose Feeds jump button'
+	);
+
+	// 3. Compact dependency guides (e.g. DNS learning unavailable) never inherit warn/amber/brown background
+	assert.ok(
+		cssSrc.includes('.zora-dep-guide:not(.is-compact).is-stopped, .zora-dep-guide:not(.is-compact).is-readonly') &&
+		cssSrc.includes(':where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-guide:not(.is-compact).is-stopped') &&
+		cssSrc.includes(':where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-dep-guide:not(.is-compact).is-readonly'),
+		'Dark/light .is-stopped/.is-readonly warn tint must exclude .is-compact guides'
+	);
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

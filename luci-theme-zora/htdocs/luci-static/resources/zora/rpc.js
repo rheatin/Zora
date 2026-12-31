@@ -569,16 +569,21 @@ var VALID_WIDTHS = [4, 6, 8, 12], VALID_HEIGHTS = [1, 2, 3];
 var AVATAR_PALETTE = ['#4B6B8A', '#3F7A77', '#5A6577', '#4D748E', '#7B6B5A', '#4A7562', '#645E78', '#475569'];
 
 var WIDGET_DEFS = [
-	{ id: 'clients', defW: 8, defH: 2, defVisible: true }, { id: 'orb', defW: 4, defH: 2, defVisible: true },
-	{ id: 'live_chart', defW: 6, defH: 2, defVisible: true }, { id: 'proxy_map', defW: 6, defH: 2, defVisible: true },
-	{ id: 'device_timeline', defW: 6, defH: 2, defVisible: true }, { id: 'trend', defW: 6, defH: 2, defVisible: true },
-	{ id: 'wan_pulse', defW: 6, defH: 2, defVisible: true }, { id: 'apps', defW: 6, defH: 2, defVisible: true },
+	{ id: 'clients', defW: 8, defH: 3, defVisible: true },
+	{ id: 'device_timeline', defW: 4, defH: 3, defVisible: true },
+	{ id: 'orb', defW: 4, defH: 2, defVisible: true },
+	{ id: 'apps', defW: 4, defH: 2, defVisible: true },
+	{ id: 'autodirect', defW: 4, defH: 2, defVisible: true, requiresCap: 'proxy' },
+	{ id: 'live_chart', defW: 6, defH: 2, defVisible: true },
+	{ id: 'wan_pulse', defW: 6, defH: 2, defVisible: true },
+	{ id: 'dns_radar', defW: 6, defH: 2, defVisible: true },
 	{ id: 'live_flows', defW: 6, defH: 2, defVisible: true },
-	{ id: 'autodirect', defW: 6, defH: 2, defVisible: true, requiresCap: 'proxy' },
-	{ id: 'events', defW: 4, defH: 2, defVisible: true }, { id: 'dns_radar', defW: 4, defH: 2, defVisible: true },
+	{ id: 'proxy_map', defW: 6, defH: 3, defVisible: true },
+	{ id: 'trend', defW: 6, defH: 3, defVisible: true },
+	{ id: 'events', defW: 4, defH: 2, defVisible: true },
 	{ id: 'groups_curfew', defW: 4, defH: 2, defVisible: true },
-	{ id: 'qos', defW: 6, defH: 2, defVisible: false, requiresCap: 'qosmate' },
-	{ id: 'aps', defW: 6, defH: 2, defVisible: false }
+	{ id: 'qos', defW: 4, defH: 2, defVisible: false, requiresCap: 'qosmate' },
+	{ id: 'aps', defW: 4, defH: 2, defVisible: false }
 ];
 
 var WIDGET_CATALOG = WIDGET_DEFS.map(function(w) {
