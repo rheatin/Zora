@@ -182,8 +182,18 @@ return baseclass.extend({
 			return Promise.resolve();
 		}
 		if (btn) btn.disabled = true;
-		return zrpc.callDoctor().then(function(res) {
+		var capJob = (typeof zrpc.callCapabilities === 'function') ? safeCall(zrpc.callCapabilities()) : Promise.resolve(null);
+		return Promise.all([zrpc.callDoctor(), capJob]).then(function(pair) {
 			if (self._destroyed || self.section !== 'system') return;
+			var res = pair[0], cap = pair[1];
+			if (cap && typeof cap === 'object' && Object.keys(cap).length) {
+				self.caps = cap;
+				var ov = self.ov || (self.opts && self.opts.ov);
+				if (ov) {
+					ov.capabilities = cap;
+					if (typeof ov._applyLiveCapabilities === 'function') ov._applyLiveCapabilities(cap);
+				}
+			}
 			if (self.sysData) self.sysData.doctor = res || {};
 			self.paintPreservingScroll(true, function() { self.paintSystem(); });
 		}).catch(function(e) {

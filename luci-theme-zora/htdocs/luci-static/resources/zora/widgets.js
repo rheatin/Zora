@@ -1062,10 +1062,13 @@ function renderDepGuideHtml(depId, caps, opts) {
 	}
 
 	var cmd = '';
+	var reprobeBtnHtml = (status === 'missing' || status === 'stopped')
+		? ('<button type="button" class="btn-ghost is-xs zora-dep-reprobe" data-zora-reprobe="1"' + (o.reprobeId ? (' id="' + esc(o.reprobeId) + '"') : '') + '>' + esc(L('重新检测', 'Re-detect')) + '</button>')
+		: '';
 	var actionHtml = mountHintHtml;
 	if (!actionHtml && id === 'geoip') {
 		if (status !== 'running') {
-			actionHtml = '<div class="zora-dep-act-row"><button type="button" class="btn-tactile is-xs zora-dep-goto" data-dep-goto="feeds">' + esc(zi18n.t('dep.goto_feeds')) + '</button></div>';
+			actionHtml = '<div class="zora-dep-act-row"><button type="button" class="btn-tactile is-xs zora-dep-goto" data-dep-goto="feeds">' + esc(zi18n.t('dep.goto_feeds')) + '</button>' + reprobeBtnHtml + '</div>';
 		}
 	} else if (!actionHtml && status !== 'running') {
 		if (id === 'qosmate') {
@@ -1091,13 +1094,17 @@ function renderDepGuideHtml(depId, caps, opts) {
 			if (o.compact) {
 				actionHtml = '<div class="zora-dep-act-row">' +
 					'<button type="button" class="btn-ghost is-xs zora-dep-copy" data-dep-copy="' + esc(cmd) + '" title="' + esc(cmd) + '">' + esc(zi18n.t(status === 'stopped' ? 'dep.copy_cmd' : 'dep.copy_install')) + '</button>' +
+					reprobeBtnHtml +
 				'</div>';
 			} else {
 				actionHtml = '<div class="zora-dep-cmd-row">' +
 					'<code class="zora-dep-cmd mono" title="' + esc(cmd) + '">' + esc(cmd) + '</code>' +
 					'<button type="button" class="btn-ghost is-xs zora-dep-copy" data-dep-copy="' + esc(cmd) + '">' + esc(zi18n.t('dep.copy_cmd')) + '</button>' +
+					reprobeBtnHtml +
 				'</div>';
 			}
+		} else if (reprobeBtnHtml) {
+			actionHtml = '<div class="zora-dep-act-row">' + reprobeBtnHtml + '</div>';
 		}
 	}
 

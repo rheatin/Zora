@@ -5719,6 +5719,109 @@ check('P6.48 LuCI ucode shell & cold-boot hardening (boardinfo null-guard, L gua
 	assert.ok(panelHtml.includes('var lsGet = function(k)') && /cascade\.css\?v=\d+\.\d+\.\d+/.test(panelHtml) && /standalone-shim\.js\?v=\d+\.\d+\.\d+/.test(panelHtml), 'zora-panel.html must isolate localStorage and cache-bust CSS/JS assets');
 });
 
+check('P6.49 Capability re-probe on focus/visibility & Re-detect actions in dependency banners, Widget Library, QoS, and System Doctor', () => {
+	const ovSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const bentoSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/bento.js'), 'utf8');
+	const qosSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/qos.js'), 'utf8');
+	const sysSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/system.js'), 'utf8');
+
+	// 1) widgets.js renderDepGuideHtml runtime verification in VM sandbox
+	const sb = createLuciSandbox();
+	const sbI18n = sb.load('zora.i18n');
+	const sbWidgets = sb.load('zora.widgets');
+	sbI18n.setLang('en', true);
+
+	const qosMissingHtml = sbWidgets.renderDepGuideHtml('qosmate', { qosmate: false, deps: { qosmate: { status: 'missing' } } }, { reprobeId: 'zora-q-reprobe-qos' });
+	assert.ok(qosMissingHtml.includes('data-zora-reprobe="1"') && qosMissingHtml.includes('id="zora-q-reprobe-qos"') && qosMissingHtml.includes('Re-detect'), 'missing dep guide must emit data-zora-reprobe="1" with optional reprobeId');
+
+	const qosStoppedHtml = sbWidgets.renderDepGuideHtml('qosmate', { qosmate: false, deps: { qosmate: { status: 'stopped' } } }, { compact: true });
+	assert.ok(qosStoppedHtml.includes('data-zora-reprobe="1"') && !qosStoppedHtml.includes('id="zora-q-reprobe-qos"'), 'stopped compact dep guide must emit data-zora-reprobe="1" without unsolicited id');
+
+	const proxyMissingNoCmd = sbWidgets.renderDepGuideHtml('proxy', { proxy_active: false, proxy_installed: false, deps: { proxy: { status: 'missing' } } });
+	assert.ok(proxyMissingNoCmd.includes('data-zora-reprobe="1"') && proxyMissingNoCmd.includes('zora-dep-act-row'), 'missing dep without shell cmd must still render standalone Re-detect action row');
+
+	const geoipMissing = sbWidgets.renderDepGuideHtml('geoip', { deps: { geoip: { status: 'missing' } } });
+	assert.ok(geoipMissing.includes('data-zora-reprobe="1"') && geoipMissing.includes('data-dep-goto="feeds"'), 'missing geoip guide must include both Feeds jump and Re-detect button');
+
+	const qosRunningHtml = sbWidgets.renderDepGuideHtml('qosmate', { qosmate: true, deps: { qosmate: { status: 'running' } } }, { hideWhenRunning: false, reprobeId: 'zora-q-reprobe-qos' });
+	assert.ok(!qosRunningHtml.includes('data-zora-reprobe="1"') && !qosRunningHtml.includes('id="zora-q-reprobe-qos"'), 'running dep guide must omit data-zora-reprobe');
+
+	const adReadonlyHtml = sbWidgets.renderDepGuideHtml('autodirect', {
+		proxy_active: true,
+		proxy_engine: 'mihomo',
+		deps: { autodirect: { status: 'readonly', writable: false, mounted: true, reason: 'read_only_mode' } }
+	});
+	assert.ok(!adReadonlyHtml.includes('data-zora-reprobe="1"'), 'readonly dep guide must omit data-zora-reprobe');
+
+	// 2) overview.js capabilitySig behavior + reprobeCapabilities contracts
+	const capSigMatch = ovSrc.match(/function capabilitySig\(cap\)\s*\{[\s\S]*?\n\}/);
+	assert.ok(capSigMatch, 'overview.js must define capabilitySig(cap)');
+	const capSigFn = vm.runInNewContext('(' + capSigMatch[0] + ')');
+	assert.equal(capSigFn(null), capSigFn({}), 'capabilitySig must normalize null and empty objects identically');
+	const sigA = capSigFn({ proxy_engine: 'honk', proxy_active: true, qosmate: false, wghome: false, deps: { qosmate: { status: 'missing' } } });
+	const sigB = capSigFn({ proxy_engine: 'honk', proxy_active: true, qosmate: true, wghome: false, deps: { qosmate: { status: 'running' } } });
+	assert.notEqual(sigA, sigB, 'capabilitySig must detect qosmate status transitions');
+	assert.equal(
+		capSigFn({ wghome: true }),
+		capSigFn({ wg_home: true }),
+		'capabilitySig must treat wghome and wg_home aliases identically'
+	);
+
+	assert.ok(
+		ovSrc.includes('_lastCapReprobeTs: 0, _capReprobeInFlight: null') &&
+		ovSrc.includes('reprobeCapabilities: function(opts)') &&
+		ovSrc.includes('if (this._capReprobeInFlight) return this._capReprobeInFlight;') &&
+		ovSrc.includes('if (!force && this._lastCapReprobeTs && (now - this._lastCapReprobeTs) < 3000)') &&
+		ovSrc.includes('self._capReprobeInFlight = null;'),
+		'overview.js reprobeCapabilities must implement 3000ms throttle and _capReprobeInFlight dedupe'
+	);
+	assert.ok(
+		ovSrc.includes("var wdgDrawer = self.widgetDrawerEl || dom.byId('zora-widget-drawer');") &&
+		ovSrc.includes("wdgDrawer.classList.contains('is-open') && typeof self.renderWidgetDrawerList === 'function'") &&
+		ovSrc.includes('self.renderWidgetDrawerList();'),
+		'overview.js reprobeCapabilities must live-refresh open #zora-widget-drawer'
+	);
+	assert.ok(
+		ovSrc.includes('var AFFECTED = { qos: 1, wg: 1, system: 1, appearance: 1, modules: 1 };') &&
+		ovSrc.includes("typeof self.settingsCtrl.hasDirtyChanges === 'function' && self.settingsCtrl.hasDirtyChanges()") &&
+		ovSrc.includes('if ((changed || force) && self.surface === \'settings\' && self.settingsCtrl && AFFECTED[sec] && !dirty)') &&
+		ovSrc.includes('self.settingsCtrl.renderSection(sec, true);'),
+		'overview.js Settings re-probe must guard active section re-render behind !hasDirtyChanges()'
+	);
+	assert.ok(
+		ovSrc.includes("document.addEventListener('visibilitychange', this._onVisibilityChange);") &&
+		ovSrc.includes("window.addEventListener('focus', this._onWindowFocus);") &&
+		ovSrc.includes("document.addEventListener('click', this._onDepReprobeClick);") &&
+		ovSrc.includes("ev.target.closest('[data-zora-reprobe]')") &&
+		ovSrc.includes("document.removeEventListener('visibilitychange', self._onVisibilityChange)") &&
+		ovSrc.includes("window.removeEventListener('focus', self._onWindowFocus)") &&
+		ovSrc.includes("document.removeEventListener('click', self._onDepReprobeClick)"),
+		'overview.js must register visibilitychange, focus, and [data-zora-reprobe] listeners and remove all three in teardown()'
+	);
+
+	// 3) bento.js, qos.js, and system.js integration contracts
+	assert.ok(
+		bentoSrc.includes("'id': 'zora-wdg-reprobe'") && bentoSrc.includes("'data-zora-reprobe': '1'"),
+		'bento.js Widget Library header must expose #zora-wdg-reprobe with data-zora-reprobe="1"'
+	);
+	assert.ok(
+		qosSrc.includes("reprobeId: 'zora-q-reprobe-qos'") &&
+		qosSrc.includes('id="zora-q-dep-banner"') &&
+		qosSrc.includes("var qosReprobeBtn = gEl('zora-q-reprobe-qos');") &&
+		qosSrc.includes('safeCall(zrpc.callCapabilities())') &&
+		qosSrc.includes('if (!dirty) self.renderQos(true);') &&
+		qosSrc.includes("var banner = gEl('zora-q-dep-banner');"),
+		'qos.js must wire #zora-q-reprobe-qos with dirty-safe refresh or #zora-q-dep-banner removal'
+	);
+	assert.ok(
+		sysSrc.includes("var capJob = (typeof zrpc.callCapabilities === 'function') ? safeCall(zrpc.callCapabilities()) : Promise.resolve(null);") &&
+		sysSrc.includes('Promise.all([zrpc.callDoctor(), capJob])') &&
+		sysSrc.includes('ov.capabilities = cap;') &&
+		sysSrc.includes("typeof ov._applyLiveCapabilities === 'function'"),
+		'system.js refreshDoctorStatus must refresh capabilities alongside doctor'
+	);
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

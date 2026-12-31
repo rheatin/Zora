@@ -178,7 +178,7 @@ return baseclass.extend({
 			}).join('') : emptyBox(L('暂无 DSCP 规则', 'No DSCP rules'))) + '</div>';
 
 		var qosDepHtml = (zwidgets && typeof zwidgets.renderDepGuideHtml === 'function')
-			? zwidgets.renderDepGuideHtml('qosmate', this.getCaps(), { hideWhenRunning: true })
+			? zwidgets.renderDepGuideHtml('qosmate', this.getCaps(), { hideWhenRunning: true, reprobeId: 'zora-q-reprobe-qos' })
 			: '';
 		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' +
 			secCard(L('应用特征库', 'App Signatures'), L('管理内置与自定义应用识别特征（域名、IP/CIDR、端口），实时连接页「归类」的规则也会汇总在此', 'Manage built-in & custom AppID signatures (domain, IP/CIDR, port); rules classified from Live Flows appear here'), sigBody, {
@@ -186,7 +186,7 @@ return baseclass.extend({
 				badges: dom.badge(L('已加载 ' + apps.length + ' 个应用', apps.length + ' apps'), 'is-accent tabular', { id: 'zora-app-seed-count' }) + dom.badge('', 'tabular', { id: 'zora-app-custom-count' }),
 				right: '<div class="zora-btn-row">' + actBtn(L('规则订阅 →', 'Feeds →'), 'btn-ghost', { id: 'zora-sig-goto-feeds' }) + actBtn('+ ' + L('新增特征', 'Add Signature'), 'btn-tactile', { id: 'zora-sig-add-toggle' }) + actBtn(L('同步特征库', 'Sync Presets'), 'btn-tactile is-primary', { id: 'zora-app-seed-btn' }) + '</div>'
 			}) +
-			(qosDepHtml ? ('<div style="grid-column:1 / -1;">' + qosDepHtml + '</div>') : '') +
+			(qosDepHtml ? ('<div id="zora-q-dep-banner" style="grid-column:1 / -1;">' + qosDepHtml + '</div>') : '') +
 			secCard(L('游戏优先', 'Game UDP'), L('每台设备可独立选择 AND/OR 匹配与端口表达式（支持 | / & / !443 / tcp: / len<N）；命中后标记 EF 进入 QoSmate 1:11', 'Per-device AND/OR matching and port expressions (supports | / & / !443 / tcp: / len<N); hits are tagged EF for QoSmate 1:11'), gameBody, {
 				badges: dom.badge(hitTotal + ' packets', 'tabular' + (hitTotal > 0 ? ' is-ok' : ''), { title: 'nft chain inet zora_tag post' }) +
 					actBtn(L('? 语法', '? Syntax'), 'btn-ghost is-xs', { id: 'zora-q-game-help-btn', 'aria-expanded': 'false', 'aria-controls': 'zora-q-game-guide' }),
@@ -195,6 +195,46 @@ return baseclass.extend({
 			secCard(L('DSCP 规则', 'DSCP Rules'), L('DSCP 仅对直连流量有效；Honk TPROXY 代理流量会以新 skb 重建', 'DSCP applies to direct traffic only; Honk TPROXY opens a fresh outbound skb'), dscpBody) +
 		'</div>';
 		if (zwidgets && typeof zwidgets.bindDepGuideActions === 'function') zwidgets.bindDepGuideActions(this.bodyEl);
+		var qosReprobeBtn = gEl('zora-q-reprobe-qos');
+		if (qosReprobeBtn) {
+			qosReprobeBtn.addEventListener('click', function(ev) {
+				ev.stopPropagation();
+				if (qosReprobeBtn.disabled) return;
+				var origTxt = qosReprobeBtn.textContent;
+				qosReprobeBtn.disabled = true;
+				qosReprobeBtn.textContent = L('检测中…', 'Detecting...');
+				safeCall(zrpc.callCapabilities()).then(function(cap) {
+					if (!cap || typeof cap !== 'object' || !Object.keys(cap).length) {
+						toast(L('重新检测失败，请稍后重试', 'Re-detection failed'), 'warn');
+						return;
+					}
+					self.caps = cap;
+					var ov = self.ov || (self.opts && self.opts.ov);
+					if (ov) {
+						ov.capabilities = cap;
+						if (typeof ov._applyLiveCapabilities === 'function') ov._applyLiveCapabilities(cap);
+					}
+					var nowQos = !!(cap.qosmate === true || (cap.deps && cap.deps.qosmate && cap.deps.qosmate.status === 'running'));
+					var dirty = !!(typeof self.hasDirtyChanges === 'function' && self.hasDirtyChanges());
+					if (self.section === 'qos') {
+						if (!dirty) self.renderQos(true);
+						else if (nowQos) {
+							var banner = gEl('zora-q-dep-banner');
+							if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
+						}
+					}
+					toast(nowQos
+						? L('已检测到 QoSmate 队列服务', 'QoSmate detected')
+						: L('仍未检测到 QoSmate 运行', 'QoSmate still not detected'),
+						nowQos ? 'ok' : 'info');
+				}).finally(function() {
+					if (qosReprobeBtn && qosReprobeBtn.isConnected) {
+						qosReprobeBtn.disabled = false;
+						qosReprobeBtn.textContent = origTxt;
+					}
+				});
+			});
+		}
 		onClick('zora-sig-goto-feeds', function() { self.switchSection('feeds'); });
 
 		/* ---- Custom Signature Library Manager ---- */

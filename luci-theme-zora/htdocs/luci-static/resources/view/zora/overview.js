@@ -45,6 +45,29 @@ var parseSchedule = F.parseSchedule, fmtScheduleRange = F.fmtScheduleRange, fmtS
 var copyText = F.copyText, dismissDynamicOverlay = F.dismissDynamicOverlay, positionAnchoredPopover = F.positionAnchoredPopover, fmtOrbHwInfo = F.fmtOrbHwInfo;
 function parseRoute(rawHash) { return F.parseRoute(rawHash, zsettings.normalizeSection); }
 
+function capabilitySig(cap) {
+	var c = (cap && typeof cap === 'object') ? cap : {};
+	var deps = (c.deps && typeof c.deps === 'object') ? c.deps : {};
+	var depSt = function(k) { return (deps[k] && typeof deps[k] === 'object') ? String(deps[k].status || '') : ''; };
+	var wg = (c.wghome !== undefined) ? c.wghome : c.wg_home;
+	var b = function(v) { return v === true ? '1' : (v === false ? '0' : ''); };
+	return [
+		String(c.proxy_engine || ''),
+		b(c.proxy_active),
+		b(c.proxy_installed),
+		depSt('proxy'),
+		b(c.qosmate),
+		depSt('qosmate'),
+		b(wg),
+		depSt('wg'),
+		b(c.lucky),
+		depSt('lucky'),
+		b(c.autodirect),
+		depSt('autodirect'),
+		b(c.supports_1s_sampling)
+	].join('|');
+}
+
 var viewSpec = {
 	handleSaveApply: null,
 	handleSave: null,
@@ -62,6 +85,7 @@ var viewSpec = {
 			layout: zrpc.loadBentoLayout(), trafficRange: 'today', customStart: '', customEnd: '',
 			_trafficReqSeq: 0, _slowReqSeq: 0, _appsReqSeq: 0, _trendDrawerSeq: 0,
 			_fastInFlight: false, _fastPromise: null, _slowInFlight: false, _slowPromise: null, _queuedSlowRefresh: false, _queuedSlowPromise: null, _moduleLanes: {},
+			_lastCapReprobeTs: 0, _capReprobeInFlight: null,
 			clientsFilter: 'all', clientsSort: 'total_desc', clientsQuery: '', clientsSearchOpen: false,
 			trendMode: '4way', trendSelectedIdx: null, _trendState: null, trendDrawerIdx: null, trendDrawerSort: 'total', _trendDrawerData: null,
 			appsRange: 'today', appsCustomStart: '', appsCustomEnd: '', appsViewMode: 'app', _inspStack: [], activeDrawerIp: null, activeDrawerMac: null,
@@ -150,6 +174,78 @@ var viewSpec = {
 			this.pollTick = 0;
 			if (this.surface === 'dashboard') this.updateClientsHeader();
 		}
+	},
+
+	reprobeCapabilities: function(opts) {
+		var self = this, o = opts || {}, force = !!o.force;
+		if (this.themeOnly || this.coreUnavailable) return Promise.resolve(false);
+		if (this._capReprobeInFlight) return this._capReprobeInFlight;
+		var now = Date.now();
+		if (!force && this._lastCapReprobeTs && (now - this._lastCapReprobeTs) < 3000) {
+			return Promise.resolve(false);
+		}
+		if (this.surface === 'dashboard') {
+			if (this.livePaused && !force) return Promise.resolve(false);
+			this._lastCapReprobeTs = now;
+			var prevDashSig = capabilitySig(this.capabilities);
+			var dashJob = this.fetchSlowDashboard(true).then(function() {
+				var changed = capabilitySig(self.capabilities) !== prevDashSig;
+				if (self.surface === 'dashboard') self.updateAllWidgets(true);
+				var wdgDrawer = self.widgetDrawerEl || dom.byId('zora-widget-drawer');
+				if (wdgDrawer && wdgDrawer.classList.contains('is-open') && typeof self.renderWidgetDrawerList === 'function') {
+					self.renderWidgetDrawerList();
+				}
+				if (o.toast) {
+					toast(changed
+						? Ltxt('已重新检测组件能力并刷新状态', 'Capabilities updated')
+						: Ltxt('已完成重新检测，组件状态无变化', 'Re-detected — no capability changes'),
+						changed ? 'ok' : 'info');
+				}
+				return changed;
+			}).catch(function() {
+				if (o.toast) toast(Ltxt('重新检测失败，请稍后重试', 'Capability re-detection failed'), 'warn');
+				return false;
+			}).finally(function() {
+				self._capReprobeInFlight = null;
+			});
+			this._capReprobeInFlight = dashJob;
+			return dashJob;
+		}
+		if (this.surface === 'settings') {
+			this._lastCapReprobeTs = now;
+			var prevSetSig = capabilitySig(this.capabilities);
+			var setJob = safeCall(zrpc.callCapabilities()).then(function(cap) {
+				if (!cap || typeof cap !== 'object' || !Object.keys(cap).length) {
+					if (o.toast) toast(Ltxt('重新检测失败，请稍后重试', 'Capability re-detection failed'), 'warn');
+					return false;
+				}
+				var changed = capabilitySig(cap) !== prevSetSig;
+				self.capabilities = cap;
+				self._applyLiveCapabilities(cap);
+				if (self.settingsCtrl) self.settingsCtrl.caps = cap;
+				var AFFECTED = { qos: 1, wg: 1, system: 1, appearance: 1, modules: 1 };
+				var sec = self.settingsCtrl && self.settingsCtrl.section;
+				var dirty = !!(self.settingsCtrl && typeof self.settingsCtrl.hasDirtyChanges === 'function' && self.settingsCtrl.hasDirtyChanges());
+				if ((changed || force) && self.surface === 'settings' && self.settingsCtrl && AFFECTED[sec] && !dirty) {
+					self.settingsCtrl.renderSection(sec, true);
+				}
+				if (o.toast) {
+					toast(changed
+						? Ltxt('已重新检测组件能力并更新页面', 'Capabilities updated')
+						: Ltxt('已完成重新检测，组件状态无变化', 'Re-detected — no capability changes'),
+						changed ? 'ok' : 'info');
+				}
+				return changed;
+			}).catch(function() {
+				if (o.toast) toast(Ltxt('重新检测失败，请稍后重试', 'Capability re-detection failed'), 'warn');
+				return false;
+			}).finally(function() {
+				self._capReprobeInFlight = null;
+			});
+			this._capReprobeInFlight = setJob;
+			return setJob;
+		}
+		return Promise.resolve(false);
 	},
 
 	wants1sSampling: function() {
@@ -628,6 +724,8 @@ var viewSpec = {
 				if (self.surface === 'dashboard') { self.rebuildBentoGrid(); self.fetchAllDashboardData(true).then(function() { self.updateAllWidgets(); }); }
 			}
 		});
+		this.settingsCtrl.ov = this;
+		this.settingsCtrl.caps = this.capabilities || {};
 		root.appendChild(this.dashWrapEl); root.appendChild(this.settingsWrapEl);
 
 		this.buildEditToolbar(); this.rebuildBentoGrid();
@@ -2823,6 +2921,9 @@ var viewSpec = {
 			if (self._onTimeSlice) self._onTimeSlice = null;
 			if (self._onOpenSettings) window.removeEventListener('zora:open-settings', self._onOpenSettings);
 			if (self._onOpenSettings) self._onOpenSettings = null;
+			if (self._onVisibilityChange) { document.removeEventListener('visibilitychange', self._onVisibilityChange); self._onVisibilityChange = null; }
+			if (self._onWindowFocus) { window.removeEventListener('focus', self._onWindowFocus); self._onWindowFocus = null; }
+			if (self._onDepReprobeClick) { document.removeEventListener('click', self._onDepReprobeClick); self._onDepReprobeClick = null; }
 			self.stopUptimeTicker(); self.disconnectCardObserver(); cancelAllTweens(self._tweens);
 			if (self.zwidgets && typeof self.zwidgets.destroy === 'function') self.zwidgets.destroy();
 			if (self.zlivechart && self.zlivechart.destroy) self.zlivechart.destroy();
@@ -2925,13 +3026,34 @@ var viewSpec = {
 			if (self.deviceDrawerEl && self.deviceDrawerEl.classList.contains('is-open') && self.inspectedDev && typeof self.renderDeviceInspector === 'function') self.renderDeviceInspector();
 		});
 		this._onVisibilityChange = function() {
-			if (self.rootEl && !document.body.contains(self.rootEl)) { document.removeEventListener('visibilitychange', self._onVisibilityChange); teardown(); return; }
-			if (!document.hidden && self.surface === 'dashboard') {
-				self.tickUptimeDisplay();
-				if (!self.livePaused && Date.now() - self.lastSlowFetch >= self.getSlowPollMs()) self.fetchAllDashboardData(true).then(function() { self.updateAllWidgets(true); });
+			if (self.rootEl && !document.body.contains(self.rootEl)) { teardown(); return; }
+			if (!document.hidden) {
+				if (self.surface === 'dashboard') self.tickUptimeDisplay();
+				self.reprobeCapabilities();
 			}
 		};
 		document.addEventListener('visibilitychange', this._onVisibilityChange);
+		this._onWindowFocus = function() {
+			if (self.rootEl && !document.body.contains(self.rootEl)) { teardown(); return; }
+			if (!document.hidden) self.reprobeCapabilities();
+		};
+		window.addEventListener('focus', this._onWindowFocus);
+		this._onDepReprobeClick = function(ev) {
+			var btn = ev && ev.target && ev.target.closest ? ev.target.closest('[data-zora-reprobe]') : null;
+			if (!btn || btn.disabled) return;
+			if (self.rootEl && !document.body.contains(self.rootEl)) { teardown(); return; }
+			ev.stopPropagation();
+			var origTxt = btn.textContent;
+			btn.disabled = true;
+			btn.textContent = Ltxt('检测中…', 'Detecting...');
+			Promise.resolve(self.reprobeCapabilities({ force: true, toast: true })).finally(function() {
+				if (btn && btn.isConnected) {
+					btn.disabled = false;
+					btn.textContent = origTxt;
+				}
+			});
+		};
+		document.addEventListener('click', this._onDepReprobeClick);
 		if (this._onBeforeUnload) window.removeEventListener('beforeunload', this._onBeforeUnload);
 		this._onBeforeUnload = teardown;
 		window.addEventListener('beforeunload', this._onBeforeUnload);
