@@ -30,6 +30,119 @@ const MAX_QUOTA_RULES: usize = 128;
 const MAX_RULE_APPS: usize = 128;
 const MAX_RULE_GROUPS: usize = 16;
 
+/// Canonical AppID preset categories in deterministic UI display order.
+const PRESET_APP_CATEGORIES: &[(&str, &str, &str)] = &[
+    ("game", "游戏", "Games"),
+    ("video", "视频", "Video"),
+    ("social", "社交", "Social"),
+    ("music", "音乐", "Music"),
+    ("shopping", "购物", "Shopping"),
+    ("work", "办公", "Work"),
+    ("ai", "AI 工具", "AI"),
+    ("cloud", "云盘", "Cloud"),
+    ("dev", "开发", "Dev"),
+];
+
+fn is_safe_preset_class(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn format_extra_preset_class(cls: &str) -> (String, String) {
+    match cls {
+        "other" => ("其他".to_string(), "Other".to_string()),
+        "web" => ("网页".to_string(), "Web".to_string()),
+        "download" | "p2p" => ("下载".to_string(), "Download".to_string()),
+        "news" => ("资讯".to_string(), "News".to_string()),
+        "finance" => ("金融".to_string(), "Finance".to_string()),
+        "edu" | "education" => ("教育".to_string(), "Education".to_string()),
+        _ => {
+            let label = cls
+                .split(['_', '-'])
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    let mut chars = p.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut s = first.to_uppercase().to_string();
+                            s.push_str(chars.as_str());
+                            s
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let fallback = if label.is_empty() {
+                cls.to_string()
+            } else {
+                label
+            };
+            (fallback.clone(), fallback)
+        }
+    }
+}
+
+fn build_preset_groups_from_catalog(
+    catalog: &[(String, String)],
+) -> (Vec<Value>, HashMap<String, Vec<String>>) {
+    let mut by_class: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (app_name, raw_cls) in catalog {
+        let name = app_name.trim();
+        let cls = raw_cls.trim().to_ascii_lowercase();
+        if name.is_empty() || !is_safe_preset_class(&cls) {
+            continue;
+        }
+        by_class.entry(cls).or_default().insert(name.to_string());
+    }
+
+    let mut out_json: Vec<Value> = Vec::new();
+    let mut id_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut emitted: HashSet<String> = HashSet::new();
+
+    for &(cls, zh, en) in PRESET_APP_CATEGORIES {
+        if let Some(apps_set) = by_class.get(cls) {
+            if apps_set.is_empty() {
+                continue;
+            }
+            let apps: Vec<String> = apps_set.iter().cloned().collect();
+            let id = format!("preset:{cls}");
+            out_json.push(json!({
+                "id": id,
+                "class": cls,
+                "name": zh,
+                "name_en": en,
+                "preset": true,
+                "apps": apps,
+            }));
+            id_map.insert(id, apps);
+            emitted.insert(cls.to_string());
+        }
+    }
+
+    for (cls, apps_set) in by_class {
+        if apps_set.is_empty() || emitted.contains(&cls) {
+            continue;
+        }
+        let (zh, en) = format_extra_preset_class(&cls);
+        let apps: Vec<String> = apps_set.into_iter().collect();
+        let id = format!("preset:{cls}");
+        out_json.push(json!({
+            "id": id,
+            "class": cls,
+            "name": zh,
+            "name_en": en,
+            "preset": true,
+            "apps": apps,
+        }));
+        id_map.insert(id, apps);
+    }
+
+    (out_json, id_map)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AppGroup {
     pub id: String,
@@ -738,6 +851,67 @@ impl ZoraDispatcher {
         let _ = self.reconcile_zora_block().await;
     }
 
+    /// Typed preset category map keyed by lowercase `"preset:<class>"` -> sorted app names.
+    /// Derived from the streamed AppID catalog (`apps.json`, the authoritative source of app
+    /// classes; ledger-only apps without a class are excluded). 100% read-only safe.
+    pub(crate) fn preset_app_groups_map(&self) -> HashMap<String, Vec<String>> {
+        let matcher = self.summaries.apps_matcher(&self.state_path("apps.json"));
+        let catalog = matcher.app_catalog();
+        build_preset_groups_from_catalog(&catalog).1
+    }
+
+    /// Build JSON `preset_groups` derived from the AppID catalog (`apps.json`).
+    /// Only categories with at least 1 app are included, in canonical display order.
+    pub(crate) fn build_preset_app_groups(&self) -> Vec<Value> {
+        let matcher = self.summaries.apps_matcher(&self.state_path("apps.json"));
+        let catalog = matcher.app_catalog();
+        build_preset_groups_from_catalog(&catalog).0
+    }
+
+    /// Dynamically resolve app group IDs (`"preset:<class>"` or custom `"ag_<n>"`) into
+    /// individual app names, deduplicating case-insensitively while preserving first-seen casing.
+    /// 100% read-only safe.
+    pub(crate) fn resolve_app_group_ids(&self, group_ids: &[String]) -> Vec<String> {
+        if group_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut preset_map: Option<HashMap<String, Vec<String>>> = None;
+        let mut custom_doc: Option<AppQuotaDoc> = None;
+
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        let mut push_app = |app: &str| {
+            let t = app.trim();
+            if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+                out.push(t.to_string());
+            }
+        };
+
+        for raw_id in group_ids {
+            let gid = raw_id.trim();
+            if gid.is_empty() {
+                continue;
+            }
+            let lower = gid.to_ascii_lowercase();
+            if lower.starts_with("preset:") {
+                let pmap = preset_map.get_or_insert_with(|| self.preset_app_groups_map());
+                if let Some(apps) = pmap.get(&lower) {
+                    for app in apps {
+                        push_app(app);
+                    }
+                }
+            } else {
+                let doc = custom_doc.get_or_insert_with(|| self.load_app_quotas_doc());
+                if let Some(grp) = doc.app_groups.iter().find(|g| g.id == gid) {
+                    for app in &grp.apps {
+                        push_app(app);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     // =========================================================================
     // RPC 1 (Read-Only): appquotalist
     // =========================================================================
@@ -745,6 +919,8 @@ impl ZoraDispatcher {
         let now_ts = now_unix_secs() as i64;
         let doc = self.load_app_quotas_doc();
         let (today, app_catalog, evals) = self.evaluate_quota_rules(&doc, now_ts);
+        let preset_groups = self.build_preset_app_groups();
+        let pol_map = self.load_curfew_policies_map();
 
         let all_apps: Vec<String> = app_catalog.iter().map(|(n, _)| n.clone()).collect();
         let catalog_out: Vec<Value> = app_catalog
@@ -768,11 +944,16 @@ impl ZoraDispatcher {
                         }
                     })
                     .collect();
+                let bound_policies = pol_map
+                    .values()
+                    .filter(|p| p.blocked_app_groups.iter().any(|gid| gid == &g.id))
+                    .count();
                 json!({
                     "id": g.id,
                     "name": g.name,
                     "apps": g.apps,
                     "bound_rules": bound_rules,
+                    "bound_policies": bound_policies,
                 })
             })
             .collect();
@@ -819,6 +1000,7 @@ impl ZoraDispatcher {
             "day": today,
             "apps": all_apps,
             "app_catalog": catalog_out,
+            "preset_groups": preset_groups,
             "app_groups": app_groups_out,
             "rules": rules_out,
         })
@@ -895,6 +1077,8 @@ impl ZoraDispatcher {
             "app_quota",
             &format!("appgroupset id={id} name={name}"),
         );
+        // Always reconcile `zora_tag` (even with 0 quota rules) so Curfew Policies
+        // referencing this custom group via `blocked_app_groups` update immediately.
         self.reconcile_all_quota_tables().await;
         let mut res = self.rpc_appquotalist();
         if let Some(obj) = res.as_object_mut() {
@@ -942,6 +1126,38 @@ impl ZoraDispatcher {
         if let Err(e) = self.save_app_quotas_doc(&doc) {
             return json!({ "success": false, "error": e });
         }
+
+        // Cleanly detach the deleted group from any curfew policy that referenced it
+        // (never block deletion solely because a curfew policy references this group).
+        let pol_path = self.state_path("curfew_policies.json");
+        if pol_path.exists() {
+            let mut pol_doc = read_json_object_fresh(&pol_path);
+            let mut pol_dirty = false;
+            if let Some(policies) = pol_doc.get_mut("policies").and_then(Value::as_array_mut) {
+                for pol in policies.iter_mut() {
+                    if let Some(arr) = pol
+                        .get_mut("blocked_app_groups")
+                        .and_then(Value::as_array_mut)
+                    {
+                        let before = arr.len();
+                        arr.retain(|v| v.as_str().is_none_or(|s| s.trim() != id.as_str()));
+                        if arr.len() != before {
+                            pol_dirty = true;
+                        }
+                    }
+                }
+            }
+            if pol_dirty {
+                if let Err(e) = write_json_atomic(&pol_path, &Value::Object(pol_doc), 0o600) {
+                    return json!({
+                        "success": false,
+                        "error": format!("cannot update curfew_policies: {e}")
+                    });
+                }
+                self.invalidate_path(&pol_path);
+            }
+        }
+
         append_evlog(
             &self.cfg.tmp_dir,
             "info",
@@ -1542,6 +1758,103 @@ mod tests {
         .unwrap();
         let enf_tp = disp.active_quota_enforcement(now_unix_secs() as i64);
         assert!(enf_tp.app_blocks.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_preset_app_groups_resolve_and_bound_policies() {
+        let (root, disp) = make_quota_disp("preset_groups").await;
+
+        // Extend apps.json with an extra non-canonical class ("other") to verify ordering & formatting
+        fs::write(
+            disp.state_path("apps.json"),
+            serde_json::to_string(&json!({
+                "apps": [
+                    { "name": "王者荣耀", "class": "game", "sigs": [{ "host": "pvp.qq.com" }] },
+                    { "name": "和平精英", "class": "game", "sigs": [{ "host": "gp.qq.com" }] },
+                    { "name": "小红书", "class": "social", "sigs": [{ "host": "xiaohongshu.com" }] },
+                    { "name": "微信", "class": "social", "sigs": [{ "host": "weixin.qq.com" }] },
+                    { "name": "QQ音乐", "class": "music", "sigs": [{ "host": "y.qq.com" }] },
+                    { "name": "MiscTool", "class": "other", "sigs": [{ "host": "misc.example" }] }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        disp.summaries.clear();
+
+        // Create a custom group with overlapping app name (case-insensitive dedup check)
+        let cg = disp
+            .rpc_appgroupset(&json!({
+                "id": "ag_1",
+                "name": "自定义组",
+                "apps": ["misctool", "YouTube"]
+            }))
+            .await;
+        assert_eq!(cg["success"], json!(true));
+
+        // Seed a curfew policy referencing ag_1 and preset:game
+        fs::write(
+            disp.state_path("curfew_policies.json"),
+            serde_json::to_string(&json!({
+                "seq": 1,
+                "policies": [{
+                    "id": 1,
+                    "name": "Kids App Block",
+                    "block": false,
+                    "blocked_apps": [],
+                    "blocked_app_groups": ["preset:game", "ag_1"]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let list = disp.rpc_appquotalist();
+        assert_eq!(list["success"], json!(true));
+
+        // Verify preset_groups canonical order: game -> social -> music -> other (empty categories omitted)
+        let presets = list["preset_groups"].as_array().expect("preset_groups array");
+        let preset_ids: Vec<&str> = presets
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(
+            preset_ids,
+            vec!["preset:game", "preset:social", "preset:music", "preset:other"]
+        );
+        assert_eq!(presets[0]["class"], json!("game"));
+        assert_eq!(presets[0]["name"], json!("游戏"));
+        assert_eq!(presets[0]["name_en"], json!("Games"));
+        assert_eq!(presets[0]["preset"], json!(true));
+        assert_eq!(presets[0]["apps"], json!(["和平精英", "王者荣耀"]));
+        assert_eq!(presets[3]["name"], json!("其他"));
+        assert_eq!(presets[3]["name_en"], json!("Other"));
+
+        // Verify custom group reports bound_policies == 1 alongside bound_rules
+        let app_groups = list["app_groups"].as_array().unwrap();
+        assert_eq!(app_groups[0]["id"], json!("ag_1"));
+        assert_eq!(app_groups[0]["bound_policies"], json!(1));
+        assert_eq!(app_groups[0]["bound_rules"], json!([]));
+
+        // Verify resolve_app_group_ids expands preset + custom & deduplicates case-insensitively
+        let resolved = disp.resolve_app_group_ids(&[
+            "preset:other".to_string(),
+            "ag_1".to_string(),
+            "preset:game".to_string(),
+            "ag_missing".to_string(),
+        ]);
+        assert_eq!(resolved, vec!["MiscTool", "YouTube", "和平精英", "王者荣耀"]);
+
+        // Deleting ag_1 succeeds (not blocked by curfew policy) and detaches ag_1 from curfew_policies.json
+        let del = disp.rpc_appgroupdel(&json!({ "id": "ag_1" })).await;
+        assert_eq!(del["success"], json!(true));
+        let pol_doc = read_json_object_fresh(&disp.state_path("curfew_policies.json"));
+        assert_eq!(
+            pol_doc["policies"][0]["blocked_app_groups"],
+            json!(["preset:game"])
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

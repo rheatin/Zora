@@ -1722,11 +1722,12 @@ impl ZoraDispatcher {
                     .cloned()
                     .unwrap_or_default();
                 let pol_map = self.load_curfew_policies_map();
-                let any_pol_app = pol_map.values().any(|p| !p.blocked_apps.is_empty());
+                let any_pol_app = pol_map
+                    .values()
+                    .any(|p| !p.blocked_apps.is_empty() || !p.blocked_app_groups.is_empty());
                 let any_sched_app = sched_rules.iter().any(|r| {
-                    !crate::schedule::parse_schedule_actions_lenient(r.get("actions"))
-                        .blocked_apps
-                        .is_empty()
+                    let acts = crate::schedule::parse_schedule_actions_lenient(r.get("actions"));
+                    !acts.blocked_apps.is_empty() || !acts.blocked_app_groups.is_empty()
                 });
                 let any_app_grp = any_pol_app
                     || any_sched_app

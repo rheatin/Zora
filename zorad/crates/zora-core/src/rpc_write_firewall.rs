@@ -43,6 +43,9 @@ use crate::write_util::{
 const MAX_POLICY_PORTS: usize = 16;
 const MAX_ALLOW_DESTS: usize = 32;
 const MAX_BLOCKED_APPS: usize = 32;
+/// Generous cap for dynamically expanded effective apps per group (preset + custom groups + direct apps)
+/// so selecting 1–2 preset categories (40–60+ apps) never silently truncates apps.
+const MAX_EFFECTIVE_BLOCKED_APPS: usize = 256;
 const BLOCK_AUDIT_CAP_BYTES: u64 = 256 * 1024;
 const BLOCK_AUDIT_MAX_LINES: usize = 1000;
 const NFT_TIMEOUT_SECS: u64 = 15;
@@ -1943,6 +1946,9 @@ impl ZoraDispatcher {
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<String> = Vec::new();
         let mut push = |app: &str| {
+            if out.len() >= MAX_EFFECTIVE_BLOCKED_APPS {
+                return;
+            }
             let t = app.trim();
             if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
                 out.push(t.to_string());
@@ -1964,9 +1970,16 @@ impl ZoraDispatcher {
             }
         }
 
+        let mut active_group_ids: Vec<String> = Vec::new();
         for act in self.group_active_schedule_actions(grp, schedules, now) {
             for a in &act.blocked_apps {
                 push(a);
+            }
+            active_group_ids.extend(act.blocked_app_groups);
+        }
+        if !active_group_ids.is_empty() {
+            for a in self.resolve_app_group_ids(&active_group_ids) {
+                push(&a);
             }
         }
         out
@@ -2209,7 +2222,7 @@ impl ZoraDispatcher {
                 flags.has_sched_limit = true;
                 flags.has_any_limit = true;
             }
-            if !p.blocked_apps.is_empty() {
+            if !p.blocked_apps.is_empty() || !p.blocked_app_groups.is_empty() {
                 flags.has_sched_app = true;
                 flags.has_any_app = true;
             }
@@ -2223,7 +2236,7 @@ impl ZoraDispatcher {
                 flags.has_sched_limit = true;
                 flags.has_any_limit = true;
             }
-            if !acts.blocked_apps.is_empty() {
+            if !acts.blocked_apps.is_empty() || !acts.blocked_app_groups.is_empty() {
                 flags.has_sched_app = true;
                 flags.has_any_app = true;
             }
@@ -4731,6 +4744,9 @@ impl ZoraDispatcher {
         {
             return err_msg(&format!("cannot write curfew_policies: {e}"));
         }
+        if !parsed.blocked_apps.is_empty() || !parsed.blocked_app_groups.is_empty() {
+            let _ = self.reconcile_zora_tag().await;
+        }
         let pub_policies = self.build_curfew_public_policies(&policies);
         let pub_policy = pub_policies.last().cloned().unwrap_or(Value::Null);
         let mut resp = Map::new();
@@ -5150,6 +5166,7 @@ impl ZoraDispatcher {
                             soft_limit_up: 0.0,
                             soft_limit_ct: 0,
                             blocked_apps: Vec::new(),
+                            blocked_app_groups: Vec::new(),
                             lan_isolate: false,
                         };
                         let rank = |s: &str| match s {
@@ -8426,5 +8443,204 @@ mod tests {
             pre_fwd.contains("ether saddr aa:bb:cc:dd:ee:66 ip daddr { 192.168.99.50 } accept"),
             "policy allow_dests missing in user_pre_forward:\n{pre_fwd}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_curfew_policy_dynamic_blocked_app_groups_linkage_and_detach() {
+        let td = TestDir::new("curfew-policy-app-groups");
+        let state = td.path().join("state");
+        let tmp = td.path().join("tmp");
+        let disp = build_fw_dispatcher(&state, &tmp, false).await;
+
+        fs::write(
+            tmp.join("zora-lan.json"),
+            r#"{"primary_dev":"br-lan","primary_ip":"192.168.1.1","devs":["br-lan"],"subnets":[{"ip":"192.168.1.1","plen":24,"cidr":"192.168.1.0/24"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("arp"),
+            "IP address       HW type     Flags       HW address            Mask     Device\n\
+192.168.1.120    0x1         0x2         aa:bb:cc:dd:ee:20     *        br-lan\n",
+        )
+        .unwrap();
+        fs::write(
+            state.join("apps.json"),
+            serde_json::to_string(&json!({
+                "apps": [
+                    { "name": "王者荣耀", "class": "game", "sigs": [{ "host": "pvp.qq.com" }] },
+                    { "name": "和平精英", "class": "game", "sigs": [{ "host": "gp.qq.com" }] },
+                    { "name": "YouTube", "class": "video", "sigs": [{ "host": "youtube.com" }] },
+                    { "name": "微信", "class": "social", "sigs": [{ "host": "weixin.qq.com" }] }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            state.join("app_ips.json"),
+            serde_json::to_string(&json!({
+                "王者荣耀": ["119.29.29.29"],
+                "YouTube": ["142.250.1.1"],
+                "GenshinImpact": ["47.90.10.10"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Create custom app group ag_1 (0 quota rules exist)
+        let ag1 = disp
+            .rpc_appgroupset(&json!({
+                "id": "ag_1",
+                "name": "Kid Apps",
+                "apps": ["YouTube"]
+            }))
+            .await;
+        assert_eq!(ag1["success"], true, "appgroupset failed: {ag1}");
+
+        // 2. Create CurfewPolicy referencing preset:game + custom ag_1 (with empty blocked_apps)
+        let pol = disp
+            .rpc_policyadd(&json!({
+                "policy": {
+                    "name": "Study Time",
+                    "block": false,
+                    "blocked_app_groups": ["preset:game", "ag_1"]
+                }
+            }))
+            .await;
+        assert_eq!(pol["success"], true, "policyadd failed: {pol}");
+        assert_eq!(
+            pol["policy"]["blocked_app_groups"],
+            json!(["preset:game", "ag_1"])
+        );
+        let pid = pol["id"].as_u64().unwrap();
+
+        // policylist exposes blocked_app_groups
+        let plist = disp.rpc_policylist();
+        assert_eq!(
+            plist["policies"][0]["blocked_app_groups"],
+            json!(["preset:game", "ag_1"])
+        );
+
+        // groups_policy_flags sees has_sched_app & has_any_app even with empty blocked_apps
+        let flags = disp.groups_policy_flags();
+        assert!(flags.has_sched_app);
+        assert!(flags.has_any_app);
+
+        // 3. Create device group and bind policy via Policy × Time rule
+        let grp_resp = disp
+            .rpc_groupadd(&json!({
+                "name": "Kids",
+                "macs": "aa:bb:cc:dd:ee:20"
+            }))
+            .await;
+        assert_eq!(grp_resp["success"], true);
+        let gid = grp_resp["id"].as_u64().unwrap();
+
+        let rule_resp = disp
+            .rpc_groupruleadd(&json!({
+                "group_id": gid,
+                "policy_id": pid,
+                "when": "always"
+            }))
+            .await;
+        assert_eq!(rule_resp["success"], true);
+
+        // Verify grouplist expands both preset:game and ag_1
+        let gl1 = disp.rpc_grouplist();
+        assert_eq!(gl1["groups"][0]["app_block_active"], true);
+        let eff1: Vec<String> = gl1["groups"][0]["effective_blocked_apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        assert!(eff1.contains(&"王者荣耀".to_string()));
+        assert!(eff1.contains(&"和平精英".to_string()));
+        assert!(eff1.contains(&"YouTube".to_string()));
+        assert!(!eff1.contains(&"GenshinImpact".to_string()));
+
+        // Verify zora_tag nftables script emitted drop rules for .120 + YouTube & 王者荣耀 IPs
+        let nft1 = fs::read_to_string(state.join("appqos.nft")).expect("appqos.nft must exist");
+        assert!(nft1.contains("192.168.1.120"), "device IP missing:\n{nft1}");
+        assert!(nft1.contains("142.250.1.1"), "YouTube IP missing:\n{nft1}");
+        assert!(nft1.contains("119.29.29.29"), "HoK IP missing:\n{nft1}");
+        assert!(!nft1.contains("47.90.10.10"));
+
+        // 4. Edit custom group ag_1 via appgroupset to add "GenshinImpact"
+        //    WITHOUT touching the curfew policy — dynamic linkage must immediately reflect it!
+        let ag1_upd = disp
+            .rpc_appgroupset(&json!({
+                "id": "ag_1",
+                "name": "Kid Apps",
+                "apps": ["YouTube", "GenshinImpact"]
+            }))
+            .await;
+        assert_eq!(ag1_upd["success"], true);
+
+        let gl2 = disp.rpc_grouplist();
+        let eff2: Vec<String> = gl2["groups"][0]["effective_blocked_apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        assert!(
+            eff2.contains(&"GenshinImpact".to_string()),
+            "dynamically added app must immediately appear in effective_blocked_apps: {eff2:?}"
+        );
+        let nft2 = fs::read_to_string(state.join("appqos.nft")).unwrap();
+        assert!(
+            nft2.contains("47.90.10.10"),
+            "appgroupset must immediately reconcile zora_tag even with 0 quota rules:\n{nft2}"
+        );
+
+        // 5. Delete custom group ag_1 via appgroupdel -> cleanly strips ag_1 from curfew_policies.json
+        //    and immediately updates effective_blocked_apps + zora_tag!
+        let del = disp.rpc_appgroupdel(&json!({ "id": "ag_1" })).await;
+        assert_eq!(del["success"], true, "appgroupdel failed: {del}");
+
+        let plist_after = disp.rpc_policylist();
+        assert_eq!(
+            plist_after["policies"][0]["blocked_app_groups"],
+            json!(["preset:game"])
+        );
+        let gl3 = disp.rpc_grouplist();
+        let eff3: Vec<String> = gl3["groups"][0]["effective_blocked_apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        assert!(!eff3.contains(&"YouTube".to_string()));
+        assert!(!eff3.contains(&"GenshinImpact".to_string()));
+        assert!(eff3.contains(&"王者荣耀".to_string()));
+        let nft3 = fs::read_to_string(state.join("appqos.nft")).unwrap();
+        assert!(!nft3.contains("47.90.10.10"));
+        assert!(nft3.contains("119.29.29.29"));
+
+        // 6. Verify large preset expansion (> 32 apps) is NOT truncated at MAX_BLOCKED_APPS (32)
+        let many_apps: Vec<Value> = (1..=60)
+            .map(|i| {
+                json!({
+                    "name": format!("GameApp{i:02}"),
+                    "class": "game",
+                    "sigs": [{ "host": format!("g{i}.example.com") }]
+                })
+            })
+            .collect();
+        fs::write(
+            state.join("apps.json"),
+            serde_json::to_string(&json!({ "apps": many_apps })).unwrap(),
+        )
+        .unwrap();
+        disp.summaries.clear();
+        let gl_big = disp.rpc_grouplist();
+        let eff_big = gl_big["groups"][0]["effective_blocked_apps"]
+            .as_array()
+            .unwrap();
+        assert_eq!(eff_big.len(), 60, "preset group expansion must not truncate at 32");
     }
 }

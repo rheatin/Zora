@@ -718,6 +718,7 @@ pub(crate) struct ScheduleActions {
     pub soft_limit_up: f64,
     pub soft_limit_ct: u32,
     pub blocked_apps: Vec<String>,
+    pub blocked_app_groups: Vec<String>,
     pub lan_isolate: bool,
 }
 
@@ -730,6 +731,7 @@ impl Default for ScheduleActions {
             soft_limit_up: 0.0,
             soft_limit_ct: 0,
             blocked_apps: Vec::new(),
+            blocked_app_groups: Vec::new(),
             lan_isolate: false,
         }
     }
@@ -741,7 +743,11 @@ impl ScheduleActions {
     }
 
     pub(crate) fn has_any_action(&self) -> bool {
-        self.block || self.has_limit() || !self.blocked_apps.is_empty() || self.lan_isolate
+        self.block
+            || self.has_limit()
+            || !self.blocked_apps.is_empty()
+            || !self.blocked_app_groups.is_empty()
+            || self.lan_isolate
     }
 
     pub(crate) fn to_json(&self) -> Value {
@@ -764,6 +770,10 @@ impl ScheduleActions {
             obj.insert("soft_limit".to_string(), Value::Null);
         }
         obj.insert("blocked_apps".to_string(), json!(self.blocked_apps));
+        obj.insert(
+            "blocked_app_groups".to_string(),
+            json!(self.blocked_app_groups),
+        );
         obj.insert("lan_isolate".to_string(), Value::Bool(self.lan_isolate));
         Value::Object(obj)
     }
@@ -853,6 +863,52 @@ fn parse_action_apps(raw: Option<&Value>) -> Vec<String> {
     out
 }
 
+/// Parse `blocked_app_groups` (preset `"preset:<class>"` or custom `"ag_<n>"` group IDs).
+/// Accepts a JSON array of strings, a JSON array string, or a comma/newline-delimited string.
+/// Keeps safe ASCII IDs (`1..=64`, alphanumeric + `_`, `-`, `:`), deduplicates case-insensitively,
+/// and caps at 32 entries.
+pub fn parse_action_app_groups(val: Option<&Value>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push = |s: &str| {
+        let t = s.trim();
+        let safe = !t.is_empty()
+            && t.len() <= 64
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'));
+        if safe && seen.insert(t.to_ascii_lowercase()) {
+            out.push(t.to_string());
+        }
+    };
+    match val {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push(s);
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[') {
+                if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
+                    for item in arr {
+                        push(&item);
+                    }
+                    out.truncate(32);
+                    return out;
+                }
+            }
+            for tok in s.split([',', '，', ';', '\n']) {
+                push(tok);
+            }
+        }
+        _ => {}
+    }
+    out.truncate(32);
+    out
+}
+
 /// Parse optional `actions` param from `schedadd`/`schedset` (JSON object or JSON string).
 /// Returns `Ok(None)` when omitted so `schedset` preserves existing actions.
 pub(crate) fn parse_schedule_actions_opt(
@@ -899,6 +955,7 @@ pub(crate) fn parse_schedule_actions_opt(
         _ => (0.0, 0.0, 0),
     };
     let blocked_apps = parse_action_apps(obj.get("blocked_apps"));
+    let blocked_app_groups = parse_action_app_groups(obj.get("blocked_app_groups"));
     let lan_isolate = obj
         .get("lan_isolate")
         .and_then(Value::as_bool)
@@ -911,6 +968,7 @@ pub(crate) fn parse_schedule_actions_opt(
         soft_limit_up,
         soft_limit_ct,
         blocked_apps,
+        blocked_app_groups,
         lan_isolate,
     };
     if !acts.has_any_action() {
@@ -1006,6 +1064,7 @@ pub(crate) struct CurfewPolicy {
     pub soft_limit_up: f64,
     pub soft_limit_ct: u32,
     pub blocked_apps: Vec<String>,
+    pub blocked_app_groups: Vec<String>,
     pub ports: Vec<PolicyPortEntry>,
 }
 
@@ -1028,6 +1087,7 @@ impl Default for CurfewPolicy {
             soft_limit_up: 0.0,
             soft_limit_ct: 0,
             blocked_apps: Vec::new(),
+            blocked_app_groups: Vec::new(),
             ports: Vec::new(),
         }
     }
@@ -1043,6 +1103,7 @@ impl CurfewPolicy {
             || self.lan_isolate
             || self.has_limit()
             || !self.blocked_apps.is_empty()
+            || !self.blocked_app_groups.is_empty()
             || !self.ports.is_empty()
     }
 
@@ -1058,6 +1119,7 @@ impl CurfewPolicy {
             soft_limit_up: self.soft_limit_up,
             soft_limit_ct: self.soft_limit_ct,
             blocked_apps: self.blocked_apps.clone(),
+            blocked_app_groups: self.blocked_app_groups.clone(),
             lan_isolate: self.lan_isolate,
         }
     }
@@ -1086,6 +1148,7 @@ impl CurfewPolicy {
                 Value::Null
             },
             "blocked_apps": self.blocked_apps,
+            "blocked_app_groups": self.blocked_app_groups,
             "ports": self.ports.iter().map(PolicyPortEntry::to_json).collect::<Vec<_>>(),
         })
     }
@@ -1211,7 +1274,7 @@ fn parse_policy_dests(raw: Option<&Value>) -> Vec<String> {
     out
 }
 
-pub(crate) fn parse_curfew_policy_params(params: &Value) -> Result<CurfewPolicy, String> {
+fn parse_curfew_policy_inner(params: &Value, require_action: bool) -> Result<CurfewPolicy, String> {
     let owned;
     let obj = if let Some(Value::Object(m)) = params.get("policy") {
         m
@@ -1313,6 +1376,7 @@ pub(crate) fn parse_curfew_policy_params(params: &Value) -> Result<CurfewPolicy,
         _ => (0.0, 0.0, 0),
     };
     let blocked_apps = parse_action_apps(obj.get("blocked_apps"));
+    let blocked_app_groups = parse_action_app_groups(obj.get("blocked_app_groups"));
     let ports = parse_policy_ports(obj.get("ports"))?;
 
     let pol = CurfewPolicy {
@@ -1332,16 +1396,23 @@ pub(crate) fn parse_curfew_policy_params(params: &Value) -> Result<CurfewPolicy,
         soft_limit_up,
         soft_limit_ct,
         blocked_apps,
+        blocked_app_groups,
         ports,
     };
-    if !pol.has_any_action() {
+    if require_action && !pol.has_any_action() {
         return Err("select at least one policy action".to_string());
     }
     Ok(pol)
 }
 
+pub(crate) fn parse_curfew_policy_params(params: &Value) -> Result<CurfewPolicy, String> {
+    parse_curfew_policy_inner(params, true)
+}
+
 pub(crate) fn parse_curfew_policy_lenient(raw: &Value) -> CurfewPolicy {
-    parse_curfew_policy_params(raw).unwrap_or_default()
+    // Allow persisted policies whose last custom app group was detached via `appgroupdel`
+    // to keep their name and metadata instead of resetting to an empty default.
+    parse_curfew_policy_inner(raw, false).unwrap_or_default()
 }
 
 /// Unified group rule binding: `Policy × Time Window` (`always` | `schedule` | `timed`).
@@ -1422,4 +1493,105 @@ pub(crate) fn parse_group_rules_lenient(raw: Option<&Value>) -> Vec<GroupRule> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_action_app_groups_validation_dedup_and_cap() {
+        let from_arr = parse_action_app_groups(Some(&json!([
+            " preset:game ",
+            "PRESET:GAME",
+            "ag_1",
+            "ag-2",
+            "bad id with space",
+            "bad;inject",
+            "a".repeat(65),
+            ""
+        ])));
+        assert_eq!(from_arr, vec!["preset:game", "ag_1", "ag-2"]);
+
+        let from_str = parse_action_app_groups(Some(&json!("preset:video, ag_1\npreset:VIDEO")));
+        assert_eq!(from_str, vec!["preset:video", "ag_1"]);
+
+        let from_json_str =
+            parse_action_app_groups(Some(&json!("[\"preset:social\", \"ag_9\"]")));
+        assert_eq!(from_json_str, vec!["preset:social", "ag_9"]);
+
+        let many: Vec<String> = (1..=40).map(|i| format!("ag_{i}")).collect();
+        let capped = parse_action_app_groups(Some(&json!(many)));
+        assert_eq!(capped.len(), 32);
+        assert_eq!(capped.first().map(String::as_str), Some("ag_1"));
+        assert_eq!(capped.last().map(String::as_str), Some("ag_32"));
+    }
+
+    #[test]
+    fn test_parse_curfew_policy_params_blocked_app_groups_only_and_combined() {
+        // Policy with blocked_app_groups ONLY (no blocked_apps, no WAN block) must succeed
+        let p_only = parse_curfew_policy_params(&json!({
+            "policy": {
+                "name": "No Games",
+                "block": false,
+                "blocked_app_groups": ["preset:game", "ag_1"]
+            }
+        }))
+        .expect("blocked_app_groups-only policy must be valid");
+        assert!(p_only.has_any_action());
+        assert!(p_only.blocked_apps.is_empty());
+        assert_eq!(p_only.blocked_app_groups, vec!["preset:game", "ag_1"]);
+        assert_eq!(
+            p_only.to_json()["blocked_app_groups"],
+            json!(["preset:game", "ag_1"])
+        );
+        let acts = p_only.to_schedule_actions();
+        assert!(acts.has_any_action());
+        assert_eq!(acts.blocked_app_groups, vec!["preset:game", "ag_1"]);
+        assert_eq!(
+            acts.to_json()["blocked_app_groups"],
+            json!(["preset:game", "ag_1"])
+        );
+
+        // Policy combined with blocked_apps + blocked_app_groups
+        let p_both = parse_curfew_policy_params(&json!({
+            "name": "Study Mode",
+            "block": false,
+            "blocked_apps": ["Douyin", "Bilibili"],
+            "blocked_app_groups": "preset:game, ag_kids"
+        }))
+        .expect("combined policy must be valid");
+        assert_eq!(p_both.blocked_apps, vec!["Douyin", "Bilibili"]);
+        assert_eq!(p_both.blocked_app_groups, vec!["preset:game", "ag_kids"]);
+
+        // Empty actions still rejected strictly
+        assert!(parse_curfew_policy_params(&json!({
+            "name": "Empty Policy",
+            "block": false,
+            "blocked_apps": [],
+            "blocked_app_groups": []
+        }))
+        .is_err());
+
+        // Lenient reader preserves policy metadata if its last custom group was detached
+        let detached = parse_curfew_policy_lenient(&json!({
+            "name": "Detached Policy",
+            "block": false,
+            "blocked_apps": [],
+            "blocked_app_groups": []
+        }));
+        assert_eq!(detached.name, "Detached Policy");
+        assert!(detached.blocked_app_groups.is_empty());
+        assert!(!detached.has_any_action());
+
+        // ScheduleActions with blocked_app_groups only must also be accepted
+        let sched_acts = parse_schedule_actions_opt(Some(&json!({
+            "block": false,
+            "blocked_app_groups": ["preset:video"]
+        })))
+        .expect("valid actions")
+        .expect("some actions");
+        assert!(sched_acts.has_any_action());
+        assert_eq!(sched_acts.blocked_app_groups, vec!["preset:video"]);
+    }
 }
