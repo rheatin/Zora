@@ -2425,7 +2425,7 @@ var viewSpec = {
 				el.className = 'zora-app-item'; el.setAttribute('data-app-key', key);
 				el.innerHTML =
 					'<div class="zora-app-row is-clickable" role="button" tabindex="0"><span class="zora-ico-badge" aria-hidden="true"></span>' +
-					'<div class="zora-app-mid"><div class="zora-app-top"><span class="zora-app-name"></span><span class="z-tag is-mono" data-app="dscp" style="display:none"></span><span class="z-tag zora-apps-sub tabular" data-app="sub" style="display:none"></span><span class="zora-app-bytes mono tabular"></span><span class="zora-app-chev">' + SVG_CHEVRON_RIGHT + '</span></div>' +
+					'<div class="zora-app-mid"><div class="zora-app-top"><span class="zora-app-name"></span><span class="badge-pill mono" data-app="dscp" style="display:none"></span><span class="z-tag zora-apps-sub tabular" data-app="sub" style="display:none"></span><span class="zora-app-bytes mono tabular"></span><span class="zora-app-chev">' + SVG_CHEVRON_RIGHT + '</span></div>' +
 					'<div class="zora-app-track"><div class="zora-app-fill" data-app="fill-dd" style="width:0%"></div><div class="zora-app-fill is-pd" data-app="fill-pd" style="width:0%;display:none"></div><div class="zora-app-fill is-du" data-app="fill-du" style="width:0%;display:none"></div><div class="zora-app-fill is-pu" data-app="fill-pu" style="width:0%;display:none"></div></div>' +
 					'<div class="zora-app-dir mono tabular" data-app="dir" style="display:none"></div></div></div>';
 				var rowEl = el.firstElementChild;
@@ -2440,22 +2440,8 @@ var viewSpec = {
 				if (tmp.firstElementChild && ar.badgeEl && ar.badgeEl.parentNode === ar.rowEl) { ar.rowEl.replaceChild(tmp.firstElementChild, ar.badgeEl); ar.badgeEl = ar.rowEl.firstElementChild; }
 			}
 			setTextIf(ar.nameEl, dispName);
-			if (dscpTag) {
-				setStyleIf(ar.dscpEl, 'display', '');
-				if (dscpTag === 'BLOCK') {
-					setClassIf(ar.dscpEl, 'z-status is-danger mono');
-					if (ar.dscpEl._dscpSig !== 'BLOCK') {
-						ar.dscpEl._dscpSig = 'BLOCK';
-						ar.dscpEl.innerHTML = '<span class="z-status-dot" aria-hidden="true"></span><span>BLOCK</span>';
-					}
-				} else {
-					setClassIf(ar.dscpEl, 'z-tag is-mono');
-					if (ar.dscpEl._dscpSig !== dscpTag) {
-						ar.dscpEl._dscpSig = dscpTag;
-						ar.dscpEl.textContent = dscpTag;
-					}
-				}
-			} else setStyleIf(ar.dscpEl, 'display', 'none');
+			if (dscpTag) { setStyleIf(ar.dscpEl, 'display', ''); setClassIf(ar.dscpEl, 'badge-pill ' + dscpPillCls(dscpTag) + ' mono'); setTextIf(ar.dscpEl, dscpTag); }
+			else setStyleIf(ar.dscpEl, 'display', 'none');
 			if (appDevs.length) { setStyleIf(ar.subEl, 'display', ''); setTextIf(ar.subEl, T('apps.dev_count', { n: appDevs.length })); }
 			else setStyleIf(ar.subEl, 'display', 'none');
 			if (isMins) {
@@ -2769,7 +2755,7 @@ var viewSpec = {
 			/* space #12: compact default-collapsed direct rules & app blocks sit above marked flows for quick glance */
 			rules.length ? ('<details class="zora-qos-fold" data-qos-fold="rules"' + (self._qosFoldOpen && self._qosFoldOpen.rules ? ' open' : '') + '><summary class="zora-qos-sec-head zora-qos-fold-sum"><span class="zora-qos-sec-title">' + Ltxt('直连规则', 'Direct Rules') + '</span><span class="zora-qos-sec-meta"><span>' + rules.length + '</span><span class="zora-qos-fold-chev" aria-hidden="true">▸</span></span></summary>' +
 				hRow('zora-audit-list zora-qos-fold-body', rules.slice(0, 8).map(function(r) {
-					return '<div class="zora-audit-row"><span class="z-tag is-mono">' + esc(String(r.cls || '-').toUpperCase()) + '</span><span class="mono zora-audit-ip">' + esc(r.tag || '-') + '</span><span class="zora-muted-note mono tabular">' + Number(r.packets || 0) + ' pkts · ' + fmtBytes(r.bytes || 0) + '</span></div>';
+					return '<div class="zora-audit-row">' + hBadge(String(r.cls || '-').toUpperCase(), dscpPillCls(r.cls) + ' mono') + '<span class="mono zora-audit-ip">' + esc(r.tag || '-') + '</span><span class="zora-muted-note mono tabular">' + Number(r.packets || 0) + ' pkts · ' + fmtBytes(r.bytes || 0) + '</span></div>';
 				})) + '</details>') : '',
 			blkRules.length ? ('<details class="zora-qos-fold" data-qos-fold="blocks"' + (self._qosFoldOpen && self._qosFoldOpen.blocks ? ' open' : '') + '><summary class="zora-qos-sec-head zora-qos-fold-sum"><span class="zora-qos-sec-title">' + Ltxt('应用封禁', 'App Blocks') + '</span><span class="zora-qos-sec-meta"><span>' + blkRules.length + '</span><span class="zora-qos-fold-chev" aria-hidden="true">▸</span></span></summary>' +
 				hRow('zora-audit-list zora-qos-fold-body', blkRules.slice(0, 8).map(function(r) {
@@ -2793,7 +2779,7 @@ var viewSpec = {
 				var fGeoHtml = (fGeoRaw || fCc) ? fmtGeoHtml(fGeoRaw, fCc) : '';
 				var proto = String(f.proto || f.network || '').toUpperCase(), rowTitle = (proto ? proto + ' ' : '') + String(f.src || '') + ' → ' + dstLabel + (fDom ? (' (' + fDom + ')') : '') + (fGeo ? (' · ' + fGeo) : '');
 				return hRow('zora-audit-row', [
-					'<span class="z-tag is-mono">' + esc(dscpName) + '</span>',
+					hBadge(dscpName, dscpPillCls(dscpName) + ' mono'),
 					'<span class="mono zora-qos-flow-target">' + esc(target) + '</span>',
 					fGeoHtml ? ('<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;min-width:0;">' + fGeoHtml + '</span>') : '',
 					'<span class="zora-qos-flow-bytes mono tabular">' + esc(fmtBytesCompact(f.bytes || 0)) + '</span>'

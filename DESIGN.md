@@ -15,6 +15,7 @@ Hierarchy comes from **surface depth, specular top/bottom rim light, and materia
 | **Brand Accent** | `--accent`, `--accent-bright`, `--accent-rgb`, `--accent-soft`, `--accent-glow` | **Active interactive controls only**: enabled switches, selected toggle/filter pills, primary CTA buttons, active tabs/segments, focus rings. | Turning enabled controls or active toggles green (`--ok`); tinting static containers. |
 | **Semantic Status** | `--ok`, `--warn`, `--danger` (`*-soft` only for subtle hover/dot halos) | **Passive telemetry, health, route, or destructive warnings only** — rendered via luminous `6px` pinpoint dots, icons, or compact text. | Full-box colored background floods (e.g. warning/info/error banners stay neutral frosted material). |
 | **Traffic Series** | `--direct-down`, `--proxy-down`, `--direct-up`, `--proxy-up`, `--wg-color` | 4-way throughput charts, timelines, and tunnel legends (calibrated per `data-zora-palette`). | Reusing chart hues for generic UI badges or controls. |
+| **DSCP Priority Tiers** | `.badge-pill.is-dscp-*` (`--ok`, `--accent`, `--ink-muted`, `--warn`, `rgba(148, 163, 184, 0.10)`) | **5-tier QoS DSCP priority pills** (`EF/CS5`, `CS4/AF41`, `CS0`, `AF11/CS2`, `CS1`) in QoS & Apps views so priority tiers stay scannable at a glance alongside the HFSC/CAKE tier bar. | Flattening DSCP priority tags into neutral `.z-tag` pills or reusing tier tints for generic metadata. |
 
 ---
 
