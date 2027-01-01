@@ -15,6 +15,7 @@ Router for repository rules and hard-won lessons. Keep this file small; put doma
 
 | When touching | Read |
 |---|---|
+| UI design language, tokens, components, dual-material, typography, copy, motion | [DESIGN.md](DESIGN.md) |
 | `luci-theme-zora/`, CSS, popovers/selects, dividers, icons, i18n, `rpcd` ACLs | [docs/traps/ui.md](docs/traps/ui.md) |
 | `nftables`, `dnsmasq`, QoS/DSCP, `honk`/proxy shaping, AppID, `zora-ebpf`, `dns_fallback.rs`, `zora-ctnetlink` | [docs/traps/kernel-ebpf.md](docs/traps/kernel-ebpf.md) |
 | `zorad/` state/SQLite/timers/device lifecycle, workspace layout, musl/APK packaging, router deploy/restart | [docs/traps/daemon-deploy.md](docs/traps/daemon-deploy.md) |
