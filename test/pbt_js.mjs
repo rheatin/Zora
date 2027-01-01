@@ -3004,7 +3004,9 @@ check('P6.23 Dashboard header-left 3-tier primitives: live status, unified badge
 	assert.ok(widgetsSrc.includes("role: 'status', tabindex: '0'") && widgetsSrc.includes("pill.setAttribute('data-tip', fullTip)"), 'Domains health status must keep role/tabindex/data-tip');
 	// Mode/engine/status tier: unified DESIGN.md .z-status + .z-tag + .z-banner primitives.
 	assert.ok(overviewSrc.includes("'id': 'zora-wan-mode', 'class': 'z-status is-accent'") && overviewSrc.includes("setClassIf(wanModeEl, 'z-status ' + wmTone)") && !/zora-wan-mode[^\n]*zora-card-status/.test(overviewSrc), 'Clients #zora-wan-mode must use .z-status + .z-status-dot');
-	assert.ok(/\.z-status\s*\{[^}]*height:\s*20px[^}]*border-radius:\s*var\(--radius-pill\)[^}]*font-size:\s*var\(--fs-xs\)/.test(css), 'canonical .z-status must be 20px pill with fs-xs');
+	assert.ok(/--fs-pill:\s*10px/.test(css), ':root must define --fs-pill: 10px');
+	assert.ok(/\.z-status\s*\{[^}]*height:\s*20px[^}]*border-radius:\s*var\(--radius-pill\)[^}]*font-size:\s*var\(--fs-pill\)[^}]*text-box:\s*trim-both cap alphabetic/.test(css), 'canonical .z-status must be 20px pill with fs-pill and text-box optical centering');
+	assert.ok(/\.z-status\s*>\s*span:not\(\.z-status-dot\)\s*\{[^}]*padding-block:\s*2\.5px[^}]*text-box:\s*trim-both cap alphabetic/.test(css), '.z-status label span must pair text-box-trim with symmetric padding-block descender guard');
 	assert.ok(/\.z-banner\.is-compact,\s*\.bento-card\s+\.z-banner/.test(css), 'compact .z-banner rule for Bento cards missing');
 	for (const id of ['zora-pm-engine-badge', 'zora-lf-mode', 'zora-ad-mode', 'zora-orb-upd-pill']) {
 		assert.ok((overviewSrc + widgetsSrc + proxySrc).includes(id), `mode/engine badge missing: ${id}`);

@@ -13,7 +13,7 @@ Hierarchy comes from **surface depth, specular top/bottom rim light, and materia
 | Channel | Tokens | Strict Role | Forbidden |
 |---|---|---|---|
 | **Brand Accent** | `--accent`, `--accent-bright`, `--accent-rgb`, `--accent-soft`, `--accent-glow` | **Active interactive controls only**: enabled switches, selected toggle/filter pills, primary CTA buttons, active tabs/segments, focus rings. | Turning enabled controls or active toggles green (`--ok`); tinting static containers. |
-| **Semantic Status** | `--ok`, `--warn`, `--danger` (`*-soft` only for subtle hover/dot halos) | **Passive telemetry, health, route, or destructive warnings only** — rendered via luminous `6px` pinpoint dots, icons, or compact text. | Full-box colored background floods (e.g. warning/info/error banners stay neutral frosted material). |
+| **Semantic Status** | `--ok`, `--warn`, `--danger` (`*-soft` only for subtle hover/dot halos) | **Passive telemetry, health, route, or destructive warnings only** — rendered via luminous pinpoint dots (`5px` in `.z-status`, `7px` in `.z-banner`), icons, or compact text. | Full-box colored background floods (e.g. warning/info/error banners stay neutral frosted material). |
 | **Traffic Series** | `--direct-down`, `--proxy-down`, `--direct-up`, `--proxy-up`, `--wg-color` | 4-way throughput charts, timelines, and tunnel legends (calibrated per `data-zora-palette`). | Reusing chart hues for generic UI badges or controls. |
 | **DSCP Priority Tiers** | `.badge-pill.is-dscp-*` (`--ok`, `--accent`, `--ink-muted`, `--warn`, `rgba(148, 163, 184, 0.10)`) | **5-tier QoS DSCP priority pills** (`EF/CS5`, `CS4/AF41`, `CS0`, `AF11/CS2`, `CS1`) in QoS & Apps views so priority tiers stay scannable at a glance alongside the HFSC/CAKE tier bar. | Flattening DSCP priority tags into neutral `.z-tag` pills or reusing tier tints for generic metadata. |
 
@@ -53,7 +53,7 @@ Every component must render natively across the full matrix of **Surface × Mode
 
 ## 3. Typography & Copy Hygiene
 
-### 6-Tier Font-Size Scale
+### 7-Tier Font-Size Scale
 
 | Token | Size | Usage |
 |---|---|---|
@@ -61,10 +61,11 @@ Every component must render natively across the full matrix of **Surface × Mode
 | `--fs-drawer` | `16px` | Drawer & modal titles |
 | `--fs-title` | `14px` | Card titles, section headers |
 | `--fs-base` | `13px` | Primary body text, inputs, standard buttons, list labels |
-| `--fs-sm` | `12px` | Secondary labels, compact controls (`is-sm`/`is-xs`), chips, descriptions |
-| `--fs-xs` (alias `--fs-micro`) | `11px` | Status capsules, metadata tags, chart ticks, timestamps, micro-hints |
+| `--fs-sm` | `12px` | Secondary labels, compact controls (`is-sm`/`is-xs`), descriptions |
+| `--fs-xs` (alias `--fs-micro`) | `11px` | Removable chips (`.z-chip`), chart ticks, timestamps, micro-hints |
+| `--fs-pill` | `10px` | Status capsules (`.z-status`), static metadata tags (`.z-tag`), DSCP/status badges (`.badge-pill`) inside `20px` containers (~4.5px top/bottom breathing room) |
 
-- **Banned off-scale sizes**: `9.5px`, `10.5px`, `11.5px`, `12.5px`, `13.5px`, `14.5px` (and ad-hoc `10px`). Always bind to one of the 6 scale tokens.
+- **Banned off-scale sizes**: `9.5px`, `10.5px`, `11.5px`, `12.5px`, `13.5px`, `14.5px`. Always bind to one of the 7 scale tokens.
 
 ### 3-Tier Font-Weight & 3-Tier Text Ink
 
@@ -87,11 +88,16 @@ Users should recognize whether an element is **status**, **static metadata**, **
 
 | # | Primitive | Class(es) | Radius | Height | Font | Material & Interaction |
 |---|---|---|---|---|---|---|
-| **①** | **Status Indicator** | `.z-status` + `.z-status-dot` | `999px` | `20px` | `11px` / `600` | Neutral frosted capsule (`--surface-recessed` + top specular edge) + `6px` luminous semantic dot (`.is-ok`, `.is-accent`, `.is-warn`, `.is-danger`, `.is-muted`). **Non-interactive.** |
-| **②** | **Static Metadata Tag** | `.z-tag` | `6px` | `20px` | `11px` / `500` | Flat `--surface-recessed`, borderless, `--ink-secondary`. Neutral gray only — never competes with status or buttons. **Non-interactive.** |
-| **③** | **Removable Chip** | `.z-chip`, `.z-chip.is-grp` | `8px` | `24px` | `12px` / `500` | Includes `.zora-chip-x` close button. Single item: calm matte `--surface-recessed` + `--hairline`. App Group (`.is-grp`): elevated optical-sheen glass (`--btn-ghost-bg`, `--pill-sheen`, `--btn-ghost-border`, `--btn-ghost-shadow`) + `12px` neutral layers SVG icon + muted count — **zero color flood**. |
+| **①** | **Status Indicator** | `.z-status` + `.z-status-dot` | `999px` | `20px` | `10px` (`--fs-pill`) / `600` | Neutral frosted capsule (`--surface-recessed` + top specular edge, `padding: 0 8.5px`) + crisp `5px` luminous semantic dot (`0 0 3.5px` glow; `.is-ok`, `.is-accent`, `.is-warn`, `.is-danger`, `.is-muted`). **Non-interactive.** |
+| **②** | **Static Metadata Tag** | `.z-tag` | `6px` | `20px` | `10px` (`--fs-pill`) / `500` | Flat `--surface-recessed`, borderless, `padding: 0 7.5px`, `--ink-secondary`. Neutral gray only — never competes with status or buttons. **Non-interactive.** |
+| **③** | **Removable Chip** | `.z-chip`, `.z-chip.is-grp` | `8px` | `24px` | `11px` (`--fs-xs`) / `500` | `padding: 0 9px`, includes `.zora-chip-x` close button. Single item: calm matte `--surface-recessed` + `--hairline`. App Group (`.is-grp`): elevated optical-sheen glass (`--btn-ghost-bg`, `--pill-sheen`, `--btn-ghost-border`, `--btn-ghost-shadow`) + `12px` neutral layers SVG icon + muted count — **zero color flood**. |
 | **④** | **Filter / Toggle Pill** | `.z-pill-toggle` / `.micro-pill` (toggle) | `999px` | `28px` / `24px` | `12px` / `400`–`500` | Interactive filter or state toggle. Active state uses `--accent` tinted glass (never green for generic toggles). |
 | **⑤** | **Action Button** | `.btn-tactile`, `.btn-ghost` | `999px` | `34px` / `28px` / `24px` | `13px` / `12px` | Strict 6 semantic roles & 3 heights (below). **Never use `.micro-pill` as a CTA button.** |
+
+### Optical Vertical Centering (`text-box-trim`) Contract
+
+- Apply `text-box: trim-both cap alphabetic` to `.z-status`, `.z-status > span:not(.z-status-dot)`, `.z-tag` (and `.z-tag > span`), `.badge-pill` / `.status-pill` (`10px`, `padding: 0 8px`), and `.z-chip` (and `.z-chip > span`) so asymmetric top leading in `Segoe UI`, `SF Pro`, and `PingFang SC` is trimmed away and glyphs optically center identically to geometric dots (`.z-status-dot`).
+- **Zero descender clipping**: On `.z-status > span:not(.z-status-dot)` (which carries `overflow: hidden; text-overflow: ellipsis` for tight headers), pair `text-box: trim-both cap alphabetic` with symmetric `padding-block: 2.5px` so Latin descenders (`g, y, p, q, j`) never clip. On `20px` outer containers (`.z-status`, `.z-tag`, `.badge-pill`), ~5px of vertical clearance separates the trimmed `10px` cap-height from the container edges, so `overflow: hidden` on the outer box cannot clip descenders.
 
 ### Action Button Roles (`.btn-tactile` / `.btn-ghost`)
 
