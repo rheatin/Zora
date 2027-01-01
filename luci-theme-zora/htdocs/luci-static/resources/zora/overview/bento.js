@@ -18,8 +18,8 @@ return baseclass.extend({
 		this.editToolbarEl.innerHTML =
 			hRow('bento-edit-tb-left', ['<span class="bento-edit-spark">' + SVG_BENTO_GRID + '</span>', '<div><div class="bento-edit-tb-title">' + esc(T('studio.editing_title')) + '</div><div class="bento-edit-tb-sub">' + esc(T('studio.editing_sub')) + '</div></div>']) +
 			hRow('bento-edit-tb-actions', [
-				hBtn('btn-tactile', '+ ' + esc(Ltxt('添加模块', 'Add Widget')), { id: 'zora-bento-add-btn' }),
-				hBtn('btn-ghost', esc(T('studio.reset_layout')), { id: 'zora-bento-reset-btn' }),
+				hBtn('btn-tactile is-primary', esc(Ltxt('添加模块', 'Add Widget')), { id: 'zora-bento-add-btn' }),
+				hBtn('btn-ghost is-danger-txt', esc(T('studio.reset_layout')), { id: 'zora-bento-reset-btn' }),
 				hBtn('btn-tactile is-primary', esc(T('studio.done_editing')), { id: 'zora-bento-done-btn' })
 			]);
 		this.editToolbarEl.querySelector('#zora-bento-add-btn').addEventListener('click', function() { self.openWidgetDrawer(); });

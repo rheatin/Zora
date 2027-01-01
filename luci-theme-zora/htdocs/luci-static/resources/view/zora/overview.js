@@ -918,7 +918,7 @@ var viewSpec = {
 						searchIco,
 						E('input', {
 							'type': 'text', 'class': 'zora-bare-input', 'id': 'zora-cl-search',
-							'placeholder': Ltxt('搜索终端名称 / IP / MAC...', 'Search name / IP / MAC...'), 'autocomplete': 'off', 'value': self.clientsQuery || '',
+							'placeholder': Ltxt('搜索终端名称 / IP / MAC…', 'Search name / IP / MAC…'), 'autocomplete': 'off', 'value': self.clientsQuery || '',
 							'input': function(ev) { self.clientsQuery = ev.target.value || ''; self.updateClientsHeader(); self.updateClientsWidget(); },
 							'keydown': function(ev) {
 								if (ev.key === 'Escape') { ev.stopPropagation(); self.clientsQuery = ''; self.clientsSearchOpen = false; ev.target.value = ''; self.updateClientsHeader(); self.updateClientsWidget(); }
@@ -2348,7 +2348,7 @@ var viewSpec = {
 						var badgeHtml = zicons.appBadgeHTML(rawApp, ap.class || '', 16, 'is-micro').replace(/\s+title="[^"]*"/, '');
 						return '<span class="zora-apps-inline-ico" aria-hidden="true">' + badgeHtml + '</span>';
 					}).join('') +
-					(ent.appTotal > 3 ? '<span class="zora-apps-more-pill mono tabular" aria-hidden="true">+' + (ent.appTotal - 3) + '</span>' : '') +
+					(ent.appTotal > 3 ? '<span class="z-tag zora-apps-more-pill is-mono" aria-hidden="true">+' + (ent.appTotal - 3) + '</span>' : '') +
 				'</span>' : '';
 				/* space #10A: keep the top row light; inline icons sit right-aligned on the bottom meta line */
 				var appBottomHtml = (dDirHtml || appIconsHtml) ? ('<div class="zora-app-bottom">' +
@@ -2425,7 +2425,7 @@ var viewSpec = {
 				el.className = 'zora-app-item'; el.setAttribute('data-app-key', key);
 				el.innerHTML =
 					'<div class="zora-app-row is-clickable" role="button" tabindex="0"><span class="zora-ico-badge" aria-hidden="true"></span>' +
-					'<div class="zora-app-mid"><div class="zora-app-top"><span class="zora-app-name"></span><span class="badge-pill mono" data-app="dscp" style="display:none"></span><span class="zora-apps-sub tabular" data-app="sub" style="display:none"></span><span class="zora-app-bytes mono tabular"></span><span class="zora-app-chev">' + SVG_CHEVRON_RIGHT + '</span></div>' +
+					'<div class="zora-app-mid"><div class="zora-app-top"><span class="zora-app-name"></span><span class="z-tag is-mono" data-app="dscp" style="display:none"></span><span class="z-tag zora-apps-sub tabular" data-app="sub" style="display:none"></span><span class="zora-app-bytes mono tabular"></span><span class="zora-app-chev">' + SVG_CHEVRON_RIGHT + '</span></div>' +
 					'<div class="zora-app-track"><div class="zora-app-fill" data-app="fill-dd" style="width:0%"></div><div class="zora-app-fill is-pd" data-app="fill-pd" style="width:0%;display:none"></div><div class="zora-app-fill is-du" data-app="fill-du" style="width:0%;display:none"></div><div class="zora-app-fill is-pu" data-app="fill-pu" style="width:0%;display:none"></div></div>' +
 					'<div class="zora-app-dir mono tabular" data-app="dir" style="display:none"></div></div></div>';
 				var rowEl = el.firstElementChild;
@@ -2440,8 +2440,22 @@ var viewSpec = {
 				if (tmp.firstElementChild && ar.badgeEl && ar.badgeEl.parentNode === ar.rowEl) { ar.rowEl.replaceChild(tmp.firstElementChild, ar.badgeEl); ar.badgeEl = ar.rowEl.firstElementChild; }
 			}
 			setTextIf(ar.nameEl, dispName);
-			if (dscpTag) { setStyleIf(ar.dscpEl, 'display', ''); setClassIf(ar.dscpEl, 'badge-pill ' + dscpPillCls(dscpTag) + ' mono'); setTextIf(ar.dscpEl, dscpTag); }
-			else setStyleIf(ar.dscpEl, 'display', 'none');
+			if (dscpTag) {
+				setStyleIf(ar.dscpEl, 'display', '');
+				if (dscpTag === 'BLOCK') {
+					setClassIf(ar.dscpEl, 'z-status is-danger mono');
+					if (ar.dscpEl._dscpSig !== 'BLOCK') {
+						ar.dscpEl._dscpSig = 'BLOCK';
+						ar.dscpEl.innerHTML = '<span class="z-status-dot" aria-hidden="true"></span><span>BLOCK</span>';
+					}
+				} else {
+					setClassIf(ar.dscpEl, 'z-tag is-mono');
+					if (ar.dscpEl._dscpSig !== dscpTag) {
+						ar.dscpEl._dscpSig = dscpTag;
+						ar.dscpEl.textContent = dscpTag;
+					}
+				}
+			} else setStyleIf(ar.dscpEl, 'display', 'none');
 			if (appDevs.length) { setStyleIf(ar.subEl, 'display', ''); setTextIf(ar.subEl, T('apps.dev_count', { n: appDevs.length })); }
 			else setStyleIf(ar.subEl, 'display', 'none');
 			if (isMins) {
@@ -2755,14 +2769,16 @@ var viewSpec = {
 			/* space #12: compact default-collapsed direct rules & app blocks sit above marked flows for quick glance */
 			rules.length ? ('<details class="zora-qos-fold" data-qos-fold="rules"' + (self._qosFoldOpen && self._qosFoldOpen.rules ? ' open' : '') + '><summary class="zora-qos-sec-head zora-qos-fold-sum"><span class="zora-qos-sec-title">' + Ltxt('直连规则', 'Direct Rules') + '</span><span class="zora-qos-sec-meta"><span>' + rules.length + '</span><span class="zora-qos-fold-chev" aria-hidden="true">▸</span></span></summary>' +
 				hRow('zora-audit-list zora-qos-fold-body', rules.slice(0, 8).map(function(r) {
-					return '<div class="zora-audit-row">' + hBadge(String(r.cls || '-').toUpperCase(), dscpPillCls(r.cls) + ' mono') + '<span class="mono zora-audit-ip">' + esc(r.tag || '-') + '</span><span class="zora-muted-note mono tabular">' + Number(r.packets || 0) + ' pkts · ' + fmtBytes(r.bytes || 0) + '</span></div>';
+					return '<div class="zora-audit-row"><span class="z-tag is-mono">' + esc(String(r.cls || '-').toUpperCase()) + '</span><span class="mono zora-audit-ip">' + esc(r.tag || '-') + '</span><span class="zora-muted-note mono tabular">' + Number(r.packets || 0) + ' pkts · ' + fmtBytes(r.bytes || 0) + '</span></div>';
 				})) + '</details>') : '',
 			blkRules.length ? ('<details class="zora-qos-fold" data-qos-fold="blocks"' + (self._qosFoldOpen && self._qosFoldOpen.blocks ? ' open' : '') + '><summary class="zora-qos-sec-head zora-qos-fold-sum"><span class="zora-qos-sec-title">' + Ltxt('应用封禁', 'App Blocks') + '</span><span class="zora-qos-sec-meta"><span>' + blkRules.length + '</span><span class="zora-qos-fold-chev" aria-hidden="true">▸</span></span></summary>' +
 				hRow('zora-audit-list zora-qos-fold-body', blkRules.slice(0, 8).map(function(r) {
 					var sObj = parseSchedule(r.schedule, r.schedule_str), actNow = r.active_now !== false;
 					var target = (formatAppName(r.app) || r.app || Ltxt('整机', 'Device')) + (r.ip ? (' · ' + r.ip) : '');
-					var stPill = sObj ? hBadge(T(actNow ? 'da.sched_blocking' : 'da.sched_waiting'), (actNow ? 'is-danger' : 'is-warn') + ' tabular') : hBadge('BLOCK', 'is-danger mono');
-					var schedPill = sObj ? ('<span class="zora-qos-sched-pill ' + (actNow ? 'is-active' : 'is-waiting') + ' mono tabular" title="' + esc(fmtScheduleDays(sObj.days)) + '">' + SVG_CLOCK + '<span>' + esc(fmtScheduleRange(sObj)) + '</span></span>') : ('<span class="zora-muted-note">' + esc(T('da.sched_always')) + '</span>');
+					var stTone = (!sObj || actNow) ? 'is-danger' : 'is-warn';
+					var stTxt = sObj ? T(actNow ? 'da.sched_blocking' : 'da.sched_waiting') : 'BLOCK';
+					var stPill = '<span class="z-status ' + stTone + (sObj ? ' tabular' : ' mono') + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(stTxt) + '</span></span>';
+					var schedPill = sObj ? ('<span class="z-tag is-mono" title="' + esc(fmtScheduleDays(sObj.days)) + '">' + SVG_CLOCK + '<span>' + esc(fmtScheduleRange(sObj)) + '</span></span>') : ('<span class="z-tag">' + esc(T('da.sched_always')) + '</span>');
 					return '<div class="zora-audit-row">' + stPill + (r.app ? zicons.appBadgeHTML(r.app, '', 18, 'is-micro') : '') + '<span class="mono zora-audit-ip">' + esc(target) + '</span>' + schedPill + '</div>';
 				})) + '</details>') : '',
 			'<div class="zora-qos-sec-head"><span class="zora-qos-sec-title">' + Ltxt('标记流量', 'Marked Flows') + '</span><span class="zora-qos-sec-meta">' + topFlows.length + ' / ' + markedTotal + '</span></div>',
@@ -2777,7 +2793,7 @@ var viewSpec = {
 				var fGeoHtml = (fGeoRaw || fCc) ? fmtGeoHtml(fGeoRaw, fCc) : '';
 				var proto = String(f.proto || f.network || '').toUpperCase(), rowTitle = (proto ? proto + ' ' : '') + String(f.src || '') + ' → ' + dstLabel + (fDom ? (' (' + fDom + ')') : '') + (fGeo ? (' · ' + fGeo) : '');
 				return hRow('zora-audit-row', [
-					hBadge(dscpName, dscpPillCls(dscpName) + ' mono'),
+					'<span class="z-tag is-mono">' + esc(dscpName) + '</span>',
 					'<span class="mono zora-qos-flow-target">' + esc(target) + '</span>',
 					fGeoHtml ? ('<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;min-width:0;">' + fGeoHtml + '</span>') : '',
 					'<span class="zora-qos-flow-bytes mono tabular">' + esc(fmtBytesCompact(f.bytes || 0)) + '</span>'
@@ -2913,7 +2929,7 @@ var viewSpec = {
 	handleSync: function(btn) {
 		var self = this;
 		if (btn) btn.disabled = true;
-		toast(Ltxt('正在刷新防火墙规则...', 'Syncing firewall rules...'));
+		toast(Ltxt('正在刷新防火墙规则…', 'Syncing firewall rules…'));
 		return zrpc.callSync().then(function() {
 			toast(Ltxt('防火墙规则已刷新同步', 'Firewall rules synced'), 'ok');
 			return Promise.all([self.fetchAllDashboardData(true), safeCall(zrpc.callSelfCheck())]);
@@ -3149,7 +3165,7 @@ var viewSpec = {
 			ev.stopPropagation();
 			var origTxt = btn.textContent;
 			btn.disabled = true;
-			btn.textContent = Ltxt('检测中…', 'Detecting...');
+			btn.textContent = Ltxt('检测中…', 'Detecting…');
 			Promise.resolve(self.reprobeCapabilities({ force: true, toast: true })).finally(function() {
 				if (btn && btn.isConnected) {
 					btn.disabled = false;

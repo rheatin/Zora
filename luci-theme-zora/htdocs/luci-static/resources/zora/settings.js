@@ -376,7 +376,8 @@ var settingsProto = {
 		if (!el) return;
 		window._zoraSettingsAnchor = null;
 		requestAnimationFrame(function() {
-			try { el.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { try { el.scrollIntoView(); } catch (e2) {} }
+			var behavior = dom.prefersReducedMotion() ? 'auto' : 'smooth';
+			try { el.scrollIntoView({ behavior: behavior, block: 'start' }); } catch (e) { try { el.scrollIntoView(); } catch (e2) {} }
 			el.classList.remove('zora-anchor-flash');
 			void el.offsetWidth;
 			el.classList.add('zora-anchor-flash');
@@ -393,7 +394,8 @@ var settingsProto = {
 		window.__zoraPendingSettingsFocus = null;
 		var wrap = (el.closest && el.closest('.zora-field, .switch-row, .zora-compact-row')) || el;
 		requestAnimationFrame(function() {
-			try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) { try { el.scrollIntoView(); } catch (e2) {} }
+			var behavior = dom.prefersReducedMotion() ? 'auto' : 'smooth';
+			try { el.scrollIntoView({ behavior: behavior, block: 'center' }); } catch (e) { try { el.scrollIntoView(); } catch (e2) {} }
 			try {
 				if (!el.disabled && typeof el.focus === 'function') el.focus({ preventScroll: true });
 			} catch (e) {

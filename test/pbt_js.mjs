@@ -6409,6 +6409,71 @@ await checkAsync('P6.58 Choreographed module drawer, QoS App Groups card, and Gu
 	}
 });
 
+check('P6.59 Design System v1 invariants: DESIGN.md, dual-material primitives, zero undefined tokens, zero "+" action prefixes, and smooth storage details', () => {
+	const designPath = path.join(REPO_ROOT, 'DESIGN.md');
+	const agentsSrc = fs.readFileSync(path.join(REPO_ROOT, 'AGENTS.md'), 'utf8');
+	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
+
+	// 1) DESIGN.md exists and AGENTS.md links to it
+	assert.ok(fs.existsSync(designPath) && fs.statSync(designPath).size > 0, 'DESIGN.md must exist and be non-empty');
+	assert.ok(agentsSrc.includes('[DESIGN.md](DESIGN.md)'), 'AGENTS.md must link to [DESIGN.md](DESIGN.md)');
+
+	// 2) Zero banned undefined CSS tokens in cascade.css
+	for (const banned of ['var(--ink-tertiary', 'var(--border-subtle', 'var(--surface-raised', 'var(--surface-panel']) {
+		assert.ok(!cssSrc.includes(banned), `cascade.css must not reference undefined token ${banned}`);
+	}
+
+	// 3) Dual-material primitive tokens across flat (before liquid section) and liquid modes, plus canonical primitive rules
+	const liquidIdx = cssSrc.indexOf('html[data-zora-surface="liquid"]');
+	assert.ok(liquidIdx > 0, 'cascade.css must define html[data-zora-surface="liquid"]');
+	const flatSlice = cssSrc.slice(0, liquidIdx);
+	const liquidSlice = cssSrc.slice(liquidIdx);
+	for (const tok of ['--z-sheen-bg:', '--z-sheen-border:', '--z-sheen-shadow:', '--z-banner-bg:', '--z-banner-shadow:']) {
+		const flatHits = flatSlice.split(tok).length - 1;
+		const liquidHits = liquidSlice.split(tok).length - 1;
+		assert.ok(flatHits >= 2, `cascade.css flat mode must define ${tok} for light & dark (found ${flatHits})`);
+		assert.ok(liquidHits >= 2, `cascade.css liquid mode must define ${tok} for light & dark (found ${liquidHits})`);
+	}
+	for (const sel of ['.z-status {', '.z-status-dot {', '.z-tag {', '.z-chip {', '.z-chip.is-grp {', '.z-banner {', '.z-banner-dot {', '.z-empty']) {
+		assert.ok(cssSrc.includes(sel), `cascade.css must define canonical primitive selector ${sel}`);
+	}
+	// .z-banner must not flood background with soft semantic tints
+	const bannerRules = cssSrc.match(/\.z-banner[^{]*\{[^}]*\}/g) || [];
+	assert.ok(bannerRules.length >= 2, 'cascade.css must contain .z-banner rules');
+	for (const rule of bannerRules) {
+		for (const flood of ['--ok-soft', '--warn-soft', '--danger-soft', '--accent-soft']) {
+			assert.ok(!rule.includes(flood), `.z-banner rule must not flood background with ${flood}: ${rule}`);
+		}
+	}
+
+	// 4) Zero literal "+ " action prefixes on buttons/labels in i18n, bento, and settings modules
+	const actionFiles = [
+		'zora/i18n.js',
+		'zora/overview/bento.js',
+		'zora/settings/guard.js',
+		'zora/settings/qos.js',
+		'zora/settings/feeds.js',
+		'zora/settings/notify.js',
+		'zora/settings/wg.js'
+	];
+	const bannedPrefixes = [
+		'+ 添加', '+ 新增', '+ 新建', '+ 放行', '+ 一键', '+ 下载',
+		'+ Add ', '+ New ', '+ Allow', '+ Download', '+ Manage '
+	];
+	for (const rel of actionFiles) {
+		const src = fs.readFileSync(path.join(RESOURCES_DIR, rel), 'utf8');
+		for (const pfx of bannedPrefixes) {
+			assert.ok(!src.includes(`'${pfx}`) && !src.includes(`"${pfx}`), `${rel} must not contain literal action prefix "${pfx}"`);
+		}
+	}
+
+	// 5) menu-zora.js binds smooth <details> animation on .zora-storage-details
+	const smoothMatch = menuSrc.match(/function\s+bindSmoothDetails\s*\([^)]*\)\s*\{[\s\S]*?\n\}/);
+	assert.ok(smoothMatch, 'menu-zora.js must define bindSmoothDetails()');
+	assert.ok(smoothMatch[0].includes('zora-storage-details'), 'menu-zora.js bindSmoothDetails() must include zora-storage-details');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

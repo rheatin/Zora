@@ -114,7 +114,7 @@ function matchTokens(key, tokens) {
 function makeSearchRow(tag, wrapCls, inputCls, totalCount) {
 	var wrap = mkEl(tag, wrapCls);
 	var ico = mkEl('span', 'zora-cselect-search-ico', { 'aria-hidden': 'true', html: SVG_SEARCH });
-	var input = mkEl('input', inputCls, { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: Ltxt('搜索选项…', 'Search options...'), 'aria-label': Ltxt('搜索选项', 'Search options') });
+	var input = mkEl('input', inputCls, { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: Ltxt('搜索选项…', 'Search options…'), 'aria-label': Ltxt('搜索选项', 'Search options') });
 	var count = mkEl('span', 'zora-cselect-search-count', { text: String(totalCount) });
 	var clear = mkEl('button', 'zora-cselect-search-clear', { type: 'button', hidden: true, 'aria-label': Ltxt('清空搜索', 'Clear search'), html: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>' });
 	wrap.appendChild(ico); wrap.appendChild(input); wrap.appendChild(count); wrap.appendChild(clear);
@@ -738,7 +738,7 @@ function buildOverlayMarkup(ver, hasCore) {
 		? (grp('zora-studio-lbl-poll', T('studio.poll_interval'), segBtns('data-zora-set-poll', [['1', '1s'], ['2', '2s'], ['5', '5s'], ['10', '10s']])) +
 			grp('zora-studio-lbl-slow-poll', T('studio.slow_poll_interval'), segBtns('data-zora-set-slow-poll', [['5', '5s'], ['15', '15s'], ['30', '30s']])) +
 			'<div class="switch-row"><div class="switch-info"><span class="switch-title" id="zora-studio-lbl-bento-title">' + escHtml(Ltxt('首页布局', 'Home Layout')) + '</span><span class="switch-desc" id="zora-studio-lbl-bento-desc">' + escHtml(Ltxt('重置所有卡片列宽、行高与显隐状态', 'Reset card widths, heights, and visibility')) + '</span></div>' +
-			'<button type="button" class="btn-tactile" id="zora-studio-reset-bento">' + escHtml(T('studio.reset_layout')) + '</button></div>')
+			'<button type="button" class="btn-ghost is-danger-txt" id="zora-studio-reset-bento">' + escHtml(T('studio.reset_layout')) + '</button></div>')
 		: '';
 	return '<div class="zora-tooltip" id="zora-tooltip" role="tooltip"></div><div class="glass-scrim" id="zora-scrim"></div>' +
 		'<div class="cmd-palette glass-overlay-panel" id="zora-cmd-palette" hidden role="dialog" aria-modal="true" aria-label="Command Palette"><div class="cmd-input-row">' +
@@ -919,7 +919,7 @@ function initFrostedWallpaper() {
 function bindSmoothDetails() {
 	if (window.__zoraSmoothDetailsInit) return;
 	window.__zoraSmoothDetailsInit = true;
-	var DET_SEL = 'details.zora-qos-fold, details.zora-ts-app, details.zora-ts-app-dev, details.zora-ts-fold, details.zora-ep-ref, details.zora-wdg-dep-det, details.zora-pal-custom-panel, details.zora-mod-perms-fold, details.zora-insp-id-fold, details.zora-cat-legacy-details';
+	var DET_SEL = 'details.zora-qos-fold, details.zora-ts-app, details.zora-ts-app-dev, details.zora-ts-fold, details.zora-ep-ref, details.zora-wdg-dep-det, details.zora-pal-custom-panel, details.zora-mod-perms-fold, details.zora-insp-id-fold, details.zora-cat-legacy-details, details.zora-storage-details';
 	var EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 	var cancelAnims = function(d) {
 		if (d._zoraAnim) {
@@ -2263,7 +2263,9 @@ return baseclass.extend({
 			if (cmdWasOpen) {
 				scrim.classList.add('is-instant');
 				scrim.classList.remove('is-open');
-				setTimeout(function() { if (!scrim.classList.contains('is-open')) scrim.classList.remove('is-instant'); }, 110);
+				var scrimDelay = prefersReducedMotion() ? 0 : 110;
+				if (!scrimDelay) scrim.classList.remove('is-instant');
+				else setTimeout(function() { if (!scrim.classList.contains('is-open')) scrim.classList.remove('is-instant'); }, scrimDelay);
 			} else {
 				scrim.classList.remove('is-instant');
 				scrim.classList.remove('is-open');
@@ -2324,9 +2326,9 @@ return baseclass.extend({
 		var state = (st && st.state) || 'starting', pct = Math.max(0, Math.min(100, Number(st && st.progress) || 0));
 		if (state === 'downloading') return T('update.downloading', { pct: pct });
 		if (state === 'verifying' || state === 'staging' || state === 'installing' || state === 'restarting') return T('update.' + state);
-		if (state === 'done') return Ltxt('更新完成，正在刷新...', 'Update complete, reloading...');
+		if (state === 'done') return Ltxt('更新完成，正在刷新…', 'Update complete, reloading…');
 		if (state === 'error') return T('update.error', { msg: (st && (st.error || st.message)) || Ltxt('未知错误', 'Unknown error') });
-		return Ltxt('正在启动更新程序...', 'Starting updater...');
+		return Ltxt('正在启动更新程序…', 'Starting updater…');
 	},
 
 	renderUpdateModal: function() {
@@ -2392,7 +2394,7 @@ return baseclass.extend({
 		var self = this, ver = String(targetVer || (this.updateInfo && this.updateInfo.latest) || '').replace(/^[vV]/, '');
 		if (!ver) return;
 		this.stopUpdatePoll(); this._updApplying = true; this._updTargetVer = ver;
-		this._updLastStatus = { state: 'starting', progress: 5, target: ver, current: this.zoraVersion || '4.5.4', message: Ltxt('正在启动更新...', 'Starting update') };
+		this._updLastStatus = { state: 'starting', progress: 5, target: ver, current: this.zoraVersion || '4.5.4', message: Ltxt('正在启动更新…', 'Starting update…') };
 		this.renderUpdateModal();
 
 		zrpc.callUpdateApply(ver).then(function() {
@@ -2408,7 +2410,7 @@ return baseclass.extend({
 					self._updLastStatus = st;
 					if (st.state === 'done' || (sawRestarting && st.current === ver)) {
 						self.stopUpdatePoll(); self._updApplying = false;
-						self._updLastStatus = { state: 'done', progress: 100, target: ver, current: ver, message: Ltxt('更新完成，正在刷新...', 'Update complete, reloading...') };
+						self._updLastStatus = { state: 'done', progress: 100, target: ver, current: ver, message: Ltxt('更新完成，正在刷新…', 'Update complete, reloading…') };
 						self.renderUpdateModal(); setTimeout(function() { self.hardReload(); }, 800); return;
 					}
 					if (st.state === 'error') { self.stopUpdatePoll(); self._updApplying = false; }
@@ -2576,10 +2578,13 @@ return baseclass.extend({
 				document.removeEventListener('keydown', onKey, true);
 				if (!hadLock) document.body.classList.remove('zora-overlay-lock');
 				bd.classList.remove('is-open');
-				setTimeout(function() {
+				var confirmDelay = prefersReducedMotion() ? 0 : 180;
+				var cleanupConfirm = function() {
 					if (bd.parentNode) bd.parentNode.removeChild(bd);
 					if (prevFocus && typeof prevFocus.focus === 'function') { try { prevFocus.focus(); } catch (e) {} }
-				}, 180);
+				};
+				if (!confirmDelay) cleanupConfirm();
+				else setTimeout(cleanupConfirm, confirmDelay);
 				resolve(!!val);
 			}
 			bd._resolve = finish;
