@@ -2592,7 +2592,12 @@ html[data-zora-mode="dark"] .zora-proto-tag.is-other, html[data-darkmode="true"]
 .zora-dr-controls-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .zora-dr-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); color: var(--ink-secondary); margin-bottom: 5px; }
 .zora-dr-meta-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.zora-dr-meta-hint { color: var(--ink-tertiary); white-space: nowrap; flex-shrink: 0; cursor: help; }
+.zora-dr-log-off { appearance: none; border: 0; background: transparent; padding: 1px 6px; border-radius: 999px; font-family: inherit; font-size: var(--fs-xs); font-weight: 400; line-height: 1.4; color: var(--ink-tertiary); white-space: nowrap; flex-shrink: 0; cursor: pointer; transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out); }
+@media (hover: hover) and (pointer: fine) {
+	.zora-dr-log-off:hover { color: var(--ink-secondary); background: var(--surface-recessed-hover); }
+}
+.zora-dr-log-off:focus-visible { outline: 2px solid var(--accent-soft); outline-offset: 1px; }
+.zora-dr-log-off:disabled { opacity: 0.5; cursor: default; }
 .zora-dr-trend-wrap { margin-bottom: 8px; padding: 6px 6px 4px; border-radius: 10px; background: var(--surface-recessed); border: 1px solid var(--hairline); }
 .zora-dr-trend { display: flex; align-items: flex-end; gap: 2px; height: 30px; }
 .zora-dr-bar { flex: 1; min-width: 2px; border-radius: 2px; background: var(--hairline-strong); opacity: 0.45; transition: height 180ms var(--ease-out), opacity 140ms var(--ease-out); }
@@ -2602,8 +2607,19 @@ html[data-zora-mode="dark"] .zora-proto-tag.is-other, html[data-darkmode="true"]
 }
 .zora-dr-axis { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; font-size: 9.5px; color: var(--ink-tertiary); line-height: 1; }
 .zora-dr-badge { max-width: 132px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; padding: 1px 6px; flex-shrink: 0; }
+.zora-dr-log-row { flex-wrap: wrap; row-gap: 3px; }
+.zora-dr-log-main { display: flex; align-items: center; gap: 6px; flex: 1 1 180px; min-width: 0; }
+.zora-dr-log-meta { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; margin-left: auto; max-width: 100%; min-width: 0; }
 .zora-dr-log-row .zora-audit-time { flex-shrink: 0; }
+.zora-dr-repeat { display: inline-flex; align-items: center; height: 16px; padding: 0 5px; border-radius: 999px; font-size: 10px; font-weight: 600; line-height: 1; color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); flex-shrink: 0; }
 .zora-dr-cli { max-width: 82px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--ink-tertiary); flex-shrink: 0; }
+@media (max-width: 640px) {
+	.zora-dr-log-main { flex-basis: 100%; }
+	.zora-dr-log-meta { width: 100%; margin-left: 0; padding-left: 4px; }
+	.zora-dr-log-meta .zora-act-ico { margin-left: auto; }
+	.zora-dr-badge { max-width: 160px; }
+	.zora-dr-cli { max-width: 120px; }
+}
 /* 7. Groups & Curfew */
 .zora-gc-card { position: relative; padding: 10px 8px; border-radius: 10px; background: transparent; border: none; box-shadow: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; transition: background-color 140ms var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {

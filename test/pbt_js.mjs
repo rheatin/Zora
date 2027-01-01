@@ -1946,10 +1946,22 @@ check('P6.9a Space-saving UI: History/Security/Domains/Topology/Real-Time', () =
 	assert.ok(!overviewSrc.includes('zora-ev-summary'), 'Security duplicate summary rows must be removed');
 	assert.ok(overviewSrc.includes('data-ev-open-logs') && overviewSrc.includes('data-ev-open-ips'), 'Security actions must remain available');
 	assert.ok(/\.zora-heal-banner\.is-compact|#zora-sunburst-heal\.is-compact/.test(css), 'Security compact banner CSS missing');
-	// #5 Domains: health pill in header, body status strip removed, suffix hint tooltip
+	// #5 Domains: health pill in header, body status strip removed, quiet disable action in meta, split panel containers
 	assert.ok(widgetsSrc.includes("id: 'zora-dr-health-pill'") && widgetsSrc.includes("'class': 'zora-card-status', id: 'zora-dr-health-pill'"), 'Domains header health status must use .zora-card-status');
 	assert.ok(!widgetsSrc.includes('class="zora-dr-health tabular"'), 'Domains body health strip must be removed');
-	assert.ok(/zora-dr-meta-hint" title=/.test(widgetsSrc), 'Domains suffix hint must move to tooltip');
+	assert.ok(!widgetsSrc.includes('zora-dr-meta-hint') && widgetsSrc.includes('class="zora-dr-log-off" id="zora-dr-log-off"'), 'Domains quiet Disable stats link must sit in .zora-dr-meta instead of floating * hint');
+	assert.ok(
+		widgetsSrc.includes('id="zora-dr-meta"') &&
+		widgetsSrc.includes('id="zora-dr-trend"') &&
+		widgetsSrc.includes('id="zora-dr-list"') &&
+		widgetsSrc.includes('id="zora-dr-clients"') &&
+		widgetsSrc.includes("'_drMetaSig'") &&
+		widgetsSrc.includes('_drTrendSig') &&
+		widgetsSrc.includes("'_drListSig'") &&
+		widgetsSrc.includes("'_drClientsSig'"),
+		'Domains panel must split into independent meta/trend/list/clients containers with per-section signatures'
+	);
+	assert.ok(widgetsSrc.includes('zora-dr-repeat') && widgetsSrc.includes('prevHit._repeat += 1'), 'Domains log view must collapse consecutive identical (domain, ip) hits with xN badge');
 	assert.ok(!/\.zora-dr-health-pill\s*\{/.test(css) && /#zora-dr-health-pill\s*\{/.test(css), 'Domains health pill box CSS must be replaced by id layout only');
 	// #6 Topology: chips row gone; Proxy Egress / Direct pills open the right-side drawer
 	assert.ok(!proxySrc.includes('zora-pm-chips') && !proxySrc.includes('showChips'), 'Topology layout-shifting chips row must be removed');
@@ -2037,7 +2049,7 @@ check('P6.10c DNS/Flows log links sit at end of single .bento-body scroller (no 
 	assert.ok(/E\('div', \{ 'class': 'bento-body', id: bodyId \}\)/.test(widgetsSrc), 'widget shell body must be the single .bento-body scroller');
 	assert.ok(widgetsSrc.includes("}).join('') + '</div>' + cardLogLinkHtml('flows');"), 'Flows log link must follow .zora-lf-list inside #zora-lf-body');
 	assert.ok(widgetsSrc.includes("return bodyHtml + cardLogLinkHtml('dns');"), 'Domains samples/general log link must follow body content');
-	assert.ok(/return metaHtml \+ trendHtml \+ listHtml[\s\S]*?\+ cardLogLinkHtml\('dns'\);/.test(widgetsSrc), 'Domains hits log link must follow panel content');
+	assert.ok(widgetsSrc.includes('<div id="zora-dr-meta"></div><div id="zora-dr-trend"></div><div id="zora-dr-list"></div><div id="zora-dr-clients"></div>\' + cardLogLinkHtml(\'dns\') + \'</div>'), 'Domains hits log link must follow panel content');
 	assert.ok(/E\('div', \{ 'class': 'bento-body', 'id': 'zora-events-stack' \}\)/.test(overviewSrc), 'Security stack must share the same .bento-body scroller');
 	assert.ok(/\.bento-body\s*\{[^}]*overflow-y:\s*auto/.test(css), '.bento-body must be the scrolling container');
 	assert.ok(/#zora-dr-panel,\s*\.zora-dr-list,\s*\.zora-lf-list\s*\{[^}]*overflow:\s*visible/.test(css), 'DNS/Flows lists must not be nested scroll containers');
@@ -3613,7 +3625,7 @@ check('P6.31 Polling-interval label honesty for Gateway slowPollSec & Domains dn
 		widgetsSrc.includes('function getDnsPollSecSafe()') &&
 		widgetsSrc.includes('zrpc.getDnsPollSec') &&
 		widgetsSrc.includes("var dnsSec = getDnsPollSecSafe();") &&
-		/var panelSig = \[\s*lang,\s*curRange,\s*selfHitsView,\s*this\.dnsFrozen \? 1 : 0,\s*dnsSec,/.test(widgetsSrc) &&
+		/var metaSig = \[\s*lang,\s*this\.dnsFrozen \? 1 : 0,\s*dnsSec,/.test(widgetsSrc) &&
 		widgetsSrc.includes("('live ' + dnsSec + 's')") &&
 		widgetsSrc.includes("('实时 ' + dnsSec + 's')") &&
 		widgetsSrc.includes("(en ? 'manual' : '手动')"),
