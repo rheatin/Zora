@@ -338,14 +338,14 @@ return baseclass.extend({
 		var sqmMode = q.diffserv || '';
 		var qosDepHtml = '';
 		if (q.qdisc === 'cake' && q.dscpAware) {
-			qosDepHtml = '<div class="z-banner is-ok">' +
+			qosDepHtml = '<div class="z-banner is-ok is-inline">' +
 				'<span class="z-banner-dot" aria-hidden="true"></span>' +
 				'<div class="z-banner-body" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1;">' +
 					'<span class="z-tag mono">SQM · CAKE ' + esc(sqmMode || 'diffserv') + '</span>' +
 					'<span class="zora-muted-note">' + esc(L('已检测到 SQM CAKE（' + (sqmMode || 'diffserv') + '），正在消费 inet zora_tag 的 DSCP 标签执行出口优先级排队', 'SQM CAKE (' + (sqmMode || 'diffserv') + ') detected and consuming inet zora_tag DSCP marks for egress shaping')) + '</span>' +
 				'</div></div>';
 		} else if (q.qdisc === 'cake' && !q.dscpAware) {
-			qosDepHtml = '<div class="z-banner is-warn">' +
+			qosDepHtml = '<div class="z-banner is-warn is-inline">' +
 				'<span class="z-banner-dot" aria-hidden="true"></span>' +
 				'<div class="z-banner-body" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1;">' +
 					'<span class="z-tag mono">SQM · ' + esc(sqmMode || 'besteffort') + '</span>' +

@@ -1357,7 +1357,7 @@ html[data-zora-mode="dark"] .zora-toggle-chip.is-on, html[data-darkmode="true"] 
 @media (prefers-reduced-motion: reduce) {
 	.seg-control .seg-thumb, .zora-dh-seg .seg-thumb, .zora-settings-pills .seg-thumb { transition: none; }
 }
-.badge-pill, .status-pill { display: inline-flex; align-items: center; gap: 4px; height: 20px; min-height: 20px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; padding: 0 8px; border-radius: 999px; font-size: var(--fs-xs); font-weight: var(--fw-semibold); line-height: 18px; letter-spacing: 0.012em; background: var(--surface-recessed); border: 0; box-shadow: none; color: var(--ink-secondary); white-space: nowrap; flex-shrink: 0; }
+.badge-pill, .status-pill { display: inline-flex; align-items: center; vertical-align: middle; gap: 4px; height: 20px; min-height: 20px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; padding: 0 8px; border-radius: 999px; font-size: var(--fs-xs); font-weight: var(--fw-semibold); line-height: 18px; letter-spacing: 0.012em; background: var(--surface-recessed); border: 0; box-shadow: none; color: var(--ink-secondary); white-space: nowrap; flex-shrink: 0; }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .badge-pill, :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .status-pill { background: var(--surface-recessed); border: 0; box-shadow: none; }
 .badge-pill.is-ok, .status-pill.is-ok { background: var(--ok-soft); box-shadow: none; color: var(--ok); }
 .badge-pill.is-warn, .status-pill.is-warn { background: var(--warn-soft); box-shadow: none; color: var(--warn); }
@@ -1377,24 +1377,26 @@ html[data-zora-mode="dark"] .zora-toggle-chip.is-on, html[data-darkmode="true"] 
 .badge-pill.is-dscp-cs1 { color: var(--ink-muted); background: rgba(148, 163, 184, 0.10); font-weight: 500; }
 .badge-pill.is-xs { height: 18px; min-height: 18px; padding: 0 6px; font-size: var(--fs-xs); line-height: 16px; }
 /* Canonical Material-First Design System Primitives (.z-status, .z-tag, .z-chip, .z-banner) */
-.z-status { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 8px; border-radius: var(--radius-pill); font-family: inherit; font-size: var(--fs-xs); font-weight: 600; line-height: 1; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; background: var(--surface-recessed); border: 1px solid var(--hairline); box-shadow: inset 0 1px 0 var(--rim-top); color: var(--ink-secondary); flex-shrink: 0; }
+.z-status { display: inline-flex; align-items: center; vertical-align: middle; gap: 5px; height: 20px; padding: 0 8px; border-radius: var(--radius-pill); font-family: inherit; font-size: var(--fs-xs); font-weight: 600; line-height: 1.25; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; background: var(--surface-recessed); border: 1px solid var(--hairline); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--rim-top) 65%, transparent), inset 0 -1px 0 color-mix(in srgb, var(--hairline) 45%, transparent); color: var(--ink-secondary); flex-shrink: 0; }
 .z-status > span:not(.z-status-dot) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.z-status { appearance: none; -webkit-appearance: none; margin: 0; cursor: pointer; transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {
 	button.z-status:hover:not(:disabled) { background: var(--surface-recessed-hover); border-color: var(--hairline-strong); color: var(--ink-primary); }
 }
 .z-status-dot { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto; background: var(--ink-muted); }
+.z-status.is-xs { height: 18px; padding: 0 6px; gap: 4px; }
+.z-status.is-xs .z-status-dot { width: 5px; height: 5px; }
 .z-status.is-ok, .z-status.is-accent, .z-status.is-warn, .z-status.is-danger { color: var(--ink-primary); }
-.z-status.is-ok .z-status-dot { background: var(--ok); box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 55%, transparent); }
-.z-status.is-accent .z-status-dot { background: var(--accent); box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 55%, transparent); }
-.z-status.is-warn .z-status-dot { background: var(--warn); box-shadow: 0 0 6px color-mix(in srgb, var(--warn) 55%, transparent); }
-.z-status.is-danger .z-status-dot { background: var(--danger); box-shadow: 0 0 6px color-mix(in srgb, var(--danger) 55%, transparent); }
+.z-status.is-ok .z-status-dot { background: var(--ok); box-shadow: 0 0 3.5px color-mix(in srgb, var(--ok) 55%, transparent); }
+.z-status.is-accent .z-status-dot { background: var(--accent); box-shadow: 0 0 3.5px color-mix(in srgb, var(--accent) 55%, transparent); }
+.z-status.is-warn .z-status-dot { background: var(--warn); box-shadow: 0 0 3.5px color-mix(in srgb, var(--warn) 55%, transparent); }
+.z-status.is-danger .z-status-dot { background: var(--danger); box-shadow: 0 0 3.5px color-mix(in srgb, var(--danger) 55%, transparent); }
 .z-status.is-muted { color: var(--ink-muted); }
 .z-status.is-muted .z-status-dot { background: var(--ink-muted); box-shadow: none; }
-.z-tag { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: 6px; font-family: inherit; font-size: var(--fs-xs); font-weight: 500; line-height: 1; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; background: var(--surface-recessed); color: var(--ink-secondary); border: 0; flex-shrink: 0; }
+.z-tag { display: inline-flex; align-items: center; vertical-align: middle; gap: 4px; height: 20px; padding: 0 7px; border-radius: 6px; font-family: inherit; font-size: var(--fs-xs); font-weight: 500; line-height: 1.25; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; background: var(--surface-recessed); color: var(--ink-secondary); border: 0; flex-shrink: 0; }
 button.z-tag { appearance: none; -webkit-appearance: none; margin: 0; cursor: pointer; }
 .z-tag.is-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-.z-chip { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border-radius: var(--radius-chip); font-size: var(--fs-sm); font-weight: 500; line-height: 1; max-width: 100%; min-width: 0; background: var(--surface-recessed); border: 1px solid var(--hairline); color: var(--ink-primary); transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
+.z-chip { display: inline-flex; align-items: center; vertical-align: middle; gap: 5px; height: 24px; padding: 0 8px; border-radius: var(--radius-chip); font-size: var(--fs-sm); font-weight: 500; line-height: 1.25; max-width: 100%; min-width: 0; background: var(--surface-recessed); border: 1px solid var(--hairline); color: var(--ink-primary); transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
 .z-chip.is-grp { background: var(--z-sheen-bg); border: 1px solid var(--z-sheen-border); box-shadow: var(--z-sheen-shadow); color: var(--ink-primary); font-weight: 600; }
 .z-chip-ico { width: 12px; height: 12px; opacity: 0.72; flex: 0 0 auto; }
 .z-chip-cnt { font-size: var(--fs-xs); font-weight: 500; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
@@ -1402,12 +1404,14 @@ button.z-tag { appearance: none; -webkit-appearance: none; margin: 0; cursor: po
 .z-chip button:hover { color: var(--danger); }
 .z-banner { display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; border-radius: 14px; background: var(--z-banner-bg); border: 1px solid var(--hairline); box-shadow: var(--z-banner-shadow); color: var(--ink-secondary); font-size: var(--fs-sm); line-height: 1.5; min-width: 0; }
 .z-banner.is-compact, .bento-card .z-banner, .glass-overlay-panel .z-banner { gap: 8px; padding: 8px 11px; border-radius: 11px; font-size: var(--fs-xs); line-height: 1.45; }
-.z-banner-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; margin-top: 6px; background: var(--ink-muted); }
-.z-banner.is-compact .z-banner-dot, .bento-card .z-banner .z-banner-dot, .glass-overlay-panel .z-banner .z-banner-dot { margin-top: 5px; }
-.z-banner.is-info .z-banner-dot { background: var(--accent); box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 55%, transparent); }
-.z-banner.is-ok .z-banner-dot { background: var(--ok); box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 55%, transparent); }
-.z-banner.is-warn .z-banner-dot { background: var(--warn); box-shadow: 0 0 6px color-mix(in srgb, var(--warn) 55%, transparent); }
-.z-banner.is-danger .z-banner-dot { background: var(--danger); box-shadow: 0 0 6px color-mix(in srgb, var(--danger) 55%, transparent); }
+.z-banner.is-inline { align-items: center; }
+.z-banner-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; margin-top: 5.5px; margin-top: calc((1lh - 7px) / 2); background: var(--ink-muted); }
+.z-banner.is-compact .z-banner-dot, .bento-card .z-banner .z-banner-dot, .glass-overlay-panel .z-banner .z-banner-dot { margin-top: 4.5px; margin-top: calc((1lh - 7px) / 2); }
+.z-banner.is-inline .z-banner-dot { margin-top: 0; }
+.z-banner.is-info .z-banner-dot { background: var(--accent); box-shadow: 0 0 4px color-mix(in srgb, var(--accent) 55%, transparent); }
+.z-banner.is-ok .z-banner-dot { background: var(--ok); box-shadow: 0 0 4px color-mix(in srgb, var(--ok) 55%, transparent); }
+.z-banner.is-warn .z-banner-dot { background: var(--warn); box-shadow: 0 0 4px color-mix(in srgb, var(--warn) 55%, transparent); }
+.z-banner.is-danger .z-banner-dot { background: var(--danger); box-shadow: 0 0 4px color-mix(in srgb, var(--danger) 55%, transparent); }
 .z-banner-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .z-banner-title { color: var(--ink-primary); font-weight: 600; }
 .z-banner-acts { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-shrink: 0; flex-wrap: wrap; }
@@ -3991,15 +3995,16 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 	.bento-inner > .card-head .card-head-left > .card-title { flex-shrink: 0; white-space: nowrap; }
 	.bento-inner > .card-head .card-head-left > .badge-pill,
 	.bento-inner > .card-head .card-head-left > .z-status,
-	.bento-inner > .card-head .card-head-left > .z-tag { display: inline-flex; align-items: center; line-height: 1; flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.bento-inner > .card-head .card-head-left > .z-tag { display: inline-flex; align-items: center; line-height: 1.25; flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.bento-inner > .card-head .card-head-right { flex-shrink: 0; flex-wrap: nowrap; gap: 5px; }
 	.bento-inner > .card-head .card-head-right > .z-status,
 	.bento-inner > .card-head .card-head-right > .z-tag { flex-shrink: 0; }
 	/* Clients card header: lock single-line even at ↓999.9 MB/s ↑999.9 MB/s */
 	.bento-widget-clients .card-head { flex-wrap: nowrap; gap: 8px; }
 	.bento-widget-clients .card-head-left { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; overflow: hidden; gap: 6px; }
-	.bento-widget-clients #zora-wan-meta, .bento-widget-clients .wan-capsule { display: block; flex: 0 1 auto; min-width: 0; padding: 0 2px; line-height: 26px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-	.bento-widget-clients .wan-capsule .zora-wan-mode-sep { margin: 0 2px; }
+	.bento-widget-clients #zora-wan-meta, .bento-widget-clients .wan-capsule { display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; padding: 0 2px; min-height: 26px; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
+	.bento-widget-clients .wan-capsule #zora-wan-iface { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.bento-widget-clients .wan-capsule .zora-wan-mode-sep { margin: 0; flex-shrink: 0; }
 	.bento-widget-clients.bento-w-4 .zora-wan-if, .bento-widget-clients.bento-w-4 .zora-wan-mode-sep, .bento-widget-clients.bento-w-6 .zora-wan-if, .bento-widget-clients.bento-w-6 .zora-wan-mode-sep { display: none; }
 	.bento-widget-clients .card-head-right { flex-shrink: 0; flex-wrap: nowrap; gap: 5px; }
 	.bento-widget-clients .card-head-right .micro-pill { padding: 0 9px; }

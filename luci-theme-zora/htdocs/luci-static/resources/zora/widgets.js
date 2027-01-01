@@ -3297,7 +3297,7 @@ return baseclass.extend({
 					if (probe.tls_s != null && probe.tls_s !== '' && isFinite(Number(probe.tls_s))) okBits.push((Math.round(Number(probe.tls_s) * 100) / 100) + 's');
 					if (probe.code != null && probe.code !== '') okBits.push(String(probe.code));
 					var okTitle = okBits.join(' · ') + (probe.host ? (' · ' + probe.host) : '') + (probe.grade ? (' · ' + probe.grade) : '') + (probe.rule ? (' · ' + probe.rule) : '');
-					probeHtml = '<span class="z-status is-ok" data-ad-probe="zora-ad-probe-res" style="height:18px;" title="' + esc(okTitle) + '"><span class="z-status-dot" aria-hidden="true"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(okBits.join(' · ')) + '</span></span>';
+					probeHtml = '<span class="z-status is-ok is-xs" data-ad-probe="zora-ad-probe-res" title="' + esc(okTitle) + '"><span class="z-status-dot" aria-hidden="true"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(okBits.join(' · ')) + '</span></span>';
 					actsHtml = '<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>' +
 						'<span class="zora-ad-split">' +
 						'<button type="button" class="btn-tactile is-xs is-primary" data-ad-act="add_member" data-ad-target="' + esc(domName) + '" title="' + esc(en ? 'Add this domain to the direct group' : '将该域名加入直连分组') + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Add Direct' : '加入直连') + '</button>' +
@@ -3322,7 +3322,7 @@ return baseclass.extend({
 						failText = (en ? 'Not direct' : '不可直连') + ' · ' + (en ? 'Timeout' : '超时');
 					}
 					var failTitle = failText + (probe.host ? (' · ' + probe.host) : '') + (pTls > 0 ? (' · tls=' + (Math.round(pTls * 100) / 100) + 's') : '') + (pCode ? (' · code=' + pCode) : '');
-					probeHtml = '<span class="z-status is-danger" data-ad-probe="zora-ad-probe-res" style="height:18px;" title="' + esc(failTitle) + '"><span class="z-status-dot" aria-hidden="true"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(failText) + '</span></span>';
+					probeHtml = '<span class="z-status is-danger is-xs" data-ad-probe="zora-ad-probe-res" title="' + esc(failTitle) + '"><span class="z-status-dot" aria-hidden="true"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(failText) + '</span></span>';
 					actsHtml = '<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>' +
 						'<span class="zora-ad-split is-neutral">' +
 						'<button type="button" class="btn-ghost is-xs" data-ad-act="ignore" data-ad-target="' + esc(domName) + '" title="' + esc(keepTip) + '">' + esc(en ? 'Keep Proxy' : '保持代理') + '</button>' +
@@ -3365,7 +3365,7 @@ return baseclass.extend({
 				var failHead = (en ? 'Check failed' : '检测失败') + (consec > 1 ? (en ? (' (' + consec + ' runs in a row)') : ('（连续 ' + consec + ' 次）')) : '');
 				statusBanner = '<div class="z-banner is-danger" role="alert" style="margin-bottom:8px;"><span class="z-banner-dot" aria-hidden="true"></span><div class="z-banner-body"><strong class="z-banner-title">' + esc(failHead) + '</strong>' + (errMsg ? ('<span class="mono" style="font-size:var(--fs-xs);color:var(--ink-primary);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;">' + esc(errMsg) + '</span>') : '') + '</div></div>';
 			} else if (lastRun.status === 'no_candidates') {
-				statusBanner = '<div class="z-banner is-ok" style="margin-bottom:8px;"><span class="z-banner-dot" aria-hidden="true"></span><div class="z-banner-body"><span>' + esc(en ? 'No new domains found in last run; rules unchanged' : '上次无新发现域名，规则未变动') + '</span></div></div>';
+				statusBanner = '<div class="z-banner is-ok is-inline" style="margin-bottom:8px;"><span class="z-banner-dot" aria-hidden="true"></span><div class="z-banner-body"><span>' + esc(en ? 'No new domains found in last run; rules unchanged' : '上次无新发现域名，规则未变动') + '</span></div></div>';
 			}
 			var roBanner = '';
 			if (!writable) {
