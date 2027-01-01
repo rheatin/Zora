@@ -791,14 +791,14 @@ return baseclass.extend({
 				var gName = meta ? meta.name : gid;
 				var cnt = meta ? meta.apps.length : 0;
 				var tip = (meta && meta.apps.length) ? meta.apps.slice(0, 12).join(', ') : gName;
-				return '<span class="zora-pol-port-chip z-chip is-grp" title="' + esc(tip) + '">' +
+				return '<span class="z-chip is-grp" title="' + esc(tip) + '">' +
 					CHIP_LAYERS_SVG +
 					'<span>' + esc(gName) + '</span>' +
 					(cnt > 0 ? '<span class="z-chip-cnt tabular">' + cnt + '</span>' : '') +
 					'<button type="button" class="zora-chip-x" data-pol-gdel="' + esc(gid) + '" aria-label="' + esc(L('移除', 'Remove')) + '">×</button></span>';
 			}).join('');
 			var appChips = polSelectedApps.map(function(nm, idx) {
-				return '<span class="zora-pol-port-chip z-chip"><span>' + esc(nm) + '</span><button type="button" class="zora-chip-x" data-pol-adel="' + idx + '" aria-label="' + esc(L('移除', 'Remove')) + '">×</button></span>';
+				return '<span class="z-chip"><span>' + esc(nm) + '</span><button type="button" class="zora-chip-x" data-pol-adel="' + idx + '" aria-label="' + esc(L('移除', 'Remove')) + '">×</button></span>';
 			}).join('');
 			polAppSelEl.innerHTML = grpChips + appChips;
 			polAppSelEl.querySelectorAll('[data-pol-gdel]').forEach(function(b) {
@@ -1075,7 +1075,7 @@ return baseclass.extend({
 		var renderPolPortChips = function() {
 			if (!polPChips) return;
 			polPChips.innerHTML = polPorts.map(function(pt, idx) {
-				return '<span class="zora-pol-port-chip z-chip mono"><span>' + esc(String(pt.proto || 'tcp').toUpperCase() + '/' + pt.port + ' · ' + pt.direction) + '</span>' +
+				return '<span class="z-chip mono"><span>' + esc(String(pt.proto || 'tcp').toUpperCase() + '/' + pt.port + ' · ' + pt.direction) + '</span>' +
 					'<button type="button" class="zora-chip-x" data-pol-pdel="' + idx + '" aria-label="' + esc(L('移除', 'Remove')) + '">×</button></span>';
 			}).join('');
 			polPChips.querySelectorAll('[data-pol-pdel]').forEach(function(b) {

@@ -1252,22 +1252,21 @@ return baseclass.extend({
 			};
 			var inspectLabel = en ? 'Inspect moment' : '透视此时刻';
 			var inspectBtn = (p.ts != null) ? ('<button type="button" class="zora-ts-inspect-btn zora-lc-ts-btn" data-lc-ts-inspect="' + esc(String(p.ts)) + '" title="' + esc(inspectLabel) + '" aria-label="' + esc(inspectLabel) + '">' + SVG_TS_INSPECT + '</button>') : '';
-			return '<span class="z-status is-accent mono tabular"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(badgeTxtHover) + '</span></span>' + inspectBtn + sep +
+			return '<span class="z-tag is-mono">' + esc(badgeTxtHover) + '</span>' + inspectBtn + sep +
 				'<span class="zlc-d-item"><span class="cbd-dot" style="background:var(--direct-down)"></span><span class="zlc-d-text">↓ <strong>' + fmtRate(p.totDn) + '</strong>' + buildSub(p.dd, p.pd, p.dnB) + '</span></span>' + sep +
 				'<span class="zlc-d-item"><span class="cbd-dot" style="background:var(--dir-up)"></span><span class="zlc-d-text">↑ <strong>' + fmtRate(p.totUp) + '</strong>' + buildSub(p.du, p.pu, p.upB) + '</span></span>';
 		}
 		if (!ps.isLive) {
 			var tot = ps.totals || { dd: 0, du: 0, pd: 0, pu: 0 };
 			var badgeTxt = this.zoomWindow ? ((en ? 'Zoom' : '缩放') + ' · ' + res) : (spanDisplayLabel(this.span, en) + ' · ' + res);
-			return '<span class="z-status is-accent"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(badgeTxt) + '</span></span><span class="zlc-d-span">' + (en ? (pts.length + ' pts') : (pts.length + ' 桶')) + '</span>' + sep +
+			return '<span class="z-tag is-mono">' + esc(badgeTxt) + '</span><span class="zlc-d-span">' + (en ? (pts.length + ' pts') : (pts.length + ' 桶')) + '</span>' + sep +
 				'<span class="zlc-d-item">' + dot('var(--direct-down)') + '↓ <strong>' + fmtBytes(tot.dd + tot.pd) + '</strong> <span class="zlc-d-sub">(' + directLbl + ' ' + fmtBytes(tot.dd) + ' / ' + proxyLbl + ' ' + fmtBytes(tot.pd) + ')</span></span>' + sep +
 				'<span class="zlc-d-item">' + dot('var(--dir-up)') + '↑ <strong>' + fmtBytes(tot.du + tot.pu) + '</strong> <span class="zlc-d-sub">(' + directLbl + ' ' + fmtBytes(tot.du) + ' / ' + proxyLbl + ' ' + fmtBytes(tot.pu) + ')</span></span>' + sep +
 				'<span class="zlc-d-item">' + (en ? 'Peak ' : '峰值 ') + '<strong>' + fmtRate(ps.peakBps) + '</strong></span>';
 		}
 		if (!pts.length) return '';
 		var last = pts[pts.length - 1];
-		return '<span class="z-status ' + (this.paused ? 'is-warn' : 'is-ok') + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + (this.paused ? (en ? 'Paused' : '暂停') : (en ? 'Live' : '实时')) + '</span></span>' +
-			'<span class="zlc-d-item">' + dot('var(--direct-down)') + directLbl + ' ↓ ' + fmtRate(last.dd) + '</span>' +
+		return '<span class="zlc-d-item">' + dot('var(--direct-down)') + directLbl + ' ↓ ' + fmtRate(last.dd) + '</span>' +
 			'<span class="zlc-d-item">' + dot('var(--proxy-down)') + proxyLbl + ' ↓ ' + fmtRate(last.pd) + '</span>' + sep +
 			'<span class="zlc-d-item">' + dot('var(--direct-up)') + directLbl + ' ↑ ' + fmtRate(last.du) + '</span>' +
 			'<span class="zlc-d-item">' + dot('var(--proxy-up)') + proxyLbl + ' ↑ ' + fmtRate(last.pu) + '</span>';
@@ -1289,12 +1288,11 @@ return baseclass.extend({
 			if (detailEl.getAttribute('data-detail-mode') !== seriesSig) { detailEl.innerHTML = this._renderDetailHtml(null); detailEl.setAttribute('data-detail-mode', seriesSig); }
 			return;
 		}
-		var pts = ps.pts, last = pts[pts.length - 1], en = zi18n.isEn(), modeSig = 'live:' + (this.paused ? '1' : '0') + ':' + (en ? 'en' : 'zh');
+		var pts = ps.pts, last = pts[pts.length - 1], en = zi18n.isEn(), modeSig = 'live:' + (en ? 'en' : 'zh');
 		if (detailEl.getAttribute('data-detail-mode') !== modeSig) {
 			var directLbl = en ? 'Direct' : '直连', proxyLbl = en ? 'Proxy' : '代理';
 			var dtItem = function(col, lbl, arr, k) { return '<span class="zlc-d-item"><span class="cbd-dot" style="background:' + col + '"></span>' + lbl + ' ' + arr + ' <span class="tabular" data-dt="' + k + '"></span></span>'; };
-			detailEl.innerHTML = '<span class="z-status ' + (this.paused ? 'is-warn' : 'is-ok') + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + (this.paused ? (en ? 'Paused' : '暂停') : (en ? 'Live' : '实时')) + '</span></span>' +
-				dtItem('var(--direct-down)', directLbl, '↓', 'dd') + dtItem('var(--proxy-down)', proxyLbl, '↓', 'pd') + '<span class="ztd-sep">·</span>' +
+			detailEl.innerHTML = dtItem('var(--direct-down)', directLbl, '↓', 'dd') + dtItem('var(--proxy-down)', proxyLbl, '↓', 'pd') + '<span class="ztd-sep">·</span>' +
 				dtItem('var(--direct-up)', directLbl, '↑', 'du') + dtItem('var(--proxy-up)', proxyLbl, '↑', 'pu');
 			detailEl.setAttribute('data-detail-mode', modeSig);
 		}

@@ -86,6 +86,19 @@ function renderGeoBadgeInner(txt, geoCc) {
 	return esc(txt);
 }
 
+function dscpPillCls(label) {
+	var u = String(label || '').trim().toUpperCase();
+	if (u === 'EF') return 'is-dscp-ef';
+	if (u === 'CS5') return 'is-dscp-cs5';
+	if (u === 'CS4') return 'is-dscp-cs4';
+	if (u === 'AF41') return 'is-dscp-af41';
+	if (u === 'CS0') return 'is-dscp-cs0';
+	if (u === 'AF11') return 'is-dscp-af11';
+	if (u === 'CS2') return 'is-dscp-cs2';
+	if (u === 'CS1') return 'is-dscp-cs1';
+	return '';
+}
+
 function renderBadgesHtml(badges) {
 	var arr = asArr(badges);
 	if (!arr.length) return '';
@@ -97,6 +110,11 @@ function renderBadgesHtml(badges) {
 		var txt = (isObj && item.text !== undefined) ? pickText(item.text) : pickText(item);
 		var geoCc = (isObj && item.geo_cc != null) ? String(item.geo_cc).trim() : '';
 		if (!txt && !/^[A-Za-z]{2}$/.test(geoCc)) continue;
+		var dscpCls = !geoCc ? dscpPillCls(txt) : '';
+		if (dscpCls) {
+			out.push('<span class="badge-pill ' + dscpCls + ' mono">' + dom.esc(txt) + '</span>');
+			continue;
+		}
 		var tc = (isObj && item.tone) ? toneClass(item.tone) : '';
 		var inner = renderGeoBadgeInner(txt, geoCc);
 		if (tc) {

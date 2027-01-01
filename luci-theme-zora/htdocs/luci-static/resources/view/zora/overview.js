@@ -2433,7 +2433,7 @@ var viewSpec = {
 				el.className = 'zora-app-item'; el.setAttribute('data-app-key', key);
 				el.innerHTML =
 					'<div class="zora-app-row is-clickable" role="button" tabindex="0"><span class="zora-ico-badge" aria-hidden="true"></span>' +
-					'<div class="zora-app-mid"><div class="zora-app-top"><span class="zora-app-name"></span><span class="badge-pill mono" data-app="dscp" style="display:none"></span><span class="z-tag zora-apps-sub tabular" data-app="sub" style="display:none"></span><span class="zora-app-bytes mono tabular"></span><span class="zora-app-chev">' + SVG_CHEVRON_RIGHT + '</span></div>' +
+					'<div class="zora-app-mid"><div class="zora-app-top"><span class="zora-app-name"></span><span class="badge-pill mono" data-app="dscp" style="display:none"></span><span class="z-tag tabular" data-app="sub" style="display:none"></span><span class="zora-app-bytes mono tabular"></span><span class="zora-app-chev">' + SVG_CHEVRON_RIGHT + '</span></div>' +
 					'<div class="zora-app-track"><div class="zora-app-fill" data-app="fill-dd" style="width:0%"></div><div class="zora-app-fill is-pd" data-app="fill-pd" style="width:0%;display:none"></div><div class="zora-app-fill is-du" data-app="fill-du" style="width:0%;display:none"></div><div class="zora-app-fill is-pu" data-app="fill-pu" style="width:0%;display:none"></div></div>' +
 					'<div class="zora-app-dir mono tabular" data-app="dir" style="display:none"></div></div></div>';
 				var rowEl = el.firstElementChild;
@@ -2773,9 +2773,9 @@ var viewSpec = {
 				hRow('zora-audit-list zora-qos-fold-body', blkRules.slice(0, 8).map(function(r) {
 					var sObj = parseSchedule(r.schedule, r.schedule_str), actNow = r.active_now !== false;
 					var target = (formatAppName(r.app) || r.app || Ltxt('整机', 'Device')) + (r.ip ? (' · ' + r.ip) : '');
-					var stTone = (!sObj || actNow) ? 'is-danger' : 'is-warn';
-					var stTxt = sObj ? T(actNow ? 'da.sched_blocking' : 'da.sched_waiting') : 'BLOCK';
-					var stPill = '<span class="z-status ' + stTone + (sObj ? ' tabular' : ' mono') + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(stTxt) + '</span></span>';
+					var stPill = sObj
+						? ('<span class="z-status ' + (actNow ? 'is-danger' : 'is-warn') + ' tabular"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(T(actNow ? 'da.sched_blocking' : 'da.sched_waiting')) + '</span></span>')
+						: '<span class="badge-pill is-danger mono">BLOCK</span>';
 					var schedPill = sObj ? ('<span class="z-tag is-mono" title="' + esc(fmtScheduleDays(sObj.days)) + '">' + SVG_CLOCK + '<span>' + esc(fmtScheduleRange(sObj)) + '</span></span>') : ('<span class="z-tag">' + esc(T('da.sched_always')) + '</span>');
 					return '<div class="zora-audit-row">' + stPill + (r.app ? zicons.appBadgeHTML(r.app, '', 18, 'is-micro') : '') + '<span class="mono zora-audit-ip">' + esc(target) + '</span>' + schedPill + '</div>';
 				})) + '</details>') : '',

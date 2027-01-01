@@ -224,7 +224,7 @@ return baseclass.extend({
 		var customTierOpts = getCustomDscpTierOptions();
 		var renderGamePreviewInner = function(pv, dscpVal) {
 			var tier = normCustomDscp(dscpVal);
-			var pill = dom.badge(tier.toUpperCase(), dscpPillCls(tier) + ' is-xs mono');
+			var pill = dom.badge(tier.toUpperCase(), dscpPillCls(tier) + ' mono');
 			if (!pv.ok) return pill + ' <span class="zora-game-pv-mark">✗</span> ' + esc(pv.error);
 			return pill + ' ' + ((pv.rules && pv.rules.length) ? ('<span class="zora-game-pv-mark">✓</span> ' + esc(pv.text)) : esc(pv.text));
 		};
