@@ -14,6 +14,7 @@
 'require zora.ui_controls as zui';
 'require zora.overview.format as F';
 'require zora.overview.bento as ovBento';
+'require zora.overview.card_settings as ovCardSettings';
 'require zora.overview.time_slice as ovTimeSlice';
 'require zora.overview.trend_drawer as ovTrendDrawer';
 'require zora.overview.icon_picker as ovIconPicker';
@@ -791,6 +792,7 @@ var viewSpec = {
 
 	switchSurface: function(surface, editMode, section, silent, forceDiscard) {
 		var nextSurf = (surface === 'settings') ? 'settings' : 'dashboard', surfaceChanged = (this.surface !== nextSurf), self = this;
+		if (nextSurf === 'settings' && typeof this.closeCardSettings === 'function') this.closeCardSettings();
 		if (!forceDiscard && this.surface === 'settings' && nextSurf === 'dashboard' &&
 			this.settingsCtrl && typeof this.settingsCtrl.hasDirtyChanges === 'function' && this.settingsCtrl.hasDirtyChanges() &&
 			typeof this.settingsCtrl.confirmDiscard === 'function') {
@@ -1162,7 +1164,12 @@ var viewSpec = {
 						E('div', { 'class': 'seg-control zora-mini-seg', 'id': 'zora-ev-tabs' }, [{ k: 'audit', l: Ltxt('审计', 'Audit') }, { k: 'pending', l: Ltxt('待审', 'Pending') }, { k: 'attacks', l: Ltxt('攻击', 'Sources') }].map(function(o) {
 							return E('button', { 'type': 'button', 'class': 'seg-btn', 'data-ev-tab': o.k, 'click': function() { self._eventsTabPicked = true; self.eventsTab = o.k; self.updateEventsCard(); } }, o.l);
 						})),
-						makeIconBtn(SVG_SETTINGS_SM, 'micro-pill zora-icon-pill', T('nav.settings'), function() { self.switchSurface('settings', false, 'guard'); })
+						(function() {
+							var evSetBtn = makeIconBtn(SVG_SETTINGS_SM, 'micro-pill zora-icon-pill', T('nav.settings'), function() { self.toggleCardSettings('events'); });
+							evSetBtn.setAttribute('data-card-settings', 'events');
+							evSetBtn.setAttribute('aria-expanded', 'false');
+							return evSetBtn;
+						})()
 					])
 				]),
 				evStack
@@ -2984,6 +2991,7 @@ var viewSpec = {
 	},
 
 	destroy: function() {
+		if (typeof this.closeCardSettings === 'function') this.closeCardSettings();
 		if (this._teardown) { this._teardown(); this._teardown = null; }
 	},
 
@@ -3227,7 +3235,7 @@ var SKIP_MIXIN_KEYS = {
 	instantiate: 1, singleton: 1, isSubclass: 1, varargs: 1,
 	call: 1, apply: 1, bind: 1, constructor: 1, toString: 1
 };
-[ovBento, ovTimeSlice, ovTrendDrawer, ovIconPicker, ovInspApps, ovInspEndpoints, ovInspFlowsHist, ovInspector].forEach(function(mod) {
+[ovBento, ovCardSettings, ovTimeSlice, ovTrendDrawer, ovIconPicker, ovInspApps, ovInspEndpoints, ovInspFlowsHist, ovInspector].forEach(function(mod) {
 	if (!mod) return;
 	// OpenWrt LuCI Class.extend defines methods via Object.create with enumerable:false.
 	var src = (typeof mod === 'function' && mod.prototype) ? mod.prototype : mod;

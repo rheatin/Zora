@@ -1332,8 +1332,11 @@ return baseclass.extend({
 				toast(self._wpPaused ? (isEn ? 'Latency refresh paused' : '延迟监控已暂停') : (isEn ? 'Latency refresh resumed' : '延迟监控已恢复'));
 			} });
 			syncFreezeBtn(wpPauseBtn, self._wpPaused, '_wpPauseSig');
+			var wpSetLbl = L('延迟监控快捷设置', 'Latency Quick Settings');
+			var wpSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-wp-settings', 'data-card-settings': 'wan_pulse', 'aria-expanded': 'false', title: wpSetLbl, 'aria-label': wpSetLbl, click: function() { if (self.ov && typeof self.ov.toggleCardSettings === 'function') self.ov.toggleCardSettings('wan_pulse'); } });
+			wpSetBtn.innerHTML = SVG_GEAR;
 			var wpShell = shell(meta.title || zi18n.t('card.wan_pulse.title'), [E('span', { 'class': 'zora-card-status', id: 'zora-wp-grade', hidden: 'hidden', style: 'color:var(--ok);' }, [E('span', { 'class': 'zora-status-dot', 'aria-hidden': 'true' }), E('span', { 'class': 'zora-card-status-lbl' }, '')])], [
-				wpModeSeg, wpSplitBtn, wpPauseBtn
+				wpModeSeg, wpSplitBtn, wpPauseBtn, wpSetBtn
 			], 'zora-wp-body');
 			var wpBody = wpShell.querySelector('#zora-wp-body');
 			if (wpBody) {
@@ -1444,7 +1447,10 @@ return baseclass.extend({
 		if (id === 'autodirect') {
 			var adHint = L('自动检测掉入兜底代理的域名，可直连的切到直连', 'Patrols fallback-proxied domains and routes reachable ones direct');
 			var adSetLbl = L('自动直连设置', 'Auto-Direct Settings'), adDryLbl = L('模拟检测（仅预览，不修改规则）', 'Preview (no rule changes)');
-			var adSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ad-settings', title: adSetLbl, 'aria-label': adSetLbl, click: function() { window.__zoraPendingModuleConfig = 'zora.autodirect'; self.ov.switchSurface('settings', false, 'modules'); } });
+			var adSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ad-settings', 'data-card-settings': 'autodirect', 'aria-expanded': 'false', title: adSetLbl, 'aria-label': adSetLbl, click: function() {
+				if (self.ov && typeof self.ov.toggleCardSettings === 'function') self.ov.toggleCardSettings('autodirect');
+				else { window.__zoraPendingModuleConfig = 'zora.autodirect'; self.ov.switchSurface('settings', false, 'modules'); }
+			} });
 			adSetBtn.innerHTML = SVG_GEAR; adSetBtn._adLang = zi18n.getLang();
 			var adDryBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-ad-dryrun', 'data-ad-dry': '1', title: adDryLbl, 'aria-label': adDryLbl, click: function(ev) { self.handleAutoDirectDryRun(ev.currentTarget); } });
 			adDryBtn.innerHTML = SVG_PROBE; adDryBtn._adDrySig = '0|' + zi18n.getLang();
@@ -1502,12 +1508,15 @@ return baseclass.extend({
 				E('span', { 'class': 'zora-status-dot', 'aria-hidden': 'true' }),
 				E('span', { id: 'zora-dr-health-lbl' }, 'DNSSEC')
 			]);
+			var drSetLbl = L('域名防护快捷设置', 'Domains Quick Settings');
+			var drSetBtn = E('button', { type: 'button', 'class': 'micro-pill zora-icon-pill', id: 'zora-dr-settings', 'data-card-settings': 'dns_radar', 'aria-expanded': 'false', title: drSetLbl, 'aria-label': drSetLbl, click: function() { if (self.ov && typeof self.ov.toggleCardSettings === 'function') self.ov.toggleCardSettings('dns_radar'); } });
+			drSetBtn.innerHTML = SVG_GEAR;
 			return shell(meta.title || zi18n.t('card.dns_radar.title'), [drHealthPill], [
 				E('div', { 'class': 'seg-control zora-mini-seg', id: 'zora-dr-tabs' }, [
 					{ k: 'samples', l: en ? 'DNS Samples' : '学习样本' }, { k: 'hits', l: en ? 'Blocked Hits' : '拦截排行' }
 				].map(function(o) {
 					return E('button', { type: 'button', 'class': 'seg-btn' + (self.dnsTab === o.k ? ' is-active' : ''), 'data-dr-tab': o.k, click: function() { self.dnsTab = o.k; self.updateDnsRadarHeader(); self.updateDnsRadar(); self.syncDnsLiveTimer(); if (!self.dnsFrozen) self.refreshDnsRadar(true); } }, o.l);
-				})), drFreezeBtn
+				})), drFreezeBtn, drSetBtn
 			], 'zora-dr-body');
 		}
 		if (id === 'groups_curfew') {
