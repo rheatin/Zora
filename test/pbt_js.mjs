@@ -6055,22 +6055,31 @@ await checkAsync('P6.53 Module update/install refresh awareness: header.ut zora_
 	const headerSrc = fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/ucode/template/themes/zora/header.ut'), 'utf8');
 	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
 
-	// 1) header.ut scans /www/luci-static/resources/zora/modules/*.js into max_mt / zora_build
+	// 1) header.ut scans all core Zora JS/CSS assets & directories into max_mt / zora_build
 	assert.ok(
 		headerSrc.includes("fs.lsdir(mod_dir)") &&
+		headerSrc.includes("'/www/luci-static/resources/view/zora/overview.js'") &&
+		headerSrc.includes("'/www/luci-static/resources/zora'") &&
+		headerSrc.includes("'/www/luci-static/resources/zora/overview'") &&
+		headerSrc.includes("'/www/luci-static/resources/zora/settings'") &&
 		headerSrc.includes("'/www/luci-static/resources/zora/modules'") &&
 		headerSrc.includes("match(f, /\\.js$/)") &&
 		headerSrc.includes("if (mmt > max_mt) max_mt = mmt;"),
-		'header.ut must include /www/luci-static/resources/zora/modules/*.js mtime in zora_build max_mt'
+		'header.ut must include all core Zora JS/CSS files and directories in zora_build max_mt'
 	);
 
-	// 2) menu-zora.js exposes promptUiRefresh, deduplicates sticky ui-reload toast, and watches data-zora-build
+	// 2) menu-zora.js exposes promptUiRefresh, deduplicates sticky ui-reload toast, watches data-zora-build + focus + core probes, and revalidates all loaded /luci-static/ modules in hardReload
 	assert.ok(
 		menuSrc.includes('promptUiRefresh: function(msg, opts)') &&
 		menuSrc.includes('data-toast-tag="ui-reload"') &&
 		menuSrc.includes("getAttribute('data-zora-build')") &&
-		menuSrc.includes('data-zora-build="([^"]+)"'),
-		'menu-zora.js must expose promptUiRefresh with dedup tag and data-zora-build change detection'
+		menuSrc.includes('data-zora-build="([^"]+)"') &&
+		menuSrc.includes("'/luci-static/resources/zora/widgets.js'") &&
+		menuSrc.includes("'/luci-static/resources/view/zora/overview.js'") &&
+		menuSrc.includes("window.addEventListener('focus'") &&
+		menuSrc.includes("s.indexOf('/luci-static/') !== 0") &&
+		menuSrc.includes('setTimeout(finish, 2500)'),
+		'menu-zora.js must expose promptUiRefresh, probe core assets on focus/visibility, and revalidate all loaded /luci-static/ assets on hardReload'
 	);
 
 	// 3) Behavioral test on settings/modules.js

@@ -1899,20 +1899,54 @@ return baseclass.extend({
 	},
 
 	hardReload: function() {
-		var urls = [
-			'/luci-static/zora/cascade.css',
-			'/luci-static/resources/menu-zora.js',
-			'/luci-static/resources/zora/rpc.js',
-			'/luci-static/resources/zora/i18n.js'
-		];
+		var origin = (window.location && window.location.origin) ? String(window.location.origin) : '';
+		var urls = [];
 		var seen = Object.create(null);
-		urls.forEach(function(p) { seen[p] = true; });
 		var pushUrl = function(u) {
 			var s = String(u || '').trim();
-			if (!s || seen[s] || urls.length >= 12) return;
+			if (!s) return;
+			try {
+				var parsed = new URL(s, (window.location && window.location.href) ? window.location.href : 'http://localhost/');
+				if (origin && parsed.origin !== origin) return;
+				s = parsed.pathname;
+			} catch (e) {
+				var qIdx = s.indexOf('?');
+				if (qIdx >= 0) s = s.slice(0, qIdx);
+				var hIdx = s.indexOf('#');
+				if (hIdx >= 0) s = s.slice(0, hIdx);
+			}
+			if (!s || s.indexOf('/luci-static/') !== 0) return;
+			if (!/\.(js|css)$/i.test(s)) return;
+			if (seen[s]) return;
 			seen[s] = true;
 			urls.push(s);
 		};
+		[
+			'/luci-static/zora/cascade.css',
+			'/luci-static/resources/menu-zora.js',
+			'/luci-static/resources/view/zora/overview.js',
+			'/luci-static/resources/zora/rpc.js',
+			'/luci-static/resources/zora/i18n.js',
+			'/luci-static/resources/zora/widgets.js',
+			'/luci-static/resources/zora/settings.js',
+			'/luci-static/resources/zora/device_timeline.js',
+			'/luci-static/resources/zora/live_chart.js',
+			'/luci-static/resources/zora/proxy_map.js',
+			'/luci-static/resources/zora/ui_controls.js',
+			'/luci-static/resources/zora/module_sdui.js',
+			'/luci-static/resources/zora/overview/bento.js',
+			'/luci-static/resources/zora/overview/format.js',
+			'/luci-static/resources/zora/overview/inspector.js',
+			'/luci-static/resources/zora/settings/appearance.js',
+			'/luci-static/resources/zora/settings/guard.js',
+			'/luci-static/resources/zora/settings/feeds.js',
+			'/luci-static/resources/zora/settings/qos.js',
+			'/luci-static/resources/zora/settings/wg.js',
+			'/luci-static/resources/zora/settings/notify.js',
+			'/luci-static/resources/zora/settings/modules.js',
+			'/luci-static/resources/zora/settings/system.js',
+			'/luci-static/resources/zora/settings/logs.js'
+		].forEach(pushUrl);
 		if (Array.isArray(this._uiRefreshExtraUrls)) {
 			this._uiRefreshExtraUrls.forEach(pushUrl);
 		}
@@ -1921,7 +1955,7 @@ return baseclass.extend({
 				var entries = performance.getEntriesByType('resource') || [];
 				for (var i = 0; i < entries.length; i++) {
 					var nm = entries[i] && entries[i].name ? String(entries[i].name) : '';
-					if (nm.indexOf('/luci-static/resources/zora/modules/') >= 0) pushUrl(nm);
+					if (nm) pushUrl(nm);
 				}
 			}
 		} catch (e) {}
@@ -1937,7 +1971,7 @@ return baseclass.extend({
 		if (typeof fetch !== 'function') { navigate(); return; }
 		var done = false;
 		var finish = function() { if (!done) { done = true; navigate(); } };
-		var timer = setTimeout(finish, 1500);
+		var timer = setTimeout(finish, 2500);
 		Promise.all(urls.map(function(p) {
 			return fetch(p, { cache: 'reload', credentials: 'same-origin' }).catch(function() {});
 		})).then(function() { clearTimeout(timer); finish(); }).catch(function() { clearTimeout(timer); finish(); });
@@ -2007,7 +2041,12 @@ return baseclass.extend({
 		if (window.__ZORA_DEMO || typeof fetch !== 'function' || this._uiWatcherBound) return;
 		this._uiWatcherBound = true;
 		var initialBuild = String((document.documentElement && document.documentElement.getAttribute('data-zora-build')) || '').trim();
-		var probeUrls = ['/luci-static/resources/menu-zora.js', '/luci-static/zora/cascade.css'];
+		var probeUrls = [
+			'/luci-static/resources/menu-zora.js',
+			'/luci-static/zora/cascade.css',
+			'/luci-static/resources/zora/widgets.js',
+			'/luci-static/resources/view/zora/overview.js'
+		];
 		var fetchSig = function() {
 			return Promise.all(probeUrls.map(function(p) {
 				return fetch(p, { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' }).then(function(res) {
@@ -2058,6 +2097,7 @@ return baseclass.extend({
 		document.addEventListener('visibilitychange', function() {
 			if (document.visibilityState === 'visible') check(false);
 		});
+		window.addEventListener('focus', function() { check(false); });
 		setInterval(function() { check(false); }, 300000);
 	},
 
