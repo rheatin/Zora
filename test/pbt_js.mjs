@@ -6060,7 +6060,7 @@ await checkAsync('P6.53 Module update/install refresh awareness: header.ut zora_
 	const headerSrc = fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/ucode/template/themes/zora/header.ut'), 'utf8');
 	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
 
-	// 1) header.ut scans all core Zora JS/CSS assets & directories into max_mt / zora_build
+	// 1) header.ut scans all core Zora JS/CSS assets & directories into max_mt / zora_build and emits data-zora-mod-js
 	assert.ok(
 		headerSrc.includes("fs.lsdir(mod_dir)") &&
 		headerSrc.includes("'/www/luci-static/resources/view/zora/overview.js'") &&
@@ -6069,23 +6069,133 @@ await checkAsync('P6.53 Module update/install refresh awareness: header.ut zora_
 		headerSrc.includes("'/www/luci-static/resources/zora/settings'") &&
 		headerSrc.includes("'/www/luci-static/resources/zora/modules'") &&
 		headerSrc.includes("match(f, /\\.js$/)") &&
-		headerSrc.includes("if (mmt > max_mt) max_mt = mmt;"),
-		'header.ut must include all core Zora JS/CSS files and directories in zora_build max_mt'
+		headerSrc.includes("if (mmt > max_mt) max_mt = mmt;") &&
+		headerSrc.includes('data-zora-mod-js='),
+		'header.ut must include all core Zora JS/CSS files and directories in zora_build max_mt and emit data-zora-mod-js'
 	);
 
-	// 2) menu-zora.js exposes promptUiRefresh, deduplicates sticky ui-reload toast, watches data-zora-build + focus + core probes, and revalidates all loaded /luci-static/ modules in hardReload
+	// 2) menu-zora.js exposes promptUiRefresh, deduplicates sticky ui-reload toast, watches data-zora-build + focus + core probes, and revalidates all lazy Zora submodules + exact ?v= cache keys in hardReload
+	const expectedExplicitAssets = [
+		'/luci-static/zora/cascade.css',
+		'/luci-static/resources/menu-zora.js',
+		'/luci-static/resources/view/zora/overview.js',
+		'/luci-static/resources/zora/rpc.js',
+		'/luci-static/resources/zora/i18n.js',
+		'/luci-static/resources/zora/dom.js',
+		'/luci-static/resources/zora/icons.js',
+		'/luci-static/resources/zora/qrcode.js',
+		'/luci-static/resources/zora/palette.js',
+		'/luci-static/resources/zora/widgets.js',
+		'/luci-static/resources/zora/settings.js',
+		'/luci-static/resources/zora/device_timeline.js',
+		'/luci-static/resources/zora/live_chart.js',
+		'/luci-static/resources/zora/proxy_map.js',
+		'/luci-static/resources/zora/ui_controls.js',
+		'/luci-static/resources/zora/module_sdui.js',
+		'/luci-static/resources/zora/overview/bento.js',
+		'/luci-static/resources/zora/overview/format.js',
+		'/luci-static/resources/zora/overview/time_slice.js',
+		'/luci-static/resources/zora/overview/trend_drawer.js',
+		'/luci-static/resources/zora/overview/icon_picker.js',
+		'/luci-static/resources/zora/overview/inspector.js',
+		'/luci-static/resources/zora/overview/inspector_apps.js',
+		'/luci-static/resources/zora/overview/inspector_endpoints.js',
+		'/luci-static/resources/zora/overview/inspector_flows_history.js',
+		'/luci-static/resources/zora/settings/shared.js',
+		'/luci-static/resources/zora/settings/appearance.js',
+		'/luci-static/resources/zora/settings/guard.js',
+		'/luci-static/resources/zora/settings/feeds.js',
+		'/luci-static/resources/zora/settings/qos.js',
+		'/luci-static/resources/zora/settings/wg.js',
+		'/luci-static/resources/zora/settings/notify.js',
+		'/luci-static/resources/zora/settings/modules.js',
+		'/luci-static/resources/zora/settings/system.js',
+		'/luci-static/resources/zora/settings/logs.js'
+	];
+	for (const asset of expectedExplicitAssets) {
+		assert.ok(menuSrc.includes(`'${asset}'`), `menu-zora.js hardReload must explicitly include ${asset}`);
+	}
 	assert.ok(
 		menuSrc.includes('promptUiRefresh: function(msg, opts)') &&
 		menuSrc.includes('data-toast-tag="ui-reload"') &&
 		menuSrc.includes("getAttribute('data-zora-build')") &&
 		menuSrc.includes('data-zora-build="([^"]+)"') &&
-		menuSrc.includes("'/luci-static/resources/zora/widgets.js'") &&
-		menuSrc.includes("'/luci-static/resources/view/zora/overview.js'") &&
+		menuSrc.includes("getAttribute('data-zora-mod-js')") &&
+		menuSrc.includes('L.env.resource_version') &&
+		menuSrc.includes("querySelectorAll('script[src], link[rel=\"stylesheet\"][href]')") &&
+		menuSrc.includes('pathname + search') &&
+		menuSrc.includes("pathname.indexOf('/luci-static/') !== 0") &&
 		menuSrc.includes("window.addEventListener('focus'") &&
-		menuSrc.includes("s.indexOf('/luci-static/') !== 0") &&
-		menuSrc.includes('setTimeout(finish, 2500)'),
-		'menu-zora.js must expose promptUiRefresh, probe core assets on focus/visibility, and revalidate all loaded /luci-static/ assets on hardReload'
+		menuSrc.includes('setTimeout(finish, 4500)'),
+		'menu-zora.js must expose promptUiRefresh, scan DOM script/link tags, preserve exact pathname+search & ?v= resource_version cache keys, and use 4500ms timeout'
 	);
+
+	// 2b) Behavioral verification of hardReload() cache-key matching
+	const hrMatch = menuSrc.match(/\thardReload:\s*function\(\)\s*\{[\s\S]*?\n\t\},/);
+	assert.ok(hrMatch, 'must locate hardReload method body in menu-zora.js');
+	const fetchedCalls = [];
+	let replacedUrl = null;
+	const fakeDomNodes = [
+		{ getAttribute: (a) => a === 'href' ? '/luci-static/zora/cascade.css?v=4.5.4-1700000001' : null },
+		{ getAttribute: (a) => a === 'src' ? '/luci-static/resources/cbi.js?v=4.5.4' : null },
+		{ getAttribute: (a) => a === 'src' ? 'https://evil.example.com/luci-static/resources/x.js?v=1' : null }
+	];
+	const hrSandbox = {
+		URL,
+		Promise,
+		Object,
+		Array,
+		String,
+		Date,
+		setTimeout: (fn) => 1,
+		clearTimeout: () => {},
+		L: { env: { resource_version: '26.360.27089~eb5f9cd-1798702307' } },
+		window: {
+			location: {
+				origin: 'http://192.168.1.5',
+				href: 'http://192.168.1.5/cgi-bin/luci/admin/zora',
+				replace: (u) => { replacedUrl = u; },
+				reload: () => { replacedUrl = 'RELOAD'; }
+			}
+		},
+		document: {
+			documentElement: {
+				getAttribute: (k) => k === 'data-zora-mod-js' ? 'ap_ssh.js,game_boost.js,../bad.js' : ''
+			},
+			querySelector: () => null,
+			querySelectorAll: (sel) => sel.includes('script[src]') ? fakeDomNodes : []
+		},
+		performance: {
+			getEntriesByType: () => [
+				{ name: 'http://192.168.1.5/luci-static/resources/zora/overview/inspector_flows_history.js?v=26.360.27089~eb5f9cd-1798702307' },
+				{ name: 'http://192.168.1.5/luci-static/zora/custom.css?v=999' }
+			]
+		},
+		fetch: (url, opts) => {
+			fetchedCalls.push({ url, opts });
+			return Promise.resolve({ ok: true });
+		}
+	};
+	const hrObj = vm.runInNewContext(`({ ${hrMatch[0].replace(/,\s*$/, '')} })`, hrSandbox);
+	hrObj._uiRefreshExtraUrls = ['/luci-static/resources/zora/modules/extra_mod.js'];
+	hrObj.hardReload();
+	await new Promise((r) => setImmediate(r));
+	const fetchedUrlSet = new Set(fetchedCalls.map((c) => c.url));
+	const rv = '26.360.27089~eb5f9cd-1798702307';
+	assert.ok(fetchedCalls.every((c) => c.opts && c.opts.cache === 'reload' && c.opts.credentials === 'same-origin'), 'all hardReload fetches must use cache: reload & credentials: same-origin');
+	assert.ok(fetchedUrlSet.has(`/luci-static/resources/zora/overview/inspector_flows_history.js?v=${rv}`), 'must revalidate exact ?v= cache key for lazy inspector_flows_history.js');
+	assert.ok(fetchedUrlSet.has('/luci-static/resources/zora/overview/inspector_flows_history.js'), 'must also revalidate bare pathname for inspector_flows_history.js');
+	assert.ok(fetchedUrlSet.has(`/luci-static/resources/zora/overview/inspector_apps.js?v=${rv}`), 'must revalidate exact ?v= cache key for inspector_apps.js');
+	assert.ok(fetchedUrlSet.has(`/luci-static/resources/zora/dom.js?v=${rv}`), 'must revalidate exact ?v= cache key for dom.js');
+	assert.ok(fetchedUrlSet.has(`/luci-static/resources/zora/settings/shared.js?v=${rv}`), 'must revalidate exact ?v= cache key for settings/shared.js');
+	assert.ok(fetchedUrlSet.has(`/luci-static/resources/zora/modules/ap_ssh.js?v=${rv}`), 'must revalidate exact ?v= cache key for data-zora-mod-js ap_ssh.js');
+	assert.ok(fetchedUrlSet.has(`/luci-static/resources/zora/modules/game_boost.js?v=${rv}`), 'must revalidate exact ?v= cache key for data-zora-mod-js game_boost.js');
+	assert.ok(fetchedUrlSet.has(`/luci-static/resources/zora/modules/extra_mod.js?v=${rv}`), 'must revalidate exact ?v= cache key for _uiRefreshExtraUrls');
+	assert.ok(fetchedUrlSet.has('/luci-static/zora/cascade.css?v=4.5.4-1700000001') && fetchedUrlSet.has('/luci-static/zora/cascade.css'), 'must preserve exact DOM <link> ?v= query string AND bare pathname');
+	assert.ok(fetchedUrlSet.has('/luci-static/resources/cbi.js?v=4.5.4') && fetchedUrlSet.has('/luci-static/resources/cbi.js'), 'must preserve exact DOM <script> ?v= query string AND bare pathname');
+	assert.ok(fetchedUrlSet.has('/luci-static/zora/custom.css?v=999') && fetchedUrlSet.has('/luci-static/zora/custom.css'), 'must preserve performance entry ?v= query string AND bare pathname');
+	assert.ok(!Array.from(fetchedUrlSet).some((u) => u.includes('evil.example.com') || u.includes('bad.js')), 'must reject cross-origin and invalid module filenames');
+	assert.ok(replacedUrl && replacedUrl.includes('_zr='), 'hardReload must navigate via location.replace with _zr cache-buster');
 
 	// 3) Behavioral test on settings/modules.js
 	let modListState = [

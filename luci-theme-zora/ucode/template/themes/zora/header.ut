@@ -52,6 +52,7 @@
 	}
 	let css_v = '4.5.4';
 	let zora_build = '4.5.4';
+	let zora_mod_js = [];
 	try {
 		const cst_css = fs.stat('/www/luci-static/zora/cascade.css');
 		if (cst_css && cst_css.mtime) css_v = '4.5.4-' + cst_css.mtime;
@@ -79,6 +80,8 @@
 				if (type(mod_files) == 'array') {
 					for (let f in mod_files) {
 						if (type(f) == 'string' && (match(f, /\.js$/) || match(f, /\.css$/))) {
+							if (mod_dir == '/www/luci-static/resources/zora/modules' && match(f, /^[A-Za-z0-9_-]+\.js$/))
+								push(zora_mod_js, f);
 							const mst = fs.stat(mod_dir + '/' + f);
 							const mmt = mst?.mtime ?? 0;
 							if (mmt > max_mt) max_mt = mmt;
@@ -89,6 +92,8 @@
 		}
 		if (max_mt > 0) zora_build = '4.5.4-' + max_mt;
 	} catch (e) {}
+	sort(zora_mod_js);
+	const zora_mod_js_attr = join(',', zora_mod_js);
 	try {
 		const br = fs.readfile('/etc/zora/bing.json');
 		if (br) {
@@ -106,7 +111,7 @@
 -%}
 
 <!DOCTYPE html>
-<html lang="{{ dispatcher.lang }}" data-luci-lang="{{ dispatcher.lang }}" data-luci-lang-pref="{{ luci_lang_pref }}" data-zora-core="{{ has_zora_core ? '1' : '0' }}" data-zora-build="{{ zora_build }}" data-zora-pref="auto" data-zora-mode="light" data-darkmode="false" data-zora-lang-pref="{{ srv_lang }}" data-zora-lang="zh" data-zora-wallpaper="{{ srv_wp }}" data-zora-surface="{{ srv_surface }}" data-zora-palette="default" data-zora-accent="default"{% if (wp_inline_style): %} style="{{ entityencode(wp_inline_style, true) }}"{% endif %}>
+<html lang="{{ dispatcher.lang }}" data-luci-lang="{{ dispatcher.lang }}" data-luci-lang-pref="{{ luci_lang_pref }}" data-zora-core="{{ has_zora_core ? '1' : '0' }}" data-zora-build="{{ zora_build }}"{% if (zora_mod_js_attr): %} data-zora-mod-js="{{ entityencode(zora_mod_js_attr, true) }}"{% endif %} data-zora-pref="auto" data-zora-mode="light" data-darkmode="false" data-zora-lang-pref="{{ srv_lang }}" data-zora-lang="zh" data-zora-wallpaper="{{ srv_wp }}" data-zora-surface="{{ srv_surface }}" data-zora-palette="default" data-zora-accent="default"{% if (wp_inline_style): %} style="{{ entityencode(wp_inline_style, true) }}"{% endif %}>
 	<head>
 		<meta charset="utf-8">
 		<title>{{ entityencode(striptags(`${boardinfo.hostname ?? '?'}${dispatched?.title ? ` | ${_(dispatched.title)}` : ''}`), true) }}</title>

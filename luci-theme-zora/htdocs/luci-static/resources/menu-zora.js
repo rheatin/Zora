@@ -1908,24 +1908,60 @@ return baseclass.extend({
 		var origin = (window.location && window.location.origin) ? String(window.location.origin) : '';
 		var urls = [];
 		var seen = Object.create(null);
+		var addExact = function(p) {
+			if (!p || seen[p]) return;
+			seen[p] = true;
+			urls.push(p);
+		};
+		// LuCI L.require() appends ?v=<L.env.resource_version>; match that exact HTTP cache key.
+		var resVer = '';
+		try {
+			if (typeof L !== 'undefined' && L && L.env && L.env.resource_version) {
+				resVer = String(L.env.resource_version).trim();
+			}
+		} catch (e) {}
+		if (!resVer && typeof document !== 'undefined' && document && typeof document.querySelector === 'function') {
+			try {
+				var luciScript = document.querySelector('script[src*="/luci.js"]');
+				var lsrc = luciScript ? (luciScript.getAttribute('src') || luciScript.src || '') : '';
+				var lm = lsrc.match(/\/luci\.js\?v=([^&#]+)/);
+				if (lm && lm[1]) resVer = String(lm[1]).trim();
+			} catch (e) {}
+		}
 		var pushUrl = function(u) {
 			var s = String(u || '').trim();
 			if (!s) return;
+			var pathname = '';
+			var search = '';
 			try {
 				var parsed = new URL(s, (window.location && window.location.href) ? window.location.href : 'http://localhost/');
 				if (origin && parsed.origin !== origin) return;
-				s = parsed.pathname;
+				pathname = parsed.pathname || '';
+				search = parsed.search || '';
 			} catch (e) {
-				var qIdx = s.indexOf('?');
-				if (qIdx >= 0) s = s.slice(0, qIdx);
 				var hIdx = s.indexOf('#');
 				if (hIdx >= 0) s = s.slice(0, hIdx);
+				var qIdx = s.indexOf('?');
+				if (qIdx >= 0) {
+					pathname = s.slice(0, qIdx);
+					search = s.slice(qIdx);
+				} else {
+					pathname = s;
+				}
 			}
-			if (!s || s.indexOf('/luci-static/') !== 0) return;
-			if (!/\.(js|css)$/i.test(s)) return;
-			if (seen[s]) return;
-			seen[s] = true;
-			urls.push(s);
+			if (!pathname || pathname.indexOf('/luci-static/') !== 0) return;
+			if (!/\.(js|css)$/i.test(pathname)) return;
+			var isLuciJs = !!(resVer && pathname.indexOf('/luci-static/resources/') === 0 && /\.js$/i.test(pathname));
+			if (search) {
+				addExact(pathname + search);
+				if (isLuciJs) addExact(pathname + '?v=' + resVer);
+				addExact(pathname);
+			} else if (isLuciJs) {
+				addExact(pathname + '?v=' + resVer);
+				addExact(pathname);
+			} else {
+				addExact(pathname);
+			}
 		};
 		[
 			'/luci-static/zora/cascade.css',
@@ -1933,6 +1969,10 @@ return baseclass.extend({
 			'/luci-static/resources/view/zora/overview.js',
 			'/luci-static/resources/zora/rpc.js',
 			'/luci-static/resources/zora/i18n.js',
+			'/luci-static/resources/zora/dom.js',
+			'/luci-static/resources/zora/icons.js',
+			'/luci-static/resources/zora/qrcode.js',
+			'/luci-static/resources/zora/palette.js',
 			'/luci-static/resources/zora/widgets.js',
 			'/luci-static/resources/zora/settings.js',
 			'/luci-static/resources/zora/device_timeline.js',
@@ -1942,7 +1982,14 @@ return baseclass.extend({
 			'/luci-static/resources/zora/module_sdui.js',
 			'/luci-static/resources/zora/overview/bento.js',
 			'/luci-static/resources/zora/overview/format.js',
+			'/luci-static/resources/zora/overview/time_slice.js',
+			'/luci-static/resources/zora/overview/trend_drawer.js',
+			'/luci-static/resources/zora/overview/icon_picker.js',
 			'/luci-static/resources/zora/overview/inspector.js',
+			'/luci-static/resources/zora/overview/inspector_apps.js',
+			'/luci-static/resources/zora/overview/inspector_endpoints.js',
+			'/luci-static/resources/zora/overview/inspector_flows_history.js',
+			'/luci-static/resources/zora/settings/shared.js',
 			'/luci-static/resources/zora/settings/appearance.js',
 			'/luci-static/resources/zora/settings/guard.js',
 			'/luci-static/resources/zora/settings/feeds.js',
@@ -1953,9 +2000,33 @@ return baseclass.extend({
 			'/luci-static/resources/zora/settings/system.js',
 			'/luci-static/resources/zora/settings/logs.js'
 		].forEach(pushUrl);
+		try {
+			var modAttr = (typeof document !== 'undefined' && document && document.documentElement)
+				? String(document.documentElement.getAttribute('data-zora-mod-js') || '')
+				: '';
+			if (modAttr) {
+				modAttr.split(',').forEach(function(fn) {
+					var f = String(fn || '').trim();
+					if (/^[A-Za-z0-9_-]+\.js$/.test(f)) pushUrl('/luci-static/resources/zora/modules/' + f);
+				});
+			}
+		} catch (e) {}
 		if (Array.isArray(this._uiRefreshExtraUrls)) {
 			this._uiRefreshExtraUrls.forEach(pushUrl);
 		}
+		// Scan active DOM assets directly so Chrome's 250-entry Resource Timing buffer eviction cannot miss them.
+		try {
+			if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
+				var domNodes = document.querySelectorAll('script[src], link[rel="stylesheet"][href]');
+				for (var di = 0; di < domNodes.length; di++) {
+					var el = domNodes[di];
+					var attrUrl = el && typeof el.getAttribute === 'function'
+						? (el.getAttribute('src') || el.getAttribute('href') || '')
+						: (el && (el.src || el.href) || '');
+					if (attrUrl) pushUrl(attrUrl);
+				}
+			}
+		} catch (e) {}
 		try {
 			if (typeof performance !== 'undefined' && performance && typeof performance.getEntriesByType === 'function') {
 				var entries = performance.getEntriesByType('resource') || [];
@@ -1977,7 +2048,7 @@ return baseclass.extend({
 		if (typeof fetch !== 'function') { navigate(); return; }
 		var done = false;
 		var finish = function() { if (!done) { done = true; navigate(); } };
-		var timer = setTimeout(finish, 2500);
+		var timer = setTimeout(finish, 4500);
 		Promise.all(urls.map(function(p) {
 			return fetch(p, { cache: 'reload', credentials: 'same-origin' }).catch(function() {});
 		})).then(function() { clearTimeout(timer); finish(); }).catch(function() { clearTimeout(timer); finish(); });
@@ -2018,7 +2089,7 @@ return baseclass.extend({
 			tag: 'ui-reload',
 			actionLabel: act,
 			onAction: function() {
-				self.showToast(Ltxt('正在刷新缓存并重载页面…', 'Refreshing cache & reloading…'), 'info', { duration: 2500 });
+				self.showToast(Ltxt('正在刷新缓存并重载页面…', 'Refreshing cache & reloading…'), 'info', { duration: 4500 });
 				self.hardReload();
 			}
 		});
