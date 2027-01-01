@@ -7,7 +7,84 @@
 'require zora.widgets as zwidgets';
 'require zora.settings.shared as S';
 
-var esc = S.esc, asArr = S.asArr, safeCall = S.safeCall, toast = S.toast, L = S.L, gEl = S.gEl, gVal = S.gVal, gTrim = S.gTrim, onClick = S.onClick, emptyBox = S.emptyBox, actBtn = S.actBtn, switchBtn = S.switchBtn, fieldRow = S.fieldRow, numField = S.numField, secCard = S.secCard, segBtns = S.segBtns, runBtn = S.runBtn, zConfirm = S.zConfirm, setCollapseOpen = S.setCollapseOpen;
+var esc = S.esc, asArr = S.asArr, safeCall = S.safeCall, toast = S.toast, CLOSE_SVG = S.CLOSE_SVG, L = S.L, gEl = S.gEl, gVal = S.gVal, gTrim = S.gTrim, onClick = S.onClick, emptyBox = S.emptyBox, actBtn = S.actBtn, switchBtn = S.switchBtn, fieldRow = S.fieldRow, numField = S.numField, secCard = S.secCard, segBtns = S.segBtns, runBtn = S.runBtn, zConfirm = S.zConfirm, setCollapseOpen = S.setCollapseOpen;
+
+var PRESET_GROUP_DEFS = [
+	{ key: 'game',     id: 'preset:game',     zh: '游戏',   en: 'Games' },
+	{ key: 'video',    id: 'preset:video',    zh: '影音',   en: 'Video' },
+	{ key: 'social',   id: 'preset:social',   zh: '社交',   en: 'Social' },
+	{ key: 'music',    id: 'preset:music',    zh: '音乐',   en: 'Music' },
+	{ key: 'shopping', id: 'preset:shopping', zh: '购物',   en: 'Shopping' },
+	{ key: 'work',     id: 'preset:work',     zh: '办公',   en: 'Work' },
+	{ key: 'ai',       id: 'preset:ai',       zh: 'AI',     en: 'AI' },
+	{ key: 'cloud',    id: 'preset:cloud',    zh: '云服务', en: 'Cloud' },
+	{ key: 'dev',      id: 'preset:dev',      zh: '开发',   en: 'Dev' }
+];
+var PRESET_DEF_BY_KEY = (function() {
+	var m = Object.create(null);
+	PRESET_GROUP_DEFS.forEach(function(d) { m[d.key] = d; });
+	m.shop = m.shopping;
+	return m;
+})();
+
+function resolvePresetGroups(rawPresets, catalog, apps) {
+	if (Array.isArray(rawPresets) && rawPresets.length) {
+		return rawPresets.map(function(pg) {
+			var rawId = String((pg && pg.id) || '').trim();
+			var key = String((pg && (pg.key || pg.category || pg.class)) || rawId.replace(/^preset:/, '')).trim().toLowerCase();
+			var def = PRESET_DEF_BY_KEY[key] || null;
+			var id = rawId || ('preset:' + (def ? def.key : key));
+			var zh = (pg && (pg.name_zh || pg.zh)) || (def ? def.zh : (pg && pg.name) || key);
+			var en = (pg && (pg.name_en || pg.en)) || (def ? def.en : (pg && pg.name) || key);
+			return {
+				id: id,
+				key: def ? def.key : key,
+				name: L(zh, en),
+				apps: asArr(pg && pg.apps).map(function(a) { return String(a || '').trim(); }).filter(Boolean)
+			};
+		}).filter(function(pg) { return !!pg.id; });
+	}
+	var buckets = Object.create(null);
+	var seenByKey = Object.create(null);
+	PRESET_GROUP_DEFS.forEach(function(d) { buckets[d.key] = []; seenByKey[d.key] = Object.create(null); });
+	var pushApp = function(name, cls) {
+		var nm = String(name || '').trim();
+		if (!nm) return;
+		var def = PRESET_DEF_BY_KEY[String(cls || '').trim().toLowerCase()];
+		if (!def) return;
+		var lk = nm.toLowerCase();
+		if (seenByKey[def.key][lk]) return;
+		seenByKey[def.key][lk] = true;
+		buckets[def.key].push(nm);
+	};
+	asArr(catalog).forEach(function(it) { if (it && typeof it === 'object') pushApp(it.name, it.class); });
+	asArr(apps).forEach(function(it) { if (it && typeof it === 'object') pushApp(it.name, it.class); });
+	var nonEmpty = PRESET_GROUP_DEFS.filter(function(d) { return buckets[d.key].length > 0; });
+	var src = nonEmpty.length ? nonEmpty : PRESET_GROUP_DEFS;
+	return src.map(function(d) {
+		return { id: d.id, key: d.key, name: L(d.zh, d.en), apps: buckets[d.key] };
+	});
+}
+
+function buildAppGroupCatalog(catalog, apps) {
+	var seen = Object.create(null), out = [];
+	var addItem = function(name, cls) {
+		var nm = String(name || '').trim();
+		if (!nm) return;
+		var k = nm.toLowerCase();
+		if (seen[k]) return;
+		seen[k] = true;
+		out.push({ name: nm, cls: String(cls || '').trim().toLowerCase() });
+	};
+	asArr(apps).slice().sort(function(x, y) {
+		return ((y.curated ? 2 : (y.custom ? 1 : 0)) - (x.curated ? 2 : (x.custom ? 1 : 0))) || ((Number(y.bytes) || 0) - (Number(x.bytes) || 0));
+	}).forEach(function(a) { if (a && a.name) addItem(a.name, a.class); });
+	asArr(catalog).forEach(function(it) {
+		if (typeof it === 'string') addItem(it, '');
+		else if (it && it.name) addItem(it.name, it.class);
+	});
+	return out;
+}
 
 function dscpPillCls(name) {
 	var u = String(name || '').trim().toUpperCase();
@@ -95,7 +172,8 @@ return baseclass.extend({
 			safeCall(zrpc.callAppList()),
 			safeCall(zrpc.callList('0')),
 			safeCall(zrpc.callCapabilities()),
-			safeCall(zrpc.callTagView())
+			safeCall(zrpc.callTagView()),
+			safeCall(zrpc.callAppQuotaList ? zrpc.callAppQuotaList() : Promise.resolve({}))
 		]).then(function(res) {
 			if (self.section !== 'qos') return;
 			if (res[4] && typeof res[4] === 'object') self.caps = res[4];
@@ -108,7 +186,8 @@ return baseclass.extend({
 				tagRules: Array.isArray(tvRaw.rules) ? tvRaw.rules : [],
 				qdisc: String(tvRaw.qdisc || ''),
 				diffserv: String(tvRaw.diffserv || ''),
-				dscpAware: tvRaw.dscp_aware === true
+				dscpAware: tvRaw.dscp_aware === true,
+				quotasRes: (res[6] && typeof res[6] === 'object') ? res[6] : {}
 			};
 			self.paintPreservingScroll(silent, function() { self.paintQos(); });
 		});
@@ -269,11 +348,99 @@ return baseclass.extend({
 		} else if (!sqmActive && zwidgets && typeof zwidgets.renderDepGuideHtml === 'function') {
 			qosDepHtml = zwidgets.renderDepGuideHtml('qosmate', capsNow, { hideWhenRunning: true, reprobeId: 'zora-q-reprobe-qos' });
 		}
+		var quotasRes = q.quotasRes || {};
+		var presetGroups = resolvePresetGroups(quotasRes.preset_groups, quotasRes.app_catalog, apps);
+		var customGroups = asArr(quotasRes.app_groups);
+		var agCatalog = buildAppGroupCatalog(quotasRes.app_catalog, apps);
+		var renderPresetRowsHtml = function(list) {
+			if (!list.length) return emptyBox(L('暂无预设应用组', 'No preset groups available'));
+			return list.map(function(pg) {
+				var members = asArr(pg.apps);
+				var chipsHtml = members.length
+					? members.map(function(nm) { return '<span class="zora-ag-mini-chip">' + esc(nm) + '</span>'; }).join('')
+					: '<span class="zora-muted-note">' + esc(L('暂未匹配到应用，可在上方同步特征库', 'No apps mapped yet — sync presets above')) + '</span>';
+				return '<div class="zora-ag-preset-item" data-qag-preset-item="' + esc(pg.id) + '">' +
+					'<button type="button" class="zora-ag-preset-row" data-qag-preset="' + esc(pg.id) + '" aria-expanded="false">' +
+						'<span class="zora-ag-preset-name">' + esc(pg.name) + '</span>' +
+						'<span class="zora-ag-preset-meta">' +
+							'<span class="badge-pill is-xs tabular">' + esc(L(members.length + ' 个应用', members.length + ' apps')) + '</span>' +
+							'<span class="zora-ag-chevron" aria-hidden="true">›</span>' +
+						'</span>' +
+					'</button>' +
+					'<div class="zora-ag-preset-body" hidden><div class="zora-ag-chip-wrap">' + chipsHtml + '</div></div>' +
+				'</div>';
+			}).join('');
+		};
+		var renderCustomGroupsHtml = function(list) {
+			if (!list.length) {
+				return '<div class="zora-ag-empty">' + esc(L('暂无自定义应用组，点击右上角「+ 新建应用组」创建', 'No custom app groups yet — click "+ New Group" to create one')) + '</div>';
+			}
+			return list.map(function(ag) {
+				var members = asArr(ag.apps).filter(Boolean);
+				var preview = members.slice(0, 6).map(function(nm) {
+					return '<span class="zora-ag-mini-chip">' + esc(nm) + '</span>';
+				}).join('') + (members.length > 6 ? ('<span class="zora-ag-mini-chip is-more">+' + (members.length - 6) + '</span>') : '');
+				var bpCount = Array.isArray(ag.bound_policies) ? ag.bound_policies.length : (Number(ag.bound_policies) || 0);
+				var bpTitle = Array.isArray(ag.bound_policies) ? ag.bound_policies.map(function(x) { return (x && typeof x === 'object') ? (x.name || x.id || '') : String(x || ''); }).filter(Boolean).join(', ') : '';
+				var bpBadge = bpCount > 0 ? dom.badge(L('已用于 ' + bpCount + ' 条策略', 'Used by ' + bpCount), 'is-xs is-ok', bpTitle ? { title: bpTitle } : null) : '';
+				return '<div class="zora-ag-custom-row" data-qag-row="' + esc(ag.id) + '">' +
+					'<div class="zora-ag-custom-top">' +
+						'<div class="zora-ag-custom-title">' +
+							'<strong class="zora-ag-custom-name">' + esc(zrpc.stripEmoji(ag.name) || ag.name) + '</strong>' +
+							dom.badge(L(members.length + ' 个应用', members.length + ' apps'), 'is-xs tabular') +
+							bpBadge +
+						'</div>' +
+						'<div class="zora-btn-row">' +
+							actBtn(L('编辑', 'Edit'), 'btn-ghost is-xs', { 'data-qag-edit': ag.id }) +
+							actBtn(L('删除', 'Delete'), 'btn-ghost is-xs is-danger-txt', { 'data-qag-del': ag.id }) +
+						'</div>' +
+					'</div>' +
+					(preview ? '<div class="zora-ag-chip-wrap">' + preview + '</div>' : '') +
+				'</div>';
+			}).join('');
+		};
+		var appGroupsBody =
+			'<div class="zora-ag-split">' +
+				'<section class="zora-ag-panel is-preset" aria-label="' + esc(L('预设应用组', 'Preset Groups')) + '">' +
+					'<div class="zora-ag-panel-head">' +
+						'<div class="zora-ag-panel-title">' +
+							'<strong>' + esc(L('预设应用组', 'Preset Groups')) + '</strong>' +
+							dom.badge(String(presetGroups.length), 'is-xs tabular') +
+						'</div>' +
+						'<span class="zora-muted-note">' + esc(L('点击展开查看成员', 'Click to inspect')) + '</span>' +
+					'</div>' +
+					'<div class="zora-ag-preset-list" id="zora-q-ag-presets">' + renderPresetRowsHtml(presetGroups) + '</div>' +
+				'</section>' +
+				'<section class="zora-ag-panel is-custom" aria-label="' + esc(L('自定义应用组', 'Custom Groups')) + '">' +
+					'<div class="zora-ag-panel-head">' +
+						'<div class="zora-ag-panel-title">' +
+							'<strong>' + esc(L('自定义应用组', 'Custom Groups')) + '</strong>' +
+							dom.badge(String(customGroups.length), 'is-xs tabular', { id: 'zora-q-ag-count' }) +
+						'</div>' +
+						actBtn('+ ' + L('新建应用组', 'New Group'), 'btn-tactile is-xs', { id: 'zora-q-ag-new-btn' }) +
+					'</div>' +
+					'<div class="zora-ag-editor" id="zora-q-ag-editor" hidden>' +
+						'<input type="text" class="zora-input" id="zora-q-ag-name" maxlength="64" placeholder="' + esc(L('应用组名称，如：晚间游戏 / 学习专注', 'Group name, e.g. Evening Games / Study Focus')) + '" aria-label="' + esc(L('应用组名称', 'App group name')) + '">' +
+						'<div class="zora-chip-list zora-ag-sel-chips" id="zora-q-ag-chips"></div>' +
+						'<input type="text" class="zora-input" id="zora-q-ag-search" placeholder="' + esc(L('搜索应用点选，或输入应用名回车添加…', 'Search apps to toggle, or type name + Enter…')) + '" aria-label="' + esc(L('搜索应用', 'Search apps')) + '" autocomplete="off">' +
+						'<div class="zora-ag-pool" id="zora-q-ag-pool"></div>' +
+						'<div class="zora-btn-row">' +
+							actBtn(L('保存应用组', 'Save Group'), 'btn-tactile is-primary is-sm', { id: 'zora-q-ag-save' }) +
+							actBtn(L('取消', 'Cancel'), 'btn-ghost is-sm', { id: 'zora-q-ag-cancel' }) +
+						'</div>' +
+					'</div>' +
+					'<div class="zora-ag-custom-list" id="zora-q-ag-list">' + renderCustomGroupsHtml(customGroups) + '</div>' +
+				'</section>' +
+			'</div>';
+
 		this.bodyEl.innerHTML = '<div class="zora-settings-grid">' +
 			secCard(L('应用特征库', 'App Signatures'), L('管理内置与自定义应用识别特征（域名、IP/CIDR、端口），实时连接页「归类」的规则也会汇总在此', 'Manage built-in & custom AppID signatures (domain, IP/CIDR, port); rules classified from Live Flows appear here'), sigBody, {
 				id: 'zora-sig-mgr-card', style: 'grid-column:1 / -1;', noStack: true,
 				badges: dom.badge(L('已加载 ' + apps.length + ' 个应用', apps.length + ' apps'), 'is-accent tabular', { id: 'zora-app-seed-count' }) + dom.badge('', 'tabular', { id: 'zora-app-custom-count' }),
 				right: '<div class="zora-btn-row">' + actBtn(L('规则订阅 →', 'Feeds →'), 'btn-ghost', { id: 'zora-sig-goto-feeds' }) + actBtn('+ ' + L('新增特征', 'Add Signature'), 'btn-tactile', { id: 'zora-sig-add-toggle' }) + actBtn(L('同步特征库', 'Sync Presets'), 'btn-tactile is-primary', { id: 'zora-app-seed-btn' }) + '</div>'
+			}) +
+			secCard(L('应用组', 'App Groups'), L('预设分类与自定义应用组，可在宵禁规则「应用封禁」中直接选用并自动联动', 'Preset categories and custom app groups — selectable directly in Curfew App Blocking with live sync'), appGroupsBody, {
+				id: 'zora-qos-appgroups-card', style: 'grid-column:1 / -1;', noStack: true
 			}) +
 			(qosDepHtml ? ('<div id="zora-q-dep-banner" style="grid-column:1 / -1;">' + qosDepHtml + '</div>') : '') +
 			secCard(L('自定义 DSCP 规则', 'Custom DSCP Rules'), L('inet zora_tag 独立 5 档打标（EF / CS4 / AF41 / CS0 / CS1），DSCP 仅对直连流量有效；代理流量（Honk / OpenClash / Mihomo / sing-box）会在出站侧以新 skb 重建；需 QoSmate 或 SQM（CAKE diffserv）消费后生效排队整形', 'Standalone inet zora_tag 5-tier marking (EF / CS4 / AF41 / CS0 / CS1) — DSCP applies to direct traffic only; proxied traffic (Honk / OpenClash / Mihomo / sing-box) opens a fresh outbound skb; requires QoSmate or SQM (CAKE diffserv) to shape queues'), customDscpBody, {
@@ -325,6 +492,178 @@ return baseclass.extend({
 				});
 			});
 		}
+		/* ---- App Groups (Preset + Custom) Manager ---- */
+		var agPresetsBox = gEl('zora-q-ag-presets');
+		if (agPresetsBox) {
+			agPresetsBox.querySelectorAll('[data-qag-preset]').forEach(function(btn) {
+				btn.addEventListener('click', function() {
+					var item = btn.closest ? btn.closest('.zora-ag-preset-item') : null;
+					var body = item ? item.querySelector('.zora-ag-preset-body') : null;
+					if (!item || !body) return;
+					var nextOpen = body.hidden;
+					body.hidden = !nextOpen;
+					item.classList.toggle('is-open', nextOpen);
+					btn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+				});
+			});
+		}
+		var agCustomMap = Object.create(null);
+		customGroups.forEach(function(ag) { if (ag && ag.id) agCustomMap[String(ag.id)] = ag; });
+		var agEditId = null, agPicked = [];
+		var agEditor = gEl('zora-q-ag-editor'), agNameEl = gEl('zora-q-ag-name'), agChipsEl = gEl('zora-q-ag-chips');
+		var agSearchEl = gEl('zora-q-ag-search'), agPoolEl = gEl('zora-q-ag-pool'), agSaveBtn = gEl('zora-q-ag-save');
+		var agHasPicked = function(nm) {
+			var k = String(nm || '').toLowerCase();
+			return agPicked.some(function(x) { return x.toLowerCase() === k; });
+		};
+		var paintAgChips, paintAgPool;
+		paintAgChips = function() {
+			if (!agChipsEl) return;
+			if (!agPicked.length) {
+				agChipsEl.innerHTML = '<span class="zora-muted-note">' + esc(L('点击下方候选应用或输入名称回车加入组', 'Click candidate apps below or type a name + Enter')) + '</span>';
+				return;
+			}
+			agChipsEl.innerHTML = agPicked.map(function(nm) {
+				return '<span class="zora-chip">' + esc(nm) + '<button type="button" class="zora-chip-x" data-qag-rm="' + esc(nm) + '" aria-label="' + esc(L('移除', 'Remove')) + '">' + CLOSE_SVG + '</button></span>';
+			}).join('');
+			agChipsEl.querySelectorAll('[data-qag-rm]').forEach(function(btn) {
+				btn.addEventListener('click', function() {
+					var target = String(btn.getAttribute('data-qag-rm') || '').toLowerCase();
+					agPicked = agPicked.filter(function(x) { return x.toLowerCase() !== target; });
+					paintAgChips();
+					paintAgPool();
+				});
+			});
+		};
+		paintAgPool = function() {
+			if (!agPoolEl) return;
+			var rawQ = String((agSearchEl && agSearchEl.value) || '').trim();
+			var qLow = rawQ.toLowerCase();
+			var matches = agCatalog.filter(function(it) {
+				return !qLow || it.name.toLowerCase().indexOf(qLow) !== -1 || it.cls.indexOf(qLow) !== -1;
+			}).slice(0, 48);
+			if (!matches.length) {
+				agPoolEl.innerHTML = '<span class="zora-muted-note">' + esc(rawQ
+					? L('无匹配内置应用，按回车直接添加「' + rawQ + '」', 'No matching catalog app — press Enter to add "' + rawQ + '"')
+					: L('暂无候选应用，输入应用名回车直接添加', 'No catalog apps loaded — type an app name + Enter')) + '</span>';
+				return;
+			}
+			agPoolEl.innerHTML = matches.map(function(it) {
+				var on = agHasPicked(it.name);
+				return '<button type="button" class="micro-pill is-xs' + (on ? ' is-on' : '') + '" data-qag-pick="' + esc(it.name) + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + esc(it.name) + '</button>';
+			}).join('');
+			agPoolEl.querySelectorAll('[data-qag-pick]').forEach(function(btn) {
+				btn.addEventListener('click', function() {
+					var nm = btn.getAttribute('data-qag-pick') || '';
+					if (!nm) return;
+					if (agHasPicked(nm)) {
+						var k = nm.toLowerCase();
+						agPicked = agPicked.filter(function(x) { return x.toLowerCase() !== k; });
+					} else if (agPicked.length < 128) {
+						agPicked.push(nm);
+					}
+					paintAgChips();
+					paintAgPool();
+				});
+			});
+		};
+		var openAgEditor = function(grp) {
+			if (!agEditor) return;
+			agEditor.hidden = false;
+			if (grp) {
+				agEditId = String(grp.id);
+				if (agNameEl) agNameEl.value = zrpc.stripEmoji(grp.name) || grp.name || '';
+				agPicked = asArr(grp.apps).filter(Boolean).slice();
+				if (agSaveBtn) agSaveBtn.textContent = L('更新应用组', 'Update Group');
+			} else {
+				agEditId = null;
+				if (agNameEl) agNameEl.value = '';
+				agPicked = [];
+				if (agSaveBtn) agSaveBtn.textContent = L('保存应用组', 'Save Group');
+			}
+			if (agSearchEl) agSearchEl.value = '';
+			self.bodyEl.querySelectorAll('[data-qag-row]').forEach(function(row) {
+				row.classList.toggle('is-editing', !!(agEditId && row.getAttribute('data-qag-row') === agEditId));
+			});
+			paintAgChips();
+			paintAgPool();
+			if (agNameEl) { try { agNameEl.focus(); } catch (e) {} }
+		};
+		var closeAgEditor = function() {
+			agEditId = null;
+			agPicked = [];
+			if (agEditor) agEditor.hidden = true;
+			if (agNameEl) agNameEl.value = '';
+			if (agSearchEl) agSearchEl.value = '';
+			self.bodyEl.querySelectorAll('[data-qag-row]').forEach(function(row) { row.classList.remove('is-editing'); });
+		};
+		onClick('zora-q-ag-new-btn', function() { openAgEditor(null); });
+		onClick('zora-q-ag-cancel', closeAgEditor);
+		if (agSearchEl) {
+			agSearchEl.addEventListener('input', paintAgPool);
+			agSearchEl.addEventListener('keydown', function(ev) {
+				if (ev.key === 'Enter') {
+					ev.preventDefault();
+					var raw = String(agSearchEl.value || '').trim();
+					if (!raw) return;
+					raw.split(/[,，;\n]+/).forEach(function(part) {
+						var nm = part.trim();
+						if (nm && !agHasPicked(nm) && agPicked.length < 128) agPicked.push(nm);
+					});
+					agSearchEl.value = '';
+					paintAgChips();
+					paintAgPool();
+				}
+			});
+		}
+		onClick('zora-q-ag-save', function(btn) {
+			var nm = String((agNameEl && agNameEl.value) || '').trim();
+			if (!nm) { toast(L('请填写应用组名称', 'Enter an app group name'), 'warn'); if (agNameEl) try { agNameEl.focus(); } catch (e) {} return; }
+			if (agSearchEl && String(agSearchEl.value || '').trim()) {
+				String(agSearchEl.value).trim().split(/[,，;\n]+/).forEach(function(part) {
+					var p = part.trim();
+					if (p && !agHasPicked(p) && agPicked.length < 128) agPicked.push(p);
+				});
+				agSearchEl.value = '';
+			}
+			if (!agPicked.length) { toast(L('请至少选择一个应用加入该组', 'Select at least one app for this group'), 'warn'); return; }
+			var wasEdit = !!agEditId, editId = agEditId || '';
+			runBtn(btn, function() {
+				return zrpc.callAppGroupSet(editId, nm, JSON.stringify(agPicked));
+			}, function() {
+				closeAgEditor();
+				toast(wasEdit ? L('应用组已更新', 'App group updated') : L('应用组已创建', 'App group created'), 'ok');
+				self.renderQos(true);
+			}, L('保存应用组失败', 'Failed to save app group'), true);
+		});
+		var agListEl = gEl('zora-q-ag-list');
+		if (agListEl) {
+			agListEl.querySelectorAll('[data-qag-edit]').forEach(function(btn) {
+				btn.addEventListener('click', function() {
+					var grp = agCustomMap[String(btn.getAttribute('data-qag-edit'))];
+					if (grp) openAgEditor(grp);
+				});
+			});
+			agListEl.querySelectorAll('[data-qag-del]').forEach(function(btn) {
+				btn.addEventListener('click', function() {
+					var id = btn.getAttribute('data-qag-del');
+					var grp = agCustomMap[String(id)];
+					var disp = grp ? (zrpc.stripEmoji(grp.name) || grp.name || id) : id;
+					zConfirm(
+						L('确认删除自定义应用组「' + disp + '」？', 'Delete custom app group "' + disp + '"?'),
+						{ title: L('删除应用组', 'Delete App Group'), confirmText: L('确认删除', 'Delete'), danger: true }
+					).then(function(ok) {
+						if (!ok) return;
+						runBtn(btn, function() { return zrpc.callAppGroupDel(id); }, function() {
+							if (agEditId && agEditId === String(id)) closeAgEditor();
+							toast(L('自定义应用组已删除', 'Custom app group deleted'), 'ok');
+							self.renderQos(true);
+						}, L('删除应用组失败', 'Failed to delete app group'), true);
+					});
+				});
+			});
+		}
+
 		onClick('zora-sig-goto-feeds', function() { self.switchSection('feeds'); });
 
 		/* ---- Custom Signature Library Manager ---- */

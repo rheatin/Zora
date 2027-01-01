@@ -28,7 +28,7 @@ var TAB_METHODS = {
 	appearance: ['formatWallpaperMeta', 'syncAppearanceSegments', 'renderAppearance'],
 	guard: ['renderGuard', 'paintGuard', 'formatDomainCountHint', 'renderDomainChipsHtml', 'renderDomainAllowChipsHtml', 'renderIpRowsHtml', 'bindGuardEvents'],
 	feeds: ['renderFeeds', 'paintFeeds', 'buildGeoipCardInner', 'updateGeoipCardDom', 'startGeoipPoll', 'bindGeoipHandlers'],
-	modules: ['renderModules', 'paintModules', 'bindModulesEvents', '_ensureCatalogState', 'toggleCatalogSources', 'setCatalogSourceFilter', 'loadCatalogSources', 'addCatalogSource', 'removeCatalogSource', 'toggleCatalogSource', 'saveCatalogUrl', 'loadCatalog', 'handleCatalogInstall', 'confirmUninstallModule', 'handleModuleAction', '_syncModOverlayKey', '_syncModOverlayLock', '_openConfigDrawer', '_closeConfigDrawer', '_paintModuleVersionsModal', 'openModuleVersions', 'closeModuleVersions', '_closeAutoDirectConfig', '_openAutoDirectConfig', '_paintAutoDirectConfigCard', '_closeApConfig', '_openApConfig', '_paintApConfigCard', 'stopModulesViewer'],
+	modules: ['renderModules', 'paintModules', 'bindModulesEvents', '_ensureCatalogState', 'toggleCatalogSources', 'setCatalogSourceFilter', 'loadCatalogSources', 'addCatalogSource', 'removeCatalogSource', 'toggleCatalogSource', 'saveCatalogUrl', 'loadCatalog', 'handleCatalogInstall', 'confirmUninstallModule', 'handleModuleAction', '_syncModOverlayKey', '_syncModOverlayLock', '_cancelPendingDrawer', '_openConfigDrawer', '_closeConfigDrawer', '_paintModuleVersionsModal', 'openModuleVersions', 'closeModuleVersions', '_closeAutoDirectConfig', '_openAutoDirectConfig', '_paintAutoDirectConfigCard', '_closeApConfig', '_openApConfig', '_paintApConfigCard', 'stopModulesViewer'],
 	qos: ['renderQos', 'paintQos'],
 	wg: ['renderWg', 'paintWg', 'showWgModal'],
 	notify: ['renderNotify', 'bindNotifyEvents', 'paintNotify'],
@@ -343,6 +343,7 @@ var settingsProto = {
 		if (this._colorPicker) { try { this._colorPicker.close(); } catch (e) {} this._colorPicker = null; }
 		if (this._onOpenLogs) { window.removeEventListener('zora:open-logs', this._onOpenLogs); this._onOpenLogs = null; }
 		if (this._onOpenSettings) { window.removeEventListener('zora:open-settings', this._onOpenSettings); this._onOpenSettings = null; }
+		if (this._onGuardComboDocDown) { try { document.removeEventListener('pointerdown', this._onGuardComboDocDown, true); } catch (e) {} this._onGuardComboDocDown = null; }
 		if (this._dirtyObserver) { try { this._dirtyObserver.disconnect(); } catch (e) {} this._dirtyObserver = null; }
 		if (this._updPollTimer) { clearInterval(this._updPollTimer); this._updPollTimer = null; }
 		this.stopGeoipPoll();

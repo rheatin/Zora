@@ -4993,7 +4993,7 @@ await checkAsync('P6.39 Modules UI: top compact catalog strip, right config draw
 	for (const cls of ['.zora-mod-card', '.zora-mod-perms-fold', '.zora-mod-cat-grid', '.zora-cat-src-panel', '.zora-mod-drawer', '.zora-mod-drawer-backdrop', '.zora-mod-skel', '.zora-mod-ver-modal']) {
 		assert.ok(cssSrc.includes(cls), `cascade.css must style ${cls}`);
 	}
-	assert.ok(/\.zora-mod-drawer\.is-open\s*\{[^}]*transform:\s*translateX\(0\)[^}]*320ms cubic-bezier\(0\.22,\s*1,\s*0\.36,\s*1\)/.test(cssSrc), 'config drawer must animate with 320ms cubic-bezier(0.22, 1, 0.36, 1) translateX(0)');
+	assert.ok(/\.zora-mod-drawer\.is-open\s*\{[^}]*transform:\s*translateX\(0\)[^}]*340ms cubic-bezier\(0\.22,\s*1,\s*0\.36,\s*1\)/.test(cssSrc), 'config drawer must animate with 340ms cubic-bezier(0.22, 1, 0.36, 1) translateX(0)');
 	assert.ok(modulesSrc.includes("addEventListener('pointerenter'") && modulesSrc.includes('renderModSkelHtml()'), 'modules.js must preload ui_module on pointerenter and render 3-bar skeleton shimmer');
 
 	const sb = createLuciSandbox();
@@ -6186,9 +6186,10 @@ check('P6.54 Apps card bytes/mins dual-metric toggle, duration sorting, and back
 	);
 });
 
-check('P6.55 App Duration Quotas: custom app groups, exceeded actions, bonus & Guard UI', () => {
+check('P6.55 App Groups & Quota RPCs/ACLs: QoS App Groups card, Guard quota removal & backend hooks', () => {
 	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
 	const guardSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/guard.js'), 'utf8');
+	const qosSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/qos.js'), 'utf8');
 	const notifySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/notify.js'), 'utf8');
 	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
 	const mockSrc = fs.readFileSync(path.join(REPO_ROOT, 'demo/mock-data.js'), 'utf8');
@@ -6206,16 +6207,18 @@ check('P6.55 App Duration Quotas: custom app groups, exceeded actions, bonus & G
 			assert.ok(acl.write.ubus['zora.core'].includes(w), `ACL write missing ${w}`);
 		}
 	}
+	assert.ok(!guardSrc.includes('zora-guard-quota-card') && !guardSrc.includes('zora-g-aq-'), 'guard.js must remove complex #zora-guard-quota-card UI');
+	assert.ok(guardSrc.includes('callAppQuotaList'), 'guard.js must still fetch callAppQuotaList for Curfew App Blocking groups');
 	for (const token of [
-		'zora-guard-quota-card', 'zora-g-ag-box', 'zora-g-ag-pool', 'zora-g-aq-groups',
-		'zora-g-aq-app-in', 'zora-g-aq-action', 'data-aq-bonus', 'data-aq-bonus-reset',
-		'data-aq-toggle', 'callAppGroupSet', 'callAppGroupDel', 'callAppQuotaList',
-		'callAppQuotaSet', 'callAppQuotaDel', 'callAppQuotaBonus', '≥ 6 KB/min'
+		'zora-qos-appgroups-card', 'zora-q-ag-presets', 'zora-q-ag-new-btn', 'zora-q-ag-editor',
+		'zora-q-ag-name', 'zora-q-ag-chips', 'zora-q-ag-search', 'zora-q-ag-pool',
+		'zora-q-ag-save', 'zora-q-ag-cancel', 'zora-q-ag-list',
+		'callAppQuotaList', 'callAppGroupSet', 'callAppGroupDel'
 	]) {
-		assert.ok(guardSrc.includes(token), `guard.js missing quota UI token: ${token}`);
+		assert.ok(qosSrc.includes(token), `qos.js missing App Groups UI token: ${token}`);
 	}
 	assert.ok(notifySrc.includes('app_quota:'), 'notify.js must expose app_quota notification event');
-	assert.ok(cssSrc.includes('.zora-aq-rule') && cssSrc.includes('.zora-aq-picker-pool'), 'cascade.css missing .zora-aq-* styles');
+	assert.ok(cssSrc.includes('.zora-ag-split') && cssSrc.includes('.zora-app-combo-menu'), 'cascade.css missing .zora-ag-split / .zora-app-combo-menu styles');
 	assert.ok(mockSrc.includes("case 'appgroupset':") && mockSrc.includes("case 'appquotabonus':"), 'demo/mock-data.js missing app quota mocks');
 	assert.ok(rustSrc.includes('evaluate_app_quotas_on_tick') && rustSrc.includes('active_quota_enforcement') && rustSrc.includes('rpc_appgroupset'), 'app_quotas.rs missing core evaluator hooks');
 });
@@ -6312,6 +6315,98 @@ check('P6.57 Merged Custom DSCP Rules card: 5-tier selector, (ip,dscp) multi-tie
 		settingsSrc.includes("'zora-q-dscp': 1"),
 		'settings.js SKIP_DIRTY must exclude subsection B selectors inside merged Custom DSCP Rules card'
 	);
+});
+
+await checkAsync('P6.58 Choreographed module drawer, QoS App Groups card, and Guard searchable grouped combobox', async () => {
+	const modulesSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/modules.js'), 'utf8');
+	const qosSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/qos.js'), 'utf8');
+	const guardSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/guard.js'), 'utf8');
+	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+
+	// 1) Choreographed module settings jump & smooth right-drawer transition
+	for (const tok of [
+		'data-mod-card="', '_cancelPendingDrawer', '_pendingDrawerTimer', '_pendingDrawerRaf',
+		'is-mod-focus', 'prefers-reduced-motion: reduce', 'reduced ? 0 : 210',
+		'requestAnimationFrame', 'void drawer.offsetWidth'
+	]) {
+		assert.ok(modulesSrc.includes(tok), `modules.js missing choreographed drawer token: ${tok}`);
+	}
+	assert.ok(
+		cssSrc.includes('translateX(100%) scale(0.985)') &&
+		cssSrc.includes('translateX(0) scale(1)') &&
+		cssSrc.includes('transform 340ms cubic-bezier(0.22, 1, 0.36, 1)') &&
+		cssSrc.includes('.zora-mod-card.is-mod-focus') &&
+		cssSrc.includes('@keyframes zoraModFocusRing'),
+		'cascade.css must refine .zora-mod-drawer scale/340ms curve and .zora-mod-card.is-mod-focus ring'
+	);
+
+	// Runtime check: pending module jump clears flag, defers open via timer + double rAF, focuses card, and cancels cleanly
+	const timers = createFakeTimers();
+	const rafQueue = [];
+	let rafSeq = 0;
+	const sbMod = createLuciSandbox();
+	sbMod.ctx.setTimeout = timers.setTimeout;
+	sbMod.ctx.clearTimeout = timers.clearTimeout;
+	sbMod.ctx.requestAnimationFrame = (fn) => { const id = ++rafSeq; rafQueue.push({ id, fn }); return id; };
+	sbMod.ctx.cancelAnimationFrame = (id) => { const i = rafQueue.findIndex((x) => x.id === id); if (i >= 0) rafQueue.splice(i, 1); };
+	const modProto = sbMod.load('zora.settings.modules');
+	const ctrl = Object.create(modProto);
+	ctrl.section = 'modules';
+	ctrl.bodyEl = makeFakeElement('div');
+	const fakeCard = makeFakeElement('article');
+	let scrolled = false;
+	fakeCard.scrollIntoView = () => { scrolled = true; };
+	ctrl.bodyEl.querySelector = (sel) => sel.includes('data-mod-card="zora.autodirect"') ? fakeCard : null;
+	let openedAd = 0;
+	ctrl._openAutoDirectConfig = () => { openedAd++; };
+	ctrl.modulesData = { available: true, modules: [{ id: 'zora.autodirect', name: 'Auto-Direct', kind: 'l1', enabled: true, verified: true }], error: '' };
+	sbMod.ctx.window.__zoraPendingModuleConfig = 'zora.autodirect';
+	ctrl.paintModules();
+	assert.equal(sbMod.ctx.window.__zoraPendingModuleConfig, null, 'paintModules must consume __zoraPendingModuleConfig immediately');
+	assert.equal(openedAd, 0, 'paintModules must NOT synchronously open drawer before 210ms settle + double rAF');
+	assert.equal(scrolled, true, 'paintModules must scroll target [data-mod-card] into view');
+	assert.equal(fakeCard.classList.contains('is-mod-focus'), true, 'paintModules must add .is-mod-focus breadcrumb to target card');
+	timers.advance(210);
+	assert.equal(openedAd, 0, 'drawer must wait for double rAF after 210ms timer');
+	assert.equal(rafQueue.length, 1, 'first rAF must be queued after 210ms');
+	rafQueue.shift().fn();
+	assert.equal(openedAd, 0, 'drawer must wait for second rAF');
+	assert.equal(rafQueue.length, 1, 'second rAF must be queued');
+	rafQueue.shift().fn();
+	assert.equal(openedAd, 1, 'drawer must open after 210ms + double rAF');
+	timers.advance(900);
+	assert.equal(fakeCard.classList.contains('is-mod-focus'), false, '.is-mod-focus must clear after 900ms');
+
+	// Verify cancellation prevents stale open
+	sbMod.ctx.window.__zoraPendingModuleConfig = 'zora.autodirect';
+	ctrl.paintModules();
+	ctrl._closeConfigDrawer();
+	timers.advance(300);
+	while (rafQueue.length) rafQueue.shift().fn();
+	assert.equal(openedAd, 1, '_closeConfigDrawer must cancel any pending choreographed open');
+
+	// 2) QoS #zora-qos-appgroups-card right after #zora-sig-mgr-card with 9 canonical preset categories + custom groups
+	const sigIdx = qosSrc.indexOf("id: 'zora-sig-mgr-card'");
+	const agIdx = qosSrc.indexOf("id: 'zora-qos-appgroups-card'");
+	const dscpIdx = qosSrc.indexOf("id: 'zora-q-custom-dscp-card'");
+	assert.ok(sigIdx > 0 && agIdx > sigIdx && dscpIdx > agIdx, '#zora-qos-appgroups-card must sit between #zora-sig-mgr-card and #zora-q-custom-dscp-card');
+	for (const cat of ['game', 'video', 'social', 'music', 'shopping', 'work', 'ai', 'cloud', 'dev']) {
+		assert.ok(qosSrc.includes(`'preset:${cat}'`), `qos.js missing canonical preset category preset:${cat}`);
+		assert.ok(guardSrc.includes(`'preset:${cat}'`), `guard.js missing canonical preset category preset:${cat}`);
+	}
+	assert.ok(qosSrc.includes('data-qag-edit') && qosSrc.includes('data-qag-del') && qosSrc.includes('bound_policies'), 'qos.js App Groups must support edit, delete, and bound_policies badge');
+	assert.ok(!qosSrc.includes('callAppQuotaSet') && !qosSrc.includes('callAppQuotaBonus'), 'qos.js App Groups must stay clean with zero quota duration/bonus UI');
+
+	// 3) Guard Curfew App Blocking searchable grouped combobox & blocked_app_groups
+	assert.ok(!guardSrc.includes('zora-g-pol-app-pool'), 'guard.js must replace old flat #zora-g-pol-app-pool chip wall with floating combobox');
+	for (const tok of [
+		'zora-app-combo', 'id="zora-g-pol-app-search"', 'role="combobox"', 'aria-expanded="false"',
+		'aria-autocomplete="list"', 'id="zora-g-pol-app-toggle"', 'id="zora-g-pol-app-menu"',
+		'data-pol-grp', 'data-pol-gdel', 'data-pol-custom', 'data-pol-goto-ag',
+		'blocked_app_groups', 'polSelectedGroups', 'zora-cselect-menu', 'ArrowDown', 'ArrowUp'
+	]) {
+		assert.ok(guardSrc.includes(tok), `guard.js missing searchable grouped combobox token: ${tok}`);
+	}
 });
 
 // ============================================================================

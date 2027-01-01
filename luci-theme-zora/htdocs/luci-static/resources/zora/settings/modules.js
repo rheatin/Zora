@@ -258,7 +258,7 @@ function buildModuleCard(m, idx, catalogById) {
 		secBtns += '<button type="button" class="btn-ghost is-sm is-danger-txt" data-mod-action="uninstall" data-mod-id="' + esc(id) + '">' + esc(L('卸载', 'Uninstall')) + '</button>';
 	}
 	var statusDetail = String(m.status_detail || m.error || m.last_error || '');
-	return '<article class="bento-card zora-set-card zora-mod-card" data-module-card="' + esc(id) + '">' +
+	return '<article class="bento-card zora-set-card zora-mod-card" data-module-card="' + esc(id) + '" data-mod-card="' + esc(id) + '">' +
 		'<div class="zora-mod-card-head">' +
 			'<div class="zora-mod-title-group">' +
 				'<h2 class="card-title zora-mod-name">' + esc(name) + '</h2>' +
@@ -822,6 +822,9 @@ return baseclass.extend({
 
 	paintModules: function() {
 		if (this._destroyed || !this.bodyEl) return;
+		var self = this;
+		this._cancelPendingDrawer();
+		if (this._modFocusTimer) { clearTimeout(this._modFocusTimer); this._modFocusTimer = null; }
 		var d = this.modulesData || { available: false, modules: [], error: '' };
 		var catState = this.catalogData || { status: 'idle', url: DEFAULT_CATALOG_URL, modules: [], sources: [], source_results: null, activeSource: 'all', sourcesOpen: false, sourcesLoaded: false, verified: false, error: '' };
 		var catalogById = indexCatalogById(catState);
@@ -871,11 +874,58 @@ return baseclass.extend({
 		if (pendingCfg) {
 			window.__zoraPendingModuleConfig = null;
 			var pMod = d.available ? findModule(this, pendingCfg) : null;
-			if (pendingCfg === 'zora.autodirect' && pMod) this._openAutoDirectConfig();
-			else {
-				var pUiMod = pMod ? moduleUiModule(pMod) : '';
-				if (pUiMod) this._openApConfig(pendingCfg, pUiMod, pMod);
-				else if (pMod && moduleHasUiSchema(pMod)) this._openApConfig(pendingCfg, '', pMod);
+			var pUiMod = pMod ? moduleUiModule(pMod) : '';
+			var pIsAd = (pendingCfg === 'zora.autodirect' && !!pMod);
+			var pIsSdui = (!pIsAd && !pUiMod && !!(pMod && moduleHasUiSchema(pMod)));
+			if (pIsAd || pUiMod || pIsSdui) {
+				if (pUiMod) loadLazyConfigModule(this, pendingCfg, pUiMod).catch(function() {});
+				else if (pIsSdui) {
+					loadSduiConfigModule(this).catch(function() {});
+					if (typeof zrpc.callModuleRead === 'function') {
+						Promise.resolve(zrpc.callModuleRead(pendingCfg, 'ui_schema', '{}')).catch(function() {});
+					}
+				}
+				var reduced = !!(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+				var escId = pendingCfg.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+				var cardEl = this.bodyEl && this.bodyEl.querySelector ? this.bodyEl.querySelector('[data-mod-card="' + escId + '"]') : null;
+				if (cardEl) {
+					if (typeof cardEl.scrollIntoView === 'function') {
+						try { cardEl.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' }); } catch (e) { try { cardEl.scrollIntoView(); } catch (e2) {} }
+					}
+					if (cardEl.classList) {
+						cardEl.classList.remove('is-mod-focus');
+						void cardEl.offsetWidth;
+						cardEl.classList.add('is-mod-focus');
+						if (this._modFocusTimer) { clearTimeout(this._modFocusTimer); this._modFocusTimer = null; }
+						this._modFocusTimer = setTimeout(function() {
+							self._modFocusTimer = null;
+							if (cardEl && cardEl.classList) cardEl.classList.remove('is-mod-focus');
+						}, 900);
+					}
+				}
+				this._cancelPendingDrawer();
+				var runOpen = function() {
+					if (self._destroyed || self.section !== 'modules') return;
+					if (pIsAd) self._openAutoDirectConfig();
+					else if (pUiMod) self._openApConfig(pendingCfg, pUiMod, pMod);
+					else if (pIsSdui) self._openApConfig(pendingCfg, '', pMod);
+				};
+				this._pendingDrawerTimer = setTimeout(function() {
+					self._pendingDrawerTimer = null;
+					if (self._destroyed || self.section !== 'modules') return;
+					if (typeof requestAnimationFrame === 'function') {
+						self._pendingDrawerRaf = requestAnimationFrame(function() {
+							self._pendingDrawerRaf = null;
+							if (self._destroyed || self.section !== 'modules') return;
+							self._pendingDrawerRaf = requestAnimationFrame(function() {
+								self._pendingDrawerRaf = null;
+								runOpen();
+							});
+						});
+					} else {
+						runOpen();
+					}
+				}, reduced ? 0 : 210);
 			}
 		} else if (this._activeModuleConfig === 'zora.autodirect' && d.available && findModule(this, 'zora.autodirect')) {
 			this._openAutoDirectConfig();
@@ -1461,6 +1511,17 @@ return baseclass.extend({
 		else document.body.classList.remove('zora-overlay-lock');
 	},
 
+	_cancelPendingDrawer: function() {
+		if (this._pendingDrawerTimer) {
+			clearTimeout(this._pendingDrawerTimer);
+			this._pendingDrawerTimer = null;
+		}
+		if (this._pendingDrawerRaf && typeof cancelAnimationFrame === 'function') {
+			try { cancelAnimationFrame(this._pendingDrawerRaf); } catch (e) {}
+			this._pendingDrawerRaf = null;
+		}
+	},
+
 	_openConfigDrawer: function(modId, title, subtitle) {
 		var drawer = gEl('zora-mod-cfg-drawer');
 		var bd = gEl('zora-mod-cfg-backdrop');
@@ -1468,6 +1529,9 @@ return baseclass.extend({
 		var subEl = gEl('zora-mod-cfg-sub');
 		if (titleEl && title) titleEl.textContent = String(title);
 		if (subEl) subEl.textContent = subtitle ? String(subtitle) : (modId ? String(modId) : '');
+		if (drawer && (!drawer.classList || !drawer.classList.contains('is-open'))) {
+			void drawer.offsetWidth;
+		}
 		if (bd) {
 			bd.classList.add('is-open');
 			bd.setAttribute('aria-hidden', 'false');
@@ -1482,6 +1546,7 @@ return baseclass.extend({
 	},
 
 	_closeConfigDrawer: function() {
+		this._cancelPendingDrawer();
 		var drawer = gEl('zora-mod-cfg-drawer');
 		var bd = gEl('zora-mod-cfg-backdrop');
 		if (drawer) {
@@ -1557,6 +1622,7 @@ return baseclass.extend({
 	},
 
 	_openApConfig: function(modId, uiModule, modMeta) {
+		this._cancelPendingDrawer();
 		var self = this, card = gEl('zora-ext-mod-set-card');
 		var targetId = String(modId || '');
 		var targetMod = modMeta || findModule(this, targetId);
@@ -1602,6 +1668,7 @@ return baseclass.extend({
 	},
 
 	_openAutoDirectConfig: function() {
+		this._cancelPendingDrawer();
 		var self = this;
 		var card = gEl('zora-ad-set-card');
 		if (!card) return Promise.resolve();
@@ -1996,6 +2063,8 @@ return baseclass.extend({
 	},
 
 	stopModulesViewer: function() {
+		this._cancelPendingDrawer();
+		if (this._modFocusTimer) { clearTimeout(this._modFocusTimer); this._modFocusTimer = null; }
 		this._closeAutoDirectConfig();
 		this._closeApConfig();
 		this._closeConfigDrawer();
