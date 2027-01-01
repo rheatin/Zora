@@ -7,7 +7,7 @@ description = "Pure-Rust Aya TCX eBPF loader and hardened DNS wire parser for Zo
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-thiserror = "1"
+thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros"] }
 tracing = "0.1"
 
