@@ -37,6 +37,7 @@ return baseclass.extend({
 
 	setEditMode: function(on, silent) {
 		this.editMode = !!on && (this.surface === 'dashboard');
+		if (this.editMode && typeof this.closeCardSettings === 'function') this.closeCardSettings();
 		if (this.editToolbarEl) this.editToolbarEl.hidden = !this.editMode;
 		if (this.gridEl) {
 			this.gridEl.classList.toggle('is-editing', this.editMode);
@@ -68,6 +69,7 @@ return baseclass.extend({
 
 	rebuildBentoGrid: function() {
 		var self = this, metaMap = {};
+		if (typeof this.closeCardSettings === 'function') this.closeCardSettings();
 		cancelAllTweens(this._tweens);
 		this.setupCardObserver();
 		this.gridEl.innerHTML = ''; this.cardEls = {};

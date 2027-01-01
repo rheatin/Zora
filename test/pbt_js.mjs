@@ -35,6 +35,7 @@ const OVERVIEW_BUNDLE_FILES = [
 	'view/zora/overview.js',
 	'zora/overview/format.js',
 	'zora/overview/bento.js',
+	'zora/overview/card_settings.js',
 	'zora/overview/time_slice.js',
 	'zora/overview/trend_drawer.js',
 	'zora/overview/icon_picker.js',
@@ -6312,6 +6313,25 @@ check('P6.57 Merged Custom DSCP Rules card: 5-tier selector, (ip,dscp) multi-tie
 		settingsSrc.includes("'zora-q-dscp': 1"),
 		'settings.js SKIP_DIRTY must exclude subsection B selectors inside merged Custom DSCP Rules card'
 	);
+});
+
+check('P6.58 In-card Quick Settings backplate: 4 pilot cards, outside-click/Esc close, dirty-input guard & CSS', () => {
+	const csSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/card_settings.js'), 'utf8');
+	const ovSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const bentoSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/overview/bento.js'), 'utf8');
+	const wSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
+	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+
+	assert.ok(ovSrc.includes("'require zora.overview.card_settings as ovCardSettings'"), 'overview.js must require card_settings mixin');
+	assert.ok(ovSrc.includes('ovCardSettings'), 'overview.js must include ovCardSettings in mixin list');
+	assert.ok(ovSrc.includes("self.toggleCardSettings('events')"), 'Security card gear must toggle inline settings');
+	assert.ok(wSrc.includes("self.ov.toggleCardSettings('wan_pulse')") && wSrc.includes("self.ov.toggleCardSettings('dns_radar')") && wSrc.includes("self.ov.toggleCardSettings('autodirect')"), 'Latency, Domains, and Direct card gears must toggle inline settings');
+	assert.ok(bentoSrc.includes('this.closeCardSettings()') && ovSrc.includes('this.closeCardSettings()'), 'edit mode, rebuild, surface switch, and destroy must close open card settings');
+	for (const fn of ['openCardSettings', 'closeCardSettings', 'toggleCardSettings', '_mountDnsCardSettings', '_mountEventsCardSettings', '_mountWanPulseCardSettings', '_mountAutoDirectCardSettings']) {
+		assert.ok(csSrc.includes(fn), `card_settings.js missing ${fn}`);
+	}
+	assert.ok(csSrc.includes("ev.key === 'Escape'") && csSrc.includes('pointerdown') && csSrc.includes("String(inputs[i].value || '').trim().length > 0"), 'card_settings.js must support Esc/outside-click close with unsaved-input protection');
+	assert.ok(cssSrc.includes('.bento-card.is-settings-open > .bento-inner') && cssSrc.includes('.zora-card-back') && cssSrc.includes('prefers-reduced-motion: reduce'), 'cascade.css missing in-card backplate transition and reduced-motion rules');
 });
 
 // ============================================================================
