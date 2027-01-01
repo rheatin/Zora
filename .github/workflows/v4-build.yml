@@ -124,7 +124,7 @@ jobs:
 
       - name: Cache Bootlin aarch64-musl toolchain
         if: matrix.arch == 'aarch64'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /opt/aarch64-musl
           key: bootlin-aarch64-musl-stable-2025.08-1-v2
