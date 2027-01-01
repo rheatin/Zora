@@ -451,7 +451,7 @@ return baseclass.extend({
 			var titleAttr = r.val.title ? (' title="' + esc(r.val.title) + '"') : '';
 			return '<div class="zora-check-item ' + cls + '" data-doctor-check="' + esc(r.id) + '"' + titleAttr + ' style="padding:8px 11px;">' +
 				'<div class="zora-check-left"><span class="zora-check-mark">' + mark + '</span><div><div class="zora-check-name">' + esc(r.label) + '</div><div class="zora-check-detail">' + esc(r.val.text) + '</div></div></div>' +
-				'<span class="z-status ' + dotCls + '"><span class="z-status-dot ' + dotCls + '" aria-hidden="true"></span>' + esc(pill) + '</span></div>';
+				'<span class="z-status ' + dotCls + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(pill) + '</span></span></div>';
 		}).join('');
 		return {
 			available: true,
@@ -470,7 +470,7 @@ return baseclass.extend({
 			var b = this.renderUpdateStatusBadge(upd);
 			var bTone = b.cls || 'is-muted';
 			badgeEl.className = 'z-status ' + bTone;
-			badgeEl.innerHTML = '<span class="z-status-dot ' + bTone + '" aria-hidden="true"></span>' + esc(b.text);
+			badgeEl.innerHTML = '<span class="z-status-dot" aria-hidden="true"></span><span>' + esc(b.text) + '</span>';
 		}
 		var canUpdate = !!(upd.has_update && upd.latest);
 		var applyBtn = this.byId('zora-upd-apply');
@@ -769,7 +769,7 @@ return baseclass.extend({
 		var scCaps = this.getCaps();
 		var ebpfTone = (scCaps && scCaps.ebpf && scCaps.ebpf.active) ? 'is-ok' : 'is-warn';
 		var ebpfPillHtml = (scCaps && scCaps.ebpf)
-			? ('<span class="z-status ' + ebpfTone + '"><span class="z-status-dot ' + ebpfTone + '" aria-hidden="true"></span>' + esc(scCaps.ebpf.active ? L('CO-RE eBPF 已激活', 'CO-RE eBPF Active') : L('eBPF 回退模式', 'eBPF Fallback')) + '</span>')
+			? ('<span class="z-status ' + ebpfTone + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(scCaps.ebpf.active ? L('CO-RE eBPF 已激活', 'CO-RE eBPF Active') : L('eBPF 回退模式', 'eBPF Fallback')) + '</span></span>')
 			: '';
 		var storageParts = this.buildStorageParts(s.storage || null);
 		var doctorParts = this.buildDoctorParts(s.doctor || {});
@@ -777,7 +777,7 @@ return baseclass.extend({
 		var doctorCardHtml =
 			'<article class="bento-card zora-set-card" id="zora-doctor-card" style="grid-column:1/-1;">' +
 				'<div class="card-head">' +
-					'<div style="min-width:0;flex:1;"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><h2 class="card-title">' + esc(L('系统诊断 (doctor)', 'System Doctor')) + '</h2><span class="z-status ' + doctorTone + '"><span class="z-status-dot ' + doctorTone + '" aria-hidden="true"></span>' + esc(doctorParts.summary) + '</span></div><p class="zora-card-desc">' + esc(L('SQLite WAL/quick_check、logs.db、Flow Offloading、ctnetlink/eBPF、代理内核与存储层级', 'SQLite WAL/quick_check, logs.db, Flow Offloading, ctnetlink/eBPF, proxy core and storage tier')) + '</p></div>' +
+					'<div style="min-width:0;flex:1;"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><h2 class="card-title">' + esc(L('系统诊断 (doctor)', 'System Doctor')) + '</h2><span class="z-status ' + doctorTone + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(doctorParts.summary) + '</span></span></div><p class="zora-card-desc">' + esc(L('SQLite WAL/quick_check、logs.db、Flow Offloading、ctnetlink/eBPF、代理内核与存储层级', 'SQLite WAL/quick_check, logs.db, Flow Offloading, ctnetlink/eBPF, proxy core and storage tier')) + '</p></div>' +
 					'<div class="zora-btn-row"><button type="button" class="btn-tactile" id="zora-doctor-refresh">' + esc(L('重新检测', 'Refresh')) + '</button></div>' +
 				'</div>' +
 				doctorParts.listHtml +
@@ -790,7 +790,7 @@ return baseclass.extend({
 					'<div style="min-width:0;flex:1;">' +
 						'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
 							'<h2 class="card-title">' + esc(L('版本更新', 'Updates')) + '</h2>' +
-							'<span class="z-status ' + updTone + '" id="zora-upd-badge"><span class="z-status-dot ' + updTone + '" aria-hidden="true"></span>' + esc(updBadge.text) + '</span>' +
+							'<span class="z-status ' + updTone + '" id="zora-upd-badge"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(updBadge.text) + '</span></span>' +
 						'</div>' +
 						'<p class="zora-card-desc">' + esc(L('SHA-256 校验原地热更新，保留 /etc/zora 配置', 'SHA-256 verified hot update preserving /etc/zora config')) + '</p>' +
 					'</div>' +
@@ -859,7 +859,7 @@ return baseclass.extend({
 					'<div class="card-head">' +
 						'<div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><h2 class="card-title">' + esc(L('健康自检', 'Self-Check')) + '</h2><span class="z-tag is-mono mono tabular">' + checks.length + '</span>' + ebpfPillHtml + '</div><p class="zora-card-desc">' + esc(L('内核集合、规则链与关键依赖巡检', 'Kernel sets, nftables chains, and dependency checks')) + '</p></div>' +
 						'<div class="zora-btn-row">' +
-							'<span class="z-status ' + scTone + '"><span class="z-status-dot ' + scTone + '" aria-hidden="true"></span>' + esc(sc.ok ? L('全部正常', 'Healthy') : L('存在异常', 'Attention')) + '</span>' +
+							'<span class="z-status ' + scTone + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(sc.ok ? L('全部正常', 'Healthy') : L('存在异常', 'Attention')) + '</span></span>' +
 							'<button type="button" class="btn-tactile" id="zora-sc-sync">' + esc(L('内核同步', 'Sync')) + '</button>' +
 						'</div>' +
 					'</div>' +
@@ -917,7 +917,7 @@ return baseclass.extend({
 									: (st.status === 'stopped' ? 'dep.status_stopped'
 									: (st.status === 'readonly' ? 'dep.status_readonly' : 'dep.status_missing'));
 								var tone = st.status === 'running' ? 'is-ok' : (st.status === 'stopped' ? 'is-muted' : (st.status === 'readonly' ? 'is-warn' : 'is-danger'));
-								return '<span class="z-status ' + tone + ' zora-dep-pill is-' + esc(st.status) + '"><span class="z-status-dot ' + tone + '" aria-hidden="true"></span>' + esc(zi18n.t(sKey)) + '</span>';
+								return '<span class="z-status ' + tone + ' zora-dep-pill is-' + esc(st.status) + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(zi18n.t(sKey)) + '</span></span>';
 							};
 							return '<div class="card-head">' +
 								'<div style="min-width:0;flex:1;">' +

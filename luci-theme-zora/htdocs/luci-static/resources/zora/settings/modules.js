@@ -107,7 +107,7 @@ function moduleScopeBadge(m) {
 }
 function renderStatusPill(cls, text, extraAttrs) {
 	var tone = cls || 'is-muted';
-	return '<span class="z-status ' + tone + '"' + (extraAttrs || '') + '><span class="z-status-dot ' + tone + '" aria-hidden="true"></span>' + esc(text) + '</span>';
+	return '<span class="z-status ' + tone + '"' + (extraAttrs || '') + '><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(text) + '</span></span>';
 }
 function moduleSource(m) {
 	var src = String((m && m.source) || '').trim().toLowerCase();
@@ -1843,10 +1843,10 @@ return baseclass.extend({
 			if (!lr || lr.status !== 'failed') return '';
 			var consec = Number(lr.consecutive_failures || 0), errTxt = String(lr.error || '');
 			var head = L('检测失败', 'Check failed') + (consec > 1 ? L('（连续 ' + consec + ' 次）', ' (' + consec + ' runs in a row)') : '');
-			return '<strong>' + esc(head) + '</strong>' + (errTxt ? ' <span class="mono">' + esc(errTxt) + '</span>' : '');
+			return '<span class="z-banner-dot" aria-hidden="true"></span><div class="z-banner-body"><strong class="z-banner-title">' + esc(head) + '</strong>' + (errTxt ? '<span class="mono" style="font-size:var(--fs-xs);color:var(--ink-primary);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;">' + esc(errTxt) + '</span>' : '') + '</div>';
 		};
 		var adFailing = adLastRun.status === 'failed';
-		var adFailHtml = '<div class="zora-ad-fail-banner" id="zora-ad-set-fail" role="alert"' + (adFailing ? '' : ' hidden') + '>' + (adFailing ? buildAdFailInner(adLastRun) : '') + '</div>';
+		var adFailHtml = '<div class="z-banner is-danger is-compact" id="zora-ad-set-fail" role="alert"' + (adFailing ? '' : ' hidden') + '>' + (adFailing ? buildAdFailInner(adLastRun) : '') + '</div>';
 		var adHasLastRun = !!(adLastRun.updated || adLastRun.members_count != null || adLastRun.rejected_count != null);
 		var adLastRunHtml = adHasLastRun
 			? ('<div class="zora-muted-note mono zora-ad-set-summary" id="zora-ad-set-summary">' +
@@ -1996,7 +1996,7 @@ return baseclass.extend({
 			if (badgeEl) {
 				var adTone = info.modeCls || 'is-muted';
 				badgeEl.className = 'z-status ' + adTone;
-				badgeEl.innerHTML = '<span class="z-status-dot ' + adTone + '" aria-hidden="true"></span>' + esc(info.modeTxt);
+				badgeEl.innerHTML = '<span class="z-status-dot" aria-hidden="true"></span><span>' + esc(info.modeTxt) + '</span>';
 			}
 			var depWrap = gEl('zora-ad-set-dep-wrap');
 			if (depWrap) { depWrap.innerHTML = info.depHtml; depWrap.hidden = !info.depHtml; if (info.depHtml && zwidgets && typeof zwidgets.bindDepGuideActions === 'function') zwidgets.bindDepGuideActions(depWrap); }

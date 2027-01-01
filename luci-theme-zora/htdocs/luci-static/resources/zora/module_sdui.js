@@ -2,6 +2,8 @@
 'require baseclass';
 'require zora.dom as dom';
 'require zora.i18n as zi18n';
+'require zora.icons as zicons';
+'require zora.overview.format as F';
 'require zora.rpc as zrpc';
 'require zora.widgets as zwidgets';
 
@@ -86,19 +88,6 @@ function renderGeoBadgeInner(txt, geoCc) {
 	return esc(txt);
 }
 
-function dscpPillCls(label) {
-	var u = String(label || '').trim().toUpperCase();
-	if (u === 'EF') return 'is-dscp-ef';
-	if (u === 'CS5') return 'is-dscp-cs5';
-	if (u === 'CS4') return 'is-dscp-cs4';
-	if (u === 'AF41') return 'is-dscp-af41';
-	if (u === 'CS0') return 'is-dscp-cs0';
-	if (u === 'AF11') return 'is-dscp-af11';
-	if (u === 'CS2') return 'is-dscp-cs2';
-	if (u === 'CS1') return 'is-dscp-cs1';
-	return '';
-}
-
 function renderBadgesHtml(badges) {
 	var arr = asArr(badges);
 	if (!arr.length) return '';
@@ -110,7 +99,15 @@ function renderBadgesHtml(badges) {
 		var txt = (isObj && item.text !== undefined) ? pickText(item.text) : pickText(item);
 		var geoCc = (isObj && item.geo_cc != null) ? String(item.geo_cc).trim() : '';
 		if (!txt && !/^[A-Za-z]{2}$/.test(geoCc)) continue;
-		var dscpCls = !geoCc ? dscpPillCls(txt) : '';
+		var isApp = isObj && (String(item.kind || '').trim().toLowerCase() === 'app' || item.app === true);
+		if (isApp && txt) {
+			var icoHtml = (zicons && typeof zicons.appBadgeHTML === 'function')
+				? zicons.appBadgeHTML(txt, String(item.app_class || ''), 13, 'is-micro')
+				: '';
+			out.push('<span class="z-tag is-app" title="' + dom.esc(txt) + '">' + icoHtml + '<span class="z-tag-lbl">' + dom.esc(txt) + '</span></span>');
+			continue;
+		}
+		var dscpCls = !geoCc ? F.dscpPillCls(txt, true) : '';
 		if (dscpCls) {
 			out.push('<span class="badge-pill ' + dscpCls + ' mono">' + dom.esc(txt) + '</span>');
 			continue;
@@ -118,7 +115,7 @@ function renderBadgesHtml(badges) {
 		var tc = (isObj && item.tone) ? toneClass(item.tone) : '';
 		var inner = renderGeoBadgeInner(txt, geoCc);
 		if (tc) {
-			out.push('<span class="z-status ' + tc + '"><span class="z-status-dot" aria-hidden="true"></span>' + inner + '</span>');
+			out.push('<span class="z-status ' + tc + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + inner + '</span></span>');
 		} else {
 			out.push('<span class="z-tag">' + inner + '</span>');
 		}

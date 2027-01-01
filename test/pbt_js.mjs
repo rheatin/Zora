@@ -2169,7 +2169,7 @@ check('P6.12 AutoDirect UX copy is plain-language and preserves IDs/RPC actions'
 		assert.ok(widgetsSrc.includes(field), `AutoDirect probe state field missing: ${field}`);
 	}
 	assert.ok(widgetsSrc.includes("callAutoDirectAct('probe_one'") && widgetsSrc.includes("callAutoDirectAct('add_member'"), 'AutoDirect probe/add RPC actions missing');
-	assert.ok(widgetsSrc.includes('zora-ad-probe-res') && widgetsSrc.includes('data-ad-act="probe_one"') && widgetsSrc.includes('data-ad-act="add_member"') && widgetsSrc.includes('data-ad-act="ignore"'), 'AutoDirect probe/add/ignore row actions missing');
+	assert.ok(widgetsSrc.includes('<span class="z-status is-ok is-xs"') && widgetsSrc.includes('<span class="z-status is-danger is-xs"') && widgetsSrc.includes('data-ad-act="probe_one"') && widgetsSrc.includes('data-ad-act="add_member"') && widgetsSrc.includes('data-ad-act="ignore"'), 'AutoDirect probe/add/ignore row actions missing');
 	assert.ok(widgetsSrc.includes('delete self._adProbeState[tgt]') && widgetsSrc.includes('zora-ad-pri-wrap'), 'AutoDirect probe cleanup or priority section missing');
 	assert.ok(widgetsSrc.includes('renderAdRow') && widgetsSrc.includes('zora-ad-sec-head') && !widgetsSrc.includes('zora-ad-pri-list') && !widgetsSrc.includes('<details class="zora-ad-pri-box') && !widgetsSrc.includes('zora-ad-chip'), 'AutoDirect priority queue must reuse peer .zora-ad-list with no nested scroll or X-chips');
 	assert.ok(!/\.zora-ad-pri-wrap\s*\{[^}]*overflow-y:\s*auto/.test(css) && !/\.zora-ad-pri-wrap\s*\{[^}]*max-height:/.test(css), 'cascade.css must not give .zora-ad-pri-wrap nested scroll or max-height');
@@ -2198,11 +2198,11 @@ check('P6.13 Full error visibility: AutoDirect banner, Feeds inline error, wrapp
 	// AutoDirect: any non-empty last_run.error triggers banner, not only status == failed.
 	assert.ok(/errMsg = String\(lastRun\.error \|\| ''\), hasErr = errMsg\.trim\(\)\.length > 0, failing = \(lastRun\.status === 'failed'\) \|\| hasErr/.test(widgetsSrc), 'AutoDirect error banner must trigger on any non-empty error');
 	assert.ok(/if \(failing\) \{[\s\S]*?esc\(errMsg\)/.test(widgetsSrc), 'AutoDirect banner must render full escaped error message');
-	assert.ok(/\.zora-ad-fail-banner\s*\{[^}]*flex-direction:\s*column/.test(css), 'AutoDirect banner must stack error below heading');
-	assert.ok(/\.zora-ad-fail-banner \.mono\s*\{[^}]*white-space:\s*pre-wrap[^}]*overflow-wrap:\s*anywhere/.test(css), 'AutoDirect error text must wrap fully');
-	// Feeds: inline full error string with safe escape and muted danger styling.
-	assert.ok(settingsSrc.includes('zora-feed-error') && settingsSrc.includes('esc(String(f.last_error))'), 'Feeds must render full escaped inline error');
-	assert.ok(/\.zora-feed-error\s*\{[^}]*color:\s*var\(--danger\)[^}]*overflow-wrap:\s*anywhere/.test(css), 'Feeds error must use muted danger token and wrap');
+	assert.ok(settingsSrc.includes('class="z-banner is-danger is-compact" id="zora-ad-set-fail"'), 'AutoDirect settings failure banner must use canonical .z-banner.is-danger.is-compact');
+	assert.ok(/\.z-banner-body\s*\{[^}]*flex-direction:\s*column/.test(css), 'Canonical .z-banner-body must stack error below heading');
+	assert.ok(settingsSrc.includes('white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;'), 'AutoDirect and Feeds error text must wrap fully');
+	// Feeds: inline full error string with safe escape using canonical .z-banner.is-danger.is-compact.
+	assert.ok(settingsSrc.includes('class="z-banner is-danger is-compact" role="alert"') && settingsSrc.includes('esc(String(f.last_error))'), 'Feeds must render full escaped inline error inside .z-banner.is-danger.is-compact');
 	// Toast: danger tone gets class, message wraps up to 3 lines with ellipsis + click-to-copy.
 	assert.ok(menuSrc.includes("tone === 'danger' ? ' is-danger' : ''"), 'showToast must apply is-danger class for danger tone');
 	assert.ok(/\.zora-toast\.is-danger \.zora-toast-msg[\s\S]*?-webkit-line-clamp:\s*3/.test(css), 'danger toast message must wrap up to 3 lines');
@@ -2240,10 +2240,7 @@ check('P6.14 Curfew UI polish: fixed-height schedule button, locked popover edge
 	assert.ok(!widgetsSrc.includes('class="btn-ghost is-xs zora-gc-rel-btn is-ok-txt"'), 'Standalone row-level Release button must be removed');
 	assert.ok(!widgetsSrc.includes('class="btn-ghost is-xs zora-gc-perm-btn is-danger-txt"'), 'Standalone row-level Forever button must be removed');
 	assert.ok(!widgetsSrc.includes('class="micro-pill is-xs zora-gc-perm-btn"') && !widgetsSrc.includes('class="micro-pill is-xs zora-gc-rel-btn"'), 'Curfew perm/release must not use flashy custom micro-pill styling');
-	assert.ok(/\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn\.is-ok-txt\s*\{[^}]*color:\s*var\(--ok\)/.test(css), 'release button CSS must use ok text tint');
-	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn\.is-ok-txt/.test(css), 'release button needs dark-theme token override');
-	assert.ok(/\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn\.is-ok-txt:hover:not\(\[disabled\]\)\s*\{[^}]*var\(--ok-soft\)/.test(css), 'release button hover state missing');
-	assert.ok(/\.zora-gc-controls \.btn-ghost\.zora-gc-rel-btn:focus-visible/.test(css), 'release focus-visible state missing');
+	assert.ok(!css.includes('.zora-gc-rel-btn'), 'dead .zora-gc-rel-btn CSS must stay pruned');
 });
 
 check('P6.15 Three-mode Block Schedules: weekly/monthly/once backend UI, formatting, expired state', () => {
@@ -2532,9 +2529,9 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(widgetsSrc.includes('var calcClickSlice = function(ratio)') && widgetsSrc.includes('var target = wasDrag ? calcBrush(startX, curX) : calcClickSlice(Math.max(0, Math.min(1, curX / rect.width)));'), 'Latency scrubber short click must restore calcClickSlice window jump');
 	assert.ok(!widgetsSrc.includes('/* short click on scrubber -> inspect Time Slice drawer instead of zooming */'), 'Latency scrubber must not open Time Slice drawer');
 	assert.ok(widgetsSrc.includes("点击跳转时间窗或拖拽框选任意时间段") && widgetsSrc.includes("click to jump window or drag to brush a range"), 'Latency scrubber aria-label must describe window jump not time-slice');
-	// Overview drawer listener + cleanup.
-	assert.ok(overviewSrc.includes("window.addEventListener('zora:time-slice', this._onTimeSlice)"), 'overview must listen for zora:time-slice');
-	assert.ok(overviewSrc.includes("window.removeEventListener('zora:time-slice', self._onTimeSlice)"), 'overview teardown must remove time-slice listener');
+	// Overview drawer listener + AbortController cleanup.
+	assert.ok(overviewSrc.includes("window.addEventListener('zora:time-slice', this._onTimeSlice, evSig)"), 'overview must listen for zora:time-slice with AbortController signal');
+	assert.ok(overviewSrc.includes('this._evAbort = (typeof AbortController === \'function\') ? new AbortController() : null;') && overviewSrc.includes('self._evAbort.abort();'), 'overview teardown must abort window/document AbortController');
 	assert.ok(overviewSrc.includes('this._teardown = teardown;') && overviewSrc.includes('destroy: function() {'), 'overview destroy must invoke teardown/listener cleanup');
 	assert.ok(overviewSrc.includes('mountTimeSliceDrawer: function()') && overviewSrc.includes('openTimeSliceDrawer: function(ts, source)') && overviewSrc.includes('renderTimeSliceDrawer: function()') && overviewSrc.includes('closeTimeSliceDrawer: function(alsoCloseScrim)'), 'Time Slice drawer lifecycle methods missing');
 	assert.ok(overviewSrc.includes("zora-timeslice-drawer") && /id: 'zora-timeslice-drawer'|'id': 'zora-timeslice-drawer'/.test(overviewSrc), 'right-side drawer shell missing');
@@ -2552,11 +2549,11 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(overviewSrc.includes('asArr(c.apps)') && overviewSrc.includes('renderAppDetails') && overviewSrc.includes('data-ts-app=') && overviewSrc.includes('data-ts-app-ip=') && overviewSrc.includes('zora-ts-app-row'), 'nested app rows missing');
 	assert.ok(overviewSrc.includes("appBadgeHTML(appRaw, appClass || '', 16, 'is-micro')") && overviewSrc.includes('zora-ts-app-ico') && overviewSrc.includes('zora-ts-app-name'), 'nested app rows need 16px micro app icon + name');
 	assert.ok(overviewSrc.includes('fmtRate(a.dn_bps)') && overviewSrc.includes('fmtRate(a.up_bps)') && overviewSrc.includes('fmtBytes(a.bytes || 0)'), 'nested app rows need ↓/↑ rate + bytes');
-	assert.ok(overviewSrc.includes("'—'") && overviewSrc.includes('zora-ts-route-pill') && overviewSrc.includes('is-mixed') && overviewSrc.includes("Ltxt('直连', 'Direct')") && overviewSrc.includes("Ltxt('代理', 'Proxy')") && overviewSrc.includes("Ltxt('混合', 'Mixed')"), 'app rows need bytes-only dash fallback + route pill 直连/代理/混合');
+	assert.ok(overviewSrc.includes("'—'") && overviewSrc.includes('data-route-kind=') && overviewSrc.includes('is-mixed') && overviewSrc.includes("Ltxt('直连', 'Direct')") && overviewSrc.includes("Ltxt('代理', 'Proxy')") && overviewSrc.includes("Ltxt('混合', 'Mixed')"), 'app rows need bytes-only dash fallback + route pill 直连/代理/混合');
 	assert.ok(overviewSrc.includes('appFlowsFor') && overviewSrc.includes('f.src_ip') && overviewSrc.includes('f.app') && overviewSrc.includes('<details class="zora-ts-app"') && overviewSrc.includes('data-ts-flow=') && overviewSrc.includes('zora-ts-subflow-node'), 'app rows must expand inline matching flows domains/nodes');
 	// By App view derives purely in JS from clients[].apps + flows.
 	assert.ok(overviewSrc.includes('appGroupMap') && overviewSrc.includes('appGroups.sort') && overviewSrc.includes('renderAppGroupCard'), 'By App grouping derivation missing');
-	assert.ok(overviewSrc.includes('data-ts-app-card=') && overviewSrc.includes('zora-ts-app-card-head') && overviewSrc.includes('zora-ts-app-devcount') && overviewSrc.includes("Ltxt(' 台设备', ' devices')"), 'By App app cards need device count + header');
+	assert.ok(overviewSrc.includes('data-ts-app-card=') && overviewSrc.includes('zora-ts-app-card-head') && overviewSrc.includes('<span class="z-tag is-mono">\' + esc(devCountTxt)') && overviewSrc.includes("Ltxt(' 台设备', ' devices')"), 'By App app cards need device count + header');
 	assert.ok(overviewSrc.includes('<details class="zora-ts-app-dev"') && overviewSrc.includes('data-ts-app-dev=') && overviewSrc.includes('zora-ts-app-dev-row') && overviewSrc.includes('zora-ts-app-dev-id'), 'By App nested device rows missing');
 	// Flows + DNS stay available in compact collapsible sections below hero.
 	assert.ok(overviewSrc.includes('data-ts-section="flows"') && overviewSrc.includes('data-ts-section="dns"') && overviewSrc.includes('zora-ts-fold') && overviewSrc.includes("Ltxt('全部连接明细', 'All Flows')") && overviewSrc.includes("Ltxt('DNS 查询', 'DNS')"), 'collapsible all-flows + DNS sections missing');
@@ -2575,11 +2572,11 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	// Shared chart zoombar design across Real-Time + Latency.
 	assert.ok(/\.zora-chart-zoombar\s*\{[^}]*display:\s*flex[^}]*padding:\s*3px 6px[^}]*border-radius:\s*10px[^}]*background:\s*var\(--surface-recessed\)[^}]*border:\s*1px solid var\(--hairline\)[^}]*flex-shrink:\s*0/.test(css) && /\.zora-chart-zoombar\[hidden\]\s*\{[^}]*display:\s*none\s*!important/.test(css), 'shared .zora-chart-zoombar styling + hidden guard missing');
 	assert.ok(/\.zora-zb-info\s*\{[^}]*display:\s*inline-flex[^}]*min-width:\s*0[^}]*flex:\s*1 1 auto[^}]*overflow:\s*hidden[^}]*white-space:\s*nowrap/.test(css), 'shared .zora-zb-info missing');
-	assert.ok(/\.zora-zb-badge\s*\{[^}]*background:\s*var\(--accent-soft\)[^}]*color:\s*var\(--accent\)[^}]*font-family:\s*var\(--font-mono\)[^}]*border-radius:\s*999px[^}]*text-overflow:\s*ellipsis[^}]*max-width:\s*100%/.test(css), 'shared .zora-zb-badge styling missing');
+	assert.ok(/\.z-tag\.is-mono\s*\{[^}]*font-family:\s*var\(--font-mono\)/.test(css) && liveSrc.includes('<span class="z-tag is-mono" id="zora-lc-zb-info">'), 'zoombar info badge must use canonical .z-tag.is-mono');
 	assert.ok(/\.zora-zb-acts\s*\{[^}]*display:\s*inline-flex[^}]*gap:\s*3px[^}]*flex-shrink:\s*0/.test(css), 'shared .zora-zb-acts missing');
 	assert.ok(/\.zora-zb-btn,\s*\.btn-ghost\.zora-zb-btn\s*\{[^}]*width:\s*24px[^}]*height:\s*24px[^}]*padding:\s*0[^}]*border-radius:\s*999px/.test(css) && /\.zora-zb-btn svg[^{]*\{[^}]*width:\s*12px[^}]*height:\s*12px/.test(css), 'shared .zora-zb-btn 24x24 + 12x12 SVG missing');
 	assert.ok(/\.zora-zb-live\s*\{[^}]*height:\s*24px[^}]*min-height:\s*24px[^}]*padding:\s*0 9px[^}]*border-radius:\s*var\(--radius-pill\)[^}]*font-size:\s*var\(--fs-micro\)[^}]*font-weight:\s*600/.test(css), 'shared .zora-zb-live pill missing');
-	assert.ok(/html\[data-zora-mode="dark"\]\s+\.zora-zb-badge[^{]*\{[^}]*color:\s*var\(--accent-bright/.test(css) && /html\[data-zora-mode="dark"\]\s+\.zora-chart-zoombar[^{]*\{/.test(css), 'shared zoombar/badge need dark-mode contrast overrides');
+	assert.ok(/html\[data-zora-mode="dark"\]\s+\.zora-chart-zoombar[^{]*\{/.test(css), 'shared zoombar needs dark-mode contrast override');
 	assert.ok(!/\.zora-lc-zoombar\s*\{/.test(css) && !/\.zora-wp-zoombar\s*\{/.test(css) && !/\.zora-wp-zb-/.test(css), 'duplicate divergent chart zoombar CSS must be removed');
 	assert.ok(/\.zora-ts-inspect-btn:hover\s*\{[^}]*box-shadow:/.test(css), 'Inspect icon button needs smooth hover glow');
 	assert.ok(/\.zora-lc-xaxis \.is-now\s*\{[^}]*color:\s*var\(--ink-muted\)[^}]*font-weight:\s*400/.test(css), 'Real-Time Now axis label must be muted regular matching Latency');
@@ -2587,7 +2584,7 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	// Fixed single-line Real-Time detail bar: zero hover height shift, pinned badge/button, ellipsis text.
 	assert.ok(/\.zora-lc-detail\s*\{[^}]*height:\s*28px/.test(css) && /\.zora-lc-detail\s*\{[^}]*min-height:\s*28px/.test(css) && /\.zora-lc-detail\s*\{[^}]*max-height:\s*28px/.test(css) && /\.zora-lc-detail\s*\{[^}]*flex-wrap:\s*nowrap/.test(css) && /\.zora-lc-detail\s*\{[^}]*overflow:\s*hidden/.test(css) && /\.zora-lc-detail\s*\{[^}]*white-space:\s*nowrap/.test(css), 'Real-Time detail bar must be fixed 28px single-line height with nowrap/hidden overflow');
 	assert.ok(liveSrc.includes('zlc-d-text') && /\.zlc-d-text\s*\{[^}]*min-width:\s*0[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis/.test(css), 'hover readout text span needs min-width 0 + ellipsis overflow');
-	assert.ok(/\.zora-lc-detail \.zlc-d-badge,\s*\.zora-lc-detail \.zora-ts-inspect-btn,\s*\.zora-lc-detail \.ztd-sep\s*\{[^}]*flex-shrink:\s*0/.test(css), 'badge + Inspect button must stay pinned/unclipped in detail bar');
+	assert.ok(/\.zora-lc-detail \.z-status,\s*\.zora-lc-detail \.zora-ts-inspect-btn,\s*\.zora-lc-detail \.ztd-sep\s*\{[^}]*flex-shrink:\s*0/.test(css), 'status badge + Inspect button must stay pinned/unclipped in detail bar');
 	assert.ok(!/\.zora-lc-click-hint/.test(css) && !/\.zora-wp-click-hint/.test(css), 'visible click-hint watermark CSS must be removed');
 	assert.ok(/\.zora-tooltip\s*\{[^}]*background:\s*rgba\(255,\s*255,\s*255,\s*0\.97\)[^}]*backdrop-filter:\s*blur\(20px\)/.test(css), 'global tooltip needs opaque light glass surface + blur(20px)');
 	assert.ok(/html\[data-zora-mode="dark"\]\s+\.zora-tooltip[^{]*\{[^}]*background:\s*rgba\(24,\s*24,\s*22,\s*0\.96\)[^}]*backdrop-filter:\s*blur\(20px\)/.test(css), 'global tooltip needs opaque dark glass surface + blur(20px)');
@@ -2603,7 +2600,7 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(/\.zora-icon-pill\.is-spinning svg\s*\{[^}]*animation:/.test(css) && /@keyframes zoraWpSpin/.test(css) && /prefers-reduced-motion[\s\S]*?zoraWpSpin/.test(css), 'probe spinning animation + reduced-motion guard missing');
 	assert.ok(/\.zora-ts-view-seg\s*\{/.test(css) && /\.zora-ts-dev-card\s*\{/.test(css) && /\.zora-ts-app-card\s*\{/.test(css), 'hierarchical Time-Slice card CSS missing');
 	assert.ok(/\.zora-ts-app\s*\{/.test(css) && /\.zora-ts-app-flows\s*\{/.test(css) && /\.zora-ts-subflow\s*\{/.test(css), 'nested app/flow CSS missing');
-	assert.ok(/\.zora-ts-route-pill\.is-direct\s*\{[^}]*var\(--direct-down\)/.test(css) && /\.zora-ts-route-pill\.is-proxy\s*\{[^}]*var\(--proxy-down\)/.test(css) && /\.zora-ts-route-pill\.is-mixed\s*\{/.test(css), 'route pill semantic CSS missing');
+	assert.ok(/\.z-status\.is-ok \.z-status-dot\s*\{[^}]*var\(--ok\)/.test(css) && /\.z-status\.is-accent \.z-status-dot\s*\{[^}]*var\(--accent\)/.test(css) && /\.z-status\.is-warn \.z-status-dot\s*\{[^}]*var\(--warn\)/.test(css), 'canonical .z-status semantic dot CSS missing');
 	assert.ok(/@media \(max-width: 560px\)\s*\{[\s\S]*?\.zora-ts-dev-head[\s\S]*?\.zora-ts-app-flows/.test(css), '<=560px mobile wrapping CSS missing');
 	assert.ok(/html\[data-zora-mode="dark"[\s\S]*?\.zora-ts-dev-card\s*\{/.test(css), 'hierarchical cards need dark theme styling');
 	// Backend hierarchical schema + history nesting + 1m ring / disk archive assertions.
@@ -3051,13 +3048,13 @@ check('P6.24 AutoDirect excluded domains searchable table: no textarea, search, 
 	assert.ok(!settingsSrc.includes('exclRaw.split'), 'old textarea parsing must be removed');
 	assert.ok(/var exList = Array\.isArray\(c\.exclude\)[\s\S]{0,400}renderAdExclTable\(\)/.test(settingsSrc), 'syncAutoDirectUi must refresh exclude table state');
 	// Light/Dark token styles + responsive <=560px.
-	for (const sel of ['.zora-ad-probe-res', '.zora-ad-probe-res.is-ok', '.zora-ad-probe-res.is-fail', '.zora-ad-excl', '.zora-ad-excl-head', '.zora-ad-excl-search', '.zora-ad-excl-add', '.zora-ad-excl-list', '.zora-ad-excl-row', '.zora-ad-excl-dom', '.zora-ad-excl-empty']) {
+	for (const sel of ['.z-status', '.z-status.is-ok .z-status-dot', '.z-status.is-danger .z-status-dot', '.zora-ad-excl', '.zora-ad-excl-head', '.zora-ad-excl-search', '.zora-ad-excl-add', '.zora-ad-excl-list', '.zora-ad-excl-row', '.zora-ad-excl-dom', '.zora-ad-excl-empty']) {
 		assert.ok(css.includes(sel), `AutoDirect CSS missing: ${sel}`);
 	}
 	assert.ok(/\.zora-ad-excl-list\s*\{[^}]*max-height:\s*260px[^}]*overflow-y:\s*auto/.test(css), 'exclude list must scroll within 260px');
-	assert.ok(/\.zora-ad-probe-res\.is-ok\s*\{[^}]*color:\s*var\(--ok\)[^}]*background:\s*var\(--ok-soft\)/.test(css) && /\.zora-ad-probe-res\.is-fail\s*\{[^}]*color:\s*var\(--danger\)[^}]*background:\s*var\(--danger-soft\)/.test(css), 'probe result pills must use semantic tokens');
+	assert.ok(/\.z-status\.is-ok \.z-status-dot\s*\{[^}]*background:\s*var\(--ok\)/.test(css) && /\.z-status\.is-danger \.z-status-dot\s*\{[^}]*background:\s*var\(--danger\)/.test(css), 'probe result .z-status pills must use semantic dot tokens');
 	assert.ok(widgetsSrc.includes('!hasActiveProbe') && widgetsSrc.includes('self._adDryOpen || (self._adDryPending && !self._adDryDismissed)'), 'probe_one must not auto-expand dry-run preview box or spin dry-run button');
-	assert.ok(widgetsSrc.includes('<div class="zora-ad-sub"><span class="zora-muted-note tabular zora-ad-meta">') && /\.zora-ad-sub\s*\{[^}]*height:\s*18px[^}]*flex-wrap:\s*nowrap/.test(css) && /\.zora-ad-probe-res\s*\{[^}]*display:\s*inline-block[^}]*height:\s*18px[^}]*text-overflow:\s*ellipsis/.test(css), 'probe result pill must stay inline on row 2 without growing row height');
+	assert.ok(widgetsSrc.includes('<div class="zora-ad-sub"><span class="zora-muted-note tabular zora-ad-meta">') && /\.zora-ad-sub\s*\{[^}]*height:\s*18px[^}]*flex-wrap:\s*nowrap/.test(css) && /\.z-status\.is-xs\s*\{[^}]*height:\s*20px/.test(css), 'probe result .z-status.is-xs pill must stay inline on row 2');
 	assert.ok(/@media \(max-width:\s*560px\)\s*\{[\s\S]{0,220}\.zora-ad-excl-search\s*\{[^}]*flex-basis:\s*100%/.test(css), 'exclude table needs <=560px responsive rule');
 });
 
@@ -3071,7 +3068,7 @@ check('P6.25 Apps custom date calendar + AutoDirect manual policy group route_to
 	assert.ok(overviewSrc.includes("id': 'zora-apps-range-btn") && overviewSrc.includes('_openAppsCalPopover') && overviewSrc.includes('zui.mountRangeCalendar') && overviewSrc.includes('avail_days'), 'Apps card must mount shared range calendar popover with avail_days');
 	assert.ok(overviewSrc.includes("this._fetchAppsForRange") || overviewSrc.includes("zrpc.callAppStats('custom', startDate, endDate)"), 'Apps calendar Apply must query custom start/end');
 	assert.ok(widgetsSrc.includes("callAutoDirectAct('route_to', domName, grp)") && widgetsSrc.includes('zora-ad-route-pop') && widgetsSrc.includes("Array.isArray(d.groups)"), 'AutoDirect row must open dynamic policy group routing menu');
-	assert.ok(css.includes('.zora-ad-route-pop') && /zora-ad-route-item\s*\{[^}]*flex-shrink:\s*0[^}]*min-height:\s*32px/.test(css) && css.includes('.zora-apps-cal-btn'), 'CSS styles for route menu (non-shrinking 32px items) and apps calendar missing');
+	assert.ok(css.includes('.zora-ad-route-pop') && /zora-ad-route-item\s*\{[^}]*flex-shrink:\s*0[^}]*min-height:\s*32px/.test(css) && !css.includes('.zora-apps-cal-btn'), 'CSS styles for route menu (non-shrinking 32px items) required and dead .zora-apps-cal-btn must stay pruned');
 });
 
 check('P6.26 Optional Liquid Glass surface: SSR seed, pre-paint hydration, Light/Dark & reduced-transparency CSS', () => {
@@ -5806,14 +5803,12 @@ check('P6.49 Capability re-probe on focus/visibility & Re-detect actions in depe
 		'overview.js Settings re-probe must guard active section re-render behind !hasDirtyChanges()'
 	);
 	assert.ok(
-		ovSrc.includes("document.addEventListener('visibilitychange', this._onVisibilityChange);") &&
-		ovSrc.includes("window.addEventListener('focus', this._onWindowFocus);") &&
-		ovSrc.includes("document.addEventListener('click', this._onDepReprobeClick);") &&
+		ovSrc.includes("document.addEventListener('visibilitychange', this._onVisibilityChange, evSig);") &&
+		ovSrc.includes("window.addEventListener('focus', this._onWindowFocus, evSig);") &&
+		ovSrc.includes("document.addEventListener('click', this._onDepReprobeClick, evSig);") &&
 		ovSrc.includes("ev.target.closest('[data-zora-reprobe]')") &&
-		ovSrc.includes("document.removeEventListener('visibilitychange', self._onVisibilityChange)") &&
-		ovSrc.includes("window.removeEventListener('focus', self._onWindowFocus)") &&
-		ovSrc.includes("document.removeEventListener('click', self._onDepReprobeClick)"),
-		'overview.js must register visibilitychange, focus, and [data-zora-reprobe] listeners and remove all three in teardown()'
+		ovSrc.includes('self._evAbort.abort();'),
+		'overview.js must register visibilitychange, focus, and [data-zora-reprobe] listeners with AbortController signal and abort in teardown()'
 	);
 
 	// 3) bento.js, qos.js, and system.js integration contracts
@@ -6012,7 +6007,7 @@ await checkAsync('P6.52 Declarative ui_schema v1 SDUI renderer, zero-hardcoding 
 			blocks: [
 				{ type: 'kpi', items: [{ value: '3', label: { zh: '活跃', en: 'Active' }, sub: 'UDP', tone: 'accent' }] },
 				{ type: 'kv', rows: [{ key: 'Engine', value: '<b>v1</b>', mono: true }] },
-				{ type: 'list', title: 'Matches', empty: 'None', items: [{ title: '192.168.1.99', meta: '10ms', inspect_ip: '192.168.1.99', badges: [{ text: 'EF', tone: 'ok' }, { text: 'Tokyo <img onerror=1>', geo_cc: 'JP', tone: 'accent' }] }, { title: '192.168.1.100', meta: '12ms', geo_cc: 'SG', geo_label: 'Singapore' }] },
+				{ type: 'list', title: 'Matches', empty: 'None', items: [{ title: '192.168.1.99', meta: '10ms', inspect_ip: '192.168.1.99', badges: [{ text: 'EF', tone: 'ok' }, { text: '王者荣耀', kind: 'app', app_class: 'game' }, { text: 'Tokyo <img onerror=1>', geo_cc: 'JP', tone: 'accent' }] }, { title: '192.168.1.100', meta: '12ms', geo_cc: 'SG', geo_label: 'Singapore' }] },
 				{ type: 'badge', items: [{ text: 'Safe', tone: 'warn', geo_cc: '<script>' }] },
 				{ type: 'empty', text: 'Idle' }
 			]
@@ -6037,6 +6032,7 @@ await checkAsync('P6.52 Declarative ui_schema v1 SDUI renderer, zero-hardcoding 
 	assert.ok(!bodyEl.innerHTML.includes('<b>v1</b>') && bodyEl.innerHTML.includes('&lt;b&gt;v1&lt;/b&gt;'), 'SDUI renderer must strictly escape all HTML from JSON');
 	assert.ok(bodyEl.innerHTML.includes('data-sdui-inspect-ip="192.168.1.99"'), 'SDUI list block must expose clickable inspect_ip');
 	assert.ok(bodyEl.innerHTML.includes('zora-flag-svg') && bodyEl.innerHTML.includes('Tokyo &lt;img onerror=1&gt;') && !bodyEl.innerHTML.includes('<img onerror=1>'), 'SDUI geo_cc badge must render inline SVG flag and escape region text');
+	assert.ok(bodyEl.innerHTML.includes('class="z-tag is-app" title="王者荣耀"') && bodyEl.innerHTML.includes('<span class="z-tag-lbl">王者荣耀</span>') && bodyEl.innerHTML.includes('is-micro'), 'SDUI kind=app badge must render canonical .z-tag.is-app with 13px micro app icon and .z-tag-lbl');
 	assert.ok(bodyEl.innerHTML.includes('Singapore') && !bodyEl.innerHTML.includes('<script>'), 'SDUI item.geo_cc must render flag safely and reject non-ISO geo_cc');
 
 	// 3) Dynamic widget registration in rpc.js is idempotent and preserves layout invariants
@@ -6587,6 +6583,26 @@ check('P6.59 Design System v1 invariants: DESIGN.md, dual-material primitives, z
 	const smoothMatch = menuSrc.match(/function\s+bindSmoothDetails\s*\([^)]*\)\s*\{[\s\S]*?\n\}/);
 	assert.ok(smoothMatch, 'menu-zora.js must define bindSmoothDetails()');
 	assert.ok(smoothMatch[0].includes('zora-storage-details'), 'menu-zora.js bindSmoothDetails() must include zora-storage-details');
+
+	// 6) .z-chip.is-allow Light+Dark accents, zero fractional font-weights, zero bare .z-status text nodes, and AbortController cleanup
+	assert.ok(cssSrc.includes('.z-chip.is-allow {') && cssSrc.includes('html[data-zora-mode="dark"] .z-chip.is-allow'), 'cascade.css must define .z-chip.is-allow for Light and Dark modes');
+	assert.ok(!/font-weight:\s*(450|550|650)\b/.test(cssSrc), 'cascade.css must not use fractional font-weight 450/550/650');
+	const statusFiles = [
+		'luci-theme-zora/htdocs/luci-static/resources/zora/module_sdui.js',
+		'luci-theme-zora/htdocs/luci-static/resources/zora/settings/guard.js',
+		'luci-theme-zora/htdocs/luci-static/resources/zora/settings/logs.js',
+		'luci-theme-zora/htdocs/luci-static/resources/zora/settings/modules.js',
+		'luci-theme-zora/htdocs/luci-static/resources/zora/settings/system.js',
+		'luci-theme-zora/htdocs/luci-static/resources/zora/settings/wg.js',
+		'demo/modules/ap_ssh.js'
+	];
+	for (const rel of statusFiles) {
+		const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+		assert.ok(!/<span class="z-status-dot[^"]*"[^>]*><\/span>(?!<span\b)/.test(src), `${rel} must wrap .z-status label text in <span>`);
+	}
+	const settingsRootSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings.js'), 'utf8');
+	assert.ok(settingsRootSrc.includes('this._evAbort = (typeof AbortController === \'function\') ? new AbortController() : null;') && settingsRootSrc.includes('this._evAbort.abort();'), 'settings.js must manage window listeners with AbortController');
+	assert.ok(/zora:subview-changed[\s\S]{0,300}?clearInterval\(self\._updPollTimer\)/.test(settingsRootSrc), 'settings.js must clear _updPollTimer on zora:subview-changed when leaving settings');
 });
 
 // ============================================================================

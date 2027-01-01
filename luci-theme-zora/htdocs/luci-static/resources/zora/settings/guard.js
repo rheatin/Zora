@@ -271,12 +271,12 @@ return baseclass.extend({
 			if (p.block) {
 				var bLbl = p.block_scope === 'full_isolate' ? zi18n.t('gc.scope_short_full') : (p.block_scope === 'infra_only' ? zi18n.t('gc.scope_short_infra') : zi18n.t('gc.scope_short_wan'));
 				var bCls = p.block_scope === 'full_isolate' ? 'is-danger' : (p.block_scope === 'infra_only' ? 'is-warn' : 'is-accent');
-				tags.push('<span class="z-status ' + bCls + '"><span class="z-status-dot" aria-hidden="true"></span>' + esc(bLbl) + '</span>');
+				tags.push('<span class="z-status ' + bCls + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(bLbl) + '</span></span>');
 			}
-			if (p.lan_isolate) tags.push('<span class="z-status is-warn"><span class="z-status-dot" aria-hidden="true"></span>' + esc(zi18n.t('gc.lan_iso_badge')) + '</span>');
+			if (p.lan_isolate) tags.push('<span class="z-status is-warn"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(zi18n.t('gc.lan_iso_badge')) + '</span></span>');
 			if (p.soft_limit && (Number(p.soft_limit.down_mbps) > 0 || Number(p.soft_limit.up_mbps) > 0 || Number(p.soft_limit.ct_limit) > 0)) {
 				var dm = Number(p.soft_limit.down_mbps) || 0;
-				tags.push('<span class="z-status is-accent"><span class="z-status-dot" aria-hidden="true"></span>' + esc(dm > 0 ? zi18n.t('gc.cap_badge', { down: dm }) : L('限速', 'Cap')) + '</span>');
+				tags.push('<span class="z-status is-accent"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(dm > 0 ? zi18n.t('gc.cap_badge', { down: dm }) : L('限速', 'Cap')) + '</span></span>');
 			}
 			var gArr = asArr(p.blocked_app_groups).filter(Boolean), aArr = asArr(p.blocked_apps).filter(Boolean);
 			if (gArr.length || aArr.length) {

@@ -296,6 +296,38 @@ var ACT_ICO_REFRESH = '<svg ' + ACT_SVG_ATTRS + '><path d="M20 11a8 8 0 0 0-14.9
 var ACT_ICO_CHEV_UP = '<svg ' + ACT_SVG_ATTRS + '><polyline points="6 15 12 9 18 15"/></svg>';
 var ACT_ICO_CHEV_DOWN = '<svg ' + ACT_SVG_ATTRS + '><polyline points="6 9 12 15 18 9"/></svg>';
 
+function parseFlowQueryTokens(q) {
+	return String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+function matchLiveFlowQuery(f, tokens, ctx) {
+	if (!tokens || !tokens.length) return true;
+	if (!f || typeof f !== 'object') return false;
+	var rawProto = String(f.proto || f.network || 'tcp').trim().toLowerCase() || 'tcp';
+	var dport = (f.dst_port != null && f.dst_port !== '') ? f.dst_port : ((f.dport != null && f.dport !== '') ? f.dport : (f.port || ''));
+	var isQuic = (rawProto === 'udp' && Number(dport) === 443);
+	var dstIp = String(f.dst_ip || f.dst || '').trim();
+	var rawApp = String(f.app || '').trim();
+	var appClean = stripEmoji(rawApp) || rawApp;
+	var dstGeo = (ctx && typeof ctx.formatGeoFlag === 'function') ? ctx.formatGeoFlag(f.dst_geo || f.geo, f.dst_cc || f.cc || f.country) : '';
+	var routeKind = f.is_final ? 'final' : (f.is_direct ? 'direct 直连' : 'proxy 代理');
+	var hay = [
+		f.host || '', f.domain || '',
+		dstIp, dport, (dstIp && dport ? (dstIp + ':' + dport) : ''),
+		f.src || '', f.src_ip || '', f.src_port || '',
+		f.client || '', f.dev_name || '', stripEmoji(f.dev_name) || '',
+		rawApp, appClean,
+		f.route || '', f.chain || '', f.outbound || '', f.node || '',
+		stripEmoji(f.outbound) || '', stripEmoji(f.node) || '', routeKind,
+		rawProto, isQuic ? 'quic' : '',
+		f.dst_geo || '', f.geo || '', f.dst_cc || '', f.cc || '', f.country || '', dstGeo
+	].join(' ').toLowerCase();
+	for (var i = 0; i < tokens.length; i++) {
+		if (hay.indexOf(tokens[i]) === -1) return false;
+	}
+	return true;
+}
+
 var WP_MIN_ZOOM_SEC = 120;
 var WP_MAX_ZOOM_SEC = 365 * 86400;
 var WP_SCRUB_TTL_MS = 5 * 60 * 1000;
@@ -1206,7 +1238,7 @@ return baseclass.extend({
 	create: function(ov) {
 		var inst = Object.create(this);
 		Object.assign(inst, {
-			ov: ov, data: {}, flowsMode: 'all', flowsProto: 'all', flowsFrozen: false, dnsTab: 'samples', dnsRange: '24h', dnsHitsView: 'top', dnsFrozen: false,
+			ov: ov, data: {}, flowsMode: 'all', flowsProto: 'all', flowsFrozen: false, flowsQuery: '', flowsSearchOpen: false, dnsTab: 'samples', dnsRange: '24h', dnsHitsView: 'top', dnsFrozen: false,
 			_dnsLiveTimer: null, _dnsLiveIntervalMs: 0, _dnsInFlight: false, _lfLiveBusy: false, editingGroupId: null, _flowsSeq: 0, _classifyTarget: null,
 			_adDryOpen: false, _adDryPending: false, _adDryDismissed: false, _adDryTimers: [],
 			groupDrawerEl: null, classifyModalEl: null, splitDrawerEl: null, _classifyKeepInspector: false,
@@ -1500,13 +1532,101 @@ return baseclass.extend({
 				if (self.flowsProto === o.k) attrs.selected = 'selected';
 				return E('option', attrs, o.l);
 			}));
-			return shell(meta.title || zi18n.t('card.live_flows.title'), [E('span', { 'class': 'z-status is-accent', id: 'zora-lf-mode' }, [E('span', { 'class': 'z-status-dot', 'aria-hidden': 'true' }), E('span', { 'class': 'z-status-lbl' }, en ? 'Split' : '分流')])], [
+			var lfSearchOpen = !!(self.flowsSearchOpen || String(self.flowsQuery || '').trim());
+			var lfSearchLbl = L('筛选活跃连接', 'Search active flows');
+			var lfSearchBtn = E('button', {
+				type: 'button',
+				'class': 'micro-pill zora-icon-pill' + (lfSearchOpen ? ' is-active' : ''),
+				id: 'zora-lf-search-btn',
+				title: lfSearchLbl,
+				'aria-label': lfSearchLbl,
+				'aria-expanded': lfSearchOpen ? 'true' : 'false',
+				click: function() {
+					self.flowsSearchOpen = !self.flowsSearchOpen;
+					if (!self.flowsSearchOpen && self.flowsQuery) {
+						self.flowsQuery = '';
+						var sInp = self.ov.byId('zora-lf-search');
+						if (sInp) sInp.value = '';
+					}
+					self.updateLiveFlowsHeader();
+					self.updateLiveFlows();
+					if (self.flowsSearchOpen) {
+						var inp = self.ov.byId('zora-lf-search');
+						if (inp) inp.focus();
+					}
+				}
+			});
+			lfSearchBtn.innerHTML = SVG_SEARCH;
+			var lfSearchIco = E('span', { 'class': 'zora-conn-search-ico', 'aria-hidden': 'true' });
+			lfSearchIco.innerHTML = SVG_SEARCH;
+			var lfSearchClear = E('button', {
+				type: 'button',
+				'class': 'zora-conn-search-clear',
+				id: 'zora-lf-search-clear',
+				hidden: self.flowsQuery ? null : 'hidden',
+				title: L('清除搜索', 'Clear search'),
+				'aria-label': L('清除搜索', 'Clear search'),
+				click: function() {
+					self.flowsQuery = '';
+					var inp = self.ov.byId('zora-lf-search');
+					if (inp) { inp.value = ''; inp.focus(); }
+					self.updateLiveFlowsHeader();
+					self.updateLiveFlows();
+				}
+			});
+			lfSearchClear.innerHTML = SVG_CLEAR;
+			var lfSearchWrap = E('div', {
+				'class': 'zora-collapse zora-lf-search-collapse' + (lfSearchOpen ? ' is-open' : ''),
+				id: 'zora-lf-search-wrap',
+				'aria-hidden': lfSearchOpen ? 'false' : 'true'
+			}, [
+				E('div', { 'class': 'zora-collapse-inner' }, [
+					E('div', { 'class': 'zora-conn-search-bar' }, [
+						lfSearchIco,
+						E('input', {
+							type: 'text',
+							'class': 'zora-bare-input zora-conn-search-inp',
+							id: 'zora-lf-search',
+							placeholder: L('筛选域名 / IP / 端口 / 设备 / 应用 / 节点…', 'Filter domain / IP / port / client / app / node…'),
+							'aria-label': lfSearchLbl,
+							autocomplete: 'off',
+							spellcheck: 'false',
+							value: self.flowsQuery || '',
+							input: function(ev) {
+								self.flowsQuery = (ev.target && ev.target.value) || '';
+								self.updateLiveFlowsHeader();
+								self.updateLiveFlows();
+							},
+							keydown: function(ev) {
+								if (ev && ev.key === 'Escape') {
+									ev.stopPropagation();
+									self.flowsQuery = '';
+									self.flowsSearchOpen = false;
+									if (ev.target) ev.target.value = '';
+									self.updateLiveFlowsHeader();
+									self.updateLiveFlows();
+								}
+							}
+						}),
+						E('span', { 'class': 'zora-conn-search-cnt mono tabular', id: 'zora-lf-search-cnt', hidden: 'hidden' }),
+						lfSearchClear
+					])
+				])
+			]);
+			if (!lfSearchOpen) {
+				lfSearchWrap.setAttribute('inert', '');
+				try { lfSearchWrap.inert = true; } catch (e) {}
+			}
+			var lfShell = shell(meta.title || zi18n.t('card.live_flows.title'), [E('span', { 'class': 'z-status is-accent', id: 'zora-lf-mode' }, [E('span', { 'class': 'z-status-dot', 'aria-hidden': 'true' }), E('span', { 'class': 'z-status-lbl' }, en ? 'Split' : '分流')])], [
 				E('div', { 'class': 'seg-control zora-mini-seg', id: 'zora-lf-filters' }, [
 					{ k: 'all', l: en ? 'All' : '全部' }, { k: 'proxy', l: en ? 'Proxy' : '代理' }, { k: 'direct', l: en ? 'Direct' : '直连' }, { k: 'final', l: 'Final' }
 				].map(function(o) {
 					return E('button', { type: 'button', 'class': 'seg-btn' + (self.flowsMode === o.k ? ' is-active' : ''), 'data-lf-filter': o.k, click: function() { self.flowsMode = o.k; self.updateLiveFlowsHeader(); self.refreshLiveFlows(false, true); } }, o.l);
-				})), protoSel, freezeBtn
+				})), protoSel, lfSearchBtn, freezeBtn
 			], 'zora-lf-body');
+			var lfBodyNode = lfShell.querySelector('#zora-lf-body');
+			if (lfBodyNode && lfBodyNode.parentNode) lfBodyNode.parentNode.insertBefore(lfSearchWrap, lfBodyNode);
+			return lfShell;
 		}
 		if (id === 'dns_radar') {
 			var drFreezeBtn = mkFreeze('zora-dr-freeze', self.dnsFrozen, '_drFreezeSig', function() {
@@ -3297,7 +3417,7 @@ return baseclass.extend({
 					if (probe.tls_s != null && probe.tls_s !== '' && isFinite(Number(probe.tls_s))) okBits.push((Math.round(Number(probe.tls_s) * 100) / 100) + 's');
 					if (probe.code != null && probe.code !== '') okBits.push(String(probe.code));
 					var okTitle = okBits.join(' · ') + (probe.host ? (' · ' + probe.host) : '') + (probe.grade ? (' · ' + probe.grade) : '') + (probe.rule ? (' · ' + probe.rule) : '');
-					probeHtml = '<span class="z-status is-ok is-xs" data-ad-probe="zora-ad-probe-res" title="' + esc(okTitle) + '"><span class="z-status-dot" aria-hidden="true"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(okBits.join(' · ')) + '</span></span>';
+					probeHtml = '<span class="z-status is-ok is-xs" title="' + esc(okTitle) + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(okBits.join(' · ')) + '</span></span>';
 					actsHtml = '<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>' +
 						'<span class="zora-ad-split">' +
 						'<button type="button" class="btn-tactile is-xs is-primary" data-ad-act="add_member" data-ad-target="' + esc(domName) + '" title="' + esc(en ? 'Add this domain to the direct group' : '将该域名加入直连分组') + '"' + (!writable ? ' disabled' : '') + '>' + esc(en ? 'Add Direct' : '加入直连') + '</button>' +
@@ -3322,7 +3442,7 @@ return baseclass.extend({
 						failText = (en ? 'Not direct' : '不可直连') + ' · ' + (en ? 'Timeout' : '超时');
 					}
 					var failTitle = failText + (probe.host ? (' · ' + probe.host) : '') + (pTls > 0 ? (' · tls=' + (Math.round(pTls * 100) / 100) + 's') : '') + (pCode ? (' · code=' + pCode) : '');
-					probeHtml = '<span class="z-status is-danger is-xs" data-ad-probe="zora-ad-probe-res" title="' + esc(failTitle) + '"><span class="z-status-dot" aria-hidden="true"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(failText) + '</span></span>';
+					probeHtml = '<span class="z-status is-danger is-xs" title="' + esc(failTitle) + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(failText) + '</span></span>';
 					actsHtml = '<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico" data-ad-act="probe_one" data-ad-target="' + esc(domName) + '" title="' + esc(retestTip) + '" aria-label="' + esc(retestTip) + '"' + (!writable ? ' disabled' : '') + '>' + ACT_ICO_REFRESH + '</button>' +
 						'<span class="zora-ad-split is-neutral">' +
 						'<button type="button" class="btn-ghost is-xs" data-ad-act="ignore" data-ad-target="' + esc(domName) + '" title="' + esc(keepTip) + '">' + esc(en ? 'Keep Proxy' : '保持代理') + '</button>' +
@@ -3522,6 +3642,42 @@ return baseclass.extend({
 				if (pLbl && pOpt.textContent !== pLbl) pOpt.textContent = pLbl;
 			}
 		}
+		var rawQ = String(this.flowsQuery || ''), hasQ = !!rawQ.trim(), searchOpen = !!(this.flowsSearchOpen || hasQ);
+		var sBtn = ov.byId('zora-lf-search-btn');
+		if (sBtn) {
+			sBtn.classList.toggle('is-active', searchOpen);
+			sBtn.setAttribute('aria-expanded', searchOpen ? 'true' : 'false');
+			var sTip = en ? 'Search active flows' : '筛选活跃连接';
+			if (sBtn.title !== sTip) sBtn.title = sTip;
+			if (sBtn.getAttribute('aria-label') !== sTip) sBtn.setAttribute('aria-label', sTip);
+		}
+		var sWrap = ov.byId('zora-lf-search-wrap');
+		if (sWrap) {
+			sWrap.classList.toggle('is-open', searchOpen);
+			sWrap.setAttribute('aria-hidden', searchOpen ? 'false' : 'true');
+			if (searchOpen) {
+				sWrap.removeAttribute('inert');
+				try { sWrap.inert = false; } catch (e) {}
+			} else {
+				sWrap.setAttribute('inert', '');
+				try { sWrap.inert = true; } catch (e) {}
+			}
+		}
+		var sInp = ov.byId('zora-lf-search');
+		if (sInp) {
+			if (document.activeElement !== sInp && sInp.value !== rawQ) sInp.value = rawQ;
+			var sPh = en ? 'Filter domain / IP / port / client / app / node…' : '筛选域名 / IP / 端口 / 设备 / 应用 / 节点…';
+			if (sInp.placeholder !== sPh) sInp.placeholder = sPh;
+			var sAria = en ? 'Filter active flows' : '筛选活跃连接';
+			if (sInp.getAttribute('aria-label') !== sAria) sInp.setAttribute('aria-label', sAria);
+		}
+		var sClr = ov.byId('zora-lf-search-clear');
+		if (sClr) {
+			sClr.hidden = !rawQ;
+			var clrTip = en ? 'Clear search' : '清除搜索';
+			if (sClr.title !== clrTip) sClr.title = clrTip;
+			if (sClr.getAttribute('aria-label') !== clrTip) sClr.setAttribute('aria-label', clrTip);
+		}
 		syncFreezeBtn(ov.byId('zora-lf-freeze'), this.flowsFrozen, '_lfFreezeSig');
 		var lfLogBtn = ov.byId('zora-lf-open-log');
 		if (lfLogBtn) { var lfLbl = zi18n.t('logs.open_flow_log'); if (lfLogBtn.textContent !== lfLbl) lfLogBtn.textContent = lfLbl; }
@@ -3532,17 +3688,39 @@ return baseclass.extend({
 		var lang = zi18n.getLang(), en = (lang === 'en');
 		this.updateLiveFlowsHeader();
 		var d = this.data.live_flows;
-		if (!d) { safeHtmlPatch(box, '_lfSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))) + cardLogLinkHtml('flows'); }); return; }
-		var flows = Array.isArray(d.flows) ? d.flows : [];
-		if (!flows.length) { safeHtmlPatch(box, '_lfSig', 'empty:' + lang + ':' + this.flowsMode + ':' + (this.flowsProto || 'all'), function() { return emptyBox(en ? 'No active flows matching filter' : '当前筛选条件下暂无活跃连接') + cardLogLinkHtml('flows'); }); return; }
+		var sCnt = ov.byId('zora-lf-search-cnt');
+		if (!d) {
+			if (sCnt) sCnt.hidden = true;
+			safeHtmlPatch(box, '_lfSig', 'loading:' + lang, function() { return emptyBox(esc(zi18n.t('common.loading'))) + cardLogLinkHtml('flows'); });
+			return;
+		}
+		var self = this;
+		var allFlows = Array.isArray(d.flows) ? d.flows : [];
+		var qTokens = parseFlowQueryTokens(this.flowsQuery);
+		var flows = qTokens.length ? allFlows.filter(function(f) { return matchLiveFlowQuery(f, qTokens, self); }) : allFlows;
+		if (sCnt) {
+			if (qTokens.length) {
+				var cntTxt = flows.length + ' / ' + allFlows.length;
+				if (sCnt.textContent !== cntTxt) sCnt.textContent = cntTxt;
+				sCnt.hidden = false;
+			} else {
+				sCnt.hidden = true;
+			}
+		}
+		if (!flows.length) {
+			var emptyMsg = (qTokens.length && allFlows.length)
+				? (en ? 'No matching active flows' : '没有匹配的活跃连接')
+				: (en ? 'No active flows matching filter' : '当前筛选条件下暂无活跃连接');
+			safeHtmlPatch(box, '_lfSig', 'empty:' + lang + ':' + this.flowsMode + ':' + (this.flowsProto || 'all') + ':' + qTokens.join('\x1f') + ':' + (allFlows.length ? 1 : 0), function() { return emptyBox(emptyMsg) + cardLogLinkHtml('flows'); });
+			return;
+		}
 
-		var lfSig = lang + '|' + this.flowsMode + '|' + (this.flowsProto || 'all') + '|' + flows.map(function(f) {
+		var lfSig = lang + '|' + this.flowsMode + '|' + (this.flowsProto || 'all') + '|' + qTokens.join('\x1f') + '|' + flows.map(function(f) {
 			var rk = f.is_final ? 'F' : (f.is_direct ? 'D' : ('P:' + (f.outbound || '') + ':' + (f.node || '')));
 			var upBps = Number(f.up_bps) || 0, dnBps = Number(f.dn_bps) || 0;
 			return [f.src_ip || '', f.src_port || 0, f.dev_name || '', f.ingress || '', f.ingress_tag || '', f.dst_ip || '', f.dst_port || 0, f.dst_geo || '', f.domain || '', f.network || '', f.app || '', f.app_class || f.class || '', rk, f.bytes || 0, f.dn || 0, f.up || 0, dnBps, upBps].join('~');
 		}).join('|');
 
-		var self = this;
 		var patched = safeHtmlPatch(box, '_lfSig', lfSig, function() {
 			return '<div class="zora-lf-list">' + flows.map(function(f, idx) {
 				var devLabel = stripEmoji(f.dev_name) || f.src_ip || '-', dom = f.domain || '', dstAddr = (f.dst_ip || '-') + (f.dst_port ? (':' + f.dst_port) : ''), dstGeo = self.formatGeoFlag(f.dst_geo, f.dst_cc || f.cc), dstGeoHtml = self.formatGeoHtml(f.dst_geo, f.dst_cc || f.cc);

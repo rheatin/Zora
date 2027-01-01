@@ -5,9 +5,10 @@
 'require zora.rpc as zrpc';
 'require zora.ui_controls as zui';
 'require zora.widgets as zwidgets';
+'require zora.overview.format as F';
 'require zora.settings.shared as S';
 
-var esc = S.esc, asArr = S.asArr, safeCall = S.safeCall, toast = S.toast, CLOSE_SVG = S.CLOSE_SVG, L = S.L, gEl = S.gEl, gVal = S.gVal, gTrim = S.gTrim, onClick = S.onClick, emptyBox = S.emptyBox, actBtn = S.actBtn, switchBtn = S.switchBtn, fieldRow = S.fieldRow, numField = S.numField, secCard = S.secCard, segBtns = S.segBtns, runBtn = S.runBtn, zConfirm = S.zConfirm, setCollapseOpen = S.setCollapseOpen;
+var esc = S.esc, asArr = S.asArr, safeCall = S.safeCall, toast = S.toast, CLOSE_SVG = S.CLOSE_SVG, L = S.L, gEl = S.gEl, gVal = S.gVal, gTrim = S.gTrim, onClick = S.onClick, emptyBox = S.emptyBox, actBtn = S.actBtn, switchBtn = S.switchBtn, fieldRow = S.fieldRow, numField = S.numField, secCard = S.secCard, segBtns = S.segBtns, runBtn = S.runBtn, zConfirm = S.zConfirm, setCollapseOpen = S.setCollapseOpen, dscpPillCls = F.dscpPillCls;
 
 var PRESET_GROUP_DEFS = [
 	{ key: 'game',     id: 'preset:game',     zh: '游戏',   en: 'Games' },
@@ -84,20 +85,6 @@ function buildAppGroupCatalog(catalog, apps) {
 		else if (it && it.name) addItem(it.name, it.class);
 	});
 	return out;
-}
-
-function dscpPillCls(name) {
-	var u = String(name || '').trim().toUpperCase();
-	if (u === 'EF') return 'is-dscp-ef';
-	if (u === 'CS5') return 'is-dscp-cs5';
-	if (u === 'CS4') return 'is-dscp-cs4';
-	if (u === 'AF41') return 'is-dscp-af41';
-	if (u === 'CS0' || !u) return 'is-dscp-cs0';
-	if (u === 'AF11') return 'is-dscp-af11';
-	if (u === 'CS2') return 'is-dscp-cs2';
-	if (u === 'CS1') return 'is-dscp-cs1';
-	if (u === 'BLOCK') return 'is-danger';
-	return 'is-accent';
 }
 
 function getDscpOptions() {

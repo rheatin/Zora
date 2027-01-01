@@ -723,7 +723,7 @@ return baseclass.extend({
 								: '<span class="zora-muted-note">—</span>') +
 						'</td>' +
 						'<td class="col-type"><span class="z-tag is-mono mono">' + esc(qtype) + '</span></td>' +
-						'<td class="col-status"><span class="z-status ' + sm.cls + '"' + (stTip ? (' title="' + esc(stTip) + '"') : '') + '><span class="z-status-dot ' + sm.cls + '" aria-hidden="true"></span>' + esc(sm.lbl) + '</span></td>' +
+						'<td class="col-status"><span class="z-status ' + sm.cls + '"' + (stTip ? (' title="' + esc(stTip) + '"') : '') + '><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(sm.lbl) + '</span></span></td>' +
 						'<td class="col-answers mono">' +
 							(ansStr
 								? '<span class="zora-log-answers" title="' + esc(ansStr) + '">' + highlightLogText(ansStr, q) + '</span>'
@@ -1038,7 +1038,7 @@ return baseclass.extend({
 							(app ? '<span class="zora-log-app" title="' + esc(app) + '">' + highlightLogText(app, q) + '</span>' : '<span class="zora-muted-note">—</span>') +
 						'</td>' +
 						'<td class="col-route">' +
-							'<span class="z-status ' + (isProxy ? 'is-accent' : 'is-ok') + '" title="' + esc(routeLabel) + '" style="max-width:210px;"><span class="z-status-dot ' + (isProxy ? 'is-accent' : 'is-ok') + '" aria-hidden="true"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + highlightLogText(routeLabel, q) + '</span></span>' +
+							'<span class="z-status ' + (isProxy ? 'is-accent' : 'is-ok') + '" title="' + esc(routeLabel) + '" style="max-width:210px;"><span class="z-status-dot" aria-hidden="true"></span><span>' + highlightLogText(routeLabel, q) + '</span></span>' +
 						'</td>' +
 						'<td class="col-traffic mono tabular">' +
 							'<div class="zora-log-traffic">' +

@@ -150,7 +150,7 @@ return baseclass.extend({
 				(f.last_error ? dom.badge(L('拉取失败', 'Fetch error'), 'is-danger', { title: f.last_error }) : '') +
 				(f.truncated ? dom.badge(L('已截断', 'Truncated') + ' ' + (f.imported || 0) + '/' + (f.total || 0), 'is-warn') : '') +
 				'</div><div class="zora-feed-sub mono" title="' + esc(f.url || '') + '">' + esc(f.url || '') + ' · ' + esc(L('上次刷新', 'Last refresh')) + ': ' + (f.last ? fmtTime(f.last) : esc(L('从未', 'Never'))) + '</div>' +
-				(f.last_error ? '<div class="zora-feed-error" role="alert">' + esc(String(f.last_error)) + '</div>' : '') + '</div>' +
+				(f.last_error ? '<div class="z-banner is-danger is-compact" role="alert" style="margin-top:4px;"><span class="z-banner-dot" aria-hidden="true"></span><div class="z-banner-body"><span class="mono" style="color:var(--danger);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;">' + esc(String(f.last_error)) + '</span></div></div>' : '') + '</div>' +
 				'<div class="zora-feed-controls"><select class="zora-select" data-feed-iv="' + esc(f.id) + '">' +
 					intervals.map(function(o) { return '<option value="' + o.v + '" ' + (curIv === o.v ? 'selected' : '') + '>' + esc(o.l) + '</option>'; }).join('') +
 				'</select>' + actBtn(L('立即刷新', 'Refresh'), 'btn-tactile', { 'data-feed-refresh': f.id }) + actBtn(L('删除', 'Delete'), 'btn-ghost is-danger-txt', { 'data-feed-del': f.id }) + '</div></div>';

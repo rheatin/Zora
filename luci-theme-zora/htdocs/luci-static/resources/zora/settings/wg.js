@@ -101,7 +101,7 @@ return baseclass.extend({
 							'<strong>' + esc(providerLabel(pr)) + '</strong>' +
 							'<span class="z-tag">' + esc(kindLabel(pr.kind)) + '</span>' +
 						'</div>' +
-						'<span class="z-status ' + stCls + '"><span class="z-status-dot ' + stCls + '" aria-hidden="true"></span>' + esc(stTxt) + '</span>' +
+						'<span class="z-status ' + stCls + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(stTxt) + '</span></span>' +
 					'</div>' +
 					(chips.length ? ('<div class="zora-tunnel-chips">' + chips.map(function(c) { return '<span class="z-tag is-mono mono tabular">' + esc(c) + '</span>'; }).join('') + '</div>') : '') +
 					noteHtml +
@@ -122,7 +122,7 @@ return baseclass.extend({
 				'<div class="card-head">' +
 					'<div style="min-width:0;"><h2 class="card-title">' + esc(L('隧道与入口提供方', 'Tunnel & Ingress Providers')) + '</h2>' +
 					'<p class="zora-card-desc">' + esc(L('自动探测本机 VPN、Mesh 组网与入站代理组件', 'Auto-detected local VPN, mesh, and inbound proxy providers')) + '</p></div>' +
-					'<span class="z-status tabular ' + sumCls + '"><span class="z-status-dot ' + sumCls + '" aria-hidden="true"></span>' + activeCnt + ' / ' + providers.length + ' ' + esc(L('活跃', 'Active')) + '</span>' +
+					'<span class="z-status tabular ' + sumCls + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + activeCnt + ' / ' + providers.length + ' ' + esc(L('活跃', 'Active')) + '</span></span>' +
 				'</div>' +
 				(cardsHtml ? ('<div class="zora-tunnel-grid">' + cardsHtml + '</div>') : '') +
 				standbyHtml +
@@ -174,7 +174,7 @@ return baseclass.extend({
 							'</div>' +
 							'<p class="zora-card-desc mono"' + (engineLabel ? (' title="' + esc(engineLabel) + '"') : '') + '>' + esc(endpoint) + ' · ' + esc(engineShort) + '</p>' +
 						'</div>' +
-						'<span class="z-status ' + svcCls + '"><span class="z-status-dot ' + svcCls + '" aria-hidden="true"></span>' + esc(svcStatus) + '</span>' +
+						'<span class="z-status ' + svcCls + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(svcStatus) + '</span></span>' +
 					'</div>' +
 					'<div class="zora-set-stack">' +
 						'<div class="zora-btn-row">' +
@@ -202,7 +202,7 @@ return baseclass.extend({
 					'<div class="card-head">' +
 						'<div style="min-width:0;"><h2 class="card-title">' + esc(L('节点管理', 'Peers')) + '</h2><p class="zora-card-desc">' + esc(L('新建节点自动分配隧道 IP 并生成配置文件与二维码', 'New peers receive an automatic tunnel IP, config, and QR code')) + '</p></div>' +
 						(peers.length > 0
-							? ('<span class="z-status tabular ' + peersCls + '"><span class="z-status-dot ' + peersCls + '" aria-hidden="true"></span>' + onlineCount + ' / ' + peers.length + ' ' + esc(L('在线', 'online')) + '</span>')
+							? ('<span class="z-status tabular ' + peersCls + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + onlineCount + ' / ' + peers.length + ' ' + esc(L('在线', 'online')) + '</span></span>')
 							: '<span class="z-tag is-mono mono tabular">0</span>') +
 					'</div>' +
 					'<div class="zora-set-stack">' +
@@ -238,7 +238,7 @@ return baseclass.extend({
 									'<div class="zora-wg-peer-top">' +
 										'<div style="min-width:0;flex:1 1 150px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
 											'<strong style="min-width:0;overflow-wrap:anywhere;">' + esc(zrpc.stripEmoji(p.name) || L('未命名节点', 'Unnamed Peer')) + '</strong>' +
-											'<span class="z-status ' + peerStCls + '"><span class="z-status-dot ' + peerStCls + '" aria-hidden="true"></span>' + esc(peerStTxt) + '</span>' +
+											'<span class="z-status ' + peerStCls + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(peerStTxt) + '</span></span>' +
 											'<span class="z-tag is-mono mono">' + esc(p.tunnel_ip || '-') + '</span>' +
 										'</div>' +
 										'<div class="zora-btn-row zora-wg-peer-actions">' +

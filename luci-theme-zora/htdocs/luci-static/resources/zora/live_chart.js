@@ -820,7 +820,7 @@ return baseclass.extend({
 					'</div>' +
 				'</div>' +
 				'<div class="zora-chart-zoombar" id="zora-lc-zoombar" hidden>' +
-					'<div class="zora-zb-info"><span class="z-tag is-mono" data-zb-badge="zora-zb-badge" id="zora-lc-zb-info">-</span><span class="zlc-d-span" id="zora-lc-zb-hint"></span></div>' +
+					'<div class="zora-zb-info"><span class="z-tag is-mono" id="zora-lc-zb-info">-</span><span class="zlc-d-span" id="zora-lc-zb-hint"></span></div>' +
 					'<div class="zora-zb-acts">' +
 						zbBtn('pan-left', en ? 'Pan earlier (50%)' : '向前平移 50%', SVG_CHEVRON_LEFT) +
 						zbBtn('pan-right', en ? 'Pan later (50%)' : '向后平移 50%', SVG_CHEVRON_RIGHT) +

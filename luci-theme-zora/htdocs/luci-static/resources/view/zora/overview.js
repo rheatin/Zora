@@ -1753,7 +1753,9 @@ var viewSpec = {
 			var upSub = oomCnt > 0 ? ('OOM ' + oomCnt + ' · ' + devTxt) : devTxt, devPct = (onlineDev != null && totalDev > 0) ? Math.min(100, Math.round((onlineDev / totalDev) * 100)) : 0;
 
 			var wanDev = this.getWanDev(), wanPhys = String(gw.wan_phys || wanDev || 'wan').trim(), lanDev = String(gw.lan_dev || 'br-lan').trim(), lanPhys = String(gw.lan_phys || lanDev || 'lan').trim();
-			var wanIp = gw.wan_ip || '', wanUp = (gw.wan_up !== false) && !!wanIp;
+			var wanIp = gw.wan_ip || '', wanIp6 = String(gw.wan_ip6 || d.ipv6_addr || '').trim(), wanIp6Prefix = String(gw.wan_ip6_prefix || '').trim();
+			var wanUp = (gw.wan_up !== false) && !!(wanIp || wanIp6);
+			var wanV6Info = wanIp6 ? ('IPv6: ' + wanIp6 + (wanIp6Prefix ? (' · PD: ' + wanIp6Prefix) : '')) : '';
 			var locRaw = (gw.wan_loc && typeof gw.wan_loc === 'object') ? ([gw.wan_loc.province, gw.wan_loc.city].filter(function(x) { return x && x !== '0'; }).join('') || gw.wan_loc.cc || '') : (gw.wan_loc ? String(gw.wan_loc) : '');
 			var locCc = (gw.wan_loc && typeof gw.wan_loc === 'object' && gw.wan_loc.cc) ? String(gw.wan_loc.cc) : '';
 			var locTxt = (locRaw || locCc) ? fmtGeoFlag(locRaw, locCc) : '';
@@ -1762,7 +1764,7 @@ var viewSpec = {
 			var ispTxt = [locTxt, ispOnly].filter(Boolean).join(' · ');
 			var ispHtml = [locHtml, ispOnly ? esc(ispOnly) : ''].filter(Boolean).join(' · ');
 			var cnMs = (gw.wan_latency && gw.wan_latency.cn_ms != null) ? gw.wan_latency.cn_ms : gw.wan_latency_ms, hasPing = (cnMs != null && isFinite(Number(cnMs)) && Number(cnMs) > 0);
-			var wanMeta = [ispTxt, hasPing ? (Math.round(Number(cnMs)) + 'ms') : ''].filter(Boolean).join(' · '), lanIp = gw.lan_ip || window.location.hostname || '--';
+			var wanMeta = [ispTxt, hasPing ? (Math.round(Number(cnMs)) + 'ms') : ''].filter(Boolean).join(' · '), lanIp = gw.lan_ip || window.location.hostname || '--', lanIp6 = String(gw.lan_ip6 || '').trim();
 
 			var svcMap = {}, svcInstalled = 0, svcRunning = 0, svcDownNames = [];
 			svcs.forEach(function(sv) { if (sv && sv.id) svcMap[sv.id] = sv; });
@@ -1845,20 +1847,38 @@ var viewSpec = {
 			var adCnt = Number(d.adblock_count) || 0;
 			var dnsMsRaw = (gw.wan_latency && gw.wan_latency.dns_ms != null && isFinite(Number(gw.wan_latency.dns_ms))) ? Number(gw.wan_latency.dns_ms) : null;
 			var dnssecOn = gw.dnssec_proxy === true;
+			var dnsServers = Array.isArray(gw.dns_servers) ? gw.dns_servers : [];
+			var dnsV4 = [], dnsV6 = [];
+			dnsServers.forEach(function(s) {
+				if (!s || typeof s !== 'object') return;
+				var addr = String(s.addr || '').trim();
+				if (!addr) return;
+				var fam = s.family || (addr.indexOf(':') >= 0 ? 'v6' : 'v4');
+				if (fam === 'v6') dnsV6.push(addr);
+				else if (fam === 'v4') dnsV4.push(addr);
+			});
+			var dnsUpstreamCnt = dnsV4.length + dnsV6.length;
 			var dnsMainCls = adFeatOff ? 'is-idle' : (adBypassed ? 'is-warn' : 'is-ok');
 			var dnsMainTxt = adFeatOff ? Ltxt('未启用', 'Off') : (adBypassed ? Ltxt('放行中', 'Ads On') : (adCnt > 0 ? (fmtShortCnt(adCnt) + Ltxt(' 规则', ' rules')) : Ltxt('拦截中', 'Active')));
 			var dnsMetaParts = [];
 			if (dnssecOn) dnsMetaParts.push('DNSSEC');
 			if (dnsMsRaw != null) dnsMetaParts.push((dnsMsRaw < 10 ? (Math.round(dnsMsRaw * 10) / 10) : Math.round(dnsMsRaw)) + 'ms');
+			if (dnsUpstreamCnt > 0) dnsMetaParts.push(Ltxt(dnsUpstreamCnt + ' 上游', dnsUpstreamCnt + ' DNS'));
 			var dnsMetaTxt = dnsMetaParts.join(' · ');
 			var dnsTip = [
 				'Dnsmasq',
 				Ltxt('广告防护: ', 'Adblock: ') + (adFeatOff ? Ltxt('模块未启用', 'module off') : (adBypassed ? Ltxt('放行中', 'bypassed') : (adCnt + Ltxt(' 条规则', ' rules')))),
 				Ltxt('DNSSEC 透传：', 'DNSSEC Proxy: ') + (dnssecOn ? Ltxt('已启用', 'Enabled') : Ltxt('未启用', 'Off')),
-				dnsMsRaw != null ? (Ltxt('本地解析: ', 'Local DNS: ') + dnsMsRaw + 'ms') : ''
+				dnsMsRaw != null ? (Ltxt('本地解析: ', 'Local DNS: ') + dnsMsRaw + 'ms') : '',
+				dnsUpstreamCnt > 0 ? Ltxt('上游 DNS (' + dnsUpstreamCnt + ')', 'Upstream DNS (' + dnsUpstreamCnt + ')') : ''
 			].filter(Boolean).join(' · ');
-			var dnsStatusHtml = '<span class="orb-nat-val ' + dnsMainCls + '" title="' + esc(dnsTip) + '">' + esc(dnsMainTxt) + '</span>' +
-				(dnsMetaTxt ? ('<span class="orb-net-meta tabular" title="' + esc(dnsTip) + '">' + esc(dnsMetaTxt) + '</span>') : '');
+			var dnsSubParts = [];
+			if (dnsV4.length) dnsSubParts.push('IPv4: ' + dnsV4.join(', '));
+			if (dnsV6.length) dnsSubParts.push('IPv6: ' + dnsV6.join(', '));
+			var dnsTipSub = dnsSubParts.join(' · ');
+			var dnsSubAttr = dnsTipSub ? (' data-tip-sub="' + esc(dnsTipSub) + '"') : '';
+			var dnsStatusHtml = '<span class="orb-nat-val ' + dnsMainCls + '" title="' + esc(dnsTip) + '"' + dnsSubAttr + '>' + esc(dnsMainTxt) + '</span>' +
+				(dnsMetaTxt ? ('<span class="orb-net-meta tabular" title="' + esc(dnsTip) + '"' + dnsSubAttr + '>' + esc(dnsMetaTxt) + '</span>') : '');
 
 			if (!specsEl._refs || specsEl.getAttribute('data-gw-lang') !== lang) {
 				specsEl.innerHTML =
@@ -1871,10 +1891,10 @@ var viewSpec = {
 						}).join('') +
 					'</div>' +
 					'<div class="orb-net-rows">' +
-						'<div class="orb-net-row"><span class="orb-net-k"><i class="orb-dot is-wan" data-gw="wan-dot" aria-hidden="true"></i><span data-gw="wan-lbl">WAN · eth1</span></span><span class="orb-net-v tabular"><span data-gw="wan-ip-slot"></span><span class="orb-net-meta tabular" data-gw="wan-meta" style="display:none"><span data-gw="wan-isp"></span><span data-gw="wan-sep" style="display:none"> · </span><span class="tabular" id="zora-gw-ping" style="display:none"></span></span></span></div>' +
+						'<div class="orb-net-row"><span class="orb-net-k"><i class="orb-dot is-wan" data-gw="wan-dot" aria-hidden="true"></i><span data-gw="wan-lbl">WAN · eth1</span></span><span class="orb-net-v tabular"><span data-gw="wan-ip-slot" style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0;"></span><span class="orb-net-meta tabular" data-gw="wan-meta" style="display:none"><span data-gw="wan-isp"></span><span data-gw="wan-sep" style="display:none"> · </span><span class="tabular" id="zora-gw-ping" style="display:none"></span></span></span></div>' +
 						'<div class="orb-net-row"><span class="orb-net-k"><i class="orb-dot is-lan" aria-hidden="true"></i><span data-gw="lan-lbl">LAN · eth0</span></span><span class="orb-net-v tabular"><span data-gw="lan-ip-slot"></span><div class="orb-svc-dots" id="zora-orb-svc-dots"></div></span></div>' +
 						'<div class="orb-net-row"><span class="orb-net-k"><span class="orb-dot is-nat" data-gw="nat-dot" aria-hidden="true"></span>NAT · STUN</span><span class="orb-net-v tabular"><span data-gw="nat-status" style="display:inline-flex;align-items:center;gap:6px;"></span><button type="button" class="orb-stun-btn" data-orb-stun="1" data-gw="stun-btn"></button></span></div>' +
-						'<div class="orb-net-row"><span class="orb-net-k"><span class="orb-dot is-dns" data-gw="dns-dot" aria-hidden="true"></span>DNS · Dnsmasq</span><span class="orb-net-v tabular"><span data-gw="dns-status" style="display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;"></span></span></div>' +
+						'<div class="orb-net-row" data-gw="dns-row"><span class="orb-net-k"><span class="orb-dot is-dns" data-gw="dns-dot" aria-hidden="true"></span>DNS · Dnsmasq</span><span class="orb-net-v tabular"><span data-gw="dns-status" style="display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;"></span></span></div>' +
 					'</div>';
 				specsEl.setAttribute('data-gw-lang', lang);
 				var qG = function(k) { return specsEl.querySelector('[data-gw="' + k + '"]'); };
@@ -1887,7 +1907,7 @@ var viewSpec = {
 					wanMeta: qG('wan-meta'), wanIsp: qG('wan-isp'), wanIspSig: null, wanSep: qG('wan-sep'), wanPing: specsEl.querySelector('#zora-gw-ping'),
 					lanLbl: qG('lan-lbl'), lanIpSlot: qG('lan-ip-slot'), lanIpSig: null, svcDots: specsEl.querySelector('#zora-orb-svc-dots'), svcHtmlSig: null,
 					natDot: qG('nat-dot'), natStatus: qG('nat-status'), natHtmlSig: null, stunBtn: qG('stun-btn'),
-					dnsDot: qG('dns-dot'), dnsStatus: qG('dns-status'), dnsHtmlSig: null
+					dnsRow: qG('dns-row'), dnsDot: qG('dns-dot'), dnsStatus: qG('dns-status'), dnsHtmlSig: null
 				};
 			}
 
@@ -1899,30 +1919,41 @@ var viewSpec = {
 			if (ctCount != null) tweenNum(this._tweens, 'gw-ct', gr.ctVal, ctCount, function(v) { return 'CT ' + Math.round(v); }, 240); else { cancelTween(this._tweens, 'gw-ct'); setTextIf(gr.ctVal, 'CT --'); }
 			setTextIf(gr.ctSub, ctSub); setClassIf(gr.ctFill, 'orb-mini-fill ' + ctTone); setStyleIf(gr.ctFill, 'width', ctPct.toFixed(1) + '%');
 			setTextIf(gr.upVal, upVal); setTextIf(gr.upSub, upSub); setClassIf(gr.upSub, 'orb-metric-sub' + (oomCnt > 0 ? ' is-warn' : '')); setStyleIf(gr.devFill, 'width', devPct + '%');
-			setClassIf(gr.wanDot, 'orb-dot is-wan' + (wanUp ? '' : ' is-down')); setTextIf(gr.wanLbl, 'WAN · ' + wanPhys); setTitleIf(gr.wanLbl, wanDev !== wanPhys ? (wanPhys + ' (' + wanDev + ')') : wanPhys);
+			var wanLblBase = wanDev !== wanPhys ? (wanPhys + ' (' + wanDev + ')') : wanPhys;
+			setClassIf(gr.wanDot, 'orb-dot is-wan' + (wanUp ? '' : ' is-down')); setTextIf(gr.wanLbl, 'WAN · ' + wanPhys); setTitleIf(gr.wanLbl, [wanLblBase, wanV6Info].filter(Boolean).join(' · '));
 			var lanDevs = asArr(gw.lan_devs), lanSubnets = asArr(gw.lan_subnets), extraVlans = lanDevs.length > 1 ? (lanDevs.length - 1) : 0;
 			var lanLblTxt = 'LAN · ' + lanPhys + (extraVlans > 0 ? (' +' + extraVlans + ' VLAN') : '');
 			var lanLblTip = extraVlans > 0
 				? (lanDevs.join(', ') + (lanSubnets.length ? (' · ' + lanSubnets.join(', ')) : ''))
 				: (lanDev !== lanPhys ? (lanPhys + ' (' + lanDev + ')') : lanPhys);
+			if (lanIp6) lanLblTip = [lanLblTip, 'LAN IPv6: ' + lanIp6].filter(Boolean).join(' · ');
 			setTextIf(gr.lanLbl, lanLblTxt); setTitleIf(gr.lanLbl, lanLblTip);
 
-			var wanIpSig = wanIp + '|' + lang;
+			var wanIpSig = wanIp + '|' + wanIp6 + '|' + wanIp6Prefix + '|' + lang;
 			if (gr.wanIpSig !== wanIpSig) {
 				gr.wanIpSig = wanIpSig;
-				gr.wanIpSlot.innerHTML = wanIp
-					? hBtn('orb-net-copy mono', esc(wanIp), { id: 'zora-orb-wan-copy', 'data-copy-ip': wanIp, 'data-copy-lbl': 'WAN IP', title: Ltxt('点击复制 WAN IP: ', 'Copy WAN IP: ') + wanIp })
+				var wanSlotParts = [];
+				if (wanIp) {
+					wanSlotParts.push(hBtn('orb-net-copy mono', esc(wanIp), { id: 'zora-orb-wan-copy', 'data-copy-ip': wanIp, 'data-copy-lbl': 'WAN IP', title: Ltxt('点击复制 WAN IP: ', 'Copy WAN IP: ') + wanIp }));
+				}
+				if (wanIp6) {
+					var wanV6Tip = ['WAN IPv6: ' + wanIp6, wanIp6Prefix ? (Ltxt('前缀: ', 'Prefix: ') + wanIp6Prefix) : '', Ltxt('点击复制', 'Click to copy')].filter(Boolean).join(' · ');
+					wanSlotParts.push(hBtn('z-tag is-mono orb-v6-copy', 'IPv6', { 'data-copy-ip': wanIp6, 'data-copy-lbl': 'WAN IPv6', title: wanV6Tip }));
+				}
+				gr.wanIpSlot.innerHTML = wanSlotParts.length
+					? wanSlotParts.join('')
 					: '<span class="orb-net-empty">' + esc(Ltxt('未分配', 'Unassigned')) + '</span>';
 			}
-			var lanIpSig = lanIp + '|' + lang;
+			var lanIpSig = lanIp + '|' + lanIp6 + '|' + lang;
 			if (gr.lanIpSig !== lanIpSig) {
 				gr.lanIpSig = lanIpSig;
+				var lanCopyTip = (Ltxt('点击复制 LAN IP: ', 'Copy LAN IP: ') + lanIp) + (lanIp6 ? (' · LAN IPv6: ' + lanIp6) : '');
 				gr.lanIpSlot.innerHTML = (lanIp && lanIp !== '--')
-					? hBtn('orb-net-copy mono', esc(lanIp), { id: 'zora-orb-lan-copy', 'data-copy-ip': lanIp, 'data-copy-lbl': 'LAN IP', title: Ltxt('点击复制 LAN IP: ', 'Copy LAN IP: ') + lanIp })
+					? hBtn('orb-net-copy mono', esc(lanIp), { id: 'zora-orb-lan-copy', 'data-copy-ip': lanIp, 'data-copy-lbl': 'LAN IP', title: lanCopyTip })
 					: '<span class="orb-net-empty">--</span>';
 			}
 			if (wanMeta) {
-				setStyleIf(gr.wanMeta, 'display', ''); setTitleIf(gr.wanMeta, wanMeta);
+				setStyleIf(gr.wanMeta, 'display', ''); setTitleIf(gr.wanMeta, [wanMeta, wanV6Info].filter(Boolean).join(' · '));
 				if (gr.wanIspSig !== ispHtml) { gr.wanIspSig = ispHtml; gr.wanIsp.innerHTML = ispHtml; }
 				setStyleIf(gr.wanSep, 'display', (ispTxt && hasPing) ? '' : 'none');
 				if (hasPing) { setStyleIf(gr.wanPing, 'display', ''); tweenNum(this._tweens, 'gw-ping', gr.wanPing, Number(cnMs), function(v) { return Math.round(v) + 'ms'; }, 240); }
@@ -1931,7 +1962,11 @@ var viewSpec = {
 			if (gr.svcHtmlSig !== svcHtml) { gr.svcHtmlSig = svcHtml; gr.svcDots.innerHTML = svcHtml; }
 			setClassIf(gr.natDot, 'orb-dot ' + natDotCls);
 			if (gr.natHtmlSig !== natStatusHtml) { gr.natHtmlSig = natStatusHtml; gr.natStatus.innerHTML = natStatusHtml; }
-			if (gr.dnsHtmlSig !== dnsStatusHtml) { gr.dnsHtmlSig = dnsStatusHtml; gr.dnsStatus.innerHTML = dnsStatusHtml; }
+			setTitleIf(gr.dnsRow, dnsTip);
+			if (dnsTipSub) setAttrIf(gr.dnsRow, 'data-tip-sub', dnsTipSub);
+			else if (gr.dnsRow && gr.dnsRow.hasAttribute('data-tip-sub')) gr.dnsRow.removeAttribute('data-tip-sub');
+			var dnsSig = dnsStatusHtml + '|' + dnsTipSub;
+			if (gr.dnsHtmlSig !== dnsSig) { gr.dnsHtmlSig = dnsSig; gr.dnsStatus.innerHTML = dnsStatusHtml; }
 			setTextIf(gr.stunBtn, stunBtnLabel);
 			if (gr.stunBtn.disabled !== stunBusy) gr.stunBtn.disabled = stunBusy;
 		}
@@ -3031,17 +3066,22 @@ var viewSpec = {
 				return out;
 			});
 		}
+		if (this._evAbort) { try { this._evAbort.abort(); } catch (e) {} }
+		this._evAbort = (typeof AbortController === 'function') ? new AbortController() : null;
+		var evSig = this._evAbort ? { signal: this._evAbort.signal } : undefined;
+		var evCapSig = this._evAbort ? { capture: true, signal: this._evAbort.signal } : true;
 		var teardown = function() {
 			if (window.ZoraShell && typeof window.ZoraShell.registerCommandProvider === 'function') window.ZoraShell.registerCommandProvider('overview', null);
-			if (self._onPollChanged) window.removeEventListener('zora:poll-changed', self._onPollChanged);
-			if (self._onSlowPollChanged) window.removeEventListener('zora:slow-poll-changed', self._onSlowPollChanged);
-			if (self._onTimeSlice) window.removeEventListener('zora:time-slice', self._onTimeSlice);
-			if (self._onTimeSlice) self._onTimeSlice = null;
-			if (self._onOpenSettings) window.removeEventListener('zora:open-settings', self._onOpenSettings);
-			if (self._onOpenSettings) self._onOpenSettings = null;
-			if (self._onVisibilityChange) { document.removeEventListener('visibilitychange', self._onVisibilityChange); self._onVisibilityChange = null; }
-			if (self._onWindowFocus) { window.removeEventListener('focus', self._onWindowFocus); self._onWindowFocus = null; }
-			if (self._onDepReprobeClick) { document.removeEventListener('click', self._onDepReprobeClick); self._onDepReprobeClick = null; }
+			if (self._evAbort) { try { self._evAbort.abort(); } catch (e) {} self._evAbort = null; }
+			self._boundWindowEvents = false;
+			self._onPollChanged = null;
+			self._onSlowPollChanged = null;
+			self._onTimeSlice = null;
+			self._onOpenSettings = null;
+			self._onVisibilityChange = null;
+			self._onWindowFocus = null;
+			self._onDepReprobeClick = null;
+			self._onBeforeUnload = null;
 			self.stopUptimeTicker(); self.disconnectCardObserver(); cancelAllTweens(self._tweens);
 			if (self.zwidgets && typeof self.zwidgets.destroy === 'function') self.zwidgets.destroy();
 			if (self.zlivechart && self.zlivechart.destroy) self.zlivechart.destroy();
@@ -3055,7 +3095,7 @@ var viewSpec = {
 			var winSec = (d && Number(d.windowSec) > 0) ? Number(d.windowSec) : 30;
 			self.openTimeSliceDrawer(ts, d.source || '', winSec);
 		};
-		window.addEventListener('zora:time-slice', this._onTimeSlice);
+		window.addEventListener('zora:time-slice', this._onTimeSlice, evSig);
 		this._onOpenSettings = function(ev) {
 			var d = (ev && ev.detail) || {};
 			var sec = zsettings.normalizeSection(d.section || d.tab || 'feeds');
@@ -3069,17 +3109,17 @@ var viewSpec = {
 			}
 			self.switchSurface('settings', false, sec);
 		};
-		window.addEventListener('zora:open-settings', this._onOpenSettings);
-		window.addEventListener('zora:navigate', function(ev) { if (!ev || !ev.detail) return; var r = parseRoute(ev.detail.sub || ''); self.switchSurface(r.surface, r.edit, r.section, true); });
-		window.addEventListener('zora:toggle-bento-edit', function() { if (self.surface !== 'dashboard') self.switchSurface('dashboard', true, 'appearance', false); else self.setEditMode(!self.editMode); });
+		window.addEventListener('zora:open-settings', this._onOpenSettings, evSig);
+		window.addEventListener('zora:navigate', function(ev) { if (!ev || !ev.detail) return; var r = parseRoute(ev.detail.sub || ''); self.switchSurface(r.surface, r.edit, r.section, true); }, evSig);
+		window.addEventListener('zora:toggle-bento-edit', function() { if (self.surface !== 'dashboard') self.switchSurface('dashboard', true, 'appearance', false); else self.setEditMode(!self.editMode); }, evSig);
 		var onRouteSync = function() { var r = parseRoute(window.location.hash); self.switchSurface(r.surface, r.edit, r.section, true); };
-		window.addEventListener('hashchange', onRouteSync);
-		window.addEventListener('popstate', onRouteSync);
+		window.addEventListener('hashchange', onRouteSync, evSig);
+		window.addEventListener('popstate', onRouteSync, evSig);
 		window.addEventListener('zora:overlays-close', function() {
 			self.closeInspector(false); self.closeTrendDrawer(false); self.closeWidgetDrawer(false); self.closeTimeSliceDrawer(false); self.closeRangePopover(false);
 			if (self.zwidgets) self.zwidgets.closeAllOverlays(false);
 			if (self.zproxymap) self.zproxymap.closeOverlays(false);
-		});
+		}, evSig);
 		document.addEventListener('keydown', function(ev) {
 			if (!ev || ev.key !== 'Escape') return;
 			var cmd = dom.byId('zora-cmd-palette'); if (cmd && !cmd.hidden) return;
@@ -3092,7 +3132,7 @@ var viewSpec = {
 			if (self.drawerEl && self.drawerEl.classList.contains('is-open') && self._inspStack && self._inspStack.length > 1) {
 				ev.preventDefault(); ev.stopImmediatePropagation(); ev.stopPropagation(); self.popInspector();
 			}
-		}, true);
+		}, evCapSig);
 		this._onPollChanged = function(ev) {
 			var d = (ev && ev.detail) || {};
 			var key = d.key || 'poll_sec';
@@ -3117,16 +3157,16 @@ var viewSpec = {
 				if (self.zlivechart && typeof self.zlivechart.onHistoryPollChanged === 'function') self.zlivechart.onHistoryPollChanged();
 			}
 		};
-		window.addEventListener('zora:poll-changed', this._onPollChanged);
+		window.addEventListener('zora:poll-changed', this._onPollChanged, evSig);
 		this._onSlowPollChanged = function(ev) {
 			var sec = (ev && ev.detail && ev.detail.sec !== undefined && ev.detail.sec !== null) ? Number(ev.detail.sec) : readSlowPollSec();
 			self.applySlowPollSec(sec);
 		};
-		window.addEventListener('zora:slow-poll-changed', this._onSlowPollChanged);
+		window.addEventListener('zora:slow-poll-changed', this._onSlowPollChanged, evSig);
 		window.addEventListener('zora:reset-bento', function() {
 			self.layout = zrpc.resetBentoLayout(); self.bentoLayout = self.layout;
 			if (self.surface === 'dashboard') { self.rebuildBentoGrid(); self.fetchAllDashboardData(true).then(function() { self.updateAllWidgets(true); }); }
-		});
+		}, evSig);
 		window.addEventListener('zora:lang-changed', function() {
 			self.buildEditToolbar();
 			if (window.ZoraShell && window.ZoraShell.closeOverlays) window.ZoraShell.closeOverlays();
@@ -3136,13 +3176,13 @@ var viewSpec = {
 			if (self.zproxymap && self.zproxymap.mountOverlays) self.zproxymap.mountOverlays();
 			if (self.surface === 'dashboard') { self.rebuildBentoGrid(); self.updateAllWidgets(true); }
 			else if (self.surface === 'settings' && self.settingsCtrl) self.settingsCtrl.mount(self.settingsWrapEl, self.settingsSection);
-		});
+		}, evSig);
 		window.addEventListener('zora:byte-unit-changed', function() {
 			if (self.surface === 'dashboard') self.updateAllWidgets(true);
 			if (self.timeSliceDrawerEl && self.timeSliceDrawerEl.classList.contains('is-open') && typeof self.renderTimeSliceDrawer === 'function') self.renderTimeSliceDrawer();
 			if (self.trendDrawerEl && self.trendDrawerEl.classList.contains('is-open') && typeof self._renderTrendDrawerList === 'function') self._renderTrendDrawerList(false);
 			if (self.deviceDrawerEl && self.deviceDrawerEl.classList.contains('is-open') && self.inspectedDev && typeof self.renderDeviceInspector === 'function') self.renderDeviceInspector();
-		});
+		}, evSig);
 		this._onVisibilityChange = function() {
 			if (self.rootEl && !document.body.contains(self.rootEl)) { teardown(); return; }
 			if (!document.hidden) {
@@ -3150,12 +3190,12 @@ var viewSpec = {
 				self.reprobeCapabilities();
 			}
 		};
-		document.addEventListener('visibilitychange', this._onVisibilityChange);
+		document.addEventListener('visibilitychange', this._onVisibilityChange, evSig);
 		this._onWindowFocus = function() {
 			if (self.rootEl && !document.body.contains(self.rootEl)) { teardown(); return; }
 			if (!document.hidden) self.reprobeCapabilities();
 		};
-		window.addEventListener('focus', this._onWindowFocus);
+		window.addEventListener('focus', this._onWindowFocus, evSig);
 		this._onDepReprobeClick = function(ev) {
 			var btn = ev && ev.target && ev.target.closest ? ev.target.closest('[data-zora-reprobe]') : null;
 			if (!btn || btn.disabled) return;
@@ -3171,10 +3211,9 @@ var viewSpec = {
 				}
 			});
 		};
-		document.addEventListener('click', this._onDepReprobeClick);
-		if (this._onBeforeUnload) window.removeEventListener('beforeunload', this._onBeforeUnload);
+		document.addEventListener('click', this._onDepReprobeClick, evSig);
 		this._onBeforeUnload = teardown;
-		window.addEventListener('beforeunload', this._onBeforeUnload);
+		window.addEventListener('beforeunload', this._onBeforeUnload, evSig);
 		window.addEventListener('storage', function(ev) {
 			if (!ev || !ev.key) return;
 			if (ev.key === 'zora_poll_sec') {
@@ -3228,11 +3267,11 @@ var viewSpec = {
 				if (typeof zrpc.applyByteUnitMode === 'function') zrpc.applyByteUnitMode(ev.newValue || 'si');
 				else window.dispatchEvent(new CustomEvent('zora:byte-unit-changed', { detail: { byte_unit: ev.newValue === 'iec' ? 'iec' : 'si' } }));
 			}
-		});
+		}, evSig);
 		window.addEventListener('resize', function() {
 			var listEl = self.byId('zora-active-clients');
 			if (listEl) { var cfg = self.getWidgetCfg('clients') || { w: 8, h: 2 }; listEl.classList.toggle('is-compact-cards', window.innerWidth <= 760 || cfg.w <= 6); }
-		});
+		}, evSig);
 	}
 };
 

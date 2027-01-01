@@ -296,16 +296,21 @@ function isDomainHost(h) {
 	return !!(s && s.indexOf('.') >= 0 && s.indexOf(':') < 0 && !/^\d{1,3}(\.\d{1,3}){3}$/.test(s));
 }
 /* Per-DSCP capsule classes: sibling DSCPs sharing an HFSC tier stay distinguishable. */
-function dscpPillCls(name) {
+var DSCP_PILL_MAP = {
+	EF: 'is-dscp-ef',
+	CS5: 'is-dscp-cs5',
+	CS4: 'is-dscp-cs4',
+	AF41: 'is-dscp-af41',
+	CS0: 'is-dscp-cs0',
+	AF11: 'is-dscp-af11',
+	CS2: 'is-dscp-cs2',
+	CS1: 'is-dscp-cs1'
+};
+function dscpPillCls(name, strict) {
 	var u = String(name || '').trim().toUpperCase();
-	if (u === 'EF') return 'is-dscp-ef';
-	if (u === 'CS5') return 'is-dscp-cs5';
-	if (u === 'CS4') return 'is-dscp-cs4';
-	if (u === 'AF41') return 'is-dscp-af41';
-	if (u === 'CS0' || !u) return 'is-dscp-cs0';
-	if (u === 'AF11') return 'is-dscp-af11';
-	if (u === 'CS2') return 'is-dscp-cs2';
-	if (u === 'CS1') return 'is-dscp-cs1';
+	if (DSCP_PILL_MAP[u]) return DSCP_PILL_MAP[u];
+	if (strict) return '';
+	if (!u) return 'is-dscp-cs0';
 	if (u === 'BLOCK') return 'is-danger';
 	return 'is-accent';
 }

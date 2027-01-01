@@ -12,6 +12,37 @@ var fmtBytes = zrpc.fmtBytes, fmtRate = zrpc.fmtRate, fmtTime = zrpc.fmtTime;
 var T = F.T, Ltxt = F.Ltxt, Tf = F.Tf, syncSegSlidersSafe = F.syncSegSlidersSafe;
 var fmtSliceTs = F.fmtSliceTs, fmtSliceShortTs = F.fmtSliceShortTs;
 var hBtn = F.hBtn, formatAppName = F.formatAppName, SVG_SETTINGS_SM = F.SVG_SETTINGS_SM;
+var SVG_SEARCH = F.SVG_SEARCH, SVG_CLOSE_X = F.SVG_CLOSE_X;
+
+function parseTsFlowTokens(q) {
+	return String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+function matchTsFlowQuery(f, tokens, clientNameMap) {
+	if (!tokens || !tokens.length) return true;
+	if (!f || typeof f !== 'object') return false;
+	var srcIp = String(f.src_ip || f.src || '').trim();
+	var devName = (clientNameMap && srcIp && clientNameMap[srcIp]) ? clientNameMap[srcIp] : '';
+	var rawProto = String(f.proto || f.network || '').trim().toLowerCase();
+	var dport = (f.dst_port != null && f.dst_port !== '') ? f.dst_port : ((f.dport != null && f.dport !== '') ? f.dport : (f.port || ''));
+	var isQuic = (rawProto === 'udp' && Number(dport) === 443);
+	var dstIp = String(f.dst_ip || f.dst || '').trim();
+	var rawApp = String(f.app || '').trim();
+	var appFmt = rawApp ? (formatAppName(rawApp) || '') : '';
+	var routeKind = f.is_final ? 'final' : (f.is_direct ? 'direct 直连' : 'proxy 代理');
+	var hay = [
+		f.target || '', f.host || '', f.domain || '',
+		dstIp, dport, (dstIp && dport ? (dstIp + ':' + dport) : ''),
+		srcIp, f.client || '', f.dev_name || '', devName,
+		rawApp, appFmt,
+		f.route || '', f.chain || '', f.outbound || '', f.node || '', routeKind,
+		rawProto, isQuic ? 'quic' : ''
+	].join(' ').toLowerCase();
+	for (var i = 0; i < tokens.length; i++) {
+		if (hay.indexOf(tokens[i]) === -1) return false;
+	}
+	return true;
+}
 
 return baseclass.extend({
 	mountTimeSliceDrawer: function() {
@@ -47,6 +78,7 @@ return baseclass.extend({
 			var oldBox = dom.byId('zora-ts-content');
 			if (oldBox) oldBox.innerHTML = '';
 			this._tsLastData = null;
+			this._tsFlowQuery = '';
 		} else if (!hasRenderedFrame) {
 			this._tsLastData = null;
 		}
@@ -343,7 +375,7 @@ return baseclass.extend({
 			if (dir) return { cls: 'is-ok', kind: 'is-direct', label: Ltxt('直连', 'Direct') };
 			return { cls: 'is-muted', kind: 'is-unknown', label: '—' };
 		};
-		var routePillHtml = function(info) { return '<span class="z-status ' + info.cls + '" data-ts-route="zora-ts-route-pill" data-route-kind="' + info.kind + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(info.label) + '</span></span>'; };
+		var routePillHtml = function(info) { return '<span class="z-status ' + info.cls + '" data-route-kind="' + info.kind + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(info.label) + '</span></span>'; };
 		var subflowHtml = function(f) {
 			var target = f.target || '-';
 			var routeTxt = String(f.route || (f.is_direct ? 'direct' : 'proxy'));
@@ -441,12 +473,18 @@ return baseclass.extend({
 		var APP_CAP = 12, FLOW_CAP = 15, DNS_CAP = 15;
 		var visClients = sortedClients;
 		var visApps = (exp.apps || appGroups.length <= APP_CAP) ? appGroups : appGroups.slice(0, APP_CAP);
-		var visFlows = (exp.flows || flows.length <= FLOW_CAP) ? flows : flows.slice(0, FLOW_CAP);
 		var visDns = (exp.dns || dns.length <= DNS_CAP) ? dns : dns.slice(0, DNS_CAP);
 		var trueClients = Math.max(sortedClients.length, Number(res.total_clients) || 0);
 		var trueApps = Math.max(appGroups.length, Number(res.total_apps) || 0);
 		var trueFlows = Math.max(flows.length, Number(res.total_flows) || 0);
 		var trueDns = Math.max(dns.length, Number(res.total_dns) || 0);
+		var clientNameMap = {};
+		clients.forEach(function(c) {
+			if (c && c.ip) {
+				var nm = zrpc.stripEmoji(c.name) || c.name || '';
+				if (nm) clientNameMap[String(c.ip)] = nm;
+			}
+		});
 		var moreBtnHtml = function(key, expanded, label) {
 			return '<button type="button" class="zora-ts-more-btn" data-ts-more="' + key + '" aria-expanded="' + (expanded ? 'true' : 'false') + '">' + esc(label) + '</button>';
 		};
@@ -517,14 +555,11 @@ return baseclass.extend({
 					routePillHtml(info) +
 					'<span class="zora-ts-app-rate tabular' + gRateCls + '">' + esc(rateTxt) + '</span>' +
 					'<span class="zora-ts-app-bytes mono tabular' + deltaCls + '"' + deltaTitleAttr + '>' + esc(fmtSliceBytes(g.bytes || 0)) + '</span>' +
-					(g.devices.length ? ('<span class="z-tag is-mono" data-ts-devcount="zora-ts-app-devcount">' + esc(devCountTxt) + '</span>') : '') +
+					(g.devices.length ? ('<span class="z-tag is-mono">' + esc(devCountTxt) + '</span>') : '') +
 				'</div>' + (devRows ? ('<div class="zora-ts-app-devs">' + devRows + '</div>') : '') + '</div>';
 		};
 		var appsMoreHtml = appGroups.length > APP_CAP
 			? moreBtnHtml('apps', !!exp.apps, exp.apps ? lessLabel : Tf('ts.show_more_apps', { n: appGroups.length - APP_CAP, total: trueApps }, '显示其余 {n} 个应用（共 {total}）', 'Show {n} more apps ({total} total)'))
-			: '';
-		var flowsMoreHtml = flows.length > FLOW_CAP
-			? moreBtnHtml('flows', !!exp.flows, exp.flows ? lessLabel : Tf('ts.show_more_flows', { n: flows.length - FLOW_CAP, kept: flows.length, total: trueFlows }, '展开其余 {n} 条连接（已采样 {kept} / 共 {total}）', 'Show {n} more flows ({kept} sampled / {total} total)'))
 			: '';
 		var dnsMoreHtml = dns.length > DNS_CAP
 			? moreBtnHtml('dns', !!exp.dns, exp.dns ? lessLabel : Tf('ts.show_more_dns', { n: dns.length - DNS_CAP, total: trueDns }, '展开其余 {n} 条 DNS（共 {total}）', 'Show {n} more DNS ({total} total)'))
@@ -537,10 +572,36 @@ return baseclass.extend({
 		var heroSection = view === 'app'
 			? ('<section class="zora-ts-section zora-ts-hero" data-ts-section="apps" data-ts-view-panel="app">' + secHead(heroTitle, heroCount) + heroHtml + '</section>')
 			: ('<section class="zora-ts-section zora-ts-hero" data-ts-section="devices" data-ts-view-panel="device">' + secHead(heroTitle, heroCount) + heroHtml + '</section>');
-		var flowsHtml = visFlows.length ? '<div class="zora-ts-list">' + visFlows.map(function(f) {
-			var route = f.route || (f.is_direct ? 'direct' : 'proxy'), target = f.target || '-';
-			return '<div class="zora-ts-row"><div class="zora-ts-row-main"><div class="zora-ts-line"><span class="zora-ts-name">' + esc(formatAppName(f.app) || f.app || Ltxt('未知应用', 'Unknown App')) + '</span><span class="z-status ' + (f.is_direct ? 'is-ok' : 'is-accent') + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(f.is_direct ? Ltxt('直连', 'Direct') : Ltxt('代理', 'Proxy')) + '</span></span>' + (f.is_final ? '<span class="z-tag">Final</span>' : '') + '</div><span class="zora-ts-meta mono" title="' + esc(target) + '">' + esc((f.src_ip || '-') + ' → ' + target + ' · ' + route) + '</span></div><div class="zora-ts-metrics"><strong class="tabular">' + esc('↓ ' + fmtRate(f.dn_bps) + ' ↑ ' + fmtRate(f.up_bps)) + '</strong><span class="zora-ts-meta mono' + deltaCls + '"' + deltaTitleAttr + '>' + esc(fmtSliceBytes(f.bytes)) + '</span></div></div>';
-		}).join('') + '</div>' + flowsMoreHtml : emptyHtml(Ltxt('该时刻无活跃连接明细', 'No active flow details at this moment'));
+		var buildFlowsState = function(queryStr) {
+			var qTokens = parseTsFlowTokens(queryStr);
+			var hasQ = qTokens.length > 0;
+			var matched = hasQ ? flows.filter(function(f) { return matchTsFlowQuery(f, qTokens, clientNameMap); }) : flows;
+			var vis = (exp.flows || matched.length <= FLOW_CAP) ? matched : matched.slice(0, FLOW_CAP);
+			var badge = hasQ ? (matched.length + ' / ' + flows.length) : fmtCountBadge(vis.length, trueFlows);
+			var moreHtml = matched.length > FLOW_CAP
+				? moreBtnHtml('flows', !!exp.flows, exp.flows ? lessLabel : (hasQ
+					? Ltxt('展开其余 ' + (matched.length - FLOW_CAP) + ' 条匹配连接（共 ' + matched.length + '）', 'Show ' + (matched.length - FLOW_CAP) + ' more matching flows (' + matched.length + ' total)')
+					: Tf('ts.show_more_flows', { n: flows.length - FLOW_CAP, kept: flows.length, total: trueFlows }, '展开其余 {n} 条连接（已采样 {kept} / 共 {total}）', 'Show {n} more flows ({kept} sampled / {total} total)')))
+				: '';
+			var html = vis.length
+				? '<div class="zora-ts-list">' + vis.map(function(f) {
+					var route = f.route || (f.is_direct ? 'direct' : 'proxy'), target = f.target || '-';
+					return '<div class="zora-ts-row"><div class="zora-ts-row-main"><div class="zora-ts-line"><span class="zora-ts-name">' + esc(formatAppName(f.app) || f.app || Ltxt('未知应用', 'Unknown App')) + '</span><span class="z-status ' + (f.is_direct ? 'is-ok' : 'is-accent') + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(f.is_direct ? Ltxt('直连', 'Direct') : Ltxt('代理', 'Proxy')) + '</span></span>' + (f.is_final ? '<span class="z-tag">Final</span>' : '') + '</div><span class="zora-ts-meta mono" title="' + esc(target) + '">' + esc((f.src_ip || '-') + ' → ' + target + ' · ' + route) + '</span></div><div class="zora-ts-metrics"><strong class="tabular">' + esc('↓ ' + fmtRate(f.dn_bps) + ' ↑ ' + fmtRate(f.up_bps)) + '</strong><span class="zora-ts-meta mono' + deltaCls + '"' + deltaTitleAttr + '>' + esc(fmtSliceBytes(f.bytes)) + '</span></div></div>';
+				}).join('') + '</div>' + moreHtml
+				: (hasQ && flows.length
+					? '<div class="z-empty is-inline">' + esc(Ltxt('没有匹配的活跃连接', 'No matching active connections')) + '</div>'
+					: emptyHtml(Ltxt('该时刻无活跃连接明细', 'No active flow details at this moment')));
+			return { badge: badge, html: html };
+		};
+		var flowQuery = String(this._tsFlowQuery || '');
+		var flowState = buildFlowsState(flowQuery);
+		var flowSearchBarHtml = flows.length
+			? '<div class="zora-conn-search-bar zora-ts-flow-search">' +
+				'<span class="zora-conn-search-ico" aria-hidden="true">' + SVG_SEARCH + '</span>' +
+				'<input type="text" class="zora-bare-input zora-conn-search-inp" data-ts-flow-search="1" value="' + esc(flowQuery) + '" placeholder="' + esc(Ltxt('筛选域名 / IP / 端口 / 设备 / 应用 / 节点 / 协议…', 'Filter domain / IP / port / client / app / route / proto…')) + '" aria-label="' + esc(Ltxt('筛选连接明细', 'Filter flows')) + '" autocomplete="off" spellcheck="false" />' +
+				'<button type="button" class="zora-conn-search-clear" data-ts-flow-search-clear="1"' + (flowQuery ? '' : ' hidden') + ' aria-label="' + esc(Ltxt('清除搜索', 'Clear search')) + '" title="' + esc(Ltxt('清除搜索', 'Clear search')) + '">' + SVG_CLOSE_X + '</button>' +
+			'</div>'
+			: '';
 		var dnsHtml = visDns.length ? '<div class="zora-ts-list">' + visDns.map(function(d) {
 			var status = String(d.status || '').toLowerCase();
 			var stCls = (status === 'blocked' || status === 'error') ? 'is-danger' : (status === 'nxdomain' ? 'is-warn' : 'is-ok');
@@ -552,11 +613,56 @@ return baseclass.extend({
 			var meta = [d.qtype || '', client, d.ts ? fmtTime(d.ts) : ''].filter(Boolean).join(' · ');
 			return '<div class="zora-ts-row"><div class="zora-ts-row-main"><div class="zora-ts-line"><span class="zora-ts-name mono">' + esc(d.domain || '-') + '</span><span class="z-status ' + stCls + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(statusLabel) + '</span></span></div><span class="zora-ts-meta mono">' + esc(meta) + '</span></div></div>';
 		}).join('') + '</div>' + dnsMoreHtml : emptyHtml(Ltxt('该窗口无 DNS 查询记录', 'No DNS queries in this window'));
-		var flowsFold = '<details class="zora-ts-section zora-ts-fold" data-ts-section="flows"' + (openFolds.flows ? ' open' : '') + '><summary class="zora-ts-fold-sum"><span>' + esc(Ltxt('全部连接明细', 'All Flows')) + '</span><span class="z-tag is-mono">' + esc(fmtCountBadge(visFlows.length, trueFlows)) + '</span></summary><div class="zora-ts-fold-body">' + flowsHtml + '</div></details>';
+		var flowsFold = '<details class="zora-ts-section zora-ts-fold" data-ts-section="flows"' + (openFolds.flows ? ' open' : '') + '><summary class="zora-ts-fold-sum"><span>' + esc(Ltxt('全部连接明细', 'All Flows')) + '</span><span class="z-tag is-mono" data-ts-flows-cnt="1">' + esc(flowState.badge) + '</span></summary><div class="zora-ts-fold-body">' + flowSearchBarHtml + '<div class="zora-ts-flows-wrap" data-ts-flows-wrap="1">' + flowState.html + '</div></div></details>';
 		var dnsFold = '<details class="zora-ts-section zora-ts-fold" data-ts-section="dns"' + (openFolds.dns ? ' open' : '') + '><summary class="zora-ts-fold-sum"><span>' + esc(Ltxt('DNS 查询', 'DNS')) + '</span><span class="z-tag is-mono">' + esc(fmtCountBadge(visDns.length, trueDns)) + '</span></summary><div class="zora-ts-fold-body">' + dnsHtml + '</div></details>';
 		body.innerHTML = latHtml + capNoteHtml + note + heroSection + flowsFold + dnsFold;
 		body.style.opacity = '';
+		var flowsWrapEl = body.querySelector('[data-ts-flows-wrap]');
+		var flowsCntEl = body.querySelector('[data-ts-flows-cnt]');
+		var flowSearchInp = body.querySelector('[data-ts-flow-search]');
+		var flowSearchClr = body.querySelector('[data-ts-flow-search-clear]');
+		var patchFlowsView = function() {
+			var next = buildFlowsState(self._tsFlowQuery || '');
+			if (flowsCntEl) flowsCntEl.textContent = next.badge;
+			if (flowsWrapEl) flowsWrapEl.innerHTML = next.html;
+			if (flowSearchClr) flowSearchClr.hidden = !String(self._tsFlowQuery || '');
+		};
+		if (flowSearchInp) {
+			flowSearchInp.addEventListener('input', function() {
+				self._tsFlowQuery = flowSearchInp.value || '';
+				patchFlowsView();
+			});
+			flowSearchInp.addEventListener('keydown', function(ev) {
+				if (ev && ev.key === 'Escape' && (flowSearchInp.value || self._tsFlowQuery)) {
+					ev.stopPropagation();
+					ev.preventDefault();
+					self._tsFlowQuery = '';
+					flowSearchInp.value = '';
+					patchFlowsView();
+				}
+			});
+		}
+		if (flowSearchClr) {
+			flowSearchClr.addEventListener('click', function(ev) {
+				if (ev) ev.stopPropagation();
+				self._tsFlowQuery = '';
+				if (flowSearchInp) {
+					flowSearchInp.value = '';
+					flowSearchInp.focus();
+				}
+				patchFlowsView();
+			});
+		}
+		if (flowsWrapEl) {
+			flowsWrapEl.addEventListener('click', function(ev) {
+				var btn = ev && ev.target && ev.target.closest ? ev.target.closest('[data-ts-more="flows"]') : null;
+				if (!btn) return;
+				exp.flows = !exp.flows;
+				patchFlowsView();
+			});
+		}
 		body.querySelectorAll('[data-ts-more]').forEach(function(btn) {
+			if (btn.getAttribute('data-ts-more') === 'flows') return;
 			btn.addEventListener('click', function() {
 				var key = btn.getAttribute('data-ts-more');
 				if (!key || !Object.prototype.hasOwnProperty.call(exp, key)) return;
