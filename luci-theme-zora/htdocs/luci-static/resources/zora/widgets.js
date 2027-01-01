@@ -4366,15 +4366,16 @@ return baseclass.extend({
 					: (gScope === 'infra_only'
 						? (en ? 'Infra Only: allow DHCP/NDP (+ selected DNS/ports), block WAN & router UI' : '仅留基础：放行 DHCP/NDP 与勾选端口，阻断外网与路由管理页')
 						: (en ? 'WAN Only: block WAN & proxy TPROXY bypass, keep LAN & router services' : '仅断外网：拦截外网与代理 TPROXY 绕过，保留局域网与路由服务'));
+				/* Only show non-redundant metadata not already carried by inline status pills (partial ratio or manual timed remaining minutes) */
+				var hasTimedRulePill = gs.gRules.some(function(rl) { return rl && rl.when === 'timed' && Number(rl.until) > nowSec; });
 				var blockStateTxt = '';
-				if (gs.allBlocked) {
-					if (maxRemMin > 0) blockStateTxt = en ? ('Blocked · ' + maxRemMin + 'm left') : ('已断网 · 剩余 ' + maxRemMin + ' 分钟');
-					else if (gs.permCount > 0 || gs.timedCount === 0) blockStateTxt = en ? 'Blocked (permanent)' : '已断网（永久）';
-					else blockStateTxt = en ? 'Blocked' : '已断网';
-				} else if (gs.partialBlocked) {
-					blockStateTxt = en ? ('Blocked ' + blockedCnt + '/' + total + (maxRemMin > 0 ? ' · ' + maxRemMin + 'm left' : '')) : ('部分已断网 ' + blockedCnt + '/' + total + (maxRemMin > 0 ? ' · 剩余 ' + maxRemMin + ' 分钟' : ''));
-				} else if (gs.schedBlockActive) {
-					blockStateTxt = en ? 'Scheduled block active' : '定时断网中';
+				if (gs.partialBlocked) {
+					var remSuffix = (maxRemMin > 0 && !hasTimedRulePill)
+						? (en ? (' · ' + maxRemMin + 'm left') : (' · 剩余 ' + maxRemMin + ' 分钟'))
+						: '';
+					blockStateTxt = (en ? (blockedCnt + '/' + total + ' blocked') : ('部分 ' + blockedCnt + '/' + total)) + remSuffix;
+				} else if (gs.allBlocked && maxRemMin > 0 && !hasTimedRulePill) {
+					blockStateTxt = en ? (maxRemMin + 'm left') : ('剩余 ' + maxRemMin + ' 分钟');
 				}
 				var hasBlockNow = gs.blockedCnt > 0 || gs.schedBlockActive || gs.policyBlockActive || gs.blockMode === 'always';
 				var hasCurfew = gs.blockedCnt > 0 || gs.schedBlockActive || gs.policyBlockActive || gs.activeSchedIds.length > 0 || gs.schedActive || gs.snoozeRem > 0 || gs.activeRuleCnt > 0;
