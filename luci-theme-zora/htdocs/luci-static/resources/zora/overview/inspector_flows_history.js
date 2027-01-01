@@ -41,7 +41,7 @@ return baseclass.extend({
 				'<div class="zora-df-head-left">' +
 					'<span class="zora-df-chev" aria-hidden="true">' + SVG_CHEVRON_RIGHT + '</span>' +
 					'<span class="zora-df-title">' + esc(T('insp.flows_title')) + '</span>' +
-					'<span class="zora-df-cnt mono tabular is-hidden" data-df="cnt"></span>' +
+					'<span class="z-tag is-mono is-hidden" data-df="cnt"></span>' +
 				'</div>' +
 				'<div class="zora-df-head-right">' +
 					'<select class="micro-pill zora-sort-select zora-df-proto-sel is-hidden" data-df-proto="1" aria-label="' + esc(Ltxt('按协议筛选', 'Filter by protocol')) + '">' +
@@ -49,7 +49,7 @@ return baseclass.extend({
 							return '<option value="' + esc(o.k) + '"' + (o.k === 'all' ? ' selected' : '') + '>' + esc(o.l) + '</option>';
 						}).join('') +
 					'</select>' +
-					hBtn('zora-df-pause-btn is-hidden', SVG_LIVE_PAUSE + '<span>' + esc(T('insp.flows_pause')) + '</span>', { 'data-df-pause': '1', 'aria-pressed': 'false', title: T('insp.flows_pause_tip') }) +
+					hBtn('micro-pill is-xs is-live is-hidden', SVG_LIVE_PAUSE + '<span>' + esc(T('insp.flows_pause')) + '</span>', { 'data-df-pause': '1', 'aria-pressed': 'false', title: T('insp.flows_pause_tip') }) +
 					'<span class="zora-df-hint" data-df="hint">' + esc(T('insp.flows_expand')) + '</span>' +
 				'</div>' +
 			'</div>' +
@@ -106,6 +106,7 @@ return baseclass.extend({
 			}
 			if (pauseBtn) {
 				pauseBtn.classList.toggle('is-hidden', !expanded);
+				pauseBtn.classList.toggle('is-live', !paused);
 				pauseBtn.classList.toggle('is-paused', paused);
 				pauseBtn.setAttribute('aria-pressed', String(paused));
 				setTitleIf(pauseBtn, paused ? T('insp.flows_resume_tip') : T('insp.flows_pause_tip'));
@@ -160,7 +161,7 @@ return baseclass.extend({
 				var proto = isQuic ? 'QUIC' : rawProto.toUpperCase();
 				var protoCls = isQuic ? 'is-quic' : (rawProto === 'udp' ? 'is-udp' : (rawProto === 'tcp' ? 'is-tcp' : 'is-other'));
 				var protoTitle = isQuic ? ' title="QUIC (UDP/443)"' : '';
-				var routeCls = f.is_final ? 'is-final' : (f.is_direct ? 'is-direct' : 'is-proxy');
+				var routeCls = f.is_final ? 'is-warn' : (f.is_direct ? 'is-ok' : 'is-accent');
 				var routeTxt = f.is_final ? 'Final' : (f.is_direct ? T('common.direct') : (zrpc.stripEmoji(f.outbound) || zrpc.stripEmoji(f.node) || T('common.proxy')));
 				var rawApp = String(f.app || '').trim();
 				var appTxt = (rawApp && rawApp !== '未识别' && rawApp !== 'Unclassified') ? formatAppName(rawApp) : '';
@@ -174,7 +175,7 @@ return baseclass.extend({
 				if (dstGeoHtml) {
 					line2Meta.push('<span class="zora-df-geo" title="' + esc(dstGeo) + '">' + dstGeoHtml + '</span>');
 				}
-				var routePillHtml = '<span class="zora-df-route ' + routeCls + '" title="' + esc(routeTxt) + '">' + esc(routeTxt) + '</span>';
+				var routePillHtml = '<span class="z-status ' + routeCls + '" style="max-width:112px;min-width:0;" title="' + esc(routeTxt) + '"><span class="z-status-dot" aria-hidden="true"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(routeTxt) + '</span></span>';
 				var appPillHtml = appTxt
 					? ('<span class="zora-df-app" title="' + esc(appTxt) + '">' + zicons.appBadgeHTML(rawApp, String(f.class || ''), 14, 'is-micro') + '<span class="zora-df-app-txt">' + esc(appTxt) + '</span></span>')
 					: '';

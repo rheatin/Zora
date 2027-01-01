@@ -1947,7 +1947,7 @@ check('P6.9a Space-saving UI: History/Security/Domains/Topology/Real-Time', () =
 	assert.ok(overviewSrc.includes('data-ev-open-logs') && overviewSrc.includes('data-ev-open-ips'), 'Security actions must remain available');
 	assert.ok(/\.zora-heal-banner\.is-compact|#zora-sunburst-heal\.is-compact/.test(css), 'Security compact banner CSS missing');
 	// #5 Domains: health pill in header, body status strip removed, quiet disable action in meta, split panel containers
-	assert.ok(widgetsSrc.includes("id: 'zora-dr-health-pill'") && widgetsSrc.includes("'class': 'zora-card-status', id: 'zora-dr-health-pill'"), 'Domains header health status must use .zora-card-status');
+	assert.ok(widgetsSrc.includes("id: 'zora-dr-health-pill'") && widgetsSrc.includes("'class': 'z-status is-muted', id: 'zora-dr-health-pill'") && widgetsSrc.includes("E('span', { 'class': 'z-status-dot', 'aria-hidden': 'true' })"), 'Domains header health status must use .z-status + .z-status-dot');
 	assert.ok(!widgetsSrc.includes('class="zora-dr-health tabular"'), 'Domains body health strip must be removed');
 	assert.ok(!widgetsSrc.includes('zora-dr-meta-hint') && widgetsSrc.includes('class="zora-dr-log-off" id="zora-dr-log-off"'), 'Domains quiet Disable stats link must sit in .zora-dr-meta instead of floating * hint');
 	assert.ok(
@@ -2501,11 +2501,11 @@ check('P6.17 Time-Slice drill-down: snapshotslice RPC, click-vs-drag dispatch, d
 	assert.ok(!widgetsSrc.includes("'Inspect moment →'") && !widgetsSrc.includes("'透视此时刻 →'"), 'Latency inspect button must use icon instead of long text label');
 	assert.ok(widgetsSrc.includes('var SVG_TS_INSPECT = mkSvg(13, S_STROKE,') && widgetsSrc.includes('stroke="currentColor" stroke-width="2"') && widgetsSrc.includes('aria-hidden="true"'), 'Latency inspect icon must be 13px currentColor stroke-width 2 aria-hidden SVG');
 	assert.ok(widgetsSrc.includes("aria-label=\"' + esc(en ? 'WAN latency timeline — Click any point to inspect' : 'WAN 延迟趋势 — 点击任意时刻可透视')") && !widgetsSrc.includes('zora-wp-click-hint') && !widgetsSrc.includes('id="zora-wp-click-hint"'), 'Latency stage must keep aria-label hint but remove visible click-hint watermark');
-	assert.ok(liveSrc.includes('zora-chart-zoombar') && liveSrc.includes('zora-zb-info') && liveSrc.includes('zora-zb-badge') && liveSrc.includes('zora-zb-acts') && liveSrc.includes('zora-zb-btn') && liveSrc.includes('zora-zb-live'), 'Real-Time zoombar must use shared .zora-chart-zoombar/.zora-zb-* classes');
+	assert.ok(liveSrc.includes('zora-chart-zoombar') && liveSrc.includes('zora-zb-info') && liveSrc.includes('class="z-tag is-mono"') && liveSrc.includes('id="zora-lc-zb-info"') && liveSrc.includes('zora-zb-acts') && liveSrc.includes('zora-zb-btn') && liveSrc.includes('zora-zb-live'), 'Real-Time zoombar must use shared .zora-chart-zoombar/.zora-zb-* + .z-tag.is-mono classes');
 	assert.ok(liveSrc.includes('class="zora-chart-zoombar" id="zora-lc-zoombar" hidden') && !liveSrc.includes('zora-lc-zoombar" hidden style='), 'Real-Time zoombar must use shared CSS + hidden attr with no inline style/border-bottom override');
 	assert.ok(liveSrc.includes("zoombar.hidden = isLive; setStyleIf(zoombar, 'display', isLive ? 'none' : '');"), 'Real-Time zoombar show/hide must toggle hidden + style.display cleanly');
 	assert.ok(liveSrc.includes("'Back to Live'") && liveSrc.includes("'● 返回实时'"), 'Real-Time live button must keep Back to Live label');
-	assert.ok(widgetsSrc.includes('zora-chart-zoombar') && widgetsSrc.includes('zora-zb-info') && widgetsSrc.includes('zora-zb-badge') && widgetsSrc.includes('zora-zb-acts') && widgetsSrc.includes('zora-zb-btn') && widgetsSrc.includes('zora-zb-live'), 'Latency zoombar must use shared .zora-chart-zoombar/.zora-zb-* classes');
+	assert.ok(widgetsSrc.includes('zora-chart-zoombar') && widgetsSrc.includes('zora-zb-info') && widgetsSrc.includes('class="z-tag is-mono" id="zora-wp-zb-range"') && widgetsSrc.includes('zora-zb-acts') && widgetsSrc.includes('zora-zb-btn') && widgetsSrc.includes('zora-zb-live'), 'Latency zoombar must use shared .zora-chart-zoombar/.zora-zb-* + .z-tag.is-mono classes');
 	// Latency header symmetry: no uptime status, icon buttons, 3-way mode toggle + site dimming.
 	assert.ok(!widgetsSrc.includes('zora-wp-status') && !css.includes('#zora-wp-status'), 'wan_pulse online uptime badge must be removed from header/CSS');
 	assert.ok(widgetsSrc.includes('var SVG_WP_SPLIT = mkSvg(13,') && widgetsSrc.includes('stroke-width="1.8"') && widgetsSrc.includes("'class': 'micro-pill zora-icon-pill', id: 'zora-wp-split-btn'"), 'Latency split must be compact zora-icon-pill 13px SVG button');
@@ -2995,17 +2995,17 @@ check('P6.23 Dashboard header-left 3-tier primitives: live status, unified badge
 	const widgetsSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/widgets.js'), 'utf8');
 	const overviewSrc = readOverviewBundleSrc();
 	const proxySrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/proxy_map.js'), 'utf8');
-	// Live status tier: Latency + Domains use .zora-card-status + .zora-status-dot (no bespoke pill box).
-	assert.ok(widgetsSrc.includes("'class': 'zora-card-status', id: 'zora-wp-grade'") && widgetsSrc.includes("E('span', { 'class': 'zora-status-dot', 'aria-hidden': 'true' })") && widgetsSrc.includes("gradeEl.className = 'zora-card-status'"), 'Latency #zora-wp-grade must use .zora-card-status + dot');
+	// Live status tier: Latency + Domains + Clients use DESIGN.md .z-status + .z-status-dot (neutral pill + glowing dot).
+	assert.ok(widgetsSrc.includes("'class': 'z-status is-ok', id: 'zora-wp-grade'") && widgetsSrc.includes("E('span', { 'class': 'z-status-dot', 'aria-hidden': 'true' })") && widgetsSrc.includes('setStatusBadge(gradeEl, gradeCls, zi18n.t(gradeKey))'), 'Latency #zora-wp-grade must use .z-status + .z-status-dot');
 	assert.ok(!/\.zora-wp-grade\s*\{/.test(css) && !/\.zora-wp-grade\.is-(ok|warn|danger)/.test(css), 'Latency grade bespoke pill CSS must be removed');
 	assert.ok(widgetsSrc.includes('if (gradeEl) gradeEl.hidden = true;'), 'Latency grade must hide cleanly in history mode');
-	assert.ok(widgetsSrc.includes("'class': 'zora-card-status', id: 'zora-dr-health-pill'") && widgetsSrc.includes("pill.className = 'zora-card-status'"), 'Domains #zora-dr-health-pill must use .zora-card-status');
+	assert.ok(widgetsSrc.includes("'class': 'z-status is-muted', id: 'zora-dr-health-pill'") && widgetsSrc.includes("pill.className = 'z-status is-muted'") && widgetsSrc.includes("pill.className = 'z-status ' + ((dnssecOk && learnOk) ? 'is-ok' : 'is-warn')"), 'Domains #zora-dr-health-pill must use .z-status + .z-status-dot');
 	assert.ok(!/\.zora-dr-health-pill\s*\{/.test(css), 'Domains bespoke health pill box CSS must be removed');
 	assert.ok(widgetsSrc.includes("role: 'status', tabindex: '0'") && widgetsSrc.includes("pill.setAttribute('data-tip', fullTip)"), 'Domains health status must keep role/tabindex/data-tip');
-	// Mode/engine/granularity tier: unified .badge-pill 20px flat soft tint.
-	assert.ok(overviewSrc.includes("'id': 'zora-wan-mode', 'class': 'badge-pill is-accent'") && overviewSrc.includes("wanModeEl.className = 'badge-pill' + (honkOn ? ' is-accent' : '')") && !/zora-wan-mode[^\n]*zora-card-status/.test(overviewSrc), 'Clients #zora-wan-mode must use .badge-pill.is-accent/neutral, not .zora-card-status');
-	assert.ok(/\.badge-pill,\s*\.status-pill\s*\{[^}]*height:\s*20px[^}]*min-height:\s*20px[^}]*border-radius:\s*999px[^}]*font-size:\s*var\(--fs-xs\)[^}]*line-height:\s*18px[^}]*box-shadow:\s*none/.test(css), 'unified .badge-pill must be 20px height, 999px radius, fs-xs, flat no heavy shadow');
-	assert.ok(/\.badge-pill\.is-accent,\s*\.status-pill\.is-accent\s*\{[^}]*background:\s*var\(--accent-soft\)[^}]*box-shadow:\s*none/.test(css), 'badge-pill semantic variants must use flat soft tint');
+	// Mode/engine/status tier: unified DESIGN.md .z-status + .z-tag + .z-banner primitives.
+	assert.ok(overviewSrc.includes("'id': 'zora-wan-mode', 'class': 'z-status is-accent'") && overviewSrc.includes("setClassIf(wanModeEl, 'z-status ' + wmTone)") && !/zora-wan-mode[^\n]*zora-card-status/.test(overviewSrc), 'Clients #zora-wan-mode must use .z-status + .z-status-dot');
+	assert.ok(/\.z-status\s*\{[^}]*height:\s*20px[^}]*border-radius:\s*var\(--radius-pill\)[^}]*font-size:\s*var\(--fs-xs\)/.test(css), 'canonical .z-status must be 20px pill with fs-xs');
+	assert.ok(/\.z-banner\.is-compact,\s*\.bento-card\s+\.z-banner/.test(css), 'compact .z-banner rule for Bento cards missing');
 	for (const id of ['zora-pm-engine-badge', 'zora-lf-mode', 'zora-ad-mode', 'zora-orb-upd-pill']) {
 		assert.ok((overviewSrc + widgetsSrc + proxySrc).includes(id), `mode/engine badge missing: ${id}`);
 	}
@@ -6027,8 +6027,8 @@ await checkAsync('P6.52 Declarative ui_schema v1 SDUI renderer, zero-hardcoding 
 	};
 	const bodyEl = makeFakeElement('div'), pillEl = makeFakeElement('span');
 	sdui.renderCard(sampleSchema, bodyEl, pillEl, { openInspector: () => {} });
-	assert.equal(pillEl.className, 'badge-pill is-ok');
-	assert.equal(pillEl.textContent, '<script>alert(1)</script>');
+	assert.equal(pillEl.className, 'z-status is-ok');
+	assert.ok(pillEl.innerHTML.includes('z-status-dot') && pillEl.innerHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;') && !pillEl.innerHTML.includes('<script>alert(1)</script>'), 'SDUI status_pill must render .z-status-dot and escape HTML');
 	assert.ok(!bodyEl.innerHTML.includes('<b>v1</b>') && bodyEl.innerHTML.includes('&lt;b&gt;v1&lt;/b&gt;'), 'SDUI renderer must strictly escape all HTML from JSON');
 	assert.ok(bodyEl.innerHTML.includes('data-sdui-inspect-ip="192.168.1.99"'), 'SDUI list block must expose clickable inspect_ip');
 	assert.ok(bodyEl.innerHTML.includes('zora-flag-svg') && bodyEl.innerHTML.includes('Tokyo &lt;img onerror=1&gt;') && !bodyEl.innerHTML.includes('<img onerror=1>'), 'SDUI geo_cc badge must render inline SVG flag and escape region text');

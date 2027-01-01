@@ -26,19 +26,19 @@ function pickText(val) {
 
 function toneClass(tone) {
 	var t = String(tone || '').trim().toLowerCase();
-	if (t === 'ok') return 'is-ok';
+	if (t === 'ok' || t === 'good') return 'is-ok';
 	if (t === 'warn') return 'is-warn';
-	if (t === 'danger') return 'is-danger';
-	if (t === 'accent') return 'is-accent';
+	if (t === 'danger' || t === 'err' || t === 'bad') return 'is-danger';
+	if (t === 'accent' || t === 'info') return 'is-accent';
 	return '';
 }
 
 function toneColorVar(tone) {
 	var t = String(tone || '').trim().toLowerCase();
-	if (t === 'ok') return 'var(--ok)';
+	if (t === 'ok' || t === 'good') return 'var(--ok)';
 	if (t === 'warn') return 'var(--warn)';
-	if (t === 'danger') return 'var(--danger)';
-	if (t === 'accent') return 'var(--accent)';
+	if (t === 'danger' || t === 'err' || t === 'bad') return 'var(--danger)';
+	if (t === 'accent' || t === 'info') return 'var(--accent)';
 	return '';
 }
 
@@ -98,7 +98,12 @@ function renderBadgesHtml(badges) {
 		var geoCc = (isObj && item.geo_cc != null) ? String(item.geo_cc).trim() : '';
 		if (!txt && !/^[A-Za-z]{2}$/.test(geoCc)) continue;
 		var tc = (isObj && item.tone) ? toneClass(item.tone) : '';
-		out.push('<span class="zora-mod-tag' + (tc ? (' ' + tc) : '') + '">' + renderGeoBadgeInner(txt, geoCc) + '</span>');
+		var inner = renderGeoBadgeInner(txt, geoCc);
+		if (tc) {
+			out.push('<span class="z-status ' + tc + '"><span class="z-status-dot" aria-hidden="true"></span>' + inner + '</span>');
+		} else {
+			out.push('<span class="z-tag">' + inner + '</span>');
+		}
 	}
 	return out.join('');
 }
@@ -153,7 +158,7 @@ function renderBlocksHtml(blocks, opts) {
 			var lItems = asArr(b.items);
 			var lBody = '';
 			if (!lItems.length) {
-				lBody = '<div class="zora-empty" style="padding:14px 12px;">' + esc(pickText(b.empty) || L('暂无记录', 'No items')) + '</div>';
+				lBody = '<div class="z-empty is-inline">' + esc(pickText(b.empty) || L('暂无记录', 'No items')) + '</div>';
 			} else {
 				lBody = '<div class="zora-mod-ver-list">' + lItems.map(function(it) {
 					var io = asObj(it);
@@ -188,7 +193,7 @@ function renderBlocksHtml(blocks, opts) {
 			var bHtml = renderBadgesHtml(b.items);
 			if (bHtml) parts.push('<div class="zora-mod-meta-tags">' + bHtml + '</div>');
 		} else if (type === 'empty') {
-			parts.push('<div class="zora-empty" style="padding:16px 12px;">' + esc(pickText(b.text) || L('暂无数据', 'No data')) + '</div>');
+			parts.push('<div class="z-empty is-inline">' + esc(pickText(b.text) || L('暂无数据', 'No data')) + '</div>');
 		}
 	}
 	if (!parts.length) return '<div class="zora-empty">' + esc(L('暂无数据', 'No data')) + '</div>';
@@ -220,17 +225,15 @@ function bindInspectDelegation(el, opts) {
 
 function applyStatusPill(pillEl, statusPill) {
 	if (!pillEl) return;
+	var tc = 'is-muted', txt = '—';
 	if (statusPill && typeof statusPill === 'object') {
-		var tc = toneClass(statusPill.tone);
-		pillEl.className = 'badge-pill' + (tc ? (' ' + tc) : '');
-		pillEl.textContent = pickText(statusPill.text) || '—';
+		tc = toneClass(statusPill.tone) || 'is-muted';
+		txt = pickText(statusPill.text) || '—';
 	} else if (statusPill != null && String(statusPill) !== '') {
-		pillEl.className = 'badge-pill';
-		pillEl.textContent = String(statusPill);
-	} else {
-		pillEl.className = 'badge-pill';
-		pillEl.textContent = '—';
+		txt = String(statusPill);
 	}
+	pillEl.className = 'z-status ' + tc;
+	pillEl.innerHTML = '<span class="z-status-dot" aria-hidden="true"></span><span>' + esc(txt) + '</span>';
 }
 
 function renderCard(schema, bodyEl, pillEl, opts) {
@@ -360,7 +363,7 @@ function renderSectionsHtml(sections, actRegistry) {
 		}
 		var bodyHtml = '';
 		if (!items.length) {
-			bodyHtml = '<div class="zora-empty" style="padding:14px 12px;">' + esc(pickText(sec.empty) || L('暂无记录', 'No items')) + '</div>';
+			bodyHtml = '<div class="z-empty is-inline">' + esc(pickText(sec.empty) || L('暂无记录', 'No items')) + '</div>';
 		} else {
 			bodyHtml = '<div class="zora-mod-ver-list">' + items.map(function(it) {
 				var io = asObj(it);
@@ -574,8 +577,8 @@ function openConfig(ctrl, cardEl, modMeta) {
 				'<div style="min-width:0;flex:1;">' +
 					'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
 						'<h2 class="card-title">' + esc(title) + '</h2>' +
-						'<span class="badge-pill" id="zora-sdui-cfg-pill">—</span>' +
-						(badge ? '<span class="zora-mod-tag is-accent">' + esc(badge) + '</span>' : '') +
+						'<span class="z-status is-muted" id="zora-sdui-cfg-pill"><span class="z-status-dot" aria-hidden="true"></span><span>—</span></span>' +
+						(badge ? '<span class="z-tag">' + esc(badge) + '</span>' : '') +
 					'</div>' +
 					(desc ? '<p class="zora-card-desc">' + esc(desc) + '</p>' : '') +
 				'</div>' +

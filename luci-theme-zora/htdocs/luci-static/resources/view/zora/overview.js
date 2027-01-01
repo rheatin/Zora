@@ -885,7 +885,7 @@ var viewSpec = {
 						E('div', { 'class': 'wan-capsule tabular', 'id': 'zora-wan-meta' }, [
 							E('span', { 'class': 'mono wan-iface zora-wan-if zora-muted-note', 'id': 'zora-wan-iface' }, this.getWanDev()),
 							E('span', { 'class': 'zora-wan-mode-sep', 'style': 'opacity:0.35;' }, '·'),
-							E('span', { 'id': 'zora-wan-mode', 'class': 'badge-pill is-accent' }, Ltxt('分流', 'Split'))
+							E('span', { 'id': 'zora-wan-mode', 'class': 'z-status is-accent' }, [E('span', { 'class': 'z-status-dot', 'aria-hidden': 'true' }), E('span', { 'class': 'z-status-lbl' }, Ltxt('分流', 'Split'))])
 						])
 					]),
 					E('div', { 'class': 'card-head-right' }, [
@@ -937,7 +937,7 @@ var viewSpec = {
 			var orbSyncBtn = E('button', { 'type': 'button', 'class': 'orb-action-pill', 'id': 'zora-act-sync', 'data-orb-act': 'sync', 'title': Ltxt('重新下发并校验防火墙规则', 'Re-apply and verify firewall rules'), 'click': function(ev) { self.handleSync(ev.currentTarget); } });
 			orbSyncBtn.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg><span>' + esc(Ltxt('刷新规则', 'Sync Rules')) + '</span>';
 			var orbAdBtn = E('button', { 'type': 'button', 'class': 'orb-action-pill', 'id': 'zora-act-adblock', 'data-orb-act': 'adblock', 'title': Ltxt('点击停用 DNS 广告防护（持续放行，再次点击恢复）', 'Disable DNS adblock persistently until toggled off'), 'click': function(ev) { self.handleToggleAdblock(ev.currentTarget); } }, [E('span', { 'class': 'pill-dot' }), E('span', { 'id': 'zora-act-adblock-lbl' }, Ltxt('广告放行', 'Allow Ads'))]);
-			var orbUpdPill = E('button', { 'type': 'button', 'class': 'badge-pill is-ok', 'id': 'zora-orb-upd-pill', 'hidden': 'hidden', 'style': 'cursor:pointer;', 'click': function() { if (window.ZoraShell && window.ZoraShell.openUpdateModal) window.ZoraShell.openUpdateModal(self.updateInfo); } });
+			var orbUpdPill = E('button', { 'type': 'button', 'class': 'btn-ghost is-xs', 'id': 'zora-orb-upd-pill', 'hidden': 'hidden', 'click': function() { if (window.ZoraShell && window.ZoraShell.openUpdateModal) window.ZoraShell.openUpdateModal(self.updateInfo); } }, [E('span', { 'class': 'z-status-dot', 'aria-hidden': 'true', 'style': 'background:var(--ok);box-shadow:0 0 6px color-mix(in srgb, var(--ok) 55%, transparent);' }), E('span', { 'class': 'zora-orb-upd-lbl' })]);
 			var specsEl = E('div', { 'class': 'orb-specs', 'id': 'zora-orb-specs' });
 			specsEl.addEventListener('click', function(ev) {
 				var t = ev.target && ev.target.closest;
@@ -959,7 +959,7 @@ var viewSpec = {
 							E('span', { 'class': 'mono zora-muted-note zora-orb-ver', 'id': 'zora-orb-ver' }, 'v4.5.4'),
 							E('span', { 'style': 'opacity:0.35;font-size:11px;' }, '·'),
 							orbUpdPill,
-							E('span', { 'class': 'zora-card-status', 'id': 'zora-orb-status-pill', 'style': 'color:var(--ok);' }, [E('span', { 'class': 'zora-status-dot' }), E('span', {}, T('common.healthy'))]),
+							E('span', { 'class': 'z-status is-ok', 'id': 'zora-orb-status-pill' }, [E('span', { 'class': 'z-status-dot', 'aria-hidden': 'true' }), E('span', {}, T('common.healthy'))]),
 							E('span', { 'class': 'orb-live-tag mono tabular zora-muted-note', 'id': 'zora-orb-live-tag', 'title': T('orb.live_tag_title') }, self.formatOrbLiveTag())
 						]),
 						E('div', { 'class': 'orb-hw-line mono tabular', 'id': 'zora-orb-hw-line' }, 'Load -- · Up --')
@@ -1046,7 +1046,7 @@ var viewSpec = {
 					E('div', { 'class': 'card-head-left' }, [E('h2', { 'class': 'card-title' }, meta.title), E('span', { 'class': 'zora-tr-head-summary tabular zora-muted-note', 'id': 'zora-tr-head-summary' }, '')]),
 					E('div', { 'class': 'card-head-right' }, [
 						E('button', { 'type': 'button', 'class': 'micro-pill zora-range-trigger', 'id': 'zora-tr-range-btn', 'data-range-trigger': '1', 'click': function(ev) { self.toggleRangePopover(ev.currentTarget); } }, rangeTriggerInner(self.getRangePillText())),
-						E('button', { 'type': 'button', 'class': 'micro-pill', 'id': 'zora-tr-rank-btn', 'title': Ltxt('查看当前范围设备 / 应用 / 代理 / 直连排行', 'View Client / App / Proxy / Direct rankings for this range'), 'click': function() { self.openTrendDrawerRange(self.trafficRange || 'today'); } }, Ltxt('排行', 'Rank')),
+						E('button', { 'type': 'button', 'class': 'btn-ghost is-sm', 'id': 'zora-tr-rank-btn', 'title': Ltxt('查看当前范围设备 / 应用 / 代理 / 直连排行', 'View Client / App / Proxy / Direct rankings for this range'), 'click': function() { self.openTrendDrawerRange(self.trafficRange || 'today'); } }, Ltxt('排行', 'Rank')),
 						E('button', { 'type': 'button', 'class': 'micro-pill' + (self.trendMode === 'direct' ? ' is-active' : ''), 'id': 'zora-tr-mode-btn', 'aria-pressed': self.trendMode === 'direct' ? 'true' : 'false', 'title': Ltxt('切换视图：分流 / 直连', 'Toggle view: Split / Direct'), 'click': function() { self.trendMode = (self.trendMode === '4way') ? 'direct' : '4way'; zrpc.syncRemotePrefs({ trend_mode: self.trendMode }); self.updateTrendHeader(); self.updateTrendCard(); } }, [E('span', { 'class': 'pill-mini-dot', 'aria-hidden': 'true' }), E('span', { 'id': 'zora-tr-mode-lbl' }, self.trendMode === 'direct' ? Ltxt('直连', 'Direct') : Ltxt('分流', 'Split'))])
 					])
 				]),
@@ -1297,8 +1297,12 @@ var viewSpec = {
 		if (upEl) tweenNum(this._tweens, 'wan-up', upEl, Number(s.up_bps) || 0, fmtRate, 240);
 		var wanModeEl = this.byId('zora-wan-mode');
 		if (wanModeEl) {
-			wanModeEl.textContent = honkOn ? Ltxt('分流', 'Split') : Ltxt('纯直连', 'Direct Only');
-			wanModeEl.className = 'badge-pill' + (honkOn ? ' is-accent' : '');
+			var wmTone = honkOn ? 'is-accent' : 'is-muted';
+			var wmTxt = honkOn ? Ltxt('分流', 'Split') : Ltxt('纯直连', 'Direct Only');
+			setClassIf(wanModeEl, 'z-status ' + wmTone);
+			var wmLbl = wanModeEl.querySelector('.z-status-lbl');
+			if (wmLbl) setTextIf(wmLbl, wmTxt);
+			else wanModeEl.innerHTML = '<span class="z-status-dot" aria-hidden="true"></span><span class="z-status-lbl">' + esc(wmTxt) + '</span>';
 		}
 		var clRangeBtn = this.byId('zora-cl-range-btn'), clRangeLbl = clRangeBtn ? clRangeBtn.querySelector('.zora-range-trigger-lbl') : null;
 		if (clRangeLbl) setTextIf(clRangeLbl, this.getRangePillText()); else setTextIf(clRangeBtn, this.getRangePillText());
@@ -1708,16 +1712,20 @@ var viewSpec = {
 		if (updPill) {
 			if (this.updateInfo && this.updateInfo.has_update && this.updateInfo.latest) {
 				if (updPill.hidden) updPill.hidden = false;
-				setTextIf(updPill, '↑ v' + this.updateInfo.latest); setTitleIf(updPill, T('update.available') + ': v' + this.updateInfo.latest);
+				var updTxt = '↑ v' + this.updateInfo.latest;
+				var updLbl = updPill.querySelector('.zora-orb-upd-lbl');
+				if (updLbl) setTextIf(updLbl, updTxt);
+				else updPill.innerHTML = '<span class="z-status-dot" aria-hidden="true" style="background:var(--ok);box-shadow:0 0 6px color-mix(in srgb, var(--ok) 55%, transparent);"></span><span class="zora-orb-upd-lbl">' + esc(updTxt) + '</span>';
+				setTitleIf(updPill, T('update.available') + ': v' + this.updateInfo.latest);
 			} else if (!updPill.hidden) updPill.hidden = true;
 		}
 		if (statusPill) {
-			var stColor = panicOn ? 'var(--danger)' : (mismatch ? 'var(--warn)' : 'var(--ok)');
+			var stTone = panicOn ? 'is-danger' : (mismatch ? 'is-warn' : 'is-ok');
 			var stLabel = panicOn ? T('common.lockdown') : (mismatch ? T('common.drift') : T('common.healthy'));
-			var stSig = stColor + '|' + stLabel;
+			var stSig = stTone + '|' + stLabel;
 			if (statusPill.getAttribute('data-st-sig') !== stSig) {
-				statusPill.setAttribute('data-st-sig', stSig); setClassIf(statusPill, 'zora-card-status'); setStyleIf(statusPill, 'color', stColor);
-				statusPill.innerHTML = '<span class="zora-status-dot"></span><span>' + esc(stLabel) + '</span>';
+				statusPill.setAttribute('data-st-sig', stSig); setClassIf(statusPill, 'z-status ' + stTone); setStyleIf(statusPill, 'color', '');
+				statusPill.innerHTML = '<span class="z-status-dot" aria-hidden="true"></span><span>' + esc(stLabel) + '</span>';
 			}
 		}
 		var rawUpS = (gw.uptime_s != null) ? gw.uptime_s : ((sysm.uptime_s != null) ? sysm.uptime_s : d.uptime_s);
@@ -2589,11 +2597,14 @@ var viewSpec = {
 			' · ' + fail24h + Ltxt(' 失败', ' Fails') + ' · ' + auto24h + Ltxt(' 自动封禁', ' Auto Ban') + ' · ' + arp24h + ' ARP · ' + (realipOk ? Ltxt('Real-IP 正常', 'Real-IP OK') : Ltxt('Real-IP 异常', 'Real-IP Warn')) +
 			' · ' + Ltxt('活跃封禁 ', 'Active blocks ') + activeFmt + ' · ' + Ltxt('规则库 ', 'Feed rules ') + feedFmt + ' · ' + Ltxt('近期成功 ', 'Recent ok ') + okCnt + Ltxt(' / 失败 ', ' / failed ') + failCnt;
 		var healMetaHtml = '<div class="zora-heal-meta tabular">' + fail24h + Ltxt(' 失败', ' Fails') + ' · ' + auto24h + Ltxt(' 自动封禁', ' Auto Ban') + ' · ' + arp24h + ' ARP · ' + (realipOk ? Ltxt('Real-IP 正常', 'Real-IP OK') : ('<span style="color:var(--danger);font-weight:600;">' + Ltxt('Real-IP 异常', 'Real-IP Warn') + '</span>')) + '</div>';
+		var healTone = mismatch ? 'is-warn' : 'is-ok';
 		var healHtml =
-			'<div id="zora-sunburst-heal" class="zora-heal-banner ' + (mismatch ? 'is-warn' : 'is-ok') + (healExpanded ? ' is-expanded' : ' is-compact') + '" role="button" tabindex="0" title="' + esc(healTip) + '">' +
-				'<div class="zora-heal-row"><span class="zora-heal-title"><span class="zora-status-dot"></span><span class="tabular">' + (mismatch ? (Ltxt('规则偏差 · ', 'Rule Drift · ') + ipsFmt + ' IPs') : (Ltxt('防护拦截 · ', 'Blocklist · ') + ipsFmt + ' IPs')) + '</span></span>' +
-				'<span class="zora-heal-status">' + (mismatch ? Ltxt('需同步', 'Needs Sync') : Ltxt('已同步', 'Synced')) + '</span></div>' +
-				(healExpanded ? healMetaHtml : '') + '</div>';
+			'<div id="zora-sunburst-heal" class="z-banner ' + healTone + (healExpanded ? ' is-expanded' : ' is-compact') + '" role="button" tabindex="0" style="cursor:pointer;" title="' + esc(healTip) + '">' +
+				'<span class="z-banner-dot" aria-hidden="true"></span>' +
+				'<div class="z-banner-body">' +
+					'<div class="zora-heal-row"><span class="z-banner-title zora-heal-title tabular">' + (mismatch ? (Ltxt('规则偏差 · ', 'Rule Drift · ') + ipsFmt + ' IPs') : (Ltxt('防护拦截 · ', 'Blocklist · ') + ipsFmt + ' IPs')) + '</span>' +
+					'<span class="zora-heal-status ' + healTone + '">' + (mismatch ? Ltxt('需同步', 'Needs Sync') : Ltxt('已同步', 'Synced')) + '</span></div>' +
+					(healExpanded ? healMetaHtml : '') + '</div></div>';
 
 		var tabHtml = '';
 		if (activeTab === 'pending') {
@@ -2612,7 +2623,7 @@ var viewSpec = {
 			var ccHtml = countries.length ? hRow('zora-ir-cc-list', countries.map(function(c) {
 				var pct = Math.max(6, Math.round((Number(c.count || 0) * 100) / maxCc));
 				var ccLblHtml = c.cc ? fmtCountryHtml(c.cc) : '--';
-				return '<div class="zora-ir-cc-row">' + hEl('span', { 'class': 'badge-pill zora-ir-cc-code is-danger' }, ccLblHtml) + '<div class="zora-app-track" style="flex:1;"><div class="zora-app-fill" style="width:' + pct + '%;background:var(--danger)"></div></div><span class="mono tabular zora-muted-note">' + Number(c.count || 0) + '</span></div>';
+				return '<div class="zora-ir-cc-row">' + hEl('span', { 'class': 'z-tag is-mono zora-ir-cc-code' }, ccLblHtml) + '<div class="zora-app-track" style="flex:1;"><div class="zora-app-fill" style="width:' + pct + '%;background:var(--danger)"></div></div><span class="mono tabular zora-muted-note">' + Number(c.count || 0) + '</span></div>';
 			})) : '<div class="zora-muted-note">' + Ltxt('近 24h 暂无公网失败登录来源地区记录', 'No failed WAN login sources in last 24h') + '</div>';
 			var nowSec = Math.floor(Date.now() / 1000);
 			var blocksHtml = shownBlocks.length ? hRow('zora-audit-list', shownBlocks.map(function(b) {
@@ -2627,11 +2638,11 @@ var viewSpec = {
 				var bCcHtml = b.cc ? fmtCountryHtml(b.cc) : (bGeoHtml || '--');
 				var blockTip = [ipStr, bGeo || (b.cc ? fmtCountryFlag(b.cc) : ''), b.user || '', b.note || '', sourceLabel, expHint].filter(Boolean).join(' · ');
 				return hRow('zora-audit-row', [
-					hEl('span', { 'class': 'badge-pill zora-ir-cc-badge' }, bCcHtml),
+					hEl('span', { 'class': 'z-tag is-mono zora-ir-cc-badge' }, bCcHtml),
 					'<span class="mono zora-audit-ip" title="' + esc(blockTip) + '">' + esc(ipStr || '-') + '</span>',
 					(bGeoHtml && b.cc) ? ('<span class="zora-muted-note zora-audit-geo" title="' + esc(bGeo) + '">' + bGeoHtml + '</span>') : '',
 					'<span class="zora-audit-time mono">' + fmtTime(b.ts) + '</span>',
-					hBadge(sourceLabel, 'is-danger'),
+					'<span class="z-status is-danger"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(sourceLabel) + '</span></span>',
 					ipStr ? actIcoBtn(ACT_ICO_UNLOCK, 'is-ok-txt', Ltxt('解禁 IP ', 'Unblock IP ') + ipStr, { 'data-ev-unblock-ip': ipStr }) : ''
 				], { title: blockTip });
 			})) : '<div class="zora-muted-note">' + Ltxt('暂无近期封禁公网 IP', 'No recent WAN IP blocks') + '</div>';
@@ -2644,8 +2655,9 @@ var viewSpec = {
 					var eGeo = (e.geo || e.cc) ? fmtGeoFlag(e.geo || '', e.cc || '') : '';
 					var eGeoHtml = (e.geo || e.cc) ? fmtGeoHtml(e.geo || '', e.cc || '') : '';
 					var auditTip = [e.ip || '', eGeo, e.user || '', e.result || '', e.note || e.detail || e.msg || ''].filter(Boolean).join(' · ') || (e.kind || 'log');
+					var evTone = securityPillCls(e.kind, e.result) || 'is-muted';
 					return hRow('zora-audit-row', [
-						hBadge(e.kind || 'log', securityPillCls(e.kind, e.result)),
+						'<span class="z-status ' + evTone + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(e.kind || 'log') + '</span></span>',
 						'<span class="mono zora-audit-ip" title="' + esc(auditTip) + '">' + esc(e.ip || e.user || '-') + '</span>',
 						eGeoHtml ? ('<span class="zora-muted-note zora-audit-geo" title="' + esc(eGeo) + '">' + eGeoHtml + '</span>') : '',
 						'<span class="zora-audit-time mono">' + fmtTime(e.ts) + '</span>'
@@ -2730,7 +2742,7 @@ var viewSpec = {
 			: ('<div class="zora-muted-note">' + Ltxt('未检测到带宽队列', 'No traffic queues detected') + '</div>');
 		var queueMeta = ifaceName + (isCake ? (' · CAKE ' + (diffservMode || 'diffserv')) : '') + (totalBytes > 0 ? (' · ' + fmtBytesCompact(totalBytes)) : '');
 		var cakeWarnHtml = (isCake && !dscpAware)
-			? ('<div class="zora-muted-note" style="margin-top:6px;">' + Ltxt('当前 CAKE 为 besteffort 模式，会忽略 DSCP 标签；切换为 layer_cake.qos（diffserv）后生效。', 'CAKE is in besteffort mode and ignores DSCP tags; switch to layer_cake.qos (diffserv).') + '</div>')
+			? ('<div class="z-banner is-warn" style="margin-top:6px;padding:7px 10px;font-size:var(--fs-xs);"><span class="z-banner-dot" aria-hidden="true"></span><div class="z-banner-body">' + esc(Ltxt('当前 CAKE 为 besteffort 模式，会忽略 DSCP 标签；切换为 layer_cake.qos（diffserv）后生效', 'CAKE is in besteffort mode and ignores DSCP tags; switch to layer_cake.qos (diffserv)')) + '</div></div>')
 			: '';
 		var barAria = isCake
 			? ('CAKE ' + (diffservMode || 'diffserv') + ' traffic share')
@@ -2900,9 +2912,9 @@ var viewSpec = {
 			hRow('switch-list', svcs.length ? svcs.map(function(s) {
 				var isOptUninst = !s.ok && (s.state === 'not_installed' || s.installed === false) && s.optional !== false;
 				var badgeTxt = s.ok ? Ltxt('运行中', 'Running') : (isOptUninst ? Ltxt('未安装', 'Not installed') : Ltxt('已停止', 'Stopped'));
-				var badgeCls = s.ok ? 'is-ok' : (isOptUninst ? '' : 'is-danger');
+				var badgeCls = s.ok ? 'is-ok' : (isOptUninst ? 'is-muted' : 'is-danger');
 				var desc = isOptUninst ? (s.detail || Ltxt('可选插件，未安装', 'Optional plugin not installed')) : (s.detail || '');
-				return '<div class="switch-row"><div class="switch-info"><span class="switch-title">' + esc(s.label || s.id) + '</span><span class="switch-desc mono">' + esc(desc) + '</span></div>' + hBadge(badgeTxt, badgeCls) + '</div>';
+				return '<div class="switch-row"><div class="switch-info"><span class="switch-title">' + esc(s.label || s.id) + '</span><span class="switch-desc mono">' + esc(desc) + '</span></div><span class="z-status ' + badgeCls + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(badgeTxt) + '</span></span></div>';
 			}) : hEmpty(Ltxt('无服务数据', 'No service data')));
 		var scrim = dom.byId('zora-scrim');
 		if (scrim) scrim.classList.add('is-open');

@@ -9,7 +9,7 @@
 var esc = dom.esc;
 var fmtBytes = zrpc.fmtBytes, fmtRate = zrpc.fmtRate, toast = zrpc.toast;
 var setTextIf = dom.setTextIf;
-var hEl = dom.el, hRow = dom.row, hPill = dom.pill, hBadge = dom.badge;
+var hEl = dom.el, hRow = dom.row, hPill = dom.pill;
 
 var SVG_LIVE_PLAY = '<svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
 var SVG_LIVE_PAUSE = '<svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="4" width="5" height="16" rx="1.2"/><rect x="14" y="4" width="5" height="16" rx="1.2"/></svg>';
@@ -85,6 +85,11 @@ function hasZoraCore() {
 function hBtn(cls, body, attrs) {
 	var a = Object.assign({ type: 'button', 'class': cls }, attrs || {});
 	return hEl('button', a, body);
+}
+function hStatus(text, tone, attrs) {
+	var a = Object.assign({}, attrs || {});
+	a['class'] = 'z-status' + (tone ? (' ' + tone) : '') + (a['class'] ? (' ' + a['class']) : '');
+	return hEl('span', a, '<span class="z-status-dot" aria-hidden="true"></span><span>' + esc(text) + '</span>');
 }
 function hEmpty(msg, cls) { return hEl('div', { 'class': cls || 'zora-empty' }, esc(msg)); }
 function hSkel(widths) {
@@ -373,9 +378,9 @@ function buildScheduleStr(start, stop, days) {
 }
 function buildBlockStatusBadge(isBlk, isSched, blkActive, schedObj) {
 	if (!isBlk) return '';
-	if (!isSched) return hBadge(T('da.blocked'), 'is-danger');
+	if (!isSched) return hStatus(T('da.blocked'), blkActive === false ? 'is-muted' : 'is-danger');
 	var rng = fmtScheduleRange(schedObj);
-	return blkActive ? hBadge(T('da.sched_blocking') + ' ' + rng, 'is-danger tabular') : hBadge(T('da.sched_waiting') + ' ' + rng, 'is-warn tabular');
+	return blkActive ? hStatus(T('da.sched_blocking') + ' ' + rng, 'is-danger tabular') : hStatus(T('da.sched_waiting') + ' ' + rng, 'is-warn tabular');
 }
 function buildSchedEditorHtml(opts) {
 	var dayNamesFull = isEn() ? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] : ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
@@ -563,6 +568,7 @@ return baseclass.extend({
 	readSlowPollSec: readSlowPollSec,
 	hasZoraCore: hasZoraCore,
 	hBtn: hBtn,
+	hStatus: hStatus,
 	hEmpty: hEmpty,
 	hSkel: hSkel,
 	makeIconBtn: makeIconBtn,
