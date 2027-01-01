@@ -177,7 +177,7 @@ return baseclass.extend({
 				}
 				var routePillHtml = '<span class="z-status ' + routeCls + '" style="max-width:112px;min-width:0;" title="' + esc(routeTxt) + '"><span class="z-status-dot" aria-hidden="true"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(routeTxt) + '</span></span>';
 				var appPillHtml = appTxt
-					? ('<span class="zora-df-app" title="' + esc(appTxt) + '">' + zicons.appBadgeHTML(rawApp, String(f.class || ''), 14, 'is-micro') + '<span class="zora-df-app-txt">' + esc(appTxt) + '</span></span>')
+					? ('<span class="z-tag is-app" title="' + esc(appTxt) + '">' + zicons.appBadgeHTML(rawApp, String(f.class || ''), 13, 'is-micro') + '<span class="z-tag-lbl">' + esc(appTxt) + '</span></span>')
 					: '';
 
 				var rightHtml = liveBps > 0
@@ -194,8 +194,8 @@ return baseclass.extend({
 						'<div class="zora-df-right">' + rightHtml + '</div>' +
 					'</div>' +
 					'<div class="zora-df-line2 tabular">' +
-						appPillHtml +
 						'<span class="zora-df-meta">' + line2Meta.join('<span class="zora-df-sep">&middot;</span>') + '</span>' +
+						appPillHtml +
 					'</div>' +
 				'</div>';
 			}).join('');

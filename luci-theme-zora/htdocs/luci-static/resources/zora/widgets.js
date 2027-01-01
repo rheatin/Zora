@@ -4122,7 +4122,7 @@ return baseclass.extend({
 		var drSig = [
 			lang, selfTab, d.feature_enabled === false ? 0 : 1, d.dnssec_proxy ? 1 : 0, d.dns_learn_active ? 1 : 0,
 			drDepSt.status, drFeatOff ? 1 : 0, Number(d.learned_count || 0), d.domain_log ? 1 : 0,
-			samples.map(function(s) { return (s.host || '') + '~' + (s.ip || '') + '~' + (s.geo || '') + '~' + (s.app || '') + '~' + fmtClockShort(s.ts); }).join(',')
+			samples.map(function(s) { return (s.host || '') + '~' + (s.ip || '') + '~' + (s.geo || '') + '~' + (s.app || '') + '~' + (s.class || '') + '~' + fmtClockShort(s.ts); }).join(',')
 		].join('|');
 
 		var patched = safeHtmlPatch(box, '_drSig', drSig, function() {
@@ -4145,7 +4145,7 @@ return baseclass.extend({
 						var appLabel = stripEmoji(s.app) || s.app || '', host = String(s.host || '').trim(), geo = self2.formatGeoFlag(s.geo, s.cc), geoHtml = self2.formatGeoHtml(s.geo, s.cc);
 						return '<div class="zora-dr-row"><span class="mono zora-dr-host" title="' + esc(host) + '">' + esc(host || '-') + '</span><span class="zora-lf-arrow">' + SVG_ARROW_RIGHT + '</span><span class="mono zora-dr-ip"' + (geo ? (' title="' + esc((s.ip || '-') + ' · ' + geo) + '"') : '') + '>' + esc(s.ip || '-') + '</span>' +
 							(geo ? '<span class="zora-muted-note" style="font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;min-width:0;" title="' + esc(geo) + '">' + geoHtml + '</span>' : '') +
-							(appLabel ? '<span class="z-tag">' + esc(appLabel) + '</span>' : '') +
+							(appLabel ? ('<span class="z-tag is-app" title="' + esc(appLabel) + '">' + zicons.appBadgeHTML(appLabel, String(s.class || ''), 13, 'is-micro') + '<span class="z-tag-lbl">' + esc(appLabel) + '</span></span>') : '') +
 							'<span class="zora-audit-time mono tabular">' + fmtClockShort(s.ts) + '</span>' +
 							(host ? (function() { var lbl = en ? ('Block ' + host) : ('拦截域名 ' + host); return '<button type="button" class="btn-ghost is-xs is-bare is-ico zora-act-ico is-danger-txt" data-dr-block="' + esc(host) + '" style="flex-shrink:0;" title="' + esc(lbl) + '" aria-label="' + esc(lbl) + '">' + ACT_ICO_BAN + '</button>'; })() : '') + '</div>';
 					}).join('') + '</div>';

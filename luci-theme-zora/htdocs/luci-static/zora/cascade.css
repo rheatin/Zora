@@ -1400,6 +1400,9 @@ button.z-status { appearance: none; -webkit-appearance: none; margin: 0; cursor:
 .z-tag > span { text-box: trim-both cap alphabetic; }
 button.z-tag { appearance: none; -webkit-appearance: none; margin: 0; cursor: pointer; }
 .z-tag.is-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.z-tag.is-app { padding: 0 7.5px 0 4px; gap: 5px; max-width: 152px; }
+.z-tag.is-app > .zora-ico-badge { flex-shrink: 0; }
+.z-tag.is-app > span:not(.zora-ico-badge), .z-tag.is-app > .z-tag-lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-block: 2px; text-box: trim-both cap alphabetic; }
 .z-chip { display: inline-flex; align-items: center; vertical-align: middle; gap: 5px; height: 24px; padding: 0 9px; border-radius: var(--radius-chip); font-size: var(--fs-xs); font-weight: 500; line-height: 1.35; text-box: trim-both cap alphabetic; max-width: 100%; min-width: 0; background: var(--surface-recessed); border: 1px solid var(--hairline); color: var(--ink-primary); transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
 .z-chip > span { text-box: trim-both cap alphabetic; }
 .z-chip.is-grp { background: var(--z-sheen-bg); border: 1px solid var(--z-sheen-border); box-shadow: var(--z-sheen-shadow); color: var(--ink-primary); font-weight: 600; }
@@ -3569,7 +3572,7 @@ html[data-zora-mode="dark"] .zora-upd-ver-box, html[data-darkmode="true"] .zora-
 .zora-da-active-lbl { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-xs); font-weight: 600; color: var(--ok); white-space: nowrap; flex-shrink: 0; }
 .zora-da-live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 2.5px var(--ok-soft); flex-shrink: 0; }
 .zora-da-active-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
-.zora-da-live-pill { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-xs); font-weight: 500; line-height: 1.2; color: var(--ink-primary); background-color: var(--btn-ghost-bg); border: 1px solid var(--btn-ghost-border); box-shadow: var(--btn-ghost-shadow); border-radius: 999px; padding: 3px 9px 3px 5px; white-space: nowrap; }
+.zora-da-live-pill, .btn-ghost.is-xs.zora-da-live-pill { display: inline-flex; align-items: center; gap: 5px; height: var(--ctrl-h-xs); min-height: var(--ctrl-h-xs); padding: 0 9px 0 5px; border-radius: var(--radius-pill); font-size: var(--fs-xs); font-weight: 500; line-height: 1.2; color: var(--ink-primary); background-color: var(--btn-ghost-bg); border: 1px solid var(--btn-ghost-border); box-shadow: var(--btn-ghost-shadow); white-space: nowrap; }
 .zora-da-section { display: flex; flex-direction: column; gap: 7px; padding-bottom: 10px; border-bottom: 1px solid var(--hairline); }
 .zora-da-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); font-weight: var(--fw-semibold); letter-spacing: 0.02em; color: var(--ink-muted); min-width: 0; }
 .zora-da-hour-readout { font-weight: 500; color: var(--ink-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 65%; transition: color 140ms var(--ease-out); }
@@ -3792,8 +3795,8 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-insp-icon-sub { position: absolute; right: -5px; bottom: -5px; display: inline-flex; border-radius: 6px; padding: 1px; background: var(--surface-pure); box-shadow: 0 1px 4px rgba(15, 23, 42, 0.24); pointer-events: none; }
 .zora-da-row.is-clickable { cursor: pointer; }
 .zora-da-chev { display: inline-flex; align-items: center; color: var(--ink-muted); flex-shrink: 0; opacity: 0.72; transition: transform 140ms var(--ease-out), opacity 140ms var(--ease-out), color 140ms var(--ease-out); }
-.zora-da-live-pill.is-clickable { cursor: pointer; font-family: inherit; transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 120ms var(--ease-out); }
-.zora-da-live-pill.is-clickable:active { transform: scale(0.96); }
+.zora-da-live-pill.is-clickable { cursor: pointer; font-family: inherit; transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out), box-shadow 160ms var(--ease-out), transform 180ms var(--ease-spring); }
+.zora-da-live-pill.is-clickable:active { transform: scale(0.97); transition-duration: 90ms; }
 /* App Inspector -> Devices Tab (shares .ztd-dev-row.zora-drawer-card.is-interactive with Trend Drawer) */
 .zora-app-dev-list { display: flex; flex-direction: column; gap: 8px; padding: 2px 0 4px; }
 .zora-app-dev-card { outline: none; }
@@ -3887,7 +3890,7 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 	.zora-ep-row:hover { background: rgba(42, 36, 28, 0.042); }
 	:where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .zora-ep-row:hover { background: rgba(232, 220, 206, 0.048); }
 	.zora-da-row.is-clickable:hover .zora-da-chev { opacity: 1; color: var(--ink-primary); transform: translateX(1px); }
-	.zora-da-live-pill.is-clickable:hover { background: var(--surface-recessed-hover); border-color: var(--accent); }
+	.zora-da-live-pill.is-clickable:hover { background-color: var(--btn-ghost-bg-hover); border-color: var(--btn-ghost-border-hover); box-shadow: var(--btn-ghost-shadow-hover); color: var(--ink-primary); }
 	.zora-ep-ip-chip:hover, .zora-ep-ref-chip:hover { background: var(--surface-recessed-hover); color: var(--ink-primary); border-color: var(--accent); }
 	.zora-ep-more-btn:hover { background: rgba(var(--accent-rgb), 0.18); border-color: rgba(var(--accent-rgb), 0.34); }
 	.zora-ep-more-btn.is-open:hover { background: var(--surface-recessed-hover); color: var(--ink-primary); border-color: var(--hairline-strong); }
@@ -3932,9 +3935,6 @@ html[data-zora-mode="dark"] .zora-icon-picker, html[data-darkmode="true"] .zora-
 .zora-df-route.is-direct { color: var(--direct-down); background: color-mix(in srgb, var(--direct-down) 12%, transparent); }
 .zora-df-route.is-proxy { color: var(--proxy-down); background: color-mix(in srgb, var(--proxy-down) 13%, transparent); }
 .zora-df-route.is-final { color: var(--warn); background: var(--warn-soft); }
-.zora-df-app { display: inline-flex; align-items: center; box-sizing: border-box; gap: 5px; padding: 3px 9px 3px 5px; border-radius: 999px; font-size: var(--fs-xs); font-weight: 500; line-height: 1.4; color: var(--ink-primary); background-color: var(--btn-ghost-bg); background-image: var(--pill-sheen); background-clip: padding-box; border: 1px solid var(--btn-ghost-border); box-shadow: var(--btn-ghost-shadow); white-space: nowrap; flex-shrink: 0; max-width: 160px; }
-.zora-df-app-txt { display: block; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.zora-df-app .zora-app-ico, .zora-df-app .zora-ico-badge { flex-shrink: 0; }
 .zora-df-line2 { display: flex; align-items: center; gap: 6px; min-height: 24px; line-height: 1.2; font-size: var(--fs-micro); color: var(--ink-muted); min-width: 0; overflow: visible; white-space: nowrap; }
 .zora-df-meta { display: inline-flex; align-items: center; gap: 4px; min-width: 0; flex: 1 1 auto; overflow: hidden; white-space: nowrap; }
 .zora-df-proto { flex-shrink: 0; }

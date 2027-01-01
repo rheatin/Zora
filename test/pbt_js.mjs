@@ -5635,10 +5635,13 @@ check('P6.45 Smooth details collapse without snap-back and unclipped Device Insp
 		'Time-Slice summary padding must stay constant between closed and open to prevent horizontal jump on collapse'
 	);
 
-	const dfAppLine = cssSrc.match(/^\.zora-df-app\s*\{[^\n]+/m);
+	const zTagAppLine = cssSrc.match(/^\.z-tag\.is-app\s*\{[^\n]+/m);
+	const daLivePillLine = cssSrc.match(/^\.zora-da-live-pill[^{]*\{[^\n]+/m);
 	const dfLine2 = cssSrc.match(/^\.zora-df-line2\s*\{[^\n]+/m);
-	assert.ok(dfAppLine && dfAppLine[0].includes('padding: 3px 9px 3px 5px') && !dfAppLine[0].includes('height: 18px'), '.zora-df-app must match .zora-da-live-pill padding without cramped 18px height');
-	assert.ok(dfLine2 && dfLine2[0].includes('overflow: visible'), '.zora-df-line2 must not vertically clip .zora-df-app pill border/shadow');
+	assert.ok(zTagAppLine && zTagAppLine[0].includes('padding: 0 7.5px 0 4px') && zTagAppLine[0].includes('max-width: 152px'), '.z-tag.is-app must define unified static app tag padding & max-width');
+	assert.ok(!/^\.zora-df-app\s*\{/m.test(cssSrc), '.zora-df-app ghost-pill chrome must be removed in favor of .z-tag.is-app');
+	assert.ok(daLivePillLine && daLivePillLine[0].includes('height: var(--ctrl-h-xs)') && daLivePillLine[0].includes('padding: 0 9px 0 5px'), '.zora-da-live-pill must use 24px (--ctrl-h-xs) clickable ghost button geometry');
+	assert.ok(dfLine2 && dfLine2[0].includes('overflow: visible'), '.zora-df-line2 must not vertically clip tags or metadata');
 });
 
 check('P6.46 Strict SI (1000/GB) vs IEC (1024/GiB) byte-unit preference across formatters and Settings UI', () => {

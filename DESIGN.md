@@ -89,10 +89,12 @@ Users should recognize whether an element is **status**, **static metadata**, **
 | # | Primitive | Class(es) | Radius | Height | Font | Material & Interaction |
 |---|---|---|---|---|---|---|
 | **①** | **Status Indicator** | `.z-status` + `.z-status-dot` | `999px` | `20px` | `10px` (`--fs-pill`) / `600` | Neutral frosted capsule (`--surface-recessed` + uniform 360° `1px solid var(--hairline)` border, `box-shadow: none` so recessed 20px capsules stay optically centered with zero top-heavy illusion, `padding: 0 8.5px`) + crisp `5px` luminous semantic dot (`0 0 3.5px` glow; `.is-ok`, `.is-accent`, `.is-warn`, `.is-danger`, `.is-muted`). **Non-interactive.** |
-| **②** | **Static Metadata Tag** | `.z-tag` | `6px` | `20px` | `10px` (`--fs-pill`) / `500` | Flat `--surface-recessed`, borderless, `padding: 0 7.5px`, `--ink-secondary`. Neutral gray only — never competes with status or buttons. **Non-interactive.** |
+| **②** | **Static Metadata Tag** | `.z-tag`, `.z-tag.is-app` | `6px` | `20px` | `10px` (`--fs-pill`) / `500` | Flat `--surface-recessed`, borderless, `padding: 0 7.5px`, `--ink-secondary`. Neutral gray only — never competes with status or buttons. **Non-interactive.** |
 | **③** | **Removable Chip** | `.z-chip`, `.z-chip.is-grp` | `8px` | `24px` | `11px` (`--fs-xs`) / `500` | `padding: 0 9px`, includes `.zora-chip-x` close button. Single item: calm matte `--surface-recessed` + `--hairline`. App Group (`.is-grp`): elevated optical-sheen glass (`--btn-ghost-bg`, `--pill-sheen`, `--btn-ghost-border`, `--btn-ghost-shadow`) + `12px` neutral layers SVG icon + muted count — **zero color flood**. |
 | **④** | **Filter / Toggle Pill** | `.z-pill-toggle` / `.micro-pill` (toggle) | `999px` | `28px` / `24px` | `12px` / `400`–`500` | Interactive filter or state toggle. Active state uses `--accent` tinted glass (never green for generic toggles). |
 | **⑤** | **Action Button** | `.btn-tactile`, `.btn-ghost` | `999px` | `34px` / `28px` / `24px` | `13px` / `12px` | Strict 6 semantic roles & 3 heights (below). **Never use `.micro-pill` as a CTA button.** |
+
+- **Static App Tag (`.z-tag.is-app`)**: `6px` flat neutral tag (`padding: 0 7.5px 0 4px; gap: 5px; max-width: 152px`) + `13px` micro app icon for static read-only app references, placed at the trailing end of flow metadata rows to preserve left-edge protocol/IP alignment (clickable app drill-downs use `btn-ghost is-xs`).
 
 ### Optical Vertical Centering (`text-box-trim`) Contract
 

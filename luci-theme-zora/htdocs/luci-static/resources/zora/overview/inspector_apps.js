@@ -115,7 +115,7 @@ return baseclass.extend({
 		var activeHtml = activeNow.length ? hRow('zora-da-active-strip', [
 			'<span class="zora-da-active-lbl"><span class="zora-da-live-dot"></span>' + esc(T('da.now_active')) + '</span>',
 			hRow('zora-da-active-pills', activeNow.slice(0, 6).map(function(n) {
-				return hBtn('zora-da-live-pill is-clickable', zicons.appBadgeHTML(n, '', 14, 'is-micro') + '<span>' + esc(formatAppName(n) || n) + '</span>', { 'data-da-drill': n, 'data-da-drill-cls': '' });
+				return hBtn('btn-ghost is-xs zora-da-live-pill is-clickable', zicons.appBadgeHTML(n, '', 14, 'is-micro') + '<span>' + esc(formatAppName(n) || n) + '</span>', { 'data-da-drill': n, 'data-da-drill-cls': '' });
 			}))
 		]) : '';
 
