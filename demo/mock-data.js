@@ -469,11 +469,12 @@
 			conntrack: { count: 158, max: 65536, pct: 0.2 },
 			storage: { used_mb: 62, total_mb: 1024, pct: 6.1 },
 			services: [
-				{ id: 'honk', ok: true, installed: true, optional: true },
-				{ id: 'qosmate', ok: true, installed: true, optional: true },
-				{ id: 'wghome', ok: true, installed: true, optional: true },
-				{ id: 'lucky', ok: true, installed: true, optional: true },
-				{ id: 'dnsmasq', ok: true, installed: true, optional: false }
+				{ id: 'honk', label: 'Honk', ok: true, installed: true, optional: true },
+				{ id: 'qosmate', label: 'QoS', ok: true, installed: true, optional: true },
+				{ id: 'wghome', label: 'WireGuard', ok: true, installed: true, optional: true },
+				{ id: 'lucky', label: 'Lucky', ok: true, installed: true, optional: true },
+				{ id: 'dnsmasq', label: 'Dnsmasq', ok: true, installed: true, optional: false },
+				{ id: 'zorawatch', label: 'ZoraWatch', ok: true, installed: true, optional: false }
 			],
 			gateway: {
 				cpu_pct: cpu, mem_used_mb: memUsed, mem_total_mb: memTotal,
@@ -495,13 +496,23 @@
 					{ addr: '119.29.29.29', family: 'v4' },
 					{ addr: '2400:3200::1', family: 'v6' }
 				],
+				proxy_dns: {
+					engine: 'honk',
+					label: 'Honk',
+					upstreams: [
+						{ name: 'ali', addr: 'udp://223.5.5.5:53', proto: 'UDP' },
+						{ name: 'cloudflare', addr: 'https://1.1.1.1/dns-query', proto: 'DoH' },
+						{ name: 'google', addr: 'tls://8.8.8.8:853', proto: 'DoT' }
+					]
+				},
 				stun: buildStunResult(),
 				services: [
-					{ id: 'honk', ok: true, installed: true, optional: true },
-					{ id: 'qosmate', ok: true, installed: true, optional: true },
-					{ id: 'wghome', ok: true, installed: true, optional: true },
-					{ id: 'lucky', ok: true, installed: true, optional: true },
-					{ id: 'dnsmasq', ok: true, installed: true, optional: false }
+					{ id: 'honk', label: 'Honk', ok: true, installed: true, optional: true },
+					{ id: 'qosmate', label: 'QoS', ok: true, installed: true, optional: true },
+					{ id: 'wghome', label: 'WireGuard', ok: true, installed: true, optional: true },
+					{ id: 'lucky', label: 'Lucky', ok: true, installed: true, optional: true },
+					{ id: 'dnsmasq', label: 'Dnsmasq', ok: true, installed: true, optional: false },
+					{ id: 'zorawatch', label: 'ZoraWatch', ok: true, installed: true, optional: false }
 				]
 			}
 		};
