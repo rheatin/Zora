@@ -31,7 +31,10 @@ function connBadgeHtml(ev, ov) {
 	var band = String(ev.band || '').trim();
 	if (!band && ev.kind === 'online' && ev._dev && ev._dev.online && ev.mac) {
 		var meta = (ov && typeof ov.getClientMeta === 'function') ? ov.getClientMeta(ev.mac) : null;
-		if (meta) band = (meta.link === 'wifi') ? String(meta.bandShort || meta.band || '').trim() : 'LAN';
+		if (meta) {
+			if (meta.link === 'wifi') band = String(meta.bandShort || meta.band || '').trim();
+			else if (meta.link === 'wired' || meta.link === 'lan') band = 'LAN';
+		}
 	}
 	if (!band) return '';
 	var low = band.toLowerCase(), cls = '', svg = '', lbl = '', tip = '';
