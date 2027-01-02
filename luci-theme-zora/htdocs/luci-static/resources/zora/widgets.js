@@ -500,6 +500,11 @@ function isIpOrCidr(s) {
 
 function safeHtmlPatch(box, sigKey, nextSig, htmlBuilder, scrollSelectors) {
 	if (!box || (box[sigKey] === nextSig && box.childNodes.length > 0)) return false;
+	if (typeof window !== 'undefined' && window.ZoraShell && typeof window.ZoraShell.patchHtmlAnchored === 'function') {
+		window.ZoraShell.patchHtmlAnchored(box, htmlBuilder, scrollSelectors);
+		box[sigKey] = nextSig;
+		return true;
+	}
 	var savedTop = box.scrollTop || 0, savedNested = [];
 	if (Array.isArray(scrollSelectors)) {
 		for (var i = 0; i < scrollSelectors.length; i++) {

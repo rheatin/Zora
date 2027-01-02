@@ -27,6 +27,11 @@ function emptyBox(msg) { return '<div class="zora-empty">' + msg + '</div>'; }
 function connectingBox(msg) { return '<div class="zora-empty"><div class="spinning">' + esc(msg) + '</div></div>'; }
 function patchApHtml(box, nextHtml) {
 	if (!box || (box._apLastHtml === nextHtml && box.childNodes && box.childNodes.length > 0)) return false;
+	if (typeof window !== 'undefined' && window.ZoraShell && typeof window.ZoraShell.patchHtmlAnchored === 'function') {
+		window.ZoraShell.patchHtmlAnchored(box, nextHtml);
+		box._apLastHtml = nextHtml;
+		return true;
+	}
 	// iOS Safari lacks CSS overflow-anchor; lock height across innerHTML swap and compensate above-viewport height deltas.
 	var canAnchor = typeof window !== 'undefined' && typeof box.getBoundingClientRect === 'function';
 	var prevScrollY = canAnchor ? (window.scrollY || window.pageYOffset || 0) : 0;
