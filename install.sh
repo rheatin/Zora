@@ -141,6 +141,7 @@ install_theme() {
 		find "$d" -type f -exec chmod 644 {} + 2>/dev/null || true
 	done
 	chmod 644 /www/zora-panel.html \
+		/www/manifest.webmanifest \
 		/www/luci-static/resources/menu-zora.js \
 		/usr/share/luci/menu.d/luci-theme-zora.json \
 		/usr/share/rpcd/acl.d/luci-theme-zora.json 2>/dev/null || true

@@ -72,7 +72,7 @@ rm -rf /usr/lib/lua/zora
 rm -f  /usr/share/rpcd/acl.d/zora-core.json
 rm -f  /usr/share/rpcd/acl.d/luci-theme-zora.json
 rm -f  /usr/share/luci/menu.d/luci-theme-zora.json
-rm -f  /www/zora-panel.html /www/luci-static/resources/menu-zora.js
+rm -f  /www/zora-panel.html /www/manifest.webmanifest /www/luci-static/resources/menu-zora.js
 rm -rf /www/luci-static/zora /www/luci-static/resources/zora /www/luci-static/resources/view/zora
 rm -rf /usr/share/ucode/luci/template/themes/zora
 rm -f  /usr/share/nftables.d/ruleset-post/90-zora-block.nft

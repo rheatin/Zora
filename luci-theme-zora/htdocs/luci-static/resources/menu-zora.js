@@ -1838,7 +1838,7 @@ return baseclass.extend({
 
 	refreshLuciTranslations: function() {
 		var self = this;
-		if (window.__ZORA_DEMO || !this._menuTree || typeof fetch !== 'function') return;
+		if (window.__ZORA_DEMO || window.__ZORA_STANDALONE || !this._menuTree || typeof fetch !== 'function') return;
 		var resolved = (zi18n && typeof zi18n.getLang === 'function') ? zi18n.getLang() : (isEn() ? 'en' : 'zh');
 		var seq = (this._trSwapSeq = (this._trSwapSeq || 0) + 1);
 		var applyDict = function(dict) {

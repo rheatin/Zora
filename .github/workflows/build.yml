@@ -47,6 +47,8 @@ jobs:
         run: |
           find luci-theme-zora/htdocs/luci-static/resources -type f -name '*.js' -print0 \
             | xargs -0 -n1 node --check
+          node --check luci-theme-zora/htdocs/luci-static/zora/standalone-shim.js
+          node -e "JSON.parse(require('fs').readFileSync('luci-theme-zora/htdocs/manifest.webmanifest', 'utf8'))"
 
       - name: Run JS/CSS Property-Based & Invariant tests
         run: |

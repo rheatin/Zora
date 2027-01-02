@@ -5069,6 +5069,57 @@ await checkAsync('P6.38 Standalone Web Panel (:9530): zora-panel.html, standalon
 	assert.equal(dlLuci.file, 'zora-backup-1.tar.gz');
 	assert.equal(dlLuci.bytes, 99);
 	assert.equal(clickedDownload, 'zora-backup-1.tar.gz');
+
+	// PWA manifest, apple-mobile-web-app tags, and packaging scripts parity
+	const manifestPath = path.join(REPO_ROOT, 'luci-theme-zora/htdocs/manifest.webmanifest');
+	assert.ok(fs.existsSync(manifestPath), 'luci-theme-zora/htdocs/manifest.webmanifest must exist');
+	const manifestRaw = fs.readFileSync(manifestPath);
+	assert.equal(manifestRaw.includes(13), false, 'manifest.webmanifest must have 0 CR bytes');
+	const manifest = JSON.parse(manifestRaw.toString('utf8'));
+	assert.equal(manifest.name, 'Zora Console');
+	assert.equal(manifest.short_name, 'Zora');
+	assert.equal(manifest.start_url, '/zora-panel.html');
+	assert.equal(manifest.display, 'standalone');
+	assert.equal(manifest.background_color, '#16181C');
+	assert.equal(manifest.theme_color, '#16181C');
+	assert.ok(Array.isArray(manifest.icons) && manifest.icons.some(ic => ic && ic.src === '/luci-static/zora/logo.svg'), 'manifest.webmanifest must reference /luci-static/zora/logo.svg');
+	for (const pwaTag of [
+		'<link rel="manifest" href="/manifest.webmanifest">',
+		'name="apple-mobile-web-app-capable" content="yes"',
+		'name="apple-mobile-web-app-status-bar-style" content="black-translucent"',
+		'name="apple-mobile-web-app-title" content="Zora"'
+	]) {
+		assert.ok(panelHtml.includes(pwaTag), `zora-panel.html missing PWA tag: ${pwaTag}`);
+	}
+	for (const scriptName of ['install.sh', 'uninstall.sh', 'get-zora.sh']) {
+		const sRaw = fs.readFileSync(path.join(REPO_ROOT, scriptName));
+		assert.equal(sRaw.includes(13), false, `${scriptName} must have 0 CR bytes`);
+		assert.ok(sRaw.toString('utf8').includes('/www/manifest.webmanifest'), `${scriptName} must manage /www/manifest.webmanifest alongside /www/zora-panel.html`);
+	}
+
+	// Cross-node L2 module JS URL, Token Management helpers, and silent LuCI translations in Standalone
+	assert.ok(
+		shimJs.includes('/api/v1/modules/') && shimJs.includes("'/luci/'") && shimJs.includes('zora\\.modules\\.([A-Za-z0-9_-]+)'),
+		'standalone-shim.js must fetch remote L2 module JS via /api/v1/modules/<stem>/luci/<stem>.js with local fallback'
+	);
+	assert.ok(
+		shimJs.includes('/api/v1/tokens') && shimJs.includes('listTokens: listTokens') && shimJs.includes('createToken: createToken') && shimJs.includes('revokeToken: revokeToken'),
+		'standalone-shim.js must expose listTokens, createToken, revokeToken on window.__ZORA_STANDALONE'
+	);
+	const menuSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'menu-zora.js'), 'utf8');
+	assert.ok(
+		/refreshLuciTranslations:\s*function\(\)\s*\{[\s\S]{0,160}window\.__ZORA_STANDALONE/.test(menuSrc),
+		'menu-zora.js refreshLuciTranslations must skip fetching LuCI translations in Standalone mode'
+	);
+
+	// Settings -> System UI: timeslice_archive_max_mb input & Standalone API Token Management card
+	assert.ok(
+		sysSrc.includes('zora-sp-ts-max-mb') && sysSrc.includes('timeslice_archive_max_mb') && sysSrc.includes('min="16" max="2048"'),
+		'settings/system.js must render #zora-sp-ts-max-mb (16-2048 MB) wired into storagepolicyset'
+	);
+	for (const tokUi of ['zora-api-tokens-card', 'zora-tok-list', 'zora-tok-label', 'zora-tok-scope', 'zora-tok-ttl', 'zora-tok-create', 'zora-tok-created-banner', 'data-tok-revoke', 'window.__ZORA_STANDALONE.listTokens']) {
+		assert.ok(sysSrc.includes(tokUi), `settings/system.js missing API Token Management UI hook: ${tokUi}`);
+	}
 });
 
 await checkAsync('P6.39 Modules UI: top compact catalog strip, right config drawer, Version History modal, and multi-source manager', async () => {
