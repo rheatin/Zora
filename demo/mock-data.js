@@ -2224,7 +2224,7 @@
 			modules: [
 				{
 					id: 'zora.autodirect', name: 'AutoDirect', display_name: 'AutoDirect',
-					kind: 'l1', scope: 'local', source: 'builtin', version: '4.6.0',
+					kind: 'l1', scope: 'local', source: 'builtin', version: '4.6.1',
 					enabled: true, state: 'running', verified: true,
 					description: 'Built-in L1 passive direct-routing engine (Demo)',
 					read_actions: ['autodirect_status', 'autodirect_view'],
@@ -2292,7 +2292,7 @@
 		];
 		return {
 			success: true, ok: true, verified: true,
-			catalog_url: catalogUrl, arch: 'x86_64', zorad_version: '4.6.0',
+			catalog_url: catalogUrl, arch: 'x86_64', zorad_version: '4.6.1',
 			generated_at: NOW(),
 			sources: sources,
 			source_results: [{ source_id: 'official', ok: true, count: modules.length, verified: true }],
@@ -2517,7 +2517,7 @@
 			case 'featuresget': return { success: true, features: Object.assign({}, FEATURES) };
 			case 'selfcheck': return { success: true, ok: true, running: true, checks: [{ id: 'nftset', ok: true, detail: 'synced' }, { id: 'demo', ok: true, msg: 'Demo mode active' }] };
 			case 'doctor': return buildDoctor();
-			case 'updatecheck': return { success: true, current: '4.6.0', latest: '4.6.0', has_update: false };
+			case 'updatecheck': return { success: true, current: '4.6.1', latest: '4.6.1', has_update: false };
 			case 'updatestatus': return { success: true, state: 'idle' };
 			case 'wgget': return { success: true, running: true, enabled: true, listen_port: 51820, address: '10.66.0.1/24', peers: [{ name: 'Demo-Laptop', pubkey: 'DEMO_PUBKEY_PLACEHOLDER', allowed_ips: '10.66.0.2/32', online: true }, { name: 'Demo-Phone', pubkey: 'DEMO_PUBKEY_PLACEHOLDER_2', allowed_ips: '10.66.0.3/32', online: false }] };
 			case 'tunnelsget': return { success: true, running: true, tunnels: [{ id: 'wg-home', name: 'wg-home', kind: 'wireguard', online: true, peers: 2 }] };
