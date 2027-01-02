@@ -1150,7 +1150,7 @@ return baseclass.extend({
 
 		var updTone = updBadge.cls || 'is-muted';
 		var updateCardHtml =
-			'<article class="bento-card zora-set-card">' +
+			'<article class="bento-card zora-set-card" id="zora-sys-updates-card">' +
 				'<div class="card-head" style="margin-bottom:10px;">' +
 					'<div style="min-width:0;flex:1;">' +
 						'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
@@ -1175,7 +1175,7 @@ return baseclass.extend({
 			'</article>';
 
 		var backupCardHtml =
-			'<article class="bento-card zora-set-card">' +
+			'<article class="bento-card zora-set-card" id="zora-sys-backup-card">' +
 				'<div class="card-head">' +
 					'<div><h2 class="card-title">' + esc(L('配置备份', 'Backup')) + '</h2><p class="zora-card-desc">' + esc(L('JSON 仅备份规则、分组、别名、图标、策略与界面偏好（不含历史流量/日志及运行期 IP 缓存）；如需迁移流量历史与应用/连接日志，请配合下方 SQLite 在线快照', 'JSON backs up rules, groups, aliases, icons, policies, and UI preferences only (no traffic history, logs, or runtime IP cache); pair with the SQLite snapshot below to migrate history and logs')) + '</p></div>' +
 					'<button type="button" class="btn-tactile" id="zora-bk-export" style="flex-shrink:0;">' + esc(L('导出 JSON 备份', 'Export JSON Backup')) + '</button>' +
@@ -1221,7 +1221,7 @@ return baseclass.extend({
 		this.bodyEl.innerHTML =
 			'<div class="zora-settings-grid">' +
 				/* Row 1 (Full Width): Self-Check (3-col on wide desktop >= 1100px, 2-col 760-1099px, 1-col < 760px) */
-				'<article class="bento-card zora-set-card" style="grid-column:1 / -1;">' +
+				'<article class="bento-card zora-set-card" id="zora-sys-selfcheck-card" style="grid-column:1 / -1;">' +
 					'<div class="card-head">' +
 						'<div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><h2 class="card-title">' + esc(L('健康自检', 'Self-Check')) + '</h2><span class="z-tag is-mono mono tabular">' + checks.length + '</span>' + ebpfPillHtml + '</div><p class="zora-card-desc">' + esc(L('内核集合、规则链与关键依赖巡检', 'Kernel sets, nftables chains, and dependency checks')) + '</p></div>' +
 						'<div class="zora-btn-row">' +

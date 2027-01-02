@@ -4,6 +4,7 @@
 'require zora.dom as dom';
 'require zora.i18n as zi18n';
 'require zora.rpc as zrpc';
+'require zora.search_index as zsearch';
 
 var escHtml = dom.esc, byId = dom.byId, prefersReducedMotion = dom.prefersReducedMotion;
 var SVG_SEARCH = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
@@ -2019,6 +2020,7 @@ return baseclass.extend({
 			'/luci-static/resources/menu-zora.js',
 			'/luci-static/resources/view/zora/overview.js',
 			'/luci-static/resources/zora/rpc.js',
+			'/luci-static/resources/zora/search_index.js',
 			'/luci-static/resources/zora/i18n.js',
 			'/luci-static/resources/zora/dom.js',
 			'/luci-static/resources/zora/icons.js',
@@ -2612,6 +2614,120 @@ return baseclass.extend({
 				items.push({ id: 'tab:' + tab.id, icon: 'view', group: viewGroup, title: 'Zora · ' + tab.label, kbd: tab.kbd, search: tab.search,
 					run: function() { if (self.isZoraRoute()) self.navigateZoraSubView(tab.id); else window.location.href = L.url('admin/zora') + (tab.id === 'dashboard' ? '' : '#' + tab.id); } });
 			});
+
+			// Runtime auto-index: all Dashboard Bento Cards + dynamic L2/SDUI widgets
+			if (zrpc && typeof zrpc.getWidgetCatalog === 'function') {
+				var cardGroup = Ltxt('首页卡片', 'Dashboard Cards');
+				var dictZh = (zi18n && zi18n.DICT && zi18n.DICT.zh) || {};
+				var dictEn = (zi18n && zi18n.DICT && zi18n.DICT.en) || {};
+				zrpc.getWidgetCatalog().forEach(function(w) {
+					if (!w || !w.id) return;
+					var wTitle = String(w.title || w.id), wBadge = String(w.badge || ''), wDesc = String(w.desc || '');
+					var extraSrch = [];
+					if (!w.dynamic) {
+						var kPfx = 'card.' + w.id + '.';
+						if (dictZh[kPfx + 'title']) extraSrch.push(dictZh[kPfx + 'title']);
+						if (dictZh[kPfx + 'badge']) extraSrch.push(dictZh[kPfx + 'badge']);
+						if (dictZh[kPfx + 'desc']) extraSrch.push(dictZh[kPfx + 'desc']);
+						if (dictEn[kPfx + 'title']) extraSrch.push(dictEn[kPfx + 'title']);
+						if (dictEn[kPfx + 'badge']) extraSrch.push(dictEn[kPfx + 'badge']);
+						if (dictEn[kPfx + 'desc']) extraSrch.push(dictEn[kPfx + 'desc']);
+					}
+					var srch = [wTitle, wBadge, wDesc, w.id, w.extModId || '', 'widget card dashboard bento 卡片 首页 模块'].concat(extraSrch).filter(Boolean).join(' ').toLowerCase();
+					items.push({
+						id: 'widget:' + w.id,
+						icon: 'view',
+						group: cardGroup,
+						title: wTitle,
+						kbd: wBadge || w.id,
+						search: srch,
+						_defaultCapGroup: 'cards',
+						run: function() {
+							if (self.isZoraRoute()) {
+								if (self.currentZoraTab() === 'settings') self.navigateZoraSubView('dashboard');
+								window.dispatchEvent(new CustomEvent('zora:focus-widget', { detail: { id: w.id, title: wTitle } }));
+							} else {
+								try { sessionStorage.setItem('zora_pending_widget', String(w.id)); } catch (e) {}
+								window.location.href = L.url('admin/zora');
+							}
+						}
+					});
+				});
+			}
+
+			// Single-source Settings cards & Logs subtabs manifest
+			var setCards = (zsearch && Array.isArray(zsearch.SETTINGS_CARDS)) ? zsearch.SETTINGS_CARDS : [];
+			var setCardGroup = Ltxt('设置项与子页', 'Settings & Subtabs');
+			var en = isEn();
+			setCards.forEach(function(entry) {
+				if (!entry || !entry.id || !entry.tab) return;
+				var title = en ? (entry.en || entry.zh) : (entry.zh || entry.en);
+				var tabKey = 'settings.' + entry.tab;
+				var tabBadge = (T(tabKey) !== tabKey) ? T(tabKey) : entry.tab;
+				var kbd = entry.subtab ? (tabBadge + ' · ' + entry.subtab.toUpperCase()) : tabBadge;
+				var srch = [entry.zh, entry.en, entry.keywords, entry.tab, entry.subtab || '', entry.anchor || '', 'settings 设置'].filter(Boolean).join(' ').toLowerCase();
+				items.push({
+					id: entry.id,
+					icon: entry.tab === 'guard' ? 'shield' : 'view',
+					group: setCardGroup,
+					title: title,
+					kbd: kbd,
+					search: srch,
+					_defaultCapGroup: 'settings_cards',
+					run: function() {
+						if (entry.subtab) {
+							if (self.isZoraRoute()) {
+								window.dispatchEvent(new CustomEvent('zora:open-logs', { detail: { subtab: entry.subtab } }));
+							} else {
+								try { sessionStorage.setItem('zora_pending_logs_subtab', String(entry.subtab)); } catch (e) {}
+								window.location.href = L.url('admin/zora') + '#settings:logs';
+							}
+							return;
+						}
+						if (self.isZoraRoute()) {
+							window.dispatchEvent(new CustomEvent('zora:open-settings', { detail: { tab: entry.tab, anchor: entry.anchor } }));
+						} else {
+							try { sessionStorage.setItem('zora_pending_anchor', JSON.stringify({ tab: entry.tab, anchor: entry.anchor })); } catch (e) {}
+							window.location.href = L.url('admin/zora') + '#settings:' + entry.tab;
+						}
+					}
+				});
+			});
+
+			// Runtime auto-index: installed L1/L2 modules (populated whenever module_list is fetched)
+			var modList = (typeof window !== 'undefined' && Array.isArray(window.__zoraModuleListCache)) ? window.__zoraModuleListCache : [];
+			if (modList.length) {
+				var modGroup = Ltxt('已安装模块', 'Installed Modules');
+				var seenMod = Object.create(null);
+				modList.forEach(function(m) {
+					var mid = String((m && (m.id || (m.manifest && m.manifest.id))) || '').trim();
+					if (!mid || seenMod[mid]) return;
+					seenMod[mid] = true;
+					var mf = (m && m.manifest && typeof m.manifest === 'object') ? m.manifest : {};
+					var mName = String((m && (m.name || m.display_name || m.title)) || mf.name || mid);
+					var mDesc = String((m && m.description) || mf.description || '');
+					var mKind = String((m && m.kind) || mf.kind || 'l2');
+					var srch = [mName, mid, mDesc, mKind, 'module plugin extension l1 l2 模块 插件 扩展'].filter(Boolean).join(' ').toLowerCase();
+					items.push({
+						id: 'mod:' + mid,
+						icon: 'action',
+						group: modGroup,
+						title: mName,
+						kbd: mid,
+						search: srch,
+						_defaultCapGroup: 'modules',
+						run: function() {
+							window.__zoraPendingModuleConfig = mid;
+							if (self.isZoraRoute()) {
+								window.dispatchEvent(new CustomEvent('zora:open-settings', { detail: { tab: 'modules' } }));
+							} else {
+								try { sessionStorage.setItem('zora_pending_module_config', mid); } catch (e) {}
+								window.location.href = L.url('admin/zora') + '#settings:modules';
+							}
+						}
+					});
+				});
+			}
 		}
 		if (this._cmdProviders) {
 			Object.keys(this._cmdProviders).forEach(function(pk) {
@@ -2622,7 +2738,7 @@ return baseclass.extend({
 			});
 		}
 		this.routes.forEach(function(r) {
-			if (r.path !== 'admin/zora') items.push({ id: 'route:' + r.path, icon: 'route', group: r.group, title: r.title, kbd: r.path, search: r.search, run: function() { window.location.href = r.url; } });
+			if (r.path !== 'admin/zora') items.push({ id: 'route:' + r.path, icon: 'route', group: r.group, title: r.title, kbd: r.path, search: r.search, _defaultCapGroup: 'routes', run: function() { window.location.href = r.url; } });
 		});
 		return items;
 	},
@@ -2649,11 +2765,30 @@ return baseclass.extend({
 					recentItems.push(Object.assign({}, byIdMap[rid], { group: Ltxt('最近使用', 'Recent'), icon: byIdMap[rid].icon || 'recent' }));
 				}
 			});
-			var rest = all.filter(function(it) { return !it.id || !recentSet[it.id]; }).slice(0, 45);
+			// Cap large dynamic groups on empty query so initial palette opens crisp and balanced,
+			// while any typed query searches 100% of `all` before slicing.
+			var groupLimits = { cards: 6, settings_cards: 6, modules: 6, devices: 8, routes: 6 };
+			var groupCounts = Object.create(null), rest = [];
+			for (var i = 0; i < all.length && rest.length < 45; i++) {
+				var it = all[i];
+				if (it.id && recentSet[it.id]) continue;
+				var capKey = it._defaultCapGroup || (it.icon === 'device' ? 'devices' : '');
+				if (capKey && groupLimits[capKey] != null) {
+					var cnt = groupCounts[capKey] || 0;
+					if (cnt >= groupLimits[capKey]) continue;
+					groupCounts[capKey] = cnt + 1;
+				}
+				rest.push(it);
+			}
 			this.cmdFiltered = recentItems.concat(rest);
 		} else {
 			var tokens = q.split(/\s+/);
-			this.cmdFiltered = all.filter(function(item) { var ttl = (item.title || '').toLowerCase(); var srch = (item.search || '').toLowerCase(); return tokens.every(function(tok) { return srch.indexOf(tok) !== -1 || ttl.indexOf(tok) !== -1; }); }).slice(0, 50);
+			this.cmdFiltered = all.filter(function(item) {
+				var ttl = (item.title || '').toLowerCase();
+				var srch = (item.search || '').toLowerCase();
+				var kbd = (item.kbd || '').toLowerCase();
+				return tokens.every(function(tok) { return srch.indexOf(tok) !== -1 || ttl.indexOf(tok) !== -1 || kbd.indexOf(tok) !== -1; });
+			}).slice(0, 50);
 		}
 		this.cmdSel = 0; this.renderCommandResults();
 	},

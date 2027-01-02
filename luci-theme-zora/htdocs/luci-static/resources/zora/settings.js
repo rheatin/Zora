@@ -165,6 +165,25 @@ var settingsProto = {
 
 	mount: function(hostEl, initialSection) {
 		var self = this;
+		try {
+			var pendingLogs = sessionStorage.getItem('zora_pending_logs_subtab');
+			if (pendingLogs) {
+				sessionStorage.removeItem('zora_pending_logs_subtab');
+				window._zoraPendingLogsSubtab = normalizeLogsSubtab(pendingLogs);
+				this._logsSubtab = window._zoraPendingLogsSubtab;
+			}
+			var pendingAncRaw = sessionStorage.getItem('zora_pending_anchor');
+			if (pendingAncRaw) {
+				sessionStorage.removeItem('zora_pending_anchor');
+				var pendingAnc = JSON.parse(pendingAncRaw);
+				if (pendingAnc && pendingAnc.anchor) window._zoraSettingsAnchor = { id: String(pendingAnc.anchor) };
+			}
+			var pendingMod = sessionStorage.getItem('zora_pending_module_config');
+			if (pendingMod) {
+				sessionStorage.removeItem('zora_pending_module_config');
+				window.__zoraPendingModuleConfig = String(pendingMod);
+			}
+		} catch (e) {}
 		var targetSec = normalizeSection(initialSection || this.section);
 		var alreadyMounted = !!(this._shellMounted && this.hostEl === hostEl && this.rootEl && this.rootEl.parentNode === hostEl && this.bodyEl && this._mountedLang === zi18n.getLang());
 		this.hostEl = hostEl;
@@ -509,7 +528,13 @@ var settingsProto = {
 			var fn = (mod && typeof mod[name] === 'function') ? mod[name] : self[name];
 			if (typeof fn !== 'function') throw new Error('Settings renderer missing: ' + sec + '.' + name);
 			self._lastSectionRenderTs = Date.now();
-			return fn.call(self, silent);
+			return Promise.resolve(fn.call(self, silent)).then(function(res) {
+				if (!self._destroyed && reqId === self._renderSeq && self.section === reqSec) {
+					self._consumePendingAnchor();
+					self._consumePendingFocus();
+				}
+				return res;
+			});
 		}).catch(function(err) {
 			if (self._destroyed || reqId !== self._renderSeq || self.section !== reqSec) return;
 			renderSettingsTabError(self, reqSec, err);
@@ -563,8 +588,9 @@ var settingsProto = {
 		this.section = sec;
 		this.syncPills();
 		if (!silent && this.opts.onSectionChange) this.opts.onSectionChange(sec);
+		var hadPendingJump = !!(window._zoraSettingsAnchor || window.__zoraPendingSettingsFocus);
 		var renderPromise = this.renderSection(sec, silent);
-		if (!silent && changed) window.scrollTo(0, 0);
+		if (!silent && changed && !hadPendingJump) window.scrollTo(0, 0);
 		if (this.bodyEl) triggerTransientAnim(this.bodyEl, 'zora-sec-enter', ['zora-sec-enter'], 260);
 		return renderPromise;
 	}
