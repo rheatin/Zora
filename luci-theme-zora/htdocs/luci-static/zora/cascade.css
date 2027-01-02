@@ -623,6 +623,7 @@ html[data-zora-mode="dark"] .zora-update-pill, html[data-darkmode="true"] .zora-
 .client-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .client-name { display: block; min-width: 0; font-size: var(--fs-base); font-weight: 500; color: var(--ink-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .client-link-badge { display: inline-flex; align-items: center; justify-content: center; gap: 3px; flex-shrink: 0; padding: 0 5px; height: 20px; border-radius: 99px; font-size: var(--fs-xs); font-weight: 600; line-height: 1.4; background: var(--accent-soft); color: var(--accent); border: 1px solid transparent; vertical-align: middle; }
+.client-link-badge.is-ut-badge { height: 18px; padding: 0 5px; font-size: var(--fs-pill); flex-shrink: 0; align-self: center; }
 .client-link-badge svg { display: block; flex-shrink: 0; }
 .client-link-badge > span { display: inline-block; }
 .client-link-badge.is-6g { background: rgba(139, 92, 246, 0.14); color: #A78BFA; }
