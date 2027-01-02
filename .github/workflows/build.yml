@@ -40,6 +40,7 @@ jobs:
           sh -n install.sh uninstall.sh get-zora.sh postinst prerm postrm \
             root/etc/init.d/zorad \
             root/www/cgi-bin/zora-upload \
+            root/www/cgi-bin/zora-download \
             luci-theme-zora/root/etc/uci-defaults/30_luci-theme-zora
 
       - name: Check JS syntax
@@ -224,6 +225,7 @@ jobs:
                     "$STAGE/bin/zorad-x86_64-musl" \
                     "$STAGE/bin/zorad-aarch64-musl" \
                     "$STAGE/root/www/cgi-bin/zora-upload" \
+                    "$STAGE/root/www/cgi-bin/zora-download" \
                     "$STAGE/root/etc/init.d/zorad"
           chmod 644 "$STAGE/root/usr/share/rpcd/acl.d/zora-core.json" \
                     "$STAGE/root/etc/zora"/*
