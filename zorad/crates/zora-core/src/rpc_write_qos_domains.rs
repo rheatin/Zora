@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -27,13 +27,13 @@ use crate::netlink;
 use crate::nft_batch::{
     apply_nft_script, check_nft_script, clamp_nft_meta_length, clamp_nft_rate_kbytes,
     sanitize_nft_comment_bounded, sanitize_nft_line_comment, unload_nft_table,
-    validate_nft_v4_elements, NftFamily, MAX_NFT_IDENT_LEN,
+    validate_nft_v4_elements, validate_nft_v6_elements, NftFamily, MAX_NFT_IDENT_LEN,
 };
 use crate::params::{param_bool, param_i64, param_str};
 use crate::rpc::{LanInfo, ZoraDispatcher};
 use crate::state::{
-    detect_wan_dev, normalize_ip_or_cidr, normalize_mac, now_unix_secs, proc_find_pid_by_name,
-    read_string_bounded, read_uci_option, scan_procs,
+    detect_wan_dev, normalize_ip_or_cidr, normalize_ip_or_cidr_family, normalize_mac,
+    now_unix_secs, proc_find_pid_by_name, read_string_bounded, read_uci_option, scan_procs,
 };
 use crate::write_util::{
     append_evlog, is_trusted_proxy_target, load_trusted_proxy_cidrs, read_json_object_fresh,
@@ -178,7 +178,7 @@ impl ZoraDispatcher {
         }
 
         let ip_raw = param_str(params, "ip", "");
-        let Some(ip) = normalize_ipv4(&ip_raw) else {
+        let Some(ip) = normalize_ip_addr(&ip_raw) else {
             return err_json("invalid IP");
         };
 
@@ -1160,6 +1160,50 @@ impl ZoraDispatcher {
             self.replace_live_capped_set(&capped);
         }
 
+        // Attach known sibling IPv6 addresses for MAC/IPv4 limit rules so dual-stack
+        // clients cannot bypass per-device limits over IPv6.
+        let (v6_by_mac, v6_by_v4) = self.collect_device_ipv6_maps();
+        if !v6_by_mac.is_empty() || !v6_by_v4.is_empty() {
+            for r in &mut rules {
+                let Some(obj) = r.as_object_mut() else {
+                    continue;
+                };
+                let raw_ip = obj.get("ip").and_then(Value::as_str).unwrap_or("");
+                if raw_ip.contains(':') {
+                    continue;
+                }
+                let mut sibs: Vec<String> = obj
+                    .get("ipv6")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(mac) = obj.get("mac").and_then(Value::as_str).and_then(normalize_mac) {
+                    if let Some(list) = v6_by_mac.get(&mac) {
+                        for v6 in list {
+                            if !sibs.contains(v6) {
+                                sibs.push(v6.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(list) = v6_by_v4.get(raw_ip) {
+                    for v6 in list {
+                        if !sibs.contains(v6) {
+                            sibs.push(v6.clone());
+                        }
+                    }
+                }
+                if !sibs.is_empty() {
+                    obj.insert("ipv6".to_string(), json!(sibs));
+                }
+            }
+        }
+
         let (maybe_script, active_cnt) = build_limit_nft_script(&rules, &lan, now, &capped, &limit_nft);
 
         let Some(script) = maybe_script else {
@@ -1237,6 +1281,7 @@ impl ZoraDispatcher {
             return explicit_rules.to_vec();
         }
         let resolver = self.build_group_ip_resolver();
+        let (v6_by_mac, _) = self.collect_device_ipv6_maps();
 
         let tighter_f64 = |a: f64, b: f64| -> f64 {
             if a > 0.0 && b > 0.0 {
@@ -1270,17 +1315,30 @@ impl ZoraDispatcher {
                 let Some(raw_mac) = m_val.as_str() else {
                     continue;
                 };
-                let Some(ip) = resolver.resolve_lan_ipv4(raw_mac, lan) else {
-                    continue;
-                };
-                grp_by_ip
-                    .entry(ip)
-                    .and_modify(|cur| {
-                        cur.0 = tighter_f64(cur.0, up);
-                        cur.1 = tighter_f64(cur.1, down);
-                        cur.2 = tighter_u64(cur.2, u64::from(ct));
-                    })
-                    .or_insert((up, down, u64::from(ct)));
+                if let Some(ip) = resolver.resolve_lan_ipv4(raw_mac, lan) {
+                    grp_by_ip
+                        .entry(ip)
+                        .and_modify(|cur| {
+                            cur.0 = tighter_f64(cur.0, up);
+                            cur.1 = tighter_f64(cur.1, down);
+                            cur.2 = tighter_u64(cur.2, u64::from(ct));
+                        })
+                        .or_insert((up, down, u64::from(ct)));
+                }
+                if let Some(norm_mac) = normalize_mac(raw_mac) {
+                    if let Some(v6s) = v6_by_mac.get(&norm_mac) {
+                        for v6 in v6s {
+                            grp_by_ip
+                                .entry(v6.clone())
+                                .and_modify(|cur| {
+                                    cur.0 = tighter_f64(cur.0, up);
+                                    cur.1 = tighter_f64(cur.1, down);
+                                    cur.2 = tighter_u64(cur.2, u64::from(ct));
+                                })
+                                .or_insert((up, down, u64::from(ct)));
+                        }
+                    }
+                }
             }
         }
 
@@ -1501,6 +1559,89 @@ impl ZoraDispatcher {
         out.sort();
         out.dedup();
         out
+    }
+
+    fn trusted_proxy_v6_list(&self) -> Vec<String> {
+        let proxies = load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
+        let mut out: Vec<String> = proxies
+            .into_iter()
+            .filter_map(|cidr| match cidr {
+                ParsedCidr::V6 { net, prefix } => {
+                    let addr = Ipv6Addr::from(net);
+                    if prefix == 128 {
+                        Some(addr.to_string())
+                    } else {
+                        Some(format!("{addr}/{prefix}"))
+                    }
+                }
+                ParsedCidr::V4 { .. } => None,
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Resolve known non-link-local unicast IPv6 addresses per device (by MAC and by sibling IPv4),
+    /// strictly skipping whitelisted MACs and trusted proxies.
+    fn collect_device_ipv6_maps(&self) -> (HashMap<String, Vec<String>>, HashMap<String, Vec<String>>) {
+        let mut by_mac: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_v4: HashMap<String, Vec<String>> = HashMap::new();
+        let devs = self.collect_devices_readonly();
+        if devs.iter().all(|d| d.ipv6.is_empty()) {
+            return (by_mac, by_v4);
+        }
+        let wl_doc = read_json_object_fresh(&self.state_path("whitelist.json"));
+        let whitelist: HashSet<String> = wl_doc
+            .get("macs")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().and_then(normalize_mac))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let proxies = load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
+
+        for d in devs {
+            if d.ipv6.is_empty() {
+                continue;
+            }
+            if !d.mac.is_empty() && whitelist.contains(&d.mac) {
+                continue;
+            }
+            if !d.ip.is_empty() && is_trusted_proxy_target(&d.ip, &proxies) {
+                continue;
+            }
+            let mut v6s: Vec<String> = Vec::new();
+            for raw6 in &d.ipv6 {
+                let Some(IpAddr::V6(v6)) = valid_lan_ip_any(raw6) else {
+                    continue;
+                };
+                // Skip link-local fe80::/10 so NDP/RA/DHCPv6 control traffic is never limited/blocked.
+                let seg0 = v6.segments()[0];
+                if (0xfe80..=0xfebf).contains(&seg0) {
+                    continue;
+                }
+                let s6 = v6.to_string();
+                if is_trusted_proxy_target(&s6, &proxies) {
+                    continue;
+                }
+                if !v6s.contains(&s6) {
+                    v6s.push(s6);
+                }
+            }
+            if v6s.is_empty() {
+                continue;
+            }
+            if !d.mac.is_empty() {
+                by_mac.insert(d.mac, v6s.clone());
+            }
+            if !d.ip.is_empty() {
+                by_v4.insert(d.ip, v6s);
+            }
+        }
+        (by_mac, by_v4)
     }
 
     fn clear_capped_ip(&self, ip: &str) {
@@ -1725,6 +1866,8 @@ impl ZoraDispatcher {
 
             // Collect active group targeted app-block rules (skipping trusted proxies & whitelist).
             let mut grp_app_blocks: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut grp_app_blocks_v6: BTreeSet<(String, String)> = BTreeSet::new();
+            let (dev_v6_by_mac, dev_v6_by_v4) = self.collect_device_ipv6_maps();
             let groups_doc = read_json_object_fresh(&self.state_path("groups.json"));
             if let Some(groups) = groups_doc.get("groups").and_then(Value::as_array) {
                 let sched_doc = read_json_object_fresh(&self.state_path("schedule.json"));
@@ -1768,21 +1911,31 @@ impl ZoraDispatcher {
                             let Some(raw_mac) = m_val.as_str() else {
                                 continue;
                             };
-                            let Some(ip) = resolver.resolve_lan_ipv4(raw_mac, &lan) else {
-                                continue;
-                            };
-                            for app in &apps {
-                                used_apps.insert(app.clone());
-                                grp_app_blocks.insert((ip.clone(), app.clone()));
+                            if let Some(ip) = resolver.resolve_lan_ipv4(raw_mac, &lan) {
+                                for app in &apps {
+                                    used_apps.insert(app.clone());
+                                    grp_app_blocks.insert((ip.clone(), app.clone()));
+                                }
+                            }
+                            if let Some(norm_mac) = normalize_mac(raw_mac) {
+                                if let Some(v6s) = dev_v6_by_mac.get(&norm_mac) {
+                                    for v6 in v6s {
+                                        for app in &apps {
+                                            used_apps.insert(app.clone());
+                                            grp_app_blocks_v6.insert((v6.clone(), app.clone()));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Also gather static IPv4/CIDR signatures from `apps.json` (`sigs[].ip`) so apps
+            // Also gather static IPv4 & IPv6 CIDR signatures from `apps.json` (`sigs[].ip`) so apps
             // configured with static IP signatures work in `zora_tag` even before `app_ips.json` learns them.
             let mut app_sig_ips: HashMap<String, Vec<String>> = HashMap::new();
+            let mut app_sig_ips_v6: HashMap<String, Vec<String>> = HashMap::new();
             if let Some(apps_arr) = apps_doc.get("apps").and_then(Value::as_array) {
                 for app_obj in apps_arr {
                     let Some(name) = app_obj
@@ -1794,10 +1947,14 @@ impl ZoraDispatcher {
                         continue;
                     };
                     if let Some(sigs) = app_obj.get("sigs").and_then(Value::as_array) {
-                        let entry = app_sig_ips.entry(name.to_ascii_lowercase()).or_default();
+                        let key = name.to_ascii_lowercase();
+                        let entry = app_sig_ips.entry(key.clone()).or_default();
+                        let entry_v6 = app_sig_ips_v6.entry(key).or_default();
                         for sig in sigs {
                             if let Some(raw_ip) = sig.get("ip").and_then(Value::as_str) {
-                                if let Some(norm) = normalize_ip_or_cidr(raw_ip) {
+                                if let Some(norm6) = normalize_ipv6_or_cidr(raw_ip) {
+                                    entry_v6.push(norm6);
+                                } else if let Some(norm) = normalize_ip_or_cidr(raw_ip) {
                                     if !norm.contains(':') && !norm.ends_with("/0") {
                                         entry.push(norm);
                                     }
@@ -1809,6 +1966,7 @@ impl ZoraDispatcher {
             }
 
             let mut app_set_names: HashMap<String, String> = HashMap::new();
+            let mut app_set_names_v6: HashMap<String, String> = HashMap::new();
             let mut used_set_names: HashSet<String> = HashSet::new();
             for app in &used_apps {
                 let mut raw_ips: Vec<String> = app_ips_doc
@@ -1842,79 +2000,199 @@ impl ZoraDispatcher {
                     ));
                     app_set_names.insert(app.clone(), sname);
                 }
+
+                let mut raw_ips_v6: Vec<String> = app_ips_doc
+                    .get(app)
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(normalize_ipv6_or_cidr)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(sig_v6s) = app_sig_ips_v6.get(&app.to_ascii_lowercase()) {
+                    raw_ips_v6.extend(sig_v6s.iter().cloned());
+                }
+                let ips_v6 = validate_nft_v6_elements(&raw_ips_v6).unwrap_or_default();
+                if !ips_v6.is_empty() {
+                    let base = set_name_for(app, &app_ids);
+                    let max_v6_base = MAX_NFT_IDENT_LEN.saturating_sub(3);
+                    let base_v6 = format!("{}_v6", &base[..base.len().min(max_v6_base)]);
+                    let mut sname_v6 = base_v6.clone();
+                    let mut suffix = 2u32;
+                    while !used_set_names.insert(sname_v6.clone()) {
+                        let tail = format!("_{suffix}_v6");
+                        let max_b = MAX_NFT_IDENT_LEN.saturating_sub(tail.len());
+                        sname_v6 = format!("{}{}", &base[..base.len().min(max_b)], tail);
+                        suffix = suffix.saturating_add(1);
+                    }
+                    set_defs.push(format!(
+                        "\tset {sname_v6} {{\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\telements = {{ {} }}\n\t}}",
+                        ips_v6.join(", ")
+                    ));
+                    app_set_names_v6.insert(app.clone(), sname_v6);
+                }
             }
 
             let trusted_proxies =
                 load_trusted_proxy_cidrs(&self.state_path("trusted_proxies.json"));
             for r in active_rules {
-                let rip = r
+                let rip_parsed = r
                     .get("ip")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .and_then(normalize_ip_or_cidr)
-                    .filter(|s| !s.contains(':') && !s.ends_with("/0"));
+                    .and_then(normalize_ip_or_cidr_family)
+                    .filter(|(s, _)| !s.ends_with("/0"));
                 let raw_app = r.get("app").and_then(Value::as_str).unwrap_or("");
                 let rapp = sanitize_nft_comment(raw_app);
-                let mut conds: Vec<String> = Vec::new();
-                if let Some(ref ip_s) = rip {
-                    conds.push(format!("ip saddr {ip_s}"));
-                }
+                let action = r.get("action").and_then(Value::as_str).unwrap_or("dscp");
+                let raw_dscp = r
+                    .get("dscp")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cs1")
+                    .to_ascii_lowercase();
+                let dscp = if is_valid_dscp(&raw_dscp) {
+                    raw_dscp
+                } else {
+                    "cs1".to_string()
+                };
                 let matched_set = if !raw_app.is_empty() {
                     app_set_names.get(raw_app).or_else(|| app_set_names.get(&rapp))
                 } else {
                     None
                 };
-                if !raw_app.is_empty() {
-                    if let Some(sname) = matched_set {
-                        conds.push(format!("ip daddr @{sname}"));
-                    } else {
-                        conds.push("ip daddr 0.0.0.0/32".to_string());
+                let matched_set_v6 = if !raw_app.is_empty() {
+                    app_set_names_v6
+                        .get(raw_app)
+                        .or_else(|| app_set_names_v6.get(&rapp))
+                } else {
+                    None
+                };
+
+                // Helper closure to emit a single IPv6 device/app rule cleanly.
+                let emit_v6_rule = |client_v6: Option<&str>,
+                                    allow_placeholder: bool,
+                                    block_lines: &mut Vec<String>,
+                                    dscp_lines: &mut Vec<String>| {
+                    let mut conds6: Vec<String> = Vec::new();
+                    if let Some(ip6) = client_v6 {
+                        conds6.push(format!("ip6 saddr {ip6}"));
                     }
-                }
-                if conds.is_empty() {
-                    continue;
-                }
-                let label = sanitize_nft_comment(&format!(
-                    "{}{}",
-                    if rapp.is_empty() { "device" } else { &rapp },
-                    rip.as_ref().map(|i| format!("@{i}")).unwrap_or_default()
-                ));
-                let action = r.get("action").and_then(Value::as_str).unwrap_or("dscp");
-                if action == "block" {
-                    if rip
-                        .as_deref()
-                        .is_some_and(|ip_s| is_trusted_proxy_target(ip_s, &trusted_proxies))
-                    {
-                        continue;
-                    }
-                    let cmt = sanitize_nft_comment(&format!("block:{label}"));
-                    block_lines.push(format!(
-                        "\t\t{} counter drop comment \"{cmt}\"",
-                        conds.join(" ")
-                    ));
-                    if let Some(ref ip_s) = rip {
-                        if let Some(sname) = matched_set {
-                            block_lines.push(format!(
-                                "\t\tip saddr @{sname} ip daddr {ip_s} counter drop comment \"{cmt}\""
-                            ));
+                    if !raw_app.is_empty() {
+                        if let Some(sname6) = matched_set_v6 {
+                            conds6.push(format!("ip6 daddr @{sname6}"));
+                        } else if allow_placeholder {
+                            conds6.push("ip6 daddr ::/128".to_string());
+                        } else {
+                            return;
                         }
                     }
-                } else {
-                    let raw_dscp = r
-                        .get("dscp")
-                        .and_then(Value::as_str)
-                        .unwrap_or("cs1")
-                        .to_ascii_lowercase();
-                    let dscp = if is_valid_dscp(&raw_dscp) {
-                        raw_dscp
-                    } else {
-                        "cs1".to_string()
-                    };
-                    let cmt = sanitize_nft_comment(&format!("qos:{label}"));
-                    dscp_lines.push(format!(
-                        "\t\t{} ip dscp set {dscp} counter comment \"{cmt}\"",
-                        conds.join(" ")
+                    if conds6.is_empty() {
+                        return;
+                    }
+                    let label6 = sanitize_nft_comment(&format!(
+                        "{}{}",
+                        if rapp.is_empty() { "device" } else { &rapp },
+                        client_v6.map(|i| format!("@{i}")).unwrap_or_default()
                     ));
+                    if action == "block" {
+                        if client_v6
+                            .is_some_and(|ip6| is_trusted_proxy_target(ip6, &trusted_proxies))
+                        {
+                            return;
+                        }
+                        let cmt6 = sanitize_nft_comment(&format!("block:{label6}"));
+                        block_lines.push(format!(
+                            "\t\t{} counter drop comment \"{cmt6}\"",
+                            conds6.join(" ")
+                        ));
+                        if let (Some(ip6), Some(sname6)) = (client_v6, matched_set_v6) {
+                            block_lines.push(format!(
+                                "\t\tip6 saddr @{sname6} ip6 daddr {ip6} counter drop comment \"{cmt6}\""
+                            ));
+                        }
+                    } else {
+                        let cmt6 = sanitize_nft_comment(&format!("qos:{label6}"));
+                        dscp_lines.push(format!(
+                            "\t\t{} ip6 dscp set {dscp} counter comment \"{cmt6}\"",
+                            conds6.join(" ")
+                        ));
+                    }
+                };
+
+                match rip_parsed {
+                    // Explicit IPv6 device/CIDR-scoped rule.
+                    Some((ref ip6_s, true)) => {
+                        emit_v6_rule(
+                            Some(ip6_s.as_str()),
+                            true,
+                            &mut block_lines,
+                            &mut dscp_lines,
+                        );
+                    }
+                    // IPv4-scoped rule or app-wide rule (None).
+                    other => {
+                        let rip = other.map(|(ip4, _)| ip4);
+                        let mut conds: Vec<String> = Vec::new();
+                        if let Some(ref ip_s) = rip {
+                            conds.push(format!("ip saddr {ip_s}"));
+                        }
+                        if !raw_app.is_empty() {
+                            if let Some(sname) = matched_set {
+                                conds.push(format!("ip daddr @{sname}"));
+                            } else if rip.is_some() || matched_set_v6.is_none() {
+                                conds.push("ip daddr 0.0.0.0/32".to_string());
+                            }
+                        }
+                        if !conds.is_empty() {
+                            let label = sanitize_nft_comment(&format!(
+                                "{}{}",
+                                if rapp.is_empty() { "device" } else { &rapp },
+                                rip.as_ref().map(|i| format!("@{i}")).unwrap_or_default()
+                            ));
+                            if action == "block" {
+                                if !rip.as_deref().is_some_and(|ip_s| {
+                                    is_trusted_proxy_target(ip_s, &trusted_proxies)
+                                }) {
+                                    let cmt = sanitize_nft_comment(&format!("block:{label}"));
+                                    block_lines.push(format!(
+                                        "\t\t{} counter drop comment \"{cmt}\"",
+                                        conds.join(" ")
+                                    ));
+                                    if let Some(ref ip_s) = rip {
+                                        if let Some(sname) = matched_set {
+                                            block_lines.push(format!(
+                                                "\t\tip saddr @{sname} ip daddr {ip_s} counter drop comment \"{cmt}\""
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else {
+                                let cmt = sanitize_nft_comment(&format!("qos:{label}"));
+                                dscp_lines.push(format!(
+                                    "\t\t{} ip dscp set {dscp} counter comment \"{cmt}\"",
+                                    conds.join(" ")
+                                ));
+                            }
+                        }
+
+                        // Matching IPv6 emission for app-wide rules or IPv4 devices with known sibling IPv6s.
+                        if let Some(ref ip4) = rip {
+                            if let Some(sibs) = dev_v6_by_v4.get(ip4) {
+                                for sib_v6 in sibs {
+                                    emit_v6_rule(
+                                        Some(sib_v6.as_str()),
+                                        false,
+                                        &mut block_lines,
+                                        &mut dscp_lines,
+                                    );
+                                }
+                            }
+                        } else if matched_set_v6.is_some() {
+                            emit_v6_rule(None, false, &mut block_lines, &mut dscp_lines);
+                        }
+                    }
                 }
             }
 
@@ -1938,6 +2216,28 @@ impl ZoraDispatcher {
                 } else {
                     block_lines.push(format!(
                         "\t\tip saddr {ip_s} ip daddr 0.0.0.0/32 counter drop comment \"{cmt}\""
+                    ));
+                }
+            }
+            for (ip6_s, raw_app) in grp_app_blocks_v6 {
+                if is_trusted_proxy_target(&ip6_s, &trusted_proxies) {
+                    continue;
+                }
+                let rapp = sanitize_nft_comment(&raw_app);
+                let matched_set_v6 = app_set_names_v6
+                    .get(&raw_app)
+                    .or_else(|| app_set_names_v6.get(&rapp));
+                let cmt = sanitize_nft_comment(&format!("qos:grp-app@{ip6_s}"));
+                if let Some(sname6) = matched_set_v6 {
+                    block_lines.push(format!(
+                        "\t\tip6 saddr {ip6_s} ip6 daddr @{sname6} counter drop comment \"{cmt}\""
+                    ));
+                    block_lines.push(format!(
+                        "\t\tip6 saddr @{sname6} ip6 daddr {ip6_s} counter drop comment \"{cmt}\""
+                    ));
+                } else {
+                    block_lines.push(format!(
+                        "\t\tip6 saddr {ip6_s} ip6 daddr ::/128 counter drop comment \"{cmt}\""
                     ));
                 }
             }
@@ -1978,12 +2278,17 @@ impl ZoraDispatcher {
         let block_cnt = block_lines.len();
         if !block_lines.is_empty() {
             let tp_v4 = self.trusted_proxy_v4_list();
+            let tp_v6 = self.trusted_proxy_v6_list();
             lines.push(String::new());
             lines.push("\tchain pre {".to_string());
             lines.push("\t\ttype filter hook prerouting priority -160; policy accept;".to_string());
             for tp in tp_v4 {
                 lines.push(format!("\t\tip saddr {tp} return"));
                 lines.push(format!("\t\tip daddr {tp} return"));
+            }
+            for tp in tp_v6 {
+                lines.push(format!("\t\tip6 saddr {tp} return"));
+                lines.push(format!("\t\tip6 daddr {tp} return"));
             }
             lines.extend(block_lines);
             lines.push("\t}".to_string());
@@ -2131,6 +2436,58 @@ fn normalize_ipv4(raw: &str) -> Option<String> {
     raw.trim().parse::<Ipv4Addr>().ok().map(|ip| ip.to_string())
 }
 
+fn normalize_ip_addr(raw: &str) -> Option<String> {
+    let mut trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(inner) = rest.strip_suffix(']') {
+            trimmed = inner.trim();
+        }
+    }
+    trimmed.parse::<IpAddr>().ok().map(|ip| ip.to_string())
+}
+
+fn normalize_ipv6_or_cidr(raw: &str) -> Option<String> {
+    let (norm, is_v6) = normalize_ip_or_cidr_family(raw)?;
+    if is_v6 && !norm.ends_with("/0") {
+        Some(norm)
+    } else {
+        None
+    }
+}
+
+fn valid_lan_ip_any(s: &str) -> Option<IpAddr> {
+    let mut trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(inner) = rest.strip_suffix(']') {
+            trimmed = inner.trim();
+        }
+    }
+    let addr: IpAddr = trimmed.parse().ok()?;
+    match addr {
+        IpAddr::V4(v4) => {
+            let [a, _, _, _] = v4.octets();
+            if a == 0 || a == 127 || a >= 224 {
+                return None;
+            }
+            Some(IpAddr::V4(v4))
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.to_ipv4_mapped().is_some()
+            {
+                return None;
+            }
+            Some(IpAddr::V6(v6))
+        }
+    }
+}
+
+fn normalize_ip_any(raw: &str) -> Option<String> {
+    valid_lan_ip_any(raw).map(|ip| ip.to_string())
+}
+
 /// Strictly validate an `app_ips.json` element for `reconcile_honk_bypass`:
 /// must be a canonical IPv4 or IPv4/CIDR (non-`/0`, non-unspecified) with zero
 /// control chars/braces/parens, and must not overlap the RFC 2544 fake-IP range (`198.18.0.0/15`).
@@ -2186,11 +2543,7 @@ fn validate_dnsmasq_upstream(raw: &str) -> Option<String> {
 }
 
 fn valid_lan_ip(raw: &str, lan: &LanInfo) -> Option<String> {
-    let addr: Ipv4Addr = raw.trim().parse().ok()?;
-    let [a, _, _, _] = addr.octets();
-    if a == 0 || a == 127 || a >= 224 {
-        return None;
-    }
+    let addr = valid_lan_ip_any(raw)?;
     let norm = addr.to_string();
     if norm == lan.primary_ip {
         return None;
@@ -2354,13 +2707,21 @@ fn build_limit_nft_script(
     let mut fwd_lines: Vec<String> = Vec::new();
     let mut in_lines: Vec<String> = Vec::new();
     let mut out_lines: Vec<String> = Vec::new();
+    let mut has_v6_fwd = false;
+    let mut has_v6_in = false;
+    let mut has_v6_out = false;
+    let mut seen_target_ips: HashSet<String> = HashSet::new();
     let mut active_cnt = 0usize;
 
     for r in rules {
         let raw_ip = r.get("ip").and_then(Value::as_str).unwrap_or("");
-        let Some(ip) = valid_lan_ip(raw_ip, lan) else {
+        let Some(primary_addr) = valid_lan_ip_any(raw_ip) else {
             continue;
         };
+        let primary_str = primary_addr.to_string();
+        if primary_str == lan.primary_ip {
+            continue;
+        }
         if !limit_rule_schedule_active(r, now) {
             continue;
         }
@@ -2368,32 +2729,90 @@ fn build_limit_nft_script(
         let dn = val_as_f64(r.get("down_mbps"));
         let ct_lim = val_as_u64(r.get("ct_limit"));
 
-        if ct_lim > 0 && capped.contains(&ip) {
-            fwd_lines.push(format!(
-                "\t\tip saddr {ip} ct state new counter drop comment \"zora-ctcap:{ip}\""
-            ));
-            in_lines.push(format!(
-                "\t\tiifname {dev_expr} ip saddr {ip} ip daddr != {rip_expr} ct state new counter drop comment \"zora-ctcap:{ip}\""
-            ));
-            active_cnt += 1;
+        let mut targets: Vec<IpAddr> = vec![primary_addr];
+        if let Some(v6_arr) = r.get("ipv6").and_then(Value::as_array) {
+            for item in v6_arr {
+                if let Some(raw6) = item.as_str() {
+                    if let Some(IpAddr::V6(v6)) = valid_lan_ip_any(raw6) {
+                        targets.push(IpAddr::V6(v6));
+                    }
+                }
+            }
         }
-        if let Some((kb, burst)) = clamp_nft_rate_kbytes(up) {
-            fwd_lines.push(format!(
-                "\t\tip saddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:up:{ip}\""
-            ));
-            in_lines.push(format!(
-                "\t\tiifname {dev_expr} ip saddr {ip} ip daddr != {rip_expr} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:up:{ip}\""
-            ));
-            active_cnt += 1;
-        }
-        if let Some((kb, burst)) = clamp_nft_rate_kbytes(dn) {
-            fwd_lines.push(format!(
-                "\t\tip daddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:dn:{ip}\""
-            ));
-            out_lines.push(format!(
-                "\t\toifname {dev_expr} ip daddr {ip} ip saddr != {rip_expr} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:dn:{ip}\""
-            ));
-            active_cnt += 1;
+
+        let primary_capped = capped.contains(&primary_str);
+        for target in targets {
+            let ip = target.to_string();
+            if !seen_target_ips.insert(ip.clone()) {
+                continue;
+            }
+            let is_capped = primary_capped || capped.contains(&ip);
+            match target {
+                IpAddr::V4(_) => {
+                    if ct_lim > 0 && is_capped {
+                        fwd_lines.push(format!(
+                            "\t\tip saddr {ip} ct state new counter drop comment \"zora-ctcap:{ip}\""
+                        ));
+                        in_lines.push(format!(
+                            "\t\tiifname {dev_expr} ip saddr {ip} ip daddr != {rip_expr} ct state new counter drop comment \"zora-ctcap:{ip}\""
+                        ));
+                        active_cnt += 1;
+                    }
+                    if let Some((kb, burst)) = clamp_nft_rate_kbytes(up) {
+                        fwd_lines.push(format!(
+                            "\t\tip saddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:up:{ip}\""
+                        ));
+                        in_lines.push(format!(
+                            "\t\tiifname {dev_expr} ip saddr {ip} ip daddr != {rip_expr} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:up:{ip}\""
+                        ));
+                        active_cnt += 1;
+                    }
+                    if let Some((kb, burst)) = clamp_nft_rate_kbytes(dn) {
+                        fwd_lines.push(format!(
+                            "\t\tip daddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:dn:{ip}\""
+                        ));
+                        out_lines.push(format!(
+                            "\t\toifname {dev_expr} ip daddr {ip} ip saddr != {rip_expr} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:dn:{ip}\""
+                        ));
+                        active_cnt += 1;
+                    }
+                }
+                IpAddr::V6(_) => {
+                    if ct_lim > 0 && is_capped {
+                        fwd_lines.push(format!(
+                            "\t\tip6 saddr {ip} ct state new counter drop comment \"zora-ctcap:{ip}\""
+                        ));
+                        in_lines.push(format!(
+                            "\t\tiifname {dev_expr} ip6 saddr {ip} ct state new counter drop comment \"zora-ctcap:{ip}\""
+                        ));
+                        has_v6_fwd = true;
+                        has_v6_in = true;
+                        active_cnt += 1;
+                    }
+                    if let Some((kb, burst)) = clamp_nft_rate_kbytes(up) {
+                        fwd_lines.push(format!(
+                            "\t\tip6 saddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:up:{ip}\""
+                        ));
+                        in_lines.push(format!(
+                            "\t\tiifname {dev_expr} ip6 saddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:up:{ip}\""
+                        ));
+                        has_v6_fwd = true;
+                        has_v6_in = true;
+                        active_cnt += 1;
+                    }
+                    if let Some((kb, burst)) = clamp_nft_rate_kbytes(dn) {
+                        fwd_lines.push(format!(
+                            "\t\tip6 daddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:dn:{ip}\""
+                        ));
+                        out_lines.push(format!(
+                            "\t\toifname {dev_expr} ip6 daddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:dn:{ip}\""
+                        ));
+                        has_v6_fwd = true;
+                        has_v6_out = true;
+                        active_cnt += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -2420,6 +2839,9 @@ fn build_limit_nft_script(
             "\t\tip saddr { 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12 } ip daddr { 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 224.0.0.0/4, 255.255.255.255 } return"
                 .to_string(),
         );
+        if has_v6_fwd {
+            lines.push("\t\tip6 daddr { ::1, fe80::/10, ff00::/8 } return".to_string());
+        }
         lines.extend(fwd_lines);
     }
     lines.push("\t}".to_string());
@@ -2430,6 +2852,9 @@ fn build_limit_nft_script(
             "\t\tip daddr { 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 224.0.0.0/4, 255.255.255.255 } return"
                 .to_string(),
         );
+        if has_v6_in {
+            lines.push("\t\tip6 daddr { ::1, fe80::/10, ff00::/8 } return".to_string());
+        }
         lines.extend(in_lines);
     }
     lines.push("\t}".to_string());
@@ -2440,6 +2865,9 @@ fn build_limit_nft_script(
             "\t\tip saddr { 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 224.0.0.0/4, 255.255.255.255 } return"
                 .to_string(),
         );
+        if has_v6_out {
+            lines.push("\t\tip6 saddr { ::1, fe80::/10, ff00::/8 } return".to_string());
+        }
         lines.extend(out_lines);
     }
     lines.push("\t}".to_string());
@@ -2931,7 +3359,8 @@ fn render_game_branch(ip: &str, dscp: &str, br: &GameBranch, tag: &str) -> Strin
         Some(format!("{l4} dport {op}{body}"))
     };
 
-    let mut parts = vec![format!("ip saddr {ip}"), format!("meta l4proto {l4}")];
+    let fam = if ip.contains(':') { "ip6" } else { "ip" };
+    let mut parts = vec![format!("{fam} saddr {ip}"), format!("meta l4proto {l4}")];
     if let Some(lv) = br.len_val.filter(|&v| v > 0) {
         parts.push(format!(
             "meta length {} {lv}",
@@ -2944,7 +3373,7 @@ fn render_game_branch(ip: &str, dscp: &str, br: &GameBranch, tag: &str) -> Strin
     if let Some(ne) = set_expr(&br.neg, "!= ") {
         parts.push(ne);
     }
-    parts.push(format!("ip dscp set {dscp}"));
+    parts.push(format!("{fam} dscp set {dscp}"));
     parts.push(format!("counter comment \"{}\"", sanitize_nft_comment(tag)));
     parts.join(" ")
 }
@@ -2969,7 +3398,7 @@ fn parse_game_devices(raw: &Value, default_mode: &str) -> Result<Vec<Value>, Str
                         if raw_ip.trim().is_empty() {
                             continue;
                         }
-                        let Some(nip) = normalize_ipv4(raw_ip) else {
+                        let Some(nip) = normalize_ip_any(raw_ip) else {
                             return Err(format!("invalid device IP: {raw_ip}"));
                         };
                         let dscp = match obj.get("dscp") {
@@ -3027,7 +3456,7 @@ fn parse_game_devices(raw: &Value, default_mode: &str) -> Result<Vec<Value>, Str
                         if s.trim().is_empty() {
                             continue;
                         }
-                        let Some(nip) = normalize_ipv4(&s) else {
+                        let Some(nip) = normalize_ip_any(&s) else {
                             return Err(format!("invalid device IP: {s}"));
                         };
                         if !seen_ip_dscp.insert((nip.clone(), GAME_DSCP.to_string())) {
@@ -3051,7 +3480,7 @@ fn parse_game_devices(raw: &Value, default_mode: &str) -> Result<Vec<Value>, Str
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|p| !p.is_empty())
             {
-                let Some(nip) = normalize_ipv4(ip) else {
+                let Some(nip) = normalize_ip_any(ip) else {
                     return Err(format!("invalid device IP: {ip}"));
                 };
                 if seen_ip_dscp.insert((nip.clone(), GAME_DSCP.to_string())) {
@@ -3148,6 +3577,14 @@ fn render_game_qos_rules(
         "\t\tmeta l4proto udp udp dport { 53, 123 } ip dscp set ef counter comment \"cat:realtime\""
             .to_string(),
     );
+    lines.push(
+        "\t\tmeta l4proto tcp tcp dport { 873, 22, 21 } ip6 dscp set cs1 counter comment \"cat:bulk6\""
+            .to_string(),
+    );
+    lines.push(
+        "\t\tmeta l4proto udp udp dport { 53, 123 } ip6 dscp set ef counter comment \"cat:realtime6\""
+            .to_string(),
+    );
 
     let cfg_mode = cfg
         .get("mode")
@@ -3166,7 +3603,7 @@ fn render_game_qos_rules(
             let Some(ip) = dev
                 .get("ip")
                 .and_then(Value::as_str)
-                .and_then(normalize_ipv4)
+                .and_then(normalize_ip_any)
             else {
                 continue;
             };
@@ -4754,5 +5191,203 @@ mod tests {
             validate_honk_bypass_entry("203.0.113.0/24").as_deref(),
             Some("203.0.113.0/24")
         );
+    }
+
+    #[test]
+    fn test_build_limit_nft_script_emits_ipv4_and_ipv6_rules() {
+        // valid_lan_ip_any accepts valid LAN IPv4 and unicast IPv6, rejects special/loopback/multicast.
+        assert_eq!(
+            valid_lan_ip_any("192.168.1.50"),
+            Some("192.168.1.50".parse().unwrap())
+        );
+        assert_eq!(
+            valid_lan_ip_any("2001:db8:1::50"),
+            Some("2001:db8:1::50".parse().unwrap())
+        );
+        assert_eq!(
+            valid_lan_ip_any("[fd00::50]"),
+            Some("fd00::50".parse().unwrap())
+        );
+        assert_eq!(valid_lan_ip_any("127.0.0.1"), None);
+        assert_eq!(valid_lan_ip_any("::1"), None);
+        assert_eq!(valid_lan_ip_any("::"), None);
+        assert_eq!(valid_lan_ip_any("ff02::1"), None);
+
+        let lan = LanInfo::new(
+            "br-lan".to_string(),
+            "192.168.1.1".to_string(),
+            vec!["br-lan".to_string()],
+            vec!["192.168.1.0/24".to_string()],
+        );
+        let rules = vec![
+            json!({
+                "ip": "192.168.1.50",
+                "ipv6": ["2001:db8:1::50"],
+                "up_mbps": 10,
+                "down_mbps": 20,
+                "ct_limit": 200,
+                "enabled": true,
+            }),
+            json!({
+                "ip": "fd12:3456:789a::99",
+                "up_mbps": 8,
+                "down_mbps": 16,
+                "ct_limit": 150,
+                "enabled": true,
+            }),
+        ];
+        let mut capped = BTreeSet::new();
+        capped.insert("192.168.1.50".to_string());
+        capped.insert("fd12:3456:789a::99".to_string());
+
+        let nft_path = Path::new("/tmp/92-zora-limit.nft");
+        let (maybe_script, active_cnt) =
+            build_limit_nft_script(&rules, &lan, 1_767_000_000, &capped, nft_path);
+        let script = maybe_script.expect("limit script must be generated");
+        // 3 devices (v4 + sibling v6 + explicit v6) x 3 rules (ctcap + up + dn) = 9
+        assert_eq!(active_cnt, 9);
+
+        // IPv4 rules intact
+        assert!(script.contains("ip saddr 192.168.1.50 ct state new counter drop comment \"zora-ctcap:192.168.1.50\""));
+        assert!(script.contains("ip saddr 192.168.1.50 limit rate over 1250 kbytes/second burst 625 kbytes counter drop comment \"zora-lim:up:192.168.1.50\""));
+        assert!(script.contains("ip daddr 192.168.1.50 limit rate over 2500 kbytes/second burst 1250 kbytes counter drop comment \"zora-lim:dn:192.168.1.50\""));
+
+        // Sibling IPv6 rules emitted cleanly alongside IPv4
+        assert!(script.contains("ip6 saddr 2001:db8:1::50 ct state new counter drop comment \"zora-ctcap:2001:db8:1::50\""));
+        assert!(script.contains("iifname \"br-lan\" ip6 saddr 2001:db8:1::50 ct state new counter drop comment \"zora-ctcap:2001:db8:1::50\""));
+        assert!(script.contains("ip6 saddr 2001:db8:1::50 limit rate over 1250 kbytes/second burst 625 kbytes counter drop comment \"zora-lim:up:2001:db8:1::50\""));
+        assert!(script.contains("ip6 daddr 2001:db8:1::50 limit rate over 2500 kbytes/second burst 1250 kbytes counter drop comment \"zora-lim:dn:2001:db8:1::50\""));
+        assert!(script.contains("oifname \"br-lan\" ip6 daddr 2001:db8:1::50 limit rate over 2500 kbytes/second burst 1250 kbytes counter drop comment \"zora-lim:dn:2001:db8:1::50\""));
+
+        // Explicit IPv6 rule emitted cleanly
+        assert!(script.contains("ip6 saddr fd12:3456:789a::99 ct state new counter drop comment \"zora-ctcap:fd12:3456:789a::99\""));
+        assert!(script.contains("ip6 saddr fd12:3456:789a::99 limit rate over 1000 kbytes/second burst 500 kbytes counter drop comment \"zora-lim:up:fd12:3456:789a::99\""));
+        assert!(script.contains("ip6 daddr fd12:3456:789a::99 limit rate over 2000 kbytes/second burst 1000 kbytes counter drop comment \"zora-lim:dn:fd12:3456:789a::99\""));
+
+        // IPv6 local/link-local/multicast bypass guards emitted in all chains
+        assert!(script.contains("ip6 daddr { ::1, fe80::/10, ff00::/8 } return"));
+        assert!(script.contains("ip6 saddr { ::1, fe80::/10, ff00::/8 } return"));
+    }
+
+    #[tokio::test]
+    async fn test_build_zora_tag_ruleset_emits_ipv6_dscp_appblock_and_game_qos() {
+        let td = TestDir::new("zora-tag-ipv6");
+        let d = build_dispatcher(&td, false).await;
+
+        // Seed trusted proxy (both IPv4 and IPv6), apps with static v4+v6 sigs, and learned v4+v6 app_ips.
+        write_json_atomic(
+            &td.state_dir().join("trusted_proxies.json"),
+            &json!({"192.168.1.2": true, "fd00::2": true}),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &td.state_dir().join("apps.json"),
+            &json!({
+                "apps": [
+                    {
+                        "id": 9,
+                        "name": "Zoom",
+                        "class": "video",
+                        "sigs": [
+                            { "ip": "170.114.0.0/16" },
+                            { "ip": "2620:123:2000::/48" }
+                        ]
+                    },
+                    {
+                        "id": 11,
+                        "name": "TikTok",
+                        "class": "social"
+                    }
+                ]
+            }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &td.state_dir().join("app_ips.json"),
+            &json!({
+                "Zoom": ["2620:123:2001::10", "2620:123:2001::11"],
+                "TikTok": ["161.117.0.1", "2606:4700:10::1"]
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        // App-wide DSCP EF for Zoom (should emit both v4 and v6 DSCP rules),
+        // device-scoped IPv6 block for TikTok, and reject blocking trusted IPv6 proxy.
+        assert_eq!(
+            d.rpc_qosadd(&json!({"ip": "fd00::2", "app": "TikTok", "dscp": "block"}))
+                .await["success"],
+            false
+        );
+        assert_eq!(
+            d.rpc_qosadd(&json!({"app": "Zoom", "dscp": "ef"}))
+                .await["success"],
+            true
+        );
+        assert_eq!(
+            d.rpc_qosadd(&json!({"ip": "2001:db8:1::60", "app": "TikTok", "dscp": "block"}))
+                .await["success"],
+            true
+        );
+        assert_eq!(
+            d.rpc_qosadd(&json!({"ip": "2001:db8:1::61", "app": "Zoom", "dscp": "af41"}))
+                .await["success"],
+            true
+        );
+
+        // Configure Game QoS with both IPv4 and IPv6 gaming devices.
+        let game_res = d
+            .rpc_gameqosset(&json!({
+                "enabled": true,
+                "devices": [
+                    {"ip": "192.168.1.70", "mode": "ports", "extra_ports": "udp:3074"},
+                    {"ip": "2001:db8:1::70", "mode": "or", "max_len": 512, "extra_ports": "udp:3074 | tcp:8080-8090"}
+                ]
+            }))
+            .await;
+        assert_eq!(game_res["success"], true, "gameqosset failed: {game_res}");
+
+        let (script, game_rules, dscp_cnt, block_cnt) = d.build_zora_tag_ruleset(None);
+        assert!(dscp_cnt >= 3, "expected v4 + v6 + device v6 DSCP rules, got {dscp_cnt}");
+        assert!(block_cnt >= 2, "expected forward + reverse IPv6 app-block rules, got {block_cnt}");
+        assert!(
+            game_rules.iter().any(|r| r.contains("ip6 saddr 2001:db8:1::70")),
+            "expected IPv6 game rule in game_rules: {game_rules:?}"
+        );
+
+        // 1) IPv6 sets with `type ipv6_addr` + `flags interval` alongside IPv4 sets.
+        assert!(script.contains("set s_a9 {\n\t\ttype ipv4_addr\n\t\tflags interval"));
+        assert!(script.contains("set s_a9_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval"));
+        assert!(script.contains("2620:123:2000::/48"));
+        assert!(script.contains("2620:123:2001::10/127"));
+        assert!(script.contains("set s_a11_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval"));
+        assert!(script.contains("2606:4700:10::1"));
+
+        // 2) Trusted proxy IPv6 bypass + IPv6 device-scoped App-Block in `chain pre`.
+        assert!(script.contains("ip6 saddr fd00::2 return"));
+        assert!(script.contains("ip6 daddr fd00::2 return"));
+        assert!(script.contains("ip6 saddr 2001:db8:1::60 ip6 daddr @s_a11_v6 counter drop comment \"block:TikTok@2001:db8:1::60\""));
+        assert!(script.contains("ip6 saddr @s_a11_v6 ip6 daddr 2001:db8:1::60 counter drop comment \"block:TikTok@2001:db8:1::60\""));
+
+        // 3) Baseline `ip6 dscp set cs0` wash precedes IPv6 Game QoS and AppID DSCP rules.
+        let wash_pos = script
+            .find("ip6 dscp set cs0")
+            .expect("ip6 dscp set cs0 wash missing");
+        let app_v6_pos = script
+            .find("ip6 daddr @s_a9_v6 ip6 dscp set ef counter comment \"qos:Zoom\"")
+            .expect("IPv6 app-wide DSCP rule missing");
+        let dev_v6_pos = script
+            .find("ip6 saddr 2001:db8:1::61 ip6 daddr @s_a9_v6 ip6 dscp set af41 counter comment \"qos:Zoom@2001:db8:1::61\"")
+            .expect("IPv6 device-scoped DSCP rule missing");
+        let game_v6_pos = script
+            .find("ip6 saddr 2001:db8:1::70 meta l4proto udp meta length < 512 ip6 dscp set ef")
+            .expect("IPv6 Game QoS small-packet branch missing");
+        assert!(script.contains("ip6 saddr 2001:db8:1::70 meta l4proto udp udp dport 3074 ip6 dscp set ef"));
+        assert!(script.contains("ip6 saddr 2001:db8:1::70 meta l4proto tcp tcp dport 8080-8090 ip6 dscp set ef"));
+        assert!(wash_pos < game_v6_pos, "ip6 dscp wash must precede Game QoS");
+        assert!(wash_pos < app_v6_pos, "ip6 dscp wash must precede AppID DSCP");
+        assert!(wash_pos < dev_v6_pos, "ip6 dscp wash must precede device IPv6 DSCP");
     }
 }
