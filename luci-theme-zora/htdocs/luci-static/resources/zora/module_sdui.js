@@ -451,13 +451,13 @@ function renderBlocksHtml(blocks, opts) {
 				var lbl = pickText(o.label);
 				var sub = pickText(o.sub);
 				var col = toneColorVar(o.tone);
-				return '<div style="padding:8px 10px;border-radius:12px;background:var(--surface-recessed);border:1px solid var(--hairline);min-width:0;display:flex;flex-direction:column;gap:2px;">' +
+				return '<div class="zora-sdui-kpi">' +
 					'<div class="zora-kpi-val mono tabular" style="font-size:16px;' + (col ? ('color:' + col + ';') : '') + '">' + esc(val || '—') + '</div>' +
 					(lbl ? '<div class="zora-kpi-lbl" style="overflow:hidden;text-overflow:ellipsis;">' + esc(lbl) + '</div>' : '') +
 					(sub ? '<div class="zora-kpi-sub mono tabular">' + esc(sub) + '</div>' : '') +
 				'</div>';
 			}).join('');
-			parts.push('<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(88px,1fr));gap:8px;min-width:0;max-width:100%;">' + kpiCols + '</div>');
+			parts.push('<div class="zora-sdui-kpis">' + kpiCols + '</div>');
 		} else if (type === 'kv') {
 			var rows = asArr(b.rows);
 			if (!rows.length) continue;
@@ -468,7 +468,7 @@ function renderBlocksHtml(blocks, opts) {
 				var v = pickText(ro.value);
 				var col = toneColorVar(ro.tone);
 				var monoCls = ro.mono !== false ? ' mono tabular' : '';
-				return '<div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-size:12px;line-height:1.4;min-width:0;">' +
+				return '<div class="zora-sdui-kv-row">' +
 					'<span style="color:var(--ink-muted);flex-shrink:0;max-width:48%;overflow-wrap:anywhere;">' + esc(k) + '</span>' +
 					'<span class="' + monoCls.trim() + '" style="color:' + (col || 'var(--ink-primary)') + ';text-align:right;min-width:0;overflow-wrap:anywhere;">' + esc(v || '—') + '</span>' +
 				'</div>';
@@ -476,7 +476,7 @@ function renderBlocksHtml(blocks, opts) {
 			parts.push(
 				'<div style="display:flex;flex-direction:column;gap:5px;min-width:0;max-width:100%;">' +
 					(kvTitle ? '<div class="zora-mod-ver-sec-lbl">' + esc(kvTitle) + '</div>' : '') +
-					'<div style="display:flex;flex-direction:column;gap:5px;padding:8px 10px;border-radius:12px;background:var(--surface-recessed);border:1px solid var(--hairline);min-width:0;">' + kvRows + '</div>' +
+					'<div class="zora-sdui-kv">' + kvRows + '</div>' +
 				'</div>'
 			);
 		} else if (type === 'list') {
@@ -484,9 +484,9 @@ function renderBlocksHtml(blocks, opts) {
 			var lItems = asArr(b.items);
 			var lBody = '';
 			if (!lItems.length) {
-				lBody = '<div class="z-empty is-inline">' + esc(pickText(b.empty) || L('暂无记录', 'No items')) + '</div>';
+				lBody = '<div class="zora-sdui-empty">' + esc(pickText(b.empty) || L('暂无记录', 'No items')) + '</div>';
 			} else {
-				lBody = '<div class="zora-mod-ver-list">' + lItems.map(function(it) {
+				lBody = '<div class="zora-sdui-list">' + lItems.map(function(it) {
 					var io = asObj(it);
 					var title = pickText(io.title);
 					var meta = pickText(io.meta);
@@ -497,8 +497,8 @@ function renderBlocksHtml(blocks, opts) {
 					}
 					var badgesHtml = renderBadgesHtml(itemBadges);
 					var ip = (canInspect && isSafeInspectIp(io.inspect_ip)) ? String(io.inspect_ip).trim() : '';
-					var attrs = ip ? (' data-sdui-inspect-ip="' + esc(ip) + '" role="button" tabindex="0" style="cursor:pointer;padding:8px 10px;"') : ' style="padding:8px 10px;"';
-					return '<div class="zora-mod-ver-row"' + attrs + '>' +
+					var attrs = ip ? (' data-sdui-inspect-ip="' + esc(ip) + '" role="button" tabindex="0"') : '';
+					return '<div class="zora-sdui-row' + (ip ? ' is-interactive' : '') + '"' + attrs + '>' +
 						'<div class="zora-mod-ver-info">' +
 							'<div class="zora-mod-ver-top">' +
 								'<strong style="min-width:0;overflow-wrap:anywhere;">' + esc(title || '—') + '</strong>' +
