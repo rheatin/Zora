@@ -630,6 +630,7 @@ html[data-zora-mode="dark"] .zora-update-pill, html[data-darkmode="true"] .zora-
 .client-link-badge.is-5g { background: rgba(59, 130, 246, 0.14); color: #60A5FA; }
 .client-link-badge.is-2g { background: rgba(16, 185, 129, 0.13); color: #34D399; }
 .client-link-badge.is-wired { background: var(--surface-recessed); color: var(--ink-secondary); border-color: var(--hairline); }
+.client-link-badge.is-wg { background: color-mix(in srgb, var(--wg-color) 13%, transparent); color: var(--wg-color); border-color: color-mix(in srgb, var(--wg-color) 28%, transparent); }
 .client-link-badge.is-weak { border-color: rgba(239, 68, 68, 0.45); }
 html[data-zora-mode="light"] .client-link-badge.is-6g { color: #7C3AED; }
 html[data-zora-mode="light"] .client-link-badge.is-5g { color: #2563EB; }
@@ -3438,7 +3439,7 @@ html[data-zora-mode="dark"] .zora-pm-drill-item, html[data-darkmode="true"] .zor
 /* Exact Event Content */
 .zora-ut-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 6.5px 8px 6.5px 2px; }
 .zora-ut-ident { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 6px; }
-.zora-ut-name { font-size: var(--fs-base); font-weight: 500; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zora-ut-name { min-width: 0; font-size: var(--fs-base); font-weight: 500; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .zora-ut-row.is-offline .zora-ut-name { color: var(--ink-secondary); }
 .zora-ut-ip { font-size: var(--fs-xs); font-weight: 400; color: var(--ink-muted); white-space: nowrap; flex-shrink: 0; }
 .zora-ut-meta { display: flex; align-items: center; gap: 6px; flex-shrink: 0; margin-left: auto; }
@@ -3450,7 +3451,7 @@ html[data-zora-mode="dark"] .zora-pm-drill-item, html[data-darkmode="true"] .zor
 .zora-ut-bdelta.is-online { color: var(--ok); }
 .zora-ut-bdelta.is-offline { color: var(--ink-muted); }
 .zora-ut-mini-list { display: flex; flex-direction: column; gap: 0; }
-.zora-ut-mini-row { position: relative; display: flex; align-items: center; gap: 6px; padding: 5.5px 6px; border-radius: 10px; background: transparent; border: none; cursor: pointer; transition: background-color 140ms var(--ease-out); }
+.zora-ut-mini-row { position: relative; display: flex; align-items: center; gap: 6px; min-width: 0; padding: 5.5px 6px; border-radius: 10px; background: transparent; border: none; cursor: pointer; transition: background-color 140ms var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {
 	.zora-ut-mini-row:hover { background: var(--surface-recessed-hover); }
 }
