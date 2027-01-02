@@ -1427,7 +1427,7 @@ html[data-zora-mode="dark"] .zora-toggle-chip.is-on, html[data-darkmode="true"] 
 @media (prefers-reduced-motion: reduce) {
 	.seg-control .seg-thumb, .zora-dh-seg .seg-thumb, .zora-settings-pills .seg-thumb { transition: none; }
 }
-.badge-pill, .status-pill { display: inline-flex; align-items: center; vertical-align: middle; gap: 4px; height: 20px; min-height: 20px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; padding: 0 8px; border-radius: 999px; font-size: var(--fs-pill); font-weight: var(--fw-semibold); line-height: 1.3; text-box: trim-both cap alphabetic; letter-spacing: 0.012em; background: var(--surface-recessed); border: 0; box-shadow: none; color: var(--ink-secondary); white-space: nowrap; flex-shrink: 0; }
+.badge-pill, .status-pill { display: inline-flex; align-items: center; vertical-align: middle; gap: 4px; height: 20px; min-height: 20px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; padding: 0 8px; border-radius: 999px; font-size: var(--fs-pill); font-weight: var(--fw-semibold); line-height: 1; letter-spacing: 0.012em; background: var(--surface-recessed); border: 0; box-shadow: none; color: var(--ink-secondary); white-space: nowrap; flex-shrink: 0; }
 :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .badge-pill, :where(html[data-zora-mode="dark"], html[data-darkmode="true"]) .status-pill { background: var(--surface-recessed); border: 0; box-shadow: none; }
 .badge-pill.is-ok, .status-pill.is-ok { background: var(--ok-soft); box-shadow: none; color: var(--ok); }
 .badge-pill.is-warn, .status-pill.is-warn { background: var(--warn-soft); box-shadow: none; color: var(--warn); }
@@ -1445,11 +1445,11 @@ html[data-zora-mode="dark"] .zora-toggle-chip.is-on, html[data-darkmode="true"] 
 .badge-pill.is-dscp-af11 { color: var(--warn); background: color-mix(in srgb, var(--warn) 17%, transparent); font-weight: 600; }
 .badge-pill.is-dscp-cs2 { color: color-mix(in srgb, var(--warn) 82%, var(--ink-muted)); background: color-mix(in srgb, var(--warn) 8%, transparent); font-weight: 500; }
 .badge-pill.is-dscp-cs1 { color: var(--ink-muted); background: rgba(148, 163, 184, 0.10); font-weight: 500; }
-.badge-pill.is-xs { height: 20px; min-height: 20px; padding: 0 6.5px; font-size: var(--fs-pill); line-height: 1.3; }
+.badge-pill.is-xs { height: 20px; min-height: 20px; padding: 0 6.5px; font-size: var(--fs-pill); line-height: 1; }
 /* Canonical Material-First Design System Primitives (.z-status, .z-tag, .z-chip, .z-banner) */
-.z-status { display: inline-flex; align-items: center; vertical-align: middle; gap: 5px; height: 20px; padding: 0 8.5px; border-radius: var(--radius-pill); font-family: inherit; font-size: var(--fs-pill); font-weight: 600; line-height: 1.3; text-box: trim-both cap alphabetic; white-space: nowrap; max-width: 100%; background: var(--surface-recessed); border: 1px solid var(--hairline); box-shadow: none; color: var(--ink-secondary); flex-shrink: 0; }
-/* Trim asymmetric top leading (Segoe UI/SF Pro/PingFang SC) so glyphs center with .z-status-dot; symmetric padding-block shields descenders from overflow: hidden */
-.z-status > span:not(.z-status-dot) { min-width: 0; padding-block: 2.5px; line-height: 1.3; text-box: trim-both cap alphabetic; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.z-status { display: inline-flex; align-items: center; vertical-align: middle; gap: 5px; height: 20px; padding: 0 8.5px; border-radius: var(--radius-pill); font-family: inherit; font-size: var(--fs-pill); font-weight: 600; line-height: 1; white-space: nowrap; max-width: 100%; background: var(--surface-recessed); border: 1px solid var(--hairline); box-shadow: none; color: var(--ink-secondary); flex-shrink: 0; }
+/* Symmetric vertical padding shields descenders from overflow: hidden without shifting CJK ideographs upward */
+.z-status > span:not(.z-status-dot) { min-width: 0; line-height: 1.2; padding-block: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.z-status { appearance: none; -webkit-appearance: none; margin: 0; cursor: pointer; transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {
 	button.z-status:hover:not(:disabled) { background: var(--surface-recessed-hover); border-color: var(--hairline-strong); color: var(--ink-primary); }
@@ -1464,15 +1464,13 @@ button.z-status { appearance: none; -webkit-appearance: none; margin: 0; cursor:
 .z-status.is-danger .z-status-dot { background: var(--danger); box-shadow: 0 0 3.5px color-mix(in srgb, var(--danger) 55%, transparent); }
 .z-status.is-muted { color: var(--ink-muted); }
 .z-status.is-muted .z-status-dot { background: var(--ink-muted); box-shadow: none; }
-.z-tag { display: inline-flex; align-items: center; vertical-align: middle; gap: 4px; height: 20px; padding: 0 7.5px; border-radius: 6px; font-family: inherit; font-size: var(--fs-pill); font-weight: 500; line-height: 1.3; text-box: trim-both cap alphabetic; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; background: var(--surface-recessed); color: var(--ink-secondary); border: 0; flex-shrink: 0; }
-.z-tag > span { text-box: trim-both cap alphabetic; }
+.z-tag { display: inline-flex; align-items: center; vertical-align: middle; gap: 4px; height: 20px; padding: 0 7.5px; border-radius: 6px; font-family: inherit; font-size: var(--fs-pill); font-weight: 500; line-height: 1; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; background: var(--surface-recessed); color: var(--ink-secondary); border: 0; flex-shrink: 0; }
 button.z-tag { appearance: none; -webkit-appearance: none; margin: 0; cursor: pointer; }
 .z-tag.is-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .z-tag.is-app { padding: 0 7.5px 0 4px; gap: 5px; max-width: 152px; }
 .z-tag.is-app > .zora-ico-badge { flex-shrink: 0; }
-.z-tag.is-app > span:not(.zora-ico-badge), .z-tag.is-app > .z-tag-lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-block: 2px; text-box: trim-both cap alphabetic; }
-.z-chip { display: inline-flex; align-items: center; vertical-align: middle; gap: 5px; height: 24px; padding: 0 9px; border-radius: var(--radius-chip); font-size: var(--fs-xs); font-weight: 500; line-height: 1.35; text-box: trim-both cap alphabetic; max-width: 100%; min-width: 0; background: var(--surface-recessed); border: 1px solid var(--hairline); color: var(--ink-primary); transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
-.z-chip > span { text-box: trim-both cap alphabetic; }
+.z-tag.is-app > span:not(.zora-ico-badge), .z-tag.is-app > .z-tag-lbl { min-width: 0; line-height: 1.2; padding-block: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.z-chip { display: inline-flex; align-items: center; vertical-align: middle; gap: 5px; height: 24px; padding: 0 9px; border-radius: var(--radius-chip); font-size: var(--fs-xs); font-weight: 500; line-height: 1; max-width: 100%; min-width: 0; background: var(--surface-recessed); border: 1px solid var(--hairline); color: var(--ink-primary); transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
 .z-chip.is-grp { background: var(--z-sheen-bg); border: 1px solid var(--z-sheen-border); box-shadow: var(--z-sheen-shadow); color: var(--ink-primary); font-weight: 600; }
 .z-chip.is-allow { background: color-mix(in srgb, var(--ok) 10%, var(--surface-pure)); border-color: color-mix(in srgb, var(--ok) 32%, transparent); color: var(--ok); }
 html[data-zora-mode="dark"] .z-chip.is-allow, html[data-darkmode="true"] .z-chip.is-allow { background: color-mix(in srgb, var(--ok) 14%, transparent); border-color: color-mix(in srgb, var(--ok) 34%, transparent); color: var(--ok); }
@@ -2640,15 +2638,13 @@ div.zora-wp-hover-line, span.zora-wp-hover-line { position: absolute; top: 0; bo
 	.zora-ad-actions .micro-pill.is-active:hover { background-color: rgba(var(--accent-rgb), 0.26); color: #EFF6FF; }
 }
 .zora-ad-sec { margin-top: 2px; }
-.zora-ad-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 4px 4px; }
 .zora-ad-pri-box { margin-top: 10px; padding: 8px 0 0; border-radius: 0; background: transparent; border: none; border-top: 1px solid var(--hairline); }
-.zora-ad-pri-sum { font-size: var(--fs-xs); font-weight: 500; color: var(--ink-secondary); }
 .zora-ad-dry-box { margin: 6px 0 8px; padding: 8px 10px; border-radius: 10px; background: var(--surface-recessed); border: 1px solid var(--hairline); }
 .zora-ad-dry-box.is-collapsed { padding: 5px 10px; }
 .zora-ad-dry-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); font-weight: 500; color: var(--ink-secondary); }
 .zora-ad-dry-acts { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .zora-ad-dry-acts .btn-ghost { min-height: var(--ctrl-h-xs); height: var(--ctrl-h-xs); padding: 0 8px; font-size: var(--fs-xs); font-weight: var(--fw-regular); color: var(--btn-ink); }
-.zora-ad-dry-pre { margin: 6px 0 0; padding: 6px 8px; border-radius: 7px; background: var(--surface-recessed); border: 1px solid var(--hairline); font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.45; color: var(--ink-primary); max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.zora-ad-dry-pre { margin: 6px 0 0; padding: 6px 0 0; border-radius: 0; background: transparent; border: none; border-top: 1px solid var(--hairline); font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.45; color: var(--ink-primary); max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; }
 /* 4. Live Flows */
 .zora-lf-row { position: relative; padding: 8px 8px; border-radius: 10px; background: transparent; border: none; box-shadow: none; display: flex; flex-direction: column; gap: 4px; min-width: 0; transition: background 160ms var(--ease-out); }
 @media (hover: hover) and (pointer: fine) {
