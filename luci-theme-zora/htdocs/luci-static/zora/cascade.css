@@ -765,9 +765,8 @@ html[data-zora-mode="dark"] .flow-status-pill.is-limit-glass, html[data-darkmode
 .orb-tree-v .orb-net-copy { margin-left: -5px; max-width: calc(100% + 5px); overflow: hidden; text-overflow: ellipsis; }
 .orb-tree-val { font-size: var(--fs-xs); font-weight: 600; color: var(--ink-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .orb-tree-end { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; justify-self: end; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; }
-.orb-wan-meta { display: inline-flex; align-items: center; min-width: 0; max-width: 156px; }
-.orb-wan-isp { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.orb-wan-sep, .orb-wan-ping { flex-shrink: 0; }
+.orb-wan-meta { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 190px; line-height: 1.25; }
+.orb-wan-isp { display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; line-height: 1.25; }
 .orb-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
 .orb-dot.is-wan { background: var(--ok); box-shadow: none; }
 .orb-dot.is-wan.is-down { background: var(--danger); box-shadow: none; }
@@ -795,13 +794,13 @@ html[data-zora-mode="dark"] .flow-status-pill.is-limit-glass, html[data-darkmode
 @container orb-tree (max-width: 330px) {
 	.orb-tree-row { grid-template-columns: 52px minmax(0, 1fr) auto; gap: 6px; padding-left: 15px; }
 	.orb-tree-row::after { width: 6px; }
-	.orb-wan-meta { max-width: 118px; }
+	.orb-wan-meta { max-width: 140px; }
 }
 @media (max-width: 520px) {
 	.orb-title-meta { gap: 4px; flex: 0 1 auto; overflow: hidden; }
 	.orb-tree-row { grid-template-columns: 52px minmax(0, 1fr) auto; gap: 6px; padding-left: 15px; }
 	.orb-tree-row::after { width: 6px; }
-	.orb-wan-meta { max-width: 118px; }
+	.orb-wan-meta { max-width: 140px; }
 }
 .orb-svc-dots { display: inline-flex; align-items: center; gap: 2px; flex-wrap: nowrap; min-width: 0; overflow: hidden; }
 .orb-svc-chip { appearance: none; -webkit-appearance: none; border: none; background: transparent; padding: 1px 4px; border-radius: 6px; font-family: inherit; line-height: 1; display: inline-flex; align-items: center; gap: 3px; font-size: var(--fs-xs); font-weight: 500; color: var(--ink-secondary); white-space: nowrap; cursor: pointer; transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 140ms var(--ease-out); }

@@ -239,6 +239,37 @@ function hasStandaloneTokenApi() {
 	return !!(typeof window !== 'undefined' && window.__ZORA_STANDALONE && typeof window.__ZORA_STANDALONE.listTokens === 'function');
 }
 
+function hasTokenBackend() {
+	return hasStandaloneTokenApi() || typeof zrpc.callTokenList === 'function';
+}
+
+function apiListTokens() {
+	if (hasStandaloneTokenApi()) return window.__ZORA_STANDALONE.listTokens();
+	if (typeof zrpc.callTokenList === 'function') return zrpc.callTokenList();
+	return Promise.reject(new Error(L('API 令牌接口不可用', 'API token RPC unavailable')));
+}
+
+function apiCreateToken(payload) {
+	var p = (payload && typeof payload === 'object') ? payload : {};
+	if (hasStandaloneTokenApi() && typeof window.__ZORA_STANDALONE.createToken === 'function') {
+		return window.__ZORA_STANDALONE.createToken(p);
+	}
+	if (typeof zrpc.callTokenCreate === 'function') {
+		return (p.ttl_days > 0)
+			? zrpc.callTokenCreate(p.label, p.scope, String(p.ttl_days))
+			: zrpc.callTokenCreate(p.label, p.scope);
+	}
+	return Promise.reject(new Error(L('创建令牌接口不可用', 'Create token RPC unavailable')));
+}
+
+function apiRevokeToken(id) {
+	if (hasStandaloneTokenApi() && typeof window.__ZORA_STANDALONE.revokeToken === 'function') {
+		return window.__ZORA_STANDALONE.revokeToken(id);
+	}
+	if (typeof zrpc.callTokenRevoke === 'function') return zrpc.callTokenRevoke(id);
+	return Promise.reject(new Error(L('吊销令牌接口不可用', 'Revoke token RPC unavailable')));
+}
+
 function copySecretToClipboard(text) {
 	var val = String(text || '');
 	if (!val) return Promise.resolve(false);
@@ -263,7 +294,10 @@ function copySecretToClipboard(text) {
 }
 
 function buildApiTokensCardHtml() {
-	if (!hasStandaloneTokenApi()) return '';
+	var isStandalone = hasStandaloneTokenApi();
+	var cardDesc = isStandalone
+		? L('管理 :9530 Bearer API 访问令牌（明文仅在创建时显示一次，服务端仅保存 SHA-256 哈希）', 'Manage :9530 Bearer API tokens (plaintext secret is shown once on creation; server stores SHA-256 hashes only)')
+		: L('用于独立面板 (:9530) / PWA 与外部 API 访问 · 明文仅在创建时显示一次，服务端仅保存 SHA-256 哈希', 'For Standalone Panel (:9530), PWA & external API access · Plaintext secret is shown once on creation; server stores SHA-256 hashes only');
 	return '<article class="bento-card zora-set-card" id="zora-api-tokens-card" style="grid-column:1 / -1;">' +
 		'<div class="card-head">' +
 			'<div style="min-width:0;flex:1;">' +
@@ -271,7 +305,7 @@ function buildApiTokensCardHtml() {
 					'<h2 class="card-title">' + esc(L('API 令牌', 'API Tokens')) + '</h2>' +
 					'<span class="z-tag is-mono mono tabular" id="zora-tok-count">0</span>' +
 				'</div>' +
-				'<p class="zora-card-desc">' + esc(L('管理 :9530 Bearer API 访问令牌（明文仅在创建时显示一次，服务端仅保存 SHA-256 哈希）', 'Manage :9530 Bearer API tokens (plaintext secret is shown once on creation; server stores SHA-256 hashes only)')) + '</p>' +
+				'<p class="zora-card-desc">' + esc(cardDesc) + '</p>' +
 			'</div>' +
 			'<div class="zora-btn-row">' +
 				'<button type="button" class="btn-ghost is-sm" id="zora-tok-refresh">' + esc(L('刷新', 'Refresh')) + '</button>' +
@@ -307,16 +341,19 @@ function buildApiTokensCardHtml() {
 }
 
 function refreshApiTokensList(self) {
-	if (!hasStandaloneTokenApi()) return Promise.resolve();
+	if (!hasTokenBackend()) return Promise.resolve();
 	if (typeof document === 'undefined' || !document.getElementById) return Promise.resolve();
 	var listEl = document.getElementById('zora-tok-list');
 	var cntEl = document.getElementById('zora-tok-count');
 	if (!listEl) return Promise.resolve();
 	return Promise.resolve().then(function() {
-		return window.__ZORA_STANDALONE.listTokens();
+		return apiListTokens();
 	}).then(function(res) {
 		if (!self || self._destroyed || self.section !== 'system') return;
-		var tokens = (res && Array.isArray(res.tokens)) ? res.tokens : [];
+		if (res && (res.success === false || res.ok === false)) {
+			throw new Error(res.error || L('无法加载 API 令牌列表', 'Unable to load API tokens'));
+		}
+		var tokens = (res && Array.isArray(res.tokens)) ? res.tokens : (Array.isArray(res) ? res : []);
 		if (cntEl) cntEl.textContent = String(tokens.length);
 		if (!tokens.length) {
 			listEl.innerHTML = '<div class="z-empty is-inline">' + esc(L('暂无已保存的 API 令牌', 'No API tokens found')) + '</div>';
@@ -350,7 +387,7 @@ function refreshApiTokensList(self) {
 			btn.addEventListener('click', function() {
 				var tid = btn.getAttribute('data-tok-revoke');
 				var tlbl = btn.getAttribute('data-tok-lbl') || tid;
-				if (!tid || typeof window.__ZORA_STANDALONE.revokeToken !== 'function') return;
+				if (!tid) return;
 				zConfirm(L('确认吊销令牌「' + tlbl + '」(' + tid + ')？吊销后使用该令牌的面板将立即失去访问权限', 'Revoke token "' + tlbl + '" (' + tid + ')? Clients using this token will lose access immediately'), {
 					title: L('吊销 API 令牌', 'Revoke API Token'),
 					confirmText: L('确认吊销', 'Revoke'),
@@ -358,7 +395,7 @@ function refreshApiTokensList(self) {
 				}).then(function(ok) {
 					if (!ok) return;
 					btn.disabled = true;
-					return window.__ZORA_STANDALONE.revokeToken(tid).then(function() {
+					return apiRevokeToken(tid).then(function() {
 						toast(L('已吊销令牌「' + tlbl + '」', 'Revoked token "' + tlbl + '"'), 'ok');
 						return refreshApiTokensList(self);
 					}).catch(function(err) {
@@ -370,12 +407,15 @@ function refreshApiTokensList(self) {
 	}).catch(function(err) {
 		if (!self || self._destroyed || self.section !== 'system') return;
 		if (cntEl) cntEl.textContent = '–';
-		listEl.innerHTML = '<div class="z-empty is-inline">' + esc((err && err.message) || L('无法加载 API 令牌列表（需要管理员令牌）', 'Unable to load API tokens (Admin token required)')) + '</div>';
+		var fallbackErr = hasStandaloneTokenApi()
+			? L('无法加载 API 令牌列表（需要管理员令牌）', 'Unable to load API tokens (Admin token required)')
+			: L('无法加载 API 令牌列表', 'Unable to load API tokens');
+		listEl.innerHTML = '<div class="z-empty is-inline">' + esc((err && err.message) || fallbackErr) + '</div>';
 	});
 }
 
 function bindApiTokensHandlers(self) {
-	if (!hasStandaloneTokenApi()) return;
+	if (!hasTokenBackend()) return;
 	if (typeof document === 'undefined' || !document.getElementById) return;
 	var card = document.getElementById('zora-api-tokens-card');
 	if (!card) return;
@@ -408,7 +448,6 @@ function bindApiTokensHandlers(self) {
 	var scopeSel = document.getElementById('zora-tok-scope');
 	var ttlInp = document.getElementById('zora-tok-ttl');
 	var doCreate = function() {
-		if (typeof window.__ZORA_STANDALONE.createToken !== 'function') return;
 		var lbl = labelInp ? String(labelInp.value || '').trim() : '';
 		if (!lbl || lbl.length > 64) {
 			toast(L('请输入 1–64 个字符的令牌名称', 'Enter a token label (1–64 characters)'), 'warn');
@@ -426,12 +465,13 @@ function bindApiTokensHandlers(self) {
 		var ttlDays = Math.round(ttlRaw);
 		if (ttlDays > 0) payload.ttl_days = ttlDays;
 		if (createBtn) createBtn.disabled = true;
-		window.__ZORA_STANDALONE.createToken(payload).then(function(res) {
-			if (!res || !res.token) throw new Error((res && res.error) || L('创建令牌失败', 'Failed to create token'));
+		apiCreateToken(payload).then(function(res) {
+			var secret = res && (res.token || res.secret);
+			if (!secret) throw new Error((res && res.error) || L('创建令牌失败', 'Failed to create token'));
 			if (labelInp) labelInp.value = '';
 			if (ttlInp) ttlInp.value = '0';
 			if (bannerEl && valEl) {
-				valEl.textContent = String(res.token);
+				valEl.textContent = String(secret);
 				bannerEl.hidden = false;
 			}
 			toast(L('已创建 API 令牌「' + lbl + '」', 'Created API token "' + lbl + '"'), 'ok');

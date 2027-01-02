@@ -7266,6 +7266,138 @@ check('P6.62 Gateway (orb) Adaptive 3-Column Hairline Tree-Grid, header order, 6
 	assert.equal(dualWans[0].ip, '2.2.2.2');
 });
 
+await checkAsync('P6.63 Gateway WAN alignment & sub-10ms RTT, LAN VLAN tree child rows, and API Tokens card in LuCI + Standalone', async () => {
+	const ovSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'view/zora/overview.js'), 'utf8');
+	const cssSrc = fs.readFileSync(CASCADE_CSS_PATH, 'utf8');
+	const rpcSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/rpc.js'), 'utf8');
+	const sysSrc = fs.readFileSync(path.join(RESOURCES_DIR, 'zora/settings/system.js'), 'utf8');
+	const themeAcl = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'luci-theme-zora/root/usr/share/rpcd/acl.d/luci-theme-zora.json'), 'utf8'));
+
+	// 1) Task 1: WAN row unified flex alignment + sub-10ms RTT formatting
+	assert.ok(/\.orb-wan-meta\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center[^}]*gap:\s*4px[^}]*max-width:\s*190px[^}]*line-height:\s*1\.25/.test(cssSrc),
+		'cascade.css .orb-wan-meta must use inline-flex + align-items:center + gap:4px + max-width:190px + line-height:1.25');
+	assert.ok(/\.orb-wan-isp\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center[^}]*gap:\s*5px[^}]*line-height:\s*1\.25/.test(cssSrc),
+		'cascade.css .orb-wan-isp must use inline-flex + align-items:center + gap:5px + line-height:1.25');
+	assert.ok(/@media \(max-width: 520px\)[\s\S]{0,260}?\.orb-wan-meta\s*\{\s*max-width:\s*140px;\s*\}/.test(cssSrc),
+		'cascade.css mobile .orb-wan-meta must widen to max-width: 140px');
+	assert.ok(!cssSrc.includes('.orb-wan-sep') && !cssSrc.includes('.orb-wan-ping'),
+		'cascade.css must not keep dead .orb-wan-sep or .orb-wan-ping rules');
+	assert.ok(ovSrc.includes('<span class="orb-net-meta orb-wan-meta tabular" data-gw="wan-meta" style="display:none"><span class="orb-wan-isp" data-gw="wan-isp"></span></span>'),
+		'overview.js wan-v4-row must render .orb-wan-isp cleanly without visible #zora-gw-ping or .orb-wan-sep');
+	assert.ok(!ovSrc.includes('zora-gw-ping') && !ovSrc.includes('orb-wan-sep') && !ovSrc.includes("'gw-ping'"),
+		'overview.js must remove dead #zora-gw-ping, .orb-wan-sep, and gw-ping tween code');
+	assert.ok(!ovSrc.includes("Math.round(Number(cnMs)) + 'ms'"),
+		'overview.js must not round WAN latency with Math.round(Number(cnMs))');
+	assert.ok(ovSrc.includes('fmtWanPing(Number(cnMs))') && ovSrc.includes("setTitleIf(gr.wanMeta, [wanMeta, wanV6Info].filter(Boolean).join(' · '))"),
+		'overview.js must keep fmtWanPing latency inside wanMeta hover tooltip');
+
+	const sbOv = createLuciSandbox();
+	const ovMod = sbOv.load('view.zora.overview', ['fmtWanPing', 'collectLanVlans']);
+	const { fmtWanPing, collectLanVlans } = ovMod.locals;
+	assert.equal(fmtWanPing(0.2), '0.2ms', '0.2ms must format with 1 decimal place, never 0ms');
+	assert.equal(fmtWanPing(0.04), '0.1ms', 'positive sub-0.05ms must never collapse to 0ms');
+	assert.equal(fmtWanPing(1.8), '1.8ms');
+	assert.equal(fmtWanPing(9.94), '9.9ms');
+	assert.equal(fmtWanPing(9.96), '10ms');
+	assert.equal(fmtWanPing(12.4), '12ms');
+	assert.equal(fmtWanPing(0), '0ms');
+
+	// 2) Task 2: LAN VLANs moved out of header into real LAN tree child rows
+	assert.ok(!ovSrc.includes("+ ' VLAN'") && !ovSrc.includes("VLAN')"),
+		'overview.js LAN header must no longer append +N VLAN suffix');
+	assert.ok(ovSrc.includes("var lanLblTxt = 'LAN · ' + lanPhys;"),
+		'overview.js LAN header must stay clean as LAN · <lanPhys>');
+	const lanGrpStart = ovSrc.indexOf('data-gw-grp="lan"');
+	const dnsGrpStart = ovSrc.indexOf('data-gw-grp="dns"');
+	assert.ok(lanGrpStart > 0 && dnsGrpStart > lanGrpStart, 'LAN group must precede DNS group');
+	const lanGrpSlice = ovSrc.slice(lanGrpStart, dnsGrpStart);
+	assert.ok(lanGrpSlice.includes('<div class="orb-tree-extra-slot" data-gw="lan-vlan-slot" style="display:none"></div>'),
+		'LAN children must include data-gw="lan-vlan-slot" extra slot');
+
+	const explicitVlans = collectLanVlans(
+		{
+			lan_vlans: [
+				{ dev: 'br-lan.10', ip: '192.168.10.1', subnet: '192.168.10.0/24', label: 'VLAN 10' },
+				{ dev: 'eth1', ip: '10.0.0.1', subnet: '10.0.0.0/24', label: 'WAN leak' }
+			]
+		},
+		'br-lan', 'eth0', 'pppoe-wan', 'eth1'
+	);
+	assert.equal(explicitVlans.length, 1, 'collectLanVlans must filter out wanPhys/wanDev entries');
+	assert.equal(explicitVlans[0].label, 'VLAN 10');
+	assert.equal(explicitVlans[0].ip, '192.168.10.1');
+	assert.equal(explicitVlans[0].subnet, '192.168.10.0/24');
+
+	assert.equal(
+		collectLanVlans({ lan_vlans: [], lan_devs: ['br-lan', 'br-lan.20'] }, 'br-lan', 'eth0', 'pppoe-wan', 'eth1').length,
+		0,
+		'explicit empty gw.lan_vlans must not fall back to raw lan_devs'
+	);
+	const fallbackVlans = collectLanVlans(
+		{ lan_devs: ['br-lan', 'eth0', 'eth1', 'pppoe-wan', 'br-lan.10', 'br-lan.20'] },
+		'br-lan', 'eth0', 'pppoe-wan', 'eth1'
+	);
+	assert.equal(fallbackVlans.length, 2, 'fallback lan_devs must exclude primary LAN and WAN devs');
+	assert.equal(fallbackVlans[0].dev, 'br-lan.10');
+	assert.equal(fallbackVlans[0].label, 'VLAN 10');
+	assert.equal(fallbackVlans[1].dev, 'br-lan.20');
+	assert.equal(fallbackVlans[1].label, 'VLAN 20');
+
+	// 3) Task 3: API Tokens card enabled in BOTH LuCI (ubus RPC) and Standalone (:9530 REST)
+	const themeRead = themeAcl['luci-theme-zora'].read.ubus['zora.core'];
+	const themeWrite = themeAcl['luci-theme-zora'].write.ubus['zora.core'];
+	assert.ok(themeRead.includes('tokenlist'), 'luci-theme-zora.json read ACL must include tokenlist');
+	assert.ok(themeWrite.includes('tokencreate') && themeWrite.includes('tokenrevoke'), 'luci-theme-zora.json write ACL must include tokencreate & tokenrevoke');
+	assert.ok(
+		rpcSrc.includes("callTokenList: ['tokenlist']") &&
+		rpcSrc.includes("callTokenCreate: ['tokencreate'") &&
+		rpcSrc.includes("callTokenRevoke: ['tokenrevoke', 'id', 1]"),
+		'rpc.js must declare callTokenList, callTokenCreate, callTokenRevoke'
+	);
+	assert.ok(!/function buildApiTokensCardHtml\(\)\s*\{\s*if \(!hasStandaloneTokenApi\(\)\) return '';/.test(sysSrc),
+		'settings/system.js buildApiTokensCardHtml must not hide #zora-api-tokens-card in LuCI');
+
+	const rpcCalls = [];
+	const sbSys = createLuciSandbox({
+		rpcHandlers: {
+			tokenlist: () => { rpcCalls.push(['tokenlist']); return { success: true, tokens: [{ id: 'tok_1', label: 'PWA', scope: 'admin' }] }; },
+			tokencreate: (label, scope, ttlDays) => { rpcCalls.push(['tokencreate', label, scope, ttlDays]); return { success: true, token: 'zora_tok_secret_123' }; },
+			tokenrevoke: (id) => { rpcCalls.push(['tokenrevoke', id]); return { success: true }; }
+		}
+	});
+	const sysMod = sbSys.load('zora.settings.system', ['buildApiTokensCardHtml', 'apiListTokens', 'apiCreateToken', 'apiRevokeToken']);
+	const luciCardHtml = sysMod.locals.buildApiTokensCardHtml();
+	assert.ok(luciCardHtml.includes('id="zora-api-tokens-card"'), 'buildApiTokensCardHtml must render #zora-api-tokens-card in LuCI (without __ZORA_STANDALONE)');
+	assert.ok(luciCardHtml.includes(':9530'), 'LuCI API Tokens card must display :9530 standalone/PWA usage hint');
+
+	const listed = await sysMod.locals.apiListTokens();
+	assert.equal(listed.tokens.length, 1);
+	const created = await sysMod.locals.apiCreateToken({ label: 'Phone PWA', scope: 'read_only', ttl_days: 30 });
+	assert.equal(created.token, 'zora_tok_secret_123');
+	await sysMod.locals.apiRevokeToken('tok_1');
+	assert.deepEqual(rpcCalls, [
+		['tokenlist'],
+		['tokencreate', 'Phone PWA', 'read_only', '30'],
+		['tokenrevoke', 'tok_1']
+	], 'LuCI mode must dispatch token list/create/revoke through zora.core ubus RPCs');
+
+	// Verify Standalone mode still routes through window.__ZORA_STANDALONE.*
+	const standaloneCalls = [];
+	sbSys.ctx.__ZORA_STANDALONE = {
+		listTokens: () => { standaloneCalls.push(['list']); return Promise.resolve({ tokens: [] }); },
+		createToken: (p) => { standaloneCalls.push(['create', p]); return Promise.resolve({ token: 'zora_tok_st' }); },
+		revokeToken: (id) => { standaloneCalls.push(['revoke', id]); return Promise.resolve({ ok: true }); }
+	};
+	await sysMod.locals.apiListTokens();
+	await sysMod.locals.apiCreateToken({ label: 'TV', scope: 'read_only' });
+	await sysMod.locals.apiRevokeToken('tok_2');
+	assert.deepEqual(standaloneCalls, [
+		['list'],
+		['create', { label: 'TV', scope: 'read_only' }],
+		['revoke', 'tok_2']
+	], 'Standalone mode must continue dispatching through window.__ZORA_STANDALONE REST helpers');
+});
+
 // ============================================================================
 // Summary
 // ============================================================================

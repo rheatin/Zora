@@ -2632,6 +2632,30 @@
 			case 'rename':
 				DEVICES.forEach(function (d) { if (d.mac === p.mac && p.name) d.host = String(p.name); });
 				return { success: true };
+			case 'tokenlist': {
+				if (!window.__ZORA_DEMO_TOKENS__) {
+					window.__ZORA_DEMO_TOKENS__ = [
+						{ id: 'tok_demo_wall01', label: 'Wallboard TV', scope: 'read_only', created_at: NOW() - 86400 * 12, expires_at: null },
+						{ id: 'tok_demo_pwa02', label: 'iPhone PWA', scope: 'admin', created_at: NOW() - 86400 * 3, expires_at: NOW() + 86400 * 87 }
+					];
+				}
+				return { success: true, tokens: window.__ZORA_DEMO_TOKENS__.slice() };
+			}
+			case 'tokencreate': {
+				if (!window.__ZORA_DEMO_TOKENS__) window.__ZORA_DEMO_TOKENS__ = [];
+				var tId = 'tok_demo_' + Math.random().toString(36).slice(2, 8);
+				var tScope = (p.scope === 'admin') ? 'admin' : 'read_only';
+				var tDays = Number(p.ttl_days) || 0;
+				var rec = { id: tId, label: String(p.label || 'Token'), scope: tScope, created_at: NOW(), expires_at: tDays > 0 ? (NOW() + tDays * 86400) : null };
+				window.__ZORA_DEMO_TOKENS__.unshift(rec);
+				return { success: true, ok: true, token: 'zora_tok_demo_' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2), record: rec };
+			}
+			case 'tokenrevoke': {
+				if (Array.isArray(window.__ZORA_DEMO_TOKENS__)) {
+					window.__ZORA_DEMO_TOKENS__ = window.__ZORA_DEMO_TOKENS__.filter(function (t) { return String(t.id) !== String(p.id); });
+				}
+				return { success: true, ok: true };
+			}
 			default:
 				return { success: true, running: true, demo: true };
 		}

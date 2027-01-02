@@ -182,6 +182,17 @@ function parseOrbProxyDns(rawProxyDns) {
 	return { engine: engine, label: label, upstreams: upstreams, mainTxt: mainTxt, protoTxt: protoTxt, tip: tip, tipSub: tipSub };
 }
 
+function fmtWanPing(v) {
+	var n = Number(v);
+	if (!isFinite(n) || n <= 0) return '0ms';
+	if (n < 10) {
+		var r = Math.round(n * 10) / 10;
+		if (r >= 10) return Math.round(n) + 'ms';
+		return (r > 0 ? r : 0.1).toFixed(1) + 'ms';
+	}
+	return Math.round(n) + 'ms';
+}
+
 function collectExtraWans(h, gw, wanDev, wanPhys) {
 	var raw = asArr(h && h.wan_devs).length ? asArr(h.wan_devs) : asArr(gw && gw.wan_devs);
 	if (!raw.length) return [];
@@ -204,6 +215,52 @@ function collectExtraWans(h, gw, wanDev, wanPhys) {
 	var extras = active.filter(function(w) { return !primarySet[w.dev]; });
 	var totalDistinct = extras.length + (Object.keys(primarySet).length > 0 ? 1 : 0);
 	return (totalDistinct > 1 && extras.length > 0) ? extras : [];
+}
+
+function collectLanVlans(gw, lanDev, lanPhys, wanDev, wanPhys) {
+	var g = (gw && typeof gw === 'object') ? gw : {};
+	var wanSet = {}, seen = {}, out = [];
+	if (wanDev) wanSet[String(wanDev).trim()] = true;
+	if (wanPhys) wanSet[String(wanPhys).trim()] = true;
+	var inferVlanLabel = function(dev) {
+		var m = /\.(\d+)$/.exec(dev) || /^vlan[_-]?(\d+)$/i.exec(dev);
+		return m ? ('VLAN ' + m[1]) : dev;
+	};
+	if (Array.isArray(g.lan_vlans)) {
+		g.lan_vlans.forEach(function(item) {
+			if (!item || typeof item !== 'object') return;
+			var dev = String(item.dev || item.iface || item.name || '').trim();
+			var ip = String(item.ip || '').trim();
+			var subnet = String(item.subnet || item.cidr || '').trim();
+			var label = String(item.label || '').trim();
+			if (!dev && !label) return;
+			if (dev && wanSet[dev]) return;
+			var key = dev || label;
+			if (seen[key]) return;
+			seen[key] = true;
+			out.push({ dev: dev, ip: ip, subnet: subnet, label: label || inferVlanLabel(dev) });
+		});
+		return out;
+	}
+	var primarySet = {};
+	if (lanDev) primarySet[String(lanDev).trim()] = true;
+	if (lanPhys) primarySet[String(lanPhys).trim()] = true;
+	asArr(g.lan_devs).forEach(function(item, idx) {
+		var dev = '', ip = '', subnet = '', label = '';
+		if (typeof item === 'string') {
+			dev = item.trim();
+		} else if (item && typeof item === 'object') {
+			dev = String(item.dev || item.iface || item.name || '').trim();
+			ip = String(item.ip || '').trim();
+			subnet = String(item.subnet || item.cidr || '').trim();
+			label = String(item.label || '').trim();
+		}
+		if (!dev || wanSet[dev] || primarySet[dev] || seen[dev]) return;
+		if (idx === 0 && !Object.keys(primarySet).length) return;
+		seen[dev] = true;
+		out.push({ dev: dev, ip: ip, subnet: subnet, label: label || inferVlanLabel(dev) });
+	});
+	return out;
 }
 
 function syncOrbTreeLast(childrenEl) {
@@ -1979,12 +2036,21 @@ var viewSpec = {
 			var locCompactRaw = locCity ? compactCnLoc(locCity) : compactCnLoc(locRaw);
 			var locCompactCc = locCc || (/^[\u4e00-\u9fff]{2,}(?:省|自治区|市)/.test(locRaw) ? 'CN' : '');
 			var locTxt = (locRaw || locCc) ? fmtGeoFlag(locRaw, locCc) : '';
-			var locHtml = (locCompactRaw || locCompactCc) ? fmtGeoHtml(locCompactRaw, locCompactCc) : '';
-			var ispOnly = gw.wan_isp || (locObj ? locObj.isp : '');
+			var ispOnly = String(gw.wan_isp || (locObj ? locObj.isp : '') || '').trim();
 			var ispTxt = [locTxt, ispOnly].filter(Boolean).join(' · ');
-			var ispHtml = [locHtml, ispOnly ? esc(ispOnly) : ''].filter(Boolean).join(' · ');
+			var ispCompactTxt = [locCompactRaw, ispOnly].filter(Boolean).join(' · ');
+			var ispHtml = '';
+			if (locCompactRaw || locCompactCc) {
+				var geoInput = locCompactRaw ? ispCompactTxt : (ispOnly ? (locCompactCc + ' · ' + ispOnly) : locCompactCc);
+				ispHtml = fmtGeoHtml(geoInput, locCompactCc);
+				if (ispHtml && ispHtml.indexOf('zora-geo-wrap') === -1) {
+					ispHtml = '<span class="zora-geo-txt">' + ispHtml + '</span>';
+				}
+			} else if (ispOnly) {
+				ispHtml = '<span class="zora-geo-txt">' + esc(ispOnly) + '</span>';
+			}
 			var cnMs = (gw.wan_latency && gw.wan_latency.cn_ms != null) ? gw.wan_latency.cn_ms : gw.wan_latency_ms, hasPing = (cnMs != null && isFinite(Number(cnMs)) && Number(cnMs) > 0);
-			var wanMeta = [ispTxt, hasPing ? (Math.round(Number(cnMs)) + 'ms') : ''].filter(Boolean).join(' · '), lanIp = gw.lan_ip || window.location.hostname || '--', lanIp6 = String(gw.lan_ip6 || '').trim();
+			var wanMeta = [ispTxt, hasPing ? fmtWanPing(Number(cnMs)) : ''].filter(Boolean).join(' · '), lanIp = gw.lan_ip || window.location.hostname || '--', lanIp6 = String(gw.lan_ip6 || '').trim();
 
 			var svcSum = summarizeOrbServices(svcs, this.capabilities && this.capabilities.proxy_label);
 			var svcHtml = '<button type="button" class="orb-svc-chip ' + (svcSum.installed === 0 ? 'is-idle' : (svcSum.allOk ? 'is-ok' : 'is-down')) + '" data-orb-svc-all="1" title="' + esc((svcSum.tipLines.length ? (svcSum.tipLines.join(' · ') + ' · ') : '') + Ltxt('点击查看全部服务', 'Click to view all services')) + '"><i class="orb-svc-dot" aria-hidden="true"></i><span>' + esc(svcSum.summaryTxt) + '</span><span style="opacity:0.55;margin-left:2px;">···</span></button>';
@@ -2104,7 +2170,7 @@ var viewSpec = {
 						'<div class="orb-tree-grp" data-gw-grp="wan">' +
 							'<div class="orb-tree-hd"><i class="orb-dot is-wan" data-gw="wan-dot" aria-hidden="true"></i><span class="orb-tree-hd-txt" data-gw="wan-lbl">WAN · eth1</span></div>' +
 							'<div class="orb-tree-children" data-gw="wan-children">' +
-								'<div class="orb-tree-row is-last" data-gw="wan-v4-row"><span class="orb-tree-k">IPv4</span><span class="orb-tree-v tabular" data-gw="wan-ip-slot"></span><span class="orb-tree-end tabular"><span class="orb-net-meta orb-wan-meta tabular" data-gw="wan-meta" style="display:none"><span class="orb-wan-isp" data-gw="wan-isp"></span><span class="orb-wan-sep" data-gw="wan-sep" style="display:none"> · </span><span class="orb-wan-ping tabular" id="zora-gw-ping" style="display:none"></span></span></span></div>' +
+								'<div class="orb-tree-row is-last" data-gw="wan-v4-row"><span class="orb-tree-k">IPv4</span><span class="orb-tree-v tabular" data-gw="wan-ip-slot"></span><span class="orb-tree-end tabular"><span class="orb-net-meta orb-wan-meta tabular" data-gw="wan-meta" style="display:none"><span class="orb-wan-isp" data-gw="wan-isp"></span></span></span></div>' +
 								'<div class="orb-tree-row" data-gw="wan-v6-row" style="display:none"><span class="orb-tree-k">IPv6</span><span class="orb-tree-v tabular" data-gw="wan-ip6-slot"></span><span class="orb-tree-end tabular"><span class="orb-nat-val is-ok" data-gw="wan-v6-meta">' + esc(Ltxt('双栈', 'Dual-Stack')) + '</span></span></div>' +
 								'<div class="orb-tree-extra-slot" data-gw="wan-extra-slot" style="display:none"></div>' +
 							'</div>' +
@@ -2114,6 +2180,7 @@ var viewSpec = {
 							'<div class="orb-tree-children" data-gw="lan-children">' +
 								'<div class="orb-tree-row is-last" data-gw="lan-v4-row"><span class="orb-tree-k">' + esc(Ltxt('主网', 'Primary')) + '</span><span class="orb-tree-v tabular" data-gw="lan-ip-slot"></span><div class="orb-tree-end tabular"><div class="orb-svc-dots" id="zora-orb-svc-dots"></div></div></div>' +
 								'<div class="orb-tree-row" data-gw="lan-v6-row" style="display:none"><span class="orb-tree-k">IPv6</span><span class="orb-tree-v tabular" data-gw="lan-ip6-slot"></span><span class="orb-tree-end tabular"><span class="orb-net-meta" data-gw="lan-v6-meta">' + esc(Ltxt('内网前缀', 'LAN Prefix')) + '</span></span></div>' +
+								'<div class="orb-tree-extra-slot" data-gw="lan-vlan-slot" style="display:none"></div>' +
 							'</div>' +
 						'</div>' +
 						'<div class="orb-tree-grp" data-gw-grp="dns">' +
@@ -2143,10 +2210,11 @@ var viewSpec = {
 					wanIpSlot: qG('wan-ip-slot'), wanIpSig: null,
 					wanV6Row: qG('wan-v6-row'), wanIp6Slot: qG('wan-ip6-slot'), wanIp6Sig: null, wanV6Meta: qG('wan-v6-meta'),
 					wanExtraSlot: qG('wan-extra-slot'), wanExtraSig: null,
-					wanMeta: qG('wan-meta'), wanIsp: qG('wan-isp'), wanIspSig: null, wanSep: qG('wan-sep'), wanPing: specsEl.querySelector('#zora-gw-ping'),
+					wanMeta: qG('wan-meta'), wanIsp: qG('wan-isp'), wanIspSig: null,
 					lanLbl: qG('lan-lbl'), lanChildren: qG('lan-children'),
 					lanIpSlot: qG('lan-ip-slot'), lanIpSig: null, svcDots: specsEl.querySelector('#zora-orb-svc-dots'), svcHtmlSig: null,
 					lanV6Row: qG('lan-v6-row'), lanIp6Slot: qG('lan-ip6-slot'), lanIp6Sig: null,
+					lanVlanSlot: qG('lan-vlan-slot'), lanVlanSig: null,
 					dnsChildren: qG('dns-children'), dnsRow: qG('dns-row'), dnsDot: qG('dns-dot'), dnsStatus: qG('dns-status'), dnsMeta: qG('dns-meta'), dnsHtmlSig: null,
 					dnsUpRow: qG('dns-up-row'), dnsUpVal: qG('dns-up-val'), dnsUpMeta: qG('dns-up-meta'), dnsUpSig: null,
 					dnsProxyRow: qG('dns-proxy-row'), dnsProxyVal: qG('dns-proxy-val'), dnsProxyMeta: qG('dns-proxy-meta'), dnsProxySig: null,
@@ -2182,13 +2250,10 @@ var viewSpec = {
 					? hBtn('orb-net-copy mono', esc(wanIp), { id: 'zora-orb-wan-copy', 'data-copy-ip': wanIp, 'data-copy-lbl': 'WAN IP', title: Ltxt('点击复制 WAN IP: ', 'Copy WAN IP: ') + wanIp })
 					: '<span class="orb-net-empty">' + esc(Ltxt('未分配', 'Unassigned')) + '</span>';
 			}
-			if (wanMeta) {
+			if (ispHtml) {
 				setStyleIf(gr.wanMeta, 'display', ''); setTitleIf(gr.wanMeta, [wanMeta, wanV6Info].filter(Boolean).join(' · '));
 				if (gr.wanIspSig !== ispHtml) { gr.wanIspSig = ispHtml; gr.wanIsp.innerHTML = ispHtml; }
-				setStyleIf(gr.wanSep, 'display', (ispTxt && hasPing) ? '' : 'none');
-				if (hasPing) { setStyleIf(gr.wanPing, 'display', ''); tweenNum(this._tweens, 'gw-ping', gr.wanPing, Number(cnMs), function(v) { return Math.round(v) + 'ms'; }, 240); }
-				else { cancelTween(this._tweens, 'gw-ping'); setStyleIf(gr.wanPing, 'display', 'none'); }
-			} else { cancelTween(this._tweens, 'gw-ping'); setStyleIf(gr.wanMeta, 'display', 'none'); }
+			} else { setStyleIf(gr.wanMeta, 'display', 'none'); }
 			setStyleIf(gr.wanV6Row, 'display', wanIp6 ? '' : 'none');
 			if (wanIp6) {
 				var wanIp6Sig = wanIp6 + '|' + wanIp6Prefix + '|' + lang;
@@ -2222,11 +2287,11 @@ var viewSpec = {
 			syncOrbTreeLast(gr.wanChildren);
 
 			// Group 2: LAN
-			var lanDevs = asArr(gw.lan_devs), lanSubnets = asArr(gw.lan_subnets), extraVlans = lanDevs.length > 1 ? (lanDevs.length - 1) : 0;
-			var lanLblTxt = 'LAN · ' + lanPhys + (extraVlans > 0 ? (' +' + extraVlans + ' VLAN') : '');
-			var lanLblTip = extraVlans > 0
-				? (lanDevs.join(', ') + (lanSubnets.length ? (' · ' + lanSubnets.join(', ')) : ''))
-				: (lanDev !== lanPhys ? (lanPhys + ' (' + lanDev + ')') : lanPhys);
+			var lanVlans = collectLanVlans(gw, lanDev, lanPhys, wanDev, wanPhys), lanSubnets = asArr(gw.lan_subnets);
+			var lanLblTxt = 'LAN · ' + lanPhys;
+			var lanLblTip = lanDev !== lanPhys ? (lanPhys + ' (' + lanDev + ')') : lanPhys;
+			if (lanVlans.length) lanLblTip = [lanLblTip, lanVlans.map(function(v) { return v.label || v.dev; }).join(', ')].filter(Boolean).join(' · ');
+			else if (lanSubnets.length) lanLblTip = [lanLblTip, lanSubnets.join(', ')].filter(Boolean).join(' · ');
 			if (lanIp6) lanLblTip = [lanLblTip, 'LAN IPv6: ' + lanIp6].filter(Boolean).join(' · ');
 			setTextIf(gr.lanLbl, lanLblTxt); setTitleIf(gr.lanLbl, lanLblTip);
 			var lanIpSig = lanIp + '|' + lang;
@@ -2245,6 +2310,29 @@ var viewSpec = {
 					gr.lanIp6Sig = lanIp6Sig;
 					var lanV6Tip = 'LAN IPv6: ' + lanIp6 + ' · ' + Ltxt('点击复制', 'Click to copy');
 					gr.lanIp6Slot.innerHTML = hBtn('orb-net-copy mono', esc(lanIp6), { id: 'zora-orb-lan6-copy', 'data-copy-ip': lanIp6, 'data-copy-lbl': 'LAN IPv6', title: lanV6Tip });
+				}
+			}
+			var lanVlanSig = lanVlans.map(function(v) { return [v.dev, v.ip, v.subnet, v.label].join('='); }).join(',') + '|' + lang;
+			if (gr.lanVlanSig !== lanVlanSig) {
+				gr.lanVlanSig = lanVlanSig;
+				if (lanVlans.length) {
+					setStyleIf(gr.lanVlanSlot, 'display', '');
+					gr.lanVlanSlot.innerHTML = lanVlans.map(function(v) {
+						var rowLbl = v.label || v.dev;
+						var copyVal = v.ip || v.dev;
+						var copyLbl = v.ip ? (rowLbl + ' IP') : rowLbl;
+						var copyTip = Ltxt('点击复制 ' + copyLbl + ': ', 'Copy ' + copyLbl + ': ') + copyVal;
+						var valHtml = copyVal
+							? hBtn('orb-net-copy mono', esc(copyVal), { 'data-copy-ip': copyVal, 'data-copy-lbl': copyLbl, title: copyTip })
+							: '<span class="orb-net-empty">--</span>';
+						var endTxt = v.subnet || v.dev;
+						var endTip = [v.dev, v.subnet].filter(Boolean).join(' · ');
+						var endHtml = endTxt ? ('<span class="orb-net-meta mono" title="' + esc(endTip) + '">' + esc(endTxt) + '</span>') : '';
+						return '<div class="orb-tree-row"><span class="orb-tree-k" title="' + esc(rowLbl) + '">' + esc(rowLbl) + '</span><span class="orb-tree-v tabular">' + valHtml + '</span><span class="orb-tree-end tabular">' + endHtml + '</span></div>';
+					}).join('');
+				} else {
+					setStyleIf(gr.lanVlanSlot, 'display', 'none');
+					gr.lanVlanSlot.innerHTML = '';
 				}
 			}
 			syncOrbTreeLast(gr.lanChildren);
