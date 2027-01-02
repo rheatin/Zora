@@ -1137,12 +1137,9 @@ return baseclass.extend({
 				? (en ? 'Manual steer ready' : '手动引导可用')
 				: (en ? 'Read-only monitor' : '仅只读观测'));
 
-		var kpiCellStyle = 'padding:9px 11px;border-radius:12px;background:var(--surface-recessed);border:1px solid var(--hairline);display:flex;flex-direction:column;gap:4px;min-width:0;';
-		var emptyBarStyle = 'padding:10px 12px;border-radius:10px;background:var(--surface-recessed);font-size:var(--fs-xs);color:var(--ink-muted);text-align:center;';
-
 		var summaryHtml =
-			'<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;min-width:0;">' +
-				'<div style="' + kpiCellStyle + '">' +
+			'<div class="zora-ap-roam-kpis">' +
+				'<div class="zora-ap-roam-kpi">' +
 					'<span style="font-size:var(--fs-xs);color:var(--ink-muted);font-weight:500;">' + esc(en ? 'Threshold' : '切换阈值') + '</span>' +
 					'<div class="mono tabular" style="font-size:var(--fs-title);font-weight:600;color:var(--ink-primary);line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' +
 						esc(min5g + '/' + min24g) +
@@ -1150,14 +1147,14 @@ return baseclass.extend({
 					'</div>' +
 					'<span style="font-size:var(--fs-xs);color:var(--ink-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc('5G / 2.4G · ' + presetLabel) + '</span>' +
 				'</div>' +
-				'<div style="' + kpiCellStyle + '">' +
+				'<div class="zora-ap-roam-kpi">' +
 					'<span style="font-size:var(--fs-xs);color:var(--ink-muted);font-weight:500;">' + esc(en ? 'Protocols' : '漫游协议') + '</span>' +
 					'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;line-height:1.25;min-height:18px;">' +
 						protoDot(k11, '11k') + protoDot(v11, '11v') + protoDot(r11, '11r') +
 					'</div>' +
 					'<span class="tabular" style="font-size:var(--fs-xs);color:var(--ink-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(protoSubTxt) + '</span>' +
 				'</div>' +
-				'<div style="' + kpiCellStyle + '">' +
+				'<div class="zora-ap-roam-kpi">' +
 					'<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;">' +
 						'<span style="font-size:var(--fs-xs);color:var(--ink-muted);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(en ? 'Auto-Roam' : '自动漫游') + '</span>' +
 						'<button type="button" data-ap-open-roam-policy="1" style="appearance:none;background:none;border:0;padding:0;margin:0;font-size:var(--fs-xs);font-weight:500;color:var(--accent);cursor:pointer;white-space:nowrap;flex-shrink:0;">' + esc(en ? 'Policy →' : '配置 →') + '</button>' +
@@ -1168,13 +1165,13 @@ return baseclass.extend({
 			'</div>';
 
 		var warnHtml = crossWarns.length
-			? ('<div style="display:flex;align-items:flex-start;gap:7px;padding:7px 10px;border-radius:10px;background:var(--surface-recessed);border:1px solid var(--hairline);font-size:var(--fs-xs);color:var(--ink-secondary);line-height:1.45;">' +
-				'<span class="z-status-dot" style="background:var(--warn);margin-top:5px;flex-shrink:0;" aria-hidden="true"></span><span style="min-width:0;">' + esc(crossWarns.join(' · ')) + '</span>' +
+			? ('<div class="zora-ap-roam-warn">' +
+				'<span class="z-status-dot" style="background:var(--warn);flex-shrink:0;" aria-hidden="true"></span><span style="min-width:0;">' + esc(crossWarns.join(' · ')) + '</span>' +
 			'</div>')
 			: '';
 
 		var lockedTip = en ? 'Enable Active Steering in Settings → Roaming Policy first' : '请先在设置 → 漫游策略中开启主动引导';
-		var stickyRowsHtml = sticky.length ? ('<div style="display:flex;flex-direction:column;gap:4px;max-height:150px;overflow-y:auto;">' + sticky.map(function(sc) {
+		var stickyRowsHtml = sticky.length ? ('<div class="zora-ap-sta-list" style="max-height:150px;overflow-y:auto;">' + sticky.map(function(sc) {
 			if (!sc || typeof sc !== 'object') return '';
 			var cli = lookupClient(ov, sc.mac);
 			var titleTxt = (cli && cli.name) ? cli.name : (sc.mac || '—');
@@ -1208,9 +1205,9 @@ return baseclass.extend({
 				'</div>' +
 				'<button type="button" class="btn-ghost is-xs" data-ap-steer-mac="' + esc(sc.mac || '') + '" data-ap-steer-ap="' + esc(sc.ap_id || '') + '" data-ap-steer-iface="' + esc(sc.iface || '') + '" data-ap-steer-target-ap="' + esc(sc.recommended_ap_id || '') + '" data-ap-steer-target-bssid="' + esc(sc.recommended_bssid || '') + '" title="' + esc(canSteer ? (en ? 'Steer client now' : '立即引导该终端漫游') : lockedTip) + '">' + esc(en ? 'Steer' : '引导') + '</button>' +
 			'</div>';
-		}).join('') + '</div>') : ('<div style="' + emptyBarStyle + '">' + esc(en ? 'All wireless clients look healthy — no sticky stations' : '当前所有无线终端信号良好，无粘滞设备') + '</div>');
+		}).join('') + '</div>') : ('<div class="zora-ap-roam-empty">' + esc(en ? 'All wireless clients look healthy — no sticky stations' : '当前所有无线终端信号良好，无粘滞设备') + '</div>');
 
-		var eventsRowsHtml = events.length ? ('<div style="display:flex;flex-direction:column;gap:4px;max-height:155px;overflow-y:auto;">' + events.map(function(evItem) {
+		var eventsRowsHtml = events.length ? ('<div class="zora-ap-sta-list" style="max-height:155px;overflow-y:auto;">' + events.map(function(evItem) {
 			if (!evItem || typeof evItem !== 'object') return '';
 			var cli = lookupClient(ov, evItem.mac);
 			var who = (cli && cli.name) ? cli.name : (evItem.mac || '—');
@@ -1230,7 +1227,7 @@ return baseclass.extend({
 			else if (evItem.to_rssi != null) rDelta = Math.round(Number(evItem.to_rssi)) + ' dBm';
 			else if (evItem.from_rssi != null) rDelta = Math.round(Number(evItem.from_rssi)) + ' dBm';
 			var mTag = (evItem.steered || evItem.method) ? fmtSteerMethod(evItem.method || (evItem.steered ? '11v' : ''), en, true) : '';
-			return '<div class="zora-ap-sta-row" style="grid-template-columns:auto minmax(0,1fr) auto;gap:8px;padding:5px 9px;">' +
+			return '<div class="zora-ap-sta-row">' +
 				'<span class="mono tabular" style="font-size:var(--fs-xs);color:var(--ink-muted);white-space:nowrap;">' + esc(fmtClockTs(evItem.ts)) + '</span>' +
 				'<div class="zora-ap-sta-main">' +
 					'<div class="zora-ap-sta-top">' +
@@ -1243,7 +1240,7 @@ return baseclass.extend({
 					(mTag ? ('<span class="z-tag is-mono">' + esc(mTag) + '</span>') : '') +
 				'</div>' +
 			'</div>';
-		}).join('') + '</div>') : ('<div style="' + emptyBarStyle + '">' + esc(en ? 'No roaming or reconnect events recorded yet' : '暂无漫游或重连记录') + '</div>');
+		}).join('') + '</div>') : ('<div class="zora-ap-roam-empty">' + esc(en ? 'No roaming or reconnect events recorded yet' : '暂无漫游或重连记录') + '</div>');
 
 		var stickyCountHtml = sticky.length > 0
 			? statusPillHtml('is-warn', String(sticky.length), 'is-xs mono tabular')
@@ -1262,7 +1259,7 @@ return baseclass.extend({
 				'</div>' +
 				stickyRowsHtml +
 			'</div>' +
-			'<div style="display:flex;flex-direction:column;gap:5px;">' +
+			'<div style="display:flex;flex-direction:column;gap:5px;padding-top:10px;border-top:1px solid var(--hairline);">' +
 				'<div style="display:flex;align-items:center;gap:6px;">' +
 					'<span style="font-size:var(--fs-sm);font-weight:500;color:var(--ink-secondary);">' + esc(en ? 'Recent Roaming & Reconnects' : '最近漫游 / 重连') + '</span>' +
 					eventsCountHtml +
