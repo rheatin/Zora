@@ -1681,7 +1681,7 @@ html[data-zora-mode="dark"] #maincontent #syslog, html[data-darkmode="true"] #ma
 #view > div:has(> #syslog), #maincontent .cbi-section:has(#syslog) { display: flex; flex-direction: column; gap: 10px; }
 #maincontent .cbi-section:has(#syslog) > div:first-of-type:not(:has(#syslog)), #view div:has(> #log_filter), #view div:has(> #filter) { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 #maincontent #scrollDownButton, #maincontent #scrollUpButton { margin-left: auto; }
-#maincontent pre:not(.du-log):not(:where(.oc *)):not(:where(.du-editor *)), .modal pre:not(.du-log):not(:where(.oc *)):not(:where(.du-editor *)) { overflow-x: auto; max-width: 100%; padding: 12px 14px; border-radius: 14px; background: var(--surface-recessed); border: 1px solid var(--hairline); font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.55; }
+#maincontent pre:not(.du-log):not(.zora-ad-dry-pre):not(:where(.oc *)):not(:where(.du-editor *)), .modal pre:not(.du-log):not(.zora-ad-dry-pre):not(:where(.oc *)):not(:where(.du-editor *)) { overflow-x: auto; max-width: 100%; padding: 12px 14px; border-radius: 14px; background: var(--surface-recessed); border: 1px solid var(--hairline); font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.55; }
 /* daeuniverse / honk code editor overlay & log compatibility */
 #maincontent .du-editor { border: 1px solid var(--hairline-strong); border-radius: 14px; background: var(--surface-well); overflow: hidden; }
 #maincontent .du-editor textarea { caret-color: var(--ink-primary); }
