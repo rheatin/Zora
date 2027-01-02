@@ -13,6 +13,16 @@ var CLOSE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" str
 var TOGGLE_CHECK_SVG = '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="display:block;" aria-hidden="true"><polyline points="2.2 6.3 4.8 8.9 9.8 3.2"/></svg>';
 var DEFAULT_MAX_IPS = 32;
 var DEFAULT_MAX_MACS = 128;
+var SEC_FOLD_TITLE_RE = /最近|历史|规则|明细|Recent|History|Rules|Archive/i;
+
+function isListBlockCollapsible(block) {
+	if (typeof block.collapsible === 'boolean') return block.collapsible;
+	var t = block.title;
+	if (t && typeof t === 'object') {
+		return SEC_FOLD_TITLE_RE.test(String(t.zh || '')) || SEC_FOLD_TITLE_RE.test(String(t.en || ''));
+	}
+	return SEC_FOLD_TITLE_RE.test(pickText(t));
+}
 
 function L(zh, en) { return zi18n.isEn() ? en : zh; }
 function asArr(v) { return Array.isArray(v) ? v : []; }
@@ -510,18 +520,31 @@ function renderBlocksHtml(blocks, opts) {
 				}).join('') + '</div>';
 			}
 			if (lTitle) {
-				var foldKey = String(b.key || b.id || ('list_' + i));
-				var foldMap = (opts && opts.foldState && typeof opts.foldState === 'object') ? opts.foldState : null;
-				var isOpen = (foldMap && Object.prototype.hasOwnProperty.call(foldMap, foldKey)) ? !!foldMap[foldKey] : (b.default_open === true);
-				parts.push(
-					'<details class="zora-fold zora-sdui-fold" data-sdui-fold="' + esc(foldKey) + '"' + (isOpen ? ' open' : '') + '>' +
-						'<summary class="zora-fold-sum">' +
-							'<span class="zora-fold-left"><span class="zora-fold-title">' + esc(lTitle) + '</span></span>' +
-							'<span class="zora-fold-meta mono tabular"><span>' + lItems.length + '</span><span class="zora-fold-chev" aria-hidden="true">▸</span></span>' +
-						'</summary>' +
-						'<div class="zora-fold-body">' + lBody + '</div>' +
-					'</details>'
-				);
+				var lMeta = pickText(b.meta) || String(lItems.length);
+				if (isListBlockCollapsible(b)) {
+					var foldKey = String(b.key || b.id || ('list_' + i));
+					var foldMap = (opts && opts.foldState && typeof opts.foldState === 'object') ? opts.foldState : null;
+					var isOpen = (foldMap && Object.prototype.hasOwnProperty.call(foldMap, foldKey)) ? !!foldMap[foldKey] : (b.default_open === true);
+					parts.push(
+						'<details class="zora-fold zora-sdui-fold" data-sdui-fold="' + esc(foldKey) + '"' + (isOpen ? ' open' : '') + '>' +
+							'<summary class="zora-fold-sum">' +
+								'<span class="zora-fold-left"><span class="zora-fold-title">' + esc(lTitle) + '</span></span>' +
+								'<span class="zora-fold-meta mono tabular"><span>' + esc(lMeta) + '</span><span class="zora-fold-chev" aria-hidden="true">▸</span></span>' +
+							'</summary>' +
+							'<div class="zora-fold-body">' + lBody + '</div>' +
+						'</details>'
+					);
+				} else {
+					parts.push(
+						'<div class="zora-mod-ver-sec">' +
+							'<div class="zora-sec-head">' +
+								'<span class="zora-sec-title">' + esc(lTitle) + '</span>' +
+								'<span class="zora-sec-meta mono tabular">' + esc(lMeta) + '</span>' +
+							'</div>' +
+							lBody +
+						'</div>'
+					);
+				}
 			} else {
 				parts.push('<div class="zora-mod-ver-sec">' + lBody + '</div>');
 			}

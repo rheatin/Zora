@@ -1493,7 +1493,11 @@ html[data-zora-mode="dark"] .z-chip.is-allow, html[data-darkmode="true"] .z-chip
 .z-banner-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .z-banner-title { color: var(--ink-primary); font-weight: 600; }
 .z-banner-acts { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-shrink: 0; flex-wrap: wrap; }
-/* Universal flat Bento card disclosure primitive */
+/* Universal flat Bento card section headers: always-expanded (.zora-sec-head) & collapsible (.zora-fold) */
+.zora-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 4px; padding: 4px 2px 2px; min-width: 0; }
+.zora-mod-ver-sec > .zora-sec-head { margin-bottom: 0; }
+.zora-sec-title { font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--ink-primary); letter-spacing: -0.005em; white-space: nowrap; }
+.zora-sec-meta { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-xs); font-family: var(--font-mono); color: var(--ink-muted); flex-shrink: 0; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .zora-fold { margin: 0; overflow: hidden; }
 .zora-fold-sum { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0; padding: 3px 2px; cursor: pointer; list-style: none; user-select: none; border-radius: 8px; transition: background-color 140ms var(--ease-out); }
 .zora-fold-sum::-webkit-details-marker { display: none; }
