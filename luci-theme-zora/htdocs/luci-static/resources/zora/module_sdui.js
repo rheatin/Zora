@@ -509,12 +509,22 @@ function renderBlocksHtml(blocks, opts) {
 					'</div>';
 				}).join('') + '</div>';
 			}
-			parts.push(
-				'<div class="zora-mod-ver-sec">' +
-					(lTitle ? '<div class="zora-mod-ver-sec-lbl">' + esc(lTitle) + '</div>' : '') +
-					lBody +
-				'</div>'
-			);
+			if (lTitle) {
+				var foldKey = String(b.key || b.id || ('list_' + i));
+				var foldMap = (opts && opts.foldState && typeof opts.foldState === 'object') ? opts.foldState : null;
+				var isOpen = (foldMap && Object.prototype.hasOwnProperty.call(foldMap, foldKey)) ? !!foldMap[foldKey] : (b.default_open === true);
+				parts.push(
+					'<details class="zora-fold zora-sdui-fold" data-sdui-fold="' + esc(foldKey) + '"' + (isOpen ? ' open' : '') + '>' +
+						'<summary class="zora-fold-sum">' +
+							'<span class="zora-fold-left"><span class="zora-fold-title">' + esc(lTitle) + '</span></span>' +
+							'<span class="zora-fold-meta mono tabular"><span>' + lItems.length + '</span><span class="zora-fold-chev" aria-hidden="true">▸</span></span>' +
+						'</summary>' +
+						'<div class="zora-fold-body">' + lBody + '</div>' +
+					'</details>'
+				);
+			} else {
+				parts.push('<div class="zora-mod-ver-sec">' + lBody + '</div>');
+			}
 		} else if (type === 'badge') {
 			var bHtml = renderBadgesHtml(b.items);
 			if (bHtml) parts.push('<div class="zora-mod-meta-tags">' + bHtml + '</div>');
@@ -567,7 +577,41 @@ function renderCard(schema, bodyEl, pillEl, opts) {
 	var card = asObj(s.card);
 	if (pillEl) applyStatusPill(pillEl, card.status_pill);
 	if (!bodyEl) return;
-	bodyEl.innerHTML = renderBlocksHtml(card.blocks, opts);
+	bodyEl._sduiFoldOpen = bodyEl._sduiFoldOpen || {};
+	if (typeof bodyEl.querySelectorAll === 'function') {
+		var prevFolds = bodyEl.querySelectorAll('details[data-sdui-fold]');
+		for (var fi = 0; fi < prevFolds.length; fi++) {
+			var pdet = prevFolds[fi];
+			var pkey = pdet.getAttribute('data-sdui-fold');
+			if (!pkey) continue;
+			var pClosing = (pdet.classList && pdet.classList.contains('is-closing')) || pdet._zoraDetState === 'closing';
+			bodyEl._sduiFoldOpen[pkey] = !!(pdet.open && !pClosing);
+		}
+	}
+	var renderOpts = Object.assign({}, opts || {}, { foldState: bodyEl._sduiFoldOpen });
+	var nextHtml = renderBlocksHtml(card.blocks, renderOpts);
+	if (bodyEl._sduiLastHtml !== nextHtml || !bodyEl.firstElementChild) {
+		bodyEl.innerHTML = nextHtml;
+		bodyEl._sduiLastHtml = nextHtml;
+		if (typeof bodyEl.querySelectorAll === 'function') {
+			var folds = bodyEl.querySelectorAll('details[data-sdui-fold]');
+			for (var fj = 0; fj < folds.length; fj++) {
+				(function(det) {
+					if (typeof det.addEventListener !== 'function') return;
+					det.addEventListener('toggle', function() {
+						var fk = det.getAttribute('data-sdui-fold');
+						if (!fk) return;
+						bodyEl._sduiFoldOpen = bodyEl._sduiFoldOpen || {};
+						var closing = (det.classList && det.classList.contains('is-closing')) || det._zoraDetState === 'closing';
+						bodyEl._sduiFoldOpen[fk] = !!(det.open && !closing);
+						if (typeof window !== 'undefined' && window.ZoraShell && window.ZoraShell.syncScrollFades) {
+							window.ZoraShell.syncScrollFades(bodyEl);
+						}
+					});
+				})(folds[fj]);
+			}
+		}
+	}
 	bindInspectDelegation(bodyEl, opts);
 }
 

@@ -1376,17 +1376,16 @@ return baseclass.extend({
 				if (bandNode) { handleFlowSelect(bandNode); return; }
 				var fb = t.closest('[data-ap-filter]');
 				if (fb) { host._apsBandFilter = fb.getAttribute('data-ap-filter') || 'all'; self.renderCard(host); return; }
-				var togBtn = t.closest('[data-ap-toggle-stas]');
-				if (togBtn) {
-					var tid = togBtn.getAttribute('data-ap-toggle-stas') || '';
-					if (!host._apsExpanded) host._apsExpanded = {};
-					host._apsExpanded[tid] = !host._apsExpanded[tid];
-					self.renderCard(host);
-					return;
-				}
 				var wkBtn = t.closest('[data-ap-jump-weak]');
 				if (wkBtn) {
+					if (ev.preventDefault) ev.preventDefault();
+					if (ev.stopPropagation) ev.stopPropagation();
 					var wid = wkBtn.getAttribute('data-ap-jump-weak') || '';
+					var wDet = wkBtn.closest('details[data-ap-fold]');
+					if (wDet) {
+						if (wDet.classList) wDet.classList.remove('is-closing');
+						wDet._zoraDetState = '';
+					}
 					if (!host._apsExpanded) host._apsExpanded = {};
 					host._apsExpanded[wid] = true;
 					host._apsBandFilter = 'weak';
@@ -1395,6 +1394,8 @@ return baseclass.extend({
 				}
 				var jumpRoamBtn = t.closest('[data-ap-jump-roaming]');
 				if (jumpRoamBtn) {
+					if (ev.preventDefault) ev.preventDefault();
+					if (ev.stopPropagation) ev.stopPropagation();
 					host._apsViewMode = 'roaming';
 					self.renderCard(host);
 					return;
@@ -1432,6 +1433,14 @@ return baseclass.extend({
 			host._apsFlowForceFit = false;
 			this._mountFlowViewport(host, box, fitNow);
 			return;
+		}
+		if (typeof box.querySelectorAll === 'function') {
+			box.querySelectorAll('details[data-ap-fold]').forEach(function(det) {
+				var aid = det.getAttribute('data-ap-fold');
+				if (!aid) return;
+				var closing = (det.classList && det.classList.contains('is-closing')) || det._zoraDetState === 'closing';
+				if (closing && host._apsExpanded) host._apsExpanded[aid] = false;
+			});
 		}
 		var activeFilter = String(host._apsBandFilter || 'all');
 		var hById = {}; health.forEach(function(h) { if (h && h.ap_id) hById[h.ap_id] = h; });
@@ -1522,16 +1531,20 @@ return baseclass.extend({
 			}).join('') + '</div>') : '';
 
 			var filterTabsHtml = '';
-			if (isExpanded && (validFilters.length > 2 || (allStas.length > 0 && validFilters.length > 1))) {
-				filterTabsHtml = '<div class="seg-control zora-mini-seg zora-ap-filters">' + validFilters.map(function(fk) {
+			if (validFilters.length > 2 || (allStas.length > 0 && validFilters.length > 1)) {
+				filterTabsHtml = '<div class="zora-ap-stas-filters"><div class="seg-control zora-mini-seg zora-ap-filters">' + validFilters.map(function(fk) {
 					var label = fk === 'all' ? (en ? 'All' : '全部') : (fk === 'mlo' ? 'MLO' : (fk === 'weak' ? (en ? 'Weak' : '弱信号') : fk));
 					return '<button type="button" class="seg-btn' + (effFilter === fk ? ' is-active' : '') + '" data-ap-filter="' + esc(fk) + '">' + esc(label) + '</button>';
-				}).join('') + '</div>';
+				}).join('') + '</div></div>';
 			}
 
-			var staRowsHtml = !isExpanded ? '' : (filteredStas.length ? filteredStas.map(function(s) {
+			var staRowsHtml = filteredStas.length ? filteredStas.map(function(s) {
 				return renderStaRowHtml(ov, s, en, { canSteer: canSteer });
-			}).join('') : ('<div class="zora-ap-empty">' + esc(en ? 'No matching connected devices.' : '暂无匹配的连接设备。') + '</div>'));
+			}).join('') : ('<div class="zora-ap-empty">' + esc(en ? 'No matching connected devices.' : '暂无匹配的连接设备。') + '</div>');
+
+			var staCountTxt = (effFilter !== 'all' && filteredStas.length !== allStas.length)
+				? (filteredStas.length + ' / ' + allStas.length)
+				: String(allStas.length);
 
 			var demoHint = d.fixtureMode
 				? ('<button type="button" class="btn-ghost is-xs is-bare zora-ap-demo-link" data-ap-goto-cfg="1">' + esc(en ? 'Demo · Setup →' : '演示 · 去配置 →') + '</button>')
@@ -1551,23 +1564,40 @@ return baseclass.extend({
 				'</div>' +
 				kpiHtml + radiosHtml +
 				'<div class="zora-ap-stas">' +
-					'<div class="zora-ap-stas-head">' +
-						'<span class="zora-ap-section-lbl">' + esc(en ? 'Wi-Fi Stations' : '无线终端') + ' <span class="mono tabular zora-muted-note">(' + (isExpanded ? filteredStas.length : allStas.length) + ')</span>' +
-							(weakCnt > 0 ? (' <button type="button" class="z-status is-xs is-danger" data-ap-jump-weak="' + esc(ap.id) + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(en ? (weakCnt + ' weak') : ('弱信号 ' + weakCnt)) + '</span></button>') : '') +
-							(apStickyCnt > 0 ? (' <button type="button" class="z-status is-xs is-warn zora-ap-weak-pill" data-ap-jump-roaming="1"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(en ? ('Sticky ' + apStickyCnt) : ('粘滞 ' + apStickyCnt)) + '</span></button>') : '') +
-							(mloCnt > 0 ? (' <span class="z-tag is-mono">MLO ' + mloCnt + '</span>') : '') +
-						'</span>' +
-						'<div class="zora-ap-stas-actions">' +
+					'<details class="zora-fold zora-ap-fold" data-ap-fold="' + esc(ap.id) + '"' + (isExpanded ? ' open' : '') + '>' +
+						'<summary class="zora-fold-sum">' +
+							'<span class="zora-fold-left">' +
+								'<span class="zora-fold-title">' + esc(en ? 'Wi-Fi Stations' : '无线终端') + '</span>' +
+								(weakCnt > 0 ? ('<button type="button" class="z-status is-xs is-danger" data-ap-jump-weak="' + esc(ap.id) + '"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(en ? (weakCnt + ' weak') : ('弱信号 ' + weakCnt)) + '</span></button>') : '') +
+								(apStickyCnt > 0 ? ('<button type="button" class="z-status is-xs is-warn zora-ap-weak-pill" data-ap-jump-roaming="1"><span class="z-status-dot" aria-hidden="true"></span><span>' + esc(en ? ('Sticky ' + apStickyCnt) : ('粘滞 ' + apStickyCnt)) + '</span></button>') : '') +
+								(mloCnt > 0 ? ('<span class="z-tag is-mono">MLO ' + mloCnt + '</span>') : '') +
+							'</span>' +
+							'<span class="zora-fold-meta mono tabular"><span>' + esc(staCountTxt) + '</span><span class="zora-fold-chev" aria-hidden="true">▸</span></span>' +
+						'</summary>' +
+						'<div class="zora-fold-body">' +
 							filterTabsHtml +
-							(allStas.length > 0 ? ('<button type="button" class="micro-pill zora-ap-stas-toggle" data-ap-toggle-stas="' + esc(ap.id) + '" aria-expanded="' + (isExpanded ? 'true' : 'false') + '">' + esc(isExpanded ? (en ? 'Hide ▴' : '收起明细 ▴') : (en ? ('Details ' + allStas.length + ' ▾') : ('展开明细 ' + allStas.length + ' ▾'))) + '</button>') : '') +
+							'<div class="zora-ap-sta-list">' + staRowsHtml + '</div>' +
 						'</div>' +
-					'</div>' +
-					(isExpanded ? ('<div class="zora-ap-sta-list">' + staRowsHtml + '</div>') : '') +
+					'</details>' +
 				'</div>' +
 			'</div>';
 		}).join('');
 
 		box.innerHTML = '<div class="zora-ap-stack">' + apHtml + '</div>';
+		if (typeof box.querySelectorAll === 'function') {
+			box.querySelectorAll('details[data-ap-fold]').forEach(function(det) {
+				det.addEventListener('toggle', function() {
+					var aid = det.getAttribute('data-ap-fold');
+					if (!aid) return;
+					if (!host._apsExpanded) host._apsExpanded = {};
+					var closing = (det.classList && det.classList.contains('is-closing')) || det._zoraDetState === 'closing';
+					host._apsExpanded[aid] = !!(det.open && !closing);
+					if (typeof window !== 'undefined' && window.ZoraShell && window.ZoraShell.syncScrollFades) {
+						window.ZoraShell.syncScrollFades(box);
+					}
+				});
+			});
+		}
 	},
 
 	/* === Native Settings Config Panel (lazy-loaded by settings/modules.js) === */
