@@ -239,6 +239,29 @@ fn merge_presence_dev_entry(dst: &mut Map<String, Value>, src: &Map<String, Valu
         }
     }
 
+    let dst_up_hk = dst
+        .get("last_hb_up_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let src_up_hk = src
+        .get("last_hb_up_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !src_up_hk.is_empty() {
+        if dst_up_hk.is_empty() || src_up_hk > dst_up_hk.as_str() {
+            dst.insert("last_hb_up_key".to_string(), json!(src_up_hk));
+            dst.insert(
+                "last_hb_up_bytes".to_string(),
+                json!(val_u64(src.get("last_hb_up_bytes"))),
+            );
+        } else if src_up_hk == dst_up_hk.as_str() {
+            let max_b = val_u64(dst.get("last_hb_up_bytes"))
+                .max(val_u64(src.get("last_hb_up_bytes")));
+            dst.insert("last_hb_up_bytes".to_string(), json!(max_b));
+        }
+    }
+
     if let Some(src_slots) = src.get("slots").and_then(|v| v.as_object()) {
         let dst_slots_val = dst
             .entry("slots".to_string())
@@ -258,6 +281,39 @@ fn merge_presence_dev_entry(dst: &mut Map<String, Value>, src: &Map<String, Valu
     }
 }
 
+
+/// Compute client-originated uplink byte delta in the current hour bucket (`arr[0]=du, arr[2]=pu`).
+/// Dedicated `last_hb_up_key` / `last_hb_up_bytes` watermarks ensure upgrading a running router
+/// whose `zora-presence.json` only has legacy 4-way `last_hb_bytes` never emits a bogus first-tick
+/// delta spike on already-online or same-hour offline entries.
+fn compute_hb_up_delta(
+    entry: &Map<String, Value>,
+    cur_hkey: &str,
+    h_up_bytes: u64,
+    was_online: bool,
+) -> u64 {
+    if entry.contains_key("last_hb_up_bytes") {
+        let same_up_key = entry
+            .get("last_hb_up_key")
+            .and_then(|v| v.as_str())
+            == Some(cur_hkey);
+        if same_up_key {
+            h_up_bytes.saturating_sub(val_u64(entry.get("last_hb_up_bytes")))
+        } else {
+            h_up_bytes
+        }
+    } else {
+        let same_legacy_key = entry
+            .get("last_hb_key")
+            .and_then(|v| v.as_str())
+            == Some(cur_hkey);
+        if was_online || same_legacy_key {
+            0
+        } else {
+            h_up_bytes
+        }
+    }
+}
 
 struct TunnelCandidate {
     ingress: &'static str,
@@ -673,40 +729,28 @@ impl ZoraDispatcher {
             if !owns_ip {
                 continue;
             }
-            let live_bps = if live_fresh {
+            // Client-originated uplink only (`du + pu`): server downlink retransmissions
+            // after an abrupt Wi-Fi drop must not suppress proactive L2 ARP probing.
+            let live_up_bps = if live_fresh {
                 live.bps
                     .get(ip)
                     .and_then(|m| m.0.as_ref())
-                    .map(|b| {
-                        b.du.saturating_add(b.dd)
-                            .saturating_add(b.pu)
-                            .saturating_add(b.pd)
-                    })
+                    .map(|b| b.du.saturating_add(b.pu))
                     .unwrap_or(0)
             } else {
                 0
             };
-            let h_bytes: u64 = cur_hb_dev
+            let h_up_bytes: u64 = cur_hb_dev
                 .and_then(|m| m.get(ip))
-                .map(|arr| {
-                    arr[0]
-                        .saturating_add(arr[1])
-                        .saturating_add(arr[2])
-                        .saturating_add(arr[3])
-                })
+                .map(|arr| arr[0].saturating_add(arr[2]))
                 .unwrap_or(0);
-            let same_hb_key = entry.get("last_hb_key").and_then(|v| v.as_str())
-                == Some(cur_hkey.as_str());
-            let prev_hb_bytes = val_u64(entry.get("last_hb_bytes"));
-            let h_delta = if same_hb_key {
-                h_bytes.saturating_sub(prev_hb_bytes)
-            } else {
-                h_bytes
-            };
+            let h_up_delta = compute_hb_up_delta(entry, &cur_hkey, h_up_bytes, was_online);
             let raw_online = dv.map(|x| x.online).unwrap_or(false);
             let raw_neigh_stale = dv.map(|x| x.neigh_stale).unwrap_or(false);
-            let seen_now =
-                raw_online || (is_cold_init && raw_neigh_stale) || live_bps > 0 || h_delta > 0;
+            let seen_now = raw_online
+                || (is_cold_init && raw_neigh_stale)
+                || live_up_bps > 0
+                || h_up_delta > 0;
             if seen_now {
                 continue;
             }
@@ -952,27 +996,20 @@ impl ZoraDispatcher {
         };
         if live_fresh {
             for (ip, m) in &live.bps {
-                let sum = m
+                let up_sum = m
                     .0
                     .as_ref()
-                    .map(|b| {
-                        b.du.saturating_add(b.dd)
-                            .saturating_add(b.pu)
-                            .saturating_add(b.pd)
-                    })
+                    .map(|b| b.du.saturating_add(b.pu))
                     .unwrap_or(0);
-                if sum > 0 {
+                if up_sum > 0 {
                     synth_tunnel_ip(ip);
                 }
             }
         }
         if let Some(hb_dev) = cur_hb_dev {
             for (ip, arr) in hb_dev {
-                let sum = arr[0]
-                    .saturating_add(arr[1])
-                    .saturating_add(arr[2])
-                    .saturating_add(arr[3]);
-                if sum > 0 {
+                let up_sum = arr[0].saturating_add(arr[2]);
+                if up_sum > 0 {
                     synth_tunnel_ip(ip);
                 }
             }
@@ -1144,63 +1181,83 @@ impl ZoraDispatcher {
                     .unwrap_or(true)
             };
 
-            let live_bps_for_ip = if live_fresh && !ip.is_empty() {
-                live.bps
-                    .get(&ip)
-                    .and_then(|m| m.0.as_ref())
-                    .map(|b| {
-                        b.du.saturating_add(b.dd)
-                            .saturating_add(b.pu)
-                            .saturating_add(b.pd)
-                    })
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-
-            let (eff_bps, eff_h_delta) = if owns_ip && !ip.is_empty() {
-                let h_bytes: u64 = cur_hb_dev
-                    .and_then(|m| m.get(&ip))
-                    .map(|arr| {
-                        arr[0]
-                            .saturating_add(arr[1])
-                            .saturating_add(arr[2])
-                            .saturating_add(arr[3])
-                    })
-                    .unwrap_or(0);
-                let same_hb_key = entry
-                    .get("last_hb_key")
-                    .and_then(|v| v.as_str())
-                    == Some(cur_hkey.as_str());
-                let prev_hb_bytes = val_u64(entry.get("last_hb_bytes"));
-                let h_delta = if same_hb_key {
-                    h_bytes.saturating_sub(prev_hb_bytes)
-                } else {
-                    h_bytes
-                };
-                if h_bytes > 0 || !same_hb_key {
-                    entry.insert("last_hb_key".to_string(), json!(cur_hkey));
-                    entry.insert("last_hb_bytes".to_string(), json!(h_bytes));
-                }
-                (live_bps_for_ip, h_delta)
-            } else {
-                (0, 0)
-            };
-
-            let seen_now = if is_tunnel {
-                tc.map(|x| x.online).unwrap_or(false) || eff_bps > 0 || eff_h_delta > 0
-            } else {
-                let raw_online = dv.map(|x| x.online).unwrap_or(false);
-                let raw_neigh_stale = dv.map(|x| x.neigh_stale).unwrap_or(false);
-                raw_online || (is_cold_init && raw_neigh_stale) || eff_bps > 0 || eff_h_delta > 0
-            };
-            let active_traffic = eff_bps.saturating_mul(live_dt) > 1024
-                || eff_bps > 1024
-                || eff_h_delta > 1024;
             let was_online = entry
                 .get("online")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+
+            let (live_up_bps_for_ip, live_total_bps_for_ip) = if live_fresh && !ip.is_empty() {
+                live.bps
+                    .get(&ip)
+                    .and_then(|m| m.0.as_ref())
+                    .map(|b| {
+                        let up = b.du.saturating_add(b.pu);
+                        let tot = up.saturating_add(b.dd).saturating_add(b.pd);
+                        (up, tot)
+                    })
+                    .unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+
+            let (eff_up_bps, eff_h_up_delta, eff_total_bps, eff_h_total_delta) =
+                if owns_ip && !ip.is_empty() {
+                    let hb_arr = cur_hb_dev.and_then(|m| m.get(&ip)).copied().unwrap_or([0; 4]);
+                    let h_bytes: u64 = hb_arr[0]
+                        .saturating_add(hb_arr[1])
+                        .saturating_add(hb_arr[2])
+                        .saturating_add(hb_arr[3]);
+                    let h_up_bytes: u64 = hb_arr[0].saturating_add(hb_arr[2]);
+                    let same_hb_key = entry
+                        .get("last_hb_key")
+                        .and_then(|v| v.as_str())
+                        == Some(cur_hkey.as_str());
+                    let prev_hb_bytes = val_u64(entry.get("last_hb_bytes"));
+                    let h_total_delta = if same_hb_key {
+                        h_bytes.saturating_sub(prev_hb_bytes)
+                    } else {
+                        h_bytes
+                    };
+                    let h_up_delta =
+                        compute_hb_up_delta(&entry, &cur_hkey, h_up_bytes, was_online);
+                    let has_up_baseline = entry.contains_key("last_hb_up_bytes");
+                    let same_hb_up_key = entry
+                        .get("last_hb_up_key")
+                        .and_then(|v| v.as_str())
+                        == Some(cur_hkey.as_str());
+                    if h_bytes > 0 || !same_hb_key {
+                        entry.insert("last_hb_key".to_string(), json!(cur_hkey));
+                        entry.insert("last_hb_bytes".to_string(), json!(h_bytes));
+                    }
+                    if h_up_bytes > 0 || !same_hb_up_key || !has_up_baseline {
+                        entry.insert("last_hb_up_key".to_string(), json!(cur_hkey));
+                        entry.insert("last_hb_up_bytes".to_string(), json!(h_up_bytes));
+                    }
+                    (
+                        live_up_bps_for_ip,
+                        h_up_delta,
+                        live_total_bps_for_ip,
+                        h_total_delta,
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                };
+
+            // Only client-originated uplink (`du + pu`) proves liveness; pure server downlink
+            // TCP retransmissions after an abrupt disconnect must not refresh `last_seen`.
+            let seen_now = if is_tunnel {
+                tc.map(|x| x.online).unwrap_or(false) || eff_up_bps > 0 || eff_h_up_delta > 0
+            } else {
+                let raw_online = dv.map(|x| x.online).unwrap_or(false);
+                let raw_neigh_stale = dv.map(|x| x.neigh_stale).unwrap_or(false);
+                raw_online
+                    || (is_cold_init && raw_neigh_stale)
+                    || eff_up_bps > 0
+                    || eff_h_up_delta > 0
+            };
+            let active_traffic = eff_total_bps.saturating_mul(live_dt) > 1024
+                || eff_total_bps > 1024
+                || eff_h_total_delta > 1024;
 
             let _seen_mono_age = {
                 let mut map = self
@@ -1978,6 +2035,441 @@ mod tests {
             .find(|e| e["device_id"] == wg_key && e["kind"] == "offline")
             .expect("timeline wg offline");
         assert_eq!(tl_wg_off["band"], json!(""));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_presence_pure_downlink_retransmit_goes_offline_and_allows_l2_probe() {
+        let (base, disp) = make_presence_disp("pure-dl-offline").await;
+        let tmp = base.join("tmp");
+        let arp_path = tmp.join("arp");
+        let mac = "aa:bb:cc:dd:ee:41";
+        let ip = "192.168.1.102";
+        let t0 = now_unix_secs();
+        let hkey0 = format_local_hour(t0 as i64);
+
+        write_text_atomic(
+            &tmp.join("dhcp.leases"),
+            &format!("1999999999 {mac} {ip} iphone *\n"),
+            0o644,
+        )
+        .unwrap();
+        write_arp_table(&arp_path, &[(ip, mac)]);
+        write_json_atomic(
+            &tmp.join("zora-traffic-hist.json"),
+            &json!({
+                "hours": {
+                    hkey0.clone(): {
+                        "dev": {
+                            ip: [5000, 10000, 2000, 3000]
+                        }
+                    }
+                }
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        // Seed legacy zora-presence.json (only 4-way `last_hb_bytes`, no `last_hb_up_bytes`)
+        // to also verify upgrade safety on an already-online device.
+        write_json_atomic(
+            &tmp.join("zora-presence.json"),
+            &json!({
+                "created_ts": t0 - 600,
+                "last_sample": t0 - 15,
+                "last_flush": t0 - 15,
+                "dirty": false,
+                "devs": {
+                    mac: {
+                        "mac": mac,
+                        "ip": ip,
+                        "name": "iphone",
+                        "vendor": "",
+                        "online": true,
+                        "online_since": t0 - 300,
+                        "offline_since": 0,
+                        "last_seen": t0 - 15,
+                        "miss_count": 0,
+                        "first_seen": t0 - 600,
+                        "last_hb_key": hkey0,
+                        "last_hb_bytes": 20000,
+                        "slots": {}
+                    }
+                },
+                "events": []
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        // Tick 0 (t0): ARP is present -> device stays online and seeds `last_hb_up_bytes = 7000`.
+        disp.sched_sample_presence_at(t0, false);
+        let doc0 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(doc0["devs"][mac]["online"], json!(true));
+        assert_eq!(doc0["devs"][mac]["last_seen"], json!(t0));
+        assert_eq!(doc0["devs"][mac]["last_hb_up_bytes"], json!(7000));
+
+        // Abrupt Wi-Fi disconnect: ARP disappears, while Apple Push server keeps sending
+        // pure downlink TCP retransmissions (`dd > 0, pd > 0, du = 0, pu = 0`) in both
+        // `live.bps` and `cur_hb_dev`.
+        write_arp_table(&arp_path, &[]);
+
+        let set_pure_dl = |ts: u64, dd_hist: u64, pd_hist: u64| {
+            let hk = format_local_hour(ts as i64);
+            let mut hours = serde_json::Map::new();
+            hours.insert(
+                hkey0.clone(),
+                json!({ "dev": { ip: [5000, dd_hist, 2000, pd_hist] } }),
+            );
+            if hk != hkey0 {
+                hours.insert(
+                    hk,
+                    json!({ "dev": { ip: [0, dd_hist, 0, pd_hist] } }),
+                );
+            }
+            write_json_atomic(&tmp.join("zora-traffic-hist.json"), &json!({ "hours": hours }), 0o644)
+                .unwrap();
+            write_json_atomic(
+                &tmp.join("zora-traffic-live.json"),
+                &json!({
+                    "ts": ts,
+                    "dt": 2,
+                    "bps": {
+                        ip: { "du": 0, "dd": 1500, "pu": 0, "pd": 800 }
+                    }
+                }),
+                0o644,
+            )
+            .unwrap();
+            disp.reset_traffic_ram_state();
+        };
+
+        // t0 + 30 (within 60s grace): pure downlink must NOT refresh `last_seen`.
+        set_pure_dl(t0 + 30, 18000, 7000);
+        disp.sched_sample_presence_at(t0 + 30, false);
+        let doc1 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(doc1["devs"][mac]["online"], json!(true));
+        assert_eq!(doc1["devs"][mac]["last_seen"], json!(t0));
+        assert_eq!(doc1["devs"][mac]["miss_count"], json!(0));
+
+        // t0 + 60 (age == 60s grace): Pass 1 MUST NOT suppress L2 ARP probe candidate,
+        // and Pass 2 records miss 1 without refreshing `last_seen`.
+        set_pure_dl(t0 + 60, 28000, 12000);
+        let (cands, _) = disp
+            .collect_l2_probe_candidates(t0 + 60, t0 + 60, false)
+            .expect("probe candidate pass must run");
+        assert!(
+            cands.contains(&ip.to_string()),
+            "pure downlink retransmission must not suppress proactive L2 ARP probing"
+        );
+        disp.sched_sample_presence_at(t0 + 60, false);
+        let doc2 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(doc2["devs"][mac]["online"], json!(true));
+        assert_eq!(doc2["devs"][mac]["last_seen"], json!(t0));
+        assert_eq!(doc2["devs"][mac]["miss_count"], json!(1));
+
+        // t0 + 75 (age 75s >= 60s grace): miss 2 -> transitions offline & emits "offline" event!
+        set_pure_dl(t0 + 75, 40000, 18000);
+        disp.sched_sample_presence_at(t0 + 75, false);
+        let doc3 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(doc3["devs"][mac]["online"], json!(false));
+        assert_eq!(doc3["devs"][mac]["last_seen"], json!(t0));
+        let off_ev = doc3["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["mac"] == mac && e["kind"] == "offline");
+        assert!(
+            off_ev.is_some(),
+            "device with only server downlink retransmissions must emit offline event"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_presence_upgrade_legacy_watermark_does_not_spike_seen_now() {
+        let (base, disp) = make_presence_disp("upgrade-watermark").await;
+        let tmp = base.join("tmp");
+        let arp_path = tmp.join("arp");
+        let mac_on = "aa:bb:cc:dd:ee:42";
+        let ip_on = "192.168.1.103";
+        let mac_off = "aa:bb:cc:dd:ee:43";
+        let ip_off = "192.168.1.104";
+        let t0 = now_unix_secs();
+        let hkey0 = format_local_hour(t0 as i64);
+
+        write_text_atomic(
+            &tmp.join("dhcp.leases"),
+            &format!(
+                "1999999999 {mac_on} {ip_on} phone-on *\n\
+                 1999999999 {mac_off} {ip_off} phone-off *\n"
+            ),
+            0o644,
+        )
+        .unwrap();
+        write_arp_table(&arp_path, &[]);
+        // Both IPs have historical uplink bytes from earlier in the current hour.
+        write_json_atomic(
+            &tmp.join("zora-traffic-hist.json"),
+            &json!({
+                "hours": {
+                    hkey0.clone(): {
+                        "dev": {
+                            ip_on: [80000, 170000, 0, 0],
+                            ip_off: [40000, 90000, 0, 0]
+                        }
+                    }
+                }
+            }),
+            0o644,
+        )
+        .unwrap();
+        write_json_atomic(
+            &tmp.join("zora-presence.json"),
+            &json!({
+                "created_ts": t0 - 600,
+                "last_sample": t0 - 15,
+                "last_flush": t0 - 15,
+                "dirty": false,
+                "devs": {
+                    mac_on: {
+                        "mac": mac_on,
+                        "ip": ip_on,
+                        "name": "phone-on",
+                        "vendor": "",
+                        "online": true,
+                        "online_since": t0 - 300,
+                        "offline_since": 0,
+                        "last_seen": t0 - 70,
+                        "miss_count": 0,
+                        "first_seen": t0 - 600,
+                        "last_hb_key": hkey0,
+                        "last_hb_bytes": 250000,
+                        "slots": {}
+                    },
+                    mac_off: {
+                        "mac": mac_off,
+                        "ip": ip_off,
+                        "name": "phone-off",
+                        "vendor": "",
+                        "online": false,
+                        "online_since": 0,
+                        "offline_since": t0 - 120,
+                        "last_seen": t0 - 180,
+                        "miss_count": 0,
+                        "first_seen": t0 - 600,
+                        "last_hb_key": hkey0,
+                        "last_hb_bytes": 130000,
+                        "slots": {}
+                    }
+                },
+                "events": []
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        // First tick after upgrade: neither device should get a bogus first-tick uplink spike.
+        disp.sched_sample_presence_at(t0, false);
+        let doc = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(doc["devs"][mac_on]["last_seen"], json!(t0 - 70));
+        assert_eq!(doc["devs"][mac_on]["miss_count"], json!(1));
+        assert_eq!(doc["devs"][mac_on]["last_hb_up_bytes"], json!(80000));
+        assert_eq!(doc["devs"][mac_off]["online"], json!(false));
+        assert_eq!(doc["devs"][mac_off]["last_hb_up_bytes"], json!(40000));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_presence_uplink_live_or_hourly_keeps_device_online() {
+        let (base, disp) = make_presence_disp("uplink-online").await;
+        let tmp = base.join("tmp");
+        let arp_path = tmp.join("arp");
+        let mac = "aa:bb:cc:dd:ee:44";
+        let ip = "192.168.1.105";
+        let t0 = now_unix_secs();
+        let hkey0 = format_local_hour(t0 as i64);
+
+        write_text_atomic(
+            &tmp.join("dhcp.leases"),
+            &format!("1999999999 {mac} {ip} laptop *\n"),
+            0o644,
+        )
+        .unwrap();
+        write_arp_table(&arp_path, &[(ip, mac)]);
+        write_json_atomic(
+            &tmp.join("zora-traffic-hist.json"),
+            &json!({
+                "hours": { hkey0.clone(): { "dev": { ip: [1000, 0, 1000, 0] } } }
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        // Cold init at t0: online via ARP, baseline `last_hb_up_bytes = 2000`.
+        disp.sched_sample_presence_at(t0, false);
+        write_arp_table(&arp_path, &[]);
+
+        // t0 + 15: direct uplink in live.bps (`du > 0`) keeps device online.
+        write_json_atomic(
+            &tmp.join("zora-traffic-live.json"),
+            &json!({ "ts": t0 + 15, "dt": 2, "bps": { ip: { "du": 120, "dd": 0, "pu": 0, "pd": 0 } } }),
+            0o644,
+        )
+        .unwrap();
+        disp.reset_traffic_ram_state();
+        disp.sched_sample_presence_at(t0 + 15, false);
+        let d1 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(d1["devs"][mac]["online"], json!(true));
+        assert_eq!(d1["devs"][mac]["last_seen"], json!(t0 + 15));
+
+        // t0 + 30: proxy uplink in live.bps (`pu > 0`) keeps device online.
+        write_json_atomic(
+            &tmp.join("zora-traffic-live.json"),
+            &json!({ "ts": t0 + 30, "dt": 2, "bps": { ip: { "du": 0, "dd": 0, "pu": 80, "pd": 0 } } }),
+            0o644,
+        )
+        .unwrap();
+        disp.reset_traffic_ram_state();
+        disp.sched_sample_presence_at(t0 + 30, false);
+        let d2 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(d2["devs"][mac]["online"], json!(true));
+        assert_eq!(d2["devs"][mac]["last_seen"], json!(t0 + 30));
+
+        // t0 + 45: empty live.bps, direct uplink growth in cur_hb_dev (`arr[0]`) keeps device online.
+        write_json_atomic(
+            &tmp.join("zora-traffic-live.json"),
+            &json!({ "ts": t0 + 45, "dt": 2, "bps": {} }),
+            0o644,
+        )
+        .unwrap();
+        disp.reset_traffic_ram_state();
+        let hk45 = format_local_hour((t0 + 45) as i64);
+        write_json_atomic(
+            &tmp.join("zora-traffic-hist.json"),
+            &json!({ "hours": { hk45: { "dev": { ip: [1500, 0, 1000, 0] } } } }),
+            0o644,
+        )
+        .unwrap();
+        disp.sched_sample_presence_at(t0 + 45, false);
+        let d3 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(d3["devs"][mac]["online"], json!(true));
+        assert_eq!(d3["devs"][mac]["last_seen"], json!(t0 + 45));
+
+        // t0 + 60: empty live.bps, proxy uplink growth in cur_hb_dev (`arr[2]`) keeps device online.
+        let hk60 = format_local_hour((t0 + 60) as i64);
+        write_json_atomic(
+            &tmp.join("zora-traffic-hist.json"),
+            &json!({ "hours": { hk60: { "dev": { ip: [1500, 0, 1800, 0] } } } }),
+            0o644,
+        )
+        .unwrap();
+        disp.sched_sample_presence_at(t0 + 60, false);
+        let d4 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(d4["devs"][mac]["online"], json!(true));
+        assert_eq!(d4["devs"][mac]["last_seen"], json!(t0 + 60));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_presence_tunnel_downlink_retransmit_goes_offline_while_tc_or_uplink_stays_online()
+    {
+        let (base, disp) = make_presence_disp("wg-dl-vs-up").await;
+        let tmp = base.join("tmp");
+        let wg_ip = "10.66.0.4";
+        let wg_key = "ing_wg_10_66_0_4";
+        let t0 = now_unix_secs();
+        let hkey0 = format_local_hour(t0 as i64);
+
+        write_text_atomic(&tmp.join("dhcp.leases"), "", 0o644).unwrap();
+        write_arp_table(&tmp.join("arp"), &[]);
+        write_json_atomic(
+            &tmp.join("zora-traffic-hist.json"),
+            &json!({
+                "hours": { hkey0.clone(): { "dev": { wg_ip: [2000, 4000, 500, 1000] } } }
+            }),
+            0o644,
+        )
+        .unwrap();
+
+        // t0: WG peer online via UAPI handshake (`tc.online == true`).
+        set_tunnel_snap(&disp, true);
+        disp.sched_sample_presence_at(t0, false);
+        let d0 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(d0["devs"][wg_key]["online"], json!(true));
+        assert_eq!(d0["devs"][wg_key]["last_hb_up_bytes"], json!(2500));
+
+        // t0 + 15: WG handshake still alive (`tc.online == true`), zero traffic -> stays online.
+        disp.sched_sample_presence_at(t0 + 15, false);
+        let d1 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(d1["devs"][wg_key]["online"], json!(true));
+        assert_eq!(d1["devs"][wg_key]["last_seen"], json!(t0 + 15));
+
+        // Now WG handshake expires (`tc.online == false`), only pure downlink retransmits arrive.
+        set_tunnel_snap(&disp, false);
+        let set_wg_dl = |ts: u64, dd_hist: u64, pd_hist: u64| {
+            let hk = format_local_hour(ts as i64);
+            let mut hours = serde_json::Map::new();
+            hours.insert(
+                hkey0.clone(),
+                json!({ "dev": { wg_ip: [2000, dd_hist, 500, pd_hist] } }),
+            );
+            if hk != hkey0 {
+                hours.insert(hk, json!({ "dev": { wg_ip: [0, dd_hist, 0, pd_hist] } }));
+            }
+            write_json_atomic(
+                &tmp.join("zora-traffic-hist.json"),
+                &json!({ "hours": hours }),
+                0o644,
+            )
+            .unwrap();
+            write_json_atomic(
+                &tmp.join("zora-traffic-live.json"),
+                &json!({
+                    "ts": ts,
+                    "dt": 2,
+                    "bps": { wg_ip: { "du": 0, "dd": 900, "pu": 0, "pd": 549 } }
+                }),
+                0o644,
+            )
+            .unwrap();
+            disp.reset_traffic_ram_state();
+        };
+
+        // t0 + 45 (age 30s == TUNNEL_OFFLINE_GRACE_SEC): miss 1, last_seen stays t0 + 15.
+        set_wg_dl(t0 + 45, 9000, 3000);
+        disp.sched_sample_presence_at(t0 + 45, false);
+        let d2 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(d2["devs"][wg_key]["online"], json!(true));
+        assert_eq!(d2["devs"][wg_key]["last_seen"], json!(t0 + 15));
+        assert_eq!(d2["devs"][wg_key]["miss_count"], json!(1));
+
+        // t0 + 60 (age 45s >= 30s): miss 2 -> transitions offline!
+        set_wg_dl(t0 + 60, 15000, 6000);
+        disp.sched_sample_presence_at(t0 + 60, false);
+        let d3 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(d3["devs"][wg_key]["online"], json!(false));
+
+        // t0 + 75: client uplink (`du > 0`) brings WG peer back online even with `tc.online == false`.
+        write_json_atomic(
+            &tmp.join("zora-traffic-live.json"),
+            &json!({
+                "ts": t0 + 75,
+                "dt": 2,
+                "bps": { wg_ip: { "du": 250, "dd": 0, "pu": 0, "pd": 0 } }
+            }),
+            0o644,
+        )
+        .unwrap();
+        disp.reset_traffic_ram_state();
+        disp.sched_sample_presence_at(t0 + 75, false);
+        let d4 = read_json_object_fresh(&tmp.join("zora-presence.json"));
+        assert_eq!(d4["devs"][wg_key]["online"], json!(true));
+        assert_eq!(d4["devs"][wg_key]["last_seen"], json!(t0 + 75));
 
         let _ = std::fs::remove_dir_all(&base);
     }
