@@ -738,7 +738,7 @@ function renderFieldsHtml(fields, actRegistry, pickerMap, lanDevices) {
 					'<div class="zora-ag-editor">' +
 						'<div style="display:flex;gap:6px;align-items:center;min-width:0;">' +
 							'<input type="text" class="zora-input" data-sdui-picker-filter="' + esc(key) + '" autocomplete="off" style="flex:1 1 auto;min-width:0;" placeholder="' + esc(phVal) + '" aria-label="' + esc(ariaFilter) + '">' +
-							'<button type="button" class="btn-ghost is-sm" data-sdui-picker-add="' + esc(key) + '" style="flex-shrink:0;">' + esc(L('添加', 'Add')) + '</button>' +
+							'<button type="button" class="btn-ghost" data-sdui-picker-add="' + esc(key) + '" style="flex-shrink:0;">' + esc(L('添加', 'Add')) + '</button>' +
 						'</div>' +
 						'<div class="zora-ag-pool" data-sdui-picker-pool="' + esc(key) + '" style="max-height:148px;">' + renderPickerPoolHtml(pickerObj, lanDevices) + '</div>' +
 					'</div>' +

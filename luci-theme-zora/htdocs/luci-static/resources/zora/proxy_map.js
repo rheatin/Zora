@@ -1288,7 +1288,7 @@ return baseclass.extend({
 		var filterBar = '<div class="zora-pm-ledger-bar"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">' +
 			mkSeg('zora-pm-ledger-tabs', 'data-pm-ltab', tabSpecs, this.ledgerTab) + mkSeg('zora-pm-ledger-range', 'data-pm-lrange', rangeSpecs, this.ledgerRange) +
 			'</div><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">' +
-			'<button type="button" class="btn-ghost is-xs is-danger-txt" id="zora-pm-ledger-prune"' + (staleCount > 0 ? '' : ' hidden') + ' style="display:' + (staleCount > 0 ? 'inline-flex' : 'none') + ';" title="' + esc(en ? 'Remove stale nodes/groups no longer in active proxy config' : '清理当前代理配置中已不存在的失效节点与策略组记录') + '">' + esc(pruneTxt) + '</button>' +
+			'<button type="button" class="btn-ghost is-sm is-danger-txt" id="zora-pm-ledger-prune"' + (staleCount > 0 ? '' : ' hidden') + ' style="display:' + (staleCount > 0 ? 'inline-flex' : 'none') + ';" title="' + esc(en ? 'Remove stale nodes/groups no longer in active proxy config' : '清理当前代理配置中已不存在的失效节点与策略组记录') + '">' + esc(pruneTxt) + '</button>' +
 			'<span class="zora-muted-note" id="zora-pm-ledger-note">' + noteTxt + '</span></div></div>';
 
 		var summaryHtml = '<div class="zora-pl-summary tabular">' +
