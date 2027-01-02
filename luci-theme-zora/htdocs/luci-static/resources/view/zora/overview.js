@@ -1199,7 +1199,7 @@ var viewSpec = {
 							E('h2', { 'class': 'orb-title', 'id': 'zora-orb-title' }, meta.title),
 							E('span', { 'class': 'z-status is-ok', 'id': 'zora-orb-status-pill' }, [E('span', { 'class': 'z-status-dot', 'aria-hidden': 'true' }), E('span', {}, T('common.healthy'))]),
 							E('span', { 'class': 'orb-title-meta' }, [
-								E('span', { 'class': 'mono zora-muted-note zora-orb-ver', 'id': 'zora-orb-ver' }, 'v4.6.1'),
+								E('span', { 'class': 'mono zora-muted-note zora-orb-ver', 'id': 'zora-orb-ver' }, 'v4.6.2'),
 								E('span', { 'class': 'orb-title-meta-sep', 'aria-hidden': 'true' }, '·'),
 								E('span', { 'class': 'orb-live-tag mono tabular zora-muted-note', 'id': 'zora-orb-live-tag', 'title': T('orb.live_tag_title') }, self.formatOrbLiveTag())
 							])
@@ -1952,7 +1952,7 @@ var viewSpec = {
 		if (orbHero) { setAttrIf(orbHero, 'data-gw-state', gwState); setAttrIf(orbHero, 'data-orb-state', gwState); }
 		var orbMeta = zrpc.getWidgetMeta('orb');
 		setTextIf(this.byId('zora-orb-title'), (orbMeta && orbMeta.title) || Ltxt('网关', 'Gateway'));
-		setTextIf(this.byId('zora-orb-ver'), 'v' + ((this.updateInfo && this.updateInfo.current) || d.version || h.version || '4.6.1'));
+		setTextIf(this.byId('zora-orb-ver'), 'v' + ((this.updateInfo && this.updateInfo.current) || d.version || h.version || '4.6.2'));
 		if (statusPill) {
 			var stTone = panicOn ? 'is-danger' : (mismatch ? 'is-warn' : 'is-ok');
 			var stLabel = panicOn ? T('common.lockdown') : (mismatch ? T('common.drift') : T('common.healthy'));

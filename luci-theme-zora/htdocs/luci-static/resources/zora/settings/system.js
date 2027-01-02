@@ -510,7 +510,7 @@ return baseclass.extend({
 			if (self._destroyed || self.section !== 'system') return;
 			if (res[3] && typeof res[3] === 'object') self.caps = res[3];
 			self.sysData = {
-				update: (self.sysData && self.sysData.update) || { current: self.currentVersion || '4.6.1' },
+				update: (self.sysData && self.sysData.update) || { current: self.currentVersion || '4.6.2' },
 				selfcheck: res[0] || {},
 				storage: res[1] || null,
 				featuresData: res[2] || {},
@@ -1149,7 +1149,7 @@ return baseclass.extend({
 		var s = this.sysData || {};
 		var upd = s.update || {};
 		var updBadge = this.renderUpdateStatusBadge(upd);
-		var curVer = upd.current || this.currentVersion || '4.6.1';
+		var curVer = upd.current || this.currentVersion || '4.6.2';
 		var canUpdate = !!(upd.has_update && upd.latest);
 		var updBody = (typeof upd.body === 'string') ? upd.body.trim() : '';
 		var notesVer = String(upd.latest || curVer).replace(/^[vV]/, '');
