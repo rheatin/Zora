@@ -2827,6 +2827,97 @@ pub fn parse_uci_interface_devices(uci_raw: &str) -> Vec<(String, String, String
     out
 }
 
+/// Parse static IPv4 addresses configured on OpenWrt `/etc/config/network` `config interface`
+/// blocks, returning `device -> (ipv4_addr, prefix_len)`. Supports both `option ipaddr` +
+/// `option netmask` and CIDR notation (`option/list ipaddr '192.168.10.1/24'`).
+pub fn parse_uci_interface_ipv4(uci_raw: &str) -> std::collections::HashMap<String, (String, u8)> {
+    let mut out = std::collections::HashMap::new();
+    let mut in_iface = false;
+    let mut devs: Vec<String> = Vec::new();
+    let mut ip_cfg: Option<(Ipv4Addr, Option<u8>)> = None;
+    let mut netmask: Option<Ipv4Addr> = None;
+
+    let flush = |active: &mut bool,
+                 ds: &mut Vec<String>,
+                 ip_c: &mut Option<(Ipv4Addr, Option<u8>)>,
+                 nm: &mut Option<Ipv4Addr>,
+                 dst: &mut std::collections::HashMap<String, (String, u8)>| {
+        if *active {
+            if let Some((ip, cidr_plen)) = ip_c.take() {
+                let plen = cidr_plen
+                    .or_else(|| nm.map(|m| u32::from(m).leading_ones() as u8))
+                    .unwrap_or(24)
+                    .min(32);
+                let ip_s = ip.to_string();
+                for d in ds.drain(..) {
+                    if !d.is_empty() && d != "lo" && !d.starts_with('@') {
+                        dst.entry(d).or_insert_with(|| (ip_s.clone(), plen));
+                    }
+                }
+            } else {
+                ds.clear();
+            }
+        } else {
+            ds.clear();
+        }
+        *active = false;
+        *ip_c = None;
+        *nm = None;
+    };
+
+    for raw_line in uci_raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (kw, rest) = split_uci_token(line);
+        match kw {
+            "config" => {
+                flush(&mut in_iface, &mut devs, &mut ip_cfg, &mut netmask, &mut out);
+                let (stype, name_rest) = split_uci_token(rest);
+                if stype == "interface" && !parse_uci_value(name_rest).is_empty() {
+                    in_iface = true;
+                }
+            }
+            "option" | "list" if in_iface => {
+                let (key, val_raw) = split_uci_token(rest);
+                let val = parse_uci_value(val_raw);
+                match key {
+                    "device" | "ifname" => {
+                        for tok in val.split_ascii_whitespace() {
+                            if !tok.is_empty() {
+                                devs.push(tok.to_string());
+                            }
+                        }
+                    }
+                    "ipaddr" if ip_cfg.is_none() => {
+                        let first = val.split_ascii_whitespace().next().unwrap_or("");
+                        if let Some((ip_s, plen_s)) = first.split_once('/') {
+                            if let (Ok(ip), Ok(p)) = (ip_s.parse::<Ipv4Addr>(), plen_s.parse::<u8>())
+                            {
+                                if p <= 32 {
+                                    ip_cfg = Some((ip, Some(p)));
+                                }
+                            }
+                        } else if let Ok(ip) = first.parse::<Ipv4Addr>() {
+                            ip_cfg = Some((ip, None));
+                        }
+                    }
+                    "netmask" => {
+                        if let Ok(mask) = val.parse::<Ipv4Addr>() {
+                            netmask = Some(mask);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut in_iface, &mut devs, &mut ip_cfg, &mut netmask, &mut out);
+    out
+}
+
 /// Pure multi-WAN merge helper: keeps `primary` first, then appends deduplicated sorted extras
 /// from default routes in `/proc/net/route` and up non-IPv6 `wan*` UCI interface sections.
 pub fn collect_wan_devs(
@@ -2905,6 +2996,19 @@ pub fn collect_lan_devs(
 ) -> Vec<String> {
     let primary = primary_dev.trim();
     let wan_set: std::collections::HashSet<&str> = wan_devs.iter().map(String::as_str).collect();
+    let uci_entries = uci_raw.map(parse_uci_interface_devices).unwrap_or_default();
+    let mut excluded_wan_devs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (sec, proto, dev) in &uci_entries {
+        let sec_l = sec.to_ascii_lowercase();
+        if sec_l.starts_with("wan")
+            || matches!(
+                proto.as_str(),
+                "pppoe" | "wireguard" | "pptp" | "l2tp" | "tailscale"
+            )
+        {
+            excluded_wan_devs.insert(dev.as_str());
+        }
+    }
     let has_sys = !sys_devs.is_empty();
     let sys_up: std::collections::HashSet<&str> = sys_devs
         .iter()
@@ -2917,6 +3021,7 @@ pub fn collect_lan_devs(
             && !d.starts_with('@')
             && !is_excluded_lan_dev(d)
             && !wan_set.contains(d)
+            && !excluded_wan_devs.contains(d)
     };
 
     let mut out = Vec::new();
@@ -2931,21 +3036,19 @@ pub fn collect_lan_devs(
             extras.push(dt.to_string());
         }
     }
-    if let Some(raw) = uci_raw {
-        for (sec, proto, dev) in parse_uci_interface_devices(raw) {
-            let sec_l = sec.to_ascii_lowercase();
-            if sec_l == "loopback"
-                || sec_l.starts_with("wan")
-                || matches!(
-                    proto.as_str(),
-                    "pppoe" | "wireguard" | "pptp" | "l2tp" | "tailscale"
-                )
-            {
-                continue;
-            }
-            if allowed(&dev) && (!has_sys || sys_up.contains(dev.as_str())) {
-                extras.push(dev);
-            }
+    for (sec, proto, dev) in &uci_entries {
+        let sec_l = sec.to_ascii_lowercase();
+        if sec_l == "loopback"
+            || sec_l.starts_with("wan")
+            || matches!(
+                proto.as_str(),
+                "pppoe" | "wireguard" | "pptp" | "l2tp" | "tailscale"
+            )
+        {
+            continue;
+        }
+        if allowed(dev) && (!has_sys || sys_up.contains(dev.as_str())) {
+            extras.push(dev.clone());
         }
     }
     for (name, is_up, has_master) in sys_devs {
@@ -4203,6 +4306,90 @@ config interface 'wan2'
         assert_eq!(
             devs,
             vec!["br-lan.1", "br-lan", "br-lan.10", "br-lan.20", "lan2", "vlan30"]
+        );
+    }
+
+    #[test]
+    fn test_collect_lan_devs_excludes_pppoe_wan_parent_and_modem_alias() {
+        // Exact 192.168.1.5 topology: WAN runs PPPoE over eth1 while a secondary `modem`
+        // static interface shares eth1 to reach the optical modem web UI. `wan_devs` only
+        // reports `pppoe-wan`, so `collect_lan_devs` must still exclude `eth1` via UCI.
+        let uci_modem_only = r#"
+config interface 'loopback'
+	option device 'lo'
+	option proto 'static'
+
+config interface 'lan'
+	option device 'br-lan'
+	option proto 'static'
+	option ipaddr '192.168.1.5'
+	option netmask '255.255.255.0'
+
+config interface 'wan'
+	option device 'eth1'
+	option proto 'pppoe'
+
+config interface 'modem'
+	option device 'eth1'
+	option proto 'static'
+	option ipaddr '192.168.1.253'
+	option netmask '255.255.255.0'
+"#;
+        let sys_devs_single = vec![
+            ("lo".to_string(), true, false),
+            ("br-lan".to_string(), true, false),
+            ("eth0".to_string(), true, true),
+            ("eth1".to_string(), true, false),
+            ("pppoe-wan".to_string(), true, false),
+        ];
+        let wan_devs = vec!["pppoe-wan".to_string()];
+        // Even if eth1 leaked into seed_devs from a stale cache, it must still be excluded.
+        let seed_devs = vec!["br-lan".to_string(), "eth1".to_string()];
+        let devs = collect_lan_devs(
+            "br-lan",
+            &seed_devs,
+            Some(uci_modem_only),
+            &sys_devs_single,
+            &wan_devs,
+        );
+        assert_eq!(devs, vec!["br-lan"]);
+
+        // Now add genuine LAN VLANs alongside the same wan(pppoe, eth1) + modem(static, eth1).
+        let uci_with_vlans = format!(
+            "{uci_modem_only}
+config interface 'vlan10'
+	option device 'br-lan.10'
+	option proto 'static'
+	option ipaddr '192.168.10.1'
+	option netmask '255.255.255.0'
+
+config interface 'vlan20'
+	option device 'br-lan.20'
+	option proto 'static'
+	list ipaddr '192.168.20.1/24'
+"
+        );
+        let mut sys_devs_vlans = sys_devs_single;
+        sys_devs_vlans.push(("br-lan.10".to_string(), true, false));
+        sys_devs_vlans.push(("br-lan.20".to_string(), true, false));
+
+        let devs_with_vlans = collect_lan_devs(
+            "br-lan",
+            &seed_devs,
+            Some(&uci_with_vlans),
+            &sys_devs_vlans,
+            &wan_devs,
+        );
+        assert_eq!(devs_with_vlans, vec!["br-lan", "br-lan.10", "br-lan.20"]);
+
+        let ipv4_map = parse_uci_interface_ipv4(&uci_with_vlans);
+        assert_eq!(
+            ipv4_map.get("br-lan.10"),
+            Some(&("192.168.10.1".to_string(), 24))
+        );
+        assert_eq!(
+            ipv4_map.get("br-lan.20"),
+            Some(&("192.168.20.1".to_string(), 24))
         );
     }
 

@@ -147,12 +147,13 @@ pub const M2_READ_ONLY_RPCS: &[&str] = &[
     "updatecheck",
     "updatestatus",
     "wallpaperget",
-    // Module Broker & Ops Diagnostics (5)
+    // Module Broker & Ops Diagnostics (6)
     "module_list",
     "module_status",
     "module_read",
     "doctor",
     "backuplist",
+    "tokenlist",
 ];
 
 /// All 88 M3 write/mutating RPCs (matching `root/usr/share/rpcd/acl.d/zora-core.json`).
@@ -268,6 +269,8 @@ pub const KNOWN_WRITE_RPCS: &[&str] = &[
     "backupcreate",
     "backuprestore",
     "backupdelete",
+    "tokencreate",
+    "tokenrevoke",
 ];
 
 /// Returns `true` if `method` is in the hard-blocked internal-only list.
@@ -717,6 +720,9 @@ pub fn ubus_method_specs() -> Vec<MethodSpec> {
         MethodSpec::new("backuprestore", vec![s("kind"), s("source")]),
         MethodSpec::new("backuplist", vec![]),
         MethodSpec::new("backupdelete", vec![s("file")]),
+        MethodSpec::new("tokenlist", vec![]),
+        MethodSpec::new("tokencreate", vec![s("label"), s("scope"), s("ttl_days")]),
+        MethodSpec::new("tokenrevoke", vec![s("id")]),
         // Internal-Only Local ubus Methods (10 — NEVER exposed externally on :9530)
         MethodSpec::new("ensure_dnsmasq", vec![]),
         MethodSpec::new("exportfile", vec![]),

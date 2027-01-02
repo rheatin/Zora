@@ -221,6 +221,8 @@ pub struct ZoraDispatcher {
     /// Previous per-IP `zora-lim:up:<ip>` cumulative dropped byte counters for post-drop
     /// direct-upload accounting adjustment in `honk_poll`.
     pub(crate) nft_up_drop_prev: Mutex<Option<HashMap<String, u64>>>,
+    /// Optional explicit path for `api_tokens.json` (defaults to `<state_dir>/api_tokens.json`).
+    pub(crate) token_file: Option<PathBuf>,
 }
 
 impl ZoraDispatcher {
@@ -417,11 +419,25 @@ impl ZoraDispatcher {
             qos_rt_drops_baseline: Mutex::new(None),
             has_active_nft_up_limits: AtomicBool::new(false),
             nft_up_drop_prev: Mutex::new(None),
+            token_file: None,
         };
         if sqlite_only && !disp.cfg.read_only {
             disp.restore_sqlite_only_hot_state(now_sec);
         }
         disp
+    }
+
+    /// Override the `api_tokens.json` path used by `tokenlist`/`tokencreate`/`tokenrevoke`
+    /// so CLI `--token-file` stays synchronized with `zora-api`.
+    pub fn with_token_file(mut self, path: PathBuf) -> Self {
+        self.token_file = Some(path);
+        self
+    }
+
+    pub(crate) fn token_file_path(&self) -> PathBuf {
+        self.token_file
+            .clone()
+            .unwrap_or_else(|| self.state_path("api_tokens.json"))
     }
 
     pub(crate) fn sqlite_only_history(&self) -> bool {

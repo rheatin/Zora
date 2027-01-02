@@ -17,18 +17,19 @@ use crate::honk::ProxyEngineInfo;
 use crate::netlink;
 use crate::state::{
     detect_wan_dev, detect_wan_devs, extract_ep_ip, is_private_or_special_ip,
-    is_private_or_special_ipv6, list_sys_net_devs, now_unix_secs, parse_wg_ini,
-    proc_find_pid_by_cmdline, proc_find_pid_by_name, read_conntrack_stat, read_gateway_static,
-    read_loadavg, read_meminfo, read_string_bounded, read_sys_br_ports, read_sys_net_attr,
-    read_temp_c, read_u64_file, read_uci_option, read_uptime_secs, read_wg_uapi_socket, scan_procs,
-    statvfs_storage, udp_port_listening, ProcEntry,
+    is_private_or_special_ipv6, list_sys_net_devs, now_unix_secs, parse_uci_interface_ipv4,
+    parse_wg_ini, proc_find_pid_by_cmdline, proc_find_pid_by_name, read_conntrack_stat,
+    read_gateway_static, read_loadavg, read_meminfo, read_string_bounded, read_sys_br_ports,
+    read_sys_net_attr, read_temp_c, read_u64_file, read_uci_option, read_uptime_secs,
+    read_wg_uapi_socket, scan_procs, statvfs_storage, udp_port_listening, ProcEntry,
 };
 
 use super::helpers::{
-    check_dnssec_proxy, count_ipv4_tokens, extract_nft_block, json_id_opt, make_opt_svc,
-    make_req_svc, parse_cake_qdisc, parse_proc_stat_cpu, parse_tc_dir_ex, probe_https_proxy_readonly,
-    probe_socks_http_readonly, read_global_ipv6_prefer_netlink, read_wg_live_ipv4,
-    run_nft_list_table, run_nft_list_zora_block, val_u64,
+    check_dnssec_proxy, count_ipv4_tokens, extract_nft_block, ifindex_to_name, ipv4_network_cidr,
+    json_id_opt, make_opt_svc, make_req_svc, parse_cake_qdisc, parse_proc_stat_cpu,
+    parse_tc_dir_ex, probe_https_proxy_readonly, probe_socks_http_readonly,
+    read_global_ipv6_prefer_netlink, read_wg_live_ipv4, run_nft_list_table,
+    run_nft_list_zora_block, val_u64,
 };
 use super::ZoraDispatcher;
 
@@ -783,6 +784,7 @@ impl ZoraDispatcher {
                 "dns_ms": l.get("dns_ms"),
             })
         });
+        let lan_vlans = self.build_lan_vlans(&lan_dev, &lan_info.devs);
         let gateway = json!({
             "hostname": gws.hostname,
             "model": gws.model,
@@ -797,6 +799,7 @@ impl ZoraDispatcher {
             "storage": &storage,
             "lan_dev": &lan_dev,
             "lan_devs": lan_info.devs,
+            "lan_vlans": lan_vlans,
             "lan_subnets": lan_info.subnets,
             "lan_phys": lan_phys,
             "lan_ip": lan_info.primary_ip,
@@ -866,6 +869,90 @@ impl ZoraDispatcher {
                 "down": qos_down,
             }
         })
+    }
+
+    /// Build `gateway.lan_vlans` for every extra LAN interface (`dev != lan_dev`), probing IPv4
+    /// addresses via zero-fork rtnetlink `RTM_GETADDR` first with a zero-fork UCI fallback.
+    pub(crate) fn build_lan_vlans(&self, lan_dev: &str, lan_devs: &[String]) -> Vec<Value> {
+        let extra_devs: Vec<&String> = lan_devs
+            .iter()
+            .filter(|d| d.as_str() != lan_dev)
+            .collect();
+        if extra_devs.is_empty() {
+            return Vec::new();
+        }
+
+        // 1. Live kernel IPv4 addresses via zero-fork rtnetlink RTM_GETADDR (Linux).
+        let mut dev_ipv4: HashMap<String, (String, String)> = HashMap::new();
+        if let Ok(addrs) = netlink::dump_ipv4_addrs() {
+            for a in addrs {
+                let dev = ifindex_to_name(a.ifindex);
+                if !dev.is_empty() {
+                    let subnet = ipv4_network_cidr(&a.addr, u32::from(a.prefix_len));
+                    dev_ipv4.entry(dev).or_insert((a.addr, subnet));
+                }
+            }
+        }
+
+        // 2. Zero-fork UCI /etc/config/network fallback for devices absent from netlink.
+        if extra_devs.iter().any(|d| !dev_ipv4.contains_key(d.as_str())) {
+            if let Some(uci_raw) =
+                read_string_bounded(&self.cfg.uci_dir.join("network"), 128 * 1024)
+            {
+                for (dev, (ip, plen)) in parse_uci_interface_ipv4(&uci_raw) {
+                    let subnet = ipv4_network_cidr(&ip, u32::from(plen));
+                    dev_ipv4.entry(dev).or_insert((ip, subnet));
+                }
+            }
+        }
+
+        // 3. Zero-fork zora-lan.json cache fallback if per-device subnet metadata was cached.
+        if extra_devs.iter().any(|d| !dev_ipv4.contains_key(d.as_str())) {
+            if let Some(doc) = self.cache.load(&self.tmp_path("zora-lan.json")) {
+                if let Some(arr) = doc.get("subnets").and_then(Value::as_array) {
+                    for s in arr {
+                        let Some(dev) = s.get("dev").and_then(Value::as_str).filter(|d| !d.is_empty()) else {
+                            continue;
+                        };
+                        let ip = s.get("ip").and_then(Value::as_str).unwrap_or("");
+                        let plen = s.get("plen").and_then(Value::as_u64).unwrap_or(24).min(32) as u32;
+                        let subnet = s
+                            .get("cidr")
+                            .and_then(Value::as_str)
+                            .filter(|c| !c.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if ip.is_empty() {
+                                    String::new()
+                                } else {
+                                    ipv4_network_cidr(ip, plen)
+                                }
+                            });
+                        if !ip.is_empty() || !subnet.is_empty() {
+                            dev_ipv4
+                                .entry(dev.to_string())
+                                .or_insert((ip.to_string(), subnet));
+                        }
+                    }
+                }
+            }
+        }
+
+        extra_devs
+            .into_iter()
+            .map(|dev| {
+                let (ip, subnet) = dev_ipv4
+                    .get(dev.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                json!({
+                    "dev": dev,
+                    "ip": ip,
+                    "subnet": subnet,
+                    "label": lan_vlan_label(dev),
+                })
+            })
+            .collect()
     }
 
     // =========================================================================
@@ -3212,9 +3299,31 @@ fn probe_proxy_dns(engine: &str) -> Option<Value> {
     }
 }
 
+/// Derive a clean human label for an extra LAN interface (`br-lan.10` -> `"VLAN 10"`,
+/// `br-guest` -> `"br-guest"`).
+pub(crate) fn lan_vlan_label(dev: &str) -> String {
+    if let Some((_, suffix)) = dev.rsplit_once('.') {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("VLAN {suffix}");
+        }
+    }
+    dev.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_lan_vlan_label() {
+        assert_eq!(lan_vlan_label("br-lan.10"), "VLAN 10");
+        assert_eq!(lan_vlan_label("eth0.100"), "VLAN 100");
+        assert_eq!(lan_vlan_label("br-lan.1"), "VLAN 1");
+        assert_eq!(lan_vlan_label("br-guest"), "br-guest");
+        assert_eq!(lan_vlan_label("vlan20"), "vlan20");
+        assert_eq!(lan_vlan_label("br-lan."), "br-lan.");
+        assert_eq!(lan_vlan_label("br-lan.iot"), "br-lan.iot");
+    }
 
     #[test]
     fn test_parse_resolv_dns_servers_multi_iface_and_dedup() {
