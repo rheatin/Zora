@@ -1540,7 +1540,6 @@ return baseclass.extend({
 			return '<div class="zora-ap-card">' +
 				'<div class="zora-ap-head">' +
 					'<div class="zora-ap-title-wrap" title="' + esc(h.driver ? ('driver: ' + h.driver) : '') + '">' +
-						'<span class="zora-status-dot ' + (online ? 'is-ok' : '') + '"></span>' +
 						'<strong class="zora-ap-name">' + esc(ap.name || ap.id) + '</strong>' +
 						(subMeta ? ('<span class="zora-ap-sub mono">' + esc(subMeta) + '</span>') : '') +
 					'</div>' +
