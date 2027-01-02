@@ -2124,6 +2124,10 @@ fn default_timeslice_1m_max_flows() -> u64 {
     50
 }
 
+fn default_timeslice_archive_max_mb() -> u64 {
+    128
+}
+
 fn default_timeslice_2s_minutes() -> u32 {
     5
 }
@@ -2343,6 +2347,8 @@ pub struct StoragePolicy {
     pub timeslice_1m_max_flows: u64,
     #[serde(default)]
     pub timeslice_archive_days: u64,
+    #[serde(default = "default_timeslice_archive_max_mb")]
+    pub timeslice_archive_max_mb: u64,
     #[serde(default = "default_timeslice_2s_minutes")]
     pub timeslice_2s_minutes: u32,
     #[serde(default = "default_timeslice_bucket_sec")]
@@ -2369,6 +2375,7 @@ impl Default for StoragePolicy {
             timeslice_1m_hours: 24,
             timeslice_1m_max_flows: 50,
             timeslice_archive_days: 0,
+            timeslice_archive_max_mb: default_timeslice_archive_max_mb(),
             timeslice_2s_minutes: 5,
             timeslice_bucket_sec: 60,
             history_db_path: String::new(),
@@ -2408,6 +2415,8 @@ struct RawStoragePolicy {
     timeslice_1m_max_flows: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_u64_lenient")]
     timeslice_archive_days: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    timeslice_archive_max_mb: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_u64_lenient")]
     timeslice_2s_minutes: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_u64_lenient")]
@@ -2460,6 +2469,10 @@ fn raw_storage_policy_to_policy(
             .timeslice_archive_days
             .unwrap_or(def.timeslice_archive_days)
             .clamp(0, 365),
+        timeslice_archive_max_mb: raw
+            .timeslice_archive_max_mb
+            .unwrap_or(def.timeslice_archive_max_mb)
+            .clamp(16, 2048),
         timeslice_2s_minutes: raw
             .timeslice_2s_minutes
             .unwrap_or(def.timeslice_2s_minutes as u64)
@@ -3663,9 +3676,13 @@ pub fn is_private_or_special_ipv6(v6: &Ipv6Addr) -> bool {
     if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
         return true;
     }
-    let seg0 = v6.segments()[0];
-    // Link-local fe80::/10, ULA fc00::/7, unspecified/reserved 0000::/16
-    seg0 == 0 || (0xfe80..=0xfebf).contains(&seg0) || (0xfc00..=0xfdff).contains(&seg0)
+    let seg = v6.segments();
+    // Link-local fe80::/10, ULA fc00::/7, unspecified/reserved 0000::/16,
+    // RFC 3849 documentation 2001:db8::/32.
+    seg[0] == 0
+        || (0xfe80..=0xfebf).contains(&seg[0])
+        || (0xfc00..=0xfdff).contains(&seg[0])
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
 }
 
 /// Mask secret tokens/queries in notification channel URLs, matching v3 `notify.lua:104-117`.
@@ -4270,6 +4287,7 @@ config interface 'wan2'
         assert_eq!(legacy.timeslice_1m_hours, 24);
         assert_eq!(legacy.timeslice_1m_max_flows, 50);
         assert_eq!(legacy.timeslice_archive_days, 0);
+        assert_eq!(legacy.timeslice_archive_max_mb, 128);
         assert_eq!(legacy.timeslice_2s_minutes, 5);
         assert_eq!(legacy.timeslice_bucket_sec, 60);
 
@@ -4311,35 +4329,38 @@ config interface 'wan2'
         assert_eq!(low_partial.timeslice_1m_max_flows, 20);
         assert_eq!(low_partial.timeslice_archive_days, 0);
 
-        // Explicit 0 disables 1m ring; out-of-range values clamp cleanly (0..=48, 10..=500, 0..=365)
+        // Explicit 0 disables 1m ring; out-of-range values clamp cleanly (0..=48, 10..=500, 0..=365, 16..=2048)
         fs::write(
             dir.join("storage_policy.json"),
-            r#"{"timeslice_1m_hours":0,"timeslice_1m_max_flows":3,"timeslice_archive_days":0}"#,
+            r#"{"timeslice_1m_hours":0,"timeslice_1m_max_flows":3,"timeslice_archive_days":0,"timeslice_archive_max_mb":4}"#,
         )
         .unwrap();
         let disabled = read_storage_policy_for_mem(&dir, 2048);
         assert_eq!(disabled.timeslice_1m_hours, 0);
         assert_eq!(disabled.timeslice_1m_max_flows, 10);
         assert_eq!(disabled.timeslice_archive_days, 0);
+        assert_eq!(disabled.timeslice_archive_max_mb, 16);
 
         fs::write(
             dir.join("storage_policy.json"),
-            r#"{"timeslice_1m_hours":999,"timeslice_1m_max_flows":999,"timeslice_archive_days":999}"#,
+            r#"{"timeslice_1m_hours":999,"timeslice_1m_max_flows":999,"timeslice_archive_days":999,"timeslice_archive_max_mb":9999}"#,
         )
         .unwrap();
         let capped = read_storage_policy_for_mem(&dir, 256);
         assert_eq!(capped.timeslice_1m_hours, 48);
         assert_eq!(capped.timeslice_1m_max_flows, 500);
         assert_eq!(capped.timeslice_archive_days, 365);
+        assert_eq!(capped.timeslice_archive_max_mb, 2048);
 
         fs::write(
             dir.join("storage_policy.json"),
-            r#"{"timeslice_1m_max_flows":250,"timeslice_archive_days":180}"#,
+            r#"{"timeslice_1m_max_flows":250,"timeslice_archive_days":180,"timeslice_archive_max_mb":256}"#,
         )
         .unwrap();
         let mid_archive = read_storage_policy_for_mem(&dir, 2048);
         assert_eq!(mid_archive.timeslice_1m_max_flows, 250);
         assert_eq!(mid_archive.timeslice_archive_days, 180);
+        assert_eq!(mid_archive.timeslice_archive_max_mb, 256);
         assert_eq!(mid_archive.timeslice_2s_minutes, 5);
         assert_eq!(mid_archive.timeslice_bucket_sec, 60);
 

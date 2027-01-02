@@ -2021,6 +2021,7 @@ impl ZoraDispatcher {
                 "timeslice_1m_hours" => pol.timeslice_1m_hours = n.clamp(0, 48),
                 "timeslice_1m_max_flows" => pol.timeslice_1m_max_flows = n.clamp(10, 500),
                 "timeslice_archive_days" => pol.timeslice_archive_days = n.clamp(0, 365),
+                "timeslice_archive_max_mb" => pol.timeslice_archive_max_mb = n.clamp(16, 2048),
                 "timeslice_2s_minutes" => pol.timeslice_2s_minutes = n.clamp(5, 60) as u32,
                 "timeslice_bucket_sec" => {
                     pol.timeslice_bucket_sec =
@@ -2107,7 +2108,13 @@ impl ZoraDispatcher {
         self.apply_storage_policy_in_ram(&pol);
         if pol.timeslice_archive_days > 0 {
             let archive_dir = crate::timeslice::archive_dir_for(&self.cfg.state_dir);
-            crate::timeslice::prune_archive_dir(&archive_dir, pol.timeslice_archive_days, now);
+            let max_bytes = pol.timeslice_archive_max_mb.saturating_mul(1024 * 1024);
+            crate::timeslice::prune_archive_dir_with_budget(
+                &archive_dir,
+                pol.timeslice_archive_days,
+                max_bytes,
+                now,
+            );
         }
 
         self.apply_history_db_retention_async(now_unix_secs(), pol).await;
@@ -4225,8 +4232,42 @@ mod tests {
             .await;
         assert_eq!(pol_res4["success"], true);
         assert_eq!(pol_res4["policy"]["timeslice_archive_days"], 7);
+        assert_eq!(pol_res4["policy"]["timeslice_archive_max_mb"], 128);
         assert!(arch_dir.join(format!("{d_today}.jsonl.gz")).exists());
         assert!(!arch_dir.join(format!("{d_old}.jsonl.gz")).exists());
+
+        // timeslice_archive_max_mb clamps 16..=2048 and persists cleanly
+        let max_lo = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": { "timeslice_archive_max_mb": 4 }
+            }))
+            .await;
+        assert_eq!(max_lo["success"], true);
+        assert_eq!(max_lo["policy"]["timeslice_archive_max_mb"], 16);
+        assert_eq!(
+            crate::state::read_storage_policy(&disp.cfg.state_dir).timeslice_archive_max_mb,
+            16
+        );
+
+        let max_hi = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": { "timeslice_archive_max_mb": 9999 }
+            }))
+            .await;
+        assert_eq!(max_hi["success"], true);
+        assert_eq!(max_hi["policy"]["timeslice_archive_max_mb"], 2048);
+
+        let max_mid = disp
+            .rpc_storagepolicyset(&json!({
+                "payload": { "timeslice_archive_max_mb": 256 }
+            }))
+            .await;
+        assert_eq!(max_mid["success"], true);
+        assert_eq!(max_mid["policy"]["timeslice_archive_max_mb"], 256);
+        assert_eq!(
+            crate::state::read_storage_policy(&disp.cfg.state_dir).timeslice_archive_max_mb,
+            256
+        );
 
         // storageclean target=timeslice_archive deletes remaining archive files and reports freed_bytes
         let cl_arch = disp

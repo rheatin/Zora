@@ -1476,8 +1476,7 @@ pub(crate) fn apply_verified_restore(
         }
     }
 
-    let mut applied_count = 0usize;
-    for item in &plan {
+    for (applied_count, item) in plan.iter().enumerate() {
         let step_res = match item {
             PlannedWrite::Bytes { dest, data, mode } => write_bytes_atomic(dest, data, *mode),
             PlannedWrite::Sqlite { dest, staged } => {
@@ -1491,7 +1490,6 @@ pub(crate) fn apply_verified_restore(
             let _ = fs::remove_dir_all(&rollback_dir);
             return Err(format!("restore failed and rolled back cleanly: {e}"));
         }
-        applied_count += 1;
     }
 
     let _ = fs::remove_dir_all(&rollback_dir);
