@@ -1459,6 +1459,16 @@ html[data-zora-mode="dark"] .z-chip.is-allow, html[data-darkmode="true"] .z-chip
 .z-chip-cnt { font-size: var(--fs-xs); font-weight: 500; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
 .z-chip button { display: inline-flex; align-items: center; justify-content: center; border: 0; background: transparent; color: var(--ink-muted); cursor: pointer; padding: 0 2px; font-size: 12px; line-height: 1; transition: color var(--dur-fast) var(--ease-out); }
 .z-chip button:hover { color: var(--danger); }
+/* Script-aware pill optical centering: trim Latin cap/alphabetic box ONLY for EN UI and mono/DSCP uppercase badges so CJK ideographs stay centered while EN/Latin pills don't sit low */
+:where(html[data-zora-lang="en"], html[lang="en"]) :is(.z-status, .z-status > span:not(.z-status-dot), .badge-pill, .status-pill, .z-tag, .z-tag > span, .z-chip, .z-chip > span),
+:is(.z-status, .badge-pill, .status-pill, .z-tag, .z-chip):is(.mono, .is-mono, [class*="is-dscp-"]),
+:is(.z-status, .z-tag, .z-chip):is(.mono, .is-mono) > span:not(.z-status-dot):not(.zora-ico-badge) {
+	text-box: trim-both cap alphabetic;
+}
+:where(html[data-zora-lang="en"], html[lang="en"]) :is(.z-status > span:not(.z-status-dot), .z-tag.is-app > span:not(.zora-ico-badge)),
+:is(.z-status, .z-tag):is(.mono, .is-mono) > span:not(.z-status-dot):not(.zora-ico-badge) {
+	padding-block: 2px;
+}
 .z-banner { display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; border-radius: 14px; background: var(--z-banner-bg); border: 1px solid var(--hairline); box-shadow: var(--z-banner-shadow); color: var(--ink-secondary); font-size: var(--fs-sm); line-height: 1.5; min-width: 0; }
 .z-banner.is-compact, .bento-card .z-banner, .glass-overlay-panel .z-banner { gap: 8px; padding: 8px 11px; border-radius: 11px; font-size: var(--fs-xs); line-height: 1.45; }
 .z-banner.is-inline { align-items: center; }
