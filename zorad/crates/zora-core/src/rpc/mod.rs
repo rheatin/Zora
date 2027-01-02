@@ -214,6 +214,13 @@ pub struct ZoraDispatcher {
     pub(crate) oom_kill_baseline: Mutex<Option<u64>>,
     /// Baseline QoS realtime (1:11) drop count for delta-based `qos_alert` checks.
     pub(crate) qos_rt_drops_baseline: Mutex<Option<u64>>,
+    /// True when `inet zora_limit` holds active `zora-lim:up:*` nft policer rules (i.e. tc uplink
+    /// IFB is not handling uplink). Gates 2s `nft list table inet zora_limit` counter reads so
+    /// routers without nft uplink policing incur zero subprocess cost.
+    pub(crate) has_active_nft_up_limits: AtomicBool,
+    /// Previous per-IP `zora-lim:up:<ip>` cumulative dropped byte counters for post-drop
+    /// direct-upload accounting adjustment in `honk_poll`.
+    pub(crate) nft_up_drop_prev: Mutex<Option<HashMap<String, u64>>>,
 }
 
 impl ZoraDispatcher {
@@ -408,6 +415,8 @@ impl ZoraDispatcher {
             wg_manually_stopped: AtomicBool::new(false),
             oom_kill_baseline: Mutex::new(None),
             qos_rt_drops_baseline: Mutex::new(None),
+            has_active_nft_up_limits: AtomicBool::new(false),
+            nft_up_drop_prev: Mutex::new(None),
         };
         if sqlite_only && !disp.cfg.read_only {
             disp.restore_sqlite_only_hot_state(now_sec);

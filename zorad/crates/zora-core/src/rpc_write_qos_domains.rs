@@ -25,12 +25,13 @@ use serde_json::{json, Map, Value};
 
 use crate::netlink;
 use crate::nft_batch::{
-    apply_nft_script, check_nft_script, clamp_nft_meta_length, clamp_nft_rate_kbytes,
+    apply_nft_script, check_nft_script, clamp_nft_meta_length, clamp_nft_rate_bytes,
     sanitize_nft_comment_bounded, sanitize_nft_line_comment, unload_nft_table,
     validate_nft_v4_elements, validate_nft_v6_elements, NftFamily, MAX_NFT_IDENT_LEN,
 };
 use crate::params::{param_bool, param_i64, param_str};
 use crate::rpc::{LanInfo, ZoraDispatcher};
+use crate::tc_limit::{mbps_to_kbps, reconcile_tc_limits, DeviceLimitSpec, TcApplyOutcome};
 use crate::state::{
     detect_wan_dev, normalize_ip_or_cidr, normalize_ip_or_cidr_family, normalize_mac,
     now_unix_secs, proc_find_pid_by_name, read_string_bounded, read_uci_option, scan_procs,
@@ -1204,9 +1205,46 @@ impl ZoraDispatcher {
             }
         }
 
-        let (maybe_script, active_cnt) = build_limit_nft_script(&rules, &lan, now, &capped, &limit_nft);
+        let specs = collect_active_device_limit_specs(&rules, &lan, now);
+        let tc_enabled = self.cfg.run_nft_selfcheck && !self.cfg.read_only;
+        let ebpf_ifaces: BTreeSet<String> = self
+            .ebpf
+            .attached_ingress_ifaces()
+            .into_iter()
+            .collect();
+        let net_uci_path = self.cfg.uci_dir.join("network");
+        let tc_outcome = if tc_enabled {
+            let specs_bg = specs;
+            let lan_bg = lan.clone();
+            tokio::task::spawn_blocking(move || {
+                reconcile_tc_limits(&specs_bg, &lan_bg, true, &ebpf_ifaces, &net_uci_path)
+            })
+            .await
+            .unwrap_or_else(|e| TcApplyOutcome {
+                uplink_active: false,
+                downlink_active: false,
+                mode: "nft_fallback",
+                reason: Some(format!("tc worker failed: {e}")),
+                lan_devs: lan.devs.clone(),
+            })
+        } else {
+            reconcile_tc_limits(&specs, &lan, false, &ebpf_ifaces, &net_uci_path)
+        };
+        let skip = TcSkipFlags {
+            skip_fwd_up: tc_outcome.uplink_active,
+            skip_down: tc_outcome.downlink_active,
+        };
+
+        let (maybe_script, active_cnt) =
+            build_limit_nft_script(&rules, &lan, now, &capped, &limit_nft, skip);
 
         let Some(script) = maybe_script else {
+            self.has_active_nft_up_limits
+                .store(false, std::sync::atomic::Ordering::Release);
+            *self
+                .nft_up_drop_prev
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             applied_nft_scripts()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1226,6 +1264,10 @@ impl ZoraDispatcher {
                 "applied": true,
                 "path": limit_nft.to_string_lossy(),
                 "script": "",
+                "shaper": tc_outcome.mode,
+                "tc_uplink": tc_outcome.uplink_active,
+                "tc_downlink": tc_outcome.downlink_active,
+                "tc_reason": tc_outcome.reason,
             }));
         };
 
@@ -1239,6 +1281,16 @@ impl ZoraDispatcher {
             true
         };
 
+        let has_nft_up = !tc_outcome.uplink_active && script.contains("zora-lim:up:");
+        self.has_active_nft_up_limits
+            .store(has_nft_up, std::sync::atomic::Ordering::Release);
+        if !has_nft_up {
+            *self
+                .nft_up_drop_prev
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+
         Ok(json!({
             "active_rules": active_cnt,
             "capped_count": capped.len(),
@@ -1246,7 +1298,30 @@ impl ZoraDispatcher {
             "applied": applied,
             "path": limit_nft.to_string_lossy(),
             "script": script,
+            "shaper": tc_outcome.mode,
+            "tc_uplink": tc_outcome.uplink_active,
+            "tc_downlink": tc_outcome.downlink_active,
+            "tc_reason": tc_outcome.reason,
         }))
+    }
+
+    /// Inspect whether any active uplink/downlink bandwidth limit rules apply at `now`
+    /// (for 55s `tc` self-heal checks; strictly read-only).
+    pub(crate) fn active_bandwidth_limit_dirs_at(&self, now: i64) -> (bool, bool, Vec<String>) {
+        let cfg = read_json_object_fresh(&self.state_path("limits.json"));
+        let explicit_rules = cfg
+            .get("rules")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let lan = self.read_lan_info();
+        let rules = self.merge_group_soft_limits(&explicit_rules, &lan, now);
+        let specs = collect_active_device_limit_specs(&rules, &lan, now);
+        let quota_enf = self.active_quota_enforcement(now);
+        let has_quota_bw = quota_enf.limits.values().any(|&m| mbps_to_kbps(m) > 0);
+        let has_up = has_quota_bw || specs.iter().any(|s| s.up_kbps > 0);
+        let has_down = has_quota_bw || specs.iter().any(|s| s.down_kbps > 0);
+        (has_up, has_down, lan.devs)
     }
 
     fn merge_group_soft_limits(
@@ -2666,12 +2741,134 @@ fn limit_rule_schedule_active(r: &Value, now: i64) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TcSkipFlags {
+    skip_fwd_up: bool,
+    skip_down: bool,
+}
+
+fn collect_active_device_limit_specs(
+    rules: &[Value],
+    lan: &LanInfo,
+    now: i64,
+) -> Vec<DeviceLimitSpec> {
+    let mut specs = Vec::new();
+    let mut seen_primary: HashSet<String> = HashSet::new();
+    for r in rules {
+        let raw_ip = r.get("ip").and_then(Value::as_str).unwrap_or("");
+        let Some(primary_addr) = valid_lan_ip_any(raw_ip) else {
+            continue;
+        };
+        let primary_str = primary_addr.to_string();
+        if primary_str == lan.primary_ip {
+            continue;
+        }
+        if !limit_rule_schedule_active(r, now) {
+            continue;
+        }
+        let up_kbps = mbps_to_kbps(val_as_f64(r.get("up_mbps")));
+        let down_kbps = mbps_to_kbps(val_as_f64(r.get("down_mbps")));
+        if up_kbps == 0 && down_kbps == 0 {
+            continue;
+        }
+        if !seen_primary.insert(primary_str.clone()) {
+            continue;
+        }
+        let mut ipv6_addrs = Vec::new();
+        if let Some(v6_arr) = r.get("ipv6").and_then(Value::as_array) {
+            for item in v6_arr {
+                if let Some(raw6) = item.as_str() {
+                    if let Some(IpAddr::V6(v6)) = valid_lan_ip_any(raw6) {
+                        let v6_str = v6.to_string();
+                        if v6_str != primary_str && !ipv6_addrs.contains(&v6_str) {
+                            ipv6_addrs.push(v6_str);
+                        }
+                    }
+                }
+            }
+        }
+        specs.push(DeviceLimitSpec {
+            ip: primary_str,
+            ipv6_addrs,
+            up_kbps,
+            down_kbps,
+        });
+    }
+    specs
+}
+
+/// Parse `nft list table inet zora_limit` output and sum cumulative dropped bytes per normalized
+/// client IP across all `comment "zora-lim:up:<ip>"` rules (`limit_fwd` + `limit_in`).
+pub(crate) fn parse_zora_limit_up_drop_bytes(nft_out: &str) -> HashMap<String, u64> {
+    const TAG_PREFIX: &str = "comment \"zora-lim:up:";
+    const COUNTER_PREFIX: &str = "counter packets ";
+
+    let mut out: HashMap<String, u64> = HashMap::new();
+    for line in nft_out.lines() {
+        let Some(tag_pos) = line.find(TAG_PREFIX) else {
+            continue;
+        };
+        let after_tag = &line[tag_pos + TAG_PREFIX.len()..];
+        let Some(end_quote) = after_tag.find('"') else {
+            continue;
+        };
+        let ip = LanInfo::normalize_ip(&after_tag[..end_quote]);
+        if ip.is_empty() {
+            continue;
+        }
+        let prefix = &line[..tag_pos];
+        let Some(cnt_pos) = prefix.rfind(COUNTER_PREFIX) else {
+            continue;
+        };
+        let mut toks = prefix[cnt_pos + COUNTER_PREFIX.len()..].split_whitespace();
+        let _pkts = toks.next();
+        let bytes_kw = toks.next();
+        let bytes_val = toks.next();
+        if bytes_kw == Some("bytes") {
+            if let Some(b) = bytes_val.and_then(|s| s.parse::<u64>().ok()) {
+                let entry = out.entry(ip).or_insert(0);
+                *entry = entry.saturating_add(b);
+            }
+        }
+    }
+    out
+}
+
+/// Compute positive per-IP dropped-byte deltas from `prev` to `cur` and update `prev`.
+/// - First sample (`prev` is `None`): baseline-only (returns empty map so pre-existing table
+///   counters never subtract historical lifetime drops from the current tick).
+/// - Monotonic growth (`cur >= prev`): `cur - prev`.
+/// - Table reload reset (`cur < prev`) or newly added rule after baseline: `cur`.
+pub(crate) fn compute_nft_up_drop_deltas(
+    prev: &mut Option<HashMap<String, u64>>,
+    cur: &HashMap<String, u64>,
+) -> HashMap<String, u64> {
+    let Some(prev_map) = prev.as_mut() else {
+        *prev = Some(cur.clone());
+        return HashMap::new();
+    };
+    let mut deltas = HashMap::new();
+    for (ip, &cur_bytes) in cur {
+        let delta = match prev_map.get(ip).copied() {
+            Some(p) if cur_bytes >= p => cur_bytes - p,
+            Some(_) | None => cur_bytes,
+        };
+        if delta > 0 {
+            deltas.insert(ip.clone(), delta);
+        }
+    }
+    prev_map.clear();
+    prev_map.extend(cur.iter().map(|(k, &v)| (k.clone(), v)));
+    deltas
+}
+
 fn build_limit_nft_script(
     rules: &[Value],
     lan: &LanInfo,
     now: i64,
     capped: &BTreeSet<String>,
     limit_nft_path: &Path,
+    skip: TcSkipFlags,
 ) -> (Option<String>, usize) {
     let mut devs: Vec<String> = lan
         .devs
@@ -2758,23 +2955,27 @@ fn build_limit_nft_script(
                         ));
                         active_cnt += 1;
                     }
-                    if let Some((kb, burst)) = clamp_nft_rate_kbytes(up) {
-                        fwd_lines.push(format!(
-                            "\t\tip saddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:up:{ip}\""
-                        ));
+                    if let Some((bps, burst)) = clamp_nft_rate_bytes(up) {
+                        if !skip.skip_fwd_up {
+                            fwd_lines.push(format!(
+                                "\t\tip saddr {ip} limit rate over {bps} bytes/second burst {burst} bytes counter drop comment \"zora-lim:up:{ip}\""
+                            ));
+                        }
                         in_lines.push(format!(
-                            "\t\tiifname {dev_expr} ip saddr {ip} ip daddr != {rip_expr} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:up:{ip}\""
+                            "\t\tiifname {dev_expr} ip saddr {ip} ip daddr != {rip_expr} limit rate over {bps} bytes/second burst {burst} bytes counter drop comment \"zora-lim:up:{ip}\""
                         ));
                         active_cnt += 1;
                     }
-                    if let Some((kb, burst)) = clamp_nft_rate_kbytes(dn) {
-                        fwd_lines.push(format!(
-                            "\t\tip daddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:dn:{ip}\""
-                        ));
-                        out_lines.push(format!(
-                            "\t\toifname {dev_expr} ip daddr {ip} ip saddr != {rip_expr} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:dn:{ip}\""
-                        ));
-                        active_cnt += 1;
+                    if !skip.skip_down {
+                        if let Some((bps, burst)) = clamp_nft_rate_bytes(dn) {
+                            fwd_lines.push(format!(
+                                "\t\tip daddr {ip} limit rate over {bps} bytes/second burst {burst} bytes counter drop comment \"zora-lim:dn:{ip}\""
+                            ));
+                            out_lines.push(format!(
+                                "\t\toifname {dev_expr} ip daddr {ip} ip saddr != {rip_expr} limit rate over {bps} bytes/second burst {burst} bytes counter drop comment \"zora-lim:dn:{ip}\""
+                            ));
+                            active_cnt += 1;
+                        }
                     }
                 }
                 IpAddr::V6(_) => {
@@ -2789,27 +2990,31 @@ fn build_limit_nft_script(
                         has_v6_in = true;
                         active_cnt += 1;
                     }
-                    if let Some((kb, burst)) = clamp_nft_rate_kbytes(up) {
-                        fwd_lines.push(format!(
-                            "\t\tip6 saddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:up:{ip}\""
-                        ));
+                    if let Some((bps, burst)) = clamp_nft_rate_bytes(up) {
+                        if !skip.skip_fwd_up {
+                            fwd_lines.push(format!(
+                                "\t\tip6 saddr {ip} limit rate over {bps} bytes/second burst {burst} bytes counter drop comment \"zora-lim:up:{ip}\""
+                            ));
+                            has_v6_fwd = true;
+                        }
                         in_lines.push(format!(
-                            "\t\tiifname {dev_expr} ip6 saddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:up:{ip}\""
+                            "\t\tiifname {dev_expr} ip6 saddr {ip} limit rate over {bps} bytes/second burst {burst} bytes counter drop comment \"zora-lim:up:{ip}\""
                         ));
-                        has_v6_fwd = true;
                         has_v6_in = true;
                         active_cnt += 1;
                     }
-                    if let Some((kb, burst)) = clamp_nft_rate_kbytes(dn) {
-                        fwd_lines.push(format!(
-                            "\t\tip6 daddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:dn:{ip}\""
-                        ));
-                        out_lines.push(format!(
-                            "\t\toifname {dev_expr} ip6 daddr {ip} limit rate over {kb} kbytes/second burst {burst} kbytes counter drop comment \"zora-lim:dn:{ip}\""
-                        ));
-                        has_v6_fwd = true;
-                        has_v6_out = true;
-                        active_cnt += 1;
+                    if !skip.skip_down {
+                        if let Some((bps, burst)) = clamp_nft_rate_bytes(dn) {
+                            fwd_lines.push(format!(
+                                "\t\tip6 daddr {ip} limit rate over {bps} bytes/second burst {burst} bytes counter drop comment \"zora-lim:dn:{ip}\""
+                            ));
+                            out_lines.push(format!(
+                                "\t\toifname {dev_expr} ip6 daddr {ip} limit rate over {bps} bytes/second burst {burst} bytes counter drop comment \"zora-lim:dn:{ip}\""
+                            ));
+                            has_v6_fwd = true;
+                            has_v6_out = true;
+                            active_cnt += 1;
+                        }
                     }
                 }
             }
@@ -4430,8 +4635,14 @@ mod tests {
         assert!(script.contains("chain limit_out"));
         assert!(script.contains("zora-lim:up:192.168.1.50"));
         assert!(script.contains("zora-lim:dn:192.168.1.50"));
-        assert!(script.contains("1250 kbytes/second burst 625 kbytes"));
-        assert!(script.contains("2500 kbytes/second burst 1250 kbytes"));
+        assert!(script.contains("1250000 bytes/second burst 187500 bytes"));
+        assert!(script.contains("2500000 bytes/second burst 375000 bytes"));
+
+        // Reconcile result exposes shaper status (offline tests use nft_fallback, 0 tc subprocesses).
+        let rec = d.reconcile_zora_limit().await.unwrap();
+        assert_eq!(rec["shaper"], json!("nft_fallback"));
+        assert_eq!(rec["tc_uplink"], json!(false));
+        assert_eq!(rec["tc_downlink"], json!(false));
 
         // Deleting removes both persisted rule and generated nft artifact.
         let del = d.rpc_limitdel(&json!({"ip": "192.168.1.50"})).await;
@@ -5241,32 +5452,171 @@ mod tests {
         capped.insert("fd12:3456:789a::99".to_string());
 
         let nft_path = Path::new("/tmp/92-zora-limit.nft");
-        let (maybe_script, active_cnt) =
-            build_limit_nft_script(&rules, &lan, 1_767_000_000, &capped, nft_path);
+        let (maybe_script, active_cnt) = build_limit_nft_script(
+            &rules,
+            &lan,
+            1_767_000_000,
+            &capped,
+            nft_path,
+            TcSkipFlags::default(),
+        );
         let script = maybe_script.expect("limit script must be generated");
         // 3 devices (v4 + sibling v6 + explicit v6) x 3 rules (ctcap + up + dn) = 9
         assert_eq!(active_cnt, 9);
 
-        // IPv4 rules intact
+        // IPv4 rules intact (exact decimal bytes/second)
         assert!(script.contains("ip saddr 192.168.1.50 ct state new counter drop comment \"zora-ctcap:192.168.1.50\""));
-        assert!(script.contains("ip saddr 192.168.1.50 limit rate over 1250 kbytes/second burst 625 kbytes counter drop comment \"zora-lim:up:192.168.1.50\""));
-        assert!(script.contains("ip daddr 192.168.1.50 limit rate over 2500 kbytes/second burst 1250 kbytes counter drop comment \"zora-lim:dn:192.168.1.50\""));
+        assert!(script.contains("ip saddr 192.168.1.50 limit rate over 1250000 bytes/second burst 187500 bytes counter drop comment \"zora-lim:up:192.168.1.50\""));
+        assert!(script.contains("ip daddr 192.168.1.50 limit rate over 2500000 bytes/second burst 375000 bytes counter drop comment \"zora-lim:dn:192.168.1.50\""));
 
         // Sibling IPv6 rules emitted cleanly alongside IPv4
         assert!(script.contains("ip6 saddr 2001:db8:1::50 ct state new counter drop comment \"zora-ctcap:2001:db8:1::50\""));
         assert!(script.contains("iifname \"br-lan\" ip6 saddr 2001:db8:1::50 ct state new counter drop comment \"zora-ctcap:2001:db8:1::50\""));
-        assert!(script.contains("ip6 saddr 2001:db8:1::50 limit rate over 1250 kbytes/second burst 625 kbytes counter drop comment \"zora-lim:up:2001:db8:1::50\""));
-        assert!(script.contains("ip6 daddr 2001:db8:1::50 limit rate over 2500 kbytes/second burst 1250 kbytes counter drop comment \"zora-lim:dn:2001:db8:1::50\""));
-        assert!(script.contains("oifname \"br-lan\" ip6 daddr 2001:db8:1::50 limit rate over 2500 kbytes/second burst 1250 kbytes counter drop comment \"zora-lim:dn:2001:db8:1::50\""));
+        assert!(script.contains("ip6 saddr 2001:db8:1::50 limit rate over 1250000 bytes/second burst 187500 bytes counter drop comment \"zora-lim:up:2001:db8:1::50\""));
+        assert!(script.contains("ip6 daddr 2001:db8:1::50 limit rate over 2500000 bytes/second burst 375000 bytes counter drop comment \"zora-lim:dn:2001:db8:1::50\""));
+        assert!(script.contains("oifname \"br-lan\" ip6 daddr 2001:db8:1::50 limit rate over 2500000 bytes/second burst 375000 bytes counter drop comment \"zora-lim:dn:2001:db8:1::50\""));
 
         // Explicit IPv6 rule emitted cleanly
         assert!(script.contains("ip6 saddr fd12:3456:789a::99 ct state new counter drop comment \"zora-ctcap:fd12:3456:789a::99\""));
-        assert!(script.contains("ip6 saddr fd12:3456:789a::99 limit rate over 1000 kbytes/second burst 500 kbytes counter drop comment \"zora-lim:up:fd12:3456:789a::99\""));
-        assert!(script.contains("ip6 daddr fd12:3456:789a::99 limit rate over 2000 kbytes/second burst 1000 kbytes counter drop comment \"zora-lim:dn:fd12:3456:789a::99\""));
+        assert!(script.contains("ip6 saddr fd12:3456:789a::99 limit rate over 1000000 bytes/second burst 150000 bytes counter drop comment \"zora-lim:up:fd12:3456:789a::99\""));
+        assert!(script.contains("ip6 daddr fd12:3456:789a::99 limit rate over 2000000 bytes/second burst 300000 bytes counter drop comment \"zora-lim:dn:fd12:3456:789a::99\""));
 
         // IPv6 local/link-local/multicast bypass guards emitted in all chains
         assert!(script.contains("ip6 daddr { ::1, fe80::/10, ff00::/8 } return"));
         assert!(script.contains("ip6 saddr { ::1, fe80::/10, ff00::/8 } return"));
+    }
+
+    #[test]
+    fn test_build_limit_nft_script_tc_skip_flags_and_fallback() {
+        let lan = LanInfo::new(
+            "br-lan".to_string(),
+            "192.168.1.1".to_string(),
+            vec!["br-lan".to_string()],
+            vec!["192.168.1.0/24".to_string()],
+        );
+        let rules = vec![
+            json!({
+                "ip": "192.168.1.50",
+                "ipv6": ["2001:db8:1::50"],
+                "up_mbps": 2.0,
+                "down_mbps": 4.0,
+                "ct_limit": 200,
+                "enabled": true,
+            }),
+            json!({
+                "ip": "192.168.1.1",
+                "up_mbps": 1.0,
+                "down_mbps": 1.0,
+                "enabled": true,
+            }),
+            json!({
+                "ip": "192.168.1.60",
+                "up_mbps": 0,
+                "down_mbps": 0,
+                "ct_limit": 100,
+                "enabled": true,
+            }),
+            json!({
+                "ip": "192.168.1.70",
+                "up_mbps": 5.0,
+                "down_mbps": 5.0,
+                "enabled": false,
+            }),
+        ];
+        let mut capped = BTreeSet::new();
+        capped.insert("192.168.1.50".to_string());
+
+        // collect_active_device_limit_specs keeps active dual-stack device, skips router/disabled/ct-only.
+        let specs = collect_active_device_limit_specs(&rules, &lan, 1_767_000_000);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].ip, "192.168.1.50");
+        assert_eq!(specs[0].ipv6_addrs, vec!["2001:db8:1::50".to_string()]);
+        assert_eq!(specs[0].up_kbps, 2000);
+        assert_eq!(specs[0].down_kbps, 4000);
+
+        let nft_path = Path::new("/tmp/92-zora-limit.nft");
+
+        // Case 1: Scheme B TC active on both uplink and downlink.
+        let (maybe_tc, _) = build_limit_nft_script(
+            &rules,
+            &lan,
+            1_767_000_000,
+            &capped,
+            nft_path,
+            TcSkipFlags {
+                skip_fwd_up: true,
+                skip_down: true,
+            },
+        );
+        let tc_script = maybe_tc.expect("script kept for limit_in upload guard + ctcap");
+        let fwd_block = tc_script
+            .split("chain limit_fwd {")
+            .nth(1)
+            .and_then(|s| s.split("chain limit_in {").next())
+            .unwrap();
+        let in_block = tc_script
+            .split("chain limit_in {")
+            .nth(1)
+            .and_then(|s| s.split("chain limit_out {").next())
+            .unwrap();
+        let out_block = tc_script.split("chain limit_out {").nth(1).unwrap();
+
+        // limit_fwd omits zora-lim:up: and zora-lim:dn:, keeps zora-ctcap:.
+        assert!(!fwd_block.contains("zora-lim:up:"));
+        assert!(!fwd_block.contains("zora-lim:dn:"));
+        assert!(fwd_block.contains("zora-ctcap:192.168.1.50"));
+        assert!(fwd_block.contains("zora-ctcap:2001:db8:1::50"));
+
+        // limit_out omits zora-lim:dn:.
+        assert!(!out_block.contains("zora-lim:dn:"));
+
+        // limit_in keeps zora-lim:up: (honk TPROXY upload guard) AND zora-ctcap:.
+        assert!(in_block.contains("zora-lim:up:192.168.1.50"));
+        assert!(in_block.contains("zora-lim:up:2001:db8:1::50"));
+        assert!(in_block.contains("250000 bytes/second burst 37500 bytes"));
+        assert!(in_block.contains("zora-ctcap:192.168.1.50"));
+        assert!(in_block.contains("zora-ctcap:2001:db8:1::50"));
+
+        // Case 2: Fallback mode (skip_fwd_up: false, skip_down: false) emits all rules in bytes/second.
+        let (maybe_fb, _) = build_limit_nft_script(
+            &rules,
+            &lan,
+            1_767_000_000,
+            &capped,
+            nft_path,
+            TcSkipFlags::default(),
+        );
+        let fb_script = maybe_fb.expect("fallback script must be generated");
+        let fb_fwd = fb_script
+            .split("chain limit_fwd {")
+            .nth(1)
+            .and_then(|s| s.split("chain limit_in {").next())
+            .unwrap();
+        let fb_out = fb_script.split("chain limit_out {").nth(1).unwrap();
+        assert!(fb_fwd.contains("250000 bytes/second burst 37500 bytes counter drop comment \"zora-lim:up:192.168.1.50\""));
+        assert!(fb_fwd.contains("500000 bytes/second burst 75000 bytes counter drop comment \"zora-lim:dn:192.168.1.50\""));
+        assert!(fb_out.contains("500000 bytes/second burst 75000 bytes counter drop comment \"zora-lim:dn:192.168.1.50\""));
+
+        // Case 3: Downlink-only rule with TC downlink active and no ct_limit produces no nft script.
+        let dn_only = vec![json!({
+            "ip": "192.168.1.80",
+            "up_mbps": 0.0,
+            "down_mbps": 10.0,
+            "enabled": true,
+        })];
+        let (maybe_none, cnt) = build_limit_nft_script(
+            &dn_only,
+            &lan,
+            1_767_000_000,
+            &BTreeSet::new(),
+            nft_path,
+            TcSkipFlags {
+                skip_fwd_up: false,
+                skip_down: true,
+            },
+        );
+        assert!(maybe_none.is_none());
+        assert_eq!(cnt, 0);
     }
 
     #[tokio::test]
@@ -5389,5 +5739,52 @@ mod tests {
         assert!(wash_pos < game_v6_pos, "ip6 dscp wash must precede Game QoS");
         assert!(wash_pos < app_v6_pos, "ip6 dscp wash must precede AppID DSCP");
         assert!(wash_pos < dev_v6_pos, "ip6 dscp wash must precede device IPv6 DSCP");
+    }
+
+    #[test]
+    fn test_parse_zora_limit_up_drop_bytes_and_deltas() {
+        let nft_out = r#"
+table inet zora_limit {
+	chain limit_fwd {
+		type filter hook forward priority filter - 2; policy accept;
+		ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } return
+		ip saddr 192.168.1.91 limit rate over 250000 bytes/second burst 37500 bytes counter packets 1000 bytes 1500000 drop comment "zora-lim:up:192.168.1.91"
+		ip daddr 192.168.1.91 limit rate over 500000 bytes/second burst 75000 bytes counter packets 500 bytes 750000 drop comment "zora-lim:dn:192.168.1.91"
+		ip saddr 192.168.1.91 ct state new counter packets 12 bytes 720 drop comment "zora-ctcap:192.168.1.91"
+		ip6 saddr 2001:db8:0:0::91 limit rate over 250000 bytes/second burst 37500 bytes counter packets 40 bytes 60000 drop comment "zora-lim:up:2001:db8:0:0::91"
+	}
+
+	chain limit_in {
+		type filter hook input priority filter - 2; policy accept;
+		iifname "br-lan" ip saddr 192.168.1.91 ip daddr != 192.168.1.5 limit rate over 250000 bytes/second burst 37500 bytes counter packets 20 bytes 30000 drop comment "zora-lim:up:192.168.1.91"
+	}
+}
+"#;
+        let parsed = parse_zora_limit_up_drop_bytes(nft_out);
+        // Sums limit_fwd (1_500_000) + limit_in (30_000), ignoring zora-lim:dn and zora-ctcap.
+        assert_eq!(parsed.get("192.168.1.91"), Some(&1_530_000));
+        // IPv6 address normalized via LanInfo::normalize_ip.
+        assert_eq!(parsed.get("2001:db8::91"), Some(&60_000));
+        assert_eq!(parsed.len(), 2);
+
+        // Delta tracking: cold baseline -> monotonic growth -> counter reset on table reload -> new IP.
+        let mut prev: Option<HashMap<String, u64>> = None;
+        let d0 = compute_nft_up_drop_deltas(&mut prev, &parsed);
+        assert!(d0.is_empty(), "first sight must only record baseline");
+
+        let mut cur1 = HashMap::new();
+        cur1.insert("192.168.1.91".to_string(), 2_030_000);
+        cur1.insert("2001:db8::91".to_string(), 60_000);
+        let d1 = compute_nft_up_drop_deltas(&mut prev, &cur1);
+        assert_eq!(d1.get("192.168.1.91"), Some(&500_000));
+        assert!(!d1.contains_key("2001:db8::91"));
+
+        // Table reload resets 192.168.1.91 counter below previous value, and adds 192.168.1.92.
+        let mut cur2 = HashMap::new();
+        cur2.insert("192.168.1.91".to_string(), 120_000);
+        cur2.insert("192.168.1.92".to_string(), 45_000);
+        let d2 = compute_nft_up_drop_deltas(&mut prev, &cur2);
+        assert_eq!(d2.get("192.168.1.91"), Some(&120_000));
+        assert_eq!(d2.get("192.168.1.92"), Some(&45_000));
     }
 }

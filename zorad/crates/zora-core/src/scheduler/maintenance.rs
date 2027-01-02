@@ -328,7 +328,7 @@ impl ZoraDispatcher {
                     let _ = self.reconcile_zora_block().await;
                 }
             }
-            if !grp_flags.has_sched_limit {
+            if !grp_flags.has_sched_limit && !self.cfg.read_only {
                 let has_limits = grp_flags.has_any_limit
                     || !quota_enf.limits.is_empty()
                     || read_json_object_fresh(&self.state_path("limits.json"))
@@ -336,7 +336,33 @@ impl ZoraDispatcher {
                         .and_then(Value::as_array)
                         .is_some_and(|r| !r.is_empty());
                 if has_limits {
-                    let _ = self.reconcile_zora_limit().await;
+                    let (has_active_up, has_active_down, lan_devs) =
+                        self.active_bandwidth_limit_dirs_at(now as i64);
+                    let tc_heal = if has_active_up || has_active_down {
+                        let ebpf_ifaces: std::collections::BTreeSet<String> = self
+                            .ebpf
+                            .attached_ingress_ifaces()
+                            .into_iter()
+                            .collect();
+                        let net_uci = self.cfg.uci_dir.join("network");
+                        tokio::task::spawn_blocking(move || {
+                            crate::tc_limit::tc_needs_self_heal(
+                                has_active_up,
+                                has_active_down,
+                                &lan_devs,
+                                &ebpf_ifaces,
+                                &net_uci,
+                            )
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if tc_heal {
+                        debug!("tc shaper state drifted; self-healing via reconcile_zora_limit_at");
+                    }
+                    let _ = self.reconcile_zora_limit_at(now as i64).await;
                 }
             }
         }

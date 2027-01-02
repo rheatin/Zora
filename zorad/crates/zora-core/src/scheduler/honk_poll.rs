@@ -29,7 +29,7 @@ use crate::state::{
 use crate::timeslice::{
     SliceApp, SliceClient, SliceClientApp, SliceFlow, TickSnapshot, TOP_CLIENT_APPS,
 };
-use crate::write_util::{append_evlog, read_json_object_fresh, write_json_atomic};
+use crate::write_util::{append_evlog, read_json_object_fresh, run_cmd_bounded, write_json_atomic};
 
 use super::appstats::FlowDeltaEvent;
 use super::parsers::match_blocked_domain;
@@ -371,16 +371,43 @@ impl ZoraDispatcher {
         } else {
             Vec::new()
         };
+        let nft_up_drop_deltas = self.sample_nft_up_drop_deltas().await;
         let now = now_unix_secs();
         let now_ms = self.mono_ms();
 
-        let (res, final_notify) =
-            self.honkpoll_with_conns_at_with_notify(now, now_ms, &info.engine, &conns_live);
+        let (res, final_notify) = self.honkpoll_with_conns_at_with_notify_and_drops(
+            now,
+            now_ms,
+            &info.engine,
+            &conns_live,
+            nft_up_drop_deltas.as_ref(),
+        );
         if let Some((title, body)) = final_notify {
             self.dispatch_notify_event("final_fallback", &title, &body)
                 .await;
         }
         res
+    }
+
+    async fn sample_nft_up_drop_deltas(&self) -> Option<HashMap<String, u64>> {
+        if !self.cfg.run_nft_selfcheck
+            || self.cfg.read_only
+            || !self.has_active_nft_up_limits.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let Ok((0, stdout, _)) =
+            run_cmd_bounded("nft", &["list", "table", "inet", "zora_limit"], 2).await
+        else {
+            return None;
+        };
+        let cur = crate::rpc_write_qos_domains::parse_zora_limit_up_drop_bytes(&stdout);
+        let mut prev = self
+            .nft_up_drop_prev
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deltas = crate::rpc_write_qos_domains::compute_nft_up_drop_deltas(&mut prev, &cur);
+        (!deltas.is_empty()).then_some(deltas)
     }
 
     #[cfg(test)]
@@ -396,16 +423,36 @@ impl ZoraDispatcher {
         engine: &str,
         conns_live: &[HonkConnection],
     ) -> Value {
-        self.honkpoll_with_conns_at_with_notify(now, now_ms, engine, conns_live)
+        self.honkpoll_with_conns_at_with_notify_and_drops(now, now_ms, engine, conns_live, None)
             .0
     }
 
-    fn honkpoll_with_conns_at_with_notify(
+    #[cfg(test)]
+    pub(super) fn honkpoll_with_conns_at_with_drops(
         &self,
         now: u64,
         now_ms: u64,
         engine: &str,
         conns_live: &[HonkConnection],
+        nft_up_drop_deltas: Option<&HashMap<String, u64>>,
+    ) -> Value {
+        self.honkpoll_with_conns_at_with_notify_and_drops(
+            now,
+            now_ms,
+            engine,
+            conns_live,
+            nft_up_drop_deltas,
+        )
+        .0
+    }
+
+    fn honkpoll_with_conns_at_with_notify_and_drops(
+        &self,
+        now: u64,
+        now_ms: u64,
+        engine: &str,
+        conns_live: &[HonkConnection],
+        nft_up_drop_deltas: Option<&HashMap<String, u64>>,
     ) -> (Value, Option<(String, String)>) {
         let lan = self.read_lan_info();
         let live_path = self.tmp_path("zora-traffic-live.json");
@@ -784,6 +831,22 @@ impl ZoraDispatcher {
         // Carry forward recently-seen conntrack baselines so transient seq_file skips during
         // concurrent hash-bucket mutations never trigger a lifetime byte dump on the next poll.
         retain_recent_seen_flows(&mut cur_ct, prev_ct, mono_sec, CT_RETAIN_SEC, CT_SEEN_MAX);
+
+        // 1b-ter. Subtract `inet zora_limit` (`zora-lim:up:<ip>`) dropped bytes from conntrack
+        // `direct_up` (`slot[0]`), because `nf_conntrack` increments in PREROUTING before
+        // `filter forward priority -2` drops excess upload packets.
+        if !ct_cold {
+            if let Some(drops) = nft_up_drop_deltas {
+                for (ip, &dropped) in drops {
+                    if dropped == 0 {
+                        continue;
+                    }
+                    if let Some(slot) = delta_by_ip.get_mut(ip) {
+                        slot[0] = slot[0].saturating_sub(dropped);
+                    }
+                }
+            }
+        }
 
         // 1c. WAN interface total bytes baseline (re-baseline on interface switch or sysfs miss
         // to prevent PPPoE flap counter spikes).

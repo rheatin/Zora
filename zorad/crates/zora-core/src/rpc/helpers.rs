@@ -651,6 +651,7 @@ pub(super) fn read_global_ipv6_prefer_netlink(dev_filter: Option<&str>) -> Vec<(
     }
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct LanInfo {
     pub(crate) primary_dev: String,
     pub(crate) primary_ip: String,

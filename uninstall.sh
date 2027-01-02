@@ -84,6 +84,28 @@ rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
 nft delete table inet zora_block >/dev/null 2>&1 || true
 nft delete table inet zora_limit >/dev/null 2>&1 || true
 nft delete table inet zora_tag   >/dev/null 2>&1 || true
+if command -v tc >/dev/null 2>&1; then
+	for _p in /sys/class/net/*; do
+		_d="${_p#/sys/class/net/}"
+		case "$_d" in
+			lo|pppoe-*|ppp*|ifb*|dae*|wg*|tun*|tap*|sit*|teql*|honk*|wan*|docker*|veth*) continue ;;
+		esac
+		if tc qdisc show dev "$_d" 2>/dev/null | grep -q 'qdisc htb 70:.*root'; then
+			tc qdisc del dev "$_d" root >/dev/null 2>&1 || true
+		fi
+		for _prio in 700 701 710 711; do
+			tc filter del dev "$_d" parent ffff: prio "$_prio" >/dev/null 2>&1 || true
+		done
+		if tc qdisc show dev "$_d" 2>/dev/null | grep -q 'qdisc ingress ffff:'; then
+			if [ -z "$(tc filter show dev "$_d" ingress 2>/dev/null)" ]; then
+				tc qdisc del dev "$_d" ingress >/dev/null 2>&1 || true
+			fi
+		fi
+	done
+fi
+if [ -d /sys/class/net/ifb-zora-up ] && command -v ip >/dev/null 2>&1; then
+	ip link del dev ifb-zora-up >/dev/null 2>&1 || true
+fi
 
 echo "==> removing state (blocked lists and names)"
 rm -rf /etc/zora

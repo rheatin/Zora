@@ -35,6 +35,7 @@ pub mod schedule;
 pub mod scheduler;
 pub mod snapshot;
 pub mod state;
+pub mod tc_limit;
 pub mod timeslice;
 pub(crate) mod tunnel_ingress;
 pub(crate) mod ustar;
